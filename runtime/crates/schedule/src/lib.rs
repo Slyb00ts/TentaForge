@@ -39,6 +39,7 @@ pub mod mixed;
 pub mod pass;
 pub mod plane;
 pub mod planner;
+pub mod rotary;
 pub mod seat;
 pub mod shared_kv;
 

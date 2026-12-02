@@ -13,9 +13,7 @@
 //! called through the plugin's own tables; the tower is loaded through the in-process adapter.
 
 use crate::hybrid_images::position_ids;
-use crate::hybrid_step::{
-    half_frequencies, imrope_angles, rotary_angles, rotate_halves, row_angles,
-};
+use crate::hybrid_step::{imrope_angles, rotate_halves, row_angles};
 use crate::hybrid_step_tests::{Rng, TINY, tiny_program};
 use crate::vision_resident::tests::{Host, Resident};
 use crate::vision_tiny_mmproj::{synthetic_patches, write_tiny_mmproj_rows};
@@ -29,6 +27,7 @@ use tenta_device::plugin::repr::{
 };
 use tenta_device::plugin::status::Status;
 use tenta_schedule::imrope::{IMROPE_SECTIONS, ImageRun, SeatRope, imrope_stream};
+use tenta_schedule::rotary::{half_frequencies, rotary_angles};
 
 /// The seats of each model and the text model's window.
 const SEATS: u32 = 3;

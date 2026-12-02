@@ -859,3 +859,202 @@ pub fn gelu_gate() -> String {
     out.line("s_endpgm");
     out.finish()
 }
+
+/// Threads of the rotary's, the gather's and the scaled sum's workgroups: the rotary and the sum one lane a value, the
+/// gather one lane an element of a 256-value step.
+pub const ELEMENT_THREADS: u32 = 256;
+
+/// **The rotary from the host's angle tables** (`gemma4-rotary`), in place: one lane a pair `(i, i + half)` of a head,
+/// `a' = a·c − b·s` and `b' = b·c + a·s` in binary32, each product and the sum rounded once (the CPU oracle's
+/// `rotate_halves`). Kernel arguments: the rows (`0x00`, rows of `heads · 2 · half` values), the angle rows (`0x08`, a
+/// row's `half` cosines then its `half` sines), the pairs (`0x10`, rows · heads · half), `log2(heads · half)` (`0x14`)
+/// and `log2(half)` (`0x18`).
+pub fn rotary() -> String {
+    let mut out = Source::new(
+        "gemma4_rotary_gfx1201_v1.s",
+        "Project-owned gfx1201 rotary of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): in place, one lane a pair (i, i + half) of a head, a' = a*c - b*s and b' = b*c + a*s in binary32 with every product and sum rounded once, the cosines and sines read from the host's angle table of the row (tenta_schedule::rotary); the CPU oracle's rotate_halves bit for bit, denormals kept.",
+    );
+    out.comment("s[4:5] rows, s[6:7] angles, s8 pairs, s9 log2(heads * half), s10 log2(half)");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshl_b32 s12, ttmp9, 8");
+    out.line("v_add_nc_u32 v1, s12, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s8, v1");
+    out.line("s_and_saveexec_b32 s13, vcc_lo");
+    out.line("s_cbranch_execz .Lr_end");
+    out.comment("v2 row, v3 the pair's place in its row, v4 head, v5 pair");
+    out.line("v_lshrrev_b32 v2, s9, v1");
+    out.line("s_lshl_b32 s14, 1, s9");
+    out.line("s_sub_u32 s14, s14, 1");
+    out.line("v_and_b32 v3, s14, v1");
+    out.line("v_lshrrev_b32 v4, s10, v3");
+    out.line("s_lshl_b32 s15, 1, s10");
+    out.line("s_sub_u32 s16, s15, 1");
+    out.line("v_and_b32 v5, s16, v3");
+    out.comment("v6: element a = (row << (log2(heads*half) + 1)) + (head << (log2(half) + 1)) + pair, in bytes");
+    out.line("s_add_u32 s17, s9, 1");
+    out.line("s_add_u32 s18, s10, 1");
+    out.line("v_lshlrev_b32 v6, s17, v2");
+    out.line("v_lshlrev_b32 v7, s18, v4");
+    out.line("v_add3_u32 v6, v6, v7, v5");
+    out.line("v_lshlrev_b32 v6, 2, v6");
+    out.line("s_lshl_b32 s19, s15, 2");
+    out.line("v_add_nc_u32 v7, s19, v6");
+    out.comment(
+        "v8: the cosine = (row << (log2(half) + 1)) + pair, in bytes; the sine half a row further",
+    );
+    out.line("v_lshlrev_b32 v8, s18, v2");
+    out.line("v_add_nc_u32 v8, v8, v5");
+    out.line("v_lshlrev_b32 v8, 2, v8");
+    out.line("v_add_nc_u32 v9, s19, v8");
+    out.line("global_load_dword v10, v6, s[4:5]");
+    out.line("global_load_dword v11, v7, s[4:5]");
+    out.line("global_load_dword v12, v8, s[6:7]");
+    out.line("global_load_dword v13, v9, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("a' = a*c - b*s; b' = b*c + a*s");
+    out.line("v_mul_f32 v14, v10, v12");
+    out.line("v_mul_f32 v15, v11, v13");
+    out.line("v_sub_f32 v14, v14, v15");
+    out.line("v_mul_f32 v16, v11, v12");
+    out.line("v_mul_f32 v17, v10, v13");
+    out.line("v_add_f32 v16, v16, v17");
+    out.line("global_store_dword v6, v14, s[4:5]");
+    out.line("global_store_dword v7, v16, s[4:5]");
+    out.label(".Lr_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **A `Q6_K` table's rows gathered by token** (`gemma4-gather`): one workgroup a row, one lane an element of each
+/// 256-value step, `((d · f32(sc)) · f32(q − 32)) · scale` in binary32 (the CPU's `dequantize_q6k` and the engine's scale
+/// after it). Kernel arguments: the binary32 rows (`0x00`), the table (`0x08`, row-major 210-byte steps), the tokens
+/// (`0x10`, `u32`), the scale (`0x18`), the steps a row (`0x1c`), the table's rows (`0x20`). A token at or past the
+/// table's rows reads nothing and writes a row of NaN (the host refuses such a token before it dispatches).
+pub fn gather() -> String {
+    let mut out = Source::new(
+        "gemma4_gather_gfx1201_v1.s",
+        "Project-owned gfx1201 gather of Gemma 4's Q6_K tables (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a token's row, one lane an element of each 256-value step, value ((d * f32(sc)) * f32(q - 32)) * scale in binary32, every product rounded once; the CPU oracle's dequantize_q6k and the engine's scale bit for bit, denormals kept; a token past the table's rows reads nothing and writes a NaN row.",
+    );
+    out.comment(
+        "s[4:5] out, s[6:7] table, s[8:9] tokens, s10 scale, s11 steps, s20 the table's rows",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dword s20, s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshl_b32 s12, ttmp9, 2");
+    out.line("s_load_dword s13, s[8:9], s12");
+    out.line("s_mul_i32 s14, s11, 210");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment(
+        "s15: the token's row in the table; s16: the row's first value in the output, in bytes",
+    );
+    out.line("s_mul_i32 s15, s13, s14");
+    out.line("s_mul_i32 s16, ttmp9, s11");
+    out.line("s_lshl_b32 s16, s16, 10");
+    out.comment(
+        "v2 half, v3 lane, v4 quarter: the element's ql byte, qh byte and scale byte, the shifts",
+    );
+    out.line("v_lshrrev_b32 v2, 7, v0");
+    out.line("v_and_b32 v3, 31, v0");
+    out.line("v_bfe_u32 v4, v0, 5, 2");
+    out.comment("v5 = half*64 + lane + 32*(quarter & 1): the ql byte");
+    out.line("v_and_b32 v5, 1, v4");
+    out.line("v_lshlrev_b32 v5, 5, v5");
+    out.line("v_lshl_add_u32 v5, v2, 6, v5");
+    out.line("v_add_nc_u32 v5, v5, v3");
+    out.comment("v6 = 128 + half*32 + lane: the qh byte");
+    out.line("v_lshl_add_u32 v6, v2, 5, v3");
+    out.line("v_add_nc_u32 v6, 0x80, v6");
+    out.comment("v7 = 192 + half*8 + lane/16 + 2*quarter: the scale byte");
+    out.line("v_lshrrev_b32 v7, 4, v3");
+    out.line("v_lshl_add_u32 v7, v2, 3, v7");
+    out.line("v_lshl_add_u32 v7, v4, 1, v7");
+    out.line("v_add_nc_u32 v7, 0xc0, v7");
+    out.comment("v8: the nibble shift 4*(quarter >> 1); v9: the pair shift 2*quarter");
+    out.line("v_lshrrev_b32 v8, 1, v4");
+    out.line("v_lshlrev_b32 v8, 2, v8");
+    out.line("v_lshlrev_b32 v9, 1, v4");
+    out.comment("v10: the lane's output byte offset of the first step");
+    out.line("v_lshlrev_b32 v10, 2, v0");
+    out.line("v_add_nc_u32 v10, s16, v10");
+    out.line("s_mov_b32 s17, 0");
+    out.comment("a token past the table's rows: a NaN row, nothing read");
+    out.line("s_cmp_lt_u32 s13, s20");
+    out.line("s_cbranch_scc1 .Lg_step");
+    out.line(&format!("v_mov_b32 v19, {QUIET_NAN:#010x}"));
+    out.label(".Lg_nan");
+    out.line("global_store_dword v10, v19, s[4:5]");
+    out.line("v_add_nc_u32 v10, 0x400, v10");
+    out.line("s_add_u32 s17, s17, 1");
+    out.line("s_cmp_lt_u32 s17, s11");
+    out.line("s_cbranch_scc1 .Lg_nan");
+    out.line("s_endpgm");
+    out.label(".Lg_step");
+    out.line("s_mul_i32 s18, s17, 210");
+    out.line("s_add_u32 s18, s18, s15");
+    out.line("v_add_nc_u32 v11, s18, v5");
+    out.line("v_add_nc_u32 v12, s18, v6");
+    out.line("v_add_nc_u32 v13, s18, v7");
+    out.line("v_mov_b32 v14, s18");
+    out.line("global_load_u8 v15, v11, s[6:7]");
+    out.line("global_load_u8 v16, v12, s[6:7]");
+    out.line("global_load_i8 v17, v13, s[6:7]");
+    out.line("global_load_u16 v18, v14, s[6:7] offset:208");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("q = ((ql >> nibble) & 15) | (((qh >> pair) & 3) << 4), less 32");
+    out.line("v_lshrrev_b32 v15, v8, v15");
+    out.line("v_and_b32 v15, 15, v15");
+    out.line("v_lshrrev_b32 v16, v9, v16");
+    out.line("v_and_b32 v16, 3, v16");
+    out.line("v_lshl_or_b32 v15, v16, 4, v15");
+    out.line("v_subrev_nc_u32 v15, 32, v15");
+    out.line("v_cvt_f32_i32 v15, v15");
+    out.line("v_cvt_f32_i32 v17, v17");
+    out.line("v_cvt_f32_f16 v18, v18");
+    out.comment("((d * sc) * q) * scale");
+    out.line("v_mul_f32 v19, v18, v17");
+    out.line("v_mul_f32 v19, v19, v15");
+    out.line("v_mul_f32 v19, s10, v19");
+    out.line("global_store_dword v10, v19, s[4:5]");
+    out.line("v_add_nc_u32 v10, 0x400, v10");
+    out.line("s_add_u32 s17, s17, 1");
+    out.line("s_cmp_lt_u32 s17, s11");
+    out.line("s_cbranch_scc1 .Lg_step");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **A scaled sum** (`gemma4-scale-add`): `out[i] = (x[i] + y[i]) · s`, or `x[i] · s` where the add flag is clear, in
+/// binary32 (the engine's per-layer input: the projection's `hidden^−½` before its norm, and `(normed + table) · 2^−½`).
+/// Kernel arguments: out (`0x00`), x (`0x08`), y (`0x10`), the count (`0x18`), s (`0x1c`), the add flag (`0x20`).
+pub fn scale_add() -> String {
+    let mut out = Source::new(
+        "gemma4_scale_add_gfx1201_v1.s",
+        "Project-owned gfx1201 scaled sum of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one lane a value, out = (x + y) * s, or x * s without the add, in binary32 with each operation rounded once; the CPU oracle's bits, denormals kept.",
+    );
+    out.comment("s[4:5] out, s[6:7] x, s[8:9] y, s10 count, s11 s, s12 add");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dword s12, s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshl_b32 s13, ttmp9, 8");
+    out.line("v_add_nc_u32 v1, s13, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s10, v1");
+    out.line("s_and_saveexec_b32 s14, vcc_lo");
+    out.line("s_cbranch_execz .Ls_end");
+    out.line("v_lshlrev_b32 v2, 2, v1");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("s_cmp_eq_u32 s12, 0");
+    out.line("s_cbranch_scc1 .Ls_scale");
+    out.line("global_load_dword v4, v2, s[8:9]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v3, v3, v4");
+    out.label(".Ls_scale");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mul_f32 v3, s11, v3");
+    out.line("global_store_dword v2, v3, s[4:5]");
+    out.label(".Ls_end");
+    out.line("s_endpgm");
+    out.finish()
+}

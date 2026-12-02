@@ -83,6 +83,7 @@ use tenta_cpu_simd::{Avx2, Avx512};
 use tenta_cpu_simd::{Isa, Lease, SimdKernel, WorkerPool};
 use tenta_schedule::image_rows::{ImageCursor, RowSegment};
 use tenta_schedule::imrope::{ImageRun, SeatRope, imrope_stream};
+use tenta_schedule::rotary::{half_frequencies, rotary_angles};
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -407,25 +408,6 @@ fn l2_in_place(row: &mut [f32], epsilon: f32) {
     let inverse = 1.0 / norm.max(epsilon);
     for value in row.iter_mut() {
         *value *= inverse;
-    }
-}
-
-/// **The rotary's frequencies** `base^(−2i / rotary)` for `i < rotary / 2`, in `f64`.
-pub(crate) fn half_frequencies(rotary: usize, base: f32) -> Vec<f64> {
-    (0..rotary / 2)
-        .map(|index| f64::from(base).powf(-2.0 * index as f64 / rotary as f64))
-        .collect()
-}
-
-/// The cosines (first half of `angles`) and sines (second half) of every frequency at `position`:
-/// the angle in `f64`, `tenta-cos` and `tenta-sin` v1, each rounded once.
-pub(crate) fn rotary_angles(frequencies: &[f64], position: usize, angles: &mut [f32]) {
-    let half = frequencies.len();
-    let (cosines, sines) = angles.split_at_mut(half);
-    for ((frequency, cosine), sine) in frequencies.iter().zip(cosines).zip(sines) {
-        let angle = position as f64 * frequency;
-        *cosine = tenta_numerics::tenta_cos(angle) as f32;
-        *sine = tenta_numerics::tenta_sin(angle) as f32;
     }
 }
 

@@ -7,8 +7,8 @@
 //! **What this is.** The definitions a GPU backend's Gemma 4 products are held to, bit for bit: each function runs
 //! the code `dense_engine::gemma4` runs (the quantizer and the integer product of `encoder_int`, the exact
 //! product of `dense_kernels`), over a plane of row-major blocks and token-major activation rows; the norm and
-//! the GELU-tanh are the engine's own, which a GPU's kernels are held to within a tolerance. Nothing here is a second
-//! implementation.
+//! the GELU-tanh are the engine's own, which a GPU's kernels are held to within a tolerance; the rotary, the tables'
+//! gather and the per-layer inputs are the engine's too. Nothing here is a second implementation.
 
 use crate::dense_kernels::{Quant, product, read_out, shared};
 use crate::encoder_int::{
@@ -185,6 +185,119 @@ pub fn rms_norm(row: &[f32], weight: &[f32], epsilon: f32) -> io::Result<Vec<f32
 #[must_use]
 pub fn gelu_tanh(value: f32) -> f32 {
     crate::dense_engine::gemma4::gelu_tanh(value)
+}
+
+/// **The engine's rotary**: every head of `row` (heads of `angles.len()` values) turned by `angles` (the pairs'
+/// cosines, then their sines; [`tenta_schedule::rotary::rotary_angles`]), pair `i` the values `i` and `i + half`.
+pub fn rotate_halves(row: &mut [f32], angles: &[f32]) {
+    crate::dense_engine::gemma4::rotate_halves(row, angles);
+}
+
+/// **A `Q6_K` table's rows gathered by token**: `table` holds `rows` rows of `columns` values (whole 256-value steps);
+/// each token's row as `f32` times `scale`, token-major.
+///
+/// # Errors
+///
+/// A table shorter than its rows, a width not whole steps, or a token past the table.
+pub fn gathered_rows(
+    table: &[u8],
+    rows: usize,
+    columns: usize,
+    tokens: &[u32],
+    scale: f32,
+) -> io::Result<Vec<f32>> {
+    let row_bytes = columns / 256 * Q6_K_STEP_BYTES;
+    if !columns.is_multiple_of(256) || table.len() < rows * row_bytes {
+        return Err(invalid("a Gemma 4 table shorter than its rows"));
+    }
+    let mut out = vec![0.0_f32; tokens.len() * columns];
+    for (token, to) in tokens.iter().zip(out.chunks_exact_mut(columns)) {
+        let at = *token as usize;
+        if at >= rows {
+            return Err(invalid("a token past the Gemma 4 table"));
+        }
+        crate::dense_engine::gemma4::gathered_row(
+            &table[at * row_bytes..(at + 1) * row_bytes],
+            scale,
+            to,
+        );
+    }
+    Ok(out)
+}
+
+/// **The engine's scaled sum** over `x` (and `y`): `(x + y) · s`, or `x · s` with no `y`.
+///
+/// # Errors
+///
+/// A `y` of another length than `x`.
+pub fn scaled_sum(x: &[f32], y: Option<&[f32]>, scale: f32) -> io::Result<Vec<f32>> {
+    match y {
+        Some(y) if y.len() != x.len() => {
+            Err(invalid("a Gemma 4 scaled sum's operands differ in length"))
+        }
+        Some(y) => Ok(x
+            .iter()
+            .zip(y)
+            .map(|(x, y)| crate::dense_engine::gemma4::scaled_sum(*x, Some(*y), scale))
+            .collect()),
+        None => Ok(x
+            .iter()
+            .map(|x| crate::dense_engine::gemma4::scaled_sum(*x, None, scale))
+            .collect()),
+    }
+}
+
+/// **The engine's per-layer inputs** of `tokens`' rows of `state` (rows of `hidden`): `projection` the `F16` plane of
+/// `layers · per_layer` rows, `table` the `Q6_K` token table of `vocabulary` rows of `layers · per_layer` values,
+/// `norm` the projection's norm.
+///
+/// # Errors
+///
+/// Operands shorter than their figures, or a token past the table.
+#[allow(clippy::too_many_arguments)]
+pub fn per_layer_inputs(
+    projection: &[u8],
+    table: &[u8],
+    vocabulary: usize,
+    norm: &[f32],
+    epsilon: f32,
+    hidden: usize,
+    per_layer: usize,
+    layers: usize,
+    state: &[f32],
+    tokens: &[u32],
+) -> io::Result<Vec<f32>> {
+    let width = layers * per_layer;
+    let row_bytes = width / 256 * Q6_K_STEP_BYTES;
+    if projection.len() < width * hidden * 2
+        || table.len() < vocabulary * row_bytes
+        || norm.len() != per_layer
+        || state.len() < tokens.len() * hidden
+        || !width.is_multiple_of(256)
+    {
+        return Err(invalid("a Gemma 4 per-layer input's operands are short"));
+    }
+    let row = |token: u32| -> io::Result<&[u8]> {
+        let at = token as usize;
+        if at >= vocabulary {
+            return Err(invalid("a token past the Gemma 4 table"));
+        }
+        Ok(&table[at * row_bytes..(at + 1) * row_bytes])
+    };
+    crate::dense_engine::gemma4::per_layer_inputs(
+        crate::encoder_kernels::kernel_isa(),
+        crate::dense_engine::gemma4::PerLayerInput {
+            projection: &projection[..width * hidden * 2],
+            table: &row,
+            norm,
+            epsilon,
+            hidden,
+            per_layer,
+            layers,
+        },
+        &state[..tokens.len() * hidden],
+        tokens,
+    )
 }
 
 #[cfg(test)]

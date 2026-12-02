@@ -548,6 +548,12 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemma4::gelu_gate(),
             "gemma4_gelu_gate_gfx1201_v1.s",
         ),
+        "gemma4-rotary" => (kernels::gemma4::rotary(), "gemma4_rotary_gfx1201_v1.s"),
+        "gemma4-gather" => (kernels::gemma4::gather(), "gemma4_gather_gfx1201_v1.s"),
+        "gemma4-scale-add" => (
+            kernels::gemma4::scale_add(),
+            "gemma4_scale_add_gfx1201_v1.s",
+        ),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),
         "w4a8-down" => (kernels::w4a8::down(), "w4a8_down_gfx1201_v1.s"),
@@ -1332,6 +1338,9 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-product-f16", "gemma4_product_f16"),
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
+    ("gemma4-rotary", "gemma4_rotary"),
+    ("gemma4-gather", "gemma4_gather"),
+    ("gemma4-scale-add", "gemma4_scale_add"),
     ("w4a8-quantize", "w4a8_quantize"),
     ("w4a8-gate-up", "w4a8_gate_up"),
     ("w4a8-down", "w4a8_down"),
@@ -2766,6 +2775,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::GELU_THREADS),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_GELU_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::ELEMENT_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_ELEMENT_THREADS",
         },
         // **The FP8 W8A8 programs' geometry** (TF-P02-139): what the backend's `kernels::fp8_channel`
         // declares its dispatches and group segments by.

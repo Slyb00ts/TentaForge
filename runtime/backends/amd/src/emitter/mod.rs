@@ -121,6 +121,7 @@ mod fp8_probe;
 mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
+mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_norm;
 mod gemma4_product_f16;
@@ -128,6 +129,8 @@ mod gemma4_product_q4_0;
 mod gemma4_product_q6_k;
 pub(crate) mod gemma4_program;
 mod gemma4_quantize;
+mod gemma4_rotary;
+mod gemma4_scale_add;
 mod graph_add;
 mod graph_batchnorm;
 mod graph_chain;
@@ -672,6 +675,9 @@ pub enum Instruction {
     Gemma4ProductF16Program,
     Gemma4NormProgram,
     Gemma4GeluGateProgram,
+    Gemma4RotaryProgram,
+    Gemma4GatherProgram,
+    Gemma4ScaleAddProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7408,6 +7414,18 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_gelu_gate::program());
                 return Ok(());
             }
+            Instruction::Gemma4RotaryProgram => {
+                output.extend_from_slice(&gemma4_rotary::program());
+                return Ok(());
+            }
+            Instruction::Gemma4GatherProgram => {
+                output.extend_from_slice(&gemma4_gather::program());
+                return Ok(());
+            }
+            Instruction::Gemma4ScaleAddProgram => {
+                output.extend_from_slice(&gemma4_scale_add::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -8833,6 +8851,21 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
     }
 
+    /// **Gemma 4: the rotary from the host's angle tables, in place.**
+    pub fn emit_gemma4_rotary(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Rotary)
+    }
+
+    /// **Gemma 4: the `Q6_K` table rows gathered by token, scaled.**
+    pub fn emit_gemma4_gather(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Gather)
+    }
+
+    /// **Gemma 4: the scaled sum `(x + y) · s` or `x · s`.**
+    pub fn emit_gemma4_scale_add(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ScaleAdd)
+    }
+
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
     }
@@ -10153,6 +10186,18 @@ fn gemma4_norm_program() -> [Instruction; 1] {
 
 fn gemma4_gelu_gate_program() -> [Instruction; 1] {
     [Instruction::Gemma4GeluGateProgram]
+}
+
+fn gemma4_rotary_program() -> [Instruction; 1] {
+    [Instruction::Gemma4RotaryProgram]
+}
+
+fn gemma4_gather_program() -> [Instruction; 1] {
+    [Instruction::Gemma4GatherProgram]
+}
+
+fn gemma4_scale_add_program() -> [Instruction; 1] {
+    [Instruction::Gemma4ScaleAddProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

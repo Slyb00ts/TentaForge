@@ -23,6 +23,8 @@ tenta-cache = { path = "../cache", default-features = false }
 tenta-execution-artifact = { path = "../execution-artifact" }
 # The registry's encoding codes a plane's kind is read from (already a dependency of the codec).
 tenta-core-types = { path = "../core-types" }
+# The rotary's cosine and sine (`tenta-cos`, `tenta-sin` v1), a leaf with no dependency.
+tenta-numerics = { path = "../numerics" }
 
 [dev-dependencies]
 # Control C2 of TF-P02-080 S3: the schema digest constants equal the IR's schema table.

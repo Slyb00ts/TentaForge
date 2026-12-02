@@ -1,13 +1,13 @@
 // =============================================================================
 // File: gemma4_device_tests.rs
-// Description: Gemma 4's programs on the card (ADR-0016 amendment of 2026-12-02, slice 5): the Q8 activation quantizer and the Q4_0, Q6_K and exact F16 products over the E2B file's own matrices, each held to the CPU oracle's bits (tenta_backend_cpu::gemma4_oracle), a token alone and among others; the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch. Opens /dev/kfd on card 1 and is ignored by the gate.
+// Description: Gemma 4's programs on the card (ADR-0016 amendment of 2026-12-02, slice 5): the Q8 activation quantizer and the Q4_0, Q6_K and exact F16 products over the E2B file's own matrices, each held to the CPU oracle's bits (tenta_backend_cpu::gemma4_oracle), a token alone and among others; the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance. Opens /dev/kfd on card 1 and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, GeluArguments, Gemma4Kernel, NormArguments, PlaneEncoding, ProductArguments,
-    QuantizeArguments,
+    ActivationBlock, GatherArguments, GeluArguments, Gemma4Kernel, NormArguments, PlaneEncoding,
+    ProductArguments, QuantizeArguments, RotaryArguments, ScaleAddArguments,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -629,4 +629,505 @@ fn the_gelu_gate_answers_the_oracle_within_its_tolerance() {
     );
     assert!(worst <= TOLERANCE, "{worst:e}");
     assert_eq!(differing, 0);
+}
+
+/// Runs one program over `workgroups` and waits for it.
+fn run(
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    kernel: Gemma4Kernel,
+    workgroups: u32,
+    args: &[u8],
+) {
+    runner.push(kernel, workgroups, args).expect("pushed");
+    runner.flush().expect("ran");
+}
+
+/// The rotary of `rows` rows of `heads` heads of `2 · half` values on the card, turned by `angles`.
+fn rotary_on_card(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    values: &[f32],
+    angles: &[f32],
+    heads: usize,
+    half: usize,
+) -> Vec<f32> {
+    let rows = values.len() / (heads * 2 * half);
+    let data = buffer(context, &floats(values));
+    let table = buffer(context, &floats(angles));
+    let args = RotaryArguments::new(
+        data.va(),
+        table.va(),
+        rows as u64,
+        heads as u64,
+        half as u64,
+    )
+    .expect("the arguments");
+    run(
+        runner,
+        Gemma4Kernel::Rotary,
+        args.workgroups(),
+        &args.kernarg(),
+    );
+    data.read_f32(0, values.len()).expect("read")
+}
+
+/// **The rotary answers the CPU oracle's bits from the host's angle tables**, alone and in a batch: a sliding layer's
+/// eight query heads of 256 (every pair turning at base 10^4) and its one key head, and a full layer's eight query
+/// heads of 512 at base 10^6 with the file's `rope_freqs` factors, at positions from 0 to past 100,000.
+///
+/// **Mutation caught.** `b' = b·c − a·s` moves half of every head.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
+    use tenta_schedule::rotary::{divided_frequencies, half_frequencies, rotary_angles};
+    let file = File::open();
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let factors: Vec<f32> = file
+        .tensor("rope_freqs.weight")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect();
+    let positions = [0_usize, 1, 2, 7, 511, 512, 4_095, 32_768, 100_003];
+    for (name, frequencies, heads) in [
+        ("sliding queries", half_frequencies(256, 10_000.0), 8),
+        ("sliding key", half_frequencies(256, 10_000.0), 1),
+        (
+            "full queries",
+            divided_frequencies(512, 1_000_000.0, &factors),
+            8,
+        ),
+    ] {
+        let half = frequencies.len();
+        let width = heads * 2 * half;
+        let values = activations(positions.len(), width, width as u64);
+        let mut angles = vec![0.0_f32; positions.len() * 2 * half];
+        for (position, row) in positions.iter().zip(angles.chunks_exact_mut(2 * half)) {
+            rotary_angles(&frequencies, *position, row);
+        }
+        let mut want = values.clone();
+        for (row, angles) in want
+            .chunks_exact_mut(width)
+            .zip(angles.chunks_exact(2 * half))
+        {
+            gemma4_oracle::rotate_halves(row, angles);
+        }
+        let batch = rotary_on_card(&context, &mut runner, &values, &angles, heads, half);
+        let mut alone_against_batch = 0;
+        for row in 0..positions.len() {
+            let alone = rotary_on_card(
+                &context,
+                &mut runner,
+                &values[row * width..(row + 1) * width],
+                &angles[row * 2 * half..(row + 1) * 2 * half],
+                heads,
+                half,
+            );
+            alone_against_batch += alone
+                .iter()
+                .zip(&batch[row * width..(row + 1) * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        let differing = batch
+            .iter()
+            .zip(&want)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        println!(
+            "gemma4_rotary {name} heads={heads} half={half} rows={} differing={differing} \
+             alone_against_batch={alone_against_batch}",
+            positions.len()
+        );
+        assert_eq!((differing, alone_against_batch), (0, 0), "{name}");
+    }
+}
+
+/// The rows of a `Q6_K` table on the card gathered by `tokens`, each value times `scale`.
+fn gather_on_card(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    table: &MemoryBuffer,
+    rows: usize,
+    columns: usize,
+    tokens: &[u32],
+    scale: f32,
+) -> Vec<f32> {
+    gather_read_from(context, runner, table, rows, columns, tokens, tokens, scale)
+}
+
+/// The gather over the tokens the host holds (`held`, which its arguments admit) with `on_card` written to the card in
+/// their place: the program's own bound, past the host's.
+#[allow(clippy::too_many_arguments)]
+fn gather_read_from(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    table: &MemoryBuffer,
+    rows: usize,
+    columns: usize,
+    held: &[u32],
+    on_card: &[u32],
+    scale: f32,
+) -> Vec<f32> {
+    let tokens = held;
+    let ids: Vec<u8> = on_card
+        .iter()
+        .flat_map(|token| token.to_le_bytes())
+        .collect();
+    let ids = buffer(context, &ids);
+    let out = buffer(context, &floats(&vec![f32::NAN; tokens.len() * columns]));
+    let args = GatherArguments::new(
+        out.va(),
+        table.va(),
+        ids.va(),
+        tokens,
+        rows as u64,
+        columns as u64,
+        scale,
+    )
+    .expect("the arguments");
+    run(
+        runner,
+        Gemma4Kernel::Gather,
+        args.workgroups(),
+        &args.kernarg(),
+    );
+    out.read_f32(0, tokens.len() * columns).expect("read")
+}
+
+/// The E2B file's figures the per-layer input reads.
+const HIDDEN: usize = 1536;
+const PER_LAYER: usize = 256;
+const LAYERS: usize = 35;
+const VOCABULARY: usize = 262_144;
+
+/// Tokens from both ends of the vocabulary, one repeated.
+const TOKENS: [u32; 7] = [0, 2, 105, 106, 2, 151_000, 262_143];
+
+/// **The gather answers the CPU oracle's bits**: the word table's rows of 1,536 times the embedding scale (39.25) and
+/// the per-layer token table's rows of 8,960 times `√256`, tokens from both ends of the vocabulary, alone and in a
+/// batch.
+///
+/// **Mutation caught.** A code less 31 in place of 32 moves every value of every row.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_gather_answers_the_cpu_bits_alone_and_in_a_batch() {
+    let file = File::open();
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (name, columns, scale) in [
+        ("token_embd.weight", HIDDEN, 39.25_f32),
+        ("per_layer_token_embd.weight", LAYERS * PER_LAYER, 16.0),
+    ] {
+        let bytes = file.tensor(name);
+        let table = buffer(&context, bytes);
+        let want = gemma4_oracle::gathered_rows(bytes, VOCABULARY, columns, &TOKENS, scale)
+            .expect("the oracle");
+        let batch = gather_on_card(
+            &context,
+            &mut runner,
+            &table,
+            VOCABULARY,
+            columns,
+            &TOKENS,
+            scale,
+        );
+        let mut alone_against_batch = 0;
+        for (row, token) in TOKENS.iter().enumerate() {
+            let alone = gather_on_card(
+                &context,
+                &mut runner,
+                &table,
+                VOCABULARY,
+                columns,
+                &[*token],
+                scale,
+            );
+            alone_against_batch += alone
+                .iter()
+                .zip(&batch[row * columns..(row + 1) * columns])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        let differing = batch
+            .iter()
+            .zip(&want)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        println!(
+            "gemma4_gather {name} columns={columns} tokens={} differing={differing} \
+             alone_against_batch={alone_against_batch}",
+            TOKENS.len()
+        );
+        assert!(want.iter().all(|value| value.is_finite()), "{name}");
+        assert_eq!((differing, alone_against_batch), (0, 0), "{name}");
+    }
+}
+
+/// **The per-layer inputs composed of the programs answer the oracle's within 2^-18 of a row's largest value**, alone
+/// equal to batch: the `F16` projection, its `hidden^−½` by the scaled sum, the norm of each layer's 256 values, the
+/// token table gathered times `√256`, and `(normed + table) · 2^−½` by the scaled sum. Only the norm departs from the
+/// CPU's bits (its reduction order is the card's).
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
+    const TOLERANCE: f64 = 1.0 / (1 << 18) as f64;
+    use tenta_schedule::rotary::PerLayerScales;
+    let file = File::open();
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let width = LAYERS * PER_LAYER;
+    let projection_bytes = file.tensor("per_layer_model_proj.weight");
+    let table_bytes = file.tensor("per_layer_token_embd.weight");
+    let norm: Vec<f32> = file
+        .tensor("per_layer_proj_norm.weight")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect();
+    let epsilon = 1e-6_f32;
+    let projection = buffer(&context, projection_bytes);
+    let table = buffer(&context, table_bytes);
+    let norm_on_card = buffer(&context, &floats(&norm));
+    let scales = PerLayerScales::of(HIDDEN, PER_LAYER);
+    let state = activations(TOKENS.len(), HIDDEN, 1536);
+    let want = gemma4_oracle::per_layer_inputs(
+        projection_bytes,
+        table_bytes,
+        VOCABULARY,
+        &norm,
+        epsilon,
+        HIDDEN,
+        PER_LAYER,
+        LAYERS,
+        &state,
+        &TOKENS,
+    )
+    .expect("the oracle");
+    let on_card = |rows: &[f32], tokens: &[u32], runner: &mut WhisperRunner<Gemma4Kernel>| {
+        let count = tokens.len();
+        let projected = product(
+            &context,
+            runner,
+            PlaneEncoding::F16,
+            &projection,
+            rows,
+            count,
+            width,
+            HIDDEN,
+            width,
+        );
+        let projected = buffer(&context, &floats(&projected));
+        let scaled = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let args = ScaleAddArguments::new(
+            scaled.va(),
+            projected.va(),
+            None,
+            (count * width) as u64,
+            scales.projection,
+        )
+        .expect("the arguments");
+        run(
+            runner,
+            Gemma4Kernel::ScaleAdd,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        let normed = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let args = NormArguments::new(
+            normed.va(),
+            scaled.va(),
+            Some(norm_on_card.va()),
+            (count * LAYERS) as u64,
+            PER_LAYER as u64,
+            epsilon,
+        )
+        .expect("the arguments");
+        run(
+            runner,
+            Gemma4Kernel::Norm,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        let gathered = gather_on_card(
+            &context,
+            runner,
+            &table,
+            VOCABULARY,
+            width,
+            tokens,
+            scales.table,
+        );
+        let gathered = buffer(&context, &floats(&gathered));
+        let out = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let args = ScaleAddArguments::new(
+            out.va(),
+            normed.va(),
+            Some(gathered.va()),
+            (count * width) as u64,
+            scales.sum,
+        )
+        .expect("the arguments");
+        run(
+            runner,
+            Gemma4Kernel::ScaleAdd,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        out.read_f32(0, count * width).expect("read")
+    };
+    let batch = on_card(&state, &TOKENS, &mut runner);
+    let mut worst = 0.0_f64;
+    for (got, want) in batch.chunks_exact(width).zip(want.chunks_exact(width)) {
+        worst = worst.max(relative(got, want));
+    }
+    let mut alone_against_batch = 0;
+    for (row, token) in TOKENS.iter().enumerate() {
+        let alone = on_card(
+            &state[row * HIDDEN..(row + 1) * HIDDEN],
+            &[*token],
+            &mut runner,
+        );
+        alone_against_batch += alone
+            .iter()
+            .zip(&batch[row * width..(row + 1) * width])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+    }
+    println!(
+        "gemma4_per_layer_inputs tokens={} width={width} worst_relative={worst:.3e} \
+         alone_against_batch={alone_against_batch}",
+        TOKENS.len()
+    );
+    assert!(want.iter().all(|value| value.is_finite()));
+    assert!(worst <= TOLERANCE, "worst {worst:e}");
+    assert_eq!(alone_against_batch, 0);
+}
+
+/// **A token past the table is refused before any dispatch, and the program bounds it again**: the arguments refuse a
+/// token at the vocabulary; a token past it written to the card in place of an admitted one reads nothing and answers a
+/// NaN row, while the row beside it keeps the oracle's bits.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_token_past_the_table_is_refused_and_bounded() {
+    let file = File::open();
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let bytes = file.tensor("token_embd.weight");
+    let table = buffer(&context, bytes);
+    let vocabulary = VOCABULARY as u32;
+    assert!(
+        GatherArguments::new(
+            0,
+            table.va(),
+            0,
+            &[vocabulary],
+            VOCABULARY as u64,
+            HIDDEN as u64,
+            1.0
+        )
+        .is_err()
+    );
+    let got = gather_read_from(
+        &context,
+        &mut runner,
+        &table,
+        VOCABULARY,
+        HIDDEN,
+        &[105, 0],
+        &[105, vocabulary + 3],
+        39.25,
+    );
+    let want =
+        gemma4_oracle::gathered_rows(bytes, VOCABULARY, HIDDEN, &[105], 39.25).expect("the oracle");
+    let differing = got[..HIDDEN]
+        .iter()
+        .zip(&want)
+        .filter(|(got, want)| got.to_bits() != want.to_bits())
+        .count();
+    let not_nan = got[HIDDEN..].iter().filter(|value| !value.is_nan()).count();
+    println!("gemma4_gather_bound differing={differing} past_the_table_not_nan={not_nan}");
+    assert_eq!((differing, not_nan), (0, 0));
+}
+
+/// The scaled sum of `x` and `y` (or of `x` alone) on the card.
+fn scale_add_on_card(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    x: &[f32],
+    y: Option<&[f32]>,
+    scale: f32,
+) -> Vec<f32> {
+    let xb = buffer(context, &floats(x));
+    let yb = y.map(|y| buffer(context, &floats(y)));
+    let out = buffer(context, &floats(&vec![f32::NAN; x.len()]));
+    let args = ScaleAddArguments::new(
+        out.va(),
+        xb.va(),
+        yb.as_ref().map(MemoryBuffer::va),
+        x.len() as u64,
+        scale,
+    )
+    .expect("the arguments");
+    run(
+        runner,
+        Gemma4Kernel::ScaleAdd,
+        args.workgroups(),
+        &args.kernarg(),
+    );
+    out.read_f32(0, x.len()).expect("read")
+}
+
+/// **The scaled sum answers the CPU oracle's bits**, `(x + y) · s` and `x · s`, at the engine's two scales
+/// (`hidden^−½` and `2^−½`), over values with zeros of both signs, subnormals and outliers, alone and in a batch.
+///
+/// **Mutation caught.** `x·s + y·s` in place of `(x + y)·s` moves many of the sums.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_scaled_sum_answers_the_cpu_bits_alone_and_in_a_batch() {
+    use tenta_schedule::rotary::PerLayerScales;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, width) = (5_usize, 8960_usize);
+    let mut x = activations(rows, width, 17);
+    let y = activations(rows, width, 29);
+    x[3] = -0.0;
+    x[4] = 0.0;
+    let scales = PerLayerScales::of(HIDDEN, PER_LAYER);
+    for (name, addend, scale) in [
+        ("x * hidden^-1/2", None, scales.projection),
+        ("(x + y) * 2^-1/2", Some(&y[..]), scales.sum),
+    ] {
+        let want = gemma4_oracle::scaled_sum(&x, addend, scale).expect("the oracle");
+        let batch = scale_add_on_card(&context, &mut runner, &x, addend, scale);
+        let mut alone_against_batch = 0;
+        for row in 0..rows {
+            let span = row * width..(row + 1) * width;
+            let alone = scale_add_on_card(
+                &context,
+                &mut runner,
+                &x[span.clone()],
+                addend.map(|y| &y[span.clone()]),
+                scale,
+            );
+            alone_against_batch += alone
+                .iter()
+                .zip(&batch[span])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        let differing = batch
+            .iter()
+            .zip(&want)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        println!(
+            "gemma4_scale_add {name} values={} differing={differing} alone_against_batch={alone_against_batch}",
+            x.len()
+        );
+        assert_eq!((differing, alone_against_batch), (0, 0), "{name}");
+    }
 }

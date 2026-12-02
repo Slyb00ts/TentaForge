@@ -42,6 +42,11 @@ pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2048;
 /// The GELU gate's argument block and workgroup.
 const GELU_KERNARG_BYTES: u16 = 32;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
+/// The rotary's, the gather's and the scaled sum's workgroup, and their argument blocks.
+pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
+const ROTARY_ARGUMENT_BYTES: u16 = 32;
+const GATHER_KERNARG_BYTES: u16 = 40;
+const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 
 /// **Gemma 4's programs.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -52,16 +57,22 @@ pub(crate) enum Gemma4Kernel {
     ProductF16,
     Norm,
     GeluGate,
+    Rotary,
+    Gather,
+    ScaleAdd,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Quantize,
         Self::ProductQ4_0,
         Self::ProductQ6K,
         Self::ProductF16,
         Self::Norm,
         Self::GeluGate,
+        Self::Rotary,
+        Self::Gather,
+        Self::ScaleAdd,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -76,6 +87,7 @@ impl Gemma4Kernel {
             }
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
+            Self::Rotary | Self::Gather | Self::ScaleAdd => GEMMA4_ELEMENT_THREADS as u16,
         }
     }
 
@@ -85,6 +97,9 @@ impl Gemma4Kernel {
             Self::ProductQ4_0 | Self::ProductQ6K | Self::ProductF16 => PRODUCT_KERNARG_BYTES,
             Self::Norm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
+            Self::Rotary => ROTARY_ARGUMENT_BYTES,
+            Self::Gather => GATHER_KERNARG_BYTES,
+            Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
         }
     }
 
@@ -105,6 +120,9 @@ impl Gemma4Kernel {
             Self::ProductF16 => b"tf.gemma4.f16",
             Self::Norm => b"tf.gemma4.norm",
             Self::GeluGate => b"tf.gemma4.gelu",
+            Self::Rotary => b"tf.gemma4.rotary",
+            Self::Gather => b"tf.gemma4.gather",
+            Self::ScaleAdd => b"tf.gemma4.scale_add",
         };
         let mut bytes = [0_u8; 24];
         bytes[..name.len()].copy_from_slice(name);
@@ -125,6 +143,9 @@ impl Gemma4Kernel {
             Self::ProductF16 => emitter.emit_gemma4_product_f16(),
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
+            Self::Rotary => emitter.emit_gemma4_rotary(),
+            Self::Gather => emitter.emit_gemma4_gather(),
+            Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
         }
     }
 }
@@ -519,6 +540,182 @@ impl GeluArguments {
     }
 }
 
+/// **One rotary's arguments**: `rows` rows of `heads` heads of `2 · half` values turned in place by the rows' angle
+/// tables (a row's `half` cosines, then its `half` sines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RotaryArguments {
+    rows: u64,
+    angles: u64,
+    pairs: u32,
+    heads_half_shift: u32,
+    half_shift: u32,
+}
+
+impl RotaryArguments {
+    /// # Errors
+    /// No row, head or pair, a head count or a half width that is not a power of two, or extents past 32-bit offsets.
+    pub(crate) fn new(
+        rows: u64,
+        angles: u64,
+        count: u64,
+        heads: u64,
+        half: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if count == 0 || !heads.is_power_of_two() || !half.is_power_of_two() {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 rotary of no row, or of heads or a half width that is not a power of two",
+            ));
+        }
+        below_offsets(
+            count * heads * half * 2 * 4,
+            "a Gemma 4 rotary's rows past 32-bit offsets",
+        )?;
+        Ok(Self {
+            rows,
+            angles,
+            pairs: size(count * heads * half)?,
+            heads_half_shift: (heads * half).trailing_zeros(),
+            half_shift: half.trailing_zeros(),
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(ROTARY_ARGUMENT_BYTES)];
+        put_u64(&mut block, 0x00, self.rows);
+        put_u64(&mut block, 0x08, self.angles);
+        put_u32(&mut block, 0x10, self.pairs);
+        put_u32(&mut block, 0x14, self.heads_half_shift);
+        put_u32(&mut block, 0x18, self.half_shift);
+        block
+    }
+
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.pairs.div_ceil(GEMMA4_ELEMENT_THREADS as u32)
+    }
+}
+
+/// **One gather's arguments**: the rows of a `Q6_K` table of `table_rows` rows of `columns` values named by the tokens,
+/// each value times `scale`, into one binary32 row a token. The tokens the card reads at `tokens` are the host's
+/// `held`, every one of them below `table_rows`; the program bounds them again and writes a NaN row for a token past
+/// the table, reading nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GatherArguments {
+    out: u64,
+    table: u64,
+    tokens: u64,
+    scale_bits: u32,
+    steps: u32,
+    count: u32,
+    table_rows: u32,
+}
+
+impl GatherArguments {
+    /// # Errors
+    /// No token, a token at or past the table's rows, a width that is not whole 256-value steps, or a table or rows
+    /// past 32-bit offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        out: u64,
+        table: u64,
+        tokens: u64,
+        held: &[u32],
+        table_rows: u64,
+        columns: u64,
+        scale: f32,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        let count = held.len() as u64;
+        if count == 0 || columns == 0 || !columns.is_multiple_of(256) {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 gather of no token, or of a row not whole 256-value steps",
+            ));
+        }
+        if held.iter().any(|token| u64::from(*token) >= table_rows) {
+            return Err(Gemma4ArgumentError("a Gemma 4 token past its table"));
+        }
+        below_offsets(
+            table_rows * PlaneEncoding::Q6K.row_bytes(columns),
+            "a Gemma 4 gathered table past 32-bit offsets",
+        )?;
+        below_offsets(
+            count * columns * 4,
+            "a Gemma 4 gather's rows past 32-bit offsets",
+        )?;
+        Ok(Self {
+            out,
+            table,
+            tokens,
+            scale_bits: scale.to_bits(),
+            steps: size(columns / 256)?,
+            count: size(count)?,
+            table_rows: size(table_rows)?,
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(GATHER_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.out);
+        put_u64(&mut block, 0x08, self.table);
+        put_u64(&mut block, 0x10, self.tokens);
+        put_u32(&mut block, 0x18, self.scale_bits);
+        put_u32(&mut block, 0x1c, self.steps);
+        put_u32(&mut block, 0x20, self.table_rows);
+        block
+    }
+
+    pub(crate) const fn workgroups(&self) -> u32 {
+        self.count
+    }
+}
+
+/// **One scaled sum's arguments**: `out[i] = (x[i] + y[i]) · s`, or `x[i] · s` with no `y`, over `count` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScaleAddArguments {
+    out: u64,
+    x: u64,
+    y: Option<u64>,
+    count: u32,
+    scale_bits: u32,
+}
+
+impl ScaleAddArguments {
+    /// # Errors
+    /// No value, or values past 32-bit offsets.
+    pub(crate) fn new(
+        out: u64,
+        x: u64,
+        y: Option<u64>,
+        count: u64,
+        scale: f32,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if count == 0 {
+            return Err(Gemma4ArgumentError("a Gemma 4 scaled sum of no value"));
+        }
+        below_offsets(count * 4, "a Gemma 4 scaled sum past 32-bit offsets")?;
+        Ok(Self {
+            out,
+            x,
+            y,
+            count: size(count)?,
+            scale_bits: scale.to_bits(),
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(SCALE_ADD_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.out);
+        put_u64(&mut block, 0x08, self.x);
+        put_u64(&mut block, 0x10, self.y.unwrap_or(0));
+        put_u32(&mut block, 0x18, self.count);
+        put_u32(&mut block, 0x1c, self.scale_bits);
+        put_u32(&mut block, 0x20, u32::from(self.y.is_some()));
+        block
+    }
+
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.count.div_ceil(GEMMA4_ELEMENT_THREADS as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +743,14 @@ mod tests {
         assert!(batch.with_stride(100).is_err());
         assert!(ProductArguments::new(PlaneEncoding::Q6K, 1, 2, 3, 4, 5, 8, 1000, 1).is_err());
         assert!(ProductArguments::new(PlaneEncoding::F16, 1, 2, 3, 4, 5, 0, 256, 1).is_err());
+        // a token at or past the table's rows is refused before any dispatch
+        assert!(GatherArguments::new(1, 2, 3, &[0, 9], 10, 256, 1.0).is_ok());
+        assert!(GatherArguments::new(1, 2, 3, &[0, 10], 10, 256, 1.0).is_err());
+        assert!(GatherArguments::new(1, 2, 3, &[], 10, 256, 1.0).is_err());
+        let block = GatherArguments::new(1, 2, 3, &[4], 10, 512, 2.0)
+            .expect("the arguments")
+            .kernarg();
+        assert_eq!((word(&block, 0x1c), word(&block, 0x20)), (2, 10));
         // a lane's row offset is a 24-bit product
         assert!(
             ProductArguments::new(PlaneEncoding::Q4_0, 1, 2, 3, 4, 5, 1 << 24, 256, 1).is_err()

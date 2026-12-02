@@ -245,6 +245,10 @@ reach is argued and not the crate.
     dispatches on and the shared worker pool a rank's miss workers split an expert over (TF-P02-138
     F3d); the same crate `tenta-backend-cpu` and `tenta-serving` reach. Vocabulary and threads, no
     step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-amd -> tenta-numerics = the project's cosine and sine (`tenta-cos`,
+    `tenta-sin` v1) the host's rotary angle tables are computed with; `tenta-serving`
+    reaches it through `tenta-schedule::rotary`, the one definition of a rotary's angles every engine
+    reads (ADR-0016 amendment of 2026-12-02, slice 5). Pure functions, no step of `ARCH-REQUEST-FLOW`.
     conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at `FrozenModelProfile` for the length and SHA-256 of every
     served file and does not copy them. Every crate reaches it and it holds no step of the request flow (TF-P02-137).
     conduit tenta-fetch -> tenta-core-types = the same vocabulary, reached through `tenta-catalog` (TF-P02-137); the downloader names none of it.
@@ -400,6 +404,9 @@ reach is argued and not the crate.
     Metal engine shares with the AMD engine (TF-P02-077, B1/B2) and the shared graph rules of
     TF-P02-080 decision S6-6; reached by `tenta-serving` on the `tenta-backend-amd` line's
     argument. Pure rules; no step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-apple-gpu -> tenta-numerics = the project's cosine and sine the host's
+    rotary angle tables are computed with, reached through `tenta-schedule::rotary` as on the
+    `tenta-backend-amd` line. Pure functions; no step of `ARCH-REQUEST-FLOW`.
     conduit tenta-backend-apple-gpu -> tenta-placement-host = the shared three-tier decision
     (`StreamingAsk`, `weight_tiers`) and `SPILL_PAGE`, which the Metal backend's group 19 makes a
     load's disk tier with (TF-P02-077 Q9, ADR-0040 amendment of 2026-10-06), and through

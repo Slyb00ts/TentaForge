@@ -27,7 +27,7 @@
 //! `θ_s^(−2i/width)`; a full head at `θ_f^(−2i/width) / rope_freqs[i]`, whose factors leave 64 of E2B's 256 pairs turning
 //! and the rest at an angle of about `10^−30` (llama.cpp's reading of the same file). An angle is the position times the
 //! frequency in `f64`, its cosine and sine `tenta-cos` and `tenta-sin` v1, each rounded once
-//! ([`crate::hybrid_step::rotary_angles`]).
+//! ([`tenta_schedule::rotary`], the angles every engine reads).
 //!
 //! **Products.** Every matrix is read in its file encoding: `Q4_0` and `Q6_K` by the integer product (each row's
 //! activations quantised to `Q8` blocks, 32 values for `Q4_0`, 256 for `Q6_K`; [`crate::encoder_int`]), the `F16`
@@ -43,7 +43,7 @@ use super::{DenseProgram, DenseRun, PlaneRef, Segment, over_rows};
 use crate::dense_kernels::{Quant, dequantize_row, f16_bits, product, read_out, rms_norm, shared};
 use crate::encoder_int::{Activations, Compute, IntFormat, Job, PlaneGeometry, product_group};
 use crate::encoder_kernels::LeaseCapped as _;
-use crate::hybrid_step::{Attend, half_frequencies, rotary_angles};
+use crate::hybrid_step::Attend;
 use crate::kv_arena::{KvRecord, KvRun, KvView, Reading, Side, Writing};
 use std::io;
 use std::ops::Range;
@@ -54,6 +54,9 @@ use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
+use tenta_schedule::rotary::{
+    PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
+};
 use tenta_schedule::shared_kv::{RowsRead, first_visible, rows_read, skip_from, visible_positions};
 
 fn invalid(reason: impl Into<String>) -> io::Error {
@@ -275,9 +278,98 @@ pub(crate) fn gelu_tanh(value: f32) -> f32 {
         as f32
 }
 
+/// **What the per-layer input reads**: the `F16` projection (`layers · per_layer` rows of `hidden`), the `Q6_K` token
+/// table's row of a token, the projection's norm and the model's figures.
+pub(crate) struct PerLayerInput<'a> {
+    pub(crate) projection: &'a [u8],
+    pub(crate) table: &'a dyn Fn(u32) -> io::Result<&'a [u8]>,
+    pub(crate) norm: &'a [f32],
+    pub(crate) epsilon: f32,
+    pub(crate) hidden: usize,
+    pub(crate) per_layer: usize,
+    pub(crate) layers: usize,
+}
+
+/// **The per-layer inputs of `tokens`' rows** of `state` (rows of `hidden`): every layer's `per_layer` values a row,
+/// `P = (rms(W·h·hidden^−½)·w + T[tok]·√per_layer)·2^−½` (the amendment's context; the constants
+/// [`PerLayerScales`]), the table's rows dequantised and scaled as [`gathered_row`] does.
+pub(crate) fn per_layer_inputs(
+    isa: Isa,
+    input: PerLayerInput<'_>,
+    state: &[f32],
+    tokens: &[u32],
+) -> io::Result<Vec<f32>> {
+    let count = tokens.len();
+    let per_layer = input.per_layer;
+    let width = input.layers * per_layer;
+    let cells = shared(count * width);
+    product(
+        isa,
+        Quant::F16,
+        input.projection,
+        width,
+        input.hidden,
+        state,
+        count,
+        &cells,
+    );
+    let mut projected = vec![0.0_f32; count * width];
+    read_out(&cells, &mut projected);
+    let PerLayerScales {
+        projection: scale,
+        table: token_scale,
+        sum: half,
+    } = PerLayerScales::of(input.hidden, per_layer);
+    let mut tables = vec![0.0_f32; count * width];
+    for (row, token) in tokens.iter().enumerate() {
+        gathered_row(
+            (input.table)(*token)?,
+            token_scale,
+            &mut tables[row * width..(row + 1) * width],
+        );
+    }
+    let mut out = vec![0.0_f32; count * width];
+    each_row(&mut out, width, &|row, to| {
+        let mut scaled = vec![0.0_f32; per_layer];
+        let mut normed = vec![0.0_f32; per_layer];
+        for layer in 0..input.layers {
+            let at = row * width + layer * per_layer;
+            for (to, from) in scaled.iter_mut().zip(&projected[at..at + per_layer]) {
+                *to = scaled_sum(*from, None, scale);
+            }
+            rms_norm(&scaled, input.norm, input.epsilon, &mut normed);
+            for ((to, normed), table) in to[layer * per_layer..(layer + 1) * per_layer]
+                .iter_mut()
+                .zip(&normed)
+                .zip(&tables[at..at + per_layer])
+            {
+                *to = scaled_sum(*normed, Some(*table), half);
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// **The per-layer input's scaled sum**: `(x + y) · s`, or `x · s` with no `y`, each operation rounded once.
+pub(crate) fn scaled_sum(x: f32, y: Option<f32>, scale: f32) -> f32 {
+    match y {
+        Some(y) => (x + y) * scale,
+        None => x * scale,
+    }
+}
+
+/// **A `Q6_K` table's row as `f32`, each value times `scale`**: the word table's row times the embedding scale, the
+/// per-layer table's times `√per_layer`.
+pub(crate) fn gathered_row(row: &[u8], scale: f32, out: &mut [f32]) {
+    dequantize_row(Quant::Q6K, row, out);
+    for value in out.iter_mut() {
+        *value *= scale;
+    }
+}
+
 /// The rotary of every head of `row` (heads of `angles.len()` elements: the cosines then the sines of its pairs), pair
 /// `i` the elements `i` and `i + half`.
-fn rotate_halves(row: &mut [f32], angles: &[f32]) {
+pub(crate) fn rotate_halves(row: &mut [f32], angles: &[f32]) {
     let half = angles.len() / 2;
     let (cosines, sines) = angles.split_at(half);
     for head in row.chunks_exact_mut(2 * half) {
@@ -478,11 +570,7 @@ impl DenseProgram {
         let full_frequencies = match full_head {
             Some(head) => {
                 let factors = sources.vector("rope_freqs.weight", head / 2)?;
-                half_frequencies(head, f32::from_bits(block.full_rope_base_bits))
-                    .into_iter()
-                    .zip(factors)
-                    .map(|(frequency, factor)| frequency / f64::from(factor))
-                    .collect()
+                divided_frequencies(head, f32::from_bits(block.full_rope_base_bits), &factors)
             }
             None => Vec::new(),
         };
@@ -654,8 +742,7 @@ impl Gemma4Body {
         });
     }
 
-    /// The per-layer inputs of the wave's rows: every layer's `per_layer` values a row (decision of the amendment's
-    /// context: `P = (rms(W·h·hidden^−½)·w + T[tok]·√per_layer)·2^−½`).
+    /// The per-layer inputs of the wave's rows ([`per_layer_inputs`]).
     fn per_layer_inputs(
         &self,
         program: &DenseProgram,
@@ -663,53 +750,20 @@ impl Gemma4Body {
         state: &[f32],
         tokens: &[u32],
     ) -> io::Result<Vec<f32>> {
-        let count = tokens.len();
-        let width = self.layers.len() * self.per_layer;
-        let cells = shared(count * width);
-        product(
+        per_layer_inputs(
             program.isa,
-            Quant::F16,
-            self.projection.bytes(weights)?,
-            width,
-            program.hidden,
+            PerLayerInput {
+                projection: self.projection.bytes(weights)?,
+                table: &|token| self.table.row(weights, token as usize),
+                norm: &self.projection_norm,
+                epsilon: self.epsilon,
+                hidden: program.hidden,
+                per_layer: self.per_layer,
+                layers: self.layers.len(),
+            },
             state,
-            count,
-            &cells,
-        );
-        let mut projected = vec![0.0_f32; count * width];
-        read_out(&cells, &mut projected);
-        let scale = (1.0 / (program.hidden as f64).sqrt()) as f32;
-        let token_scale = (self.per_layer as f64).sqrt() as f32;
-        let half = std::f64::consts::FRAC_1_SQRT_2 as f32;
-        let mut tables = vec![0.0_f32; count * width];
-        for (row, token) in tokens.iter().enumerate() {
-            dequantize_row(
-                Quant::Q6K,
-                self.table.row(weights, *token as usize)?,
-                &mut tables[row * width..(row + 1) * width],
-            );
-        }
-        let mut out = vec![0.0_f32; count * width];
-        let per_layer = self.per_layer;
-        each_row(&mut out, width, &|row, to| {
-            let mut scaled = vec![0.0_f32; per_layer];
-            let mut normed = vec![0.0_f32; per_layer];
-            for layer in 0..self.layers.len() {
-                let at = row * width + layer * per_layer;
-                for (to, from) in scaled.iter_mut().zip(&projected[at..at + per_layer]) {
-                    *to = *from * scale;
-                }
-                rms_norm(&scaled, &self.projection_norm, self.epsilon, &mut normed);
-                for ((to, normed), table) in to[layer * per_layer..(layer + 1) * per_layer]
-                    .iter_mut()
-                    .zip(&normed)
-                    .zip(&tables[at..at + per_layer])
-                {
-                    *to = (*normed + *table * token_scale) * half;
-                }
-            }
-        });
-        Ok(out)
+            tokens,
+        )
     }
 
     /// **The attention of `rows`** (each its run's seat and its position) over the keys and values at `place` of the
@@ -847,15 +901,11 @@ impl Gemma4Body {
             .collect();
         let mut state = vec![0.0_f32; count * hidden];
         for (row, token) in tokens.iter().enumerate() {
-            let to = &mut state[row * hidden..(row + 1) * hidden];
-            dequantize_row(
-                Quant::Q6K,
+            gathered_row(
                 self.embedding.row(weights, *token as usize)?,
-                to,
+                self.embedding_scale,
+                &mut state[row * hidden..(row + 1) * hidden],
             );
-            for value in to.iter_mut() {
-                *value *= self.embedding_scale;
-            }
         }
         let width = self.layers.len() * self.per_layer;
         let mut inputs = self.per_layer_inputs(program, weights, &state, &tokens)?;
