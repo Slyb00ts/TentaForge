@@ -121,6 +121,10 @@ pub(crate) const FP_DESTINATIONS: [(u32, &str); 3] = [
     ),
 ];
 
+/// **The dense `qwen3` profile**, whose encoder reads BF16 resident planes (the release kept as released,
+/// `Qwen3Reranker4BBf16`) with the decoders' BF16 products and gather.
+pub(crate) const QWEN3_DENSE_PROFILE: &str = "amd-qwen3-dense";
+
 /// The Whisper profile (ADR-0016 amendment of 2026-10-27): half-precision planes (destination
 /// code 2, read by `ws_gemm_f16`, `ws_conv1d` and `ws_embed`) and F32 constants, run by the
 /// encoder-decoder speech schedule (class 2).
@@ -165,6 +169,8 @@ pub(crate) const FP_PROFILES: [&str; 2] = ["amd-qwen36-nvfp4", "amd-qwen38-mxfp4
 /// a profile of [`FP_PROFILES`] the FP4 and BF16 residents too.
 fn kernel_for_profile(profile: &str, code: u32) -> bool {
     (profile == SPEECH_PROFILE && code == HALF_DESTINATION)
+        || (profile == QWEN3_DENSE_PROFILE
+            && code == tenta_core_types::encoding_code::BF16_RESIDENT)
         || (profile == TOWER_PROFILE && code == tenta_execution_artifact::VISION_PLANE_ENCODING)
         || computes(code)
         || (FP_PROFILES.contains(&profile) && has_kernel_for(code))
@@ -231,7 +237,7 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 12] = [
         "real_model_tests::resident_encoders_run_group_20_and_preserve_refused_seats",
     ),
     (
-        "amd-qwen3-dense",
+        QWEN3_DENSE_PROFILE,
         "real_model_tests::qwen3_encoders_run_group_20_and_preserve_refused_seats",
     ),
     (
@@ -389,7 +395,7 @@ pub(crate) fn capability_row(
         "amd-llama-bidirectional" | "amd-gemma-embedding2"
     );
     let gemma = profile.name == "amd-gemma-embedding2";
-    let qwen3 = profile.name == "amd-qwen3-dense";
+    let qwen3 = profile.name == QWEN3_DENSE_PROFILE;
     let fp4_profile = FP_PROFILES.contains(&profile.name);
     let vision = profile.name == TOWER_PROFILE;
     let speech = profile.name == SPEECH_PROFILE || vision;
@@ -440,7 +446,13 @@ pub(crate) fn capability_row(
         } else if fp4_profile {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
-            computed_registry_bits()
+            // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes
+            // ([`QWEN3_DENSE_PROFILE`])
+            let mut words = computed_registry_bits();
+            let code = tenta_core_types::encoding_code::BF16_RESIDENT
+                - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
+            words[code as usize / 64] |= 1 << (code % 64);
+            words
         } else {
             let mut words = computed_registry_bits();
             let code = tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT
@@ -568,7 +580,10 @@ pub(crate) fn admit_manifest(
             || (encoder.is_some_and(|family| !family.is_qwen3())
                 && !matches!(tensor.encoding, 0 | 3 | 4 | 6 | 7 | 8 | 121))
             || (encoder.is_some_and(|family| family.is_qwen3())
-                && !matches!(tensor.encoding, 0 | 6 | 8 | 121 | 185))
+                && !matches!(
+                    tensor.encoding,
+                    0 | 6 | 8 | 121 | 185 | tenta_core_types::encoding_code::BF16_RESIDENT
+                ))
     }) {
         return Err(AppleRefusal::NotComputed(format!(
             "tensor {} names destination encoding {}, which this Metal profile does not admit",

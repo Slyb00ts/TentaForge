@@ -167,8 +167,12 @@ impl EncoderEngine {
                     | tenta_schedule::plane::Kind::Q6
                     | tenta_schedule::plane::Kind::Q8
                     | tenta_schedule::plane::Kind::Affine(_)
+                    | tenta_schedule::plane::Kind::Bf16
             ) || (!family.is_qwen3()
-                && matches!(plane.kind, tenta_schedule::plane::Kind::Affine(_)))
+                && matches!(
+                    plane.kind,
+                    tenta_schedule::plane::Kind::Affine(_) | tenta_schedule::plane::Kind::Bf16
+                ))
                 || plane.rows != rows
                 || plane.columns != columns
                 || plane.groups != rows / 32

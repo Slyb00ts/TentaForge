@@ -558,11 +558,15 @@ fn closed_encoder_loads_refuse_other_geometry_and_storage_before_arena_admission
         );
         assert_eq!(row.supported_schedule_classes, 1 << 1);
         if name == "amd-qwen3-dense" {
+            // the computed registry codes and the BF16 resident the encoder reads as released (71)
+            let bf16 = tenta_core_types::encoding_code::BF16_RESIDENT
+                - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
             assert_eq!(
                 row.supported_registry_encodings,
-                [1 << 57, 1 << 57, 0, 0, 0, 0, 0, 0]
+                [(1 << 57) | (1 << bf16), 1 << 57, 0, 0, 0, 0, 0, 0]
             );
             assert!(row.advertises(185) && !row.advertises(184));
+            assert!(row.advertises(tenta_core_types::encoding_code::BF16_RESIDENT));
         } else if name == "amd-gemma-embedding2" {
             assert!(row.advertises(121) && !row.advertises(185));
         } else {

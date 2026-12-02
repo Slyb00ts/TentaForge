@@ -125,16 +125,30 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
             }
         }
     } else if (Format >= MPP_FORMAT_BF16) {
-        // 32 elements of a resident BF16, MXFP4 or NVFP4 step, formed by the one decode the
-        // vector products use (`fp_step_weight`). Each is exact in half precision: a BF16 value in
+        // 32 elements of a resident BF16, MXFP4 or NVFP4 step, each the value the one decode the
+        // vector products use (`fp_step_weight`) gives, read here as words. Each is exact in half precision: a BF16 value in
         // half's range, an E2M1 code under an E8M0 scale in 104..=128 (the range the transcoder
         // admits) or under an E4M3 group scale.
         constexpr uint fp = Format >= MPP_FORMAT_BF16 ? Format - MPP_FORMAT_BF16 : 0;
         device const uchar *source =
             weights + block_offset(absolute_row, block, blocks_per_row, FP_STEP_BYTES[fp], shift);
         if (Format == MPP_FORMAT_BF16) {
-            for (uint c = 0; c < 32; ++c) {
-                destination[c] = half(fp_step_weight<fp>(source, offset + c));
+            // **Eight elements a 16-byte run** (`fp_step_weight`'s BF16 layout): elements e0 .. e0 + 7 of a step (e0 a
+            // multiple of 8) are the run at 256 * ((e0 / 8) % 2) + 16 * (e0 / 16), stored in the order 0, 2, 1, 3, 4, 6,
+            // 5, 7, so word w of the run holds two elements, its low half the first. Each element is widened to float
+            // and rounded to half exactly as the scalar walk does, so the stage writes the same halves.
+            #pragma unroll
+            for (uint run = 0; run < 4; ++run) {
+                const uint e0 = offset + 8 * run;
+                const uint4 words = *(device const uint4 *)(source + 256 * ((e0 / 8) % 2) + 16 * (e0 / 16));
+                const uint4 low = words << 16;
+                const uint4 high = words & 0xFFFF0000u;
+                *(threadgroup half4 *)(destination + 8 * run) = half4(
+                    half(as_type<float>(low.x)), half(as_type<float>(low.y)),
+                    half(as_type<float>(high.x)), half(as_type<float>(high.y)));
+                *(threadgroup half4 *)(destination + 8 * run + 4) = half4(
+                    half(as_type<float>(low.z)), half(as_type<float>(low.w)),
+                    half(as_type<float>(high.z)), half(as_type<float>(high.w)));
             }
         } else {
             // The same weights, read as words: a group of 16 elements is two 32-bit code words

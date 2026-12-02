@@ -48,6 +48,10 @@ const LOAD_ENVELOPE: SecurityEnvelope = SecurityEnvelope {
 /// matched by this engine).
 const FROZEN_7B: (u32, [u32; 4]) = (28708, [294, 424, 28717, 296]);
 
+/// **The Qwen3-Reranker 4B kept as released** (`Qwen3Reranker4BBf16`: every matrix and the embedding BF16, the norms
+/// F32), as the converter writes it, under the test models' directory.
+const QWEN3_RERANKER_4B_BF16: &str = "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf";
+
 /// **The Qwen3.5 hybrids' frozen tokens over the synthetic 512-token prompt**, decided by the f64
 /// CPU reference (`tenta_reference::qwen35`, PLAYBOOK-MODEL §7):
 /// `evidence/TF-P02-077/qwen35-cpu-reference-20261007.md`.
@@ -58,24 +62,46 @@ const FROZEN_QWEN35_4B: (u32, [u32; 4]) = (334, [29, 198, 1, 198]);
 #[ignore = "requires the Apple GPU and the canonical Nemotron/Gemma Q8 files"]
 fn resident_encoders_run_group_20_and_preserve_refused_seats() {
     encoder_models(&[
-        ("llama-nemotron-embed-1b-v2-Q8_0.gguf", false),
-        ("llama-nemotron-rerank-1b-v2-Q8_0.gguf", false),
-        ("embeddinggemma-2-Q8_0-canonical.gguf", true),
+        (
+            "tf-encoders-20261008/llama-nemotron-embed-1b-v2-Q8_0.gguf",
+            false,
+        ),
+        (
+            "tf-encoders-20261008/llama-nemotron-rerank-1b-v2-Q8_0.gguf",
+            false,
+        ),
+        (
+            "tf-encoders-20261008/embeddinggemma-2-Q8_0-canonical.gguf",
+            true,
+        ),
     ]);
 }
 
 #[test]
-#[ignore = "requires the Apple GPU and the pinned Qwen3/Jina Q8 and affine files"]
+#[ignore = "requires the Apple GPU and the pinned Qwen3/Jina Q8, affine and BF16 files"]
 fn qwen3_encoders_run_group_20_and_preserve_refused_seats() {
     encoder_models(&[
-        ("jina-v5-small-retrieval-Q8_0.gguf", false),
-        ("jina-v5-small-text-matching-Q8_0.gguf", false),
-        ("jina-reranker-v3-Q8_0.gguf", false),
-        ("jina-reranker-v3-mlx-Q8_0.gguf", false),
-        ("Qwen3-Reranker-0.6B-Q8_0.gguf", false),
-        ("Qwen3-Reranker-4B-Q8_0.gguf", false),
-        ("jina-v5-small-retrieval-mlx-4bit.gguf", false),
-        ("jina-v5-small-retrieval-mlx-8bit.gguf", false),
+        (
+            "tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf",
+            false,
+        ),
+        (
+            "tf-encoders-20261008/jina-v5-small-text-matching-Q8_0.gguf",
+            false,
+        ),
+        ("tf-encoders-20261008/jina-reranker-v3-Q8_0.gguf", false),
+        ("tf-encoders-20261008/jina-reranker-v3-mlx-Q8_0.gguf", false),
+        ("tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf", false),
+        ("tf-encoders-20261008/Qwen3-Reranker-4B-Q8_0.gguf", false),
+        (
+            "tf-encoders-20261008/jina-v5-small-retrieval-mlx-4bit.gguf",
+            false,
+        ),
+        (
+            "tf-encoders-20261008/jina-v5-small-retrieval-mlx-8bit.gguf",
+            false,
+        ),
+        (QWEN3_RERANKER_4B_BF16, false),
     ]);
 }
 
@@ -85,11 +111,7 @@ fn encoder_models(cases: &[(&str, bool)]) {
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     for &(name, gemma) in cases {
         executor::reset();
-        let path = {
-            PathBuf::from(tenta_test_models::path(""))
-                .join("tf-encoders-20261008")
-                .join(name)
-        };
+        let path = PathBuf::from(tenta_test_models::path("")).join(name);
         assert!(path.is_file(), "missing canonical model {}", path.display());
         let mut loaded = Stepping::open_seated(
             &path,
@@ -368,9 +390,18 @@ fn the_qwen3_reranker_answers_its_vocabulary_logits() {
 /// rows over the keys the earlier passes wrote to its seat's cache. A 3,000-token input in one pass, then in passes
 /// of 1,024 and of 64 rows, answers the same bits; a 9,000-token input, past one pass, answers finite logits and the
 /// same bits in passes of 8,192 and of 4,096 rows. Runs on `Qwen3-Reranker-0.6B-Q8_0.gguf` of `tf-encoders-20261008`
-/// of the test models' directory; a missing file is reported SKIPPED.
+/// of the test models' directory; a missing file is reported SKIPPED. The 4B kept as released in BF16 is held to the
+/// same in [`the_bf16_reranker_keeps_its_bits_and_answers_the_q8_reranker`].
 #[test]
 fn a_long_input_answers_the_bits_of_one_pass_in_several() {
+    long_inputs_answer_the_bits_of_one_pass(&[
+        "tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf",
+    ]);
+}
+
+/// The body of [`a_long_input_answers_the_bits_of_one_pass_in_several`] over the files `names` (under the test models'
+/// directory).
+fn long_inputs_answer_the_bits_of_one_pass(names: &[&str]) {
     struct PassRows;
     impl PassRows {
         fn set(rows: usize) {
@@ -384,96 +415,104 @@ fn a_long_input_answers_the_bits_of_one_pass_in_several() {
     }
     let _plugin = executor::plugin_lock();
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
-    executor::reset();
-    let path = PathBuf::from(tenta_test_models::path(""))
-        .join("tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf");
-    if !path.is_file() {
-        eprintln!("SKIPPED: the Qwen3 reranker is not at {}", path.display());
-        return;
-    }
-    let loaded = Stepping::open_seated(
-        &path,
-        Seating::Windowed {
-            seats: 2,
-            pool_positions: 16_384,
-            window: 12_288,
-        },
-    );
-    let seat = loaded.seat(1);
-    let _restore = PassRows;
-    let run = |tokens: &[u32], rows: usize| -> Vec<u32> {
-        PassRows::set(rows);
-        let request = crate::executor::encode_words::MetalEncodeRequest {
-            tokens: tokens.to_vec(),
-            selected: vec![9693, 2152],
-            output: 2,
-        };
-        let mut answer = [vec![13.25_f32; 2]];
-        let mut into: Vec<&mut [f32]> = answer.iter_mut().map(|a| &mut a[..]).collect();
-        assert_eq!(
-            executor::backend().encode(
-                loaded.executable,
-                &seat,
-                std::slice::from_ref(&request),
-                &mut into
-            ),
-            Ok(1)
+    for &name in names {
+        executor::reset();
+        let path = PathBuf::from(tenta_test_models::path("")).join(name);
+        if !path.is_file() {
+            eprintln!("SKIPPED: the Qwen3 reranker is not at {}", path.display());
+            continue;
+        }
+        let loaded = Stepping::open_seated(
+            &path,
+            Seating::Windowed {
+                seats: 2,
+                pool_positions: 16_384,
+                window: 12_288,
+            },
         );
-        PassRows::set(0);
-        answer[0].iter().map(|v| v.to_bits()).collect()
-    };
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % 150_000 + 500) as u32
-    };
-    let medium: Vec<u32> = (0..3_000).map(|_| next()).collect();
-    let one = run(&medium, 0);
-    assert!(one.iter().all(|bits| f32::from_bits(*bits).is_finite()));
-    assert_eq!(
-        run(&medium, 1_024),
-        one,
-        "3,000 tokens in passes of 1,024 rows"
-    );
-    assert_eq!(run(&medium, 64), one, "3,000 tokens in passes of 64 rows");
-    let long: Vec<u32> = (0..9_000).map(|_| next()).collect();
-    let past = run(&long, 0);
-    assert!(past.iter().all(|bits| f32::from_bits(*bits).is_finite()));
-    assert_ne!(past[0], past[1], "the two ids answer differently");
-    assert_eq!(
-        run(&long, 4_096),
-        past,
-        "9,000 tokens in passes of 4,096 rows"
-    );
-    eprintln!("encoder long input: one pass = several passes, bit for bit");
+        let seat = loaded.seat(1);
+        let _restore = PassRows;
+        let run = |tokens: &[u32], rows: usize| -> Vec<u32> {
+            PassRows::set(rows);
+            let request = crate::executor::encode_words::MetalEncodeRequest {
+                tokens: tokens.to_vec(),
+                selected: vec![9693, 2152],
+                output: 2,
+            };
+            let mut answer = [vec![13.25_f32; 2]];
+            let mut into: Vec<&mut [f32]> = answer.iter_mut().map(|a| &mut a[..]).collect();
+            assert_eq!(
+                executor::backend().encode(
+                    loaded.executable,
+                    &seat,
+                    std::slice::from_ref(&request),
+                    &mut into
+                ),
+                Ok(1)
+            );
+            PassRows::set(0);
+            answer[0].iter().map(|v| v.to_bits()).collect()
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 150_000 + 500) as u32
+        };
+        let medium: Vec<u32> = (0..3_000).map(|_| next()).collect();
+        let one = run(&medium, 0);
+        assert!(one.iter().all(|bits| f32::from_bits(*bits).is_finite()));
+        assert_eq!(
+            run(&medium, 1_024),
+            one,
+            "{name}: 3,000 tokens in passes of 1,024 rows"
+        );
+        assert_eq!(
+            run(&medium, 64),
+            one,
+            "{name}: 3,000 tokens in passes of 64 rows"
+        );
+        let long: Vec<u32> = (0..9_000).map(|_| next()).collect();
+        let past = run(&long, 0);
+        assert!(past.iter().all(|bits| f32::from_bits(*bits).is_finite()));
+        assert_ne!(past[0], past[1], "the two ids answer differently");
+        assert_eq!(
+            run(&long, 4_096),
+            past,
+            "{name}: 9,000 tokens in passes of 4,096 rows"
+        );
+        eprintln!("encoder long input {name}: one pass = several passes, bit for bit");
+    }
     executor::reset();
 }
 
 /// **An encoder input answers the same bits alone and in any pack** (the encoders put inputs of
 /// up to 1,023 tokens in one pass): inputs of 60 to 1,000 tokens, each alone, then two, five and
 /// twenty of them in one call, then the twenty reversed; every answer is the bytes the input gives
-/// alone. Runs on the canonical Gemma and Qwen3 Q8 files of `tf-encoders-20261008` of the test models' directory (or the
-/// variable named beside it); a file that is not there is reported SKIPPED, not passed. The same
+/// alone. Runs on the canonical Gemma and Qwen3 Q8 files of `tf-encoders-20261008` of the test models' directory; a file
+/// that is not there is reported SKIPPED, not passed (the 4B kept as released in BF16 is held to the same in
+/// [`the_bf16_reranker_keeps_its_bits_and_answers_the_q8_reranker`]). The same
 /// check over HTTP on the catalogue models is `encoder_pack_identity_apple.py`; the model-free
 /// half is `a_rows_bits_are_the_same_alone_and_in_any_batch`.
 #[test]
 fn an_encoder_input_answers_the_same_alone_and_in_any_pack() {
+    encoder_inputs_answer_the_same_alone_and_in_any_pack(&[
+        "tf-encoders-20261008/embeddinggemma-2-Q8_0-canonical.gguf",
+        "tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf",
+    ]);
+}
+
+/// The body of [`an_encoder_input_answers_the_same_alone_and_in_any_pack`] over the files `names` (under the test models'
+/// directory).
+fn encoder_inputs_answer_the_same_alone_and_in_any_pack(names: &[&str]) {
     use tenta_device::plugin::repr::{EncodeInput, EncodeOutput};
     let _plugin = executor::plugin_lock();
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     let mut checked = 0;
-    for name in [
-        "embeddinggemma-2-Q8_0-canonical.gguf",
-        "jina-v5-small-retrieval-Q8_0.gguf",
-    ] {
+    for &name in names {
         executor::reset();
-        let path = {
-            PathBuf::from(tenta_test_models::path(""))
-                .join("tf-encoders-20261008")
-                .join(name)
-        };
+        let path = PathBuf::from(tenta_test_models::path("")).join(name);
         if !path.is_file() {
             eprintln!("SKIPPED: {name} is not at {}", path.display());
             continue;
@@ -558,6 +597,87 @@ fn an_encoder_input_answers_the_same_alone_and_in_any_pack() {
     executor::reset();
     if checked == 0 {
         eprintln!("SKIPPED: no canonical encoder file on this machine");
+    }
+}
+
+/// **The Qwen3-Reranker 4B kept as released in BF16 keeps the encoder's bits and answers the `Q8_0` file's margins**
+/// (ignored: it loads the 8 GB BF16 file and the 4.3 GB `Q8_0` file). Its long inputs answer the bits of one pass in
+/// several, and its inputs the same bits alone and in any pack (the bodies of the two tests above). Then three inputs
+/// of 17, 600 and 3,000 tokens run on both files: each margin (`yes` less `no`, ids 9693 and 2152) of the BF16 file is
+/// within 0.25 nat of the `Q8_0` file's, the `Q8_0` rounding of the same release being the only difference between them
+/// (over eval set v2's rerank cases the served BF16 file is 0.0868 nat at most from the frozen `Q8_0` reference).
+/// A wrong gather or head of the BF16 embedding answers no such margin. A missing file is reported SKIPPED.
+#[test]
+#[ignore = "requires the Apple GPU and the Qwen3-Reranker 4B BF16 and Q8_0 files"]
+fn the_bf16_reranker_keeps_its_bits_and_answers_the_q8_reranker() {
+    let q8 = "tf-encoders-20261008/Qwen3-Reranker-4B-Q8_0.gguf";
+    let root = PathBuf::from(tenta_test_models::path(""));
+    for name in [QWEN3_RERANKER_4B_BF16, q8] {
+        if !root.join(name).is_file() {
+            eprintln!("SKIPPED: {name} is not under {}", root.display());
+            return;
+        }
+    }
+    long_inputs_answer_the_bits_of_one_pass(&[QWEN3_RERANKER_4B_BF16]);
+    encoder_inputs_answer_the_same_alone_and_in_any_pack(&[QWEN3_RERANKER_4B_BF16]);
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 150_000 + 500) as u32
+    };
+    let inputs: Vec<Vec<u32>> = [17_usize, 600, 3_000]
+        .iter()
+        .map(|&length| (0..length).map(|_| next()).collect())
+        .collect();
+    let margins = |name: &str| -> Vec<f32> {
+        let _plugin = executor::plugin_lock();
+        let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
+        executor::reset();
+        let loaded = Stepping::open_seated(
+            &root.join(name),
+            Seating::Windowed {
+                seats: 2,
+                pool_positions: 4_096,
+                window: 4_096,
+            },
+        );
+        let seat = loaded.seat(1);
+        let answered = inputs
+            .iter()
+            .map(|tokens| {
+                let request = crate::executor::encode_words::MetalEncodeRequest {
+                    tokens: tokens.clone(),
+                    selected: vec![9693, 2152],
+                    output: 2,
+                };
+                let mut answer = [vec![13.25_f32; 2]];
+                let mut into: Vec<&mut [f32]> = answer.iter_mut().map(|a| &mut a[..]).collect();
+                assert_eq!(
+                    executor::backend().encode(
+                        loaded.executable,
+                        &seat,
+                        std::slice::from_ref(&request),
+                        &mut into
+                    ),
+                    Ok(1)
+                );
+                assert!(answer[0].iter().all(|v| v.is_finite()), "{name}: finite");
+                answer[0][0] - answer[0][1]
+            })
+            .collect();
+        executor::reset();
+        answered
+    };
+    let bf16 = margins(QWEN3_RERANKER_4B_BF16);
+    let reference = margins(q8);
+    for (index, (got, want)) in bf16.iter().zip(&reference).enumerate() {
+        eprintln!("input {index}: BF16 margin {got:.6}, Q8_0 margin {want:.6}");
+        assert!(
+            (got - want).abs() <= 0.25,
+            "input {index}: the BF16 margin {got} is not within 0.25 nat of the Q8_0 margin {want}"
+        );
     }
 }
 
@@ -1342,14 +1462,6 @@ impl Stepping {
             Placing::Host { ceiling, .. } => ceiling,
             Placing::Whole | Placing::ShapeSubstitution => None,
         };
-        let mut original = tenta_serving::model::ModelAdmissionBody::prepare();
-        assert!(
-            AdmittedModel::admit(&mut original, model_path),
-            "admitted: {:?}",
-            original.refusal().map(|cause| cause.to_string())
-        );
-        let model = Rc::clone(original.model().expect("the admitted model"));
-        let snapshot = model.snapshot().expect("a snapshot");
         let schema = tenta_plan::BindingSchema::seal(
             tenta_plan::BindingSchemaId::new("decode-v1").expect("an id"),
             tenta_plan::BindingSchemaVersion::new(1),
@@ -1357,7 +1469,24 @@ impl Stepping {
             Vec::new(),
         )
         .expect("a schema");
-        let produced = ManifestProducer::produce(&model, &schema).expect("a manifest");
+        // the server's production for this backend: the encodings its encoders compute as released
+        // (`NativeEncodings::of_backend`), so a BF16 `qwen3` encoder is produced as the server produces it
+        let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
+            tenta_serving::moe_artifact::RoutedEngine::Absent {
+                backend: "apple-gpu",
+            },
+        )
+        .computing(tenta_serving::producer::NativeEncodings::of_backend(
+            tenta_serving::graph::APPLE_GPU_REALIZATION_ID,
+        ));
+        assert!(
+            ManifestProducer::admit_and_produce(&mut original, model_path, &schema),
+            "admitted and produced: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = Rc::clone(original.model().expect("the admitted model"));
+        let snapshot = model.snapshot().expect("a snapshot");
+        let produced = original.produced().expect("a manifest").clone();
         let manifest_bytes = produced.manifest().encode().expect("encoded");
         let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
         let snapshot_repr = snapshot_repr(&snapshot).expect("a snapshot repr");
