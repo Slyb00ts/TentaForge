@@ -1401,16 +1401,21 @@ fn shape_working_set(
 
 /// A load's plan, admitted whole before the backend reads it, and the answer written into the
 /// caller's destination of the plan's length. A required entry this backend does not compute is
-/// `UNSUPPORTED`, with nothing changed.
+/// `UNSUPPORTED`, with nothing changed. The arena the answer carries (ABI 69) is zero: the plan
+/// reaches a resident load alone (a graph load is refused), and a resident load has no graph arena.
 extern "C" fn set_precision_plan(
     load: ModelLoadHandle,
     context: *const ModelLoadContextRepr,
     plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
     answer_to: MutSliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    arena_out: *mut u64,
 ) -> Status {
     word(|| {
         if let Some(status) = drain_gate(GroupFunction::SetPrecisionPlan) {
             return status;
+        }
+        if !ffi::can_write(arena_out) {
+            return Status::INVALID;
         }
         let Some(context) = ffi::read_in(context) else {
             return Status::INVALID;
@@ -1445,7 +1450,11 @@ extern "C" fn set_precision_plan(
                 return Status::INVALID;
             }
             into.copy_from_slice(&answered);
-            Status::OK
+            if ffi::write_out(arena_out, 0) {
+                Status::OK
+            } else {
+                Status::INVALID
+            }
         })
         .unwrap_or(Status::INVALID)
     })

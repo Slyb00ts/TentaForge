@@ -4125,14 +4125,20 @@ extern "C" fn plan_working_set_bytes(
 
 /// **ABI 22 group 24 `set_precision_plan`**: a load's plan, admitted whole before the executor
 /// reads it, and the answer written into the caller's destination of the plan's length. A required
-/// entry this backend does not compute is `UNSUPPORTED`, with nothing changed (ADR-0050).
+/// entry this backend does not compute is `UNSUPPORTED`, with nothing changed (ADR-0050). The arena
+/// the answer carries (ABI 69) is zero: the plan reaches a decoder's load alone (a graph load is no
+/// load of the executor's and is refused), and a decoder's load has no graph arena.
 extern "C" fn set_precision_plan(
     load: ModelLoadHandle,
     context: *const ModelLoadContextRepr,
     plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
     answer_to: MutSliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    arena_out: *mut u64,
 ) -> Status {
     core_ffi::guard(|| {
+        if !ffi::can_write(arena_out) {
+            return Status::INVALID;
+        }
         let context = match model_in(context) {
             Ok(value) => value,
             Err(status) => return status,
@@ -4176,7 +4182,11 @@ extern "C" fn set_precision_plan(
                 return Status::INVALID;
             }
             into.copy_from_slice(&answered);
-            Status::OK
+            if ffi::write_out(arena_out, 0) {
+                Status::OK
+            } else {
+                Status::INVALID
+            }
         })
         .unwrap_or(Status::INVALID)
     })

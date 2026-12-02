@@ -1754,3 +1754,136 @@ fn the_graph_load_words_name_the_artifact() {
     // The decoder word keeps its manifest.
     assert!(hosting.contains("fn begin_model_load(\n        &mut self,\n        device: DeviceHandle,\n        context: &ModelLoadContextRepr,\n        manifest_bytes: &[u8],"));
 }
+
+/// Begins the fixture graph on a fresh backend of `adapter` (two seats) and asks its plan: the two activation roles
+/// preferred in `FP16` with the storage word `1` (ADR-0050 amendment of 2026-12-02). Answers the begin's arena and the
+/// plan's word.
+fn plan_a_half_fixture_graph(
+    adapter: &mut dyn WorkerTransport,
+    world: &ConformanceWorld,
+) -> (u64, PluginResult<u64>) {
+    use crate::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let backend = adapter
+        .create(world.create_info(1))
+        .expect("backend created");
+    let device = adapter
+        .open_device(backend, world.physical_device, world.security)
+        .expect("device opened");
+    let context = model_context(world, device);
+    let (inputs, outputs) = fixture::canonical_fixture_graph_ports();
+    let load = fixture::canonical_fixture_graph_load(&inputs, &outputs, 2, 4);
+    let manifest = fixture::canonical_fixture_manifest();
+    let begun = adapter
+        .begin_graph_load(
+            device,
+            &context,
+            &manifest,
+            fixture::canonical_fixture_hash(&manifest),
+            &load,
+        )
+        .expect("the graph load began");
+    let plan = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION].map(|which| {
+        Role::request(
+            which,
+            Role::PREFERRED,
+            tenta_core_types::encoding_code::PLAN_FP16,
+            [0, 1, 0, 0],
+        )
+    });
+    let mut answer = [Role::UNWRITTEN; 2];
+    let planned = adapter.set_precision_plan(begun.load, &context, &plan, &mut answer);
+    (begun.arena_bytes_per_seat, planned)
+}
+
+/// **A graph's plan answers the arena a seat takes under it** (ABI 69, ADR-0013 amendment of 2026-12-02 on the graph arena
+/// after the plan), in both hosting modes: a backend that stores `f32` answers the begin's arena, one that stores the
+/// half-stored word answers its smaller arena, and an answer that names no arena for a graph load fences.
+///
+/// **Mutation.** Let either host drop the arena's admission, let the bridge lose the arena on the wire, or let the fixture
+/// answer the begin's arena under a half storage: a row below fails.
+#[test]
+fn a_graph_plan_answers_its_arena_and_an_unanswered_arena_fences_in_both_modes() {
+    let _lock = fixture::behaviour_lock();
+    let world = ConformanceWorld::fixed();
+    let unanswered = Behaviour {
+        graph_plan_arena_unanswered: true,
+        ..Behaviour::conforming()
+    };
+    let half = Behaviour {
+        graph_stores_half: true,
+        ..Behaviour::conforming()
+    };
+    let wide = fixture::FIXTURE_HALF_STORING_GRAPH_ARENA_BYTES;
+    for (behaviour, begin, want) in [
+        (Behaviour::conforming(), 4096, Some(4096)),
+        (half, wide, Some(wide / 2)),
+        (unanswered, 4096, None),
+    ] {
+        fixture::configure(behaviour);
+        let mut adapter =
+            InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted");
+        let (begun, planned) = plan_a_half_fixture_graph(&mut adapter, &world);
+        assert_eq!(begun, begin, "the begin answers the f32 arena");
+        match want {
+            Some(arena) => assert_eq!(planned, Ok(arena), "in process"),
+            None => {
+                assert_eq!(
+                    planned,
+                    Err(PluginRefusal::MalformedBuffer {
+                        function: GroupFunction::SetPrecisionPlan
+                    }),
+                    "in process"
+                );
+                assert!(adapter.terminally_fenced(), "no fence in process");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            fixture::configure(behaviour);
+            let (core_stream, worker_thread) = spawn_worker(1, || {
+                InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted")
+            });
+            let mut client = BridgeClient::new(core_stream, 1);
+            let (begun, planned) = plan_a_half_fixture_graph(&mut client, &world);
+            assert_eq!(begun, begin);
+            match want {
+                Some(arena) => {
+                    assert_eq!(planned, Ok(arena), "through a worker");
+                    client.shutdown().expect("worker shutdown");
+                    worker_thread.finish(ExpectedExit::CleanShutdown, "the plan's arena crossed");
+                }
+                None => {
+                    assert!(planned.is_err(), "answered through a worker");
+                    fixture::configure(Behaviour::conforming());
+                    drop(client);
+                    worker_thread.finish(
+                        ExpectedExit::Quarantined(PluginRefusal::MalformedBuffer {
+                            function: GroupFunction::SetPrecisionPlan,
+                        }),
+                        "an unanswered arena",
+                    );
+                }
+            }
+        }
+    }
+    fixture::configure(Behaviour::conforming());
+}
+
+/// **The arena's admission** (ABI 69): a graph load's is non-zero and fits its seats, any other load's is zero.
+///
+/// **Mutation.** Admit a zero graph arena, an overflowing one, or a decoder's non-zero one: a row below fails.
+#[test]
+fn a_planned_arena_is_admitted_by_the_load_kind() {
+    use crate::plugin::graph::admit_planned_arena;
+    let function = GroupFunction::SetPrecisionPlan;
+    assert_eq!(admit_planned_arena(2048, Some(4), function), Ok(()));
+    assert_eq!(admit_planned_arena(0, None, function), Ok(()));
+    let refused = Err(PluginRefusal::MalformedBuffer { function });
+    assert_eq!(admit_planned_arena(0, Some(4), function), refused);
+    assert_eq!(
+        admit_planned_arena(u64::MAX / 2, Some(4), function),
+        refused
+    );
+    assert_eq!(admit_planned_arena(4096, None, function), refused);
+}

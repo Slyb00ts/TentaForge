@@ -3412,9 +3412,9 @@ pub(crate) fn write_chunk(
 ///
 /// **The admission comes first** (the ABI's order: the begin, then the plan): the begin admits and charges the `f32` arena, which is the
 /// larger, before the plan can name the half storage. A half load that would fit the card but whose `f32` demand does not is refused at
-/// the begin (`BUSY` or `UNSUPPORTED`), and the begin's answered `arena_bytes_per_seat` is the `f32` arena the host charges its own
-/// account by: the host holds the `f32` figure for a half load (the card's account holds the half one), as no word answers the
-/// arena again after the plan.
+/// the begin (`BUSY` or `UNSUPPORTED`). **The answer carries the arena a seat takes under the plan** (ABI 69, ADR-0013 amendment of
+/// 2026-12-02 on the graph arena after the plan): the seat charge of the plan the load now holds, the begin's `arena_bytes_per_seat`
+/// where the storage did not change, so the host charges its own account by the plan's figure, as the card's account is.
 ///
 /// # Errors
 /// A foreign handle or context; a load that has written, or is sealed; a stored width the planner refuses
@@ -3423,7 +3423,10 @@ pub(crate) fn set_precision_plan(
     load: ModelLoadHandle,
     context: &ModelLoadContextRepr,
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
-) -> Result<Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, String>, NvidiaGraphError> {
+) -> Result<
+    Result<(Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, u64), String>,
+    NvidiaGraphError,
+> {
     let mut state = graphs();
     let generation = load.generation();
     let record = load_of(
@@ -3466,7 +3469,9 @@ pub(crate) fn set_precision_plan(
         record.storage = storage;
     }
     record.conv_operands = operands;
-    Ok(Ok(answers))
+    // the arena a seat takes under the plan, as the begin answered its own: the seat's charge at the card's granule
+    let arena = round_up(record.plan.seat_bytes, GRANULE).unwrap_or(u64::MAX);
+    Ok(Ok((answers, arena)))
 }
 
 /// `share_graph_weights` (ABI 39): the load, which has written nothing, takes a reference on the weights span of a

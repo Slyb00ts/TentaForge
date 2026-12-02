@@ -4011,6 +4011,26 @@ impl Wire for PrecisionRolesMessage {
     }
 }
 
+/// **A `set_precision_plan` answer on the wire** (ABI 69): the answered roles, then the arena a seat takes under the plan
+/// (a graph load's, zero for any other).
+struct PrecisionPlanAnswerMessage(Vec<PrecisionRoleRepr>, u64);
+
+impl Wire for PrecisionPlanAnswerMessage {
+    fn encode(&self, encoder: &mut Encoder) {
+        encode_precision_list(encoder, &self.0);
+        encoder.u64(self.1);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> PluginResult<Self> {
+        let roles = decode_precision_list(
+            decoder,
+            PRECISION_ROLE_WIRE_BYTES,
+            GroupFunction::SetPrecisionPlan,
+        )?;
+        Ok(Self(roles, decoder.u64()?))
+    }
+}
+
 /// **Each stage's working set on the wire** (ABI 56), as one reply value: a count, bounded by
 /// [`crate::plugin::repr::DEVICE_SPAN_MAX_STAGES`] before anything is allocated, then the working sets.
 struct StageWorkingSets(Vec<WorkingSetRepr>);
@@ -8590,7 +8610,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         context: &ModelLoadContextRepr,
         plan: &[PrecisionRoleRepr],
         answer: &mut [PrecisionRoleRepr],
-    ) -> PluginResult<()> {
+    ) -> PluginResult<u64> {
         let function = GroupFunction::SetPrecisionPlan;
         self.fence(load.0)?;
         self.admit_local(function)?;
@@ -8621,12 +8641,24 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         load.encode(&mut encoder);
         context.encode(&mut encoder);
         encode_precision_list(&mut encoder, plan);
-        let PrecisionRolesMessage(answered) = self.call(Opcode::SetPrecisionPlan, encoder)?;
-        if crate::plugin::repr::admit_precision_answer(plan, &answered, function).is_err() {
+        let PrecisionPlanAnswerMessage(answered, arena) =
+            self.call(Opcode::SetPrecisionPlan, encoder)?;
+        // a graph load's seats, for the arena the answer carries (ABI 69); any other load answers zero
+        let graph_seats = self
+            .load_workspaces
+            .get(&load_key)
+            .and_then(|workspace| {
+                self.graph_workspaces
+                    .get(&(workspace.0.raw, workspace.0.generation))
+            })
+            .map(|record| record.seats);
+        if crate::plugin::repr::admit_precision_answer(plan, &answered, function).is_err()
+            || crate::plugin::graph::admit_planned_arena(arena, graph_seats, function).is_err()
+        {
             return Err(self.lost(PluginRefusal::MalformedBuffer { function }));
         }
         answer.copy_from_slice(&answered);
-        Ok(())
+        Ok(arena)
     }
 
     fn span_tensor(
@@ -13242,7 +13274,9 @@ fn dispatch(
             answer.resize(plan.len(), PrecisionRoleRepr::UNWRITTEN);
             adapter
                 .set_precision_plan(load, &context, &plan, &mut answer)
-                .and_then(|()| encode_reply_into(reply, &PrecisionRolesMessage(answer)))
+                .and_then(|arena| {
+                    encode_reply_into(reply, &PrecisionPlanAnswerMessage(answer, arena))
+                })
         }
         Opcode::GetPrecisionPlan => {
             let seat = SeatContextRepr::decode(decoder)?;

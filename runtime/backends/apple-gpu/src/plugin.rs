@@ -761,8 +761,12 @@ extern "C" fn set_precision_plan(
     context: *const ModelLoadContextRepr,
     plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
     answer_to: MutSliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    arena_out: *mut u64,
 ) -> Status {
     guard(|| {
+        if !ffi::can_write(arena_out) {
+            return Status::INVALID;
+        }
         let Ok(context) = read(context) else {
             return Status::INVALID;
         };
@@ -785,6 +789,7 @@ extern "C" fn set_precision_plan(
         if ffi::with_out_values(answer_to, |_| ()).is_none() {
             return Status::INVALID;
         }
+        // a graph load answers its arena a seat (ABI 69), which no plan of this backend changes; any other load none
         let mut backend = executor::backend();
         let resolved = if backend.is_graph_load(load) {
             match backend.set_graph_precision_plan(load, &context, &plan) {
@@ -793,12 +798,12 @@ extern "C" fn set_precision_plan(
             }
         } else {
             match backend.set_precision_plan(load, &context, &plan) {
-                Ok(resolved) => resolved,
+                Ok(resolved) => resolved.map(|answered| (answered, 0)),
                 Err(refusal) => return refusal.refused(),
             }
         };
         drop(backend);
-        let answered = match resolved {
+        let (answered, arena) = match resolved {
             Ok(answered) => answered,
             Err(why) => {
                 eprintln!("tenta-backend-apple-gpu precision plan refused: {why}");
@@ -814,7 +819,11 @@ extern "C" fn set_precision_plan(
                 return Status::INVALID;
             }
             into.copy_from_slice(&answered);
-            Status::OK
+            if ffi::write_out(arena_out, arena) {
+                Status::OK
+            } else {
+                Status::INVALID
+            }
         })
         .unwrap_or(Status::INVALID)
     })

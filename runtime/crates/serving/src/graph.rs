@@ -511,7 +511,8 @@ impl LoadedGraph {
         self.graph_load
     }
 
-    /// The backend's activation arena per seat, from the load's answer.
+    /// The backend's activation arena per seat, as the load's plan answered it (ABI 69), or the begin's answer where no plan
+    /// crossed; the account charged the load by it.
     #[must_use]
     pub const fn arena_bytes_per_seat(&self) -> u64 {
         self.arena_bytes_per_seat
@@ -2339,7 +2340,11 @@ impl<'t> GraphSession<'t> {
             steps.push(GraphStep::Begin);
             Ok::<_, LoadStop>(arena)
         })?;
-        let precision = self.request_precision(source, steps)?;
+        // **The arena the plan placed** (ABI 69, ADR-0013 amendment of 2026-12-02 on the graph arena after the plan): a
+        // backend that stores a graph's activations in half under the plan answers a smaller arena than its begin did, and
+        // the account below is charged by it, in either direction, and refunds it at the release
+        let (precision, planned_arena) = self.request_precision(source, steps)?;
+        let arena = planned_arena.unwrap_or(arena);
         // **One weights span for several loads of one graph file** (ABI 39): between the begin and
         // the first chunk, a live graph of this device with an equal span root hash is asked to
         // lend its span. A refusal of the word is not an error: the load streams its chunks and is
@@ -2545,19 +2550,26 @@ impl<'t> GraphSession<'t> {
 
     /// **The compute-precision plan of the load in flight** (ABI 22), between the begin and the first chunk: requested
     /// where the session holds a plan and the device declares the group, and the backend's answer kept. A required entry
-    /// the backend does not compute aborts the load.
+    /// the backend does not compute aborts the load. Beside the answer, the arena a seat takes under the plan (ABI 69):
+    /// `None` where no plan crossed, and the begin's figure stands.
     fn request_precision<B>(
         &mut self,
         source: &CurrentSourceOperation<'_, B>,
         steps: &mut Vec<GraphStep>,
-    ) -> Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, LoadStop> {
+    ) -> Result<
+        (
+            Vec<tenta_device::plugin::repr::PrecisionRoleRepr>,
+            Option<u64>,
+        ),
+        LoadStop,
+    > {
         let declared = self.execution.capabilities(self.device).is_ok_and(|blob| {
             blob.predicates
                 & (1 << tenta_device::plugin::groups::CapabilityPredicate::ComputePrecision.bit())
                 != 0
         });
         if self.precision.is_empty() || !declared {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let stop = |this: &mut Self, refusal| {
             let second = this.abort_in_flight(source);
@@ -2590,9 +2602,12 @@ impl<'t> GraphSession<'t> {
             return Err(stop(self, refusal));
         }
         match prepared.dispatch().settle_with(Ok::<_, LoadStop>)? {
-            Ok(answer) => {
+            Ok(tenta_device::plugin::session::PrecisionPlanAnswer {
+                roles,
+                arena_bytes_per_seat,
+            }) => {
                 steps.push(GraphStep::Precision);
-                Ok(answer)
+                Ok((roles, Some(arena_bytes_per_seat)))
             }
             Err(refusal) => Err(stop(self, refusal)),
         }

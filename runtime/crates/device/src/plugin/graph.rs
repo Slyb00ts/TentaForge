@@ -477,6 +477,31 @@ pub fn admit_graph_load_answer(
     Ok(())
 }
 
+/// **The arena a `set_precision_plan` answers** (ABI 69, ADR-0013 amendment of 2026-12-02 on the graph arena after the
+/// plan): for a graph load of `graph_seats` seats, the bytes one seat's arena takes under the plan, non-zero and whose
+/// product with the seats does not overflow, as the begin's answer is admitted; for any other load (`None`), zero.
+///
+/// # Errors
+/// `MalformedBuffer` for an answer that breaks either rule.
+pub fn admit_planned_arena(
+    arena_bytes_per_seat: u64,
+    graph_seats: Option<u32>,
+    function: GroupFunction,
+) -> PluginResult<()> {
+    let admitted = match graph_seats {
+        Some(seats) => {
+            arena_bytes_per_seat != 0
+                && arena_bytes_per_seat.checked_mul(u64::from(seats)).is_some()
+        }
+        None => arena_bytes_per_seat == 0,
+    };
+    if admitted {
+        Ok(())
+    } else {
+        Err(PluginRefusal::MalformedBuffer { function })
+    }
+}
+
 // ---- run admission -----------------------------------------------------------------------------
 
 /// **The symbols one request binds, without allocating** (S4d E2 review): at most eight dimensions

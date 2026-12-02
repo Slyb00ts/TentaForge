@@ -343,14 +343,16 @@ impl AppleBackend {
     }
 
     /// **`set_precision_plan`** for a graph load (ABI 22, ADR-0050 amendment of 2026-12-01), between the begin and the first
-    /// chunk: the operand terms its Convs and MatMuls multiply in (`precision::resolve_graph_plan`) and the answer to each entry.
-    /// The inner `Err` is a required entry this backend does not compute, with nothing changed.
+    /// chunk: the operand terms its Convs and MatMuls multiply in (`precision::resolve_graph_plan`), the answer to each entry and
+    /// the arena a seat takes under the plan (ABI 69), the begin's. The inner `Err` is a required entry this backend does not
+    /// compute, with nothing changed.
     pub(crate) fn set_graph_precision_plan(
         &mut self,
         load: ModelLoadHandle,
         context: &ModelLoadContextRepr,
         plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
-    ) -> GraphResult<Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, String>> {
+    ) -> GraphResult<Result<(Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, u64), String>>
+    {
         let raw = self.graph_of_load(load, context, GroupFunction::SetPrecisionPlan)?;
         let record = self
             .graphs
@@ -374,11 +376,12 @@ impl AppleBackend {
             .loads
             .get_mut(&raw)
             .ok_or(MetalGraphError::Invalid("load handle"))?;
+        // the arena a seat is the begin's: no plan of this backend places it again (it reads no storage word)
         Ok(
             crate::precision::resolve_graph_plan(plan, one_term_computes).map(
                 |(terms, answers)| {
                     record.operand_terms = terms;
-                    answers
+                    (answers, record.seat_bytes)
                 },
             ),
         )

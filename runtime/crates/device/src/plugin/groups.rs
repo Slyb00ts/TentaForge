@@ -1982,7 +1982,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
     GroupEntry {
         group: FunctionGroup::ComputePrecision,
         name: "compute-precision",
-        scope: "get_precision_capabilities: the numeric formats this backend computes per plan role; plan_working_set_bytes: a shape's working set under a plan; set_precision_plan: between begin_model_load and the first chunk, request a model's plan (preferred or required per role) and answer what will run; get_precision_plan: a sealed model's effective plan with a reason per differing role",
+        scope: "get_precision_capabilities: the numeric formats this backend computes per plan role; plan_working_set_bytes: a shape's working set under a plan; set_precision_plan: between begin_model_load and the first chunk, request a model's plan (preferred or required per role) and answer what will run and, since ABI 69, a graph load's arena a seat under the plan; get_precision_plan: a sealed model's effective plan with a reason per differing role",
         // **All three predicates**, for group 22's reason: `set_precision_plan` names a loading
         // handle, which group 13 mints, and `get_precision_plan` names a seat context, which group
         // 15 defines.

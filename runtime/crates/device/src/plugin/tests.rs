@@ -3163,7 +3163,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(68),
+        supported: AbiVersion(69),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3307,11 +3307,12 @@ fn abi33_refuses_other_versions() {
         // its version, an ABI 66 table of 2288 by its size.
         ("v65, 2288 bytes", with(65, 2288), mismatch(65)),
         ("v66, 2288 bytes", with(66, 2288), mismatch(66)),
-        // ABI 67 appended group 47's wrapper (`PluginTables` 2312 -> 2352 bytes) and ABI 68 changes no layout (the
-        // first-position encode code): an ABI 67 table of 2352 bytes is refused by its version, an ABI 68 table of 2312
-        // by its size. (The array stays at its length: the test's frame holds every case's tables.)
-        ("v67, 2352 bytes", with(67, 2352), mismatch(67)),
-        ("v68, 2312 bytes", with(68, 2312), size_mismatch(2312)),
+        // ABI 67 appended group 47's wrapper (`PluginTables` 2312 -> 2352 bytes); ABI 68 (the first-position encode code)
+        // and ABI 69 (`set_precision_plan`'s arena) change no table size: an ABI 68 table of 2352 bytes is refused by its
+        // version, an ABI 69 table of 2312 by its size. (The array stays at its length: the test's frame holds every case's
+        // tables.)
+        ("v68, 2352 bytes", with(68, 2352), mismatch(68)),
+        ("v69, 2312 bytes", with(69, 2312), size_mismatch(2312)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3347,7 +3348,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(68, 2352).admit(), Ok(()));
+    assert_eq!(with(69, 2352).admit(), Ok(()));
 }
 
 #[test]
@@ -4723,8 +4724,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 68);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(68));
+    assert_eq!(PLUGIN_ABI_VERSION, 69);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(69));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -16182,7 +16183,7 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
         context: &ModelLoadContextRepr,
         plan: &[super::repr::PrecisionRoleRepr],
         answer: &mut [super::repr::PrecisionRoleRepr],
-    ) -> Result<(), PluginRefusal> {
+    ) -> Result<u64, PluginRefusal> {
         self.inner.set_precision_plan(load, context, plan, answer)
     }
 
@@ -25285,9 +25286,10 @@ fn a_required_role_the_backend_cannot_compute_refuses_the_plan_with_no_effect() 
         72,
         [0; 4],
     )];
+    // a decoder's load answers no arena (ABI 69)
     assert_eq!(
         adapter.set_precision_plan(pair.load, &context, &legal, &mut answer),
-        Ok(())
+        Ok(0)
     );
     assert_eq!(answer[0].encoding, 72);
     fixture::configure(Behaviour::conforming());

@@ -896,13 +896,17 @@ pub trait TrustedModelTransport {
     /// load whose state is uncertain. A required entry the backend cannot compute is its
     /// `UNSUPPORTED`, with no effect. An `OK` answer that breaks
     /// [`crate::plugin::repr::admit_precision_answer`] fences.
+    ///
+    /// **The `Ok` value is the arena a seat takes under the plan** (ABI 69): a graph load's, which is the begin's
+    /// `arena_bytes_per_seat` where the plan changed nothing, and zero for any other load. An answer that breaks
+    /// [`crate::plugin::graph::admit_planned_arena`] fences.
     fn set_precision_plan(
         &mut self,
         load: ModelLoadHandle,
         context: &ModelLoadContextRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
         answer: &mut [crate::plugin::repr::PrecisionRoleRepr],
-    ) -> PluginResult<()>;
+    ) -> PluginResult<u64>;
     /// **Makes a graph load hold a reference on the weights span of a sealed graph model** (ABI 39,
     /// group 37), between its begin and its first write. Refused before crossing: a load this caller
     /// does not own, a model this caller does not own or that is released, a load or a model that
@@ -7343,7 +7347,7 @@ impl TrustedModelTransport for InProcessAdapter {
         context: &ModelLoadContextRepr,
         plan: &[crate::plugin::repr::PrecisionRoleRepr],
         answer: &mut [crate::plugin::repr::PrecisionRoleRepr],
-    ) -> PluginResult<()> {
+    ) -> PluginResult<u64> {
         let function = GroupFunction::SetPrecisionPlan;
         self.require(function)?;
         context.admit(function)?;
@@ -7382,15 +7386,31 @@ impl TrustedModelTransport for InProcessAdapter {
         answer.fill(crate::plugin::repr::PrecisionRoleRepr::UNWRITTEN);
         let request = SliceRepr::of(plan);
         let destination = MutSliceRepr::of(answer);
-        match ffi::call(function, || set(load, context, request, destination)) {
+        // a graph load's record, for the arena the answer carries (ABI 69); any other load answers zero
+        let graph_seats = self
+            .load_workspaces
+            .get(&load_key)
+            .and_then(|workspace| {
+                self.graph_workspaces
+                    .get(&(workspace.0.raw, workspace.0.generation))
+            })
+            .map(|record| record.seats);
+        let mut arena = 0_u64;
+        let arena_out = std::ptr::addr_of_mut!(arena);
+        match ffi::call(function, || {
+            set(load, context, request, destination, arena_out)
+        }) {
             Ok(()) => {
-                if let Err(error) =
-                    crate::plugin::repr::admit_precision_answer(plan, answer, function)
-                {
+                if let Err(error) = crate::plugin::repr::admit_precision_answer(
+                    plan, answer, function,
+                )
+                .and_then(|()| {
+                    crate::plugin::graph::admit_planned_arena(arena, graph_seats, function)
+                }) {
                     self.fence_post_callback();
                     return Err(error);
                 }
-                Ok(())
+                Ok(arena)
             }
             // An uncertain answer leaves the load unusable, as after an uncertain span: the backend
             // may or may not hold the plan, so no write may follow on a guess.

@@ -788,10 +788,23 @@ pub(crate) fn plan_fields(answer: &[Role]) -> String {
 const SIXTEEN_BIT_CONV_PROFILES: &[&str] =
     &["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"];
 
-/// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, as the
-/// two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's own default is preferred:
-/// half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] lists, `f32` for any other. `bytes` are the file the load
-/// is given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an operator serves it under.
+/// **The detection profiles whose activations rest in half** (ADR-0050 amendment of 2026-12-02, its item 3): a file one of them
+/// lists is planned `FP16` with the storage word [`HALF_ACTIVATION_STORAGE`] (`parameters[1]`), every float value between two of
+/// its steps stored as binary16, where nothing is written. A profile is listed by a commit of its own once its accuracy guard
+/// (item 5, `evidence/TF-P02-104/graph-conv-accuracy-thresholds.json`) holds, PP-OCR detection first; until then the list is
+/// empty and every graph is `f32`-stored. Only the backends sent a graph plan ([`sends_graph_plan`]) see the word, and one that
+/// does not read it answers storage `0`.
+const HALF_ACTIVATION_PROFILES: &[&str] = &[];
+
+/// **The storage word of a half-stored graph** (ADR-0050 amendment of 2026-12-02, item 1): the activation roles' `parameters[1]`
+/// beside `FP16`; `0` (`f32`) is every other plan's.
+const HALF_ACTIVATION_STORAGE: u64 = 1;
+
+/// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, and the width
+/// its activations rest in, as the two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's
+/// own default is preferred: half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] or of
+/// [`HALF_ACTIVATION_PROFILES`] lists (the second with the storage word), `f32` for any other. `bytes` are the file the load is
+/// given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an operator serves it under.
 /// The backend's answer names what ran.
 pub(crate) fn graph_plan(bytes: &[u8], speech: bool, options: &Options) -> Vec<Role> {
     if speech {
@@ -803,7 +816,15 @@ pub(crate) fn graph_plan(bytes: &[u8], speech: bool, options: &Options) -> Vec<R
 
 /// [`graph_plan`] for a file the detection profile `profile` lists, or none does.
 fn graph_plan_of(profile: Option<&str>, options: &Options) -> Vec<Role> {
-    let sixteen = profile.is_some_and(|name| SIXTEEN_BIT_CONV_PROFILES.contains(&name));
+    graph_plan_listing(profile, options, HALF_ACTIVATION_PROFILES)
+}
+
+/// [`graph_plan_of`] with `half_stored` as the list of [`HALF_ACTIVATION_PROFILES`]: a profile it lists is planned `FP16` with the
+/// storage word (the word stands only beside `FP16`, so a listed profile computes its products in half too).
+fn graph_plan_listing(profile: Option<&str>, options: &Options, half_stored: &[&str]) -> Vec<Role> {
+    let listed = |list: &[&str]| profile.is_some_and(|name| list.contains(&name));
+    let stored_half = listed(half_stored);
+    let sixteen = stored_half || listed(SIXTEEN_BIT_CONV_PROFILES);
     let (requirement, encoding) = if options.umbrella == Some(Umbrella::Exact) {
         (Role::REQUIRED, F32_ACTIVATION)
     } else if sixteen {
@@ -811,7 +832,12 @@ fn graph_plan_of(profile: Option<&str>, options: &Options) -> Vec<Role> {
     } else {
         (Role::PREFERRED, F32_ACTIVATION)
     };
-    activation_roles(requirement, encoding, [0; 4])
+    let storage = if encoding == FP16 && stored_half {
+        HALF_ACTIVATION_STORAGE
+    } else {
+        0
+    };
+    activation_roles(requirement, encoding, [0, storage, 0, 0])
 }
 
 /// **The operand terms of a graph's `FP16` activation roles** (`parameters[0]`, ADR-0050 amendment of 2026-12-01): `0`, the
@@ -2436,6 +2462,76 @@ mod tests {
             encodings(&super::graph_plan(unlisted, false, &default)),
             preferred(F32_ACTIVATION)
         );
+    }
+
+    /// **A profile listed among the half-stored ones is planned with the storage word** (ADR-0050 amendment of 2026-12-02, item
+    /// 3): `FP16` preferred with `parameters[1] = 1` beside the pairs' zero term count, where an unlisted profile and a file no
+    /// profile lists keep storage `0`; `--precision exact` requires `f32` with no storage word, listed or not; the list as it lands
+    /// names detection profiles only, and a plan of its listing passes the device's admission.
+    ///
+    /// **Mutation.** Leave the storage word out of a listed profile's plan, write it for an unlisted one or beside `f32` under
+    /// `--precision exact`, or plan the list from [`HALF_ACTIVATION_PROFILES`] rather than the one given: a row below fails.
+    #[test]
+    fn a_listed_half_stored_profile_plans_the_storage_word() {
+        let words = |plan: &[Role]| -> Vec<(u32, u32, [u64; 4])> {
+            plan.iter()
+                .map(|entry| (entry.requirement, entry.encoding, entry.parameters))
+                .collect()
+        };
+        let default = Options::default();
+        let exact = Options {
+            umbrella: Some(Umbrella::Exact),
+            ..Options::default()
+        };
+        let listed = ["ppocr-det-v1", "yunet-v1"];
+        // a listed profile: half products with the storage word, whether or not its products were half before
+        for name in listed {
+            let plan = super::graph_plan_listing(Some(name), &default, &listed);
+            assert_eq!(
+                words(&plan),
+                vec![(Role::PREFERRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
+                "{name}"
+            );
+            assert!(
+                tenta_serving::plugin::admit_precision_plan(
+                    &plan,
+                    tenta_serving::plugin::GroupFunction::SetPrecisionPlan
+                )
+                .is_ok(),
+                "{name}: the device admits the plan"
+            );
+            assert_eq!(
+                words(&super::graph_plan_listing(Some(name), &exact, &listed)),
+                vec![(Role::REQUIRED, F32_ACTIVATION, [0; 4]); 2],
+                "{name}: exact"
+            );
+        }
+        // an unlisted half-product profile and a file no profile lists keep storage 0
+        assert_eq!(
+            words(&super::graph_plan_listing(
+                Some("yolox-v1"),
+                &default,
+                &listed
+            )),
+            vec![(Role::PREFERRED, FP16, [0; 4]); 2]
+        );
+        assert_eq!(
+            words(&super::graph_plan_listing(None, &default, &listed)),
+            vec![(Role::PREFERRED, F32_ACTIVATION, [0; 4]); 2]
+        );
+        // the list as it lands: detection profiles only, each planned through the one road
+        for name in HALF_ACTIVATION_PROFILES {
+            assert!(
+                tenta_serving::graph::DETECTION_PROFILES
+                    .iter()
+                    .any(|profile| profile.name == *name),
+                "{name} is a detection profile"
+            );
+            assert_eq!(
+                super::graph_plan_of(Some(name), &default)[0].parameters[1],
+                HALF_ACTIVATION_STORAGE
+            );
+        }
     }
 
     /// **A speech graph's plan** (ADR-0050 amendment of 2026-12-01 and its note of the pairs default): each word's plan as

@@ -1173,14 +1173,19 @@ api_table! {
     /// writes one answer per request into the destination of the request's length: the encoding
     /// and parameters it will compute, with a reason where they differ. A required entry it cannot
     /// compute refuses the call `UNSUPPORTED` with no effect; a preferred one is answered with what
-    /// it computes instead; an unknown role is answered `NATIVE`, `REASON_UNKNOWN_ROLE`.
+    /// it computes instead; an unknown role is answered `NATIVE`, `REASON_UNKNOWN_ROLE`. **Since ABI 69 the answer carries
+    /// the arena a seat takes under the plan** (the last argument, ADR-0013 amendment of 2026-12-02 on the graph arena after
+    /// the plan): for a graph load (group 21's `begin_graph_load`), the bytes one seat's activation arena takes as the plan
+    /// placed it, never zero, which is `begin_graph_load`'s `arena_bytes_per_seat` where the plan changed nothing; for any
+    /// other load, zero. The host charges its account by this figure, not the begin's, and refuses an answer that breaks it
+    /// ([`crate::plugin::graph::admit_planned_arena`]).
     ///
     /// `get_precision_plan` answers the effective plan of the sealed model a seat context names:
     /// one entry per role of the backend's capability rows, as everything since the load decided it.
     ComputePrecisionApi, "ComputePrecisionApi", FunctionGroup::ComputePrecision, {
         get_precision_capabilities: extern "C" fn(DeviceHandle, MutSliceRepr<PrecisionCapabilityRepr>, *mut u64) -> Status => GroupFunction::GetPrecisionCapabilities,
         plan_working_set_bytes: extern "C" fn(DeviceHandle, *const ModelShapeRepr, *const ArtifactRepr, *const ArtifactRepr, u64, u64, SliceRepr<PrecisionRoleRepr>, *mut WorkingSetRepr) -> Status => GroupFunction::PlanWorkingSetBytes,
-        set_precision_plan: extern "C" fn(ModelLoadHandle, *const ModelLoadContextRepr, SliceRepr<PrecisionRoleRepr>, MutSliceRepr<PrecisionRoleRepr>) -> Status => GroupFunction::SetPrecisionPlan,
+        set_precision_plan: extern "C" fn(ModelLoadHandle, *const ModelLoadContextRepr, SliceRepr<PrecisionRoleRepr>, MutSliceRepr<PrecisionRoleRepr>, *mut u64) -> Status => GroupFunction::SetPrecisionPlan,
         get_precision_plan: extern "C" fn(*const SeatContextRepr, MutSliceRepr<PrecisionRoleRepr>, *mut u64) -> Status => GroupFunction::GetPrecisionPlan,
     }
 }

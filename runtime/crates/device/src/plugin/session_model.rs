@@ -2324,6 +2324,17 @@ impl<'a, B> PreparedJoinTensorGroup<'a, B> {
     }
 }
 
+/// **The backend's answer to a load's compute-precision plan** (ABI 22; the arena since ABI 69, ADR-0013 amendment of
+/// 2026-12-02 on the graph arena after the plan).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecisionPlanAnswer {
+    /// One entry per request, what the backend will compute.
+    pub roles: Vec<crate::plugin::repr::PrecisionRoleRepr>,
+    /// A graph load's arena a seat as the plan placed it (`begin_graph_load`'s figure where the plan changed nothing);
+    /// zero for any other load.
+    pub arena_bytes_per_seat: u64,
+}
+
 pub struct PreparedSetPrecisionPlan<'a, B> {
     permit: SessionPermit<'a>,
     load: ModelLoadHandle,
@@ -2382,10 +2393,9 @@ impl<'a, B> PreparedSetPrecisionPlan<'a, B> {
         self.binding.check(GroupFunction::SetPrecisionPlan)
     }
 
-    /// Crosses, and answers the backend's answer: one entry per request, what it will compute.
-    pub fn dispatch(
-        mut self,
-    ) -> PendingModelResult<'a, Vec<crate::plugin::repr::PrecisionRoleRepr>, B> {
+    /// Crosses, and answers the backend's answer: one entry per request, what it will compute, and a graph load's arena
+    /// a seat under the plan.
+    pub fn dispatch(mut self) -> PendingModelResult<'a, PrecisionPlanAnswer, B> {
         let function = GroupFunction::SetPrecisionPlan;
         self.permit.pending();
         let context = self.binding.take_context(function);
@@ -2396,7 +2406,10 @@ impl<'a, B> PreparedSetPrecisionPlan<'a, B> {
                     vec![crate::plugin::repr::PrecisionRoleRepr::UNWRITTEN; plan.len()];
                 adapter
                     .set_precision_plan(self.load, &context, &plan, &mut answer)
-                    .map(|()| answer)
+                    .map(|arena_bytes_per_seat| PrecisionPlanAnswer {
+                        roles: answer,
+                        arena_bytes_per_seat,
+                    })
             }),
             None => Err(malformed(function)),
         };

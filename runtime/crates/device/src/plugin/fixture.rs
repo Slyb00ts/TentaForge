@@ -209,6 +209,12 @@ pub struct Behaviour {
     /// `set_precision_plan` answers a preferred entry honoured in another encoding than the one it
     /// was asked (ABI 22): an answer that claims what it does not compute. The host fences.
     pub precision_honours_another_encoding: bool,
+    /// A graph load computes `FP16` activation roles and their storage word (ADR-0050 amendment of 2026-12-02): storage `1`
+    /// is answered honoured and the arena the plan's answer carries (ABI 69) is half the begin's. A backend that re-plans
+    /// its arena at the plan; off in the conforming fixture, which computes `f32` graphs only.
+    pub graph_stores_half: bool,
+    /// `set_precision_plan` answers a graph load's arena as zero (ABI 69): an answer that names no arena. The host fences.
+    pub graph_plan_arena_unanswered: bool,
     /// `plan_working_set_bytes` (and every stage of `plan_stage_working_set`) answers these bytes as the device's
     /// weights (ABI 57) instead of zero, the manifest's arena: past the fixture device's memory the host fences.
     pub working_set_device_weight_bytes: u64,
@@ -419,6 +425,8 @@ impl Behaviour {
             precision_after_first_write: false,
             precision_answers_required_native: false,
             precision_honours_another_encoding: false,
+            graph_stores_half: false,
+            graph_plan_arena_unanswered: false,
             working_set_device_weight_bytes: 0,
             graph_misanswer: GraphMisanswer::None,
             graph_onnx_only: false,
@@ -3929,6 +3937,20 @@ extern "C" fn free_attempt_result(_backend: BackendHandle, _result: u64) -> Stat
 /// One seat's arena, as this fixture reports it.
 const FIXTURE_GRAPH_ARENA_BYTES: u64 = 4096;
 
+/// The `f32` arena a graph load answers under [`Behaviour::graph_stores_half`]: four host granules, so the half arena its plan
+/// answers (ABI 69) is two whole granules and a host that rounds a seat to its granule still charges less for it.
+pub const FIXTURE_HALF_STORING_GRAPH_ARENA_BYTES: u64 = 4 * FIXTURE_ALLOCATION_GRANULE;
+
+/// The arena a graph load's begin answers under `behaviour`: [`FIXTURE_HALF_STORING_GRAPH_ARENA_BYTES`] where it stores half
+/// under a plan, [`FIXTURE_GRAPH_ARENA_BYTES`] otherwise.
+const fn fixture_graph_arena(behaviour: &Behaviour) -> u64 {
+    if behaviour.graph_stores_half {
+        FIXTURE_HALF_STORING_GRAPH_ARENA_BYTES
+    } else {
+        FIXTURE_GRAPH_ARENA_BYTES
+    }
+}
+
 /// The profile the fixture graph is loaded under: its trivial grammar. The conformance suite's
 /// own definition, so check 27 and this plugin name one graph.
 #[must_use]
@@ -4002,7 +4024,8 @@ extern "C" fn begin_graph_load(
         {
             return Status::INVALID;
         }
-        let onnx_only = state().behaviour.graph_onnx_only;
+        let behaviour = state().behaviour;
+        let onnx_only = behaviour.graph_onnx_only;
         let (arena_len, onnx) = if load.profile == canonical_fixture_graph_profile() && !onnx_only {
             // **The fixture graph's grammar is the fixture's own**: the canonical manifest under
             // the fixture graph's profile declares the fixture graph's ports, and nothing else.
@@ -4091,7 +4114,7 @@ extern "C" fn begin_graph_load(
             struct_size: std::mem::size_of::<GraphLoadAnswerRepr>(),
             load: handle,
             workspace,
-            arena_bytes_per_seat: FIXTURE_GRAPH_ARENA_BYTES,
+            arena_bytes_per_seat: fixture_graph_arena(&behaviour),
             reserved: 0,
         };
         match ffi::write_out_within_call(function, out, answer) {
@@ -12446,10 +12469,35 @@ fn fixture_precision_answers(
     plan: &[crate::plugin::repr::PrecisionRoleRepr],
     behaviour: &Behaviour,
 ) -> Option<Vec<crate::plugin::repr::PrecisionRoleRepr>> {
-    use crate::plugin::repr::PrecisionRoleRepr as Role;
+    fixture_precision_answers_of(plan, behaviour, false)
+}
+
+/// [`fixture_precision_answers`] for a load that is a graph's (`graph`): under [`Behaviour::graph_stores_half`] its
+/// `FP16` activation roles are computed as asked, the storage word with them.
+fn fixture_precision_answers_of(
+    plan: &[crate::plugin::repr::PrecisionRoleRepr],
+    behaviour: &Behaviour,
+    graph: bool,
+) -> Option<Vec<crate::plugin::repr::PrecisionRoleRepr>> {
+    use crate::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
     let rows = fixture_precision_rows();
     plan.iter()
         .map(|asked| {
+            if graph
+                && behaviour.graph_stores_half
+                && matches!(
+                    asked.role,
+                    role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+                )
+                && asked.encoding == tenta_core_types::encoding_code::PLAN_FP16
+            {
+                return Some(Role::answer(
+                    asked,
+                    asked.encoding,
+                    asked.parameters,
+                    Role::REASON_HONOURED,
+                ));
+            }
             fixture_precision_answer(asked, &rows).or_else(|| {
                 behaviour
                     .precision_answers_required_native
@@ -12635,11 +12683,15 @@ extern "C" fn set_precision_plan(
     context: *const ModelLoadContextRepr,
     plan: SliceRepr<crate::plugin::repr::PrecisionRoleRepr>,
     answer: MutSliceRepr<crate::plugin::repr::PrecisionRoleRepr>,
+    arena_out: *mut u64,
 ) -> Status {
     ffi::guard(|| {
         let function = GroupFunction::SetPrecisionPlan;
         if let Some(status) = refuses(function) {
             return status;
+        }
+        if !can_write(arena_out) {
+            return Status::INVALID;
         }
         let context = match model_context(context, function) {
             Ok(v) => v,
@@ -12689,8 +12741,25 @@ extern "C" fn set_precision_plan(
         }) {
             return Status::UNSUPPORTED;
         }
-        let Some(mut answers) = fixture_precision_answers(&plan, &behaviour) else {
+        // **A graph load's arena under the plan** (ABI 69): the begin's, or half of it where a storage word of `1` was
+        // honoured; any other load answers zero
+        let graph = state
+            .workspaces
+            .get(&(session.workspace.0.raw, session.workspace.0.generation))
+            .is_some_and(|workspace| workspace.graph);
+        let Some(mut answers) = fixture_precision_answers_of(&plan, &behaviour, graph) else {
             return Status::UNSUPPORTED;
+        };
+        let half = answers.iter().any(|answered| {
+            answered.honoured()
+                && answered.encoding == tenta_core_types::encoding_code::PLAN_FP16
+                && answered.parameters[1] == 1
+        });
+        let arena = match (graph, half) {
+            (false, _) => 0,
+            _ if behaviour.graph_plan_arena_unanswered => 0,
+            (true, false) => fixture_graph_arena(&behaviour),
+            (true, true) => fixture_graph_arena(&behaviour) / 2,
         };
         if behaviour.precision_honours_another_encoding
             && let Some(first) = answers.first_mut()
@@ -12702,7 +12771,9 @@ extern "C" fn set_precision_plan(
             session.precision = Some(answers.clone());
         }
         drop(state);
-        match ffi::write_slice_within_call(function, answer, &answers) {
+        match ffi::write_slice_within_call(function, answer, &answers)
+            .and_then(|()| ffi::write_out_within_call(function, arena_out, arena))
+        {
             Ok(()) => Status::OK,
             Err(_) => Status::INVALID,
         }

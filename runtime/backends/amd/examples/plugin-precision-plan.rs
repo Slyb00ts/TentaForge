@@ -287,7 +287,7 @@ fn ask(
     let mut refused_answer = [Role::UNWRITTEN];
     let refused =
         match adapter.set_precision_plan(pair.load, &context, &unsupported, &mut refused_answer) {
-            Ok(()) => return Err("a required NVFP4 prompt activation was answered".into()),
+            Ok(_) => return Err("a required NVFP4 prompt activation was answered".into()),
             Err(refusal) if refusal.status() == Status::UNSUPPORTED => {
                 format!("{:?}", refusal.status())
             }

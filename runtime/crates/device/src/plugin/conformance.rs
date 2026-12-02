@@ -2584,7 +2584,7 @@ pub(super) fn device_span_follows_declaration(
 pub(super) fn compute_precision_follows_declaration(
     declared: bool,
     rows: &PluginResult<Vec<crate::plugin::repr::PrecisionCapabilityRepr>>,
-    set: &PluginResult<()>,
+    set: &PluginResult<u64>,
     plan: &PluginResult<u64>,
     fenced: bool,
 ) -> CheckOutcome {
@@ -2602,8 +2602,7 @@ pub(super) fn compute_precision_follows_declaration(
         }
         _ => {}
     }
-    let set = set.clone().map(|()| 0_u64);
-    match serving_support_follows_declaration(declared, &set, fenced) {
+    match serving_support_follows_declaration(declared, set, fenced) {
         CheckOutcome::Held => serving_support_follows_declaration(declared, plan, fenced),
         other => other,
     }

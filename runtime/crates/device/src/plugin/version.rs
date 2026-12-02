@@ -573,7 +573,16 @@ use std::fmt;
 /// code `UNSUPPORTED` before any work; check 26 holds the code to its predicate by the mean's rule. No layout, word,
 /// group, opcode or table size changes (`PluginTables` 2352 bytes, 58 checks, 136 opcodes); ABI 67 is refused by exact
 /// equality.
-pub const PLUGIN_ABI_VERSION: u32 = 68;
+///
+/// Version 69 (ADR-0013 amendment of 2026-12-02 on the graph arena after the plan, the coordinator's shape (a) of
+/// ADR-0050's activation storage) gives group 24's `set_precision_plan` a fifth argument, `*mut u64`: the arena a seat
+/// takes under the plan. For a graph load it is the bytes one seat's activation arena takes as the plan placed it, never
+/// zero, `begin_graph_load`'s `arena_bytes_per_seat` where the plan changed nothing (a half-stored graph's is smaller);
+/// for any other load it is zero. The host charges a graph's account by it rather than by the begin's figure, and an
+/// answer that breaks either rule fences, on both sides and across the worker bridge (whose reply carries it after the
+/// roles). No table size, group, opcode or check changes (`PluginTables` 2352 bytes, 58 checks, 136 opcodes); ABI 68 is
+/// refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 69;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

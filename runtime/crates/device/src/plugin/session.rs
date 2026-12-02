@@ -1433,12 +1433,12 @@ pub use model::{
     AbortModelLoadCall, AttachWorkspaceCall, BeginGraphLoadCall, BeginModelLoadCall,
     GetModelLoadCapabilityCall, GetVoiceCall, GetWorkspaceCapacityCall, GraphLoadFront, ModelCall,
     ModelFront, ModelLoadFront, ModelLoadWorkspacePairFront, ModelOperation, ModelPort,
-    PendingModelResult, PreparedAbortModelLoad, PreparedAttachWorkspace, PreparedBeginGraphLoad,
-    PreparedBeginModelLoad, PreparedGetModelLoadCapability, PreparedGetWorkspaceCapacity,
-    PreparedReleaseModel, PreparedReleaseWorkspace, PreparedRunGraph, PreparedSealModel,
-    PreparedVoiceWord, PreparedWriteModelChunk, ReleaseModelCall, ReleaseWorkspaceCall,
-    RetainedOwnerView, RunGraphCall, SealModelCall, SynthesizeCall, WorkspaceFront,
-    WriteModelChunkCall,
+    PendingModelResult, PrecisionPlanAnswer, PreparedAbortModelLoad, PreparedAttachWorkspace,
+    PreparedBeginGraphLoad, PreparedBeginModelLoad, PreparedGetModelLoadCapability,
+    PreparedGetWorkspaceCapacity, PreparedReleaseModel, PreparedReleaseWorkspace, PreparedRunGraph,
+    PreparedSealModel, PreparedVoiceWord, PreparedWriteModelChunk, ReleaseModelCall,
+    ReleaseWorkspaceCall, RetainedOwnerView, RunGraphCall, SealModelCall, SynthesizeCall,
+    WorkspaceFront, WriteModelChunkCall,
 };
 
 pub struct DeviceFront {

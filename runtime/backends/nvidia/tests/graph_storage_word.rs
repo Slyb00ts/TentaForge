@@ -16,7 +16,8 @@
 //! - (b) under storage `1` every image of a call of several (each on its own seat) is the same bits as the image alone;
 //! - (c) the half answers are close to the `f32`-stored ones (the largest absolute difference of every output is printed; no bit is
 //!   asserted across the two, which round differently by definition);
-//! - (d) the load under storage `1` takes less of the card than the load under `0` (its seats are sized from the half plan's arena).
+//! - (d) the load under storage `1` takes less of the card than the load under `0` (its seats are sized from the half plan's arena);
+//! - (e) the host's own account holds the half plan's smaller arena, as the plan's answer carries it (ABI 69).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -170,6 +171,8 @@ struct Answers {
     took: u64,
     /// The storage word the load answered (`parameters[1]` of its activation roles).
     answered: Vec<u64>,
+    /// The arena a seat the host's account charged the load (the plan's answer, ABI 69).
+    arena: u64,
 }
 
 /// Loads `file` with the storage word `storage`, runs every frame of `frames` alone and then all of them in one call of as many
@@ -199,6 +202,7 @@ fn answers(
         )
         .unwrap_or_else(|failure| panic!("the load: {:?}", failure.cause));
     let took = before.saturating_sub(hosted.device_free());
+    let arena = loaded.arena_bytes_per_seat();
     let answered = loaded
         .precision()
         .iter()
@@ -249,6 +253,7 @@ fn answers(
         together,
         took,
         answered,
+        arena,
     }
 }
 
@@ -339,6 +344,13 @@ fn holds(name: &str, path: &str, bindings: &[(&str, u64)], dims: &[u64], bound: 
         "{name}: the half load takes {} bytes, the f32 load {}",
         half.took,
         exact.took
+    );
+    // (e) the host's account holds the half plan's arena, not the begin's f32 one
+    assert!(
+        half.arena < exact.arena,
+        "{name}: the host charged a half seat {} bytes, an f32 seat {}",
+        half.arena,
+        exact.arena
     );
 }
 

@@ -763,9 +763,11 @@ fn set_precision_plan(
     prepared
         .check_authenticated_owner()
         .map_err(|refusal| refused("requesting the load's precision plan", &refusal))?;
+    // a resident load's answer carries no arena (ABI 69: zero for any load but a graph's)
     prepared
         .dispatch()
         .settle_with(|result| result)
+        .map(|answer| answer.roles)
         .map_err(|refusal| refused("requesting the load's precision plan", &refusal))
 }
 

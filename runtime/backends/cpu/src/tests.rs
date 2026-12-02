@@ -2858,6 +2858,7 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                 std::ptr::null(),
                 SliceRepr::empty(),
                 MutSliceRepr::empty(),
+                std::ptr::null_mut(),
             ),
         ));
         let directory = tables

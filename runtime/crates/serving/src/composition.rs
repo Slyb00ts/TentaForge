@@ -296,6 +296,11 @@ pub fn activation_versions(
 /// version, so a graph that loaded under a plan has the hash of the old pin, the two roles' encodings and the version, and nothing
 /// keyed by the pins mixes two compositions. A graph under no plan (a backend the host sends none) keeps the pin it always had, byte for byte.
 ///
+/// **The activation storage** (`parameters[1]`, ADR-0050 amendment of 2026-12-02): a nonzero storage word is hashed after the
+/// operand terms (the terms then written even where they are zero, so no pair of words spells another), and a half-stored graph
+/// shares no pin or golden with the `f32`-stored road; a storage of `0` hashes nothing, so every pin written before the word is
+/// unchanged and `COMPOSITION_VERSION` does not move.
+///
 /// # Errors
 ///
 /// The hash's own refusal.
@@ -323,12 +328,15 @@ pub fn graph_conv_configuration(
     }
     // one binary16 term an operand (ADR-0050 amendment of 2026-12-01) answers other bits than the pairs: its term count is
     // hashed; the pair road's zero keeps the pin it always had
-    let terms = plan
+    let (terms, storage) = plan
         .iter()
         .find(|entry| entry.role == precision_role::PROMPT_ACTIVATION)
-        .map_or(0, |entry| entry.parameters[0]);
-    if terms != 0 {
+        .map_or((0, 0), |entry| (entry.parameters[0], entry.parameters[1]));
+    if terms != 0 || storage != 0 {
         writer.u64(terms);
+    }
+    if storage != 0 {
+        writer.u64(storage);
     }
     let schema = SchemaId::new(GRAPH_CONV_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
     writer.hash(schema).map_err(hashing)
@@ -591,6 +599,56 @@ mod tests {
         let one_term = graph_conv_configuration(&configuration, &one_term).expect("pin");
         assert_ne!(one_term, half);
         assert_ne!(one_term, configuration);
+    }
+
+    /// The pairs' pin of [`pins`]'s configuration under `FP16`, as the function wrote it before it read the storage word.
+    const PAIRS_PIN: &str = "5ce0180dac0894cc484a8438ace277420c8a3ec487abbf602621c65059482213";
+    /// One term's pin, likewise.
+    const ONE_TERM_PIN: &str = "150519cb77668321690705d4e40e1355b4b899c76aee52b440ed8ba528879f7f";
+
+    /// **A half-stored graph has a pin of its own, and storage `0` keeps every pin it had** (ADR-0050 amendment of 2026-12-02):
+    /// the storage word `0` hashes nothing, so the pairs' and the one-term pins are those written before the word (frozen below as
+    /// the hex of the hashes this function gave before it read the word); the storage word `1` beside either term count is a pin
+    /// that differs from both counts' `f32`-stored pins and from each other.
+    ///
+    /// **Mutation.** Hash the storage word where it is `0`, leave it out where it is `1`, or write it without the terms (the pairs
+    /// stored in half then spell one term stored in `f32`): a row below fails.
+    #[test]
+    fn a_half_stored_graph_has_a_pin_of_its_own_and_storage_zero_keeps_the_pin() {
+        let configuration = pins().configuration().clone();
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let pin = |terms: u64, storage: u64| {
+            let plan = [
+                precision_role::PROMPT_ACTIVATION,
+                precision_role::DECODE_ACTIVATION,
+            ]
+            .map(|which| {
+                PrecisionRoleRepr::request(
+                    which,
+                    PrecisionRoleRepr::PREFERRED,
+                    fp16,
+                    [terms, storage, 0, 0],
+                )
+            });
+            graph_conv_configuration(&configuration, &plan).expect("pin")
+        };
+        let hex = |hash: &ContentHash| {
+            hash.digest()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        // storage 0: the pins of the pairs and of one term, as they were before the word
+        assert_eq!(hex(&pin(0, 0)), PAIRS_PIN);
+        assert_eq!(hex(&pin(1, 0)), ONE_TERM_PIN);
+        // storage 1 beside either count: a pin of its own
+        let (pairs_half, one_term_half) = (pin(0, 1), pin(1, 1));
+        for half in [&pairs_half, &one_term_half] {
+            assert_ne!(half, &pin(0, 0));
+            assert_ne!(half, &pin(1, 0));
+            assert_ne!(half, &configuration);
+        }
+        assert_ne!(pairs_half, one_term_half);
     }
 
     /// **An encoder's attention precision is part of its pins**: half-precision attention beside a format the model computes

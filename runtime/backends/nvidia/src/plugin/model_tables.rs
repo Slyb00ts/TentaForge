@@ -2383,8 +2383,12 @@ extern "C" fn set_precision_plan(
     context: *const ModelLoadContextRepr,
     plan: SliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
     answer_to: MutSliceRepr<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    arena_out: *mut u64,
 ) -> Status {
     crate::plugin::reason::word(|| {
+        if !ffi::can_write(arena_out) {
+            return Status::INVALID;
+        }
         let Ok(context) = read(context) else {
             return Status::INVALID;
         };
@@ -2403,20 +2407,23 @@ extern "C" fn set_precision_plan(
         {
             return Status::INVALID;
         }
+        // a graph load answers the arena a seat takes under the plan (ABI 69), a decoder's load none
         let answered = if graph::is_graph_handle(load.0.raw) {
             match graph::set_precision_plan(load, &context, &plan) {
                 Ok(answered) => Ok(answered),
                 Err(refusal) => return refusal.cross(),
             }
         } else {
-            (|| {
+            (|| -> NvidiaResult<Result<(Vec<_>, u64), String>> {
                 admitted(GroupFunction::SetPrecisionPlan)?;
                 let mut state = models();
                 let dev = state.device_of_load(load)?;
-                state.set_precision_plan(&dev, load, &context, &plan)
+                Ok(state
+                    .set_precision_plan(&dev, load, &context, &plan)?
+                    .map(|answered| (answered, 0)))
             })()
         };
-        let answered = match answered {
+        let (answered, arena) = match answered {
             Ok(Ok(answered)) => answered,
             Ok(Err(why)) => {
                 eprintln!("tenta-backend-nvidia precision plan refused: {why}");
@@ -2429,7 +2436,7 @@ extern "C" fn set_precision_plan(
                 return Status::INVALID;
             }
             into.copy_from_slice(&answered);
-            Status::OK
+            answer(arena_out, arena)
         })
         .unwrap_or(Status::INVALID)
     })
