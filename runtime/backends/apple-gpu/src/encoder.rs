@@ -264,9 +264,41 @@ impl EncoderEngine {
         }
         // the caches hold one input, not a window a seat (`encoder_layout::pass_pool_blocks`: one pass, or the
         // window where long inputs run as several), and never more than the plan's pool, which is what the host
-        // charged (a fitted pool that could not hold the window holds one pass)
-        let pool_blocks = crate::encoder_layout::pass_pool_blocks(family, seats.window as u64)
-            .min(seats.pool_blocks.max(1) as u64);
+        // charged: under one budget (`SeatPlan::budget`, where `pool_blocks` is an address range) the blocks its
+        // bytes hold within the model's cap, by the pool's one rule (`SeatPool::cache_blocks_within` of
+        // `first_cut_bytes`), and the pool is put under that budget (`SeatPool::hold_under`). A budget that holds no
+        // block refuses the load by name. The longest input taken is what the pool holds (`Self::longest_input`).
+        let page = crate::platform::page_bytes()
+            .ok_or(AppleRefusal::PlacementUnanswered("no Metal page size"))?;
+        let cache_buffers = 2 * plan.layers.len() as u64;
+        let mut seats = crate::placement::SeatPlan {
+            // an encoder's cache is half precision whatever a plan asked: its plan cannot ask more
+            cache: crate::placement::CacheKind::Half,
+            pool_blocks: usize::try_from(
+                crate::encoder_layout::pass_pool_blocks(family, seats.window as u64)
+                    .min(seats.pool_blocks.max(1) as u64),
+            )
+            .map_err(|_| AppleRefusal::OutOfRange)?,
+            ..seats
+        };
+        let mut pool = crate::seats::SeatPool::new(device, family.kv_elements() as u32, 64, seats)?;
+        if let Some(bytes) = seats.budget {
+            let held = pool.cache_blocks_within(pool.first_cut_bytes(bytes), cache_buffers, page);
+            // a pass's grid is whole tiles of 64 rows: a budget that holds no tile serves no input
+            if held * (crate::placement::METAL_BLOCK_POSITIONS as usize)
+                < ENCODER_TILE_ROWS as usize
+            {
+                return Err(AppleRefusal::PlacementUnanswered(
+                    "the pool's budget holds no encoder pass tile",
+                ));
+            }
+            if held < seats.pool_blocks {
+                seats.pool_blocks = held;
+                pool = crate::seats::SeatPool::new(device, family.kv_elements() as u32, 64, seats)?;
+            }
+            pool.hold_under(device.budget_ledger(), bytes, cache_buffers, page)?;
+        }
+        let pool_blocks = seats.pool_blocks as u64;
         let sizes = crate::encoder_layout::allocation_bytes(
             family,
             plan.layers.len() as u64,
@@ -275,8 +307,6 @@ impl EncoderEngine {
             pool_blocks,
         )
         .ok_or(AppleRefusal::OutOfRange)?;
-        let page = crate::platform::page_bytes()
-            .ok_or(AppleRefusal::PlacementUnanswered("no Metal page size"))?;
         let needed = sizes
             .iter()
             .try_fold(0_u64, |total, bytes| {
@@ -299,15 +329,8 @@ impl EncoderEngine {
         admit_budget()?;
         let kernels = KernelSet::compile(device)?;
         admit_budget()?;
-        // An encoder's cache is half precision whatever a plan asked: its plan cannot ask more.
-        let seats = crate::placement::SeatPlan {
-            cache: crate::placement::CacheKind::Half,
-            pool_blocks: usize::try_from(pool_blocks).map_err(|_| AppleRefusal::OutOfRange)?,
-            ..seats
-        };
-        let pool = crate::seats::SeatPool::new(device, family.kv_elements() as u32, 64, seats)?;
         let mut buffers = (0..2 * plan.layers.len())
-            .map(|_| device.allocate(pool.paging().key_cache_bytes()))
+            .map(|_| device.allocate_as(pool.holding(), pool.paging().key_cache_bytes()))
             .collect::<Result<Vec<_>, _>>()?;
         for bytes in family
             .pass_bytes(seats.window.min(MAX_ENCODER_POSITIONS))
@@ -469,8 +492,11 @@ impl EncoderEngine {
     /// The longest input for `output`: the positions the pool holds within the window and the model's context
     /// where an input past a pass runs as several, one pass within them elsewhere.
     fn input_bound(&self, output: u32) -> usize {
-        let held = self.pool.pool_blocks() * self.pool.paging().block_positions() as usize;
-        let reach = self.pool.window().min(held).min(self.plan.shape.context);
+        let reach = self
+            .pool
+            .window()
+            .min(self.held_positions())
+            .min(self.plan.shape.context);
         if self.passes(output) {
             reach
         } else {
@@ -498,7 +524,20 @@ impl EncoderEngine {
                 return rows;
             }
         }
-        self.pool.window().min(MAX_ENCODER_POSITIONS)
+        self.pass_reach() / (ENCODER_TILE_ROWS as usize) * (ENCODER_TILE_ROWS as usize)
+    }
+
+    /// The positions the pool's caches hold (one budget may cut them under the window).
+    fn held_positions(&self) -> usize {
+        self.pool.pool_blocks() * self.pool.paging().block_positions() as usize
+    }
+
+    /// The most rows one pass reaches: the window, one pass and what the pool holds.
+    fn pass_reach(&self) -> usize {
+        self.pool
+            .window()
+            .min(MAX_ENCODER_POSITIONS)
+            .min(self.held_positions())
     }
 
     /// Whether every product of this engine runs on the decode product for a short input, so a
@@ -574,9 +613,7 @@ impl EncoderEngine {
             )
             + last;
         let rows: usize = inputs.iter().map(|input| input.len()).sum();
-        if reach > self.pool.window().min(MAX_ENCODER_POSITIONS)
-            || rows > self.pool.window().min(MAX_ENCODER_POSITIONS)
-        {
+        if reach > self.pass_reach() || rows > self.pass_reach() {
             return Err(AppleRefusal::MalformedStepPayload("packed encode reach"));
         }
         self.pool.admit_batch(&[(seat, reach)])?;

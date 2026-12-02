@@ -2065,8 +2065,9 @@ impl AppleBackend {
         Ok(WorkspaceHandle::new(raw, self.generation))
     }
 
-    /// **What a workspace holds: nothing this backend can count yet.** No engine is cut, so no
-    /// seat, window or pool exists; a number here would be invented.
+    /// **What a workspace holds**: the window it serves, its seats and the pool they share. An encoder serves the
+    /// longest input its engine takes ([`served_window_of`]), so the host pins that window and refuses past it by
+    /// name.
     pub fn get_workspace_capacity(
         &self,
         workspace: WorkspaceHandle,
@@ -2090,7 +2091,7 @@ impl AppleBackend {
         let figures = engine.engine.seat_figures(0)?;
         Ok(WorkspaceCapacityRepr {
             struct_size: std::mem::size_of::<WorkspaceCapacityRepr>(),
-            served_window: engine.window,
+            served_window: served_window_of(engine.window, engine.engine.encode_window()),
             seats: u32::try_from(engine.engine.seat_count()).unwrap_or(u32::MAX),
             seats_reserved: 0,
             admission_padding: 0,
@@ -3901,4 +3902,27 @@ mod backend_front_tests {
         let next = backend.create(&info).expect("next incarnation");
         assert_eq!(next.generation(), 8);
     }
+}
+
+/// **The window a workspace serves**: the window its engine was cut for, held to the longest input an encoding engine
+/// takes (`encode_window`: one pass for an encoder that reads an input whole, the positions its pool holds for one
+/// whose long inputs run as several passes; zero for an engine with no encode path, which serves its window).
+fn served_window_of(window: u64, longest_input: usize) -> u64 {
+    if longest_input == 0 {
+        window
+    } else {
+        window.min(u64::try_from(longest_input).unwrap_or(u64::MAX))
+    }
+}
+
+/// **An encoder serves the longest input it takes** (ABI 9's `served_window`, which the host pins and refuses past by
+/// name): a bidirectional encoder of a 131,072 window and one 8,192-row pass serves 8,192; a causal one whose pool
+/// holds 15,136 positions of a 40,960 window serves 15,136; a decoder (no encode path) serves its window.
+#[test]
+fn an_encoder_serves_the_longest_input_it_takes() {
+    assert_eq!(served_window_of(131_072, 8_192), 8_192);
+    assert_eq!(served_window_of(40_960, 15_136), 15_136);
+    assert_eq!(served_window_of(40_960, 40_960), 40_960);
+    assert_eq!(served_window_of(4_096, 8_192), 4_096);
+    assert_eq!(served_window_of(32_768, 0), 32_768);
 }

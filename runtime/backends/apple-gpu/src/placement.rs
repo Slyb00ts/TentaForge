@@ -792,8 +792,9 @@ pub(crate) fn seat_plan(
         if let Some(family) = crate::encoder_layout::EncoderFamily::of(shape) {
             // **An encoder's caches hold one input whatever the seats** (`pass_pool_blocks`): the
             // budget holds its whole list, caches included, or no pool fits.
-            // The whole window where long inputs run as several passes, else (or where the window does not fit)
-            // one pass.
+            // The positions of one input: the whole window where long inputs run as several passes and the budget
+            // holds it, else one pass. It is one road either way: the engine runs the same passes over the pool it
+            // is given, and the longest input it takes is what that pool holds (`EncoderEngine::longest_input`).
             let held = |positions: u64| -> AppleResult<bool> {
                 let engine = engine_buffers(shape, seats, positions, policy.prefill_chunk_tokens)?
                     .into_iter()

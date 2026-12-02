@@ -196,15 +196,21 @@ pub(crate) fn encoder_buffers(
 /// the caches hold the widest pass (`MAX_ENCODER_POSITIONS`, or the window where it is shorter)
 /// whatever the seat count, and the whole window for a family whose long inputs run as several passes
 /// ([`EncoderFamily::passes_long_inputs`]).
+///
+/// The positions are the shared rule's (`tenta_cache::kv_extents::encode_request_positions`, one encode request's
+/// reservation on every device): a family that passes long inputs is a causal encoder with no continuation reader,
+/// any other is read whole in one pass (the packed bound is the pass).
 pub(crate) fn pass_pool_blocks(family: EncoderFamily, window: u64) -> u64 {
-    let positions = if family.passes_long_inputs() {
-        window
-    } else {
-        window.min(MAX_ENCODER_POSITIONS as u64)
-    };
-    positions
-        .div_ceil(crate::placement::METAL_BLOCK_POSITIONS)
-        .max(1)
+    let block = crate::placement::METAL_BLOCK_POSITIONS;
+    let positions = tenta_cache::kv_extents::encode_request_positions(
+        block as usize,
+        !family.passes_long_inputs(),
+        false,
+        MAX_ENCODER_POSITIONS,
+        usize::try_from(window).unwrap_or(usize::MAX),
+    )
+    .unwrap_or(MAX_ENCODER_POSITIONS);
+    (positions as u64).div_ceil(block).max(1)
 }
 
 pub(crate) fn allocation_bytes(
@@ -227,4 +233,24 @@ pub(crate) fn allocation_bytes(
         family.pass_bytes(usize::try_from(positions.min(MAX_ENCODER_POSITIONS as u64)).ok()?)?,
     );
     Some(bytes)
+}
+
+/// **An encoder's pool holds one input**: the Qwen3 families hold the window (the shared `encode_request_positions`
+/// rule for a causal encoder), the others one pass under it.
+#[test]
+fn an_encoder_pool_holds_one_input() {
+    let block = crate::placement::METAL_BLOCK_POSITIONS;
+    assert_eq!(
+        pass_pool_blocks(EncoderFamily::Qwen3Large, 40_960),
+        40_960 / block
+    );
+    assert_eq!(
+        pass_pool_blocks(EncoderFamily::Qwen3Small, 1_000),
+        1_000_u64.div_ceil(block)
+    );
+    assert_eq!(
+        pass_pool_blocks(EncoderFamily::Nemotron, 131_072),
+        MAX_ENCODER_POSITIONS as u64 / block
+    );
+    assert_eq!(pass_pool_blocks(EncoderFamily::Gemma, 2_048), 2_048 / block);
 }
