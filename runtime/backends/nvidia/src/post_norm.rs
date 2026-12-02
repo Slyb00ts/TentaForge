@@ -26,6 +26,7 @@ use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
 use crate::vision::{VisionTensors, f32_bytes};
+use post_norm_kernels::LinearTile;
 use tenta_device::plugin::repr::{
     ENCODE_OUTPUT_FIRST_HIDDEN, ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN,
 };
@@ -219,7 +220,8 @@ struct Kernels {
     _modules: Vec<Arc<LoadedModule>>,
     linear: Function,
     linear_narrow: Function,
-    /// The card's multiprocessors, which choose a product's tile ([`post_norm_kernels::linear_runs_wide`]).
+    linear_deep: Function,
+    /// The card's multiprocessors, which choose a product's tile ([`post_norm_kernels::linear_tile`]).
     multiprocessors: u32,
     embed: Function,
     layer_norm: Function,
@@ -354,6 +356,11 @@ impl NvidiaPostNormEngine {
             linear_narrow: load_kernel(
                 card,
                 e(post_norm_kernels::post_norm_linear_narrow_f32(t))?,
+                &mut keep,
+            )?,
+            linear_deep: load_kernel(
+                card,
+                e(post_norm_kernels::post_norm_linear_deep_f32(t))?,
                 &mut keep,
             )?,
             multiprocessors: card.info().multiprocessors,
@@ -525,22 +532,25 @@ impl NvidiaPostNormEngine {
         flags: u32,
     ) -> R<()> {
         let (c, function) =
-            if post_norm_kernels::linear_runs_wide(rows, w.m, self.kernels.multiprocessors) {
-                (
+            match post_norm_kernels::linear_tile(rows, w.m, self.kernels.multiprocessors) {
+                LinearTile::Wide => (
                     post_norm_kernels::linear_launch_config(rows, w.m),
                     &self.kernels.linear,
-                )
-            } else {
-                (
+                ),
+                LinearTile::Narrow => (
                     post_norm_kernels::linear_narrow_launch_config(rows, w.m),
                     &self.kernels.linear_narrow,
-                )
+                ),
+                LinearTile::Deep => (
+                    post_norm_kernels::linear_deep_launch_config(rows, w.m),
+                    &self.kernels.linear_deep,
+                ),
             };
         let c = c.ok_or("product launch")?;
         function.launch(
             c.grid,
             c.block,
-            0,
+            c.dynamic_shared_bytes,
             &[
                 Arg::Ptr(x),
                 Arg::Ptr(&w.w),

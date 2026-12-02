@@ -1,8 +1,9 @@
 // =============================================================================
 // File: post_norm_kernels.rs
-// Description: The post-norm encoder's kernels on a card: the two product tiles (`post_norm_linear_f32`, 128 tokens by 128
-//              outputs, and `post_norm_linear_narrow_f32`, 128 by 64) give every output the same bits, so the engine's
-//              choice of tile by a pass's rows (`linear_runs_wide`) moves no bit; the attention (`post_norm_attention_f32`)
+// Description: The post-norm encoder's kernels on a card: the three product tiles (`post_norm_linear_f32`, 128 tokens by
+//              128 outputs, `post_norm_linear_narrow_f32`, 128 by 64, and `post_norm_linear_deep_f32`, 128 by 64 in stages
+//              of 32 columns) give every output the same bits, so the engine's choice of tile by a pass's rows
+//              (`linear_tile`) moves no bit; the attention (`post_norm_attention_f32`)
 //              answers an f64 definition of softmax attention and a sequence's rows are the same bits alone and packed
 //              beside others.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test post_norm_kernels -- --ignored --test-threads=1
@@ -12,25 +13,26 @@
 
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::post_norm_kernels::{
-    LINEAR_GELU, LINEAR_RESIDUAL, attention_launch_config, linear_launch_config,
-    linear_narrow_launch_config, post_norm_attention_f32, post_norm_linear_f32,
-    post_norm_linear_narrow_f32,
+    LINEAR_GELU, LINEAR_RESIDUAL, attention_launch_config, linear_deep_launch_config,
+    linear_launch_config, linear_narrow_launch_config, post_norm_attention_f32,
+    post_norm_linear_deep_f32, post_norm_linear_f32, post_norm_linear_narrow_f32,
 };
 use tenta_backend_nvidia::kernel::Target;
 
-/// **Both tiles answer the same bits** on ragged token counts, every epilogue (plain, residual, GELU) and outputs split
+/// **Every tile answers the same bits** on ragged token counts, every epilogue (plain, residual, GELU) and outputs split
 /// into three parts, with values of mixed signs and scales (ignored: a card).
 ///
 /// **Mutation caught.** A tile whose sum runs in another order (columns split across threads, a second accumulator), an
 /// epilogue that adds the residual before the bias, or a quad written to the wrong part differs in some output.
 #[test]
 #[ignore = "a card"]
-fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
+fn every_product_tile_answers_the_same_bits() {
     let card = Driver::load().expect("driver").open(0).expect("card");
     let target = Target::of_capability(card.info().compute_capability).expect("a known card");
-    let (wide_ptx, narrow_ptx) = (
+    let (wide_ptx, narrow_ptx, deep_ptx) = (
         post_norm_linear_f32(target).expect("wide"),
         post_norm_linear_narrow_f32(target).expect("narrow"),
+        post_norm_linear_deep_f32(target).expect("deep"),
     );
     let wide_module = card.load_ptx(wide_ptx.image.text()).expect("wide module");
     let narrow_module = card
@@ -42,6 +44,10 @@ fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
     let narrow = narrow_module
         .function(&narrow_ptx.descriptor.name)
         .expect("narrow");
+    let deep_module = card.load_ptx(deep_ptx.image.text()).expect("deep module");
+    let deep = deep_module
+        .function(&deep_ptx.descriptor.name)
+        .expect("deep");
     let mut seed = 0x9e37_79b9_u32;
     let mut value = || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -49,9 +55,9 @@ fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
         // scales from 1/64 to 4, so sums cancel and round differently in any other order
         (unit * f64::from(1_u32 << (seed & 7)) / 32.0) as f32
     };
-    // `(n, k, m, part, flags)`
+    // `(n, k, m, part, flags)`, `k` a multiple of the deep tile's 32-column stage
     let shapes = [
-        (1, 16, 128, 128, 0),
+        (1, 32, 128, 128, 0),
         (127, 64, 256, 256, LINEAR_RESIDUAL),
         (129, 1024, 384, 128, 0),
         (300, 1024, 1024, 1024, LINEAR_RESIDUAL),
@@ -75,6 +81,7 @@ fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
                 &narrow,
                 linear_narrow_launch_config(n, m).expect("narrow launch"),
             ),
+            (&deep, linear_deep_launch_config(n, m).expect("deep launch")),
         ] {
             // the residual is read from and written to the same buffer, as the engine does
             let out = alloc(&res);
@@ -82,7 +89,7 @@ fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
                 .launch(
                     config.grid,
                     config.block,
-                    0,
+                    config.dynamic_shared_bytes,
                     &[
                         Arg::Ptr(&xb),
                         Arg::Ptr(&wb),
@@ -105,7 +112,7 @@ fn the_wide_and_the_narrow_tile_answer_the_same_bits() {
         }
         assert_ne!(answers[0], res, "{n}x{k}x{m}: the product wrote nothing");
         assert!(
-            answers[0] == answers[1],
+            answers[0] == answers[1] && answers[0] == answers[2],
             "{n}x{k}x{m} part {part} flags {flags}: the tiles differ"
         );
         println!("{n} tokens, {k} to {m} (parts of {part}, flags {flags}): the same bits");
