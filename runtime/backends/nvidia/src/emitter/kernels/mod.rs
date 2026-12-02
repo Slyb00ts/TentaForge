@@ -19,6 +19,7 @@ pub mod encoder_attention;
 pub mod encoder_elementwise;
 pub mod encoder_flash;
 pub mod f16_gemm;
+pub mod gemma4_head;
 pub mod gemma4_kernels;
 pub mod graph_conv_mma;
 pub mod graph_program;

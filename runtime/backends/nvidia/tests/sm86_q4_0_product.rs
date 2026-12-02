@@ -48,6 +48,11 @@ impl Draw {
     }
 }
 
+/// The same bits, or a NaN on both sides: a NaN's payload is the device's.
+fn same(got: f32, want: f32) -> bool {
+    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
+}
+
 /// **The card's quantiser and products answer the CPU oracle's bits** (ignored: a card).
 ///
 /// Every shape runs the quantiser and every product built for its token count: the matrix-vector product at each count
@@ -104,6 +109,14 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
             *value = sign * f32::from_bits(0x0000_1000 + 0x37 * index as u32);
         }
         inputs[70] = 0.0;
+        // a NaN in token 1's first block and an infinity in token 2's second: each block takes a NaN scale, so every
+        // output of those tokens is NaN
+        if m >= 2 {
+            inputs[k + 5] = f32::NAN;
+        }
+        if m >= 3 {
+            inputs[2 * k + 40] = f32::INFINITY;
+        }
         let (codes, scales, _) = gemma4_oracle::q8_blocks(&inputs, m, k, 32).expect("oracle codes");
         let expected =
             gemma4_oracle::q4_0_product(&plane, n, k, &inputs, m).expect("oracle product");
@@ -146,9 +159,8 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         for (block, record) in got_records.as_chunks::<8>().0.iter().enumerate() {
             let scale = f32::from_le_bytes(record[..4].try_into().expect("four"));
             let sum = i32::from_le_bytes(record[4..].try_into().expect("four"));
-            assert_eq!(
-                scale.to_bits(),
-                scales[block].to_bits(),
+            assert!(
+                same(scale, scales[block]),
                 "{n}x{k}x{m}: block {block}'s scale"
             );
             let own: i32 = codes[block * 32..block * 32 + 32]
@@ -215,7 +227,7 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
                 .0
                 .iter()
                 .zip(&expected)
-                .filter(|(a, b)| u32::from_le_bytes(**a) != b.to_bits())
+                .filter(|(a, b)| !same(f32::from_le_bytes(**a), **b))
                 .count();
             assert_eq!(
                 mismatched, 0,

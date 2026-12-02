@@ -38,13 +38,14 @@ tenta-numerics = { path = "../../crates/numerics" }
 # A Piper voice's tensors and convolution table rebuilt from the sealed arena, the host step between its two runs (log
 # durations to frames, clamped to the voice's bound) and the Philox noise every backend draws (TF-P02-082, group 34).
 tenta-tts = { path = "../../crates/tts" }
+# The block sizes of the file's encodings, and the registered GGUF block decode the K-quant gather is compared with
+# bit for bit.
+tenta-quant = { path = "../../crates/quant" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../../crates/test-models" }
 tenta-reference = { path = "../../crates/reference" }
-# The registered GGUF block decode, the ground truth the K-quant gather is compared with bit for bit.
-tenta-quant = { path = "../../crates/quant" }
 # The drafter's converter, for the example that checks the drafter against the target's own continuation.
 tenta-serving = { path = "../../crates/serving" }
 tenta-model-runtime = { path = "../../crates/model-runtime" }

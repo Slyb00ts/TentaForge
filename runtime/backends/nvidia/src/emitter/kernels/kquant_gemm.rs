@@ -102,7 +102,7 @@ const KQ_SUPER: usize = 256;
 /// Bytes of a ggml Q4_K block, of a Q5_K block and of a Q6_K block.
 const KQ_Q4K_RAW: usize = 144;
 const KQ_Q5K_RAW: usize = 176;
-const KQ_Q6K_RAW: usize = 210;
+const KQ_Q6K_RAW: usize = tenta_quant::Q6_K_BLOCK_BYTES;
 /// Bytes of one 16-row tile's super-block in the repacked layouts.
 const KQ_Q4K_TILE: u32 = 16 * KQ_Q4K_RAW as u32;
 const KQ_Q5K_TILE: u32 = 16 * KQ_Q5K_RAW as u32;

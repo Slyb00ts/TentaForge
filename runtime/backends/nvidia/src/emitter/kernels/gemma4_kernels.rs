@@ -33,7 +33,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Threads of a row kernel; the norms' order depends on it.
-const ROW_THREADS: u32 = 256;
+pub(super) const ROW_THREADS: u32 = 256;
 
 /// Elements of a per-layer input slice: one a thread.
 pub const PER_LAYER_WIDTH: u32 = 256;
@@ -43,7 +43,7 @@ const ROOT_TWO_OVER_PI: u32 = 0x3F4C_422A;
 /// `0.044715` in `f32`.
 const CUBIC: u32 = 0x3D37_2713;
 
-fn regs(k: &mut KernelBuilder, class: RegClass, count: usize) -> Vec<Reg> {
+pub(super) fn regs(k: &mut KernelBuilder, class: RegClass, count: usize) -> Vec<Reg> {
     (0..count).map(|_| k.reg(class)).collect()
 }
 
@@ -78,7 +78,7 @@ fn emit_gelu(k: &mut KernelBuilder, x: Reg) -> Reg {
 /// A row's inverse root by `rms_norm_f32`'s order from each thread's partial sum of squares `partial`: the butterfly,
 /// the warp sums to the 32 shared bytes at `slot`, the eight added in order from `+0`, then `1 / sqrt(total / count +
 /// eps)`. Every thread of the block runs it and gets the inverse.
-fn emit_inverse(
+pub(super) fn emit_inverse(
     k: &mut KernelBuilder,
     partial: Reg,
     lane: Reg,
@@ -122,13 +122,48 @@ fn emit_inverse(
 }
 
 /// The thread, lane and warp of a row kernel.
-fn emit_thread(k: &mut KernelBuilder) -> (Reg, Reg, Reg) {
+pub(super) fn emit_thread(k: &mut KernelBuilder) -> (Reg, Reg, Reg) {
     let r = regs(k, RegClass::B32, 3);
     let (tid, lane, wid) = (r[0], r[1], r[2]);
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {wid}, {tid}, 5;"));
     (tid, lane, wid)
+}
+
+/// A row's base address (`row` of `x`, `w` values) and this thread's sum of squares of its elements `tid + 256 j`
+/// from `+0`, each first multiplied by `scale` and written back where there is one.
+pub(super) fn emit_row_squares(
+    k: &mut KernelBuilder,
+    x: Reg,
+    row: Reg,
+    tid: Reg,
+    w: Reg,
+    scale: Option<Reg>,
+) -> Result<(Reg, Reg), EmitError> {
+    let (base, at) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let i = k.reg(RegClass::B32);
+    let f = regs(k, RegClass::F32, 3);
+    let (partial, v, square) = (f[0], f[1], f[2]);
+    let more = k.reg(RegClass::Pred);
+    k.line(format!("mul.wide.u32 {base}, {row}, {w};"));
+    k.line(format!("shl.b64 {base}, {base}, 2;"));
+    k.line(format!("add.u64 {base}, {base}, {x};"));
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("SUM")?;
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {base};"));
+    k.line(format!("ld.global.f32 {v}, [{at}];"));
+    if let Some(scale) = scale {
+        k.line(format!("mul.rn.f32 {v}, {v}, {scale};"));
+        k.line(format!("st.global.f32 [{at}], {v};"));
+    }
+    k.line(format!("mul.rn.f32 {square}, {v}, {v};"));
+    k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
+    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra SUM;"));
+    Ok((base, partial))
 }
 
 /// The code and record addresses of element `element` of row `row` (`w` wide) and of its block.
@@ -191,28 +226,12 @@ pub fn gemma4_norm_q8_f32(target: Target, entry: bool) -> Result<PtxKernel, Emit
     let (tid, lane, wid) = emit_thread(&mut k);
     let r = regs(&mut k, RegClass::B32, 2);
     let (row, i) = (r[0], r[1]);
-    let (base, at) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-    let f = regs(&mut k, RegClass::F32, 4);
-    let (partial, v, g, square) = (f[0], f[1], f[2], f[3]);
+    let at = k.reg(RegClass::B64);
+    let f = regs(&mut k, RegClass::F32, 2);
+    let (v, g) = (f[0], f[1]);
     let more = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
-    k.line(format!("mul.wide.u32 {base}, {row}, {w};"));
-    k.line(format!("shl.b64 {base}, {base}, 2;"));
-    k.line(format!("add.u64 {base}, {base}, {x};"));
-    k.line(format!("mov.b32 {partial}, 0f00000000;"));
-    k.line(format!("mov.u32 {i}, {tid};"));
-    k.label("SUM")?;
-    k.line(format!("mad.wide.u32 {at}, {i}, 4, {base};"));
-    k.line(format!("ld.global.f32 {v}, [{at}];"));
-    if let Some(scale) = scale {
-        k.line(format!("mul.rn.f32 {v}, {v}, {scale};"));
-        k.line(format!("st.global.f32 [{at}], {v};"));
-    }
-    k.line(format!("mul.rn.f32 {square}, {v}, {v};"));
-    k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
-    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
-    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
-    k.line(format!("@{more} bra SUM;"));
+    let (base, partial) = emit_row_squares(&mut k, x, row, tid, w, scale)?;
     let inverse = emit_inverse(&mut k, partial, lane, wid, w, eps, 0);
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("QUANTISE")?;
