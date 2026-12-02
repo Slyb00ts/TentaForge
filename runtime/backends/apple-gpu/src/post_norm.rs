@@ -42,6 +42,15 @@ use tenta_execution_artifact::ResidentMetadata;
 /// The Metal source of the post-norm encoder's own kernels, compiled after `WHISPER_SOURCE`.
 const POST_NORM_SOURCE: &str = include_str!("post_norm.metal");
 
+/// The rows from which a pass's products take the wide tile (`pn_gemm_f32_wide`, two simdgroups of 32 rows by 64
+/// columns) over the narrow one (`pn_gemm_f32_narrow`, one simdgroup of 32 by 32): the wide reloads A half as often,
+/// the narrow keeps more threadgroups on a short pass and pads a sequence to 32 rows, not 64. Measured on the Polish
+/// reranker in group 20, 512-token pairs (M5 Max): the narrow is faster up to four pairs (2,048 rows: 0.1124 against
+/// 0.1138 s), the two are even at six (3,072 rows: 0.1645 against 0.1641 s), and the wide is faster past them (sixteen:
+/// 0.405 against 0.417 s). Both give the same bits:
+/// `post_norm_tests::the_wide_tile_answers_the_narrow_tiles_bits` holds sequences alone below this and together above it.
+pub(crate) const GEMM_WIDE_ROWS: usize = 3072;
+
 /// The queries one threadgroup of `pn_attention` takes, from its sequence's first row.
 const ATTENTION_TILE_ROWS: usize = 32;
 
@@ -238,9 +247,14 @@ fn gemm<'s>(
     (columns, depth): (u32, u32),
 ) -> Result<(), MetalError> {
     let flags = if gelu { 2 } else { 0 } | if residual { 4 } else { 0 };
+    let (pipeline, tile_columns, tile_rows) = if words.rows >= GEMM_WIDE_ROWS {
+        (&pipelines.gemm_wide, 64, 64)
+    } else {
+        (&pipelines.gemm_narrow, 32, 32)
+    };
     run(
         pass,
-        &pipelines.gemm,
+        pipeline,
         [
             whole(input),
             linear.plane.part(),
@@ -249,8 +263,12 @@ fn gemm<'s>(
         ],
         [whole(into)],
         &[words.rows_word, columns, depth, flags],
-        [(columns as usize).div_ceil(32), words.rows.div_ceil(64), 1],
-        [256, 1, 1],
+        [
+            (columns as usize).div_ceil(tile_columns),
+            words.rows.div_ceil(tile_rows),
+            1,
+        ],
+        [tile_rows, 1, 1],
     )
 }
 
@@ -273,7 +291,8 @@ fn layer_norm<'s>(
 }
 
 struct Pipelines {
-    gemm: MetalPipeline,
+    gemm_narrow: MetalPipeline,
+    gemm_wide: MetalPipeline,
     layer_norm: MetalPipeline,
     embed: MetalPipeline,
     attention: MetalPipeline,
@@ -286,7 +305,8 @@ impl Pipelines {
             crate::whisper::WHISPER_SOURCE
         ))?;
         Ok(Self {
-            gemm: device.pipeline(&library, "pn_gemm_f32")?,
+            gemm_narrow: device.pipeline(&library, "pn_gemm_f32_narrow")?,
+            gemm_wide: device.pipeline(&library, "pn_gemm_f32_wide")?,
             layer_norm: device.pipeline(&library, "ws_layer_norm")?,
             embed: device.pipeline(&library, "pn_embed")?,
             attention: device.pipeline(&library, "pn_attention")?,

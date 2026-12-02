@@ -23,14 +23,15 @@ fn hash(domain: &str) -> ContentHash {
 }
 
 /// A small encoder of the head width the kernels compute: width 128, two heads of 64, feed-forward 256, two layers,
-/// a position table of 1,100 rows (past one block of 1,024 keys), 40 words.
+/// a position table of 4,200 rows (a sequence past one block of 1,024 keys, and the window of
+/// `post_norm::GEMM_WIDE_ROWS` rows and 1,100 more the tiles' test cuts), 40 words.
 fn small() -> PostNormMetadata {
     PostNormMetadata {
         hidden: 128,
         heads: 2,
         feed_forward: 256,
         layers: 2,
-        positions: 1100,
+        positions: 4200,
         vocabulary: 40,
         epsilon_bits: 1e-5_f32.to_bits(),
         classes: 1,
@@ -395,6 +396,49 @@ fn a_sequence_with_no_number_reaches_no_other_sequence() {
             bits(&after),
             bits(&alone),
             "output {output} after stale NaN rows"
+        );
+    }
+}
+
+/// **The products' two tiles answer the same bits**: sequences of 7 and 1,030 tokens alone run their products on the
+/// narrow tile, and beside a sequence of `GEMM_WIDE_ROWS` tokens in one pass on the wide one; every output is the same
+/// bits.
+///
+/// **Mutation caught.** A wide tile that rounds its bias otherwise than the narrow.
+#[test]
+fn the_wide_tile_answers_the_narrow_tiles_bits() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let wide = crate::post_norm::GEMM_WIDE_ROWS;
+    let (mut engine, arena, _) = small_engine(&device, wide + 1100);
+    let short: Vec<u32> = (0..7).map(|i| (i * 3 + 2) % 40).collect();
+    let middle: Vec<u32> = (0..1030).map(|i| (i * 7 + 5) % 40).collect();
+    let long: Vec<u32> = (0..u32::try_from(wide).expect("rows"))
+        .map(|i| (i * 11 + 1) % 40)
+        .collect();
+    assert!(short.len() + middle.len() < wide);
+    for output in [
+        ENCODE_OUTPUT_FIRST_HIDDEN,
+        ENCODE_OUTPUT_HIDDEN,
+        ENCODE_OUTPUT_MEAN_HIDDEN,
+    ] {
+        let alone = engine
+            .encode(&device, &arena, 0, &[&short, &middle], output)
+            .expect("on the narrow tile");
+        let beside = engine
+            .encode(&device, &arena, 0, &[&short, &long, &middle], output)
+            .expect("on the wide tile");
+        assert_eq!(
+            bits(&beside[0]),
+            bits(&alone[0]),
+            "output {output}, 7 tokens"
+        );
+        assert_eq!(
+            bits(&beside[2]),
+            bits(&alone[1]),
+            "output {output}, 1,030 tokens"
         );
     }
 }

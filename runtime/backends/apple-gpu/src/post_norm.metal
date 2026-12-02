@@ -149,59 +149,71 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
 }
 
 // C[M, N] = A[M, K] . W[N, K]^T + bias[N] (exact GELU) (+ residual[M, N]), all f32, on the simdgroup matrix unit. A
-// threadgroup is eight simdgroups in a 4 (rows) by 2 (columns) arrangement of 16 by 16 tiles, 64 rows by 32 columns;
-// each simdgroup loads its operand tiles straight from device memory, sixteen of K a turn, and sums in ascending steps
-// of eight. An output's sum reads its own row of A and its own row of W in the same order whatever tile or pass serves
-// it, so a row is the same bits alone and inside any batch. N is a multiple of 32 and K of 16 (the encoder's widths);
-// the buffers hold the rows rounded up to 64, so a tile past M reads and writes rows no answer reads.
+// threadgroup is GROUP_ROWS simdgroups one above the other, each 32 rows by COLUMNS columns of 8 x 8 fragments: the
+// narrow tile one simdgroup of 32 by 32, the wide two of 32 by 64. A simdgroup holds the accumulators and loads its four
+// fragments of A and COLUMNS / 8 of W straight from device memory, eight of K a turn, summing in ascending steps of
+// eight. Every loop over the fragments is unrolled whole: a fragment array the
+// compiler cannot keep in registers is spilled, which made the tile eight times slower. The two widths run the same
+// product on the same fragments in the same order, so an output is the same bits under either; the engine takes the
+// wider for a pass of `GEMM_WIDE_ROWS` rows or more. An output's sum reads its own row of A and its own row of W in the
+// same order whatever tile or pass serves it, so a row is the same bits alone and inside any batch. N is a multiple of
+// 64 and K of 8 (the encoder's widths); the buffers hold the rows rounded up to 64, so a tile past M reads and writes
+// rows no answer reads.
 // p = {M, N, K, flags}; flags: 2 gelu, 4 residual (the bias is always added).
+template <uint COLUMNS, uint GROUP_ROWS>
 kernel void pn_gemm_f32(device const float *a [[buffer(0)]], device const float *w [[buffer(1)]],
                         device const float *bias [[buffer(2)]],
                         device const float *residual [[buffer(3)]], device float *c [[buffer(4)]],
                         constant P8 &args [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_simdgroup]],
                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint FC = COLUMNS / 8;
     constant uint *p = args.w;
     const uint columns = p[1], depth = p[2], flags = p[3];
-    const uint row0 = group.y * 64 + (simd_group % 4) * 16;
-    const uint column0 = group.x * 32 + (simd_group / 4) * 16;
+    const uint row0 = group.y * (32 * GROUP_ROWS) + simd_group * 32;
+    const uint column0 = group.x * COLUMNS;
     device const float *a_rows = a + ulong(row0) * depth;
     device const float *w_rows = w + ulong(column0) * depth;
-    simdgroup_float8x8 acc[2][2];
-    for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) {
+    simdgroup_float8x8 acc[4][FC];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < FC; ++j) {
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
-    for (uint k = 0; k < depth; k += 16) {
-        simdgroup_float8x8 am[2][2], bm[2][2];
-        for (uint h = 0; h < 2; ++h) {
-            for (uint i = 0; i < 2; ++i) {
-                simdgroup_load(am[h][i], a_rows + ulong(8 * i) * depth + k + 8 * h, depth);
-                simdgroup_load(bm[h][i], w_rows + ulong(8 * i) * depth + k + 8 * h, depth, 0, true);
-            }
+    for (uint k = 0; k < depth; k += 8) {
+        simdgroup_float8x8 am[4], bm[FC];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) {
+            simdgroup_load(am[i], a_rows + ulong(8 * i) * depth + k, depth);
         }
-        for (uint h = 0; h < 2; ++h) {
-            for (uint i = 0; i < 2; ++i) {
-                for (uint j = 0; j < 2; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], am[h][i], bm[h][j], acc[i][j]);
-                }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < FC; ++j) {
+            simdgroup_load(bm[j], w_rows + ulong(8 * j) * depth + k, depth, 0, true);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < FC; ++j) {
+                simdgroup_multiply_accumulate(acc[i][j], am[i], bm[j], acc[i][j]);
             }
         }
     }
     device float *out = c + ulong(row0) * columns + column0;
-    for (uint i = 0; i < 2; ++i) {
-        for (uint j = 0; j < 2; ++j) {
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < FC; ++j) {
             simdgroup_store(acc[i][j], out + ulong(8 * i) * columns + 8 * j, columns);
         }
     }
-    // the epilogue over the tile the simdgroup stored: lane l holds the elements l + 32 n, row l / 16 + 2 n
+    // the epilogue over the tile the simdgroup stored, a row's columns over the lanes
     simdgroup_barrier(mem_flags::mem_device);
-    const uint column = column0 + lane % 16;
-    const float add = bias[column];
-    for (uint n = 0; n < 8; ++n) {
-        const ulong at = ulong(row0 + lane / 16 + 2 * n) * columns + column;
-        float value = c[at] + add;
+    for (uint e = lane; e < 32 * COLUMNS; e += 32) {
+        const uint column = column0 + e % COLUMNS;
+        const ulong at = ulong(row0 + e / COLUMNS) * columns + column;
+        float value = c[at] + bias[column];
         if (flags & 2u) {
             value = gelu_exact(value);
         }
@@ -211,3 +223,10 @@ kernel void pn_gemm_f32(device const float *a [[buffer(0)]], device const float 
         c[at] = value;
     }
 }
+
+template [[host_name("pn_gemm_f32_narrow")]] kernel void pn_gemm_f32<32, 1>(
+    device const float *, device const float *, device const float *, device const float *, device float *,
+    constant P8 &, uint2, uint, uint);
+template [[host_name("pn_gemm_f32_wide")]] kernel void pn_gemm_f32<64, 2>(
+    device const float *, device const float *, device const float *, device const float *, device float *,
+    constant P8 &, uint2, uint, uint);
