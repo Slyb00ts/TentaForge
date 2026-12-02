@@ -2279,6 +2279,45 @@ impl ProgramPart {
             Self::Bielik(program) => program,
         }
     }
+
+    /// **The program's weight arena**: what the placement report, the weight tiers and the streaming of layers read,
+    /// whatever program runs.
+    fn weights(&self) -> &WeightArena {
+        match self {
+            Self::Bielik(program) => &program.weights,
+        }
+    }
+
+    /// [`Self::weights`], to write: the load's bytes, a layer staged or streamed.
+    fn weights_mut(&mut self) -> &mut WeightArena {
+        match self {
+            Self::Bielik(program) => &mut program.weights,
+        }
+    }
+
+    /// **The address of the residual a pass carries**: what a pipeline's seam copies between the cards.
+    fn hidden_va(&self) -> u64 {
+        match self {
+            Self::Bielik(program) => program.working.hidden.va(),
+        }
+    }
+
+    /// **The model's layer count**, `None` before a model is resident.
+    fn layers(&self) -> Option<usize> {
+        match self {
+            Self::Bielik(program) => program
+                .resident
+                .as_ref()
+                .map(|resident| resident.layers.len()),
+        }
+    }
+
+    /// **Whether the program's model is resident**, so a pass may pack the prompt chunks of several seats.
+    fn batched(&self) -> bool {
+        match self {
+            Self::Bielik(program) => program.resident.is_some(),
+        }
+    }
 }
 
 /// **The Bielik layer plan's own part of a dense engine** ([`ProgramPart::Bielik`]).
@@ -3960,7 +3999,7 @@ impl NativePrefillEngine {
     /// unguarded base-plus-offset to anyone who asked; it had no caller, and a boundary with a
     /// second ungated exit would be the rotary hole again.
     pub fn load_weights(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.program.bielik_mut().weights.write(offset, bytes)
+        self.program.weights_mut().write(offset, bytes)
     }
 
     /// **Stages layer `index` before the plan being built names it** (ADR-0040): a no-op for a
@@ -3974,16 +4013,16 @@ impl NativePrefillEngine {
         plan: &mut Vec<Dispatch>,
         dispatched: &mut usize,
     ) -> io::Result<Duration> {
-        if !self.program.bielik().weights.tiers().streams_layer(index) {
+        if !self.program.weights().tiers().streams_layer(index) {
             return Ok(Duration::ZERO);
         }
         let mut elapsed = Duration::ZERO;
-        if self.program.bielik().weights.tiers().needs_flush(index) {
+        if self.program.weights().tiers().needs_flush(index) {
             *dispatched += plan.len();
             elapsed = self.submit_streamed(plan)?;
             plan.clear();
         }
-        self.program.bielik_mut().weights.tiers_mut().stage(index)?;
+        self.program.weights_mut().tiers_mut().stage(index)?;
         Ok(elapsed)
     }
 
@@ -3992,9 +4031,9 @@ impl NativePrefillEngine {
     /// so a slot is rewritten only after the submission that read it has been observed done. A
     /// submission that fails leaves its slots named, and the next pass refuses.
     fn submit_streamed(&mut self, plan: &[Dispatch]) -> io::Result<Duration> {
-        self.program.bielik_mut().weights.tiers_mut().submitting();
+        self.program.weights_mut().tiers_mut().submitting();
         let elapsed = self.submit(plan)?;
-        self.program.bielik_mut().weights.tiers_mut().completed();
+        self.program.weights_mut().tiers_mut().completed();
         Ok(elapsed)
     }
 
@@ -4002,7 +4041,7 @@ impl NativePrefillEngine {
     /// what its spill file takes on disk, and the first streamed layer — the operator's figures.
     #[must_use]
     pub fn weight_tiers(&self) -> (u64, u64, u64, Option<usize>) {
-        let tiers = self.program.bielik().weights.tiers();
+        let tiers = self.program.weights().tiers();
         (
             tiers.streamed_bytes(),
             tiers.staging_bytes(),
@@ -4292,7 +4331,7 @@ impl NativePrefillEngine {
             && self.tensor.is_none()
             && !self.is_pipelined()
             && self.omission == StageOmission::default()
-            && self.program.bielik().resident.is_some()
+            && self.program.batched()
     }
 
     /// **Several seats' prompt chunks as one packed pass** (TF-P02-100, ADR-0058), each chunk
@@ -6752,7 +6791,7 @@ impl NativePrefillEngine {
         // **The weights' device part off the arena's own seam, and both cache figures off the cache
         // arenas' own seams**, since every one of them can be split (slice D2). There is no number
         // at this call site for a later edit to replace: the arenas are the argument.
-        let plan = self.program.bielik().weights.placement(
+        let plan = self.program.weights().placement(
             self.opened_with,
             self.runner.context().device_memory()?.available(),
             self.weight_bytes,
@@ -8361,7 +8400,7 @@ impl NativePrefillEngine {
         kv_stage::submit_staged_pass(
             kv_stage::StagedPass {
                 runner: &mut self.runner,
-                weights: Some(self.program.bielik_mut().weights.tiers_mut()),
+                weights: Some(self.program.weights_mut().tiers_mut()),
                 stage,
                 reads,
                 arenas,
@@ -14599,14 +14638,18 @@ pub(crate) mod tests {
         // doing it once a prompt, a seventh of the time to first token. Both now let the card copy the
         // row out with `Program::CopyFlat` and read it from GTT, so what this file must never grow back is a
         // **host read of `self.program.bielik().logits` at all**.
-        assert!(
-            !source.contains("read_logits_row(&self.program.bielik().logits"),
-            "a host readback of the head's VRAM buffer is back; a row there costs 6.7 ms"
-        );
-        assert!(
-            !source.contains("ScannedRow::new(&self.program.bielik().logits"),
-            "a selection check reads the head's VRAM buffer; a row there costs 6.7 ms"
-        );
+        // (read with no whitespace and through either accessor: a call the formatter wraps is the same read)
+        let packed: String = source.split_whitespace().collect();
+        for accessor in ["bielik()", "bielik_mut()"] {
+            assert!(
+                !packed.contains(&format!("read_logits_row(&self.program.{accessor}.logits")),
+                "a host readback of the head's VRAM buffer is back; a row there costs 6.7 ms"
+            );
+            assert!(
+                !packed.contains(&format!("ScannedRow::new(&self.program.{accessor}.logits")),
+                "a selection check reads the head's VRAM buffer; a row there costs 6.7 ms"
+            );
+        }
         for reader in [
             "self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)",
             "self.read_logits_row(&self.program.bielik().batch_logits, offset, head.rows)",
@@ -14687,8 +14730,11 @@ pub(crate) mod tests {
 
         // And the count: exactly one `take` site per entry point, so one more cannot be added
         // without being named above.
+        // (read with no whitespace: a `take` the formatter wraps is still one)
         assert_eq!(
             shipped
+                .split_whitespace()
+                .collect::<String>()
                 .matches("self.program.bielik_mut().resident.take()")
                 .count(),
             RESIDENT.len(),

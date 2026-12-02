@@ -611,7 +611,7 @@ impl NativePrefillEngine {
             .ok_or_else(|| refused("no model is resident in this engine"))?
             .layers
             .clone();
-        let tiers = self.program.bielik().weights.tiers();
+        let tiers = self.program.weights().tiers();
         let window = tiers
             .window()
             .ok_or_else(|| refused("a sharded card holds a window of the arena"))?;
