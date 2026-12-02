@@ -1094,11 +1094,13 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                     [0; 4],
                 )];
                 let mut answered = [tenta_device::plugin::repr::PrecisionRoleRepr::UNWRITTEN];
+                let mut arena = 0_u64;
                 (precision.set_precision_plan.expect("f"))(
                     ModelLoadHandle::NULL,
                     &model_context,
                     SliceRepr::of(&plan),
                     tenta_device::plugin::repr::MutSliceRepr::of(&mut answered),
+                    &raw mut arena,
                 )
             }
             // ABI group 34 (ADR-0013 amendment of 2026-11-01): a synthesis runs a voice, which is new work.
