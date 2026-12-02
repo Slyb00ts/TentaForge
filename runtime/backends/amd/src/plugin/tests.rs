@@ -5723,6 +5723,7 @@ fn a_mean_past_one_pass_of_a_causal_model_is_invalid_and_the_model_still_encodes
                         .collect(),
                     select: Vec::new(),
                     mean,
+                    first: false,
                 }],
                 &mut [row.as_mut_slice()],
             )
@@ -5868,6 +5869,7 @@ fn gemma_vocabulary_refusal_preserves_seats_and_the_model_still_embeds() {
                     tokens: vec![2, 1000, 1001, 1002, 3],
                     select: Vec::new(),
                     mean: true,
+                    first: false,
                 }],
                 &mut [row.as_mut_slice()],
             )
@@ -5900,6 +5902,7 @@ fn gemma_vocabulary_refusal_preserves_seats_and_the_model_still_embeds() {
                 tokens: vec![2, 1000, 3],
                 select: vec![1001],
                 mean: false,
+                first: false,
             }],
             &mut [selected.as_mut_slice()],
         )

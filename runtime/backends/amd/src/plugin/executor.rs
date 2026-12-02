@@ -3149,6 +3149,24 @@ impl AmdBackend {
     ) -> AmdPluginResult<Result<tenta_device::plugin::repr::WorkingSetRepr, String>> {
         self.admit_call(GroupFunction::PlanWorkingSetBytes)?;
         let physical = self.device_physical(device)?;
+        // **A post-norm cross-encoder** (profile kind 15) is priced from its block at the window the
+        // plan asks: one sequence's buffers, the graph programs' code and queue, and its weights
+        if let Some(metadata) = metadata
+            && metadata.post_norm.is_some()
+        {
+            let model_shape = crate::plugin::placement::shape_of(shape)?;
+            if let Err(why) = crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
+                return Ok(Err(why));
+            }
+            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
+            let mut working =
+                crate::kernels::post_norm::post_norm_working_set(metadata, positions, cwsr_size)
+                    .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            working.device_weight_bytes =
+                crate::kernels::post_norm::post_norm_weight_bytes(metadata)
+                    .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            return Ok(Ok(working));
+        }
         if let Some(metadata) = metadata
             && crate::plugin::placement::priced_from_metadata(metadata)
         {
@@ -4926,6 +4944,24 @@ impl AmdBackend {
         self.models
             .get(&model_raw)
             .map(crate::plugin::resident::LoadedModel::encode_window)
+            .ok_or(AmdPluginRefusal::NoResidentModel(
+                "this workspace's model is no longer resident",
+            ))
+    }
+
+    /// **Whether this seat's model lays out the first position** (ABI 68 `ENCODE_OUTPUT_FIRST_HIDDEN`):
+    /// the post-norm cross-encoder alone; a text encoder refuses the code `UNSUPPORTED` before any
+    /// work, as on the CPU (`model-encode-first` is the device's declaration).
+    pub fn encode_answers_first(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+    ) -> AmdPluginResult<bool> {
+        let model_raw = self.admit_seat(seat, GroupFunction::Encode)?;
+        self.admit_step_executable(executable, model_raw, seat.workspace.0.raw)?;
+        self.models
+            .get(&model_raw)
+            .map(crate::plugin::resident::LoadedModel::encode_answers_first)
             .ok_or(AmdPluginRefusal::NoResidentModel(
                 "this workspace's model is no longer resident",
             ))

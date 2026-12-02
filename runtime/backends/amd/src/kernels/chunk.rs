@@ -9773,6 +9773,13 @@ pub(crate) mod tests {
             (2, 0),
             "the vision tower's plan is read off its own seats' regions"
         );
+        // **The post-norm encoder holds no cache** (profile kind 15): one `Placement::reported(`
+        // over no cache and one `KvPool::reported(` of no blocks.
+        assert_eq!(
+            production_of("kernels", "post_norm.rs"),
+            (2, 0),
+            "the post-norm encoder's plan holds its weights and no cache"
+        );
         // (the memory plan's S3 for the dense engine, 2026-11-26: under the one byte budget its
         // plan is read off the pool's mapped bytes, `memory::MappedPool`, a second `of_arenas`
         // beside the arenas' one, both in `resident_weights::placement`)
@@ -9813,6 +9820,8 @@ pub(crate) mod tests {
     ///   pool), and its baseline field and `reads_the_card`.
     /// * `kernels/whisper.rs` — the Whisper engine's `placement()` and `kv_pool()` and their two
     ///   constructor calls (TF-P02-129).
+    /// * `kernels/post_norm.rs` — the post-norm encoder's `placement()` and `kv_pool()` and their two
+    ///   constructor calls (profile kind 15).
     /// * `memory/mod.rs` — the `Seamed` implementations (`SplitArena`, `MemoryBuffer` for the
     ///   Whisper engine's whole allocations, `CacheArena`, and `MappedPool`, the one byte budget's
     ///   mapped pool).
@@ -9829,8 +9838,9 @@ pub(crate) mod tests {
     // its golden table pins `device_refusal` reading.
     // 2026-11-26: `kernels/chunk.rs` names `Placement` once more, the dense engine's plan over its
     // mapped pool under the one byte budget (`resident_weights::placement`'s second `of_arenas`).
-    const MENTIONS: [&str; 11] = [
+    const MENTIONS: [&str; 12] = [
         "kernels/chunk.rs [5, 3, 10, 0, 5, 1, 1, 1] [0, 0, 8, 0, 18, 0, 1, 1]",
+        "kernels/post_norm.rs [2, 2, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "kernels/schedule.rs [3, 2, 0, 0, 2, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "kernels/tiers.rs [0, 0, 2, 1, 0, 0, 2, 2] [0, 0, 1, 0, 0, 0, 0, 0]",
         "kernels/vision_model.rs [2, 2, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",

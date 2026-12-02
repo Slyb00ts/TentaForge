@@ -3385,9 +3385,17 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
-        // ABI 68: no first position is laid out here (`model-encode-first` undeclared)
+        // ABI 68: only the post-norm cross-encoder lays out the first position; a text encoder refuses
+        // the code by name before any work (`model-encode-first` is the device's declaration)
         if tenta_device::plugin::repr::names_first_hidden(&inputs) {
-            return Status::UNSUPPORTED;
+            match on_state(
+                executor::DeviceNamedBy::Model(seat.model.0.raw),
+                |backend| backend.encode_answers_first(executable, &seat),
+            ) {
+                Ok(true) => {}
+                Ok(false) => return Status::UNSUPPORTED,
+                Err(refusal) => return refusal.status(),
+            }
         }
         // ABI 19's mean pooling is declared (`model_encode_mean`, TF-P02-079 Nemotron): the mixed
         // engine averages every position's normalized row on the card. The code's own rule — no
@@ -3432,6 +3440,7 @@ extern "C" fn encode(
                 tokens,
                 select,
                 mean: input.output == tenta_device::plugin::repr::ENCODE_OUTPUT_MEAN_HIDDEN,
+                first: input.output == tenta_device::plugin::repr::ENCODE_OUTPUT_FIRST_HIDDEN,
             });
         }
         if !ffi::can_write(out) {

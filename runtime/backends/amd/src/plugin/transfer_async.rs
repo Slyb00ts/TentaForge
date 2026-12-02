@@ -378,7 +378,9 @@ impl LoadedModel {
                 ResidentEngine::Dense(engine) => {
                     engine.card_transfer().cancel_job(ticket);
                 }
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => {}
             }
         }
     }
@@ -392,7 +394,9 @@ impl LoadedModel {
             .all(|engine| match engine {
                 ResidentEngine::Mixed(engine) => engine.card_transfer().moves_idle(),
                 ResidentEngine::Dense(engine) => engine.card_transfer().moves_idle(),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => true,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => true,
             })
     }
 
@@ -484,7 +488,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.advance_transfer(),
             Self::Dense(engine) => engine.advance_card_jobs(),
-            Self::Whisper(_) | Self::Vision(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
         }
     }
 
@@ -492,7 +496,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.card_transfer().job(ticket),
             Self::Dense(engine) => engine.card_transfer().job(ticket),
-            Self::Whisper(_) | Self::Vision(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
         }
     }
 
@@ -504,7 +508,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
             Self::Dense(engine) => {
                 engine.card_transfer().cancel_job(ticket);
             }
-            Self::Whisper(_) | Self::Vision(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
         }
     }
 
@@ -512,7 +516,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.retire_transfer_job(ticket),
             Self::Dense(engine) => engine.retire_card_job(ticket),
-            Self::Whisper(_) | Self::Vision(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
         }
     }
 
@@ -522,7 +526,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
             Self::Dense(engine) => {
                 engine.abandon_card_job(ticket);
             }
-            Self::Whisper(_) | Self::Vision(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
         }
     }
 
@@ -530,7 +534,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
         match self {
             Self::Mixed(engine) => engine.card_transfer().uncertain(),
             Self::Dense(engine) => engine.card_transfer().uncertain(),
-            Self::Whisper(_) | Self::Vision(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => false,
         }
     }
 }
@@ -781,7 +785,9 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
             return false;
         };
         self.cards().any(|engine| match engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => false,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat) != 0,
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat) != 0,
         })
@@ -1139,7 +1145,9 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
             .filter_map(|engine| match engine {
                 ResidentEngine::Mixed(engine) => Some(engine.transfer_context()),
                 ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
             })
             .collect();
         if contexts.is_empty() || self.member.is_some() {
@@ -1205,7 +1213,9 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
             .filter_map(|engine| match engine {
                 ResidentEngine::Mixed(engine) => Some(engine.card_transfer()),
                 ResidentEngine::Dense(engine) => Some(engine.card_transfer()),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
             });
         for (transfer, address) in engines.zip(addresses) {
             transfer.hold_region(id, address, bytes);
@@ -1234,7 +1244,9 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
                 let transfer = match engine {
                     ResidentEngine::Mixed(engine) => engine.card_transfer(),
                     ResidentEngine::Dense(engine) => engine.card_transfer(),
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => continue,
+                    ResidentEngine::Whisper(_)
+                    | ResidentEngine::Vision(_)
+                    | ResidentEngine::PostNorm(_) => continue,
                 };
                 pending |= !transfer.moves_idle();
                 transfer.settle();
@@ -1267,7 +1279,9 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
                 match engine {
                     ResidentEngine::Mixed(engine) => engine.card_transfer().drop_region(id),
                     ResidentEngine::Dense(engine) => engine.card_transfer().drop_region(id),
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                    ResidentEngine::Whisper(_)
+                    | ResidentEngine::Vision(_)
+                    | ResidentEngine::PostNorm(_) => {}
                 }
             }
         }

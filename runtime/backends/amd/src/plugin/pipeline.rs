@@ -55,7 +55,7 @@ impl LinkedStage for ResidentEngine {
         handoff: Option<Handoff>,
     ) {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
             Self::Dense(engine) => engine.link_word(slot, arrived, gate, handoff),
             Self::Mixed(engine) => engine.link_word(slot, arrived, gate, handoff),
         }
@@ -63,7 +63,7 @@ impl LinkedStage for ResidentEngine {
 
     fn handoff_open(&self) -> bool {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => false,
             Self::Dense(engine) => engine.handoff_open(),
             Self::Mixed(engine) => engine.handoff_open(),
         }
@@ -71,7 +71,7 @@ impl LinkedStage for ResidentEngine {
 
     fn unlink(&mut self) {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => {}
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {}
             Self::Dense(engine) => engine.unlink(),
             Self::Mixed(engine) => engine.unlink(),
         }
@@ -97,6 +97,7 @@ impl ResidentEngine {
         match self {
             Self::Whisper(engine) => engine.card(),
             Self::Vision(engine) => engine.card(),
+            Self::PostNorm(engine) => engine.card(),
             Self::Dense(engine) => engine.card(),
             Self::Mixed(engine) => engine.card(),
         }
@@ -243,6 +244,9 @@ impl LoadedModel {
                             ResidentEngine::Vision(_) => {
                                 Err(super::resident::vision_road("a pipeline stage"))
                             }
+                            ResidentEngine::PostNorm(_) => {
+                                Err(super::resident::post_norm_road("a pipeline stage"))
+                            }
                             ResidentEngine::Dense(engine) => {
                                 engine.decode_step_logits_into(token, at, into)
                             }
@@ -279,6 +283,9 @@ impl LoadedModel {
                         }
                         ResidentEngine::Vision(_) => {
                             Err(super::resident::vision_road("a pipeline stage"))
+                        }
+                        ResidentEngine::PostNorm(_) => {
+                            Err(super::resident::post_norm_road("a pipeline stage"))
                         }
                         ResidentEngine::Dense(engine) => {
                             engine.prefill_span(piece, first + offset, decide)
@@ -345,6 +352,9 @@ impl LoadedModel {
                         ResidentEngine::Vision(_) => {
                             Err(super::resident::vision_road("a pipeline stage"))
                         }
+                        ResidentEngine::PostNorm(_) => {
+                            Err(super::resident::post_norm_road("a pipeline stage"))
+                        }
                         ResidentEngine::Dense(engine) => {
                             engine.decode_batch(tokens, streams)?;
                             if rows.is_empty() {
@@ -402,6 +412,9 @@ impl LoadedModel {
                         }
                         ResidentEngine::Vision(_) => {
                             Err(super::resident::vision_road("a pipeline stage"))
+                        }
+                        ResidentEngine::PostNorm(_) => {
+                            Err(super::resident::post_norm_road("a pipeline stage"))
                         }
                         ResidentEngine::Mixed(engine) => {
                             let planned: Vec<crate::kernels::schedule::VerifyRun<'_>> = runs

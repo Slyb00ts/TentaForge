@@ -65,7 +65,7 @@ pub(super) struct Resident {
 /// The AMD plugin behind the in-process adapter, one device open with a source parent installed.
 pub(super) struct Host {
     pub(super) adapter: InProcessAdapter,
-    world: super::AmdWorld,
+    security: tenta_device::plugin::repr::SecurityEnvelope,
     pub(super) device: DeviceHandle,
     /// **The second card, when the host opened a pair** ([`Host::open_pair`]): a load asked to span
     /// it runs as an in-process tensor group of two ranks, rank zero on [`Host::device`].
@@ -146,6 +146,28 @@ impl Host {
                 .open_device(backend, second.physical_device, world.security)
                 .expect("the second device")
         });
+        Self::installed(adapter, world.security, device, peer)
+    }
+
+    /// **The CPU plugin behind its own in-process adapter**, held as this host holds the card's: the
+    /// oracle a card test compares the card's answers with through the same words.
+    pub(super) fn open_cpu() -> Self {
+        let world = tenta_backend_cpu::CpuWorld::fixed();
+        let mut adapter = tenta_backend_cpu::in_process_adapter(1).expect("the CPU plugin hosts");
+        let backend = adapter.create(world.create_info(1)).expect("the backend");
+        let device = adapter
+            .open_device(backend, world.physical_device, world.security)
+            .expect("the device");
+        Self::installed(adapter, world.security, device, None)
+    }
+
+    /// The host over an opened device, with the source parent installed.
+    fn installed(
+        mut adapter: InProcessAdapter,
+        security: tenta_device::plugin::repr::SecurityEnvelope,
+        device: DeviceHandle,
+        peer: Option<DeviceHandle>,
+    ) -> Self {
         let installation = SourceOperationContext {
             struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
             revision: 1,
@@ -175,7 +197,7 @@ impl Host {
         ));
         Self {
             adapter,
-            world,
+            security,
             device,
             peer,
             installation,
@@ -190,7 +212,7 @@ impl Host {
     /// **Loads one artifact through the model-load words over `seats` seats** and binds an
     /// executable to it, as the host's serving executor does.
     #[allow(clippy::too_many_arguments)]
-    fn load(
+    pub(super) fn load(
         &mut self,
         manifest: &ExecutionManifest,
         snapshot: &ModelSnapshotRepr,
@@ -263,7 +285,7 @@ impl Host {
         self.loads += 1;
         let context = ModelLoadContextRepr {
             struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
-            security: self.world.security,
+            security: self.security,
             device_incarnation: self.device.generation(),
             source_operation: SourceOperationContext {
                 row_id: 1,
@@ -410,7 +432,7 @@ impl Host {
             )
             .expect("the decoder profile"),
             carries_exact_requirement: 0,
-            security: self.world.security,
+            security: self.security,
             allocations: SliceRepr::empty(),
         };
         self.adapter
@@ -433,7 +455,7 @@ impl Host {
         self.loads += 1;
         ModelLoadContextRepr {
             struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
-            security: self.world.security,
+            security: self.security,
             device_incarnation: self.device.generation(),
             source_operation: SourceOperationContext {
                 row_id: 1,
@@ -447,7 +469,7 @@ impl Host {
     pub(super) fn seat(&self, resident: &Resident, slot: u32) -> SeatContextRepr {
         SeatContextRepr {
             struct_size: std::mem::size_of::<SeatContextRepr>(),
-            security: self.world.security,
+            security: self.security,
             device_incarnation: self.device.generation(),
             model: resident.model,
             workspace: resident.workspace,

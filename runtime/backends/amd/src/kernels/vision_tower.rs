@@ -1075,7 +1075,7 @@ pub(crate) fn tower_working_set(
 ) -> Result<tenta_device::plugin::repr::WorkingSetRepr, tenta_pool_runtime::PricedPastSixtyFourBits>
 {
     let sizes = VisionScratchBytes::of(shape, max_patches);
-    let (code, arguments) = WhisperRunner::bytes();
+    let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
     let mut runner = vec![code];
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     let scratch: Vec<u64> = sizes.device.iter().map(|bytes| allocated(*bytes)).collect();
@@ -1251,7 +1251,7 @@ impl AmdVisionTowerEngine {
         // every window the engine takes must form its chain: refused here, not at the first call
         chain(&shape, &planes, &scratch.addresses(), tokens)?;
         let runner = WhisperRunner::open(context)?;
-        let (code, arguments) = WhisperRunner::bytes();
+        let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
         let size = |buffer: &MemoryBuffer| buffer.size() as u64;
         let sc = &scratch;
         let bytes = VisionTowerBytes {

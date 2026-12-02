@@ -33,6 +33,9 @@ mod piper_device_tests;
 #[cfg(test)]
 pub(crate) mod piper_reference;
 pub mod plan;
+pub mod post_norm;
+#[cfg(test)]
+pub(crate) mod post_norm_device_tests;
 pub mod precision;
 pub mod prefill;
 pub mod product;

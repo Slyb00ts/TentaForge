@@ -328,6 +328,20 @@ pub(super) fn vision_refused(what: &str) -> AmdPluginRefusal {
     AmdPluginRefusal::SpeechRefused(format!("a vision tower has no {what}"))
 }
 
+/// **A road a post-norm encoder does not take**, as the engine-level error a stage word answers: it
+/// crosses as `INVALID`, never as a lost device.
+pub(super) fn post_norm_road(what: &str) -> io::Error {
+    crate::kernels::whisper::AmdWhisperRefusal::Unsupported(format!(
+        "a post-norm encoder has no {what}"
+    ))
+    .into_io()
+}
+
+/// **A word a post-norm encoder does not answer**, refused by name.
+pub(super) fn post_norm_refused(what: &str) -> AmdPluginRefusal {
+    AmdPluginRefusal::SpeechRefused(format!("a post-norm encoder has no {what}"))
+}
+
 /// **A vision tower word's refusal as the plugin's**: the seat's state or a grown region the host
 /// refused (`tower-region-exhausted`) `BUSY`; the call `INVALID`, an image's rows past the region
 /// with the fixed code `OTHER` ([`AmdPluginRefusal::SpeechInputRefused`]: its sentence says
@@ -404,6 +418,9 @@ pub enum ResidentEngine {
     /// card, never spanned, no pool, no prefix sharing, no step word; its words are group 32's,
     /// each seat holding the image rows of the windows it was given.
     Vision(Box<crate::kernels::vision_model::AmdVisionModel>),
+    /// **The post-norm cross-encoder** (profile kind 15, ADR-0043 amendment of 2026-12-01): one card,
+    /// never spanned, no pool, no prefix sharing, no step word; its one word is the encode word.
+    PostNorm(Box<crate::kernels::post_norm::AmdPostNormEngine>),
 }
 
 // SAFETY: restated for the engine exactly as `unsafe impl Send for SharedAllocation` argues it for
@@ -427,7 +444,7 @@ impl ResidentEngine {
         match self {
             Self::Mixed(engine) => Some(engine.as_ref()),
             Self::Dense(engine) => Some(engine.as_ref()),
-            Self::Whisper(_) | Self::Vision(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
         }
     }
 
@@ -436,7 +453,7 @@ impl ResidentEngine {
         match self {
             Self::Mixed(engine) => Some(engine.as_mut()),
             Self::Dense(engine) => Some(engine.as_mut()),
-            Self::Whisper(_) | Self::Vision(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
         }
     }
 
@@ -449,7 +466,7 @@ impl ResidentEngine {
         Option<crate::kernels::precision::Outcome>,
     ) {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => (None, None),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => (None, None),
             Self::Dense(_) => (None, None),
             Self::Mixed(engine) => engine.precision_outcomes(),
         }
@@ -459,7 +476,7 @@ impl ResidentEngine {
     /// engine's pair by default; the dense engine's groups exchange `f32` rows.
     pub(super) fn tensor_exchange_bf16(&self) -> bool {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::Dense(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Dense(_) => false,
             Self::Mixed(engine) => engine.tensor_exchange_bf16(),
         }
     }
@@ -471,7 +488,9 @@ impl ResidentEngine {
     /// cut's `RecurrentCache`.
     pub(super) fn cache_streams(&self) -> crate::kernels::catalogue::CacheStreams {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => crate::kernels::catalogue::CacheStreams::HALF,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => {
+                crate::kernels::catalogue::CacheStreams::HALF
+            }
             Self::Dense(engine) => engine.cache_streams(),
             Self::Mixed(engine) => engine.cache_streams(),
         }
@@ -480,7 +499,7 @@ impl ResidentEngine {
     /// The pipeline stage this engine is, when its model spans cards (ABI 21 group 23).
     pub(super) fn stage_port(&mut self) -> Option<&mut crate::kernels::stage::StagePort> {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => None,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => None,
             Self::Dense(engine) => engine.stage_port_mut(),
             Self::Mixed(engine) => engine.stage_port_mut(),
         }
@@ -489,7 +508,7 @@ impl ResidentEngine {
     /// Selects the seat the next single-seat word runs on.
     pub(super) fn select(&mut self, seat: crate::kernels::chunk::Seat) -> io::Result<()> {
         match self {
-            Self::Whisper(_) | Self::Vision(_) => Ok(()),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => Ok(()),
             Self::Dense(engine) => engine.set_sequence(seat),
             Self::Mixed(engine) => engine.select_seat(seat),
         }
@@ -499,6 +518,7 @@ impl ResidentEngine {
         let (placement, retention) = match self {
             Self::Whisper(engine) => engine.placement(),
             Self::Vision(engine) => engine.placement(),
+            Self::PostNorm(engine) => engine.placement(),
             Self::Dense(engine) => engine.placement(),
             Self::Mixed(engine) => engine.placement(),
         }?;
@@ -1586,7 +1606,9 @@ impl LoadedModel {
         report.one_budget = match &self.engine {
             ResidentEngine::Mixed(engine) => engine.record_budget().is_some(),
             ResidentEngine::Dense(engine) => engine.one_budget_bytes().is_some(),
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => false,
         };
         // the store holds what the plan granted: one spelling, the bytes asked (ABI 50); a grant the
         // pool cut no store from (less than an extent of every arena, a model whose seats rewind on
@@ -1603,7 +1625,9 @@ impl LoadedModel {
         let holds_disk_tier = match &self.engine {
             ResidentEngine::Mixed(engine) => engine.holds_disk_tier(),
             ResidentEngine::Dense(engine) => engine.holds_disk_tier(),
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => false,
         };
         report.kv_disk_store = if holds_disk_tier {
             super::precision::kv_disk_store_of(&self.plan)
@@ -1628,6 +1652,12 @@ impl LoadedModel {
             ResidentEngine::Vision(_) => {
                 return Err(vision_refused(
                     "vocabulary head: it answers image rows through group 32",
+                ));
+            }
+            // **A post-norm encoder answers hidden rows**; its classifier is the host's.
+            ResidentEngine::PostNorm(_) => {
+                return Err(post_norm_refused(
+                    "vocabulary head: its classifier is the host's, over the first hidden row",
                 ));
             }
             ResidentEngine::Whisper(_) => true,
@@ -1719,6 +1749,7 @@ impl LoadedModel {
         let seat = crate::kernels::chunk::Seat::admitted(seat);
         let (row, elapsed) = match &mut self.engine {
             ResidentEngine::Vision(_) => return Err(vision_road("step word")),
+            ResidentEngine::PostNorm(_) => return Err(post_norm_road("step word")),
             ResidentEngine::Whisper(engine) => {
                 // **A step starts at most where the seat stands** (ADR-0060; the NVIDIA twin's
                 // rule): past it the rows between were never written for this window, and the
@@ -1869,7 +1900,9 @@ impl LoadedModel {
         match &self.engine {
             ResidentEngine::Mixed(engine) => engine.stage_reach_blocks() as u64,
             ResidentEngine::Dense(engine) => engine.stage_reach_blocks() as u64,
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => 0,
         }
     }
 
@@ -1885,7 +1918,9 @@ impl LoadedModel {
         // answers a seat, so the served window is cut by the same reach)
         let reach = usize::try_from(self.stage_reach_blocks()).unwrap_or(usize::MAX);
         let pool_blocks = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => 0,
             ResidentEngine::Dense(engine) => engine.kv_pool().blocks() + reach,
             ResidentEngine::Mixed(engine) => engine.kv_pool().blocks() + reach,
         };
@@ -1992,6 +2027,7 @@ impl LoadedModel {
                 region.bytes = shape.cross_region_bytes();
             }
             ResidentEngine::Vision(model) => region = model.cross_region(),
+            ResidentEngine::PostNorm(_) => {}
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => {}
         }
         region
@@ -2006,6 +2042,7 @@ impl LoadedModel {
                 .drop_cross(seat)
                 .map_err(|refusal| device_refusal(&refusal.into_io())),
             ResidentEngine::Vision(model) => model.drop_region(seat).map_err(vision_word_refusal),
+            ResidentEngine::PostNorm(_) => Ok(()),
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => Ok(()),
         }
     }
@@ -2206,6 +2243,7 @@ impl LoadedModel {
         match &self.engine {
             ResidentEngine::Whisper(engine) => engine.kv_pool(),
             ResidentEngine::Vision(engine) => engine.kv_pool(),
+            ResidentEngine::PostNorm(engine) => engine.kv_pool(),
             ResidentEngine::Dense(engine) => engine.kv_pool(),
             ResidentEngine::Mixed(engine) => engine.kv_pool(),
         }
@@ -2235,6 +2273,14 @@ impl LoadedModel {
                 return model
                     .reserve(seat.index(), positions)
                     .map_err(vision_word_refusal);
+            }
+            // **A post-norm seat holds nothing between words**: a promise within the window is kept,
+            // one past it refused by name.
+            ResidentEngine::PostNorm(engine) => {
+                if positions > engine.window() {
+                    return Err(post_norm_refused("promise past its window"));
+                }
+                Ok(None)
             }
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
             ResidentEngine::Mixed(engine) => engine.reserve_sequence(seat, positions),
@@ -2304,7 +2350,9 @@ impl LoadedModel {
             let trimmed = match engine {
                 ResidentEngine::Mixed(engine) => engine.trim_shared_tail(land),
                 ResidentEngine::Dense(engine) => engine.trim_shared_tail(land),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => Ok(0),
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => Ok(0),
             };
             if let Err(error) = trimmed {
                 let queue_lost = engine
@@ -2351,12 +2399,15 @@ impl LoadedModel {
             self.on_every_stage(|engine| match engine {
                 ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                 ResidentEngine::Vision(_) => Err(vision_road("a span")),
+                ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, kept),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, kept),
             })? as u64
         } else {
             match &mut self.engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => Ok(0),
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => Ok(0),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, kept),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, kept),
             }
@@ -2408,6 +2459,7 @@ impl LoadedModel {
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_)
                 | ResidentEngine::Dense(_) => None,
             })
     }
@@ -2570,7 +2622,9 @@ impl LoadedModel {
         }
         self.admit_not_pending(slot)?;
         let blocks = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => 0,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat),
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat),
         };
@@ -2725,7 +2779,9 @@ impl LoadedModel {
             match engine {
                 ResidentEngine::Mixed(engine) => engine.advance_card_jobs(),
                 ResidentEngine::Dense(engine) => engine.advance_card_jobs(),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => {}
             }
         }
         self.advance_transfers();
@@ -2738,7 +2794,9 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Mixed(engine) => engine.card_parked_pieces(),
                 ResidentEngine::Dense(engine) => engine.card_parked_pieces(),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => 0,
             })
             .sum()
     }
@@ -2749,7 +2807,9 @@ impl LoadedModel {
         self.cards().any(|engine| match engine {
             ResidentEngine::Mixed(engine) => engine.card_parked(),
             ResidentEngine::Dense(engine) => engine.card_parked(),
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => false,
         })
     }
 
@@ -2765,7 +2825,9 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Mixed(engine) => engine.credit_card_parked(),
                 ResidentEngine::Dense(engine) => engine.credit_card_parked(),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => 0,
             })
             .sum()
     }
@@ -2777,7 +2839,9 @@ impl LoadedModel {
             .filter_map(|engine| match engine {
                 ResidentEngine::Mixed(engine) => Some(engine.gpu_id()),
                 ResidentEngine::Dense(engine) => Some(engine.gpu_id()),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
             })
             .collect()
     }
@@ -2800,6 +2864,7 @@ impl LoadedModel {
                 }
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect::<Vec<_>>()
@@ -2991,6 +3056,7 @@ impl LoadedModel {
             ResidentEngine::Vision(model) => model
                 .drop_region(slot as usize)
                 .map_err(vision_word_refusal)?,
+            ResidentEngine::PostNorm(_) => {}
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => {}
         }
         let gave_back = self.truncate_untrimmed(slot, 0).map(|_| ());
@@ -3034,14 +3100,18 @@ impl LoadedModel {
         if self.parks_whole_seats() {
             let cards = self.cards().count().max(1) as u64;
             let parked = self.cards().any(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => false,
                 ResidentEngine::Mixed(engine) => engine.has_parked_seats(),
                 ResidentEngine::Dense(_) => false,
             });
             let used = self
                 .cards()
                 .map(|engine| match engine {
-                    ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+                    ResidentEngine::Whisper(_)
+                    | ResidentEngine::Vision(_)
+                    | ResidentEngine::PostNorm(_) => 0,
                     ResidentEngine::Mixed(engine) => engine.parked_seats().0,
                     ResidentEngine::Dense(_) => 0,
                 })
@@ -3074,6 +3144,7 @@ impl LoadedModel {
         let (placement, retention) = match &self.engine {
             ResidentEngine::Whisper(engine) => engine.placement(),
             ResidentEngine::Vision(engine) => engine.placement(),
+            ResidentEngine::PostNorm(engine) => engine.placement(),
             ResidentEngine::Dense(engine) => engine.placement(),
             ResidentEngine::Mixed(engine) => engine.placement(),
         }
@@ -3090,6 +3161,7 @@ impl LoadedModel {
         let (placement, _) = match &self.engine {
             ResidentEngine::Whisper(engine) => engine.placement(),
             ResidentEngine::Vision(engine) => engine.placement(),
+            ResidentEngine::PostNorm(engine) => engine.placement(),
             ResidentEngine::Dense(engine) => engine.placement(),
             ResidentEngine::Mixed(engine) => engine.placement(),
         }
@@ -3107,7 +3179,9 @@ impl LoadedModel {
     /// truncations are exact whatever this answers, because its shape rewinds.
     fn folded_positions(&self, seat: crate::kernels::chunk::Seat) -> u64 {
         match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => 0,
             ResidentEngine::Dense(_) => 0,
             ResidentEngine::Mixed(engine) => engine.folded_positions(seat) as u64,
         }
@@ -3127,7 +3201,9 @@ impl LoadedModel {
         let seat = self.seat_of(slot)?;
         let pool = self.pool();
         let (held, per_block, parked_used, parked_limit, widest) = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => (0, 0, 0, 0, 0),
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => (0, 0, 0, 0, 0),
             ResidentEngine::Dense(engine) if self.spanned() => {
                 (engine.held_blocks(seat) as u64, 0, 0, 0, 0)
             }
@@ -3229,7 +3305,9 @@ impl LoadedModel {
             let (bytes, card) = match engine {
                 ResidentEngine::Mixed(engine) => (engine.one_budget_mapped(), engine.card()),
                 ResidentEngine::Dense(engine) => (engine.one_budget_bytes(), engine.card()),
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => continue,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => continue,
             };
             let Some(bytes) = bytes else {
                 continue;
@@ -3278,7 +3356,9 @@ impl LoadedModel {
             tensor: self.tensor,
             snapshot_budget: self.snapshot_budget,
             every_card_shares: self.cards().all(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => false,
                 ResidentEngine::Mixed(engine) => engine.shares_blocks(),
                 ResidentEngine::Dense(_) => false,
             }),
@@ -3291,7 +3371,9 @@ impl LoadedModel {
         std::iter::once(&mut self.engine)
             .chain(self.stages.iter_mut())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SnapshotCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -3408,6 +3490,7 @@ impl LoadedModel {
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn ImageRunCard),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect()
@@ -3426,9 +3509,10 @@ fn image_row_cards<'a>(
             ResidentEngine::Mixed(engine) => {
                 Some(engine.as_mut() as &mut dyn super::seat_cards::ImageRowCard)
             }
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::Dense(_) => {
-                None
-            }
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_)
+            | ResidentEngine::Dense(_) => None,
         })
         .collect()
 }
@@ -3443,6 +3527,7 @@ impl LoadedModel {
                 ResidentEngine::Mixed(engine) => Some(engine.as_ref() as &dyn ImageRunCard),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_)
                 | ResidentEngine::Dense(_) => None,
             })
             .collect();
@@ -3490,7 +3575,9 @@ impl LoadedModel {
             return None;
         }
         match &mut self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => None,
             ResidentEngine::Dense(engine) => Some(engine.as_mut()),
             ResidentEngine::Mixed(engine) => Some(engine.as_mut()),
         }
@@ -3503,7 +3590,9 @@ impl LoadedModel {
             return None;
         }
         match &mut self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => None,
             ResidentEngine::Dense(engine) => Some(engine),
             ResidentEngine::Mixed(_) => None,
         }
@@ -3828,7 +3917,9 @@ impl LoadedModel {
         }
         // An engine that shares nothing: a seat is the last holder of every block it holds.
         let held = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => 0,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => 0,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat),
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat),
         };
@@ -3867,6 +3958,9 @@ impl LoadedModel {
             Some(Sharing::Blocks) => match &self.engine {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("prefix transfer image")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("prefix transfer image")),
+                ResidentEngine::PostNorm(_) => {
+                    return Err(post_norm_refused("prefix transfer image"));
+                }
                 ResidentEngine::Dense(engine) => {
                     let (key, value, layers) = engine
                         .transfer_block_bytes()
@@ -3974,6 +4068,9 @@ impl LoadedModel {
                 card => match engines.get_mut(card - 1) {
                     Some(ResidentEngine::Whisper(_)) => Err(whisper_road("prefix transfer image")),
                     Some(ResidentEngine::Vision(_)) => Err(vision_road("prefix transfer image")),
+                    Some(ResidentEngine::PostNorm(_)) => {
+                        Err(post_norm_road("prefix transfer image"))
+                    }
                     Some(ResidentEngine::Dense(engine)) => engine.read_export(at, into),
                     Some(ResidentEngine::Mixed(engine)) => engine.read_export(at, into),
                     None => Err(std::io::Error::other("a window past the image's cards")),
@@ -4092,7 +4189,9 @@ impl LoadedModel {
         self.transfer.staged = None;
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => {}
                 ResidentEngine::Dense(engine) => engine.card_transfer().forget_export(),
                 ResidentEngine::Mixed(engine) => engine.card_transfer().forget_export(),
             }
@@ -4112,7 +4211,9 @@ impl LoadedModel {
         self.transfer.staged = None;
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => {}
                 ResidentEngine::Dense(engine) => engine.end_export(),
                 ResidentEngine::Mixed(engine) => engine.end_export(),
             }
@@ -4137,7 +4238,9 @@ impl LoadedModel {
     fn end_card_transfers(&mut self) {
         for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {}
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => {}
                 ResidentEngine::Dense(engine) => engine.end_transfer(),
                 ResidentEngine::Mixed(engine) => engine.end_transfer(),
             }
@@ -4180,7 +4283,9 @@ impl LoadedModel {
             .enumerate()
         {
             let released = match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => Ok(0),
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => Ok(0),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, 0),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, 0),
             };
@@ -4237,7 +4342,9 @@ impl LoadedModel {
         std::iter::once(&mut self.engine)
             .chain(self.stages.iter_mut())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut()),
                 ResidentEngine::Dense(_) => None,
             })
@@ -4376,7 +4483,9 @@ impl LoadedModel {
     ) -> AmdPluginResult<Result<super::transfer_image::ImageLayout, AmdPluginRefusal>> {
         use super::import_miss;
         let held = self.cards().any(|engine| match engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => false,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => false,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat) != 0,
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat) != 0,
         });
@@ -4526,6 +4635,7 @@ impl LoadedModel {
             match engines.get_mut(part - 1) {
                 Some(ResidentEngine::Whisper(_)) => Err(whisper_road("prefix transfer image")),
                 Some(ResidentEngine::Vision(_)) => Err(vision_road("prefix transfer image")),
+                Some(ResidentEngine::PostNorm(_)) => Err(post_norm_road("prefix transfer image")),
                 Some(ResidentEngine::Dense(engine)) => engine.write_import(at, from),
                 Some(ResidentEngine::Mixed(engine)) => engine.write_import(at, from),
                 None => Err(std::io::Error::other("a window past the image's cards")),
@@ -4566,6 +4676,7 @@ impl LoadedModel {
             settled = match engine {
                 ResidentEngine::Whisper(_) => Err(whisper_road("prefix transfer image")),
                 ResidentEngine::Vision(_) => Err(vision_road("prefix transfer image")),
+                ResidentEngine::PostNorm(_) => Err(post_norm_road("prefix transfer image")),
                 ResidentEngine::Dense(engine) => engine.settle_import(),
                 ResidentEngine::Mixed(engine) => engine.settle_import(seat),
             };
@@ -4608,9 +4719,9 @@ impl LoadedModel {
         use tenta_device::plugin::repr::SnapshotStoreRepr;
         let page = self.snapshot_page_bytes();
         let grid = match &self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => {
-                crate::kernels::chunk::KV_BLOCK_POSITIONS
-            }
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
             ResidentEngine::Mixed(engine) => engine.snapshot_grid(),
             ResidentEngine::Dense(_) => crate::kernels::chunk::KV_BLOCK_POSITIONS,
         };
@@ -4637,7 +4748,9 @@ impl LoadedModel {
             return None;
         }
         match &mut self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => None,
             ResidentEngine::Dense(engine) => Some(engine),
             ResidentEngine::Mixed(_) => None,
         }
@@ -4655,7 +4768,9 @@ impl LoadedModel {
         std::iter::once(&mut self.engine)
             .chain(self.stages.iter_mut())
             .map(|engine| match engine {
-                ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SeatCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -4672,7 +4787,9 @@ impl LoadedModel {
     pub(super) fn select(&mut self, slot: u32) -> AmdPluginResult<()> {
         let seat = self.seat_of(slot)?;
         match &mut self.engine {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => Ok(()),
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => Ok(()),
             ResidentEngine::Dense(engine) => engine.set_sequence(seat),
             ResidentEngine::Mixed(engine) => engine.select_seat(seat),
         }
@@ -4895,10 +5012,56 @@ impl LoadedModel {
     pub fn encode_window(&self) -> u64 {
         let limit = match &self.engine {
             ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::PostNorm(engine) => Some(engine.window()),
             ResidentEngine::Mixed(engine) => engine.encode_limit(),
             ResidentEngine::Dense(_) => None,
         };
         encode_window_of(limit, self.window)
+    }
+
+    /// **Whether this model lays out the first position** (ABI 68): the post-norm encoder alone.
+    #[must_use]
+    pub fn encode_answers_first(&self) -> bool {
+        matches!(self.engine, ResidentEngine::PostNorm(_))
+    }
+
+    /// **The post-norm encoder's encode word** (profile kind 15): each input its own chain on the
+    /// card, its first (ABI 68) or its last hidden row answered; a mean and selected logits are
+    /// refused by name before anything runs. Every answer is computed before any destination is
+    /// written; the seat holds nothing before or after.
+    fn encode_post_norm(
+        &mut self,
+        inputs: &[EncodeRequest],
+        outputs: &mut [&mut [f32]],
+    ) -> AmdPluginResult<usize> {
+        use crate::kernels::post_norm::PostNormRow;
+        if inputs.iter().any(|input| input.mean) {
+            return Err(post_norm_refused("mean-pooled encode in this slice"));
+        }
+        let ResidentEngine::PostNorm(engine) = &self.engine else {
+            return Err(AmdPluginRefusal::NoResidentModel("not a post-norm encoder"));
+        };
+        let (hidden, vocabulary) = (engine.shape().hidden, engine.shape().vocabulary);
+        let widths: Vec<usize> = outputs.iter().map(|output| output.len()).collect();
+        admit_encode_inputs(inputs, &widths, hidden, vocabulary, self.encode_window(), 0)?;
+        let ResidentEngine::PostNorm(engine) = &mut self.engine else {
+            return Err(AmdPluginRefusal::NoResidentModel("not a post-norm encoder"));
+        };
+        let mut answers = vec![vec![0.0_f32; hidden]; inputs.len()];
+        for (input, answer) in inputs.iter().zip(&mut answers) {
+            let row = if input.first {
+                PostNormRow::First
+            } else {
+                PostNormRow::Last
+            };
+            engine
+                .encode(&input.tokens, row, answer)
+                .map_err(|error| encode_refusal(&error))?;
+        }
+        for (output, answer) in outputs.iter_mut().zip(&answers) {
+            output.copy_from_slice(answer);
+        }
+        Ok(answers.len())
     }
 
     /// **ADR-0043's `encode` on this model**: each input run as a whole sequence from position zero
@@ -4934,6 +5097,14 @@ impl LoadedModel {
                 "an encode with not one destination per input",
             ));
         }
+        if self.encode_answers_first() {
+            return self.encode_post_norm(inputs, outputs);
+        }
+        if inputs.iter().any(|input| input.first) {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "a first-position encode input to a model that lays out no first position",
+            ));
+        }
         let hidden = self.shape.hidden;
         let vocabulary = self.vocabulary;
         // **Everything the request can be refused for is refused here, before a seat moves**
@@ -4949,6 +5120,11 @@ impl LoadedModel {
             ResidentEngine::Vision(_) => {
                 return Err(vision_refused(
                     "encode word: it is an image encoder, reached by group 32",
+                ));
+            }
+            ResidentEngine::PostNorm(_) => {
+                return Err(AmdPluginRefusal::NoResidentModel(
+                    "the post-norm encoder's encode word is its own",
                 ));
             }
             ResidentEngine::Mixed(engine) => engine.encode_mean_limit(),
@@ -4972,6 +5148,11 @@ impl LoadedModel {
             ResidentEngine::Vision(_) => {
                 return Err(vision_refused(
                     "encode word: it is an image encoder, reached by group 32",
+                ));
+            }
+            ResidentEngine::PostNorm(_) => {
+                return Err(AmdPluginRefusal::NoResidentModel(
+                    "the post-norm encoder's encode word is its own",
                 ));
             }
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat),
@@ -5276,6 +5457,7 @@ impl LoadedModel {
         } else {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
+                ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in rows_only(answers)?.iter_mut().enumerate() {
@@ -5792,7 +5974,9 @@ impl LoadedModel {
             }
         }
         let detached = match self.last_stage() {
-            ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) => None,
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => None,
             ResidentEngine::Mixed(engine) => engine.detach_drafter(),
             ResidentEngine::Dense(_) => None,
         };
@@ -5809,6 +5993,7 @@ impl LoadedModel {
                 ResidentEngine::Mixed(engine) => Some(engine.as_ref()),
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_)
                 | ResidentEngine::Dense(_) => None,
             })
     }
@@ -6058,6 +6243,7 @@ impl LoadedModel {
         match self.last_stage() {
             ResidentEngine::Whisper(_) => Err(whisper_refused("drafter")),
             ResidentEngine::Vision(_) => Err(vision_refused("drafter")),
+            ResidentEngine::PostNorm(_) => Err(post_norm_refused("drafter")),
             ResidentEngine::Mixed(engine) => {
                 let position = engine.folded_positions(crate::kernels::chunk::Seat::admitted(seat));
                 // a seat the ring pool left without a ring has no proposal: the empty answer, not a refusal
@@ -6201,6 +6387,9 @@ impl LoadedModel {
                 ResidentEngine::Vision(_) => {
                     return Err(vision_refused("prompt words"));
                 }
+                ResidentEngine::PostNorm(_) => {
+                    return Err(post_norm_refused("prompt words"));
+                }
                 ResidentEngine::Mixed(engine) => {
                     engine.admit_prompt_chunk(seat, first, chunk.tokens.len())
                 }
@@ -6329,6 +6518,9 @@ impl LoadedModel {
                     }
                     ResidentEngine::Vision(_) => {
                         return Err(vision_refused("prompt words"));
+                    }
+                    ResidentEngine::PostNorm(_) => {
+                        return Err(post_norm_refused("prompt words"));
                     }
                     ResidentEngine::Mixed(engine) => engine
                         .prefill_packed_answers(&planned, &mut destinations)
@@ -6575,12 +6767,14 @@ impl LoadedModel {
                     self.through_stages(verify_refusal, |engine| match engine {
                         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
                         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
+                        ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
                         ResidentEngine::Mixed(engine) => engine.verify_rows(&planned, rows),
                         ResidentEngine::Dense(engine) => engine.verify_rows(&tokens, &streams),
                     })
                     .and_then(|_| match self.last_stage() {
                         ResidentEngine::Whisper(_) => Err(whisper_refused("verify pass")),
                         ResidentEngine::Vision(_) => Err(vision_refused("verify pass")),
+                        ResidentEngine::PostNorm(_) => Err(post_norm_refused("verify pass")),
                         ResidentEngine::Dense(engine) => engine
                             .run_output_head_batch_logits_rows(rows)
                             .map_err(|error| device_refusal(&error)),
@@ -6611,6 +6805,7 @@ impl LoadedModel {
         match &mut self.engine {
             ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
             ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
+            ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
             ResidentEngine::Mixed(engine) => {
                 let planned: Vec<crate::kernels::schedule::VerifyRun<'_>> = runs
                     .iter()
@@ -6739,6 +6934,7 @@ impl LoadedModel {
             match &mut self.engine {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("verify pass")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("verify pass")),
+                ResidentEngine::PostNorm(_) => return Err(post_norm_refused("verify pass")),
                 ResidentEngine::Mixed(engine) => {
                     let planned: Vec<(crate::kernels::chunk::Seat, usize)> = commits
                         .iter()
@@ -6827,6 +7023,7 @@ impl LoadedModel {
         } else {
             match &mut self.engine {
                 ResidentEngine::Vision(_) => return Err(vision_refused("step word")),
+                ResidentEngine::PostNorm(_) => return Err(post_norm_refused("step word")),
                 ResidentEngine::Whisper(engine) => {
                     let elapsed = whisper_batch(engine, &self.written, steps, seats)?;
                     for (index, row) in into.chunks_exact_mut(self.vocabulary).enumerate() {
@@ -7024,6 +7221,7 @@ impl LoadedModel {
             let card = match engine {
                 ResidentEngine::Whisper(engine) => engine.card().gpu_id(),
                 ResidentEngine::Vision(engine) => engine.card().gpu_id(),
+                ResidentEngine::PostNorm(engine) => engine.card().gpu_id(),
                 ResidentEngine::Dense(engine) => engine.card().gpu_id(),
                 ResidentEngine::Mixed(engine) => engine.card().gpu_id(),
             };
@@ -7165,6 +7363,7 @@ impl LoadedModel {
         let word = |engine: &mut ResidentEngine, positions: usize| match engine {
             ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
             ResidentEngine::Vision(_) => Err(vision_road("a span")),
+            ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),
             ResidentEngine::Mixed(engine) => engine.reserve_sequence(seat, positions),
         };
@@ -7260,6 +7459,7 @@ impl LoadedModel {
                 match engine {
                     ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                     ResidentEngine::Vision(_) => Err(vision_road("a span")),
+                    ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
                     ResidentEngine::Dense(engine) => {
                         engine.decode_step_logits_into(*token, at, into)
                     }
@@ -7282,6 +7482,7 @@ impl LoadedModel {
                 match engine {
                     ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                     ResidentEngine::Vision(_) => Err(vision_road("a span")),
+                    ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
                     ResidentEngine::Dense(engine) => engine.prefill_span(piece, base, decide),
                     ResidentEngine::Mixed(engine) => engine.prefill_span(piece, base, decide),
                 }
@@ -7324,6 +7525,7 @@ impl LoadedModel {
             .through_stages(device_refusal, |engine| match engine {
                 ResidentEngine::Whisper(_) => Err(whisper_road("a span")),
                 ResidentEngine::Vision(_) => Err(vision_road("a span")),
+                ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
                 ResidentEngine::Dense(engine) => engine.decode_batch(tokens, streams),
                 ResidentEngine::Mixed(engine) => {
                     engine.decode_batch_logits_rows(tokens, streams, rows)
@@ -7334,6 +7536,7 @@ impl LoadedModel {
         let written = match self.last_stage() {
             ResidentEngine::Whisper(_) => return Err(whisper_refused("a span")),
             ResidentEngine::Vision(_) => return Err(vision_refused("a span")),
+            ResidentEngine::PostNorm(_) => return Err(post_norm_refused("a span")),
             ResidentEngine::Dense(engine) => engine
                 .run_output_head_batch_logits_rows(rows)
                 .map_err(|error| device_refusal(&error))?,
@@ -7416,6 +7619,7 @@ fn admit_commit_on(
     match engine {
         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
+        ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
         ResidentEngine::Mixed(engine) => engine.admit_commit(planned),
         ResidentEngine::Dense(engine) => planned
             .iter()
@@ -7433,6 +7637,7 @@ pub(super) fn commit_on(
     match engine {
         ResidentEngine::Whisper(_) => Err(whisper_road("verify pass")),
         ResidentEngine::Vision(_) => Err(vision_road("verify pass")),
+        ResidentEngine::PostNorm(_) => Err(post_norm_road("verify pass")),
         ResidentEngine::Mixed(engine) => engine.commit_verified(planned),
         ResidentEngine::Dense(engine) => {
             for (seat, kept) in planned {
@@ -7926,6 +8131,13 @@ enum WeightsDestination {
     /// the seal converts the planes to half precision, pads the heads and builds the engine.
     Vision {
         cut: Box<crate::kernels::vision_model::VisionCut>,
+        shape: ModelShape,
+    },
+    /// **A post-norm cross-encoder's weights span** (profile kind 15): one arena on the card, written
+    /// straight into as the weights arrive; the seal puts the constants beside it and builds the
+    /// engine.
+    PostNorm {
+        cut: Box<crate::kernels::post_norm::PostNormCut>,
         shape: ModelShape,
     },
     /// A poisoned or aborted load's destination, **released**: whatever it held was dropped, which
@@ -9065,7 +9277,8 @@ impl PendingLoad {
             | WeightsDestination::MixedStages { .. }
             | WeightsDestination::Drafter { .. }
             | WeightsDestination::Whisper { .. }
-            | WeightsDestination::Vision { .. } => return Ok(()),
+            | WeightsDestination::Vision { .. }
+            | WeightsDestination::PostNorm { .. } => return Ok(()),
         }
         if self.is_drafter() {
             return self.plan_drafter();
@@ -9178,6 +9391,36 @@ impl PendingLoad {
                 WeightsDestination::Dense {
                     plan: Box::new(plan),
                     engine: Box::new(engine),
+                    shape: metadata.shape,
+                }
+            }
+            // **The post-norm cross-encoder runs on one card** (profile kind 15, ADR-0043 amendment of
+            // 2026-12-01), on the mixed engine's schedule number under its own profile, told apart by
+            // the post-norm block its metadata carries.
+            tenta_execution_artifact::POST_NORM_SCHEDULE_CLASS if metadata.post_norm.is_some() => {
+                if !self.span.is_empty()
+                    || self.member.is_some()
+                    || self.emulated.is_some()
+                    || self.tiers.is_some()
+                {
+                    return Err(AmdPluginRefusal::ModelManifest(
+                        "a post-norm encoder runs whole on one card: no span, group or weight tier"
+                            .to_owned(),
+                    ));
+                }
+                let context = match &self.card {
+                    Some(card) => card.clone(),
+                    None => crate::submit::NativeContext::open_primary()
+                        .map_err(|error| load_refusal(&error))?,
+                };
+                let cut = crate::kernels::post_norm::PostNormCut::new(
+                    &context,
+                    &metadata,
+                    self.policy.selected_context,
+                )
+                .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+                WeightsDestination::PostNorm {
+                    cut: Box::new(cut),
                     shape: metadata.shape,
                 }
             }
@@ -10145,6 +10388,7 @@ impl PendingLoad {
             }
             WeightsDestination::Whisper { cut, .. } => cut.arena_bytes(),
             WeightsDestination::Vision { cut, .. } => cut.arena_bytes(),
+            WeightsDestination::PostNorm { cut, .. } => cut.arena_bytes(),
             WeightsDestination::Unplanned | WeightsDestination::Released => 0,
         };
         self.weights = WeightsDestination::Released;
@@ -10279,6 +10523,9 @@ impl PendingLoad {
                 .place(offset, bytes)
                 .map_err(|error| load_refusal(&error)),
             WeightsDestination::Vision { cut, .. } => cut
+                .place(offset, bytes)
+                .map_err(|error| load_refusal(&error)),
+            WeightsDestination::PostNorm { cut, .. } => cut
                 .place(offset, bytes)
                 .map_err(|error| load_refusal(&error)),
             WeightsDestination::DenseStages { engines, .. } => {
@@ -10767,6 +11014,59 @@ impl PendingLoad {
                     images: None,
                 })
             }
+            WeightsDestination::PostNorm { cut, shape } => {
+                // Every leaf of every plane was verified above; the constants were checked whole at
+                // the cut. The seal puts the constants on the card and builds the engine; a source
+                // of another geometry is refused by its tensor's name.
+                let engine = cut
+                    .finish(&constants.bytes)
+                    .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+                Ok(LoadedModel {
+                    device,
+                    physical,
+                    snapshot: snapshot.snapshot_hash,
+                    vocabulary: engine.shape().vocabulary,
+                    seats,
+                    minimum_prefill_chunk: 1,
+                    window,
+                    engine: ResidentEngine::PostNorm(Box::new(engine)),
+                    stages: Vec::new(),
+                    fenced: None,
+                    in_flight: tenta_pool_runtime::FlightSlot::default(),
+                    chained: tenta_pool_runtime::ChainedRounds::new(
+                        super::async_step::AMD_TICKET_LIMITS.chained,
+                    ),
+                    shape,
+                    occupancy: vec![OCCUPANCY_UNKNOWN; seats],
+                    pending: vec![None; seats],
+                    seat_ids: vec![false; seats],
+                    seat_cost_named: None,
+                    seat_credit_named: None,
+                    card_queues_named: None,
+                    seat_image: super::seat_images::SeatImageState::default(),
+                    pages_started: false,
+                    written: vec![Some(0); seats],
+                    road: None,
+                    tensor: false,
+                    tensor_rows: Vec::new(),
+                    tensor_links: Vec::new(),
+                    tensor_composition: None,
+                    member,
+                    member_link: None,
+                    member_pool_least: None,
+                    tensor_meeting: None,
+                    drafter_feed_forwards: None,
+                    precision,
+                    plan: precision_plan.clone(),
+                    move_pool_promise: move_pool_promise.take(),
+                    shares: std::collections::BTreeMap::new(),
+                    snapshot_budget: 0,
+                    transfer: TransferState::default(),
+                    transfers: Default::default(),
+                    image_token,
+                    images: None,
+                })
+            }
             WeightsDestination::Mixed { plan, arena } => {
                 covered(&plan.arena_sources)?;
                 let vocabulary = plan.vocabulary;
@@ -11208,6 +11508,7 @@ fn card_figures(engine: &ResidentEngine) -> tenta_pool_runtime::CardFigures {
     let pool = match engine {
         ResidentEngine::Whisper(engine) => engine.kv_pool(),
         ResidentEngine::Vision(engine) => engine.kv_pool(),
+        ResidentEngine::PostNorm(engine) => engine.kv_pool(),
         ResidentEngine::Dense(engine) => engine.kv_pool(),
         ResidentEngine::Mixed(engine) => engine.kv_pool(),
     };
@@ -11370,6 +11671,9 @@ pub struct EncodeRequest {
     pub tokens: Vec<u32>,
     pub select: Vec<u32>,
     pub mean: bool,
+    /// ABI 68: the first position's hidden row (`ENCODE_OUTPUT_FIRST_HIDDEN`), the post-norm
+    /// cross-encoder's alone.
+    pub first: bool,
 }
 
 /// **The longest input a workspace answers**: its `window` (zero: no bound), held to the engine's
@@ -11680,6 +11984,7 @@ mod tests {
             tokens: vec![7; tokens],
             select,
             mean,
+            first: false,
         };
         let admit = |inputs: &[EncodeRequest], widths: &[usize], window: u64| {
             admit_encode_inputs(inputs, widths, 64, 1_000, window, 256)

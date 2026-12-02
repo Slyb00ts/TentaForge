@@ -464,6 +464,10 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // the mixed engine normalizes every row of an input and averages them on the card
     // (`RowMean`). An input whose prompt takes more than one pass is refused for it by name.
     capabilities.model_encode_mean = true;
+    // ABI 68 (ADR-0013 amendment of 2026-12-01 on the first position): the post-norm cross-encoder
+    // (profile kind 15) answers the first position's hidden row; the declaration is the device's, so
+    // a text encoder still refuses the code `UNSUPPORTED` before any work (`plugin::tables::encode`).
+    capabilities.model_encode_first = true;
     // ADR-0045: the ABI 18 tensor graph group (TF-P02-080 S6-AMD-2). `plugin::graph` loads an
     // `onnx-graph` v1 head admitted by the shared GPU table at f32 and runs its fused program on
     // S6-AMD-1's eight gfx1201 programs, one AQL batch a request; `plugin::tables` offers

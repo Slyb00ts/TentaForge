@@ -1,6 +1,6 @@
 // =============================================================================
 // File: whisper_runner.rs
-// Description: The Whisper engine's dispatch road on one card (TF-P02-129): its own code buffer of the seven Whisper programs, its own queue and completion signal, a host-memory argument arena, and the typed argument blocks of every program with the geometry each is dispatched with.
+// Description: The Whisper engine's dispatch road on one card (TF-P02-129): its own code buffer of one program list (the Whisper programs, or the tensor-graph programs the post-norm encoder chains), its own queue and completion signal, a host-memory argument arena, and the typed argument blocks of every Whisper program with the geometry each is dispatched with.
 // Example: let mut runner = WhisperRunner::open(&context)?; runner.push(WhisperKernel::LayerNorm, rows, &args.bytes())?; runner.flush()?;
 // =============================================================================
 
@@ -8,6 +8,10 @@
 //! step) and flushes them as one submission: every packet carries the barrier bit (each reads what
 //! the one before it wrote), the first acquires and the last releases at system scope, and only the
 //! last signals. A chain longer than the argument arena is flushed in parts, each waited for.
+//!
+//! **One road, two program lists** ([`RunnerProgram`]): the Whisper engine and the vision tower run
+//! the Whisper programs; the post-norm encoder (ADR-0043 amendment of 2026-12-01) runs the
+//! tensor-graph programs, the same packets over a code buffer of that list.
 //!
 //! **Bounds.** Every program forms its byte offsets in 32 bits from a 64-bit base. The product's
 //! builder refuses an extent whose last byte is at or past 2³² before anything is dispatched; the row
@@ -18,19 +22,19 @@ use std::io;
 use std::time::Duration;
 
 use crate::aql::{FenceScope, KernelDispatchPacket};
-use crate::emitter::Emitter;
+use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
+use crate::emitter::whisper_program::WHISPER_CODE_BYTES;
 use crate::emitter::whisper_program::{
     WHISPER_FLASH_D80_HEAD_WIDTH, WHISPER_FLASH_QUERY_TILES, WHISPER_GEMM_DECODE_STEPS,
     WHISPER_GEMM_GELU, WHISPER_GEMM_GELU_TANH, WHISPER_GEMM_HALF, WHISPER_GEMM_HALF_TRANSPOSED,
     WHISPER_MODULE_BYTES, WHISPER_ROTARY_HEAD_WIDTH, WHISPER_ROTARY_KERNARG_BYTES,
     WHISPER_ROTARY_PAIRS, WHISPER_ROW_CHUNKS, WhisperKernel,
 };
+use crate::emitter::{Emitter, EmitterError, NativeModule};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::queue::{CompletionSignal, NativeQueue};
 use crate::submit::NativeContext;
 
-/// Bytes one dispatch's argument block is given in the arena.
-const KERNARG_SLOT: usize = 128;
 /// Dispatches the arena holds before a chain is flushed in parts.
 const KERNARG_SLOTS: usize = 4096;
 /// How long one submission may run before it is reported lost.
@@ -42,46 +46,115 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
 }
 
-/// **The dispatch road**: code, queue, signal and the argument arena of one engine on one card.
-pub(crate) struct WhisperRunner {
+/// **A program list a runner emits into its code buffer and dispatches**: each program's slot, its
+/// workgroup, its argument block and its local memory, read from the list's own declarations.
+pub(crate) trait RunnerProgram: Copy + Ord + std::fmt::Debug + 'static {
+    /// The bytes the list's code buffer is given: one module slot a program.
+    const CODE_BYTES: u64;
+    /// The bytes one program's slot is given.
+    const MODULE_BYTES: u64;
+    /// The bytes one dispatch's argument block is given in the arena: at least the widest block of
+    /// the list (held by `every_argument_block_fits_its_slot`).
+    const KERNARG_SLOT: usize;
+    /// Every program of the list, each once.
+    fn all() -> &'static [Self];
+    fn index(self) -> usize;
+    fn threads(self) -> u16;
+    fn kernarg_bytes(self) -> u16;
+    fn group_segment(self) -> u32;
+    /// Emits its code object.
+    ///
+    /// # Errors
+    /// The emitter's own refusal.
+    fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError>;
+}
+
+impl RunnerProgram for WhisperKernel {
+    const CODE_BYTES: u64 = WHISPER_CODE_BYTES;
+    const MODULE_BYTES: u64 = WHISPER_MODULE_BYTES;
+    const KERNARG_SLOT: usize = 128;
+    fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+    fn index(self) -> usize {
+        Self::index(self)
+    }
+    fn threads(self) -> u16 {
+        Self::threads(self)
+    }
+    fn kernarg_bytes(self) -> u16 {
+        Self::kernarg_bytes(self)
+    }
+    fn group_segment(self) -> u32 {
+        Self::group_segment(self)
+    }
+    fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
+        Self::build(self, emitter)
+    }
+}
+
+impl RunnerProgram for GraphKernel {
+    const CODE_BYTES: u64 = GRAPH_CODE_BYTES;
+    const MODULE_BYTES: u64 = GRAPH_MODULE_BYTES;
+    // the Conv's 176 bytes, rounded to the arena's 64-byte alignment
+    const KERNARG_SLOT: usize = 192;
+    fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+    fn index(self) -> usize {
+        Self::index(self)
+    }
+    fn threads(self) -> u16 {
+        Self::threads(self)
+    }
+    fn kernarg_bytes(self) -> u16 {
+        Self::kernarg_bytes(self)
+    }
+    fn group_segment(self) -> u32 {
+        Self::group_segment(self)
+    }
+    fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
+        Self::build(self, emitter)
+    }
+}
+
+/// **The dispatch road**: code, queue, signal and the argument arena of one engine on one card,
+/// over the program list `K` (the Whisper programs unless named).
+pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     queue: NativeQueue,
     signal: CompletionSignal,
     _code: MemoryBuffer,
-    descriptors: [u64; WhisperKernel::COUNT],
+    descriptors: Vec<u64>,
     kernargs: MemoryBuffer,
     /// The dispatches pushed since the last flush: the program, its workgroups, its slot and
     /// whether it waits for every dispatch before it (the barrier bit).
-    pending: Vec<(WhisperKernel, u32, usize, bool)>,
+    pending: Vec<(K, u32, usize, bool)>,
     /// Dispatches submitted since the runner opened, for the timing lines.
     dispatched: u64,
     /// **The checks' per-dispatch profile**: when set, every push is flushed alone and its wall
     /// time added to its program's and workgroups' entry. Test builds only.
     #[cfg(test)]
-    pub(crate) profile: Option<std::collections::BTreeMap<(WhisperKernel, u32), (u32, f64)>>,
+    pub(crate) profile: Option<std::collections::BTreeMap<(K, u32), (u32, f64)>>,
     /// The checks' split of a flush: seconds publishing the packets, seconds waiting for the card.
     #[cfg(test)]
     pub(crate) split: (f64, f64),
 }
 
-impl WhisperRunner {
-    /// Emits the seven programs into a code buffer of their own on `context`'s card and opens a
+impl<K: RunnerProgram> WhisperRunner<K> {
+    /// Emits the list's programs into a code buffer of their own on `context`'s card and opens a
     /// queue.
     ///
     /// # Errors
     /// An emitter refusal or a device allocation or queue refusal.
     pub(crate) fn open(context: &NativeContext) -> io::Result<Self> {
-        let mut code = MemoryBuffer::allocate(
-            context,
-            crate::emitter::whisper_program::WHISPER_CODE_BYTES,
-            MemoryKind::DeviceCode,
-        )?;
+        let mut code = MemoryBuffer::allocate(context, K::CODE_BYTES, MemoryKind::DeviceCode)?;
         code.zero()?;
-        let mut descriptors = [0_u64; WhisperKernel::COUNT];
-        for kernel in WhisperKernel::ALL {
+        let mut descriptors = vec![0_u64; K::all().len()];
+        for &kernel in K::all() {
             let module = kernel
                 .build(Emitter::gfx1201())
                 .map_err(|error| io::Error::other(format!("{kernel:?}: {error:?}")))?;
-            let base = WHISPER_MODULE_BYTES * kernel.index() as u64;
+            let base = K::MODULE_BYTES * kernel.index() as u64;
             code.write(
                 usize::try_from(base).map_err(io::Error::other)?,
                 &module.image,
@@ -90,7 +163,7 @@ impl WhisperRunner {
         }
         let mut kernargs = MemoryBuffer::allocate(
             context,
-            (KERNARG_SLOT * KERNARG_SLOTS) as u64,
+            (K::KERNARG_SLOT * KERNARG_SLOTS) as u64,
             MemoryKind::HostData,
         )?;
         kernargs.zero()?;
@@ -113,10 +186,7 @@ impl WhisperRunner {
 
     /// The bytes this runner holds on the card and in host memory: code and arguments.
     pub(crate) const fn bytes() -> (u64, u64) {
-        (
-            crate::emitter::whisper_program::WHISPER_CODE_BYTES,
-            (KERNARG_SLOT * KERNARG_SLOTS) as u64,
-        )
+        (K::CODE_BYTES, (K::KERNARG_SLOT * KERNARG_SLOTS) as u64)
     }
 
     /// Queues one dispatch of `workgroups` workgroups reading `args`.
@@ -124,12 +194,7 @@ impl WhisperRunner {
     /// # Errors
     /// An argument block of another length than the program reads, no workgroup, or a refusal of
     /// the flush a full arena makes.
-    pub(crate) fn push(
-        &mut self,
-        kernel: WhisperKernel,
-        workgroups: u32,
-        args: &[u8],
-    ) -> io::Result<()> {
+    pub(crate) fn push(&mut self, kernel: K, workgroups: u32, args: &[u8]) -> io::Result<()> {
         self.queue_dispatch(kernel, workgroups, args, true)
     }
 
@@ -139,7 +204,7 @@ impl WhisperRunner {
     /// consumer behind both.
     pub(crate) fn push_beside(
         &mut self,
-        kernel: WhisperKernel,
+        kernel: K,
         workgroups: u32,
         args: &[u8],
     ) -> io::Result<()> {
@@ -148,7 +213,7 @@ impl WhisperRunner {
 
     fn queue_dispatch(
         &mut self,
-        kernel: WhisperKernel,
+        kernel: K,
         workgroups: u32,
         args: &[u8],
         barrier: bool,
@@ -167,7 +232,7 @@ impl WhisperRunner {
             self.flush()?;
         }
         let slot = self.pending.len();
-        self.kernargs.write(slot * KERNARG_SLOT, args)?;
+        self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
         self.pending.push((kernel, workgroups, slot, barrier));
         #[cfg(test)]
         if self.profile.is_some() {
@@ -209,7 +274,7 @@ impl WhisperRunner {
                 [threads, 1, 1],
                 [workgroups * u32::from(threads), 1, 1],
                 self.descriptors[kernel.index()],
-                self.kernargs.va() + (slot * KERNARG_SLOT) as u64,
+                self.kernargs.va() + (slot * K::KERNARG_SLOT) as u64,
                 if position == last {
                     self.signal.va()
                 } else {
@@ -758,6 +823,22 @@ pub(crate) fn half_value(bits: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block wider than its slot would run into the next dispatch's block in the arena.
+    #[test]
+    fn every_argument_block_fits_its_slot() {
+        fn fits<K: RunnerProgram>() {
+            for &kernel in K::all() {
+                assert!(
+                    usize::from(kernel.kernarg_bytes()) <= K::KERNARG_SLOT,
+                    "{kernel:?}"
+                );
+            }
+            assert_eq!(K::KERNARG_SLOT % 64, 0);
+        }
+        fits::<WhisperKernel>();
+        fits::<GraphKernel>();
+    }
 
     #[test]
     fn half_rounding_is_nearest_even_and_exact_back() {

@@ -441,7 +441,40 @@ pub(crate) fn kv_block_bytes(
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
     let shape = shape_of(repr)?;
-    let (cache_layers, slack_rows, mixed) = match engine_of(&shape)? {
+    let engine = match engine_of(&shape) {
+        Ok(engine) => engine,
+        // **An encoder no decoder engine runs** (no rotary, no recurrence, no experts: the post-norm
+        // cross-encoder, profile kind 15) holds no pool; the host sizes its pool block before any
+        // load, so it is answered the nominal half-precision block of its rows, as the CPU answers
+        // its encoders (`encoder_sizing::kv`). Only the post-norm block's own geometry is answered (as many key heads as
+        // query heads, the heads filling the width): a rotary-less decoder with grouped heads is still refused.
+        Err(_)
+            if shape.rotary_dim == 0
+                && shape.recurrence.is_none()
+                && shape.moe.is_none()
+                && shape.kv_elements > 0
+                && shape.kv_heads == shape.query_heads
+                && shape.kv_heads * shape.head_dim == shape.kv_elements
+                && shape.kv_elements == shape.hidden
+                && key_encoding == Kv::ENCODING_FP16
+                && value_encoding == Kv::ENCODING_FP16 =>
+        {
+            let block = KV_BLOCK_POSITIONS as u64 * CacheRow::Half.bytes(shape.kv_elements) as u64;
+            return Ok(KvBlockBytesRepr {
+                struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+                key_encoding,
+                value_encoding,
+                block_positions: KV_BLOCK_POSITIONS as u64,
+                cache_layers: shape.layers as u64,
+                key_bytes_per_block: block,
+                value_bytes_per_block: block,
+                key_slack_bytes: 0,
+                value_slack_bytes: 0,
+            });
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let (cache_layers, slack_rows, mixed) = match engine {
         ShapeEngine::Mixed(recurrence) => (
             shape.layers / recurrence.full_attention_interval,
             crate::kernels::schedule::CACHE_SLACK_ROWS,
@@ -567,6 +600,12 @@ pub(crate) fn tensor_placement(
     // for it until a span ADR exists, so no host plans a group a load would refuse.
     if repr.moe.shape().is_some() {
         return Err(refused(ROUTED_SPAN_REFUSAL.to_owned()));
+    }
+    // **A post-norm encoder runs whole on one card** (its load refuses a group by name): no group is planned for it
+    if manifest.profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME {
+        return Err(refused(
+            "a post-norm encoder runs whole on one card: no span, group or weight tier".to_owned(),
+        ));
     }
     let ranks = usize::try_from(query.ranks).map_err(|_| unanswered("a group past usize"))?;
     super::tensor::admit_group_cards(true, ranks, manifest.schedule_class)?;
@@ -1418,7 +1457,9 @@ impl tenta_pool_runtime::Pricing for AmdPricing {
 /// - a Whisper model: the weights span, the constants span and the reordered convolutions
 ///   ([`crate::kernels::whisper::whisper_weight_bytes`]);
 /// - a vision tower: its half planes' arena and its constants
-///   ([`crate::kernels::vision_tower::tower_weight_bytes`]).
+///   ([`crate::kernels::vision_tower::tower_weight_bytes`]);
+/// - a post-norm cross-encoder (profile kind 15): its F32 weights arena and its constants
+///   ([`crate::kernels::post_norm::post_norm_weight_bytes`]).
 ///
 /// Zero, the manifest's arena, for a schedule class this backend has no engine for, and for a
 /// class-2 model that is neither (Qwen3-ASR, whose metadata carries the audio block).
@@ -1431,6 +1472,10 @@ pub(crate) fn weights_uploaded(
     cwsr_size: u32,
 ) -> AmdPluginResult<u64> {
     match metadata.schedule_class {
+        tenta_execution_artifact::POST_NORM_SCHEDULE_CLASS if metadata.post_norm.is_some() => {
+            crate::kernels::post_norm::post_norm_weight_bytes(metadata)
+                .map_err(|error| unanswered(error.to_string()))
+        }
         0 | 1 | tenta_execution_artifact::MOE_SCHEDULE_CLASS => {
             let (_, arena) = tenta_schedule::manifest::arena_of(metadata)
                 .map_err(|error| unanswered(error.to_string()))?;
@@ -2779,6 +2824,47 @@ mod tests {
             vocabulary: 32_128,
             recurrence: None,
         }
+    }
+
+    /// **An encoder no decoder engine runs is answered the nominal block only in the post-norm block's geometry**:
+    /// RoBERTa-large's shape (no rotary, as many key heads as query heads, the heads filling the width) is answered the
+    /// half-precision rows of its width, and a rotary-less decoder with grouped heads, which neither engine runs, is
+    /// still refused, as is any pair but the half-precision one.
+    ///
+    /// **Mutation caught:** dropping the grouped-heads condition answers the grouped shape.
+    #[test]
+    fn only_the_post_norm_geometry_is_answered_a_nominal_block() {
+        use tenta_device::plugin::repr::KvBlockBytesRepr as Kv;
+        let roberta = ModelShape {
+            layers: 24,
+            hidden: 1_024,
+            feed_forward: 4_096,
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 64,
+            kv_elements: 1_024,
+            rotary_dim: 0,
+            rope_base: 0.0,
+            context: 8_192,
+            vocabulary: 128_064,
+            ..bielik_7b()
+        };
+        let block = kv_block_bytes(&repr(&roberta), Kv::ENCODING_FP16, Kv::ENCODING_FP16)
+            .expect("the post-norm geometry's block");
+        assert_eq!(
+            block.key_bytes_per_block,
+            KV_BLOCK_POSITIONS as u64 * 2 * 1_024
+        );
+        assert!(kv_block_bytes(&repr(&roberta), Kv::ENCODING_INT4, Kv::ENCODING_FP16).is_err());
+        let grouped = ModelShape {
+            kv_heads: 4,
+            kv_elements: 256,
+            ..roberta
+        };
+        assert!(
+            kv_block_bytes(&repr(&grouped), Kv::ENCODING_FP16, Kv::ENCODING_FP16).is_err(),
+            "a rotary-less grouped decoder no engine runs is refused"
+        );
     }
 
     /// **The placement words answer one card's whole block, and a pair's rank caches half of it
