@@ -108,6 +108,20 @@ pub(crate) enum DecodeActivationFormat {
     Q8,
 }
 
+/// **What a graph's activations rest in between two of its steps** (`--activation-storage`, the owner's decision of
+/// 2026-12-02, ADR-0050 amendment of 2026-12-02): `half` writes the storage word `1` beside every `FP16` activation role a graph
+/// model is planned, required, even for a profile whose accuracy guard missed (lossy, the operator's word, never a default);
+/// `f32` writes `0` everywhere, a profile of [`HALF_ACTIVATION_PROFILES`] included. Nothing written is the profiles' list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationStorage {
+    Half,
+    F32,
+}
+
+/// What a command line that writes `--precision exact` beside `--activation-storage half` is told.
+pub(crate) const EXACT_NOT_HALF_STORED: &str = "--precision exact keeps every graph's activations in f32 and \
+     --activation-storage half stores them in binary16: write one of the two";
+
 /// `--precision`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Umbrella {
@@ -154,6 +168,8 @@ pub(crate) struct Options {
     pub(crate) drafter_split: Option<bool>,
     /// `--decode-activation-precision`.
     pub(crate) decode_activation: Option<DecodeActivationFormat>,
+    /// `--activation-storage`: a graph model's alone ([`graph_plan`]); no decoder reads it.
+    pub(crate) activation_storage: Option<ActivationStorage>,
 }
 
 impl Options {
@@ -170,6 +186,7 @@ impl Options {
             || self.accumulate.is_some()
             || self.drafter_split.is_some()
             || self.decode_activation.is_some()
+            || self.activation_storage.is_some()
     }
 
     /// Reads one option's value into this set, refusing a value it does not know and an option
@@ -188,6 +205,26 @@ impl Options {
                     "fp8" => Umbrella::Fp8,
                     _ => return Err(unknown("auto, exact, fp8")),
                 });
+                if self.umbrella == Some(Umbrella::Exact)
+                    && self.activation_storage == Some(ActivationStorage::Half)
+                {
+                    return Err(EXACT_NOT_HALF_STORED.to_owned());
+                }
+            }
+            "--activation-storage" => {
+                if self.activation_storage.is_some() {
+                    return Err(twice());
+                }
+                self.activation_storage = Some(match value {
+                    "half" => ActivationStorage::Half,
+                    "f32" => ActivationStorage::F32,
+                    _ => return Err(unknown("half, f32")),
+                });
+                if self.umbrella == Some(Umbrella::Exact)
+                    && self.activation_storage == Some(ActivationStorage::Half)
+                {
+                    return Err(EXACT_NOT_HALF_STORED.to_owned());
+                }
             }
             "--prompt-precision" => {
                 if self.prompt.is_some() {
@@ -805,7 +842,7 @@ const HALF_ACTIVATION_STORAGE: u64 = 1;
 /// own default is preferred: half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] or of
 /// [`HALF_ACTIVATION_PROFILES`] lists (the second with the storage word), `f32` for any other. `bytes` are the file the load is
 /// given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an operator serves it under.
-/// The backend's answer names what ran.
+/// A written `--activation-storage` replaces the list's storage word ([`stored_roles`]). The backend's answer names what ran.
 pub(crate) fn graph_plan(bytes: &[u8], speech: bool, options: &Options) -> Vec<Role> {
     if speech {
         speech_plan_of(SPEECH_OPERANDS, options)
@@ -832,12 +869,94 @@ fn graph_plan_listing(profile: Option<&str>, options: &Options, half_stored: &[&
     } else {
         (Role::PREFERRED, F32_ACTIVATION)
     };
-    let storage = if encoding == FP16 && stored_half {
-        HALF_ACTIVATION_STORAGE
+    stored_roles(requirement, encoding, 0, stored_half, options)
+}
+
+/// **A graph's two activation roles with their storage word**: `encoding` and its operand `terms` as the graph's plan chose
+/// them, the storage word `1` beside `FP16` where the operator wrote `--activation-storage half` or, nothing written, where the
+/// profile is listed (`listed`); `--activation-storage f32` writes `0` everywhere. The word stands only beside `FP16`: an `f32`
+/// plan is left as it is, so `half` never moves a graph's products to half precision too. A written `half` that reaches the plan
+/// makes the whole entry required, its format with it, so a backend that does not compute it refuses the load by name.
+fn stored_roles(
+    requirement: u32,
+    encoding: u32,
+    terms: u64,
+    listed: bool,
+    options: &Options,
+) -> Vec<Role> {
+    let half = encoding == FP16
+        && match options.activation_storage {
+            Some(ActivationStorage::Half) => true,
+            Some(ActivationStorage::F32) => false,
+            None => listed,
+        };
+    let requirement = if half && options.activation_storage.is_some() {
+        Role::REQUIRED
     } else {
-        0
+        requirement
     };
-    activation_roles(requirement, encoding, [0, storage, 0, 0])
+    let storage = if half { HALF_ACTIVATION_STORAGE } else { 0 };
+    activation_roles(requirement, encoding, [terms, storage, 0, 0])
+}
+
+/// **The plan a graph load under `realization` is sent** ([`graph_plan`] where [`sends_graph_plan`], else none). A written
+/// `--activation-storage half` that reaches the graph's plan on a backend the host sends no graph plan (it computes its one
+/// `f32`-stored path) is the `Err`, naming the backend: refused, never ignored.
+///
+/// # Errors
+/// A half storage the backend is never asked for.
+pub(crate) fn graph_plan_sent(
+    bytes: &[u8],
+    speech: bool,
+    realization: &str,
+    options: &Options,
+) -> Result<Option<Vec<Role>>, String> {
+    if sends_graph_plan(realization, speech) {
+        return Ok(Some(graph_plan(bytes, speech, options)));
+    }
+    // a backend sent no plan: the plan (and the profile's hash of the file) is built only to judge a written `half`
+    if options.activation_storage != Some(ActivationStorage::Half) {
+        return Ok(None);
+    }
+    if half_stored(&graph_plan(bytes, speech, options)) {
+        return Err(format!(
+            "--activation-storage half: the {realization} backend computes this graph with its activations in f32 \
+             and stores none in binary16"
+        ));
+    }
+    Ok(None)
+}
+
+/// Whether a graph's plan stores its activations as binary16 (the storage word beside `FP16`).
+fn half_stored(plan: &[Role]) -> bool {
+    plan.iter().any(|entry| {
+        entry.role == role::PROMPT_ACTIVATION
+            && entry.encoding == FP16
+            && entry.parameters[1] == HALF_ACTIVATION_STORAGE
+    })
+}
+
+/// **The load line of a written `--activation-storage`**, from the plan the backend answered: which graphs it reached
+/// (`stored=half`), and which it left as they are (`stored=f32`; under `half`, a graph whose plan is `f32`, `reason=f32-products`);
+/// `None` where nothing was written.
+pub(crate) fn activation_storage_line(
+    name: &str,
+    plan: &[Role],
+    options: &Options,
+) -> Option<String> {
+    let written = match options.activation_storage? {
+        ActivationStorage::Half => "half",
+        ActivationStorage::F32 => "f32",
+    };
+    let stored = if half_stored(plan) { "half" } else { "f32" };
+    let reason = if written == "half" && stored == "f32" {
+        " reason=f32-products"
+    } else {
+        ""
+    };
+    Some(format!(
+        "tenta activation_storage load={name} written={written} stored={stored}{reason}"
+    ))
 }
 
 /// **The operand terms of a graph's `FP16` activation roles** (`parameters[0]`, ADR-0050 amendment of 2026-12-01): `0`, the
@@ -878,11 +997,12 @@ fn speech_plan_of(operands: SpeechOperands, options: &Options) -> Vec<Role> {
     if options.umbrella == Some(Umbrella::Exact) {
         return activation_roles(Role::REQUIRED, F32_ACTIVATION, [0; 4]);
     }
+    // no speech graph is listed among the half-stored profiles: only a written `--activation-storage half` stores one in half
     match operands {
-        SpeechOperands::Exact => activation_roles(Role::PREFERRED, F32_ACTIVATION, [0; 4]),
-        SpeechOperands::Pairs => activation_roles(Role::PREFERRED, FP16, [0; 4]),
+        SpeechOperands::Exact => stored_roles(Role::PREFERRED, F32_ACTIVATION, 0, false, options),
+        SpeechOperands::Pairs => stored_roles(Role::PREFERRED, FP16, 0, false, options),
         SpeechOperands::OneTerm => {
-            activation_roles(Role::PREFERRED, FP16, [ONE_OPERAND_TERM, 0, 0, 0])
+            stored_roles(Role::PREFERRED, FP16, ONE_OPERAND_TERM, false, options)
         }
     }
 }
@@ -1246,7 +1366,9 @@ fn model_default(models: &[FrozenModelProfile]) -> (Option<Resolved>, bool) {
 ///
 /// `takes_precision` is false for every command but `serve` and `run` (and for a backend that
 /// computes only the exact path): those resolve to the exact path, and an option written for them
-/// is refused rather than ignored. A lossy prompt or decode part asked for a model whose products
+/// is refused rather than ignored. `--activation-storage` is the exception: it is a graph model's option, judged at each graph's
+/// load (a `half` no backend computes there is refused by name), and a command or a model that loads no graph has nothing it
+/// reaches, as `--help` says. A lossy prompt or decode part asked for a model whose products
 /// do not read MXFP4 activations is refused too: there is nothing for it to narrow, and answering a
 /// request for FP8 with the exact path would be a run that asked for one thing and got another.
 /// `cache_alone` is true for a backend whose FP8 is the key/value cache alone: `--precision fp8` names that cache,
@@ -1272,6 +1394,8 @@ pub(crate) fn resolve(
             accumulate: None,
             drafter_split: None,
             decode_activation: None,
+            // a graph model's option: the graph loads read it ([`graph_plan`]), and no decoder does
+            activation_storage: None,
             ..*options
         };
         if others.any() {
@@ -2593,6 +2717,192 @@ mod tests {
         }
     }
 
+    /// **`--activation-storage` is the operator's storage word** (the owner's decision of 2026-12-02): it parses `half` and `f32`
+    /// once; `half` writes `[terms, 1, 0, 0]` required beside every `FP16` plan (a sixteen-bit profile and a speech graph, the
+    /// latter's term count kept) and leaves an `f32` plan as it is; `f32` writes storage `0` everywhere, a listed profile included;
+    /// nothing written is the listing's; `--precision exact` beside `half` is refused by name in either order.
+    ///
+    /// **Mutation.** Prefer the written `half`, write the word beside an `f32` plan, keep a listed profile's word under `f32`, or
+    /// drop either order's refusal: a row below fails.
+    #[test]
+    fn the_activation_storage_option_writes_the_storage_word() {
+        let words = |plan: &[Role]| -> Vec<(u32, u32, [u64; 4])> {
+            plan.iter()
+                .map(|entry| (entry.requirement, entry.encoding, entry.parameters))
+                .collect()
+        };
+        let half = options(&[("--activation-storage", "half")]).expect("half");
+        assert_eq!(half.activation_storage, Some(ActivationStorage::Half));
+        assert!(half.any(), "the option counts as written");
+        let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
+        assert_eq!(f32_stored.activation_storage, Some(ActivationStorage::F32));
+        assert!(options(&[("--activation-storage", "bf16")]).is_err());
+        assert!(
+            options(&[
+                ("--activation-storage", "half"),
+                ("--activation-storage", "f32")
+            ])
+            .is_err()
+        );
+        let default = Options::default();
+        let listed = ["ppocr-det-v1"];
+        for name in ["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"] {
+            assert_eq!(
+                words(&super::graph_plan_listing(Some(name), &half, &listed)),
+                vec![(Role::REQUIRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
+                "{name}: half"
+            );
+            assert_eq!(
+                words(&super::graph_plan_listing(Some(name), &f32_stored, &listed)),
+                vec![(Role::PREFERRED, FP16, [0; 4]); 2],
+                "{name}: f32, listed or not"
+            );
+        }
+        // nothing written: the listing's
+        assert_eq!(
+            words(&super::graph_plan_listing(
+                Some("ppocr-det-v1"),
+                &default,
+                &listed
+            ))[0]
+                .2[1],
+            HALF_ACTIVATION_STORAGE
+        );
+        assert_eq!(
+            words(&super::graph_plan_listing(
+                Some("yolox-v1"),
+                &default,
+                &listed
+            ))[0]
+                .2[1],
+            0
+        );
+        // an `f32` plan is left as it is: `half` does not move its products to half precision
+        for profile in [Some("yunet-v1"), None] {
+            assert_eq!(
+                words(&super::graph_plan_listing(profile, &half, &listed)),
+                vec![(Role::PREFERRED, F32_ACTIVATION, [0; 4]); 2],
+                "{profile:?}"
+            );
+        }
+        // a speech graph: its term count kept, the word beside it, required
+        use super::SpeechOperands;
+        for (operands, terms) in [
+            (SpeechOperands::Pairs, 0),
+            (SpeechOperands::OneTerm, super::ONE_OPERAND_TERM),
+        ] {
+            let plan = super::speech_plan_of(operands, &half);
+            assert_eq!(
+                words(&plan),
+                vec![(Role::REQUIRED, FP16, [terms, HALF_ACTIVATION_STORAGE, 0, 0]); 2]
+            );
+            assert!(
+                tenta_serving::plugin::admit_precision_plan(
+                    &plan,
+                    tenta_serving::plugin::GroupFunction::SetPrecisionPlan
+                )
+                .is_ok(),
+                "the device admits the plan"
+            );
+            assert_eq!(
+                words(&super::speech_plan_of(operands, &f32_stored)),
+                vec![(Role::PREFERRED, FP16, [terms, 0, 0, 0]); 2]
+            );
+        }
+        assert_eq!(
+            words(&super::speech_plan_of(SpeechOperands::Exact, &half)),
+            vec![(Role::PREFERRED, F32_ACTIVATION, [0; 4]); 2]
+        );
+        // `--precision exact` and `half` are refused by name in either order; `exact` beside `f32` is not
+        for words in [
+            [("--precision", "exact"), ("--activation-storage", "half")],
+            [("--activation-storage", "half"), ("--precision", "exact")],
+        ] {
+            assert_eq!(options(&words), Err(EXACT_NOT_HALF_STORED.to_owned()));
+        }
+        assert!(options(&[("--precision", "exact"), ("--activation-storage", "f32")]).is_ok());
+        assert!(options(&[("--precision", "fp8"), ("--activation-storage", "half")]).is_ok());
+        // a decoder's resolve does not read it: a command that takes no precision is not refused for it
+        assert!(super::resolve(&half, &[], false, false).is_ok());
+    }
+
+    /// **A written `half` the backend is never sent is refused, and the load line names what it reached**: NVIDIA is sent the
+    /// required plan; AMD and the CPU, and the Apple GPU's detection graphs, are sent none, so a sixteen-bit graph under `half`
+    /// is refused by name there, where an `f32`-product graph and a written `f32` load as they always did.
+    ///
+    /// **Mutation.** Send nothing and refuse nothing (the word ignored), or refuse an `f32` plan: a row below fails.
+    #[test]
+    fn a_half_storage_no_plan_carries_is_refused_by_name() {
+        use tenta_serving::graph::{
+            AMD_REALIZATION_ID, APPLE_GPU_REALIZATION_ID, CPU_REALIZATION_ID, NVIDIA_REALIZATION_ID,
+        };
+        let half = options(&[("--activation-storage", "half")]).expect("half");
+        let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
+        let unlisted = b"a graph file no detection profile lists";
+        // a speech graph's plan is FP16: half reaches it
+        let voice = b"a voice's graph";
+        let sent = super::graph_plan_sent(voice, true, NVIDIA_REALIZATION_ID, &half)
+            .expect("nvidia")
+            .expect("a plan");
+        assert!(super::half_stored(&sent));
+        assert!(
+            super::graph_plan_sent(voice, true, APPLE_GPU_REALIZATION_ID, &half)
+                .expect("the apple gpu is sent the plan and answers it")
+                .is_some()
+        );
+        for other in [CPU_REALIZATION_ID, AMD_REALIZATION_ID] {
+            let refused = super::graph_plan_sent(voice, true, other, &half).expect_err(other);
+            assert!(refused.contains("--activation-storage half"), "{refused}");
+            assert!(refused.contains(other), "{refused}");
+            assert_eq!(
+                super::graph_plan_sent(voice, true, other, &f32_stored),
+                Ok(None)
+            );
+            // an `f32`-product graph is not reached, so not refused
+            assert_eq!(
+                super::graph_plan_sent(unlisted, false, other, &half),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            super::activation_storage_line("voice", &sent, &half).as_deref(),
+            Some("tenta activation_storage load=voice written=half stored=half")
+        );
+        let f32_plan = super::graph_plan(unlisted, false, &half);
+        assert_eq!(
+            super::activation_storage_line("raw", &f32_plan, &half).as_deref(),
+            Some("tenta activation_storage load=raw written=half stored=f32 reason=f32-products")
+        );
+        assert_eq!(
+            super::activation_storage_line("raw", &f32_plan, &Options::default()),
+            None
+        );
+    }
+
+    /// **Two plans that differ only in the storage word pin differently** (the configuration pin of
+    /// `composition::graph_conv_configuration`): a graph stored in half under `--activation-storage half` shares no pin with its
+    /// `f32`-stored road, and a written `f32` keeps the pin of nothing written.
+    ///
+    /// **Mutation.** Leave the storage word out of the plan under `half`: the first assertion fails.
+    #[test]
+    fn a_half_stored_plan_pins_apart() {
+        use tenta_serving::composition::graph_conv_configuration;
+        let schema = tenta_serving::SchemaId::new("tenta-test-configuration", 1).expect("schema");
+        let configuration = tenta_serving::ContentHash::new(schema, [7; 32]);
+        let pin = |words: &[(&str, &str)]| {
+            let options = options(words).expect("parsed");
+            graph_conv_configuration(
+                &configuration,
+                &super::graph_plan_of(Some("yolox-v1"), &options),
+            )
+            .expect("pin")
+        };
+        let half = pin(&[("--activation-storage", "half")]);
+        let f32_stored = pin(&[("--activation-storage", "f32")]);
+        assert_ne!(half, f32_stored);
+        assert_eq!(f32_stored, pin(&[]));
+    }
+
     /// **Only the NVIDIA realization is sent a graph plan**, so the configuration pin of a graph on the CPU, AMD or Apple backend is untouched.
     ///
     /// **Mutation.** Send the plan to another backend's realization: its row below fails.
@@ -3240,6 +3550,7 @@ mod tests {
                 accumulate: None,
                 drafter_split: None,
                 decode_activation: None,
+                activation_storage: None,
             }
         );
         assert!(all.any());

@@ -285,6 +285,17 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      partial to BF16 and sum in `f32`, the arithmetic of vLLM's BF16 all-reduce; `f32` keeps the exact
                      exchange (on NVIDIA about 10 % slower at 32 clients on four PCIe cards; answers differently). Not with
                      `--decode-precision fp8-exchange`
+  --activation-storage <s>  `half` or `f32`: what a graph model's activations rest in between two of its steps (`serve`,
+                     `run`, `bench` and `gate`; every graph model of the process, no effect on a decoder). Unwritten, a
+                     graph is stored in binary16 only where its profile's accuracy guard held (no profile yet), `f32`
+                     elsewhere. `half` (lossy, the operator's word, never a default) stores every graph whose products
+                     already run in 16 bits (the yolox, PP-OCR detection, pose and face profiles, the Supertonic
+                     estimator and vocoder) in binary16, required, so a backend that does not compute it refuses the
+                     load by name (the nvidia backend computes it); a graph whose products are `f32` is left as it is, and
+                     `tenta activation_storage load=<model>` says which graphs it reached. Against `--precision exact` on
+                     the GB10 the guards missed: PP-OCR detection's OCR CER 0.0112 % against a 0.01 % bar, YOLOX's worst
+                     box 7.6 px and pose's worst keypoint 9.2 px against 2 px. `f32` keeps every graph in `f32`. Not with
+                     `--precision exact`
   --state-precision <s>  `exact` (the default: the backend's own; on NVIDIA the recurrent state of a hybrid model is
                      stored in sixteen bits, f16, rounded every token, halving its bytes and traffic), `fp16` / `bf16`
                      (that, asked for) or `f32` (the opt-out: single precision, required). The 16-bit state keeps the f32 state's top-1 in about
@@ -3810,7 +3821,8 @@ where
             | "--attention-accumulate"
             | "--drafter-split"
             | "--exchange-precision"
-            | "--decode-activation-precision" => {
+            | "--decode-activation-precision"
+            | "--activation-storage" => {
                 let value = OriginalParserPartial::next_value(
                     &mut parser.words,
                     &mut parser.pending_value,
@@ -19860,9 +19872,12 @@ fn load_graph_at<'d, 'l>(
     } else {
         seats
     };
-    // the NVIDIA backend reads every graph load's plan, the Apple GPU a speech graph's (the others compute their one path)
-    if precision::sends_graph_plan(realization, speech) {
-        session.set_precision_plan(precision::graph_plan(&bytes, speech, precision));
+    // the NVIDIA backend reads every graph load's plan, the Apple GPU a speech graph's (the others compute their one path, and
+    // a written `--activation-storage half` that reaches such a graph is refused here by name)
+    let plan = precision::graph_plan_sent(&bytes, speech, realization, precision)
+        .map_err(|why| io::Error::other(format!("graph model `{}`: {why}", declared.name)))?;
+    if let Some(plan) = plan {
+        session.set_precision_plan(plan);
     }
     let graph = {
         let source = loan
@@ -19932,6 +19947,12 @@ fn load_graph_at<'d, 'l>(
         declaration.configuration(),
         graph.precision(),
     )?;
+    // what the backend answered, never what was asked: a load it refused never reaches this line
+    if let Some(line) =
+        precision::activation_storage_line(&declared.name, graph.precision(), precision)
+    {
+        println!("{line}");
+    }
     if !graph.precision().is_empty() {
         println!(
             "tenta precision_plan load={} source=abi22 answer=\"{}\"",

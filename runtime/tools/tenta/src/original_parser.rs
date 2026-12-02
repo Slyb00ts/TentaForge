@@ -284,6 +284,7 @@ where
                 accumulate: None,
                 drafter_split: None,
                 decode_activation: None,
+                activation_storage: None,
             },
             blend_recompute: 0.0f32,
             corpus: None,
