@@ -304,7 +304,7 @@ fn the_depthwise_kernel_answers_the_general_kernel_alone_and_in_a_batch() -> R<(
     let target = Target::of_capability(card.info().compute_capability)
         .expect("a card of a profile the backend has kernels for");
     let mut keep = Vec::new();
-    let general = load(&card, conv_f32(target, None).unwrap(), &mut keep)?;
+    let general = load(&card, conv_f32(target, None, &[]).unwrap(), &mut keep)?;
     for (at, shape) in SHAPES.iter().enumerate() {
         assert_eq!(
             conv_variant_dilated(
@@ -346,7 +346,7 @@ fn the_depthwise_kernel_answers_the_general_kernel_alone_and_in_a_batch() -> R<(
         ];
         let function = load(
             &card,
-            conv_depthwise_f32(target, kernel, None).unwrap(),
+            conv_depthwise_f32(target, kernel, None, &[]).unwrap(),
             &mut keep,
         )?;
         let got = run(

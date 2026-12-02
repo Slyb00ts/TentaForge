@@ -117,7 +117,7 @@ fn five_chain_steps_answer_the_batch_normalization_kernels_bits() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let standalone = load(&card, batchnorm_f32(target).unwrap(), &mut keep).unwrap();
+    let standalone = load(&card, batchnorm_f32(target, &[]).unwrap(), &mut keep).unwrap();
     let mut rng = Rng(0x5eed_b47c_0a11_0e57);
     for epsilon in [1e-5_f32, 1e-3, 0.0] {
         let bits = epsilon.to_bits();
@@ -128,6 +128,7 @@ fn five_chain_steps_answer_the_batch_normalization_kernels_bits() {
                 &format!("graph_chain_bn_{bits:08x}"),
                 5,
                 &steps(bits),
+                &[],
             )
             .unwrap(),
             &mut keep,

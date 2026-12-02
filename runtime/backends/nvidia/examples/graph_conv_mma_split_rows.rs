@@ -75,10 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(function)
     };
     let operands = ConvMmaOperands::HalfPair;
-    let whole =
-        load(conv_mma(target, operands, ConvMmaTile::Wide, None).map_err(|e| format!("{e:?}")))?;
-    let split = load(conv_mma_split(target, operands).map_err(|e| format!("{e:?}")))?;
-    let combine = load(conv_split_combine_f32(target, None).map_err(|e| format!("{e:?}")))?;
+    let whole = load(
+        conv_mma(target, operands, ConvMmaTile::Wide, None, &[]).map_err(|e| format!("{e:?}")),
+    )?;
+    let split = load(conv_mma_split(target, operands, &[]).map_err(|e| format!("{e:?}")))?;
+    let combine = load(conv_split_combine_f32(target, None, &[]).map_err(|e| format!("{e:?}")))?;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut draw = |count: u64| -> Vec<u8> {
         (0..count)

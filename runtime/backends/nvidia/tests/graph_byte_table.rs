@@ -34,7 +34,8 @@ fn target_of(capability: (u32, u32)) -> Target {
 #[ignore = "opens the card"]
 fn the_lookup_answers_the_table_for_every_byte_of_every_channel() {
     let card = Driver::load().expect("the driver").open(0).expect("a card");
-    let kernel = byte_table_f32(target_of(card.info().compute_capability)).expect("the kernel");
+    let kernel =
+        byte_table_f32(target_of(card.info().compute_capability), &[]).expect("the kernel");
     let module = card.load_ptx(kernel.image.text()).expect("loaded");
     let function = module
         .function(&kernel.descriptor.name)
@@ -131,7 +132,7 @@ fn a_cast_from_a_byte_answers_the_bytes_value() {
     let bytes: Vec<u8> = (0..=u8::MAX).chain([0, 1, 2, 128, 255]).collect();
     let total = bytes.len();
     let run = |from: u32, to: u32, input: &[u8], width: usize| -> Vec<u8> {
-        let kernel = cast_f32(target, from, to).expect("the kernel");
+        let kernel = cast_f32(target, from, to, &[]).expect("the kernel");
         let module = card.load_ptx(kernel.image.text()).expect("loaded");
         let function = module
             .function(&kernel.descriptor.name)

@@ -39,17 +39,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let f = module.function(&k.descriptor.name)?;
             Ok((module, f))
         };
-    let (_m0, conv) = load(g::conv_f32(target, None).map_err(e)?)?;
+    let (_m0, conv) = load(g::conv_f32(target, None, &[]).map_err(e)?)?;
     let (_m1, conv_pw) =
-        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None).map_err(e)?)?;
-    let (_m2, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
-    let (_m3, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
+        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None, &[]).map_err(e)?)?;
+    let (_m2, conv_x3) = load(g::conv_direct3_f32(target, None, &[]).map_err(e)?)?;
+    let (_m3, conv_dn) = load(g::conv_dense_f32(target, None, &[]).map_err(e)?)?;
     let (_m4, kernel) = load(
         mma::conv_mma(
             target,
             mma::ConvMmaOperands::HalfPair,
             mma::ConvMmaTile::Wide,
             None,
+            &[],
         )
         .map_err(e)?,
     )?;

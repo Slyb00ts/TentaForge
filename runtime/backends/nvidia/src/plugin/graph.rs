@@ -448,7 +448,7 @@ fn plan_of(
         elided,
         unstored,
         pads,
-    } = plan_graph_list(program, &mut fused, rules);
+    } = plan_graph_list(program, &mut fused, rules)?;
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
     let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
     let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
@@ -506,7 +506,16 @@ struct ListPlan {
 ///
 /// What a chain runs of a dispatch is judged at the largest and at the smallest extents the load admits, and a group is taken only where
 /// both give the same chain: the decision is the load's, for every binding.
-fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rules) -> ListPlan {
+///
+/// # Errors
+/// The planner's [`GraphRefusal::StoredWidth`]: a stored width this backend stated that the planner cannot place refuses the load by name
+/// (the ADR-0045 amendment of 2026-12-02, stored width), since the statement is this backend's defect and no other plan stands in for it. A
+/// list the planner places nothing of, or refuses by its own checks, keeps the plan it had.
+fn plan_graph_list(
+    program: &GraphProgram,
+    fused: &mut FusedProgram,
+    rules: Rules,
+) -> Result<ListPlan, NvidiaGraphError> {
     let views = views_of(program, fused);
     let largest = &program.symbol_bounds;
     let smallest: Symbols = largest
@@ -550,8 +559,9 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
                 .unwrap_or(false)
             })
         };
-        if let Ok(PadFolding { folds, arena }) =
-            fold_pads(program, &fused.arena, &views, &pad_steps, takes)
+        let folding = fold_pads(program, &fused.arena, &views, &pad_steps, takes);
+        refuse_stored_width(&folding)?;
+        if let Ok(PadFolding { folds, arena }) = folding
             && !folds.is_empty()
         {
             // every fold names its Pad's and its Conv's step of the fused list (each is one dispatch of its step), or none is made
@@ -704,14 +714,17 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
                 role: *role,
             })
             .collect();
-        if let Ok(grouping) = group_steps(
+        let grouped = group_steps(
             program,
             &fused.arena,
             &views,
             &group_stated,
             CHAIN_MAX_STEPS + 1,
             takes,
-        ) && !grouping.groups.is_empty()
+        );
+        refuse_stored_width(&grouped)?;
+        if let Ok(grouping) = grouped
+            && !grouping.groups.is_empty()
         {
             fused.arena = grouping.arena;
             for members in grouping.groups {
@@ -759,11 +772,13 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
     let kept: Vec<usize> = (0..list.len()).filter(|at| !gone[*at]).collect();
     let running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
     let mut elided = std::collections::BTreeSet::new();
+    let placed = place_copies(program, &fused.arena, &views, &running);
+    refuse_stored_width(&placed)?;
     if let Ok(Some(CopyPlacement {
         elided: placed_out,
         arena,
         ..
-    })) = place_copies(program, &fused.arena, &views, &running)
+    })) = placed
     {
         fused.arena = arena;
         elided = placed_out
@@ -771,11 +786,25 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
             .filter_map(|at| kept.get(at).copied())
             .collect();
     }
-    ListPlan {
+    Ok(ListPlan {
         groups,
         elided,
         unstored,
         pads,
+    })
+}
+
+/// **A stored width the shared planner refused refuses the load by name** (the ADR-0045 amendment of 2026-12-02, stored width): the
+/// statement is this backend's defect, so no plan stands in for it. Any other answer is the caller's to read.
+///
+/// # Errors
+/// The planner's [`GraphRefusal::StoredWidth`].
+fn refuse_stored_width<T>(answer: &Result<T, GraphRefusal>) -> Result<(), NvidiaGraphError> {
+    match answer {
+        Err(refusal @ GraphRefusal::StoredWidth { .. }) => {
+            Err(NvidiaGraphError::Admission(*refusal))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1190,25 +1219,40 @@ impl Kernels {
                 .map_err(|error| NvidiaGraphError::device(&error))
         };
         Ok(Self {
-            mul: load(kernels::mul_f32(target))?,
-            concat_copy: load(kernels::concat_copy_f32(target))?,
-            conv: load(kernels::conv_f32(target, None))?,
+            mul: load(kernels::mul_f32(target, &[]))?,
+            concat_copy: load(kernels::concat_copy_f32(target, &[]))?,
+            conv: load(kernels::conv_f32(target, None, &[]))?,
             conv_pointwise: kernels::pointwise_tiles(target)
                 .iter()
-                .map(|&tile| Ok((tile, load(kernels::conv_pointwise_f32(target, tile, None))?)))
+                .map(|&tile| {
+                    Ok((
+                        tile,
+                        load(kernels::conv_pointwise_f32(target, tile, None, &[]))?,
+                    ))
+                })
                 .collect::<Result<_, NvidiaGraphError>>()?,
             conv_pointwise_split: kernels::pointwise_split_tiles(target)
                 .iter()
-                .map(|&tile| Ok((tile, load(kernels::conv_pointwise_split_f32(target, tile))?)))
+                .map(|&tile| {
+                    Ok((
+                        tile,
+                        load(kernels::conv_pointwise_split_f32(target, tile, &[]))?,
+                    ))
+                })
                 .collect::<Result<_, NvidiaGraphError>>()?,
-            conv_split_combine: load(kernels::conv_split_combine_f32(target, None))?,
+            conv_split_combine: load(kernels::conv_split_combine_f32(target, None, &[]))?,
             target,
-            conv_row: load(kernels::conv_row_f32(target))?,
-            conv_dense: load(kernels::conv_dense_f32(target, None))?,
-            conv_direct3: load(kernels::conv_direct3_f32(target, None))?,
+            conv_row: load(kernels::conv_row_f32(target, &[]))?,
+            conv_dense: load(kernels::conv_dense_f32(target, None, &[]))?,
+            conv_direct3: load(kernels::conv_direct3_f32(target, None, &[]))?,
             conv_tile3: kernels::conv_tile3_rows(target)
                 .into_iter()
-                .map(|tile| Ok((tile, load(kernels::conv_tile3_f32(target, tile, None))?)))
+                .map(|tile| {
+                    Ok((
+                        tile,
+                        load(kernels::conv_tile3_f32(target, tile, None, &[]))?,
+                    ))
+                })
                 .collect::<Result<_, NvidiaGraphError>>()?,
             conv_mma: operands
                 .map(|operands| {
@@ -1217,7 +1261,13 @@ impl Kernels {
                         .map(|tile| {
                             Ok((
                                 tile,
-                                Arc::new(load(conv_mma::conv_mma(target, operands, tile, None))?),
+                                Arc::new(load(conv_mma::conv_mma(
+                                    target,
+                                    operands,
+                                    tile,
+                                    None,
+                                    &[],
+                                ))?),
                             ))
                         })
                         .collect::<Result<Vec<_>, NvidiaGraphError>>()
@@ -1225,69 +1275,69 @@ impl Kernels {
                 .transpose()?
                 .unwrap_or_default(),
             conv_mma_split: operands
-                .map(|operands| load(conv_mma::conv_mma_split(target, operands)))
+                .map(|operands| load(conv_mma::conv_mma_split(target, operands, &[])))
                 .transpose()?,
             matmul_mma: operands
                 .filter(|operands| *operands == conv_mma::ConvMmaOperands::Half)
-                .map(|operands| load(conv_mma::matmul_mma(target, operands)).map(Arc::new))
+                .map(|operands| load(conv_mma::matmul_mma(target, operands, &[])).map(Arc::new))
                 .transpose()?,
-            pool: load(kernels::maxpool_f32(target))?,
-            relu: load(kernels::relu_f32(target))?,
-            sigmoid: load(kernels::sigmoid_f32(target))?,
-            gather: load(kernels::gather_f32(target))?,
-            resize_linear: load(kernels::resize_linear_f32(target))?,
-            add: load(kernels::add_f32(target))?,
-            hardsigmoid: load(kernels::hardsigmoid_f32(target))?,
-            batchnorm: load(kernels::batchnorm_f32(target))?,
-            globalavgpool: load(kernels::globalavgpool_f32(target))?,
+            pool: load(kernels::maxpool_f32(target, &[]))?,
+            relu: load(kernels::relu_f32(target, &[]))?,
+            sigmoid: load(kernels::sigmoid_f32(target, &[]))?,
+            gather: load(kernels::gather_f32(target, &[]))?,
+            resize_linear: load(kernels::resize_linear_f32(target, &[]))?,
+            add: load(kernels::add_f32(target, &[]))?,
+            hardsigmoid: load(kernels::hardsigmoid_f32(target, &[]))?,
+            batchnorm: load(kernels::batchnorm_f32(target, &[]))?,
+            globalavgpool: load(kernels::globalavgpool_f32(target, &[]))?,
             convtranspose: kernels::CONVTRANSPOSE_PER_THREAD
                 .iter()
                 .map(|per_thread| {
-                    load(kernels::convtranspose_f32(target, *per_thread, None))
+                    load(kernels::convtranspose_f32(target, *per_thread, None, &[]))
                         .map(|function| (*per_thread, function))
                 })
                 .collect::<Result<_, _>>()?,
-            sub: load(kernels::sub_f32(target))?,
-            div: load(kernels::div_f32(target))?,
-            sqrt: load(kernels::sqrt_f32(target))?,
-            square: load(kernels::square_f32(target))?,
-            reducemean: load(kernels::reducemean_f32(target))?,
-            argmax: load(kernels::argmax_f32(target))?,
-            reducemax: load(kernels::reducemax_f32(target))?,
-            softmax: load(kernels::softmax_f32(target))?,
-            matmul: load(kernels::matmul_f32(target))?,
-            matmul_tiled: load(kernels::matmul_tiled_f32(target))?,
-            averagepool: load(kernels::averagepool_f32(target))?,
-            erf: load(kernels::erf_f32(target))?,
-            tanh: load(kernels::tanh_f32(target))?,
-            sin: load(kernels::sin_f32(target))?,
-            cos: load(kernels::cos_f32(target))?,
-            exp: load(kernels::exp_f32(target))?,
-            reciprocal: load(kernels::reciprocal_f32(target))?,
-            softplus: load(kernels::softplus_f32(target))?,
-            clip: load(kernels::clip_f32(target))?,
-            prelu: load(kernels::prelu_f32(target))?,
-            equal: load(kernels::equal_f32(target))?,
-            where_: load(kernels::where_f32(target))?,
-            pad: load(kernels::pad_f32(target))?,
-            fill: load(kernels::fill_f32(target))?,
-            constlist: load(kernels::constlist_f32(target))?,
-            add_periodic: load(kernels::add_periodic_f32(target))?,
-            mul_periodic: load(kernels::mul_periodic_f32(target))?,
-            sub_periodic: load(kernels::sub_periodic_f32(target))?,
-            div_periodic: load(kernels::div_periodic_f32(target))?,
-            embedding: load(kernels::embedding_f32(target))?,
-            reducesum: load(kernels::reducesum_f32(target))?,
-            layernorm: load(kernels::layernorm_f32(target))?,
-            layernorm_rows: load(kernels::layernorm_rows_f32(target))?,
-            softmax_rows: load(kernels::softmax_rows_f32(target))?,
-            softmax_thread: load(kernels::softmax_thread_f32(target))?,
-            transpose_swap: load(kernels::transpose_swap_f32(target))?,
-            cast_ff: load(kernels::cast_f32(target, 66, 66))?,
-            cast_fu: load(kernels::cast_f32(target, 66, 100))?,
-            cast_uf: load(kernels::cast_f32(target, 100, 66))?,
-            cast_uu: load(kernels::cast_f32(target, 100, 100))?,
-            byte_table: load(kernels::byte_table_f32(target))?,
+            sub: load(kernels::sub_f32(target, &[]))?,
+            div: load(kernels::div_f32(target, &[]))?,
+            sqrt: load(kernels::sqrt_f32(target, &[]))?,
+            square: load(kernels::square_f32(target, &[]))?,
+            reducemean: load(kernels::reducemean_f32(target, &[]))?,
+            argmax: load(kernels::argmax_f32(target, &[]))?,
+            reducemax: load(kernels::reducemax_f32(target, &[]))?,
+            softmax: load(kernels::softmax_f32(target, &[]))?,
+            matmul: load(kernels::matmul_f32(target, &[]))?,
+            matmul_tiled: load(kernels::matmul_tiled_f32(target, &[]))?,
+            averagepool: load(kernels::averagepool_f32(target, &[]))?,
+            erf: load(kernels::erf_f32(target, &[]))?,
+            tanh: load(kernels::tanh_f32(target, &[]))?,
+            sin: load(kernels::sin_f32(target, &[]))?,
+            cos: load(kernels::cos_f32(target, &[]))?,
+            exp: load(kernels::exp_f32(target, &[]))?,
+            reciprocal: load(kernels::reciprocal_f32(target, &[]))?,
+            softplus: load(kernels::softplus_f32(target, &[]))?,
+            clip: load(kernels::clip_f32(target, &[]))?,
+            prelu: load(kernels::prelu_f32(target, &[]))?,
+            equal: load(kernels::equal_f32(target, &[]))?,
+            where_: load(kernels::where_f32(target, &[]))?,
+            pad: load(kernels::pad_f32(target, &[]))?,
+            fill: load(kernels::fill_f32(target, &[]))?,
+            constlist: load(kernels::constlist_f32(target, &[]))?,
+            add_periodic: load(kernels::add_periodic_f32(target, &[]))?,
+            mul_periodic: load(kernels::mul_periodic_f32(target, &[]))?,
+            sub_periodic: load(kernels::sub_periodic_f32(target, &[]))?,
+            div_periodic: load(kernels::div_periodic_f32(target, &[]))?,
+            embedding: load(kernels::embedding_f32(target, &[]))?,
+            reducesum: load(kernels::reducesum_f32(target, &[]))?,
+            layernorm: load(kernels::layernorm_f32(target, &[]))?,
+            layernorm_rows: load(kernels::layernorm_rows_f32(target, &[]))?,
+            softmax_rows: load(kernels::softmax_rows_f32(target, &[]))?,
+            softmax_thread: load(kernels::softmax_thread_f32(target, &[]))?,
+            transpose_swap: load(kernels::transpose_swap_f32(target, &[]))?,
+            cast_ff: load(kernels::cast_f32(target, 66, 66, &[]))?,
+            cast_fu: load(kernels::cast_f32(target, 66, 100, &[]))?,
+            cast_uf: load(kernels::cast_f32(target, 100, 66, &[]))?,
+            cast_uu: load(kernels::cast_f32(target, 100, 100, &[]))?,
+            byte_table: load(kernels::byte_table_f32(target, &[]))?,
         })
     }
 
@@ -1769,7 +1819,7 @@ fn chain_kernel(
         return Ok(Arc::clone(function));
     }
     let name = format!("graph_chain_{}", built.len());
-    let kernel = kernels::chain_f32(target, &name, inputs, steps)
+    let kernel = kernels::chain_f32(target, &name, inputs, steps, &[])
         .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
     let module = card
         .load_ptx(kernel.image.text())
@@ -1794,7 +1844,7 @@ fn depthwise_kernel(
     if let Some(function) = built.get(&signature) {
         return Ok(Arc::clone(function));
     }
-    let ptx = kernels::conv_depthwise_f32(target, kernel, None)
+    let ptx = kernels::conv_depthwise_f32(target, kernel, None, &[])
         .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
     let module = card
         .load_ptx(ptx.image.text())
@@ -1827,27 +1877,27 @@ fn tail_kernel(
     let kernel = match which {
         Which::ConvDepthwise(kernel) => {
             tail.name = format!("graph_conv_depthwise_f32_tail_{}", built.len());
-            kernels::conv_depthwise_f32(target, kernel, Some(&tail))
+            kernels::conv_depthwise_f32(target, kernel, Some(&tail), &[])
         }
         Which::ConvTranspose(per_thread) => {
             tail.name = format!("graph_convtranspose_{per_thread}_f32_tail_{}", built.len());
-            kernels::convtranspose_f32(target, per_thread, Some(&tail))
+            kernels::convtranspose_f32(target, per_thread, Some(&tail), &[])
         }
         Which::Conv => {
             tail.name = format!("graph_conv_f32_tail_{}", built.len());
-            kernels::conv_f32(target, Some(&tail))
+            kernels::conv_f32(target, Some(&tail), &[])
         }
         Which::ConvDense => {
             tail.name = format!("graph_conv_dense_f32_tail_{}", built.len());
-            kernels::conv_dense_f32(target, Some(&tail))
+            kernels::conv_dense_f32(target, Some(&tail), &[])
         }
         Which::ConvDirect3 => {
             tail.name = format!("graph_conv_direct3_f32_tail_{}", built.len());
-            kernels::conv_direct3_f32(target, Some(&tail))
+            kernels::conv_direct3_f32(target, Some(&tail), &[])
         }
         Which::ConvTile3(tile) => {
             tail.name = format!("graph_conv_tile3_f32_tail_{}", built.len());
-            kernels::conv_tile3_f32(target, tile, Some(&tail))
+            kernels::conv_tile3_f32(target, tile, Some(&tail), &[])
         }
         Which::ConvPointwise(tile) => {
             tail.name = format!(
@@ -1855,12 +1905,12 @@ fn tail_kernel(
                 tile.label(),
                 built.len()
             );
-            kernels::conv_pointwise_f32(target, tile, Some(&tail))
+            kernels::conv_pointwise_f32(target, tile, Some(&tail), &[])
         }
         // a split Conv's epilogue runs in its combine, which does not depend on the parts, the tile or the operands
         Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => {
             tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
-            kernels::conv_split_combine_f32(target, Some(&tail))
+            kernels::conv_split_combine_f32(target, Some(&tail), &[])
         }
         Which::ConvMma(operands, tile) => {
             tail.name = format!(
@@ -1868,7 +1918,7 @@ fn tail_kernel(
                 conv_mma::conv_mma_name(operands, tile),
                 built.len()
             );
-            conv_mma::conv_mma(target, operands, tile, Some(&tail))
+            conv_mma::conv_mma(target, operands, tile, Some(&tail), &[])
         }
         _ => return Err(NvidiaGraphError::Invalid("a Conv kernel with no epilogue")),
     }

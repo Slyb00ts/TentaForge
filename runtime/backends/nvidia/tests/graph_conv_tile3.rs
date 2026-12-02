@@ -234,7 +234,12 @@ fn every_tile_answers_the_direct_kernel_bit_for_bit() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let direct = load(&card, conv_direct3_f32(target, None).unwrap(), &mut keep).unwrap();
+    let direct = load(
+        &card,
+        conv_direct3_f32(target, None, &[]).unwrap(),
+        &mut keep,
+    )
+    .unwrap();
     let mut rows = 0;
     for (stride, filters, patch) in every_row() {
         let tile = Tile3 {
@@ -244,7 +249,7 @@ fn every_tile_answers_the_direct_kernel_bit_for_bit() {
         };
         let tiled = load(
             &card,
-            conv_tile3_f32(target, tile, None).unwrap(),
+            conv_tile3_f32(target, tile, None, &[]).unwrap(),
             &mut keep,
         )
         .unwrap();
@@ -370,7 +375,12 @@ fn the_rows_the_table_names_by_images_answer_the_direct_kernel() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let direct = load(&card, conv_direct3_f32(target, None).unwrap(), &mut keep).unwrap();
+    let direct = load(
+        &card,
+        conv_direct3_f32(target, None, &[]).unwrap(),
+        &mut keep,
+    )
+    .unwrap();
     let mut kernels = std::collections::HashMap::new();
     let mut named = std::collections::BTreeSet::new();
     for stride in [1_u64, 2] {
@@ -394,7 +404,7 @@ fn the_rows_the_table_names_by_images_answer_the_direct_kernel() {
                 let kernel = kernels.entry(tile).or_insert_with(|| {
                     load(
                         &card,
-                        conv_tile3_f32(target, tile, None).unwrap(),
+                        conv_tile3_f32(target, tile, None, &[]).unwrap(),
                         &mut keep,
                     )
                     .unwrap()
@@ -503,7 +513,7 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
         };
         let plain = load(
             &card,
-            conv_tile3_f32(target, tile, None).unwrap(),
+            conv_tile3_f32(target, tile, None, &[]).unwrap(),
             &mut keep,
         )
         .unwrap();
@@ -534,13 +544,13 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
                 };
                 let fused = load(
                     &card,
-                    conv_tile3_f32(target, tile, Some(&tail)).unwrap(),
+                    conv_tile3_f32(target, tile, Some(&tail), &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap();
                 let chain_kernel = load(
                     &card,
-                    chain_f32(target, "graph_chain_test", classes.len(), steps).unwrap(),
+                    chain_f32(target, "graph_chain_test", classes.len(), steps, &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap();

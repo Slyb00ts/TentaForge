@@ -28,7 +28,10 @@
 //! which outputs a block computes, never an output's sum, so every tile answers the same bits. Dilated, strided and padded Convs take the same kernel: a tap's position is computed from the
 //! output pixel and the tap.
 
-use super::graph_program::{CONV_WORDS, ChainStep, emit_chain_steps};
+use super::graph_program::{
+    CONV_WORDS, ChainStep, Stored, conv_operands, emit_chain_steps, emit_load, emit_store,
+    emit_stored_address, stored_name, tail_inputs, tail_width, width_of,
+};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, Target};
 
@@ -377,19 +380,42 @@ pub struct ConvTail {
 /// Builds the matrix unit's Conv of `operands` on `tile` ([`conv_mma_name`]; NCHW, weights `[M][C][kh][kw]`, one group): pointers `x w bias
 /// out`, words [`CONV_WORDS`]; launch [`conv_mma_threads`] of the same tile in blocks of [`CONV_MMA_BLOCK`]. With a `tail` the kernel also runs that chain on
 /// each output element and writes the chain's result (see [`ConvTail`]); the Conv's sums and the chain's operations are exactly those of the two
-/// kernels it replaces.
+/// kernels it replaces. `widths` are the stored widths of `x`, `out` and the tail's inputs ([`conv_operands`], [`Stored`]): a `binary16` input
+/// is widened exactly as it is loaded, so its pair's remainder term is zero and its sums are those of the `binary32` kernel on the same values.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
 pub fn conv_mma(
     target: Target,
     operands: ConvMmaOperands,
     tile: ConvMmaTile,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let name = tail.map_or_else(|| conv_mma_name(operands, tile), |tail| tail.name.clone());
-    mma_kernel(target, operands, tile, tail, Road::Conv, &name)
+    mma_kernel(
+        target,
+        (operands, tile),
+        tail,
+        Road::Conv,
+        &stored_name(&name, widths, conv_operands(tail))?,
+        MmaWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: width_of(widths, 1),
+            tins: tail_inputs(widths, 2),
+        },
+    )
+}
+
+/// The stored widths of [`mma_kernel`]'s operands: the input, the weights (a MatMul's left operand), the output and a tail's inputs.
+#[derive(Clone, Copy)]
+struct MmaWidths<'a> {
+    x: Stored,
+    w: Stored,
+    out: Stored,
+    tins: &'a [Stored],
 }
 
 /// The words of [`conv_mma_split`]: [`CONV_WORDS`], then `split_k`, the length of one split's share of the sum (a multiple of
@@ -413,17 +439,27 @@ pub const CONV_MMA_SPLIT_UNIT: u32 = STAGE_K;
 /// k))` ascending, as [`conv_mma`] sums the whole, into one `f32` accumulator from `+0.0`, and stores it, with no bias and no tail, to
 /// `out + s total` in the output's own layout: `out` holds `S` slices of `total`. The combine adds the slices `0..S` in order, then the
 /// bias, then the tail. `has_bias` and `bias` are read by no instruction. Launch [`conv_mma_split_blocks`] blocks of [`CONV_MMA_BLOCK`].
+/// `widths` is the stored width of `x` alone: the slices are sums and stay `binary32`.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn conv_mma_split(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn conv_mma_split(
+    target: Target,
+    operands: ConvMmaOperands,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
     mma_kernel(
         target,
-        operands,
-        ConvMmaTile::Wide,
+        (operands, ConvMmaTile::Wide),
         None,
         Road::Split,
-        operands.split_kernel_name(),
+        &stored_name(operands.split_kernel_name(), widths, 1)?,
+        MmaWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: Stored::F32,
+            tins: &[],
+        },
     )
 }
 
@@ -567,18 +603,28 @@ pub const MATMUL_MMA_WORDS: [&str; 9] = ["m", "n", "k", "batch0", "a1", "a0", "b
 /// row-major a batch), `w` (the left, `[m][k]` row-major a batch) and `out` (`[m][n]` a batch, batches in order), words
 /// [`MATMUL_MMA_WORDS`]. The sums are [`conv_mma`]'s for a 1x1 Conv of `k` channels, `m` filters and `n` pixels: each output's `k` in
 /// 16-steps ascending into one `f32` accumulator, no bias. A block computes a tile of 64 rows by 64 columns of one batch; launch
-/// [`matmul_mma_blocks`] blocks of [`CONV_MMA_BLOCK`] threads.
+/// [`matmul_mma_blocks`] blocks of [`CONV_MMA_BLOCK`] threads. `widths` are the stored widths of `x`, `w` and `out` (both operands of a
+/// MatMul are graph values).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn matmul_mma(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn matmul_mma(
+    target: Target,
+    operands: ConvMmaOperands,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
     mma_kernel(
         target,
-        operands,
-        ConvMmaTile::Wide,
+        (operands, ConvMmaTile::Wide),
         None,
         Road::MatMul,
-        operands.matmul_kernel_name(),
+        &stored_name(operands.matmul_kernel_name(), widths, 3)?,
+        MmaWidths {
+            x: width_of(widths, 0),
+            w: width_of(widths, 1),
+            out: width_of(widths, 2),
+            tins: &[],
+        },
     )
 }
 
@@ -593,11 +639,11 @@ pub fn matmul_mma_blocks(m: u64, n: u64, batches: u64) -> u64 {
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 fn mma_kernel(
     target: Target,
-    operands: ConvMmaOperands,
-    tile: ConvMmaTile,
+    (operands, tile): (ConvMmaOperands, ConvMmaTile),
     tail: Option<&ConvTail>,
     road: Road,
     name: &str,
+    widths: MmaWidths<'_>,
 ) -> Result<PtxKernel, EmitError> {
     let (matmul, split) = (road == Road::MatMul, road == Road::Split);
     debug_assert!(!split || tail.is_none(), "a split's tail is the combine's");
@@ -966,8 +1012,8 @@ fn mma_kernel(
                 k.line(format!("mad.lo.u32 {idx}, {row}, {width}, {col};"));
                 k.line(format!("add.u32 {idx}, {idx}, {};", image_base[i]));
                 k.line(format!("add.u32 {idx}, {idx}, {};", coff[e]));
-                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
-                k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
+                emit_stored_address(k, addr, x, idx, widths.x);
+                emit_load(k, &format!("@{ok} "), v, &addr.to_string(), widths.x);
             }
         }
         for i in 0..filter_slots {
@@ -979,8 +1025,8 @@ fn mma_kernel(
                     filter_valid[i], kvalid[e]
                 ));
                 k.line(format!("add.u32 {idx}, {}, {};", filter_base[i], kk[e]));
-                k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {w};"));
-                k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
+                emit_stored_address(k, addr, w, idx, widths.w);
+                emit_load(k, &format!("@{ok} "), v, &addr.to_string(), widths.w);
             }
         }
     };
@@ -1191,7 +1237,7 @@ fn mma_kernel(
                         "add.u32 {fidx}, {}, {fh};",
                         row_off[mt as usize][h as usize]
                     ));
-                    k.line(format!("mad.wide.u32 {addr}, {fidx}, 4, {out};"));
+                    emit_stored_address(&mut k, addr, out, fidx, widths.out);
                     let c = acc[mt as usize][nt as usize][(h * 2 + e) as usize];
                     k.line(format!("@{has_bias_p} add.rn.f32 {c}, {c}, {bvr};"));
                     let result = if let Some(tail) = tail {
@@ -1212,16 +1258,23 @@ fn mma_kernel(
                                 };
                                 let base = k.ld_param(&format!("tin{which}"))?;
                                 let (value, at) = (f32r(k), rd(k));
+                                let width = tail_width(tail, which, widths.tins, 0);
                                 k.line(format!("mov.f32 {value}, 0f00000000;"));
-                                k.line(format!("mad.wide.u32 {at}, {index}, 4, {base};"));
-                                k.line(format!("@{store} ld.global.f32 {value}, [{at}];"));
+                                emit_stored_address(k, at, base, index, width);
+                                emit_load(k, &format!("@{store} "), value, &at.to_string(), width);
                                 Ok(value)
                             },
                         )?
                     } else {
                         c
                     };
-                    k.line(format!("@{store} st.global.f32 [{addr}], {result};"));
+                    emit_store(
+                        &mut k,
+                        &format!("@{store} "),
+                        &addr.to_string(),
+                        result,
+                        widths.out,
+                    );
                 }
             }
         }
@@ -1246,6 +1299,7 @@ mod tests {
             ConvMmaOperands::HalfPair,
             ConvMmaTile::Wide,
             None,
+            &[],
         )
         .expect("kernel");
         let text = kernel.image.text();
@@ -1284,7 +1338,7 @@ mod tests {
             ),
         ] {
             let kernel =
-                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None).expect("kernel");
+                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None, &[]).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(
                 text.matches("mma.sync.aligned.").count(),
@@ -1309,7 +1363,7 @@ mod tests {
             (ConvMmaOperands::Half, 16),
             (ConvMmaOperands::Brain, 16),
         ] {
-            let kernel = matmul_mma(Target::Sm121a, operands).expect("kernel");
+            let kernel = matmul_mma(Target::Sm121a, operands, &[]).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(kernel.descriptor.name, operands.matmul_kernel_name());
             assert_eq!(
@@ -1342,7 +1396,7 @@ mod tests {
             (ConvMmaOperands::Half, 16),
             (ConvMmaOperands::Brain, 16),
         ] {
-            let kernel = conv_mma_split(Target::Sm121a, operands).expect("kernel");
+            let kernel = conv_mma_split(Target::Sm121a, operands, &[]).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(kernel.descriptor.name, operands.split_kernel_name());
             assert_eq!(
@@ -1364,7 +1418,7 @@ mod tests {
                 "{operands:?}"
             );
             let whole =
-                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None).expect("kernel");
+                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None, &[]).expect("kernel");
             assert!(!whole.image.text().contains("split_k"), "{operands:?}");
             assert_eq!(
                 text.matches("st.global.f32").count(),
@@ -1416,7 +1470,7 @@ mod tests {
             ),
         ] {
             let kernel =
-                conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, tile, None).expect("kernel");
+                conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, tile, None, &[]).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(
                 text.matches("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")

@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep.push(module);
         Ok(function)
     };
-    let exact = load(conv_f32(target, None))?;
+    let exact = load(conv_f32(target, None, &[]))?;
     let mut modes = Vec::new();
     for (operands, bound) in [
         (ConvMmaOperands::HalfPair, 1e-5),
@@ -57,8 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         modes.push((
             operands,
             bound,
-            load(conv_mma(target, operands, ConvMmaTile::Wide, None))?,
-            load(conv_mma_split(target, operands))?,
+            load(conv_mma(target, operands, ConvMmaTile::Wide, None, &[]))?,
+            load(conv_mma_split(target, operands, &[]))?,
         ));
     }
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;

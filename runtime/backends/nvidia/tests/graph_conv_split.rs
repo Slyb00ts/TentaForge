@@ -315,7 +315,7 @@ fn every_split_answers_its_definition_alone_and_in_a_batch() {
     let mut keep = Vec::new();
     let combine = load(
         &card,
-        conv_split_combine_f32(target, None).unwrap(),
+        conv_split_combine_f32(target, None, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
@@ -326,7 +326,7 @@ fn every_split_answers_its_definition_alone_and_in_a_batch() {
                 tile,
                 load(
                     &card,
-                    conv_pointwise_split_f32(target, tile).unwrap(),
+                    conv_pointwise_split_f32(target, tile, &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap(),
@@ -400,7 +400,7 @@ fn every_split_holds_the_cpu_oracle_within_the_conv_class() {
     let mut keep = Vec::new();
     let combine = load(
         &card,
-        conv_split_combine_f32(target, None).unwrap(),
+        conv_split_combine_f32(target, None, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
@@ -411,7 +411,7 @@ fn every_split_holds_the_cpu_oracle_within_the_conv_class() {
                 tile,
                 load(
                     &card,
-                    conv_pointwise_split_f32(target, tile).unwrap(),
+                    conv_pointwise_split_f32(target, tile, &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap(),
@@ -533,7 +533,7 @@ fn the_rows_the_table_names_answer_the_definition() {
     let mut keep = Vec::new();
     let combine = load(
         &card,
-        conv_split_combine_f32(target, None).unwrap(),
+        conv_split_combine_f32(target, None, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
@@ -544,7 +544,7 @@ fn the_rows_the_table_names_answer_the_definition() {
                 tile,
                 load(
                     &card,
-                    conv_pointwise_split_f32(target, tile).unwrap(),
+                    conv_pointwise_split_f32(target, tile, &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap(),
@@ -670,14 +670,14 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
     ];
     let combine = load(
         &card,
-        conv_split_combine_f32(target, None).unwrap(),
+        conv_split_combine_f32(target, None, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
     let (tile, parts) = (PointwiseTile::Half, 4);
     let split = load(
         &card,
-        conv_pointwise_split_f32(target, tile).unwrap(),
+        conv_pointwise_split_f32(target, tile, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
@@ -719,13 +719,13 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
             };
             let fused = load(
                 &card,
-                conv_split_combine_f32(target, Some(&tail)).unwrap(),
+                conv_split_combine_f32(target, Some(&tail), &[]).unwrap(),
                 &mut keep,
             )
             .unwrap();
             let chain_kernel = load(
                 &card,
-                chain_f32(target, "graph_chain_test", classes.len(), steps).unwrap(),
+                chain_f32(target, "graph_chain_test", classes.len(), steps, &[]).unwrap(),
                 &mut keep,
             )
             .unwrap();

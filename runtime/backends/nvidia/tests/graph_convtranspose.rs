@@ -96,7 +96,7 @@ fn every_count_of_filters_a_thread_answers_the_definition_alone_and_in_a_batch()
     let functions: Vec<_> = CONVTRANSPOSE_PER_THREAD
         .iter()
         .map(|per_thread| {
-            let kernel = convtranspose_f32(target, *per_thread, None).unwrap();
+            let kernel = convtranspose_f32(target, *per_thread, None, &[]).unwrap();
             let module = card.load_ptx(kernel.image.text()).unwrap();
             let function = module.function(&kernel.descriptor.name).unwrap();
             keep.push(module);

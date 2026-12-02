@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keep = Vec::new();
     let mut functions = Vec::new();
     for tile in CONV_MMA_TILES {
-        let kernel = conv_mma(target, ConvMmaOperands::HalfPair, tile, None)
+        let kernel = conv_mma(target, ConvMmaOperands::HalfPair, tile, None, &[])
             .map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         functions.push((tile, module.function(&kernel.descriptor.name)?));

@@ -114,7 +114,7 @@ fn a_chain_with_a_hard_sigmoid_step_answers_the_standalone_bits() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let standalone = load(&card, hardsigmoid_f32(target).unwrap(), &mut keep).unwrap();
+    let standalone = load(&card, hardsigmoid_f32(target, &[]).unwrap(), &mut keep).unwrap();
     let (alpha, beta) = (1.0_f32 / 6.0, 0.5_f32);
     let step = ChainOp::HardSigmoid {
         alpha: alpha.to_bits(),
@@ -139,13 +139,13 @@ fn a_chain_with_a_hard_sigmoid_step_answers_the_standalone_bits() {
     ];
     let chain_alone = load(
         &card,
-        chain_f32(target, "graph_chain_hardsigmoid_alone", 1, &alone).unwrap(),
+        chain_f32(target, "graph_chain_hardsigmoid_alone", 1, &alone, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
     let chain_swish = load(
         &card,
-        chain_f32(target, "graph_chain_hardswish", 1, &swish).unwrap(),
+        chain_f32(target, "graph_chain_hardswish", 1, &swish, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();

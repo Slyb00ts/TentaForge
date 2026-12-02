@@ -90,9 +90,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut tiles = Vec::new();
     for &tile in pointwise_tiles(target) {
-        tiles.push((tile, load(conv_pointwise_f32(target, tile, None))?));
+        tiles.push((tile, load(conv_pointwise_f32(target, tile, None, &[]))?));
     }
-    let row = load(conv_row_f32(target))?;
+    let row = load(conv_row_f32(target, &[]))?;
     let modes = [
         (
             "f16",
@@ -101,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ConvMmaOperands::Half,
                 ConvMmaTile::Wide,
                 None,
+                &[],
             ))?,
         ),
         (
@@ -110,6 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ConvMmaOperands::Brain,
                 ConvMmaTile::Wide,
                 None,
+                &[],
             ))?,
         ),
         (
@@ -119,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ConvMmaOperands::HalfPair,
                 ConvMmaTile::Wide,
                 None,
+                &[],
             ))?,
         ),
     ];
@@ -264,14 +267,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{line}");
     }
     // the MatMuls as MatMuls: one batch axis, operands contiguous a batch
-    let plain = load(matmul_f32(target))?;
-    let tiled = load(matmul_tiled_f32(target))?;
+    let plain = load(matmul_f32(target, &[]))?;
+    let tiled = load(matmul_tiled_f32(target, &[]))?;
     let matmul_modes = [
-        ("f16", load(matmul_mma(target, ConvMmaOperands::Half))?),
-        ("bf16", load(matmul_mma(target, ConvMmaOperands::Brain))?),
+        ("f16", load(matmul_mma(target, ConvMmaOperands::Half, &[]))?),
+        (
+            "bf16",
+            load(matmul_mma(target, ConvMmaOperands::Brain, &[]))?,
+        ),
         (
             "f16x3",
-            load(matmul_mma(target, ConvMmaOperands::HalfPair))?,
+            load(matmul_mma(target, ConvMmaOperands::HalfPair, &[]))?,
         ),
     ];
     let mut matmul_sums: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();

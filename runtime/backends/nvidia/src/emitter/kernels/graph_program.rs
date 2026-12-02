@@ -112,12 +112,13 @@ fn setup(
     Ok(k)
 }
 
-/// A Conv kernel's builder: named `plain`, or as its `tail` says; pointers `x w bias out`, then `tin{k}` for each tail input that is not the
-/// Conv's result; words [`CONV_WORDS`].
+/// A Conv kernel's builder: named `plain`, or as its `tail` says, with the suffix of `widths` ([`conv_operands`]); pointers `x w bias out`,
+/// then `tin{k}` for each tail input that is not the Conv's result; words [`CONV_WORDS`].
 fn conv_setup(
     plain: &str,
     target: Target,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<KernelBuilder, EmitError> {
     let mut pointers = vec![
         "x".to_owned(),
@@ -134,11 +135,41 @@ fn conv_setup(
     }
     let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
     setup(
-        tail.map_or(plain, |tail| tail.name.as_str()),
+        &stored_name(
+            tail.map_or(plain, |tail| tail.name.as_str()),
+            widths,
+            conv_operands(tail),
+        )?,
         target,
         &pointer_refs,
         &CONV_WORDS,
     )
+}
+
+/// **The activation operands of a Conv kernel with `tail`, in the order its widths are given**: `x`, `out`, then the tail's inputs that are
+/// not the Conv's result (`tin{k}`, ascending `k`). Weights and bias are no activation.
+#[must_use]
+pub fn conv_operands(tail: Option<&ConvTail>) -> usize {
+    2 + tail.map_or(0, |tail| {
+        tail.inputs
+            .iter()
+            .filter(|class| **class != TailInput::Conv)
+            .count()
+    })
+}
+
+/// The widths of a kernel's tail inputs: `widths` past its first `first` operands.
+pub(crate) fn tail_inputs(widths: &[Stored], first: usize) -> &[Stored] {
+    widths.get(first..).unwrap_or(&[])
+}
+
+/// The width of tail input `which` of a kernel whose tail inputs' widths start at `first` of `widths`.
+pub(crate) fn tail_width(tail: &ConvTail, which: usize, widths: &[Stored], first: usize) -> Stored {
+    let before = tail.inputs[..which.min(tail.inputs.len())]
+        .iter()
+        .filter(|class| **class != TailInput::Conv)
+        .count();
+    width_of(widths, first + before)
 }
 
 /// The global output index of a thread; `ret` past `total`.
@@ -156,9 +187,137 @@ fn thread_index(k: &mut KernelBuilder, total: Reg) -> Reg {
 
 /// `addr = base + 4 · index`.
 fn element_address(k: &mut KernelBuilder, base: Reg, index: Reg) -> Reg {
+    stored_address(k, base, index, Stored::F32)
+}
+
+/// **The width a graph activation is stored in** (the ADR-0045 amendment of 2026-12-02, stored width): a tensor the arena holds
+/// between two steps is `binary32` or `binary16`. Every sum stays `f32`: a kernel widens what it loads (exactly, `cvt.f32.f16`),
+/// computes as it does on `binary32` in its fixed order, and rounds once where it stores (the value clamped to `±65504` first, a NaN
+/// kept, as the one-term matrix-unit road's operands, then `cvt.rn.f16.f32`). A kernel whose every activation is [`Stored::F32`] is
+/// the `binary32` kernel, text for text and under its own name.
+///
+/// Every emitter takes the widths of its **activation** operands (a graph value read or written per element: never a weight, a bias,
+/// an index table, a byte or an integer tensor) as a slice in an order its documentation states; a width the slice leaves out is
+/// [`Stored::F32`], so `&[]` is the `binary32` kernel. A kernel with any [`Stored::F16`] operand is named with the suffix
+/// [`stored_suffix`] gives, one letter an operand, so two variants never share an entry name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Stored {
+    /// `binary32`, four bytes an element.
+    #[default]
+    F32,
+    /// `binary16`, two bytes an element.
+    F16,
+}
+
+impl Stored {
+    /// The bytes an element takes.
+    #[must_use]
+    pub const fn bytes(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    /// The letter of the width in a kernel's name: `f` or `h`.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            Self::F32 => 'f',
+            Self::F16 => 'h',
+        }
+    }
+}
+
+/// The width of activation operand `at` of `widths` ([`Stored::F32`] past the slice's end).
+pub(crate) fn width_of(widths: &[Stored], at: usize) -> Stored {
+    widths.get(at).copied().unwrap_or_default()
+}
+
+/// **The suffix of a kernel of `operands` activation operands stored at `widths`**: empty where every width is [`Stored::F32`] (the
+/// `binary32` kernel keeps its name), else `_s` and one letter an operand ([`Stored::letter`]) in the kernel's order.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for more widths than the kernel has activation operands.
+pub fn stored_suffix(widths: &[Stored], operands: usize) -> Result<String, EmitError> {
+    if widths.len() > operands {
+        return Err(EmitError::BadOperand(
+            "more stored widths than the kernel's activation operands",
+        ));
+    }
+    if widths.iter().all(|w| *w == Stored::F32) {
+        return Ok(String::new());
+    }
+    Ok(std::iter::once("_s".to_owned())
+        .chain((0..operands).map(|at| width_of(widths, at).letter().to_string()))
+        .collect())
+}
+
+/// `name` with the suffix of [`stored_suffix`].
+pub(crate) fn stored_name(
+    name: &str,
+    widths: &[Stored],
+    operands: usize,
+) -> Result<String, EmitError> {
+    Ok(format!("{name}{}", stored_suffix(widths, operands)?))
+}
+
+/// `addr = base + bytes · index` for an element stored at `width`.
+fn stored_address(k: &mut KernelBuilder, base: Reg, index: Reg, width: Stored) -> Reg {
     let addr = k.reg(RegClass::B64);
-    k.line(format!("mad.wide.u32 {addr}, {index}, 4, {base};"));
+    emit_stored_address(k, addr, base, index, width);
     addr
+}
+
+/// `addr = base + bytes · index` into an existing register.
+pub(crate) fn emit_stored_address(
+    k: &mut KernelBuilder,
+    addr: Reg,
+    base: Reg,
+    index: Reg,
+    width: Stored,
+) {
+    k.line(format!(
+        "mad.wide.u32 {addr}, {index}, {}, {base};",
+        width.bytes()
+    ));
+}
+
+/// Loads the element at `at` (an address expression: `%rd3` or `%rd3+8`) stored at `width` into the `f32` register `value`: one
+/// `ld.global.f32`, or a `binary16` load widened exactly. `guard` (`""`, `"@%p1 "`, `"@!%p1 "`) predicates every line, so a skipped
+/// load leaves `value` as it was.
+pub(crate) fn emit_load(k: &mut KernelBuilder, guard: &str, value: Reg, at: &str, width: Stored) {
+    match width {
+        Stored::F32 => {
+            k.line(format!("{guard}ld.global.f32 {value}, [{at}];"));
+        }
+        Stored::F16 => {
+            let half = k.reg(RegClass::B16);
+            k.line(format!("{guard}ld.global.b16 {half}, [{at}];"));
+            k.line(format!("{guard}cvt.f32.f16 {value}, {half};"));
+        }
+    }
+}
+
+/// Stores the `f32` register `value` at `at` (an address expression) at `width`: one `st.global.f32`, or the value clamped to
+/// `±65504` (a NaN kept: `min.NaN`, `max.NaN`), rounded once to nearest even and stored as `binary16`. `guard` predicates every line.
+pub(crate) fn emit_store(k: &mut KernelBuilder, guard: &str, at: &str, value: Reg, width: Stored) {
+    match width {
+        Stored::F32 => {
+            k.line(format!("{guard}st.global.f32 [{at}], {value};"));
+        }
+        Stored::F16 => {
+            let (clamped, half) = (k.reg(RegClass::F32), k.reg(RegClass::B16));
+            k.line(format!(
+                "{guard}min.NaN.f32 {clamped}, {value}, 0f477fe000;"
+            ));
+            k.line(format!(
+                "{guard}max.NaN.f32 {clamped}, {clamped}, 0fc77fe000;"
+            ));
+            k.line(format!("{guard}cvt.rn.f16.f32 {half}, {clamped};"));
+            k.line(format!("{guard}st.global.b16 [{at}], {half};"));
+        }
+    }
 }
 
 /// The kernel parameters of [`conv_f32`], in order: pointers `x w bias out`, then words.
@@ -186,13 +345,18 @@ pub const CONV_WORDS: [&str; 18] = [
 /// Builds `graph_conv_f32` (NCHW, weights `[M][C/group][kh][kw]`, bias `[M]` read when `has_bias` is nonzero):
 /// pointers `x w bias out`, words [`CONV_WORDS`] (`per_channels` the weights' second extent `C/group`, `per_group`
 /// the output channels of a group `M/group`); launch [`launch_config`] over `N · M · out_h · out_w`. With a `tail` the kernel also runs that
-/// chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`. `widths` are the stored widths of `x`, `out`
+/// and the tail's inputs ([`conv_operands`], [`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
-pub fn conv_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
-    let mut k = conv_setup("graph_conv_f32", target, tail)?;
+pub fn conv_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let mut k = conv_setup("graph_conv_f32", target, tail, widths)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -312,8 +476,14 @@ pub fn conv_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
     k.line(format!("ld.global.f32 {wv}, [{wp}];"));
     k.line(format!("mov.f32 {xv}, 0f00000000;"));
     k.line(format!("add.u32 {xi}, {xrow}, {cx};"));
-    let xp = element_address(&mut k, x, xi);
-    k.line(format!("@{cok} ld.global.f32 {xv}, [{xp}];"));
+    let xp = stored_address(&mut k, x, xi, width_of(widths, 0));
+    emit_load(
+        &mut k,
+        &format!("@{cok} "),
+        xv,
+        &xp.to_string(),
+        width_of(widths, 0),
+    );
     k.line(format!("mul.rn.f32 {prod}, {xv}, {wv};"));
     k.line(format!("add.rn.f32 {acc}, {acc}, {prod};"));
     k.line(format!("add.u32 {j}, {j}, 1;"));
@@ -333,11 +503,11 @@ pub fn conv_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
+        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 2))?,
         None => acc,
     };
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {result};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -428,14 +598,18 @@ pub fn conv_threads(variant: ConvVariant, total: u64, filters: u64) -> u64 {
 /// sums; every filter's sum is still `acc + f32(x * w)` over the channels, kernel rows and kernel columns in that order,
 /// from `+0.0`, with a padding tap the product `+0.0 * w` and the bias last: the reference's bits. Launch
 /// [`launch_config`] over [`conv_threads`]. With a `tail` the kernel also runs that chain on each result before its store (see [`ConvTail`]);
-/// its pointers `tin{k}` follow `out`.
+/// its pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
-pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
+pub fn conv_dense_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
     let tile = POINTWISE_TILE as usize;
-    let mut k = conv_setup("graph_conv_dense_f32", target, tail)?;
+    let mut k = conv_setup("graph_conv_dense_f32", target, tail, widths)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -572,8 +746,14 @@ pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKern
     k.line(format!("mov.f32 {xv}, 0f00000000;"));
     k.line(format!("mad.lo.u32 {xi}, {ry}, {width}, {xbase};"));
     k.line(format!("add.u32 {xi}, {xi}, {cx};"));
-    k.line(format!("mad.wide.u32 {xp}, {xi}, 4, {x};"));
-    k.line(format!("@{cok} ld.global.f32 {xv}, [{xp}];"));
+    emit_stored_address(&mut k, xp, x, xi, width_of(widths, 0));
+    emit_load(
+        &mut k,
+        &format!("@{cok} "),
+        xv,
+        &xp.to_string(),
+        width_of(widths, 0),
+    );
     for t in 0..tile {
         k.line(format!(
             "@{} ld.global.f32 {}, [{}];",
@@ -609,16 +789,28 @@ pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKern
         k.line(format!("add.u32 {mm}, {m0}, {t};"));
         k.line(format!("mad.lo.u32 {oi}, {n}, {filters}, {mm};"));
         k.line(format!("mad.lo.u32 {oi}, {oi}, {oplane}, {pix};"));
-        k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
+        emit_stored_address(&mut k, op, out, oi, width_of(widths, 1));
         if let Some(tail) = tail {
             // a filter past the last one has no element: its tail loads nothing and stores nothing
             let past = format!("NT{t}");
             k.line(format!("@!{} bra {past};", valid[t]));
-            let result = emit_thread_tail(&mut k, tail, acc[t], oi, mm, &format!("t{t}_"))?;
-            k.line(format!("st.global.f32 [{op}], {result};"));
+            let result = emit_thread_tail(
+                &mut k,
+                tail,
+                (acc[t], oi, mm),
+                &format!("t{t}_"),
+                tail_inputs(widths, 2),
+            )?;
+            emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 1));
             k.label(&past)?;
         } else {
-            k.line(format!("@{} st.global.f32 [{op}], {};", valid[t], acc[t]));
+            emit_store(
+                &mut k,
+                &format!("@{} ", valid[t]),
+                &op.to_string(),
+                acc[t],
+                width_of(widths, 1),
+            );
         }
     }
     k.line("ret;");
@@ -631,13 +823,17 @@ pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKern
 /// weights and nine inputs together before the nine products are summed in the reference's order (row, then column), from
 /// `+0.0`, a padding tap the product `+0.0 * w`, the bias last. The long serial chain of a many-channel 3x3 convolution is
 /// latency-bound, so eighteen loads in flight a channel is what the unrolling buys. Launch [`launch_config`] over the outputs. With a `tail` the kernel also runs that
-/// chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
-pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
-    let mut k = conv_setup("graph_conv_direct3_f32", target, tail)?;
+pub fn conv_direct3_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let mut k = conv_setup("graph_conv_direct3_f32", target, tail, widths)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -741,11 +937,14 @@ pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKe
         k.line(format!("ld.global.f32 {}, [{wp}];", ws[tap]));
         k.line(format!("mov.f32 {}, 0f00000000;", xs[tap]));
         k.line(format!("add.u32 {idxx}, {xplane}, {};", offset[tap]));
-        let xp = element_address(&mut k, x, idxx);
-        k.line(format!(
-            "@{} ld.global.f32 {}, [{xp}];",
-            valid[tap], xs[tap]
-        ));
+        let xp = stored_address(&mut k, x, idxx, width_of(widths, 0));
+        emit_load(
+            &mut k,
+            &format!("@{} ", valid[tap]),
+            xs[tap],
+            &xp.to_string(),
+            width_of(widths, 0),
+        );
     }
     for tap in 0..9_usize {
         k.line(format!("mul.rn.f32 {prod}, {}, {};", xs[tap], ws[tap]));
@@ -762,11 +961,11 @@ pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKe
     k.line(format!("add.rn.f32 {acc}, {acc}, {bv};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
+        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 2))?,
         None => acc,
     };
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {result};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -997,15 +1196,16 @@ pub fn conv_tile3_threads(tile: Tile3, images: u64, filters: u64, ho: u64, wo: u
 /// of the banks), a whole stage runs as one straight body so a channel's reads and products overlap the sums before them, and the next
 /// stage's loads are in flight while this stage's products run. A thread's sums are its own chains, so the tile changes no bit. Launch
 /// [`conv_tile3_threads`] threads. With a `tail` the kernel also runs that chain on each result before its store (see [`ConvTail`]); its
-/// pointers `tin{k}` follow `out`.
+/// pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s: the window is staged in shared memory as `binary32` whatever `x`'s width.
 ///
 /// # Errors
-/// A tile outside the rows a table may name, or a builder error.
+/// A tile outside the rows a table may name, more widths than activation operands, or a builder error.
 #[allow(clippy::too_many_lines)]
 pub fn conv_tile3_f32(
     target: Target,
     tile: Tile3,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     if !matches!(tile.stride, 1 | 2)
         || !matches!(tile.filters, 1 | 2)
@@ -1015,7 +1215,8 @@ pub fn conv_tile3_f32(
     }
     let (s, ft, [patch_h, patch_w]) = (tile.stride, tile.filters, tile.patch);
     let name = format!("graph_conv_tile3_s{s}f{ft}p{patch_h}{patch_w}_f32");
-    let mut k = conv_setup(&name, target, tail)?;
+    let mut k = conv_setup(&name, target, tail, widths)?;
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let (side_h, side_w) = (4 * patch_h, 4 * patch_w);
     let chunk = TILE3_CHUNK;
     // the block's filters, the sides of the window the block reads and of the window a thread reads
@@ -1187,7 +1388,7 @@ pub fn conv_tile3_f32(
             load.channel
         ));
         k.line(format!("mad.lo.u32 {b}, {a}, {plane}, {b};"));
-        k.line(format!("mad.wide.u32 {}, {b}, 4, {x};", load.global));
+        emit_stored_address(&mut k, load.global, x, b, x_width);
         k.line(format!("mad.wide.u32 {}, {i}, 4, {sm};", load.shared));
         k.line(format!("add.u64 {0}, {0}, {x_base};", load.shared));
         x_load.push(load);
@@ -1198,15 +1399,18 @@ pub fn conv_tile3_f32(
     let emit_loads = |k: &mut KernelBuilder, base: Reg| {
         k.line(format!("mul.wide.u32 {step_w}, {base}, 36;"));
         k.line(format!("mul.wide.u32 {step_x}, {base}, {plane};"));
-        k.line(format!("shl.b64 {step_x}, {step_x}, 2;"));
-        for (loads, step) in [(&w_load, step_w), (&x_load, step_x)] {
+        k.line(format!(
+            "shl.b64 {step_x}, {step_x}, {};",
+            x_width.bytes().trailing_zeros()
+        ));
+        for (loads, step, width) in [(&w_load, step_w, Stored::F32), (&x_load, step_x, x_width)] {
             for load in loads {
                 k.line(format!("add.u32 {t}, {base}, {};", load.channel));
                 k.line(format!("setp.lt.u32 {live}, {t}, {channels};"));
                 k.line(format!("and.pred {live}, {live}, {};", load.ok));
                 k.line(format!("mov.f32 {}, 0f00000000;", load.value));
                 k.line(format!("add.u64 {at}, {}, {step};", load.global));
-                k.line(format!("@{live} ld.global.f32 {}, [{at}];", load.value));
+                emit_load(k, &format!("@{live} "), load.value, &at.to_string(), width);
             }
         }
     };
@@ -1355,16 +1559,28 @@ pub fn conv_tile3_f32(
             k.line(format!("mad.lo.u32 {oi}, {n}, {filters}, {m};"));
             k.line(format!("mad.lo.u32 {oi}, {oi}, {ho}, {oy};"));
             k.line(format!("mad.lo.u32 {oi}, {oi}, {wo}, {ox};"));
-            k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
+            emit_stored_address(&mut k, op, out, oi, out_width);
             if let Some(tail) = tail {
                 // a sum past the last filter, row or column has no element: its tail loads nothing and stores nothing
                 let past = format!("NT{f}{p}");
                 k.line(format!("@!{valid} bra {past};"));
-                let result = emit_thread_tail(&mut k, tail, sum, oi, m, &format!("t{f}_{p}_"))?;
-                k.line(format!("st.global.f32 [{op}], {result};"));
+                let result = emit_thread_tail(
+                    &mut k,
+                    tail,
+                    (sum, oi, m),
+                    &format!("t{f}_{p}_"),
+                    tail_inputs(widths, 2),
+                )?;
+                emit_store(&mut k, "", &op.to_string(), result, out_width);
                 k.label(&past)?;
             } else {
-                k.line(format!("@{valid} st.global.f32 [{op}], {sum};"));
+                emit_store(
+                    &mut k,
+                    &format!("@{valid} "),
+                    &op.to_string(),
+                    sum,
+                    out_width,
+                );
             }
         }
     }
@@ -1395,26 +1611,35 @@ pub fn pointwise_threads(total: u64, filters: u64) -> u64 {
 /// still `acc + f32(x * w)` over the channels in order, from `+0.0`, the bias last, each product and sum rounded on its own: the bits of the
 /// reference whatever the tile, with the loads of the weights and the input shared by the threads of the block instead of repeated by each.
 /// Launch [`PointwiseTile::threads`] threads in blocks of [`PointwiseTile::block`] (the grid is the tile count). With a `tail` the kernel also
-/// runs that chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// runs that chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 pub fn conv_pointwise_f32(
     target: Target,
     tile: PointwiseTile,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let (per_thread, shape, _) = tile.shape(target);
     let name = format!("graph_conv_pointwise_{}_f32", tile.label());
     conv_pointwise_shaped(
         target,
-        tail.map_or(name.as_str(), |tail| tail.name.as_str()),
+        &stored_name(
+            tail.map_or(name.as_str(), |tail| tail.name.as_str()),
+            widths,
+            conv_operands(tail),
+        )?,
         per_thread,
-        false,
-        false,
+        PointwiseRoad::Conv,
         shape,
-        false,
         tail,
+        PointwiseWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: width_of(widths, 1),
+            tins: tail_inputs(widths, 2),
+        },
     )
 }
 
@@ -1527,14 +1752,16 @@ pub fn pointwise_tile_threads(
 /// Builds `graph_conv_pointwise_{f}x{p}_{g}x{q}_f32`: [`conv_pointwise_f32`] with a thread `f` filters by `p` pixels and a block `g` groups of
 /// filters by `q` groups of pixels ([`pointwise_tile_builds`]): the same ordered sum of every output as the other pointwise kernels, by
 /// construction; the shapes of [`PointwiseTile`] are the ones tests hold to the bits. Launch [`pointwise_tile_threads`] threads in blocks of
-/// `g * q`. The diagnostic of tile shapes (`--example pointwise_rows -- tiles`), which times them and never reads their outputs.
+/// `g * q`. The diagnostic of tile shapes (`--example pointwise_rows -- tiles`), which times them and never reads their outputs. `widths`
+/// are the stored widths of `x` and `out`.
 ///
 /// # Errors
-/// A tile [`pointwise_tile_builds`] refuses, or a builder error.
+/// A tile [`pointwise_tile_builds`] refuses, more widths than activation operands, or a builder error.
 pub fn conv_pointwise_tile_f32(
     target: Target,
     per_thread: (u32, u32),
     shape: (u32, u32),
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     if !pointwise_tile_builds(per_thread, shape) {
         return Err(EmitError::BadName(format!(
@@ -1543,16 +1770,24 @@ pub fn conv_pointwise_tile_f32(
     }
     conv_pointwise_shaped(
         target,
-        &format!(
-            "graph_conv_pointwise_{}x{}_{}x{}_f32",
-            per_thread.0, per_thread.1, shape.0, shape.1
-        ),
+        &stored_name(
+            &format!(
+                "graph_conv_pointwise_{}x{}_{}x{}_f32",
+                per_thread.0, per_thread.1, shape.0, shape.1
+            ),
+            widths,
+            2,
+        )?,
         per_thread,
-        false,
-        false,
+        PointwiseRoad::Conv,
         shape,
-        false,
         None,
+        PointwiseWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: width_of(widths, 1),
+            tins: &[],
+        },
     )
 }
 
@@ -1572,24 +1807,33 @@ pub fn pointwise_split_span(channels: u64, parts: u64) -> u64 {
 /// `p = b / tiles`, which sums channels `[p kspan, min((p + 1) kspan, channels))` in order, each `acc + f32(x * w)` from `+0.0` as the unsplit
 /// kernels do, and stores the sum at `out[p total + element]`. [`conv_split_combine_f32`] adds the parts. The parts' count is a function of the
 /// shape of one image only, so an output's bits do not depend on the images of the launch or on the seats. The part's index `p total + element`
-/// is 32-bit: a launch keeps `parts * total` below 2³².
+/// is 32-bit: a launch keeps `parts * total` below 2³². `widths` is the stored width of `x` alone: the parts are sums and stay `binary32`.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 pub fn conv_pointwise_split_f32(
     target: Target,
     tile: PointwiseTile,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let (per_thread, shape, _) = tile.shape(target);
     conv_pointwise_shaped(
         target,
-        &format!("graph_conv_pointwise_split_{}_f32", tile.label()),
+        &stored_name(
+            &format!("graph_conv_pointwise_split_{}_f32", tile.label()),
+            widths,
+            1,
+        )?,
         per_thread,
-        false,
-        false,
+        PointwiseRoad::Split,
         shape,
-        true,
         None,
+        PointwiseWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: Stored::F32,
+            tins: &[],
+        },
     )
 }
 
@@ -1682,17 +1926,23 @@ pub const SPLIT_COMBINE_WORDS: [&str; 1] = ["parts"];
 /// [`conv_pointwise_split_f32`] launch's output, `parts` copies of the output), then a tail's own inputs `tin{k}`, then [`CONV_WORDS`] and
 /// `parts`. A thread an output: `part[0] + part[1] + ... + part[parts - 1]`, each add rounded, the parts in ascending order, then the bias
 /// (where `has_bias`), then the `tail` chain (see [`ConvTail`]), and the store. Launch `total` threads in blocks of [`GRAPH_KERNEL_BLOCK`], with
-/// `parts * total` below 2³² (a part's index is 32-bit).
+/// `parts * total` below 2³² (a part's index is 32-bit). `widths` are the stored widths of `out` and the tail's inputs (`part` holds the
+/// parts' sums and is always `binary32`): [`conv_operands`] less one.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 pub fn conv_split_combine_f32(
     target: Target,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(
         target,
-        tail.map_or("graph_conv_split_combine_f32", |tail| tail.name.as_str()),
+        &stored_name(
+            tail.map_or("graph_conv_split_combine_f32", |tail| tail.name.as_str()),
+            widths,
+            conv_operands(tail) - 1,
+        )?,
     )?;
     k.exact_block([GRAPH_KERNEL_BLOCK, 1, 1])?;
     for pointer in ["part", "bias", "out"] {
@@ -1750,11 +2000,11 @@ pub fn conv_split_combine_f32(
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
+        Some(tail) => emit_thread_tail(&mut k, tail, (acc, idx, m), "t", tail_inputs(widths, 1))?,
         None => acc,
     };
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {result};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 0));
+    emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 0));
     k.line("ret;");
     k.finish()
 }
@@ -1886,19 +2136,24 @@ pub const fn pointwise_tiles(target: Target) -> &'static [PointwiseTile] {
 /// Builds `graph_matmul_tiled_f32`: the arguments of `graph_matmul_f32` (pointers here `x` the right operand, `w` the left, `out`; the same words), the sum
 /// tiled as the pointwise Conv is: the left operand is the weight tile and the right the input tile, a block 32 rows by 16 columns of one batch, each output the
 /// ordered `acc + f32(a * b)` over `k` from `+0.0`. Launch blocks of [`matmul_tiled_block`] threads, one a tile ([`matmul_tiled_blocks`]).
+/// `widths` are the stored widths of `x`, `w` and `out` (both operands of a MatMul are graph values).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn matmul_tiled_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        "graph_matmul_tiled_f32",
+        &stored_name("graph_matmul_tiled_f32", widths, 3)?,
         (4, 2),
-        false,
-        true,
+        PointwiseRoad::MatMul,
         MATMUL_TILED_SHAPE,
-        false,
         None,
+        PointwiseWidths {
+            x: width_of(widths, 0),
+            w: width_of(widths, 1),
+            out: width_of(widths, 2),
+            tins: &[],
+        },
     )
 }
 
@@ -1911,34 +2166,66 @@ pub fn matmul_tiled_blocks(m: u64, n: u64, batches: u64) -> u64 {
 
 /// Builds `graph_conv_row_f32`: [`conv_pointwise_f32`] for a Conv of one group over a one-row input with a one-row kernel of `kernel_w` columns (any dilation,
 /// no padding, stride 1): the sum runs over `channel * kernel_w + column` in the reference's order, each step's input element at
-/// `channel * row + column * dilation`. Pointers and words are [`conv_f32`]'s; launch [`pointwise_threads`] threads.
+/// `channel * row + column * dilation`. Pointers and words are [`conv_f32`]'s; launch [`pointwise_threads`] threads. `widths` are the stored
+/// widths of `x` and `out`.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn conv_row_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn conv_row_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        "graph_conv_row_f32",
+        &stored_name("graph_conv_row_f32", widths, 2)?,
         (4, 2),
-        true,
-        false,
+        PointwiseRoad::Row,
         (16, 16),
-        false,
         None,
+        PointwiseWidths {
+            x: width_of(widths, 0),
+            w: Stored::F32,
+            out: width_of(widths, 1),
+            tins: &[],
+        },
     )
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+/// What [`conv_pointwise_shaped`] computes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointwiseRoad {
+    /// A pointwise Conv.
+    Conv,
+    /// A Conv of a one-row kernel ([`conv_row_f32`]).
+    Row,
+    /// A MatMul ([`matmul_tiled_f32`]).
+    MatMul,
+    /// One part of a split pointwise Conv ([`conv_pointwise_split_f32`]).
+    Split,
+}
+
+/// The stored widths of [`conv_pointwise_shaped`]'s operands: the input, the weight tile (a MatMul's left operand), the output and a
+/// tail's inputs.
+#[derive(Clone, Copy)]
+struct PointwiseWidths<'a> {
+    x: Stored,
+    w: Stored,
+    out: Stored,
+    tins: &'a [Stored],
+}
+
+#[allow(clippy::too_many_lines)]
 fn conv_pointwise_shaped(
     target: Target,
     name: &str,
     (per_thread_filters, per_thread_pixels): (u32, u32),
-    rowconv: bool,
-    matmul: bool,
+    road: PointwiseRoad,
     (groups, pairs): (u32, u32),
-    split: bool,
     tail: Option<&ConvTail>,
+    widths: PointwiseWidths<'_>,
 ) -> Result<PtxKernel, EmitError> {
+    let (rowconv, matmul, split) = (
+        road == PointwiseRoad::Row,
+        road == PointwiseRoad::MatMul,
+        road == PointwiseRoad::Split,
+    );
     let (fp, tp) = (per_thread_filters, per_thread_pixels);
     // a block is `groups` groups of `fp` filters by `pairs` groups of `tp` pixels, a thread one of each: the wide tile 64 filters by 32 pixels with
     // 16 x 16 threads (256), the deep tile 32 by 64 with 8 x 16 (128), the slim tile 16 by 16 with 4 x 16 (64)
@@ -2150,7 +2437,7 @@ fn conv_pointwise_shaped(
         if matmul {
             k.line(format!("add.u32 {tmp}, {tmp}, {a_off};"));
         }
-        k.line(format!("mad.wide.u32 {g}, {tmp}, 4, {w};"));
+        emit_stored_address(&mut k, g, w, tmp, widths.w);
         // shared address of As[kc][row + groups q]
         k.line(format!("mul.lo.u32 {tmp}, {kc}, {a_stride};"));
         k.line(format!("add.u32 {tmp}, {tmp}, {row};"));
@@ -2179,7 +2466,7 @@ fn conv_pointwise_shaped(
     if matmul {
         k.line(format!("add.u32 {tmp}, {tmp}, {b_off};"));
     }
-    k.line(format!("mad.wide.u32 {b_global}, {tmp}, 4, {x};"));
+    emit_stored_address(&mut k, b_global, x, tmp, widths.x);
     let b_shared: Vec<Reg> = (0..b_loads)
         .map(|q| {
             let s = rd(&mut k);
@@ -2226,8 +2513,14 @@ fn conv_pointwise_shaped(
             k.line(format!("setp.lt.u32 {ok_load}, {kg}, {kend};"));
             k.line(format!("and.pred {ok_load}, {ok_load}, {};", a_ok[q]));
             k.line(format!("mov.f32 {}, 0f00000000;", pre_a[q]));
-            k.line(format!("mad.wide.u32 {tmp64}, {base}, 4, {};", a_global[q]));
-            k.line(format!("@{ok_load} ld.global.f32 {}, [{tmp64}];", pre_a[q]));
+            emit_stored_address(k, tmp64, a_global[q], base, widths.w);
+            emit_load(
+                k,
+                &format!("@{ok_load} "),
+                pre_a[q],
+                &tmp64.to_string(),
+                widths.w,
+            );
         }
         for q in 0..b_loads {
             k.line(format!("add.u32 {kg}, {bki}, {};", b_rows * q));
@@ -2245,12 +2538,18 @@ fn conv_pointwise_shaped(
             } else {
                 k.line(format!("mad.wide.u32 {tmp64}, {kg}, {plane}, 0;"));
             }
-            k.line(format!("shl.b64 {tmp64}, {tmp64}, 2;"));
-            k.line(format!("add.u64 {tmp64}, {tmp64}, {b_global};"));
             k.line(format!(
-                "@{ok_load} ld.global.f32 {}, [{tmp64}];",
-                pre_b[q as usize]
+                "shl.b64 {tmp64}, {tmp64}, {};",
+                widths.x.bytes().trailing_zeros()
             ));
+            k.line(format!("add.u64 {tmp64}, {tmp64}, {b_global};"));
+            emit_load(
+                k,
+                &format!("@{ok_load} "),
+                pre_b[q as usize],
+                &tmp64.to_string(),
+                widths.x,
+            );
         }
     };
     emit_loads(&mut k, k0);
@@ -2424,16 +2723,28 @@ fn conv_pointwise_shaped(
             if let Some(part_at) = part_at {
                 k.line(format!("add.u32 {oi}, {oi}, {part_at};"));
             }
-            k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
+            emit_stored_address(&mut k, op, out, oi, widths.out);
             if let Some(tail) = tail {
                 // a sum past the last filter or pixel has no element: its tail loads nothing and stores nothing
                 let past = format!("NT{i}{j}");
                 k.line(format!("@!{valid} bra {past};"));
-                let result = emit_thread_tail(&mut k, tail, *a, oi, m, &format!("t{i}_{j}_"))?;
-                k.line(format!("st.global.f32 [{op}], {result};"));
+                let result = emit_thread_tail(
+                    &mut k,
+                    tail,
+                    (*a, oi, m),
+                    &format!("t{i}_{j}_"),
+                    widths.tins,
+                )?;
+                emit_store(&mut k, "", &op.to_string(), result, widths.out);
                 k.label(&past)?;
             } else {
-                k.line(format!("@{valid} st.global.f32 [{op}], {a};"));
+                emit_store(
+                    &mut k,
+                    &format!("@{valid} "),
+                    &op.to_string(),
+                    *a,
+                    widths.out,
+                );
             }
         }
     }
@@ -2496,14 +2807,13 @@ pub fn conv_depthwise_threads(planes: u64, ho: u64, wo: u64) -> u64 {
 
 /// Emits the elementwise tail of a Conv kernel for one output: the chain `tail` over the result `acc`. `element` is the output's index,
 /// `channel` its filter; a [`TailInput::Scalar`] reads index zero. `tag` makes the labels of this output's steps unique where a thread holds
-/// several outputs (an erf's branches).
+/// several outputs (an erf's branches). `tins` are the widths of the tail's inputs `tin{k}` ([`tail_inputs`]).
 fn emit_thread_tail(
     k: &mut KernelBuilder,
     tail: &ConvTail,
-    acc: Reg,
-    element: Reg,
-    channel: Reg,
+    (acc, element, channel): (Reg, Reg, Reg),
     tag: &str,
+    tins: &[Stored],
 ) -> Result<Reg, EmitError> {
     let zero = r32(k);
     k.line(format!("mov.u32 {zero}, 0;"));
@@ -2520,8 +2830,9 @@ fn emit_thread_tail(
         };
         let base = k.ld_param(&format!("tin{which}"))?;
         let value = f32r(k);
-        let at = element_address(k, base, index);
-        k.line(format!("ld.global.f32 {value}, [{at}];"));
+        let width = tail_width(tail, which, tins, 0);
+        let at = stored_address(k, base, index, width);
+        emit_load(k, "", value, &at.to_string(), width);
         Ok(value)
     })
 }
@@ -2532,15 +2843,17 @@ fn emit_thread_tail(
 /// padding position is a staged `+0.0`) is staged once in shared memory while each thread loads its filter's taps into registers, and each thread sums
 /// its taps, unrolled, in the reference's order (kernel row, then column, a tap at `i * dilation`), each `acc + f32(x * w)` from `+0.0` with a padding
 /// tap still adding the product `+0.0 * w`, then the bias: the bits of [`conv_f32`]. Launch [`conv_depthwise_threads`] threads. With a `tail` the kernel
-/// also runs that chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// also runs that chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s:
+/// the window is staged in shared memory as `binary32` whatever `x`'s width.
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
 pub fn conv_depthwise_f32(
     target: Target,
     kernel: [u32; 2],
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let [taps_h, taps_w] = kernel;
     if taps_h == 0 || taps_w == 0 || u64::from(taps_h) * u64::from(taps_w) > DEPTHWISE_MAX_TAPS {
@@ -2549,7 +2862,11 @@ pub fn conv_depthwise_f32(
         )));
     }
     let plain = format!("graph_conv_depthwise_f32_{taps_h}x{taps_w}");
-    let name = tail.map_or(plain.as_str(), |tail| tail.name.as_str());
+    let name = stored_name(
+        tail.map_or(plain.as_str(), |tail| tail.name.as_str()),
+        widths,
+        conv_operands(tail),
+    )?;
     let mut pointers = vec![
         "x".to_owned(),
         "w".to_owned(),
@@ -2564,7 +2881,7 @@ pub fn conv_depthwise_f32(
         }
     }
     let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
-    let mut k = setup(name, target, &pointer_refs, &CONV_WORDS)?;
+    let mut k = setup(&name, target, &pointer_refs, &CONV_WORDS)?;
     k.shared(u32::try_from(DEPTHWISE_WINDOW * 4).unwrap_or(u32::MAX), 0);
     let (tile_h, tile_w) = (DEPTHWISE_TILE_H, DEPTHWISE_TILE_W);
     let lanes = tile_w.trailing_zeros();
@@ -2681,9 +2998,15 @@ pub fn conv_depthwise_f32(
     k.line(format!("and.pred {ok}, {ok}, {ok2};"));
     k.line(format!("mad.lo.u32 {idx}, {srow}, {width}, {scol};"));
     k.line(format!("add.u32 {idx}, {idx}, {xbase};"));
-    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
+    emit_stored_address(&mut k, addr, x, idx, width_of(widths, 0));
     k.line(format!("mov.f32 {v}, 0f00000000;"));
-    k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
+    emit_load(
+        &mut k,
+        &format!("@{ok} "),
+        v,
+        &addr.to_string(),
+        width_of(widths, 0),
+    );
     k.line(format!("mad.wide.u32 {saddr}, {at}, 4, {sm};"));
     k.line(format!("st.shared.f32 [{saddr}], {v};"));
     k.line(format!("add.u32 {at}, {at}, {GRAPH_KERNEL_BLOCK};"));
@@ -2751,12 +3074,18 @@ pub fn conv_depthwise_f32(
     ));
     k.line(format!("mad.lo.u32 {out_index}, {out_index}, {wo}, {ow};"));
     let result = if let Some(tail) = tail {
-        emit_thread_tail(&mut k, tail, acc, out_index, c, "t")?
+        emit_thread_tail(
+            &mut k,
+            tail,
+            (acc, out_index, c),
+            "t",
+            tail_inputs(widths, 2),
+        )?
     } else {
         acc
     };
-    let op = element_address(&mut k, out, out_index);
-    k.line(format!("st.global.f32 [{op}], {result};"));
+    let op = stored_address(&mut k, out, out_index, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -2768,11 +3097,17 @@ pub const POOL_WORDS: [&str; 11] = [
 ];
 
 /// Builds `graph_maxpool_f32` (NCHW): pointers `x out`, words [`POOL_WORDS`]; launch over `N · C · out_h · out_w`.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn maxpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_maxpool_f32", target, &["x", "out"], &POOL_WORDS)?;
+/// A builder error, or more widths than activation operands.
+pub fn maxpool_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_maxpool_f32", widths, 2)?,
+        target,
+        &["x", "out"],
+        &POOL_WORDS,
+    )?;
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
     let mut word = |name: &str| k.ld_param(name);
     let (height, width, ho, wo, kh, kw, pt, pl, sh, sw, total) = (
@@ -2848,8 +3183,8 @@ pub fn maxpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {j}, {j}, 1;"));
     k.line(format!("@!{cok} bra LJ;"));
     k.line(format!("add.u32 {xi}, {xrow}, {cx};"));
-    let xp = element_address(&mut k, x, xi);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, xi, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("setp.nan.f32 {isnan}, {v}, {v};"));
     k.line(format!("or.pred {nan}, {nan}, {isnan};"));
     k.line(format!("setp.gt.f32 {greater}, {v}, {best};"));
@@ -2860,26 +3195,32 @@ pub fn maxpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line("bra LI;");
     k.label("LIEND")?;
     k.line(format!("@{nan} mov.f32 {best}, 0f7FC00000;"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {best};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), best, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_relu_f32`: pointers `x out`, word `total`.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn relu_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_relu_f32", target, &["x", "out"], &["total"])?;
+/// A builder error, or more widths than activation operands.
+pub fn relu_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_relu_f32", widths, 2)?,
+        target,
+        &["x", "out"],
+        &["total"],
+    )?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let (v, y) = (f32r(&mut k), f32r(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     emit_relu_f32(&mut k, v, y);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -2899,19 +3240,25 @@ const LN2_LO: &str = "0f35BFBE8E";
 const LOG2_E: &str = "0f3FB8AA3B";
 
 /// Builds `graph_sigmoid_f32`: pointers `x out`, word `total`; `1 / (1 + exp(-x))` within a few ulps of the reference.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn sigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_sigmoid_f32", target, &["x", "out"], &["total"])?;
+/// A builder error, or more widths than activation operands.
+pub fn sigmoid_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_sigmoid_f32", widths, 2)?,
+        target,
+        &["x", "out"],
+        &["total"],
+    )?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let (v, y) = (f32r(&mut k), f32r(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     emit_sigmoid_f32(&mut k, v, y);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -2998,12 +3345,13 @@ fn gather_index(k: &mut KernelBuilder, idx: Reg, dims: [Reg; 3], tables: [Reg; 4
 /// Builds `graph_pad_f32` (Pad-19, `constant`): pointers `src out o0 o1 o2 o3 m0 m1 m2 m3`, words `d1 d2 d3 total value`. The source offset is the
 /// sum of the four offset tables and the element is stored from the source where every mask is one, and `value` (f32 bits) elsewhere. A copy and
 /// a select: exact.
+/// `widths` are the stored widths of `src` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn pad_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn pad_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_pad_f32",
+        &stored_name("graph_pad_f32", widths, 2)?,
         target,
         &["src", "out", "o0", "o1", "o2", "o3", "m0", "m1", "m2", "m3"],
         &["d1", "d2", "d3", "total", "value"],
@@ -3049,30 +3397,36 @@ pub fn pad_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("and.b32 {mask}, {mask}, {term};"));
     }
     let (v, fill, outside) = (f32r(&mut k), f32r(&mut k), pred(&mut k));
-    let sp = element_address(&mut k, src, sum);
-    k.line(format!("ld.global.f32 {v}, [{sp}];"));
+    let sp = stored_address(&mut k, src, sum, width_of(widths, 0));
+    emit_load(&mut k, "", v, &sp.to_string(), width_of(widths, 0));
     k.line(format!("mov.b32 {fill}, {value};"));
     k.line(format!("setp.eq.u32 {outside}, {mask}, 0;"));
     k.line(format!("@{outside} mov.f32 {v}, {fill};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_fill_f32` (ConstantOfShape-9, float): pointer `out`, words `value` (f32 bits) and `total`; every element is `value`.
+/// `widths` is the stored width of `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn fill_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_fill_f32", target, &["out"], &["value", "total"])?;
+/// A builder error, or more widths than activation operands.
+pub fn fill_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_fill_f32", widths, 1)?,
+        target,
+        &["out"],
+        &["value", "total"],
+    )?;
     let out = k.ld_param("out")?;
     let (value, total) = (k.ld_param("value")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let v = f32r(&mut k);
     k.line(format!("mov.b32 {v}, {value};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 0));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 0));
     k.line("ret;");
     k.finish()
 }
@@ -3279,14 +3633,16 @@ pub(crate) fn emit_chain_steps(
 /// (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, [`emit_erf_f32`], `add.rn` then `sqrt.rn` for [`ChainOp::SqrtPlus`]), the intermediate held in a register instead of a round trip through memory. Pointers
 /// `in0 .. in{inputs-1} out`, words `[inner, period, outer]` for each input ([`chain_operand_words`]) then `total`; every input element is read at
 /// `(i / outer) * period + (i / inner) % period`. Launch: the graph kernels' launch configuration over `total`.
+/// `widths` are the stored widths of `in0 .. in{inputs-1}` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 pub fn chain_f32(
     target: Target,
     name: &str,
     inputs: usize,
     steps: &[ChainStep],
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let mut pointers: Vec<String> = (0..inputs).map(|k| format!("in{k}")).collect();
     pointers.push("out".to_owned());
@@ -3299,7 +3655,12 @@ pub fn chain_f32(
     words.push("total".to_owned());
     let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
     let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
-    let mut k = setup(name, target, &pointer_refs, &word_refs)?;
+    let mut k = setup(
+        &stored_name(name, widths, inputs + 1)?,
+        target,
+        &pointer_refs,
+        &word_refs,
+    )?;
     let total = k.ld_param("total")?;
     let idx = thread_index(&mut k, total);
     let last = emit_chain_steps(&mut k, inputs, steps, "", &mut |k, which| {
@@ -3313,13 +3674,13 @@ pub fn chain_f32(
         k.line(format!("div.u32 {hi}, {idx}, {outer};"));
         k.line(format!("mad.lo.u32 {at}, {hi}, {period}, {r};"));
         let value = f32r(k);
-        let address = element_address(k, base, at);
-        k.line(format!("ld.global.f32 {value}, [{address}];"));
+        let address = stored_address(k, base, at, width_of(widths, which));
+        emit_load(k, "", value, &address.to_string(), width_of(widths, which));
         Ok(value)
     })?;
     let out = k.ld_param("out")?;
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {last};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, inputs));
+    emit_store(&mut k, "", &op.to_string(), last, width_of(widths, inputs));
     k.line("ret;");
     k.finish()
 }
@@ -3331,9 +3692,10 @@ fn binary_periodic_f32(
     target: Target,
     name: &str,
     instruction: &str,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        name,
+        &stored_name(name, widths, 3)?,
         target,
         &["a", "b", "out"],
         &["a_inner", "a_period", "b_inner", "b_period", "total"],
@@ -3349,47 +3711,51 @@ fn binary_periodic_f32(
     k.line(format!("div.u32 {bi}, {idx}, {b_inner};"));
     k.line(format!("rem.u32 {bi}, {bi}, {b_period};"));
     let (va, vb, result) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
-    let ap = element_address(&mut k, a, ai);
-    k.line(format!("ld.global.f32 {va}, [{ap}];"));
-    let bp = element_address(&mut k, b, bi);
-    k.line(format!("ld.global.f32 {vb}, [{bp}];"));
+    let ap = stored_address(&mut k, a, ai, width_of(widths, 0));
+    emit_load(&mut k, "", va, &ap.to_string(), width_of(widths, 0));
+    let bp = stored_address(&mut k, b, bi, width_of(widths, 1));
+    emit_load(&mut k, "", vb, &bp.to_string(), width_of(widths, 1));
     k.line(format!("{instruction} {result}, {va}, {vb};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {result};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 2));
+    emit_store(&mut k, "", &op.to_string(), result, width_of(widths, 2));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_add_periodic_f32` (see [`binary_periodic_f32`]).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn add_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_periodic_f32(target, "graph_add_periodic_f32", "add.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn add_periodic_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_periodic_f32(target, "graph_add_periodic_f32", "add.rn.f32", widths)
 }
 
 /// Builds `graph_mul_periodic_f32` (see [`binary_periodic_f32`]).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn mul_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_periodic_f32(target, "graph_mul_periodic_f32", "mul.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn mul_periodic_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_periodic_f32(target, "graph_mul_periodic_f32", "mul.rn.f32", widths)
 }
 
 /// Builds `graph_sub_periodic_f32` (see [`binary_periodic_f32`]).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn sub_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_periodic_f32(target, "graph_sub_periodic_f32", "sub.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn sub_periodic_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_periodic_f32(target, "graph_sub_periodic_f32", "sub.rn.f32", widths)
 }
 
 /// Builds `graph_div_periodic_f32` (see [`binary_periodic_f32`]).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn div_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_periodic_f32(target, "graph_div_periodic_f32", "div.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn div_periodic_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_periodic_f32(target, "graph_div_periodic_f32", "div.rn.f32", widths)
 }
 
 /// **The longest row [`softmax_thread_f32`] runs on `target`**: past it a row's own block ([`softmax_rows_f32`]) is the shorter launch.
@@ -3415,17 +3781,19 @@ pub const fn softmax_thread_max_n(target: Target) -> u64 {
 /// v1 rounded once to f32, [`emit_exp_f32`]), sums them in ascending order from `+0.0` as it stores them, and writes `e_i / s` (`div.rn`). Pointers
 /// `x out`, words `n`, `rows`; launch: block 256, a thread a row ([`softmax_thread_threads`]), `n` at most [`softmax_thread_max_n`]. The bits
 /// of the row kernels and the oracle.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]). Where `out` is `binary16` the quotients take each exponential again from `x` (the same bits) instead of reading it back.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn softmax_thread_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn softmax_thread_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_softmax_thread_f32",
+        &stored_name("graph_softmax_thread_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["n", "rows"],
     )?;
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
     let (row, i) = (r32(&mut k), r32(&mut k));
     let (done, greater) = (pred(&mut k), pred(&mut k));
@@ -3448,18 +3816,21 @@ pub fn softmax_thread_f32(target: Target) -> Result<PtxKernel, EmitError> {
     ));
     k.line(format!("setp.ge.u32 {done}, {row}, {rows};"));
     k.line(format!("@{done} ret;"));
-    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
-    k.line(format!("add.u64 {orow}, {xrow}, {out};"));
-    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
+    emit_row_bases(
+        &mut k,
+        (xrow, orow),
+        (row, n),
+        (x, out),
+        (x_width, out_width),
+    );
     // the maximum, ascending
-    k.line(format!("ld.global.f32 {m}, [{xrow}];"));
+    emit_load(&mut k, "", m, &xrow.to_string(), x_width);
     k.line(format!("mov.u32 {i}, 1;"));
     k.label("TM")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra TMEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v, &a.to_string(), x_width);
     k.line(format!("setp.gt.f32 {greater}, {v}, {m};"));
     k.line(format!("@{greater} mov.f32 {m}, {v};"));
     k.line(format!("add.u32 {i}, {i}, 1;"));
@@ -3471,12 +3842,14 @@ pub fn softmax_thread_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("TE")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra TEEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v, &a.to_string(), x_width);
     k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
     emit_exp_f32(&mut k, d, e32, "S")?;
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("st.global.f32 [{a}], {e32};"));
+    if out_width == Stored::F32 {
+        k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+        k.line(format!("st.global.f32 [{a}], {e32};"));
+    }
     k.line(format!("add.rn.f32 {sum}, {sum}, {e32};"));
     k.line(format!("add.u32 {i}, {i}, 1;"));
     k.line("bra TE;");
@@ -3486,15 +3859,55 @@ pub fn softmax_thread_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("TQ")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra TQEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("ld.global.f32 {e32}, [{a}];"));
+    if out_width == Stored::F32 {
+        k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+        k.line(format!("ld.global.f32 {e32}, [{a}];"));
+    } else {
+        // the exponential again from its element: a function of the element alone, so the same bits as the sum's
+        emit_stored_address(&mut k, a, xrow, i, x_width);
+        emit_load(&mut k, "", v, &a.to_string(), x_width);
+        k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
+        emit_exp_f32(&mut k, d, e32, "Q")?;
+        emit_stored_address(&mut k, a, orow, i, out_width);
+    }
     k.line(format!("div.rn.f32 {e32}, {e32}, {sum};"));
-    k.line(format!("st.global.f32 [{a}], {e32};"));
+    emit_store(&mut k, "", &a.to_string(), e32, out_width);
     k.line(format!("add.u32 {i}, {i}, 1;"));
     k.line("bra TQ;");
     k.label("TQEND")?;
     k.line("ret;");
     k.finish()
+}
+
+/// Emits the addresses of row `row` of `n` elements in `x` and in `out`: `xrow = x + row n` and `orow = out + row n` in the bytes of each
+/// one's stored width (one shift for both where the widths agree).
+#[allow(clippy::too_many_arguments)]
+fn emit_row_bases(
+    k: &mut KernelBuilder,
+    (xrow, orow): (Reg, Reg),
+    (row, n): (Reg, Reg),
+    (x, out): (Reg, Reg),
+    (x_width, out_width): (Stored, Stored),
+) {
+    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
+    if x_width == out_width {
+        k.line(format!(
+            "shl.b64 {xrow}, {xrow}, {};",
+            x_width.bytes().trailing_zeros()
+        ));
+        k.line(format!("add.u64 {orow}, {xrow}, {out};"));
+    } else {
+        k.line(format!(
+            "shl.b64 {orow}, {xrow}, {};",
+            out_width.bytes().trailing_zeros()
+        ));
+        k.line(format!("add.u64 {orow}, {orow}, {out};"));
+        k.line(format!(
+            "shl.b64 {xrow}, {xrow}, {};",
+            x_width.bytes().trailing_zeros()
+        ));
+    }
+    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
 }
 
 /// The threads a launch of [`softmax_thread_f32`] over `rows` rows needs: a thread a row, in whole blocks.
@@ -3509,12 +3922,13 @@ pub const fn softmax_thread_threads(rows: u64) -> u64 {
 /// `e_i` is a function of its element alone); one thread sums them in ascending order from `+0.0`; every thread writes `e_i / s` (`div.rn`). Pointers `x out`,
 /// words `n`, `rows`; launch: block 256, grid `rows`, dynamic shared [`layernorm_rows_shared_bytes`]`(n)`, `n` at most [`LAYERNORM_ROWS_MAX_N`]. The bits
 /// of the per-thread kernel and the oracle.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn softmax_rows_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_softmax_rows_f32",
+        &stored_name("graph_softmax_rows_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["n", "rows"],
@@ -3524,6 +3938,7 @@ pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
         u32::try_from(layernorm_rows_shared_bytes(LAYERNORM_ROWS_MAX_N)).unwrap_or(0),
     );
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
     let (row, tid, i) = (r32(&mut k), r32(&mut k), r32(&mut k));
     let (done, leader, greater) = (pred(&mut k), pred(&mut k), pred(&mut k));
@@ -3545,17 +3960,20 @@ pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} ret;"));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u64 {sa}, smem;"));
-    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
-    k.line(format!("add.u64 {orow}, {xrow}, {out};"));
-    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
+    emit_row_bases(
+        &mut k,
+        (xrow, orow),
+        (row, n),
+        (x, out),
+        (x_width, out_width),
+    );
     // the row into shared memory, coalesced
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("SL")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra SLEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v, &a.to_string(), x_width);
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {sa};"));
     k.line(format!("st.shared.f32 [{a}], {v};"));
     k.line(format!("add.u32 {i}, {i}, 256;"));
@@ -3624,8 +4042,8 @@ pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {sa};"));
     k.line(format!("ld.shared.f32 {e32}, [{a}];"));
     k.line(format!("div.rn.f32 {e32}, {e32}, {sum};"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("st.global.f32 [{a}], {e32};"));
+    emit_stored_address(&mut k, a, orow, i, out_width);
+    emit_store(&mut k, "", &a.to_string(), e32, out_width);
     k.line(format!("add.u32 {i}, {i}, 256;"));
     k.line("bra SQ;");
     k.label("SQEND")?;
@@ -3660,12 +4078,13 @@ pub fn transpose_swap_threads(n: u64, a: u64, b: u64) -> u64 {
 /// Builds `graph_transpose_swap_f32` (version 4 and later): the Transpose that swaps the last two axes, `[n, a, b]` to `[n, b, a]`, as a copy through a
 /// 32 x 33 tile in shared memory, so that both the reads and the writes are coalesced (the gather kernel reads four index tables an element and writes
 /// strided). A copy: exact. Pointers `x out`, words `a`, `b`, `blocks_b` (tiles along `b`), `blocks_a` (tiles along `a`); launch [`transpose_swap_threads`] threads.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn transpose_swap_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn transpose_swap_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_transpose_swap_f32",
+        &stored_name("graph_transpose_swap_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["a", "b", "blocks_b", "blocks_a"],
@@ -3719,9 +4138,15 @@ pub fn transpose_swap_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("and.pred {ok}, {ok_row}, {ok_col};"));
         k.line(format!("mad.lo.u32 {at}, {row}, {b}, {col};"));
         k.line(format!("add.u32 {at}, {at}, {base};"));
-        k.line(format!("mad.wide.u32 {addr}, {at}, 4, {x};"));
+        emit_stored_address(&mut k, addr, x, at, width_of(widths, 0));
         k.line(format!("mov.f32 {v}, 0f00000000;"));
-        k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
+        emit_load(
+            &mut k,
+            &format!("@{ok} "),
+            v,
+            &addr.to_string(),
+            width_of(widths, 0),
+        );
         k.line(format!("add.u32 {at}, {ly}, {};", 8 * j));
         k.line(format!("mad.lo.u32 {at}, {at}, 33, {lx};"));
         k.line(format!("mad.wide.u32 {addr}, {at}, 4, {sm};"));
@@ -3742,8 +4167,14 @@ pub fn transpose_swap_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("ld.shared.f32 {v}, [{addr}];"));
         k.line(format!("mad.lo.u32 {at}, {row}, {a}, {col};"));
         k.line(format!("add.u32 {at}, {at}, {base};"));
-        k.line(format!("mad.wide.u32 {addr}, {at}, 4, {out};"));
-        k.line(format!("@{ok} st.global.f32 [{addr}], {v};"));
+        emit_stored_address(&mut k, addr, out, at, width_of(widths, 1));
+        emit_store(
+            &mut k,
+            &format!("@{ok} "),
+            &addr.to_string(),
+            v,
+            width_of(widths, 1),
+        );
     }
     k.line("ret;");
     k.finish()
@@ -3762,12 +4193,13 @@ pub const fn layernorm_rows_shared_bytes(n: u64) -> u64 {
 /// ahead of their additions, the same additions in the same order), and the block writes the row. Pointers `x scale bias out`, words `n`, `rows`, `epsilon`,
 /// `has_bias`; launch: block 256, grid `rows`, dynamic shared [`layernorm_rows_shared_bytes`]`(n)`, `n` at most [`LAYERNORM_ROWS_MAX_N`]. Bit for bit the
 /// per-thread kernel and the oracle, at a fraction of the latency: there a row sums were one thread alone with its loads uncoalesced and unhidden.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn layernorm_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn layernorm_rows_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_layernorm_rows_f32",
+        &stored_name("graph_layernorm_rows_f32", widths, 2)?,
         target,
         &["x", "scale", "bias", "out"],
         &["n", "rows", "epsilon", "has_bias"],
@@ -3782,6 +4214,7 @@ pub fn layernorm_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("bias")?,
         k.ld_param("out")?,
     );
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let (n, rows, epsilon, has_bias) = (
         k.ld_param("n")?,
         k.ld_param("rows")?,
@@ -3818,17 +4251,20 @@ pub fn layernorm_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} ret;"));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u64 {sa}, smem;"));
-    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
-    k.line(format!("add.u64 {orow}, {xrow}, {out};"));
-    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
+    emit_row_bases(
+        &mut k,
+        (xrow, orow),
+        (row, n),
+        (x, out),
+        (x_width, out_width),
+    );
     // the row into shared memory, coalesced
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("LL")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra LLEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v0}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v0, &a.to_string(), x_width);
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {sa};"));
     k.line(format!("st.shared.f32 [{a}], {v0};"));
     k.line(format!("add.u32 {i}, {i}, 256;"));
@@ -3922,8 +4358,8 @@ pub fn layernorm_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {sb}, {i}, 4, {bias};"));
     k.line(format!("@{bias_on} ld.global.f32 {b}, [{sb}];"));
     k.line(format!("@{bias_on} add.rn.f32 {y}, {y}, {b};"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("st.global.f32 [{a}], {y};"));
+    emit_stored_address(&mut k, a, orow, i, out_width);
+    emit_store(&mut k, "", &a.to_string(), y, out_width);
     k.line(format!("add.u32 {i}, {i}, 256;"));
     k.line("bra LO;");
     k.label("LDONE")?;
@@ -3934,12 +4370,13 @@ pub fn layernorm_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// Builds `graph_embedding_f32` (version 7, Gather-11 on axis 0): pointers `table ids out`, words `row`, `rows`, `total` (`ids` count times `row`). One thread an
 /// output element: the row is the little-endian `int64` index it falls in (a negative one counts once from the end), the column what is left; an index outside
 /// `[-rows, rows)` stores `+0.0`. A copy: exact.
+/// `widths` is the stored width of `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn embedding_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn embedding_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_embedding_f32",
+        &stored_name("graph_embedding_f32", widths, 1)?,
         target,
         &["table", "ids", "out"],
         &["row", "rows", "total"],
@@ -3976,38 +4413,45 @@ pub fn embedding_f32(target: Target) -> Result<PtxKernel, EmitError> {
     ));
     k.line(format!("mov.f32 {v}, 0f00000000;"));
     k.line(format!("@{valid} ld.global.f32 {v}, [{table_address}];"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 0));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 0));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_constlist_f32` (version 7, the list node): pointers `out table`, word `total`; `out[i] = table[i]`, bit for bit.
+/// `widths` is the stored width of `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn constlist_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_constlist_f32", target, &["out", "table"], &["total"])?;
+/// A builder error, or more widths than activation operands.
+pub fn constlist_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_constlist_f32", widths, 1)?,
+        target,
+        &["out", "table"],
+        &["total"],
+    )?;
     let (out, table) = (k.ld_param("out")?, k.ld_param("table")?);
     let total = k.ld_param("total")?;
     let idx = thread_index(&mut k, total);
     let v = f32r(&mut k);
     let tp = element_address(&mut k, table, idx);
     k.line(format!("ld.global.f32 {v}, [{tp}];"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 0));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 0));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_gather_f32`: pointers `src out t0 t1 t2 t3`, words `d1 d2 d3 total` (the output is
 /// `[d0, d1, d2, d3]`, `total = d0·d1·d2·d3`); `out[i] = src[T0[c0] + T1[c1] + T2[c2] + T3[c3]]`.
+/// `widths` are the stored widths of `src` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn gather_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn gather_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_gather_f32",
+        &stored_name("graph_gather_f32", widths, 2)?,
         target,
         &["src", "out", "t0", "t1", "t2", "t3"],
         &["d1", "d2", "d3", "total"],
@@ -4025,10 +4469,10 @@ pub fn gather_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let idx = thread_index(&mut k, total);
     let at = gather_index(&mut k, idx, dims, tables);
     let v = f32r(&mut k);
-    let sp = element_address(&mut k, src, at);
-    k.line(format!("ld.global.f32 {v}, [{sp}];"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let sp = stored_address(&mut k, src, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &sp.to_string(), width_of(widths, 0));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -4036,16 +4480,22 @@ pub fn gather_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// Builds `graph_add_f32`: pointers `a b out a0 a1 a2 a3 b0 b1 b2 b3`, words `d1 d2 d3 total`;
 /// `out[i] = f32(a[A(i)] + b[B(i)])`, each operand gathered through its four tables (a broadcast axis has a table of
 /// zeros).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn add_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_f32(target, "graph_add_f32", "add.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn add_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_f32(target, "graph_add_f32", "add.rn.f32", widths)
 }
 
-fn binary_f32(target: Target, name: &str, instruction: &str) -> Result<PtxKernel, EmitError> {
+fn binary_f32(
+    target: Target,
+    name: &str,
+    instruction: &str,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        name,
+        &stored_name(name, widths, 3)?,
         target,
         &[
             "a", "b", "out", "a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3",
@@ -4072,13 +4522,13 @@ fn binary_f32(target: Target, name: &str, instruction: &str) -> Result<PtxKernel
         gather_index(&mut k, idx, dims, b_tables),
     );
     let (va, vb, sum) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
-    let ap = element_address(&mut k, a, ai);
-    k.line(format!("ld.global.f32 {va}, [{ap}];"));
-    let bp = element_address(&mut k, b, bi);
-    k.line(format!("ld.global.f32 {vb}, [{bp}];"));
+    let ap = stored_address(&mut k, a, ai, width_of(widths, 0));
+    emit_load(&mut k, "", va, &ap.to_string(), width_of(widths, 0));
+    let bp = stored_address(&mut k, b, bi, width_of(widths, 1));
+    emit_load(&mut k, "", vb, &bp.to_string(), width_of(widths, 1));
     k.line(format!("{instruction} {sum}, {va}, {vb};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {sum};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 2));
+    emit_store(&mut k, "", &op.to_string(), sum, width_of(widths, 2));
     k.line("ret;");
     k.finish()
 }
@@ -4210,12 +4660,13 @@ pub fn resize_linear_table(
 /// rounded to binary32 on its own (`mul.rn`, `add.rn`, no fused multiply-add), the first tap's term the left operand of every sum,
 /// the rows first. The bits of `tenta_schedule::graph::resize_linear_plane` for every number; a NaN answers a NaN, its payload the
 /// device's (PTX arithmetic answers the canonical NaN; the ADR-0045 amendment of 2026-12-01, NVIDIA's kernel).
+/// `widths` are the stored widths of `src` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn resize_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn resize_linear_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_resize_linear_f32",
+        &stored_name("graph_resize_linear_f32", widths, 2)?,
         target,
         &["src", "out", "taps"],
         &["rows", "columns", "in_plane", "total"],
@@ -4274,8 +4725,8 @@ pub fn resize_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
         let (at, v) = (r32(k), f32r(k));
         k.line(format!("add.u32 {at}, {base}, {row};"));
         k.line(format!("add.u32 {at}, {at}, {column};"));
-        let address = element_address(k, src, at);
-        k.line(format!("ld.global.f32 {v}, [{address}];"));
+        let address = stored_address(k, src, at, width_of(widths, 0));
+        emit_load(k, "", v, &address.to_string(), width_of(widths, 0));
         v
     };
     let (a00, a01, a10, a11) = (
@@ -4295,8 +4746,8 @@ pub fn resize_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let upper = pair(&mut k, a00, wx0, a01, wx1);
     let lower = pair(&mut k, a10, wx0, a11, wx1);
     let y = pair(&mut k, upper, wy0, lower, wy1);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -4485,11 +4936,12 @@ pub fn identity_tables(dims: &[u64]) -> Result<[Vec<u32>; 4], GraphKernelError> 
 
 /// Builds `graph_mul_f32`: [`add_f32`]'s parameters and gathers, `out[i] = f32(a[A(i)] * b[B(i)])`, one IEEE binary32
 /// product rounded once (no fused add, no `.ftz`: denormals are kept).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn mul_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_f32(target, "graph_mul_f32", "mul.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn mul_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_f32(target, "graph_mul_f32", "mul.rn.f32", widths)
 }
 
 /// The hard sigmoid of the value in `v`, in place, with `alpha` and `beta` in registers: the oracle's `max(0, min(1, (alpha * x) + beta))`, the
@@ -4512,12 +4964,13 @@ fn emit_hardsigmoid_f32(k: &mut KernelBuilder, v: Reg, a: Reg, b: Reg) {
 /// Builds `graph_hardsigmoid_f32` (version 3): pointers `x out`, words `alpha`, `beta` (f32 bits) and `total`. The oracle's
 /// `max(0, min(1, (alpha * x) + beta))`: the product rounded, then the sum rounded (never fused), then the two clamps (`testp`/`gt`, a `NaN`
 /// reads as above one).
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn hardsigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn hardsigmoid_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_hardsigmoid_f32",
+        &stored_name("graph_hardsigmoid_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["alpha", "beta", "total"],
@@ -4532,11 +4985,11 @@ pub fn hardsigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let (a, b, v) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
     k.line(format!("mov.b32 {a}, {alpha};"));
     k.line(format!("mov.b32 {b}, {beta};"));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     emit_hardsigmoid_f32(&mut k, v, a, b);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -4545,12 +4998,13 @@ pub fn hardsigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// elements after the channel axis), `channels`, `epsilon` (f32 bits) and `total`. Per element of channel `c`, each operation
 /// rounded as the oracle's: `d = x - mean[c]`, `t = sqrt(var[c] + epsilon)`, `q = d / t`, `y = q * scale[c] + bias[c]`
 /// (`sqrt.rn` and `div.rn` are the IEEE operations).
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn batchnorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn batchnorm_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_batchnorm_f32",
+        &stored_name("graph_batchnorm_f32", widths, 2)?,
         target,
         &["x", "scale", "bias", "mean", "var", "out"],
         &["plane", "channels", "epsilon", "total"],
@@ -4582,8 +5036,8 @@ pub fn batchnorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
         f32r(&mut k),
     );
     k.line(format!("mov.b32 {e}, {epsilon};"));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     let mp = element_address(&mut k, mean, c);
     k.line(format!("ld.global.f32 {d}, [{mp}];"));
     k.line(format!("sub.rn.f32 {d}, {v}, {d};"));
@@ -4598,8 +5052,8 @@ pub fn batchnorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let bp = element_address(&mut k, bias, c);
     k.line(format!("ld.global.f32 {b}, [{bp}];"));
     k.line(format!("add.rn.f32 {q}, {q}, {b};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {q};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), q, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -4613,12 +5067,13 @@ pub const GLOBALAVGPOOL_THREADS: u32 = 256;
 /// with the butterfly `p[l] = p[l] + p[l ^ d]` for `d` = 16, 8, 4, 2, 1 and takes lane 0's value; thread 0 adds the eight warp sums in
 /// ascending warp order, then one `div.rn` by `plane` as f32. Pointer `out` gets one value a plane. Launch `256 * total` threads, grid `total`,
 /// 32 bytes of static shared memory (the eight warp sums).
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn globalavgpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn globalavgpool_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_globalavgpool_f32",
+        &stored_name("graph_globalavgpool_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["plane", "total"],
@@ -4643,15 +5098,18 @@ pub fn globalavgpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mov.u32 {owner}, %ctaid.x;"));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mul.wide.u32 {row}, {owner}, {plane};"));
-    k.line(format!("shl.b64 {row}, {row}, 2;"));
+    k.line(format!(
+        "shl.b64 {row}, {row}, {};",
+        width_of(widths, 0).bytes().trailing_zeros()
+    ));
     k.line(format!("add.u64 {row}, {row}, {x};"));
     k.line(format!("mov.f32 {acc}, 0f00000000;"));
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("GPL")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {plane};"));
     k.line(format!("@{done} bra GPLEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, row, i, width_of(widths, 0));
+    emit_load(&mut k, "", v, &a.to_string(), width_of(widths, 0));
     k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
     k.line(format!("add.u32 {i}, {i}, {GLOBALAVGPOOL_THREADS};"));
     k.line("bra GPL;");
@@ -4680,8 +5138,8 @@ pub fn globalavgpool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     }
     k.line(format!("cvt.rn.f32.u32 {divisor}, {plane};"));
     k.line(format!("div.rn.f32 {acc}, {acc}, {divisor};"));
-    let op = element_address(&mut k, out, owner);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    let op = stored_address(&mut k, out, owner, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), acc, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -4796,19 +5254,25 @@ impl ConvTransposeChannel<'_> {
 /// four taps over weights on 16 bytes loads a filter's taps of a channel in one load; a window two wide whose taps come four at a time over an
 /// output on 8 bytes stores each window row's pair in one store (a weight or an output off that alignment, as a port of a graph may be, takes
 /// a load or a store a tap). Launch [`convtranspose_threads`] threads. With a `tail` the kernel also runs that chain on each result before the store (see [`ConvTail`]); its
-/// pointers `tin{k}` follow `out`.
+/// pointers `tin{k}` follow `out`. `widths` as [`conv_f32`]'s; a `binary16` output stores a tap at a time (no paired store).
 ///
 /// # Errors
-/// Only a builder error.
+/// A builder error, or more widths than activation operands.
 #[allow(clippy::too_many_lines)]
 pub fn convtranspose_f32(
     target: Target,
     per_thread: u32,
     tail: Option<&ConvTail>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let per_thread = per_thread.max(1);
     let plain = format!("graph_convtranspose_{per_thread}_f32");
-    let name = tail.map_or(plain.as_str(), |tail| tail.name.as_str());
+    let name = stored_name(
+        tail.map_or(plain.as_str(), |tail| tail.name.as_str()),
+        widths,
+        conv_operands(tail),
+    )?;
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let mut pointers = vec![
         "x".to_owned(),
         "w".to_owned(),
@@ -4823,7 +5287,7 @@ pub fn convtranspose_f32(
         }
     }
     let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
-    let mut k = setup(name, target, &pointer_refs, &CONVTRANSPOSE_WORDS)?;
+    let mut k = setup(&name, target, &pointer_refs, &CONVTRANSPOSE_WORDS)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -5000,8 +5464,8 @@ pub fn convtranspose_f32(
             k.line(format!("add.u32 {xa}, {xa}, {xstep};"));
             k.line(format!("add.u32 {}, {}, {wstep};", wis[u], wis[u - 1]));
         }
-        let xp = element_address(&mut k, x, xa);
-        k.line(format!("ld.global.f32 {xu}, [{xp}];"));
+        let xp = stored_address(&mut k, x, xa, x_width);
+        emit_load(&mut k, "", *xu, &xp.to_string(), x_width);
     }
     for (u, (xu, wu)) in xs.iter().zip(&wis).enumerate() {
         channel.emit(&mut k, *xu, *wu, &format!("U{u}"))?;
@@ -5013,8 +5477,8 @@ pub fn convtranspose_f32(
     k.label("LC")?;
     k.line(format!("setp.ge.u32 {done}, {c}, {channels};"));
     k.line(format!("@{done} bra LCEND;"));
-    let xp = element_address(&mut k, x, xi);
-    k.line(format!("ld.global.f32 {xv}, [{xp}];"));
+    let xp = stored_address(&mut k, x, xi, x_width);
+    emit_load(&mut k, "", xv, &xp.to_string(), x_width);
     channel.emit(&mut k, xv, wi, "U")?;
     k.line(format!("add.u32 {xi}, {xi}, {xstep};"));
     k.line(format!("add.u32 {wi}, {wi}, {wstep};"));
@@ -5052,7 +5516,13 @@ pub fn convtranspose_f32(
             k.line(format!("mad.lo.u32 {oi}, {plane_base}, {ho}, {oh};"));
             k.line(format!("mad.lo.u32 {oi}, {oi}, {wo}, {ow};"));
             let result = if let Some(tail) = tail {
-                emit_thread_tail(&mut k, tail, a, oi, *mf, &format!("t{f}_{j}_"))?
+                emit_thread_tail(
+                    &mut k,
+                    tail,
+                    (a, oi, *mf),
+                    &format!("t{f}_{j}_"),
+                    tail_inputs(widths, 2),
+                )?
             } else {
                 a
             };
@@ -5060,23 +5530,30 @@ pub fn convtranspose_f32(
             results.push(result);
         }
         let paired = format!("NP{f}");
-        k.line(format!("@{pair} bra {paired};"));
-        for j in 0..CONVTRANSPOSE_TAPS as usize {
-            let op = element_address(&mut k, out, at[j]);
-            k.line(format!(
-                "@{} st.global.f32 [{op}], {};",
-                valid[j], results[j]
-            ));
+        if out_width == Stored::F32 {
+            k.line(format!("@{pair} bra {paired};"));
         }
-        k.line(format!("bra {skip_filter};"));
-        k.label(&paired)?;
-        for j in [0, 2] {
-            let op = element_address(&mut k, out, at[j]);
-            k.line(format!(
-                "st.global.v2.f32 [{op}], {{{}, {}}};",
+        for j in 0..CONVTRANSPOSE_TAPS as usize {
+            let op = stored_address(&mut k, out, at[j], out_width);
+            emit_store(
+                &mut k,
+                &format!("@{} ", valid[j]),
+                &op.to_string(),
                 results[j],
-                results[j + 1]
-            ));
+                out_width,
+            );
+        }
+        if out_width == Stored::F32 {
+            k.line(format!("bra {skip_filter};"));
+            k.label(&paired)?;
+            for j in [0, 2] {
+                let op = element_address(&mut k, out, at[j]);
+                k.line(format!(
+                    "st.global.v2.f32 [{op}], {{{}, {}}};",
+                    results[j],
+                    results[j + 1]
+                ));
+            }
         }
         k.label(&skip_filter)?;
     }
@@ -5089,19 +5566,21 @@ fn f64r(k: &mut KernelBuilder) -> Reg {
 }
 
 /// Builds `graph_sub_f32` (version 4): [`add_f32`]'s parameters with the rounded difference.
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn sub_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_f32(target, "graph_sub_f32", "sub.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn sub_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_f32(target, "graph_sub_f32", "sub.rn.f32", widths)
 }
 
 /// Builds `graph_div_f32` (version 4): [`add_f32`]'s parameters with the IEEE quotient (`div.rn`).
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn div_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_f32(target, "graph_div_f32", "div.rn.f32")
+/// A builder error, or more widths than activation operands.
+pub fn div_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_f32(target, "graph_div_f32", "div.rn.f32", widths)
 }
 
 /// Builds `graph_unary_f32` kernels of version 4: pointers `x out`, word `total`; `body` writes `y` from `v`.
@@ -5109,59 +5588,89 @@ fn unary_f32(
     target: Target,
     name: &str,
     body: impl Fn(&mut KernelBuilder, Reg, Reg),
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(name, target, &["x", "out"], &["total"])?;
+    let mut k = setup(
+        &stored_name(name, widths, 2)?,
+        target,
+        &["x", "out"],
+        &["total"],
+    )?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let (v, y) = (f32r(&mut k), f32r(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     body(&mut k, v, y);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_sqrt_f32` (version 4): `sqrt.rn`.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn sqrt_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32(target, "graph_sqrt_f32", |k, v, y| {
-        k.line(format!("sqrt.rn.f32 {y}, {v};"));
-    })
+/// A builder error, or more widths than activation operands.
+pub fn sqrt_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32(
+        target,
+        "graph_sqrt_f32",
+        |k, v, y| {
+            k.line(format!("sqrt.rn.f32 {y}, {v};"));
+        },
+        widths,
+    )
 }
 
 /// Builds `graph_square_f32` (version 4): Pow with the admitted exponent 2.0 is `x * x`, rounded.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn square_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32(target, "graph_square_f32", |k, v, y| {
-        k.line(format!("mul.rn.f32 {y}, {v}, {v};"));
-    })
+/// A builder error, or more widths than activation operands.
+pub fn square_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32(
+        target,
+        "graph_square_f32",
+        |k, v, y| {
+            k.line(format!("mul.rn.f32 {y}, {v}, {v};"));
+        },
+        widths,
+    )
 }
 
 /// Builds `graph_reducemean_f32` (version 4): pointers `x out`, words `n` (the last extent) and `total` (rows). A thread
 /// owns a row: the elements added in ascending order from `+0.0`, then one `div.rn` by `n` as f32.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn reducemean_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    reduce_last_f32(target, "graph_reducemean_f32", true)
+/// A builder error, or more widths than activation operands.
+pub fn reducemean_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    reduce_last_f32(target, "graph_reducemean_f32", true, widths)
 }
 
 /// Builds `graph_reducesum_f32` (version 7): [`reducemean_f32`] without its division, the row summed in ascending order from `+0.0`.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn reducesum_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    reduce_last_f32(target, "graph_reducesum_f32", false)
+/// A builder error, or more widths than activation operands.
+pub fn reducesum_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    reduce_last_f32(target, "graph_reducesum_f32", false, widths)
 }
 
-fn reduce_last_f32(target: Target, name: &str, divide: bool) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(name, target, &["x", "out"], &["n", "total"])?;
+fn reduce_last_f32(
+    target: Target,
+    name: &str,
+    divide: bool,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name(name, widths, 2)?,
+        target,
+        &["x", "out"],
+        &["n", "total"],
+    )?;
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
     let (n, total) = (k.ld_param("n")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
@@ -5173,8 +5682,8 @@ fn reduce_last_f32(target: Target, name: &str, divide: bool) -> Result<PtxKernel
     k.label("LR")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra LREND;"));
-    let xp = element_address(&mut k, x, at);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
     k.line(format!("add.u32 {at}, {at}, 1;"));
     k.line(format!("add.u32 {i}, {i}, 1;"));
@@ -5184,8 +5693,8 @@ fn reduce_last_f32(target: Target, name: &str, divide: bool) -> Result<PtxKernel
         k.line(format!("cvt.rn.f32.u32 {divisor}, {n};"));
         k.line(format!("div.rn.f32 {acc}, {acc}, {divisor};"));
     }
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), acc, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -5193,12 +5702,13 @@ fn reduce_last_f32(target: Target, name: &str, divide: bool) -> Result<PtxKernel
 /// Builds `graph_layernorm_f32` (version 7): pointers `x scale bias out`, words `n`, `total` (rows), `epsilon` (f32 bits) and `has_bias`. One thread a
 /// row: `mean = sum / n`, `d = x - mean`, `var = (sum of d * d) / n`, `root = sqrt(var + epsilon)`, `y = ((x - mean) / root) * scale (+ bias)`, each sum
 /// ascending from `+0.0` and every operation `.rn` and separate (never fused), as the oracle's.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn layernorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn layernorm_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_layernorm_f32",
+        &stored_name("graph_layernorm_f32", widths, 2)?,
         target,
         &["x", "scale", "bias", "out"],
         &["n", "total", "epsilon", "has_bias"],
@@ -5246,8 +5756,8 @@ pub fn layernorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra LN1END;"));
     k.line(format!("add.u32 {at}, {row}, {i};"));
-    let xp = element_address(&mut k, x, at);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
     k.line(format!("add.u32 {i}, {i}, 1;"));
     k.line("bra LN1;");
@@ -5260,8 +5770,8 @@ pub fn layernorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra LN2END;"));
     k.line(format!("add.u32 {at}, {row}, {i};"));
-    let xp = element_address(&mut k, x, at);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("sub.rn.f32 {d}, {v}, {mean};"));
     k.line(format!("mul.rn.f32 {d}, {d}, {d};"));
     k.line(format!("add.rn.f32 {squares}, {squares}, {d};"));
@@ -5279,8 +5789,8 @@ pub fn layernorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra LN3END;"));
     k.line(format!("add.u32 {at}, {row}, {i};"));
-    let xp = element_address(&mut k, x, at);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("sub.rn.f32 {d}, {v}, {mean};"));
     k.line(format!("div.rn.f32 {q}, {d}, {root};"));
     let sp = element_address(&mut k, scale, i);
@@ -5289,8 +5799,8 @@ pub fn layernorm_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let bp = element_address(&mut k, bias, i);
     k.line(format!("@{bias_on} ld.global.f32 {b}, [{bp}];"));
     k.line(format!("@{bias_on} add.rn.f32 {y}, {y}, {b};"));
-    let op = element_address(&mut k, out, at);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, at, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line(format!("add.u32 {i}, {i}, 1;"));
     k.line("bra LN3;");
     k.label("LN3END")?;
@@ -5576,6 +6086,7 @@ fn warp_ordered_sum(
     k: &mut KernelBuilder,
     tag: &str,
     (base, n, lane, acc): (Reg, Reg, Reg, Reg),
+    again: Option<(Stored, Reg)>,
 ) -> Result<(), EmitError> {
     let (i, at, idx) = (r32(k), r32(k), r32(k));
     let (p, done, small, tiny, still) = (pred(k), pred(k), pred(k), pred(k), pred(k));
@@ -5586,13 +6097,32 @@ fn warp_ordered_sum(
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra {tag}END;"));
     k.line(format!("add.u32 {at}, {i}, {lane};"));
-    k.line(format!("mad.wide.u32 {a}, {at}, 4, {base};"));
+    let width = again.map_or(Stored::F32, |(width, _)| width);
+    emit_stored_address(k, a, base, at, width);
     k.line(format!("setp.eq.u32 {small}, {i}, {i};"));
     for (b, r) in loaded.iter().enumerate() {
         k.line(format!("add.u32 {idx}, {at}, {};", 32 * b));
         k.line(format!("setp.lt.u32 {p}, {idx}, {n};"));
         k.line(format!("mov.f32 {r}, 0f00000000;"));
-        k.line(format!("@{p} ld.global.f32 {r}, [{a}+{}];", 128 * b));
+        match again {
+            None => {
+                k.line(format!("@{p} ld.global.f32 {r}, [{a}+{}];", 128 * b));
+            }
+            Some((width, m)) => {
+                // the exponential again from its element (a function of the element alone); a position past the row adds `+0.0`
+                emit_load(
+                    k,
+                    &format!("@{p} "),
+                    *r,
+                    &format!("{a}+{}", 32 * b as u32 * width.bytes()),
+                    width,
+                );
+                let d = f32r(k);
+                k.line(format!("sub.rn.f32 {d}, {r}, {m};"));
+                emit_exp_f32(k, d, *r, &format!("{tag}E{b}"))?;
+                k.line(format!("@!{p} mov.f32 {r}, 0f00000000;"));
+            }
+        }
         k.line(format!("setp.lt.f32 {tiny}, {r}, {ORDERED_SUM_TINY};"));
         k.line(format!("and.pred {small}, {small}, {tiny};"));
     }
@@ -5628,14 +6158,21 @@ fn warp_ordered_sum(
 /// (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp` v1 rounded once to f32 by [`emit_exp_f32`]: each `e_i` is a function of its element alone); the
 /// first warp sums them in ascending order from `+0.0` ([`warp_ordered_sum`]); every thread writes `e_i / s` (`div.rn`) over its own elements. Pointers
 /// `x out`, words `n` (the last extent) and `rows`; launch: block 256, grid `rows`, no dynamic shared memory. The host's bits.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]). Where `out` is `binary16` the sum and the quotients take each exponential again from `x` (the same bits) instead of reading it back.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup("graph_softmax_f32", target, &["x", "out"], &["n", "rows"])?;
+/// A builder error, or more widths than activation operands.
+pub fn softmax_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name("graph_softmax_f32", widths, 2)?,
+        target,
+        &["x", "out"],
+        &["n", "rows"],
+    )?;
     // a pair a warp for the maximum, then the maximum and the sum
     k.shared(80, 0);
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
     let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
     let (row, tid, i, idx, oi, warp, lane) = (
         r32(&mut k),
@@ -5674,10 +6211,13 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} ret;"));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u64 {sa}, smem;"));
-    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
-    k.line(format!("add.u64 {orow}, {xrow}, {out};"));
-    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
+    emit_row_bases(
+        &mut k,
+        (xrow, orow),
+        (row, n),
+        (x, out),
+        (x_width, out_width),
+    );
     k.line(format!("setp.ne.u32 {first}, {tid}, 0;"));
     k.line(format!("setp.ge.u32 {outside}, {tid}, 32;"));
     // the maximum: every thread the best of its own elements, ascending (a strictly greater number replaces, the first number is taken)
@@ -5687,8 +6227,8 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("SM")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra SMEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v, &a.to_string(), x_width);
     k.line(format!("setp.eq.f32 {ok}, {v}, {v};"));
     k.line(format!("setp.gt.f32 {greater}, {v}, {m};"));
     k.line(format!("setp.eq.u32 {none}, {idx}, 0xffffffff;"));
@@ -5726,32 +6266,38 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
         pick_combine(&mut k, (m, idx), (om, oi));
     }
     // a first element that is a NaN is the maximum as it is: nothing is greater than it
-    k.line(format!("ld.global.f32 {v}, [{xrow}];"));
+    emit_load(&mut k, "", v, &xrow.to_string(), x_width);
     k.line(format!("setp.neu.f32 {ok}, {v}, {v};"));
     k.line(format!("@{ok} mov.f32 {m}, {v};"));
     k.line(format!("st.shared.f32 [{sa}+64], {m};"));
     k.label("SMAXEND")?;
     k.line("bar.sync 0;");
     k.line(format!("ld.shared.f32 {m}, [{sa}+64];"));
-    // the exponentials, every thread its own elements, into the output
-    k.line(format!("mov.u32 {i}, {tid};"));
-    k.label("SE")?;
-    k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
-    k.line(format!("@{done} bra SEEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
-    k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
-    emit_exp_f32(&mut k, d, e32, "S")?;
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("st.global.f32 [{a}], {e32};"));
-    k.line(format!("add.u32 {i}, {i}, 256;"));
-    k.line("bra SE;");
-    k.label("SEEND")?;
+    // the exponentials, every thread its own elements, into the output (a `binary16` output takes them again where it sums and divides)
+    if out_width == Stored::F32 {
+        k.line(format!("mov.u32 {i}, {tid};"));
+        k.label("SE")?;
+        k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
+        k.line(format!("@{done} bra SEEND;"));
+        emit_stored_address(&mut k, a, xrow, i, x_width);
+        emit_load(&mut k, "", v, &a.to_string(), x_width);
+        k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
+        emit_exp_f32(&mut k, d, e32, "S")?;
+        k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+        k.line(format!("st.global.f32 [{a}], {e32};"));
+        k.line(format!("add.u32 {i}, {i}, 256;"));
+        k.line("bra SE;");
+        k.label("SEEND")?;
+    }
     k.line("bar.sync 0;");
     // the sum, the first warp, ascending from +0.0
     k.line(format!("@{outside} bra SSUMEND;"));
     k.line(format!("mov.f32 {sum}, 0f00000000;"));
-    warp_ordered_sum(&mut k, "SS", (orow, n, tid, sum))?;
+    if out_width == Stored::F32 {
+        warp_ordered_sum(&mut k, "SS", (orow, n, tid, sum), None)?;
+    } else {
+        warp_ordered_sum(&mut k, "SS", (xrow, n, tid, sum), Some((x_width, m)))?;
+    }
     k.line(format!("@{first} bra SSUMEND;"));
     k.line(format!("st.shared.f32 [{sa}+68], {sum};"));
     k.label("SSUMEND")?;
@@ -5762,10 +6308,19 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("SQ")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra SQEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
-    k.line(format!("ld.global.f32 {e32}, [{a}];"));
+    if out_width == Stored::F32 {
+        k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+        k.line(format!("ld.global.f32 {e32}, [{a}];"));
+    } else {
+        // the exponential again from its element: the same bits as the sum's
+        emit_stored_address(&mut k, a, xrow, i, x_width);
+        emit_load(&mut k, "", v, &a.to_string(), x_width);
+        k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
+        emit_exp_f32(&mut k, d, e32, "Q")?;
+        emit_stored_address(&mut k, a, orow, i, out_width);
+    }
     k.line(format!("div.rn.f32 {e32}, {e32}, {sum};"));
-    k.line(format!("st.global.f32 [{a}], {e32};"));
+    emit_store(&mut k, "", &a.to_string(), e32, out_width);
     k.line(format!("add.u32 {i}, {i}, 256;"));
     k.line("bra SQ;");
     k.label("SQEND")?;
@@ -5798,8 +6353,19 @@ fn pick_combine(k: &mut KernelBuilder, (m, idx): (Reg, Reg), (om, oi): (Reg, Reg
 /// taken whatever it is), the lanes of a warp combine by shuffle, the warps by the first thread; max and lowest-index-among-equal are exact in any
 /// order, so the bits are the rule's. The result is the row's index as an `int64` (`index`) or its value as an `f32`. Pointers `x out`, words `n` (the last
 /// extent) and `rows`; launch: block 256, grid `rows`, no dynamic shared memory.
-fn pick_rows_f32(target: Target, name: &str, index: bool) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(name, target, &["x", "out"], &["n", "rows"])?;
+fn pick_rows_f32(
+    target: Target,
+    name: &str,
+    index: bool,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        &stored_name(name, widths, if index { 1 } else { 2 })?,
+        target,
+        &["x", "out"],
+        &["n", "rows"],
+    )?;
+    let x_width = width_of(widths, 0);
     k.shared(64, 0);
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
     let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
@@ -5833,7 +6399,10 @@ fn pick_rows_f32(target: Target, name: &str, index: bool) -> Result<PtxKernel, E
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u64 {sa}, smem;"));
     k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
+    k.line(format!(
+        "shl.b64 {xrow}, {xrow}, {};",
+        x_width.bytes().trailing_zeros()
+    ));
     k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
     k.line(format!("mov.f32 {m}, 0fff800000;"));
     k.line(format!("mov.u32 {idx}, 0xffffffff;"));
@@ -5841,8 +6410,8 @@ fn pick_rows_f32(target: Target, name: &str, index: bool) -> Result<PtxKernel, E
     k.label("PL")?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra PLEND;"));
-    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
-    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_stored_address(&mut k, a, xrow, i, x_width);
+    emit_load(&mut k, "", v, &a.to_string(), x_width);
     k.line(format!("setp.eq.f32 {ok}, {v}, {v};"));
     k.line(format!("setp.gt.f32 {greater}, {v}, {m};"));
     k.line(format!("setp.eq.u32 {none}, {idx}, 0xffffffff;"));
@@ -5885,27 +6454,29 @@ fn pick_rows_f32(target: Target, name: &str, index: bool) -> Result<PtxKernel, E
         k.line(format!("mad.wide.u32 {a}, {row}, 8, {out};"));
         k.line(format!("st.global.u64 [{a}], {wide};"));
     } else {
-        k.line(format!("mad.wide.u32 {a}, {row}, 4, {out};"));
-        k.line(format!("st.global.f32 [{a}], {m};"));
+        emit_stored_address(&mut k, a, out, row, width_of(widths, 1));
+        emit_store(&mut k, "", &a.to_string(), m, width_of(widths, 1));
     }
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_argmax_f32`: see [`pick_rows_f32`].
+/// `widths` is the stored width of `x` ([`Stored`]); the index is an `int64`.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn argmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    pick_rows_f32(target, "graph_argmax_f32", true)
+/// A builder error, or more widths than activation operands.
+pub fn argmax_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    pick_rows_f32(target, "graph_argmax_f32", true, widths)
 }
 
 /// Builds `graph_reducemax_f32`: see [`pick_rows_f32`].
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn reducemax_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    pick_rows_f32(target, "graph_reducemax_f32", false)
+/// A builder error, or more widths than activation operands.
+pub fn reducemax_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    pick_rows_f32(target, "graph_reducemax_f32", false, widths)
 }
 
 /// Steps of the sum `graph_matmul_f32` loads together before it adds them in order.
@@ -5914,12 +6485,13 @@ const MATMUL_UNROLL: u32 = 32;
 /// Builds `graph_matmul_f32` (version 4): pointers `a b out`, words `m`, `n`, `k`, `batch0` (the output's last batch extent),
 /// the element strides of the batch axes `a1 a0 b1 b0` (zero for a broadcast axis) and `total`. A thread owns an output:
 /// `sum_k a * b` as `acc + f32(a * b)` from `+0.0`, `k` ascending.
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn matmul_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn matmul_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_matmul_f32",
+        &stored_name("graph_matmul_f32", widths, 3)?,
         target,
         &["a", "b", "out"],
         &["m", "n", "k", "batch0", "a1", "a0", "b1", "b0", "total"],
@@ -5976,14 +6548,25 @@ pub fn matmul_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.lt.u32 {more8}, {rest}, {u};"));
     k.line(format!("@{more8} bra LK;"));
     let (ap8, bp8) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-    k.line(format!("mad.wide.u32 {ap8}, {aidx}, 4, {a};"));
-    k.line(format!("mad.wide.u32 {bp8}, {bidx}, 4, {b};"));
+    let (a_width, b_width, out_width) = (
+        width_of(widths, 0),
+        width_of(widths, 1),
+        width_of(widths, 2),
+    );
+    emit_stored_address(&mut k, ap8, a, aidx, a_width);
+    emit_stored_address(&mut k, bp8, b, bidx, b_width);
     let (nb, nb_bytes) = (r32(&mut k), k.reg(RegClass::B64));
-    k.line(format!("mul.lo.u32 {nb}, {n}, 4;"));
+    k.line(format!("mul.lo.u32 {nb}, {n}, {};", b_width.bytes()));
     k.line(format!("cvt.u64.u32 {nb_bytes}, {nb};"));
     for step in 0..u as usize {
-        k.line(format!("ld.global.f32 {}, [{ap8}+{}];", a8[step], 4 * step));
-        k.line(format!("ld.global.f32 {}, [{bp8}];", b8[step]));
+        emit_load(
+            &mut k,
+            "",
+            a8[step],
+            &format!("{ap8}+{}", a_width.bytes() as usize * step),
+            a_width,
+        );
+        emit_load(&mut k, "", b8[step], &bp8.to_string(), b_width);
         if step + 1 < u as usize {
             k.line(format!("add.u64 {bp8}, {bp8}, {nb_bytes};"));
         }
@@ -6002,10 +6585,10 @@ pub fn matmul_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("LK")?;
     k.line(format!("setp.ge.u32 {done}, {c}, {kk};"));
     k.line(format!("@{done} bra LKEND;"));
-    let ap = element_address(&mut k, a, aidx);
-    k.line(format!("ld.global.f32 {av}, [{ap}];"));
-    let bp = element_address(&mut k, b, bidx);
-    k.line(format!("ld.global.f32 {bv}, [{bp}];"));
+    let ap = stored_address(&mut k, a, aidx, a_width);
+    emit_load(&mut k, "", av, &ap.to_string(), a_width);
+    let bp = stored_address(&mut k, b, bidx, b_width);
+    emit_load(&mut k, "", bv, &bp.to_string(), b_width);
     k.line(format!("mul.rn.f32 {av}, {av}, {bv};"));
     k.line(format!("add.rn.f32 {acc}, {acc}, {av};"));
     k.line(format!("add.u32 {aidx}, {aidx}, 1;"));
@@ -6013,20 +6596,21 @@ pub fn matmul_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {c}, {c}, 1;"));
     k.line("bra LK;");
     k.label("LKEND")?;
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    let op = stored_address(&mut k, out, idx, out_width);
+    emit_store(&mut k, "", &op.to_string(), acc, out_width);
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_averagepool_f32` (version 4, no padding): pointers `x out`, words `h w ho wo kh kw sh sw total`. A thread owns an
 /// output: the window summed in row-major order from `+0.0`, then `div.rn` by `kh * kw` as f32.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn averagepool_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn averagepool_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_averagepool_f32",
+        &stored_name("graph_averagepool_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["h", "w", "ho", "wo", "kh", "kw", "sh", "sw", "total"],
@@ -6076,8 +6660,8 @@ pub fn averagepool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.ge.u32 {done}, {j}, {kw};"));
     k.line(format!("@{done} bra LJEND;"));
     k.line(format!("add.u32 {at}, {row}, {j};"));
-    let xp = element_address(&mut k, x, at);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, at, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
     k.line(format!("add.u32 {j}, {j}, 1;"));
     k.line("bra LJ;");
@@ -6088,8 +6672,8 @@ pub fn averagepool_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mul.lo.u32 {at}, {kh}, {kw};"));
     k.line(format!("cvt.rn.f32.u32 {divisor}, {at};"));
     k.line(format!("div.rn.f32 {acc}, {acc}, {divisor};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), acc, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -6099,12 +6683,13 @@ pub fn averagepool_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// for the output), `offset` (the elements before the operand in an output row: the extents of the earlier operands
 /// on the axis times the extents after it) and `total` (the operand's elements). Element `i` goes to
 /// `out[(i / inner) * row + offset + i % inner]`. Launch [`launch_config`] over `total`, once an operand.
+/// `widths` are the stored widths of `src` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn concat_copy_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn concat_copy_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_concat_copy_f32",
+        &stored_name("graph_concat_copy_f32", widths, 2)?,
         target,
         &["src", "out"],
         &["inner", "row", "offset", "total"],
@@ -6122,10 +6707,10 @@ pub fn concat_copy_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("rem.u32 {r}, {idx}, {inner};"));
     k.line(format!("mad.lo.u32 {at}, {o}, {row}, {offset};"));
     k.line(format!("add.u32 {at}, {at}, {r};"));
-    let sp = element_address(&mut k, src, idx);
-    k.line(format!("ld.global.f32 {v}, [{sp}];"));
-    let op = element_address(&mut k, out, at);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let sp = stored_address(&mut k, src, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &sp.to_string(), width_of(widths, 0));
+    let op = stored_address(&mut k, out, at, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -6249,60 +6834,80 @@ fn unary_f64(
     target: Target,
     name: &str,
     body: impl Fn(&mut KernelBuilder, Reg, Reg) -> Result<(), EmitError>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(name, target, &["x", "out"], &["total"])?;
+    let mut k = setup(
+        &stored_name(name, widths, 2)?,
+        target,
+        &["x", "out"],
+        &["total"],
+    )?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let (v, y32) = (f32r(&mut k), f32r(&mut k));
     let (x64, y64) = (f64r(&mut k), f64r(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("cvt.f64.f32 {x64}, {v};"));
     body(&mut k, x64, y64)?;
     k.line(format!("cvt.rn.f32.f64 {y32}, {y64};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y32};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y32, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_exp_f32` (version 6): `tenta-exp` v1, rounded once.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn exp_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32_labelled(target, "graph_exp_f32", |k, v, y| {
-        emit_exp_f32(k, v, y, "A")
-    })
+/// A builder error, or more widths than activation operands.
+pub fn exp_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(
+        target,
+        "graph_exp_f32",
+        |k, v, y| emit_exp_f32(k, v, y, "A"),
+        widths,
+    )
 }
 
 /// Builds `graph_exp_binary32_f32`, [`exp_f32`] with the binary32 road whatever the row of [`binary32_exp_road`] for `target` says: the kernel the
 /// card test holds to the definition on an architecture before its row is turned on. No graph runs it.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn exp_binary32_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32_labelled(target, "graph_exp_binary32_f32", |k, v, y| {
-        emit_exp_f32_probed(k, v, y, "B", true, None)
-    })
+/// A builder error, or more widths than activation operands.
+pub fn exp_binary32_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(
+        target,
+        "graph_exp_binary32_f32",
+        |k, v, y| emit_exp_f32_probed(k, v, y, "B", true, None),
+        widths,
+    )
 }
 
 /// Builds `graph_exp_road_f32`, the instrument of [`emit_exp_f32`]'s card test: pointers `x out`, word `total`; `out[i]` is `1.0` where
 /// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers, the road taken whatever the row of [`binary32_exp_road`] for `target`
 /// says. No graph runs it.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn exp_road_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32_labelled(target, "graph_exp_road_f32", |k, v, y| {
-        let (taken, slow, scratch) = (r32(k), pred(k), f32r(k));
-        k.line(format!("mov.u32 {taken}, 0;"));
-        emit_exp_f32_probed(k, v, scratch, "R", true, Some(taken))?;
-        k.line(format!("setp.ne.u32 {slow}, {taken}, 0;"));
-        k.line(format!("mov.f32 {y}, 0f00000000;"));
-        k.line(format!("@{slow} mov.f32 {y}, 0f3F800000;"));
-        Ok(())
-    })
+/// A builder error, or more widths than activation operands.
+pub fn exp_road_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(
+        target,
+        "graph_exp_road_f32",
+        |k, v, y| {
+            let (taken, slow, scratch) = (r32(k), pred(k), f32r(k));
+            k.line(format!("mov.u32 {taken}, 0;"));
+            emit_exp_f32_probed(k, v, scratch, "R", true, Some(taken))?;
+            k.line(format!("setp.ne.u32 {slow}, {taken}, 0;"));
+            k.line(format!("mov.f32 {y}, 0f00000000;"));
+            k.line(format!("@{slow} mov.f32 {y}, 0f3F800000;"));
+            Ok(())
+        },
+        widths,
+    )
 }
 
 /// [`unary_f32`] for a body that places labels (and so can fail to build): pointers `x out`, word `total`; `body` writes `y` from `v`.
@@ -6310,16 +6915,22 @@ fn unary_f32_labelled(
     target: Target,
     name: &str,
     body: impl Fn(&mut KernelBuilder, Reg, Reg) -> Result<(), EmitError>,
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(name, target, &["x", "out"], &["total"])?;
+    let mut k = setup(
+        &stored_name(name, widths, 2)?,
+        target,
+        &["x", "out"],
+        &["total"],
+    )?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
     let (v, y) = (f32r(&mut k), f32r(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     body(&mut k, v, y)?;
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
@@ -6344,11 +6955,17 @@ fn emit_horner_f32(k: &mut KernelBuilder, acc: Reg, t: Reg, coefficients: &[u32]
 
 /// Builds `graph_erf_f32` (version 6, `tenta-erf` v2): binary32 throughout, the steps of `tenta_numerics::tenta_erf_f32`. NaN returns its input; `a = |x|`;
 /// `a >= 3.92` gives 1; `a < 1` gives `a * horner(near, 2 a a - 1)`; otherwise `min(horner(far, a * scale - shift), 1)`; the sign of `x` is put back.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn erf_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32_labelled(target, "graph_erf_f32", |k, v, y| emit_erf_f32(k, v, y, ""))
+/// A builder error, or more widths than activation operands.
+pub fn erf_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(
+        target,
+        "graph_erf_f32",
+        |k, v, y| emit_erf_f32(k, v, y, ""),
+        widths,
+    )
 }
 
 /// The steps of [`erf_f32`] from register `v` to register `y`; `tag` makes the labels unique when a kernel holds several (a fused chain).
@@ -6393,46 +7010,52 @@ fn emit_erf_f32(k: &mut KernelBuilder, v: Reg, y: Reg, tag: &str) -> Result<(), 
 }
 
 /// Builds `graph_tanh_f32` (version 6): `tenta-tanh` v1.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn tanh_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f64(target, "graph_tanh_f32", |k, x, y| {
-        let (a, q, p, e, d) = (f64r(k), f64r(k), f64r(k), f64r(k), f64r(k));
-        let (nan, big, small, neg) = (pred(k), pred(k), pred(k), pred(k));
-        k.line(format!("mov.f64 {y}, {x};"));
-        k.line(format!("testp.notanumber.f64 {nan}, {x};"));
-        k.line(format!("@{nan} bra TANHDONE;"));
-        k.line(format!("abs.f64 {a}, {x};"));
-        k.line(format!("setp.lt.f64 {neg}, {x}, 0d0000000000000000;"));
-        k.line(format!(
-            "setp.ge.f64 {big}, {a}, {};",
-            d64(tenta_numerics::TANH_SATURATION)
-        ));
-        k.line(format!("mov.f64 {y}, 0d3FF0000000000000;"));
-        k.line(format!("@{big} bra TANHSIGN;"));
-        k.line(format!(
-            "setp.lt.f64 {small}, {a}, {};",
-            d64(tenta_numerics::TANH_SERIES_BOUND)
-        ));
-        k.line(format!("@!{small} bra TANHEXP;"));
-        // the odd series: y = x * P(x * x)
-        k.line(format!("mul.rn.f64 {q}, {x}, {x};"));
-        emit_horner(k, p, q, &tenta_numerics::TENTA_TANH_COEFFICIENTS);
-        k.line(format!("mul.rn.f64 {y}, {x}, {p};"));
-        k.line("bra TANHDONE;");
-        k.label("TANHEXP")?;
-        // y = 1 - 2 / (exp(2 a) + 1)
-        k.line(format!("mul.rn.f64 {q}, 0d4000000000000000, {a};"));
-        emit_tenta_exp(k, q, e, "T")?;
-        k.line(format!("add.rn.f64 {d}, {e}, 0d3FF0000000000000;"));
-        k.line(format!("div.rn.f64 {p}, 0d4000000000000000, {d};"));
-        k.line(format!("sub.rn.f64 {y}, 0d3FF0000000000000, {p};"));
-        k.label("TANHSIGN")?;
-        k.line(format!("@{neg} neg.f64 {y}, {y};"));
-        k.label("TANHDONE")?;
-        Ok(())
-    })
+/// A builder error, or more widths than activation operands.
+pub fn tanh_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f64(
+        target,
+        "graph_tanh_f32",
+        |k, x, y| {
+            let (a, q, p, e, d) = (f64r(k), f64r(k), f64r(k), f64r(k), f64r(k));
+            let (nan, big, small, neg) = (pred(k), pred(k), pred(k), pred(k));
+            k.line(format!("mov.f64 {y}, {x};"));
+            k.line(format!("testp.notanumber.f64 {nan}, {x};"));
+            k.line(format!("@{nan} bra TANHDONE;"));
+            k.line(format!("abs.f64 {a}, {x};"));
+            k.line(format!("setp.lt.f64 {neg}, {x}, 0d0000000000000000;"));
+            k.line(format!(
+                "setp.ge.f64 {big}, {a}, {};",
+                d64(tenta_numerics::TANH_SATURATION)
+            ));
+            k.line(format!("mov.f64 {y}, 0d3FF0000000000000;"));
+            k.line(format!("@{big} bra TANHSIGN;"));
+            k.line(format!(
+                "setp.lt.f64 {small}, {a}, {};",
+                d64(tenta_numerics::TANH_SERIES_BOUND)
+            ));
+            k.line(format!("@!{small} bra TANHEXP;"));
+            // the odd series: y = x * P(x * x)
+            k.line(format!("mul.rn.f64 {q}, {x}, {x};"));
+            emit_horner(k, p, q, &tenta_numerics::TENTA_TANH_COEFFICIENTS);
+            k.line(format!("mul.rn.f64 {y}, {x}, {p};"));
+            k.line("bra TANHDONE;");
+            k.label("TANHEXP")?;
+            // y = 1 - 2 / (exp(2 a) + 1)
+            k.line(format!("mul.rn.f64 {q}, 0d4000000000000000, {a};"));
+            emit_tenta_exp(k, q, e, "T")?;
+            k.line(format!("add.rn.f64 {d}, {e}, 0d3FF0000000000000;"));
+            k.line(format!("div.rn.f64 {p}, 0d4000000000000000, {d};"));
+            k.line(format!("sub.rn.f64 {y}, 0d3FF0000000000000, {p};"));
+            k.label("TANHSIGN")?;
+            k.line(format!("@{neg} neg.f64 {y}, {y};"));
+            k.label("TANHDONE")?;
+            Ok(())
+        },
+        widths,
+    )
 }
 
 /// Emits the shared reduction of `tenta-sin` and `tenta-cos`: `quadrant = floor(x * 2/pi + 0.5)` (an `s64`) and the reduced argument
@@ -6464,179 +7087,205 @@ fn emit_trig_reduction(k: &mut KernelBuilder, x: Reg, quadrant: Reg, r: Reg) {
 }
 
 /// Builds `graph_sin_f32` / `graph_cos_f32` (version 6): `tenta-sin` v1 and `tenta-cos` v1. NaN, infinities and `|x| >= 2^40` give NaN.
-fn trig_f32(target: Target, name: &str, cosine: bool) -> Result<PtxKernel, EmitError> {
-    unary_f64(target, name, |k, x, y| {
-        let (r, q, s, c, a) = (f64r(k), f64r(k), f64r(k), f64r(k), f64r(k));
-        let (quadrant, low) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
-        let (bad, inf, zero, q0, q1, q2) = (pred(k), pred(k), pred(k), pred(k), pred(k), pred(k));
-        let (ns, nc) = (f64r(k), f64r(k));
-        k.line(format!("mov.f64 {y}, 0dFFF8000000000000;"));
-        k.line(format!("mov.b64 {low}, 0x7FF8000000000000;"));
-        k.line(format!("mov.b64 {y}, {low};"));
-        k.line(format!("testp.notanumber.f64 {bad}, {x};"));
-        k.line(format!("testp.infinite.f64 {inf}, {x};"));
-        k.line(format!("or.pred {bad}, {bad}, {inf};"));
-        k.line(format!("abs.f64 {a}, {x};"));
-        k.line(format!(
-            "setp.ge.f64 {inf}, {a}, {};",
-            d64(tenta_numerics::TRIG_LIMIT)
-        ));
-        k.line(format!("or.pred {bad}, {bad}, {inf};"));
-        k.line(format!("@{bad} bra TRIGDONE;"));
-        if !cosine {
-            k.line(format!("mov.f64 {y}, {x};"));
-            k.line(format!("setp.eq.f64 {zero}, {x}, 0d0000000000000000;"));
-            k.line(format!("@{zero} bra TRIGDONE;"));
-        }
-        emit_trig_reduction(k, x, quadrant, r);
-        k.line(format!("mul.rn.f64 {q}, {r}, {r};"));
-        // sin(r) = r * P(r * r)
-        emit_horner(k, s, q, &tenta_numerics::TENTA_SIN_COEFFICIENTS);
-        k.line(format!("mul.rn.f64 {s}, {r}, {s};"));
-        // cos(r) = P(r * r)
-        emit_horner(k, c, q, &tenta_numerics::TENTA_COS_COEFFICIENTS);
-        k.line(format!("neg.f64 {ns}, {s};"));
-        k.line(format!("neg.f64 {nc}, {c};"));
-        k.line(format!("and.b64 {low}, {quadrant}, 3;"));
-        k.line(format!("setp.eq.s64 {q0}, {low}, 0;"));
-        k.line(format!("setp.eq.s64 {q1}, {low}, 1;"));
-        k.line(format!("setp.eq.s64 {q2}, {low}, 2;"));
-        // sin: 0 s, 1 c, 2 -s, 3 -c; cos: 0 c, 1 -s, 2 -c, 3 s
-        let (v0, v1, v2, v3) = if cosine {
-            (c, ns, nc, s)
-        } else {
-            (s, c, ns, nc)
-        };
-        k.line(format!("mov.f64 {y}, {v3};"));
-        k.line(format!("@{q2} mov.f64 {y}, {v2};"));
-        k.line(format!("@{q1} mov.f64 {y}, {v1};"));
-        k.line(format!("@{q0} mov.f64 {y}, {v0};"));
-        k.label("TRIGDONE")?;
-        Ok(())
-    })
+fn trig_f32(
+    target: Target,
+    name: &str,
+    cosine: bool,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    unary_f64(
+        target,
+        name,
+        |k, x, y| {
+            let (r, q, s, c, a) = (f64r(k), f64r(k), f64r(k), f64r(k), f64r(k));
+            let (quadrant, low) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+            let (bad, inf, zero, q0, q1, q2) =
+                (pred(k), pred(k), pred(k), pred(k), pred(k), pred(k));
+            let (ns, nc) = (f64r(k), f64r(k));
+            k.line(format!("mov.f64 {y}, 0dFFF8000000000000;"));
+            k.line(format!("mov.b64 {low}, 0x7FF8000000000000;"));
+            k.line(format!("mov.b64 {y}, {low};"));
+            k.line(format!("testp.notanumber.f64 {bad}, {x};"));
+            k.line(format!("testp.infinite.f64 {inf}, {x};"));
+            k.line(format!("or.pred {bad}, {bad}, {inf};"));
+            k.line(format!("abs.f64 {a}, {x};"));
+            k.line(format!(
+                "setp.ge.f64 {inf}, {a}, {};",
+                d64(tenta_numerics::TRIG_LIMIT)
+            ));
+            k.line(format!("or.pred {bad}, {bad}, {inf};"));
+            k.line(format!("@{bad} bra TRIGDONE;"));
+            if !cosine {
+                k.line(format!("mov.f64 {y}, {x};"));
+                k.line(format!("setp.eq.f64 {zero}, {x}, 0d0000000000000000;"));
+                k.line(format!("@{zero} bra TRIGDONE;"));
+            }
+            emit_trig_reduction(k, x, quadrant, r);
+            k.line(format!("mul.rn.f64 {q}, {r}, {r};"));
+            // sin(r) = r * P(r * r)
+            emit_horner(k, s, q, &tenta_numerics::TENTA_SIN_COEFFICIENTS);
+            k.line(format!("mul.rn.f64 {s}, {r}, {s};"));
+            // cos(r) = P(r * r)
+            emit_horner(k, c, q, &tenta_numerics::TENTA_COS_COEFFICIENTS);
+            k.line(format!("neg.f64 {ns}, {s};"));
+            k.line(format!("neg.f64 {nc}, {c};"));
+            k.line(format!("and.b64 {low}, {quadrant}, 3;"));
+            k.line(format!("setp.eq.s64 {q0}, {low}, 0;"));
+            k.line(format!("setp.eq.s64 {q1}, {low}, 1;"));
+            k.line(format!("setp.eq.s64 {q2}, {low}, 2;"));
+            // sin: 0 s, 1 c, 2 -s, 3 -c; cos: 0 c, 1 -s, 2 -c, 3 s
+            let (v0, v1, v2, v3) = if cosine {
+                (c, ns, nc, s)
+            } else {
+                (s, c, ns, nc)
+            };
+            k.line(format!("mov.f64 {y}, {v3};"));
+            k.line(format!("@{q2} mov.f64 {y}, {v2};"));
+            k.line(format!("@{q1} mov.f64 {y}, {v1};"));
+            k.line(format!("@{q0} mov.f64 {y}, {v0};"));
+            k.label("TRIGDONE")?;
+            Ok(())
+        },
+        widths,
+    )
 }
 
 /// Builds `graph_sin_f32` (version 6).
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn sin_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    trig_f32(target, "graph_sin_f32", false)
+/// A builder error, or more widths than activation operands.
+pub fn sin_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    trig_f32(target, "graph_sin_f32", false, widths)
 }
 
 /// Builds `graph_cos_f32` (version 6).
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn cos_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    trig_f32(target, "graph_cos_f32", true)
+/// A builder error, or more widths than activation operands.
+pub fn cos_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    trig_f32(target, "graph_cos_f32", true, widths)
 }
 
 /// Builds `graph_softplus_f32` (version 6): `tenta-softplus` v1.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn softplus_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f64(target, "graph_softplus_f32", |k, x, y| {
-        let (e, p, u, m, s, qq, lnm, ef, t) = (
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-            f64r(k),
-        );
-        let (bits, exponent, tmp) = (
-            k.reg(RegClass::B64),
-            k.reg(RegClass::B64),
-            k.reg(RegClass::B64),
-        );
-        let (nan, linear, tiny, series, high) = (pred(k), pred(k), pred(k), pred(k), pred(k));
-        k.line(format!("mov.f64 {y}, {x};"));
-        k.line(format!("testp.notanumber.f64 {nan}, {x};"));
-        k.line(format!("@{nan} bra SPDONE;"));
-        k.line(format!(
-            "setp.ge.f64 {linear}, {x}, {};",
-            d64(tenta_numerics::SOFTPLUS_LINEAR)
-        ));
-        k.line(format!("@{linear} bra SPDONE;"));
-        emit_tenta_exp(k, x, e, "S")?;
-        k.line(format!("mov.f64 {y}, {e};"));
-        k.line(format!(
-            "setp.le.f64 {tiny}, {x}, {};",
-            d64(tenta_numerics::SOFTPLUS_TINY)
-        ));
-        k.line(format!("@{tiny} bra SPDONE;"));
-        k.line(format!(
-            "setp.lt.f64 {series}, {e}, {};",
-            d64(tenta_numerics::LN1P_SERIES_BOUND)
-        ));
-        k.line(format!("@!{series} bra SPLN;"));
-        emit_horner(k, p, e, &tenta_numerics::TENTA_LN1P_COEFFICIENTS);
-        k.line(format!("mul.rn.f64 {y}, {e}, {p};"));
-        k.line("bra SPDONE;");
-        k.label("SPLN")?;
-        // u = 1 + y; u = m * 2^exponent with m in [sqrt(2)/2, sqrt(2))
-        k.line(format!("add.rn.f64 {u}, {e}, 0d3FF0000000000000;"));
-        k.line(format!("mov.b64 {bits}, {u};"));
-        k.line(format!("shr.u64 {exponent}, {bits}, 52;"));
-        k.line(format!("and.b64 {exponent}, {exponent}, 0x7FF;"));
-        k.line(format!("sub.s64 {exponent}, {exponent}, 1023;"));
-        k.line(format!("and.b64 {tmp}, {bits}, 0x000FFFFFFFFFFFFF;"));
-        k.line(format!("or.b64 {tmp}, {tmp}, 0x3FF0000000000000;"));
-        k.line(format!("mov.b64 {m}, {tmp};"));
-        k.line(format!(
-            "setp.gt.f64 {high}, {m}, {};",
-            d64(tenta_numerics::SQRT_2)
-        ));
-        k.line(format!("@{high} mul.rn.f64 {m}, {m}, 0d3FE0000000000000;"));
-        k.line(format!("@{high} add.s64 {exponent}, {exponent}, 1;"));
-        // s = (m - 1) / (m + 1); ln m = (2 s) * P(s * s)
-        k.line(format!("sub.rn.f64 {t}, {m}, 0d3FF0000000000000;"));
-        k.line(format!("add.rn.f64 {u}, {m}, 0d3FF0000000000000;"));
-        k.line(format!("div.rn.f64 {s}, {t}, {u};"));
-        k.line(format!("mul.rn.f64 {qq}, {s}, {s};"));
-        emit_horner(k, p, qq, &tenta_numerics::TENTA_LN_COEFFICIENTS);
-        k.line(format!("mul.rn.f64 {t}, 0d4000000000000000, {s};"));
-        k.line(format!("mul.rn.f64 {lnm}, {t}, {p};"));
-        // e * LN2_HI + (e * LN2_LO + ln m)
-        k.line(format!("cvt.rn.f64.s64 {ef}, {exponent};"));
-        k.line(format!(
-            "mul.rn.f64 {t}, {ef}, {};",
-            d64(tenta_numerics::LN2_HI_PART)
-        ));
-        k.line(format!(
-            "mul.rn.f64 {u}, {ef}, {};",
-            d64(tenta_numerics::LN2_LO_PART)
-        ));
-        k.line(format!("add.rn.f64 {u}, {u}, {lnm};"));
-        k.line(format!("add.rn.f64 {y}, {t}, {u};"));
-        k.label("SPDONE")?;
-        Ok(())
-    })
+/// A builder error, or more widths than activation operands.
+pub fn softplus_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f64(
+        target,
+        "graph_softplus_f32",
+        |k, x, y| {
+            let (e, p, u, m, s, qq, lnm, ef, t) = (
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+                f64r(k),
+            );
+            let (bits, exponent, tmp) = (
+                k.reg(RegClass::B64),
+                k.reg(RegClass::B64),
+                k.reg(RegClass::B64),
+            );
+            let (nan, linear, tiny, series, high) = (pred(k), pred(k), pred(k), pred(k), pred(k));
+            k.line(format!("mov.f64 {y}, {x};"));
+            k.line(format!("testp.notanumber.f64 {nan}, {x};"));
+            k.line(format!("@{nan} bra SPDONE;"));
+            k.line(format!(
+                "setp.ge.f64 {linear}, {x}, {};",
+                d64(tenta_numerics::SOFTPLUS_LINEAR)
+            ));
+            k.line(format!("@{linear} bra SPDONE;"));
+            emit_tenta_exp(k, x, e, "S")?;
+            k.line(format!("mov.f64 {y}, {e};"));
+            k.line(format!(
+                "setp.le.f64 {tiny}, {x}, {};",
+                d64(tenta_numerics::SOFTPLUS_TINY)
+            ));
+            k.line(format!("@{tiny} bra SPDONE;"));
+            k.line(format!(
+                "setp.lt.f64 {series}, {e}, {};",
+                d64(tenta_numerics::LN1P_SERIES_BOUND)
+            ));
+            k.line(format!("@!{series} bra SPLN;"));
+            emit_horner(k, p, e, &tenta_numerics::TENTA_LN1P_COEFFICIENTS);
+            k.line(format!("mul.rn.f64 {y}, {e}, {p};"));
+            k.line("bra SPDONE;");
+            k.label("SPLN")?;
+            // u = 1 + y; u = m * 2^exponent with m in [sqrt(2)/2, sqrt(2))
+            k.line(format!("add.rn.f64 {u}, {e}, 0d3FF0000000000000;"));
+            k.line(format!("mov.b64 {bits}, {u};"));
+            k.line(format!("shr.u64 {exponent}, {bits}, 52;"));
+            k.line(format!("and.b64 {exponent}, {exponent}, 0x7FF;"));
+            k.line(format!("sub.s64 {exponent}, {exponent}, 1023;"));
+            k.line(format!("and.b64 {tmp}, {bits}, 0x000FFFFFFFFFFFFF;"));
+            k.line(format!("or.b64 {tmp}, {tmp}, 0x3FF0000000000000;"));
+            k.line(format!("mov.b64 {m}, {tmp};"));
+            k.line(format!(
+                "setp.gt.f64 {high}, {m}, {};",
+                d64(tenta_numerics::SQRT_2)
+            ));
+            k.line(format!("@{high} mul.rn.f64 {m}, {m}, 0d3FE0000000000000;"));
+            k.line(format!("@{high} add.s64 {exponent}, {exponent}, 1;"));
+            // s = (m - 1) / (m + 1); ln m = (2 s) * P(s * s)
+            k.line(format!("sub.rn.f64 {t}, {m}, 0d3FF0000000000000;"));
+            k.line(format!("add.rn.f64 {u}, {m}, 0d3FF0000000000000;"));
+            k.line(format!("div.rn.f64 {s}, {t}, {u};"));
+            k.line(format!("mul.rn.f64 {qq}, {s}, {s};"));
+            emit_horner(k, p, qq, &tenta_numerics::TENTA_LN_COEFFICIENTS);
+            k.line(format!("mul.rn.f64 {t}, 0d4000000000000000, {s};"));
+            k.line(format!("mul.rn.f64 {lnm}, {t}, {p};"));
+            // e * LN2_HI + (e * LN2_LO + ln m)
+            k.line(format!("cvt.rn.f64.s64 {ef}, {exponent};"));
+            k.line(format!(
+                "mul.rn.f64 {t}, {ef}, {};",
+                d64(tenta_numerics::LN2_HI_PART)
+            ));
+            k.line(format!(
+                "mul.rn.f64 {u}, {ef}, {};",
+                d64(tenta_numerics::LN2_LO_PART)
+            ));
+            k.line(format!("add.rn.f64 {u}, {u}, {lnm};"));
+            k.line(format!("add.rn.f64 {y}, {t}, {u};"));
+            k.label("SPDONE")?;
+            Ok(())
+        },
+        widths,
+    )
 }
 
 /// Builds `graph_reciprocal_f32` (version 6): `div.rn.f32 1, x`.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn reciprocal_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f32(target, "graph_reciprocal_f32", |k, v, y| {
-        k.line(format!("div.rn.f32 {y}, 0f3F800000, {v};"));
-    })
+/// A builder error, or more widths than activation operands.
+pub fn reciprocal_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    unary_f32(
+        target,
+        "graph_reciprocal_f32",
+        |k, v, y| {
+            k.line(format!("div.rn.f32 {y}, 0f3F800000, {v};"));
+        },
+        widths,
+    )
 }
 
 /// Builds `graph_clip_f32` (version 6): pointers `x out`, words `lo hi has_lo has_hi total` (the bounds as f32 bits): `min(max(x, lo), hi)`
 /// with an absent bound skipped; a comparison with NaN is false, so a NaN is kept.
+/// `widths` are the stored widths of `x` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn clip_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn clip_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_clip_f32",
+        &stored_name("graph_clip_f32", widths, 2)?,
         target,
         &["x", "out"],
         &["lo", "hi", "has_lo", "has_hi", "total"],
@@ -6652,8 +7301,8 @@ pub fn clip_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let idx = thread_index(&mut k, total);
     let (v, lo, hi) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
     let (below, above, use_lo, use_hi) = (pred(&mut k), pred(&mut k), pred(&mut k), pred(&mut k));
-    let xp = element_address(&mut k, x, idx);
-    k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    let xp = stored_address(&mut k, x, idx, width_of(widths, 0));
+    emit_load(&mut k, "", v, &xp.to_string(), width_of(widths, 0));
     k.line(format!("mov.b32 {lo}, {lo_bits};"));
     k.line(format!("mov.b32 {hi}, {hi_bits};"));
     k.line(format!("setp.ne.u32 {use_lo}, {has_lo}, 0;"));
@@ -6664,23 +7313,29 @@ pub fn clip_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.gt.f32 {above}, {v}, {hi};"));
     k.line(format!("and.pred {above}, {above}, {use_hi};"));
     k.line(format!("@{above} mov.f32 {v}, {hi};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 1));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 1));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_prelu_f32` (version 6): [`add_f32`]'s parameters (the slope broadcast like the second operand); `x < 0 ? slope * x : x`.
+/// `widths` are the stored widths of `a`, `b` and `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn prelu_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    binary_with(target, "graph_prelu_f32", |k, va, vb, y| {
-        let (neg, scaled) = (pred(k), f32r(k));
-        k.line(format!("setp.lt.f32 {neg}, {va}, 0f00000000;"));
-        k.line(format!("mul.rn.f32 {scaled}, {vb}, {va};"));
-        k.line(format!("selp.f32 {y}, {scaled}, {va}, {neg};"));
-    })
+/// A builder error, or more widths than activation operands.
+pub fn prelu_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
+    binary_with(
+        target,
+        "graph_prelu_f32",
+        |k, va, vb, y| {
+            let (neg, scaled) = (pred(k), f32r(k));
+            k.line(format!("setp.lt.f32 {neg}, {va}, 0f00000000;"));
+            k.line(format!("mul.rn.f32 {scaled}, {vb}, {va};"));
+            k.line(format!("selp.f32 {y}, {scaled}, {va}, {neg};"));
+        },
+        widths,
+    )
 }
 
 /// [`binary_f32`] with a body: `body(k, a, b, y)` writes the f32 result `y` from the loaded operands.
@@ -6688,9 +7343,10 @@ fn binary_with(
     target: Target,
     name: &str,
     body: impl Fn(&mut KernelBuilder, Reg, Reg, Reg),
+    widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        name,
+        &stored_name(name, widths, 3)?,
         target,
         &[
             "a", "b", "out", "a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3",
@@ -6717,13 +7373,13 @@ fn binary_with(
         gather_index(&mut k, idx, dims, b_tables),
     );
     let (va, vb, y) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
-    let ap = element_address(&mut k, a, ai);
-    k.line(format!("ld.global.f32 {va}, [{ap}];"));
-    let bp = element_address(&mut k, b, bi);
-    k.line(format!("ld.global.f32 {vb}, [{bp}];"));
+    let ap = stored_address(&mut k, a, ai, width_of(widths, 0));
+    emit_load(&mut k, "", va, &ap.to_string(), width_of(widths, 0));
+    let bp = stored_address(&mut k, b, bi, width_of(widths, 1));
+    emit_load(&mut k, "", vb, &bp.to_string(), width_of(widths, 1));
     body(&mut k, va, vb, y);
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 2));
+    emit_store(&mut k, "", &op.to_string(), y, width_of(widths, 2));
     k.line("ret;");
     k.finish()
 }
@@ -6737,12 +7393,13 @@ fn byte_address(k: &mut KernelBuilder, base: Reg, index: Reg) -> Reg {
 }
 
 /// Builds `graph_equal_f32` (version 6): [`add_f32`]'s parameters; the result is the bool byte, `a == b` (`+0 == -0`, a NaN equals nothing).
+/// `widths` are the stored widths of `a` and `b` ([`Stored`]); the result is a byte.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn equal_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn equal_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_equal_f32",
+        &stored_name("graph_equal_f32", widths, 2)?,
         target,
         &[
             "a", "b", "out", "a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3",
@@ -6770,10 +7427,10 @@ pub fn equal_f32(target: Target) -> Result<PtxKernel, EmitError> {
     );
     let (va, vb) = (f32r(&mut k), f32r(&mut k));
     let (same, byte) = (pred(&mut k), r32(&mut k));
-    let ap = element_address(&mut k, a, ai);
-    k.line(format!("ld.global.f32 {va}, [{ap}];"));
-    let bp = element_address(&mut k, b, bi);
-    k.line(format!("ld.global.f32 {vb}, [{bp}];"));
+    let ap = stored_address(&mut k, a, ai, width_of(widths, 0));
+    emit_load(&mut k, "", va, &ap.to_string(), width_of(widths, 0));
+    let bp = stored_address(&mut k, b, bi, width_of(widths, 1));
+    emit_load(&mut k, "", vb, &bp.to_string(), width_of(widths, 1));
     k.line(format!("setp.eq.f32 {same}, {va}, {vb};"));
     k.line(format!("selp.u32 {byte}, 1, 0, {same};"));
     let op = byte_address(&mut k, out, idx);
@@ -6784,12 +7441,13 @@ pub fn equal_f32(target: Target) -> Result<PtxKernel, EmitError> {
 
 /// Builds `graph_where_f32` (version 6): pointers `c x y out` and four tables each for the three operands, words `d1 d2 d3 total`;
 /// `condition != 0 ? x : y`, the condition a bool byte.
+/// `widths` are the stored widths of `x`, `y` and `out` ([`Stored`]); the condition is a byte.
 ///
 /// # Errors
-/// Only a builder error.
-pub fn where_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn where_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_where_f32",
+        &stored_name("graph_where_f32", widths, 3)?,
         target,
         &[
             "c", "x", "y", "out", "c0", "c1", "c2", "c3", "x0", "x1", "x2", "x3", "y0", "y1", "y2",
@@ -6831,24 +7489,36 @@ pub fn where_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let cp = byte_address(&mut k, c, ci);
     k.line(format!("ld.global.u8 {byte}, [{cp}];"));
     k.line(format!("setp.ne.u32 {on}, {byte}, 0;"));
-    let xp = element_address(&mut k, x, xi);
-    k.line(format!("ld.global.f32 {vx}, [{xp}];"));
-    let yp = element_address(&mut k, y, yi);
-    k.line(format!("ld.global.f32 {vy}, [{yp}];"));
+    let xp = stored_address(&mut k, x, xi, width_of(widths, 0));
+    emit_load(&mut k, "", vx, &xp.to_string(), width_of(widths, 0));
+    let yp = stored_address(&mut k, y, yi, width_of(widths, 1));
+    emit_load(&mut k, "", vy, &yp.to_string(), width_of(widths, 1));
     k.line(format!("selp.f32 {v}, {vx}, {vy}, {on};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {v};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 2));
+    emit_store(&mut k, "", &op.to_string(), v, width_of(widths, 2));
     k.line("ret;");
     k.finish()
 }
 
 /// Builds `graph_cast_f32_u8_f32` style kernels (version 6): pointers `x out`, word `total`; `from`/`to` are the ADR codes 66 (f32) and 100 (the byte; a bool is
 /// the byte 0 or 1). A byte cast to `f32` is the byte's value (ADR-0045 amendment of 2026-11-30, the byte input, decision 5): 0.0 or 1.0 for a bool.
+/// `widths` are the stored widths of its float operands: `x` where `from` is 66, then `out` where `to` is 66 ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitError> {
-    let name = format!("graph_cast_{from}_{to}");
+/// A builder error, or more widths than activation operands.
+pub fn cast_f32(
+    target: Target,
+    from: u32,
+    to: u32,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    let floats = usize::from(from == 66) + usize::from(to == 66);
+    let name = stored_name(&format!("graph_cast_{from}_{to}"), widths, floats)?;
+    // the width of `x` where it is a float, then of `out`
+    let (x_width, out_width) = (
+        width_of(widths, 0),
+        width_of(widths, usize::from(from == 66)),
+    );
     let mut k = setup(&name, target, &["x", "out"], &["total"])?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
@@ -6856,8 +7526,8 @@ pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitErr
     let (byte, on) = (r32(&mut k), pred(&mut k));
     match (from, to) {
         (66, 100) => {
-            let xp = element_address(&mut k, x, idx);
-            k.line(format!("ld.global.f32 {v}, [{xp}];"));
+            let xp = stored_address(&mut k, x, idx, x_width);
+            emit_load(&mut k, "", v, &xp.to_string(), x_width);
             // a NaN is true: `!= 0` is an unordered comparison
             k.line(format!("setp.neu.f32 {on}, {v}, 0f00000000;"));
             k.line(format!("selp.u32 {byte}, 1, 0, {on};"));
@@ -6868,14 +7538,14 @@ pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitErr
             let xp = byte_address(&mut k, x, idx);
             k.line(format!("ld.global.u8 {byte}, [{xp}];"));
             k.line(format!("cvt.rn.f32.u32 {o}, {byte};"));
-            let op = element_address(&mut k, out, idx);
-            k.line(format!("st.global.f32 [{op}], {o};"));
+            let op = stored_address(&mut k, out, idx, out_width);
+            emit_store(&mut k, "", &op.to_string(), o, out_width);
         }
         (66, 66) => {
-            let xp = element_address(&mut k, x, idx);
-            k.line(format!("ld.global.f32 {v}, [{xp}];"));
-            let op = element_address(&mut k, out, idx);
-            k.line(format!("st.global.f32 [{op}], {v};"));
+            let xp = stored_address(&mut k, x, idx, x_width);
+            emit_load(&mut k, "", v, &xp.to_string(), x_width);
+            let op = stored_address(&mut k, out, idx, out_width);
+            emit_store(&mut k, "", &op.to_string(), v, out_width);
         }
         _ => {
             let xp = byte_address(&mut k, x, idx);
@@ -6894,12 +7564,13 @@ pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitErr
 /// `x` holds `total` bytes, an image's planes back to back (`plane` bytes a channel, `channels` channels an image); `table` holds 256 `f32` a
 /// channel, the planner's ([`tenta_schedule::byte_input::byte_table`]). Element `i` is `table[((i / plane) % channels) * 256 + x[i]]`: a load and
 /// a store, no arithmetic on the value.
+/// `widths` is the stored width of `out` ([`Stored`]).
 ///
 /// # Errors
-/// Only a builder error.
-pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
+/// A builder error, or more widths than activation operands.
+pub fn byte_table_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, EmitError> {
     let mut k = setup(
-        "graph_byte_table_f32",
+        &stored_name("graph_byte_table_f32", widths, 1)?,
         target,
         &["x", "out", "table"],
         &["plane", "channels", "total"],
@@ -6919,8 +7590,8 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {at}, {at}, 256, {byte};"));
     let tp = element_address(&mut k, table, at);
     k.line(format!("ld.global.f32 {value}, [{tp}];"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {value};"));
+    let op = stored_address(&mut k, out, idx, width_of(widths, 0));
+    emit_store(&mut k, "", &op.to_string(), value, width_of(widths, 0));
     k.line("ret;");
     k.finish()
 }
@@ -7056,7 +7727,7 @@ mod tests {
                 assert!(pointwise_tile_builds(per_thread, shape), "{tile:?}");
                 assert_eq!(threads, shape.0 * shape.1);
                 assert!(
-                    conv_pointwise_f32(target, tile, None).is_ok(),
+                    conv_pointwise_f32(target, tile, None, &[]).is_ok(),
                     "{target:?} {tile:?}"
                 );
             }
@@ -7162,10 +7833,10 @@ mod tests {
             let on = binary32_exp_road(target);
             assert_eq!(on, target != Target::Sm89, "{target:?}");
             for kernel in [
-                exp_f32(target).unwrap(),
-                softmax_f32(target).unwrap(),
-                softmax_rows_f32(target).unwrap(),
-                softmax_thread_f32(target).unwrap(),
+                exp_f32(target, &[]).unwrap(),
+                softmax_f32(target, &[]).unwrap(),
+                softmax_rows_f32(target, &[]).unwrap(),
+                softmax_thread_f32(target, &[]).unwrap(),
             ] {
                 assert_eq!(
                     kernel.image.text().contains(margin),
@@ -7175,7 +7846,7 @@ mod tests {
                 );
             }
             assert!(
-                exp_binary32_f32(target)
+                exp_binary32_f32(target, &[])
                     .unwrap()
                     .image
                     .text()
@@ -7241,7 +7912,7 @@ mod tests {
                     rhs: ChainSrc::Acc,
                 },
             ];
-            let kernel = chain_f32(target, "graph_chain_hs_test", 1, &steps).unwrap();
+            let kernel = chain_f32(target, "graph_chain_hs_test", 1, &steps, &[]).unwrap();
             let text = kernel.image.text();
             assert!(text.contains("0x3E2AAAAB") && text.contains("0x3F000000"));
             assert_eq!(text.matches("setp.gt.f32").count(), 2);
@@ -7285,7 +7956,7 @@ mod tests {
             },
         ];
         for target in [Target::Sm86, Target::Sm121a] {
-            let kernel = chain_f32(target, "graph_chain_bn_test", 5, &steps).unwrap();
+            let kernel = chain_f32(target, "graph_chain_bn_test", 5, &steps, &[]).unwrap();
             let text = kernel.image.text();
             let order: Vec<usize> = [
                 "sub.rn.f32".to_owned(),
@@ -7338,7 +8009,7 @@ mod tests {
                     rhs: ChainSrc::Acc,
                 },
             ];
-            let kernel = chain_f32(target, "graph_chain_test", 3, &steps).unwrap();
+            let kernel = chain_f32(target, "graph_chain_test", 3, &steps, &[]).unwrap();
             assert_eq!(kernel.descriptor.args.len(), 3 + 1 + 3 * 3 + 1);
             let text = kernel.image.text();
             assert!(
@@ -7355,12 +8026,12 @@ mod tests {
     fn every_kernel_builds_for_both_targets() {
         for target in [Target::Sm86, Target::Sm121a] {
             let kernels = [
-                (conv_f32(target, None).unwrap(), 4 + CONV_WORDS.len()),
-                (maxpool_f32(target).unwrap(), 2 + POOL_WORDS.len()),
-                (relu_f32(target).unwrap(), 3),
-                (sigmoid_f32(target).unwrap(), 3),
-                (gather_f32(target).unwrap(), 10),
-                (add_f32(target).unwrap(), 15),
+                (conv_f32(target, None, &[]).unwrap(), 4 + CONV_WORDS.len()),
+                (maxpool_f32(target, &[]).unwrap(), 2 + POOL_WORDS.len()),
+                (relu_f32(target, &[]).unwrap(), 3),
+                (sigmoid_f32(target, &[]).unwrap(), 3),
+                (gather_f32(target, &[]).unwrap(), 10),
+                (add_f32(target, &[]).unwrap(), 15),
             ];
             for (kernel, parameters) in kernels {
                 assert_eq!(
@@ -7381,7 +8052,7 @@ mod tests {
     /// **Mutation caught:** an `fma` in the conv loop.
     #[test]
     fn conv_rounds_the_product_before_the_sum() {
-        let text = conv_f32(Target::Sm86, None)
+        let text = conv_f32(Target::Sm86, None, &[])
             .unwrap()
             .image
             .text()
@@ -7446,10 +8117,13 @@ mod tests {
     #[test]
     fn the_version_two_kernels_build() {
         for target in [Target::Sm86, Target::Sm121a] {
-            assert_eq!(mul_f32(target).unwrap().descriptor.args.len(), 15);
-            assert_eq!(concat_copy_f32(target).unwrap().descriptor.args.len(), 6);
+            assert_eq!(mul_f32(target, &[]).unwrap().descriptor.args.len(), 15);
+            assert_eq!(
+                concat_copy_f32(target, &[]).unwrap().descriptor.args.len(),
+                6
+            );
         }
-        let mul = mul_f32(Target::Sm86).unwrap().image.text().to_string();
+        let mul = mul_f32(Target::Sm86, &[]).unwrap().image.text().to_string();
         assert!(mul.contains("mul.rn.f32") && !mul.contains(".ftz") && !mul.contains("fma"));
     }
 
@@ -7534,7 +8208,7 @@ mod tests {
         assert!(depthwise_runs(2));
         assert_eq!(conv_depthwise_threads(2, 9, 33), 2 * 2 * 2 * 256);
         assert_eq!(conv_threads(Dense, 1_638_400, 16), 1_638_400 / 16 * 2);
-        assert!(conv_dense_f32(Target::Sm86, None).is_ok());
+        assert!(conv_dense_f32(Target::Sm86, None, &[]).is_ok());
     }
 
     /// **The tile of a 3x3 Conv is a row of its target, its own shape and the images of its launch**: one group, a stride of 1 or 2 on both
@@ -7664,7 +8338,7 @@ mod tests {
                             filters,
                             patch,
                         };
-                        let plain = conv_tile3_f32(target, row, None).unwrap();
+                        let plain = conv_tile3_f32(target, row, None, &[]).unwrap();
                         assert_eq!(
                             plain.descriptor.name,
                             format!(
@@ -7679,7 +8353,7 @@ mod tests {
                             !text.contains("fma"),
                             "a product is never fused into its sum"
                         );
-                        let fused = conv_tile3_f32(target, row, Some(&probe)).unwrap();
+                        let fused = conv_tile3_f32(target, row, Some(&probe), &[]).unwrap();
                         assert_eq!(fused.descriptor.name, "graph_conv_tile3_probe");
                         assert!(fused.image.text().contains("tin1"));
                     }
@@ -7696,7 +8370,7 @@ mod tests {
                     filters,
                     patch,
                 };
-                assert!(conv_tile3_f32(target, row, None).is_err());
+                assert!(conv_tile3_f32(target, row, None, &[]).is_err());
             }
         }
         // 2 images of 33 filters by 21 x 23 outputs: 2 filter blocks of 32 (two filters a thread) or 3 of 16; tiles of 8 x 8 (3 x 3 of
@@ -7757,21 +8431,21 @@ mod tests {
                 },
             ],
         };
-        type Build = fn(Target, Option<&ConvTail>) -> Result<PtxKernel, EmitError>;
+        type Build = fn(Target, Option<&ConvTail>, &[Stored]) -> Result<PtxKernel, EmitError>;
         let builders: [Build; 3] = [conv_f32, conv_dense_f32, conv_direct3_f32];
         for target in [Target::Sm86, Target::Sm121a] {
             let pointwise = PointwiseTile::ALL.map(|tile| {
                 (
-                    conv_pointwise_f32(target, tile, None).unwrap(),
-                    conv_pointwise_f32(target, tile, Some(&tail)).unwrap(),
+                    conv_pointwise_f32(target, tile, None, &[]).unwrap(),
+                    conv_pointwise_f32(target, tile, Some(&tail), &[]).unwrap(),
                 )
             });
             let built = builders
                 .iter()
                 .map(|build| {
                     (
-                        build(target, None).unwrap(),
-                        build(target, Some(&tail)).unwrap(),
+                        build(target, None, &[]).unwrap(),
+                        build(target, Some(&tail), &[]).unwrap(),
                     )
                 })
                 .chain(pointwise);
@@ -7786,5 +8460,154 @@ mod tests {
                 assert!(text.contains(LN2_HI), "the Sigmoid of sigmoid_f32");
             }
         }
+    }
+
+    /// **A stored width changes only what it names** (ADR-0045 amendment of 2026-12-02, stored width): every kernel's text at no width,
+    /// and at every width `binary32`, is the one text under the old name with no `binary16` global access; at `binary16` the name gains `_s` and
+    /// a letter an operand, the loads are `ld.global.b16` widened by `cvt.f32.f16`, the stores clamp to ±65504 keeping a NaN
+    /// (`min.NaN.f32`/`max.NaN.f32`) and round by `cvt.rn.f16.f32` before `st.global.b16`; a width past the kernel's activation operands
+    /// is refused.
+    ///
+    /// **Mutation.** Name a `binary16` kernel as its `binary32` one, drop the clamp or its NaN keeping, load a `binary16` operand as
+    /// `ld.global.f32`, or let an all-`binary32` slice change the text: an assertion fails.
+    #[test]
+    fn a_stored_width_changes_only_what_it_names() {
+        use super::super::graph_conv_mma::{ConvMmaOperands, ConvMmaTile, conv_mma, matmul_mma};
+        type Build<'a> = Box<dyn Fn(&[Stored]) -> Result<PtxKernel, EmitError> + 'a>;
+        let tail = ConvTail {
+            name: "graph_conv_tail_probe".to_owned(),
+            inputs: vec![TailInput::Conv, TailInput::Element],
+            steps: vec![ChainStep {
+                op: ChainOp::Add,
+                lhs: ChainSrc::In(0),
+                rhs: ChainSrc::In(1),
+            }],
+        };
+        let target = Target::Sm86;
+        let tile3 = conv_tile3_rows(target)[0];
+        // a kernel, its activation operands and whether it loads one of them
+        let kernels: Vec<(Build<'_>, usize, bool)> = vec![
+            (Box::new(|w| conv_f32(target, None, w)), 2, true),
+            (Box::new(|w| conv_f32(target, Some(&tail), w)), 3, true),
+            (
+                Box::new(move |w| conv_tile3_f32(target, tile3, None, w)),
+                2,
+                true,
+            ),
+            (
+                Box::new(|w| conv_pointwise_f32(target, PointwiseTile::ALL[0], Some(&tail), w)),
+                3,
+                true,
+            ),
+            (
+                Box::new(|w| conv_split_combine_f32(target, Some(&tail), w)),
+                2,
+                true,
+            ),
+            (
+                Box::new(|w| conv_depthwise_f32(target, [3, 3], None, w)),
+                2,
+                true,
+            ),
+            (Box::new(|w| convtranspose_f32(target, 1, None, w)), 2, true),
+            (
+                Box::new(|w| {
+                    conv_mma(
+                        target,
+                        ConvMmaOperands::HalfPair,
+                        ConvMmaTile::Wide,
+                        Some(&tail),
+                        w,
+                    )
+                }),
+                3,
+                true,
+            ),
+            (
+                Box::new(|w| matmul_mma(target, ConvMmaOperands::Half, w)),
+                3,
+                true,
+            ),
+            (Box::new(|w| matmul_tiled_f32(target, w)), 3, true),
+            (Box::new(|w| matmul_f32(target, w)), 3, true),
+            (
+                Box::new(|w| chain_f32(target, "graph_chain_probe", 2, &tail.steps, w)),
+                3,
+                true,
+            ),
+            (Box::new(|w| add_f32(target, w)), 3, true),
+            (Box::new(|w| gather_f32(target, w)), 2, true),
+            (Box::new(|w| concat_copy_f32(target, w)), 2, true),
+            (Box::new(|w| sigmoid_f32(target, w)), 2, true),
+            (Box::new(|w| globalavgpool_f32(target, w)), 2, true),
+            (Box::new(|w| resize_linear_f32(target, w)), 2, true),
+            (Box::new(|w| maxpool_f32(target, w)), 2, true),
+            (Box::new(|w| softmax_rows_f32(target, w)), 2, true),
+            (Box::new(|w| softmax_thread_f32(target, w)), 2, true),
+            (Box::new(|w| softmax_f32(target, w)), 2, true),
+            (Box::new(|w| layernorm_rows_f32(target, w)), 2, true),
+            (Box::new(|w| fill_f32(target, w)), 1, false),
+        ];
+        // the matrix-unit kernels convert to and from `binary16` in registers at every width: only a global access is a stored width
+        let half_access = ["ld.global.b16", "st.global.b16"];
+        for (build, operands, loads) in &kernels {
+            let plain = build(&[]).unwrap();
+            let text = plain.image.text();
+            assert!(
+                !plain
+                    .descriptor
+                    .name
+                    .rsplit_once("_s")
+                    .is_some_and(|(_, letters)| letters.chars().all(|c| c == 'f' || c == 'h')),
+                "{}",
+                plain.descriptor.name
+            );
+            for access in half_access {
+                assert!(
+                    !text.contains(access),
+                    "{}: {access}",
+                    plain.descriptor.name
+                );
+            }
+            let explicit = build(&vec![Stored::F32; *operands]).unwrap();
+            assert_eq!(explicit.descriptor.name, plain.descriptor.name);
+            assert_eq!(explicit.image.text(), text, "{}", plain.descriptor.name);
+            let half = build(&vec![Stored::F16; *operands]).unwrap();
+            let name = &half.descriptor.name;
+            assert_eq!(
+                *name,
+                format!("{}_s{}", plain.descriptor.name, "h".repeat(*operands))
+            );
+            let text = half.image.text();
+            for line in [
+                "min.NaN.f32",
+                "max.NaN.f32",
+                "0f477fe000",
+                "0fc77fe000",
+                "cvt.rn.f16.f32",
+                "st.global.b16",
+            ] {
+                assert!(text.contains(line), "{name}: {line}");
+            }
+            if *loads {
+                assert!(
+                    text.contains("ld.global.b16") && text.contains("cvt.f32.f16"),
+                    "{name}"
+                );
+            }
+            assert!(matches!(
+                build(&vec![Stored::F16; operands + 1]),
+                Err(EmitError::BadOperand(_))
+            ));
+        }
+        // a mixed slice names each operand's width in order, a short one every operand (the missing ones `binary32`)
+        let mixed = add_f32(target, &[Stored::F16, Stored::F32, Stored::F16]).unwrap();
+        assert_eq!(mixed.descriptor.name, "graph_add_f32_shfh");
+        let first = sigmoid_f32(target, &[Stored::F16]).unwrap();
+        assert_eq!(first.descriptor.name, "graph_sigmoid_f32_shf");
+        assert!(
+            first.image.text().contains("ld.global.b16")
+                && !first.image.text().contains("st.global.b16")
+        );
     }
 }

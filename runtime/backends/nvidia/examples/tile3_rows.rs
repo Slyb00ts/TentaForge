@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keep = Vec::new();
     let mut functions = HashMap::new();
     for tile in &rows {
-        let kernel = conv_tile3_f32(target, *tile, None).map_err(|e| format!("{e:?}"))?;
+        let kernel = conv_tile3_f32(target, *tile, None, &[]).map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         functions.insert(*tile, module.function(&kernel.descriptor.name)?);
         keep.push(module);

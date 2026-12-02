@@ -360,10 +360,19 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, V
                 ConvMmaOperands::HalfPair
             });
         }
+        // `FP16`'s storage word (`parameters[1]`, ADR-0050 amendment of 2026-12-02) is not read yet: every activation is stored
+        // as `f32`, so the answer says storage `0`, and a required half storage is refused by name
+        let mut parameters = entry.parameters;
+        if activation && entry.encoding == FP16 && parameters[1] != 0 {
+            if entry.requirement == Role::REQUIRED {
+                return refuse("does not store activations in half");
+            }
+            parameters[1] = 0;
+        }
         answers.push(Role::answer(
             entry,
             entry.encoding,
-            entry.parameters,
+            parameters,
             Role::REASON_HONOURED,
         ));
     }
@@ -1365,8 +1374,10 @@ mod tests {
     /// `parameters[0]` zero) or one `f16` term (one), `f32` and `NATIVE` the exact kernels, the prompt and the decode one format and
     /// one term count, another term count and anything a graph does not read refused if required.
     ///
+    /// The storage word (`parameters[1]`) is not read yet: a preferred half storage is answered storage `0`, a required one refused.
+    ///
     /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt (in format or term count), map
-    /// one operand term to the pairs, or honour a non-activation role in a format: a row below fails.
+    /// one operand term to the pairs, honour a non-activation role in a format, or echo a storage word back: a row below fails.
     #[test]
     fn a_graph_loads_activation_roles_choose_the_convolution_operands() {
         let both = |requirement, prompt, decode| {
@@ -1418,6 +1429,20 @@ mod tests {
                 .iter()
                 .all(|a| !a.honoured() && a.encoding == Role::NATIVE)
         );
+        // the storage word: f32 storage is all this backend computes, so storage 1 is answered 0, or refused when required
+        let stored = |requirement, storage| {
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+                .map(|which| Role::request(which, requirement, FP16, [0, storage, 0, 0]))
+        };
+        let (half, answers) = resolve_graph(&stored(Role::PREFERRED, 1)).expect("preferred");
+        assert_eq!(half, Some(ConvMmaOperands::HalfPair));
+        assert!(
+            answers
+                .iter()
+                .all(|a| a.honoured() && a.encoding == FP16 && a.parameters[1] == 0)
+        );
+        assert!(resolve_graph(&stored(Role::REQUIRED, 1)).is_err());
+        assert!(resolve_graph(&stored(Role::REQUIRED, 0)).is_ok());
         // the prompt and the decode one term count
         let mixed = [
             Role::request(role::PROMPT_ACTIVATION, Role::REQUIRED, FP16, [1, 0, 0, 0]),

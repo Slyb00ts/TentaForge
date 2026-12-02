@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(function)
     };
     let chain = load(
-        chain_f32(target, "graph_chain_gelu", classes.len(), &steps)
+        chain_f32(target, "graph_chain_gelu", classes.len(), &steps, &[])
             .map_err(|e| format!("{e:?}"))?,
     )?;
     let mut modes = Vec::new();
@@ -81,11 +81,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         modes.push((
             operands,
             load(
-                conv_mma(target, operands, ConvMmaTile::Wide, None)
+                conv_mma(target, operands, ConvMmaTile::Wide, None, &[])
                     .map_err(|e| format!("{e:?}"))?,
             )?,
             load(
-                conv_mma(target, operands, ConvMmaTile::Wide, Some(&tail))
+                conv_mma(target, operands, ConvMmaTile::Wide, Some(&tail), &[])
                     .map_err(|e| format!("{e:?}"))?,
             )?,
         ));

@@ -44,9 +44,9 @@ fn open() -> Device {
         modules.push(module);
         function
     };
-    let exp = load(exp_f32(target).unwrap());
-    let binary32 = load(exp_binary32_f32(target).unwrap());
-    let road = load(exp_road_f32(target).unwrap());
+    let exp = load(exp_f32(target, &[]).unwrap());
+    let binary32 = load(exp_binary32_f32(target, &[]).unwrap());
+    let road = load(exp_road_f32(target, &[]).unwrap());
     let input = card.alloc(CHUNK * 4).unwrap();
     let output = card.alloc(CHUNK * 4).unwrap();
     Device {

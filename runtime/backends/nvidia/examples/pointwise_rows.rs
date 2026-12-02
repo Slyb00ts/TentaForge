@@ -242,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         continue;
                     }
-                    let kernel = conv_pointwise_tile_f32(target, per_thread, shape)
+                    let kernel = conv_pointwise_tile_f32(target, per_thread, shape, &[])
                         .map_err(|e| format!("{e:?}"))?;
                     let module = card.load_ptx(kernel.image.text())?;
                     shaped.push((per_thread, shape, module.function(&kernel.descriptor.name)?));
@@ -256,20 +256,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut functions = Vec::new();
     let mut splits = Vec::new();
     for tile in PointwiseTile::ALL {
-        let kernel = conv_pointwise_split_f32(target, tile).map_err(|e| format!("{e:?}"))?;
+        let kernel = conv_pointwise_split_f32(target, tile, &[]).map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         splits.push((tile, module.function(&kernel.descriptor.name)?));
         keep.push(module);
     }
     let combine = {
-        let kernel = conv_split_combine_f32(target, None).map_err(|e| format!("{e:?}"))?;
+        let kernel = conv_split_combine_f32(target, None, &[]).map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         let function = module.function(&kernel.descriptor.name)?;
         keep.push(module);
         function
     };
     for tile in PointwiseTile::ALL {
-        let kernel = conv_pointwise_f32(target, tile, None).map_err(|e| format!("{e:?}"))?;
+        let kernel = conv_pointwise_f32(target, tile, None, &[]).map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         functions.push((tile, module.function(&kernel.descriptor.name)?));
         keep.push(module);

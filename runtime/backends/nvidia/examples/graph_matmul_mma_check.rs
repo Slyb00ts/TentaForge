@@ -52,22 +52,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep.push(module);
         Ok(function)
     };
-    let exact = load(matmul_f32(target))?;
+    let exact = load(matmul_f32(target, &[]))?;
     let modes = [
         (
             ConvMmaOperands::HalfPair,
             1e-5,
-            load(matmul_mma(target, ConvMmaOperands::HalfPair))?,
+            load(matmul_mma(target, ConvMmaOperands::HalfPair, &[]))?,
         ),
         (
             ConvMmaOperands::Half,
             1e-3,
-            load(matmul_mma(target, ConvMmaOperands::Half))?,
+            load(matmul_mma(target, ConvMmaOperands::Half, &[]))?,
         ),
         (
             ConvMmaOperands::Brain,
             1e-2,
-            load(matmul_mma(target, ConvMmaOperands::Brain))?,
+            load(matmul_mma(target, ConvMmaOperands::Brain, &[]))?,
         ),
     ];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;

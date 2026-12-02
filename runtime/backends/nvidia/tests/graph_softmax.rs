@@ -66,9 +66,9 @@ fn open() -> Kernels {
         modules.push(module);
         function
     };
-    let thread = load(softmax_thread_f32(target).unwrap());
-    let rows = load(softmax_rows_f32(target).unwrap());
-    let wide = load(softmax_f32(target).unwrap());
+    let thread = load(softmax_thread_f32(target, &[]).unwrap());
+    let rows = load(softmax_rows_f32(target, &[]).unwrap());
+    let wide = load(softmax_f32(target, &[]).unwrap());
     Kernels {
         card,
         thread,

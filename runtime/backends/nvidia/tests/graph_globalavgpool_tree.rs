@@ -177,7 +177,7 @@ fn open() -> (
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = Target::of_capability(card.info().compute_capability)
         .expect("a card of a profile the backend has kernels for");
-    let kernel = globalavgpool_f32(target).unwrap();
+    let kernel = globalavgpool_f32(target, &[]).unwrap();
     let module = card.load_ptx(kernel.image.text()).unwrap();
     let function = module.function(&kernel.descriptor.name).unwrap();
     (card, function, vec![module])

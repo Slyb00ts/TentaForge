@@ -84,7 +84,7 @@ fn plain_sigmoid(card: &Arc<Card>, values: &DeviceBuffer, count: u64) -> R<Vec<u
     let target = target_of(card.info().compute_capability);
     let kernel = load(
         card,
-        sigmoid_f32(target).map_err(|e| format!("{e:?}"))?,
+        sigmoid_f32(target, &[]).map_err(|e| format!("{e:?}"))?,
         &mut keep,
     )?;
     let out = card.alloc(count as usize * 4)?;
@@ -284,7 +284,8 @@ fn check_shape(
     let mut keep = Vec::new();
     let plain = load(
         card,
-        conv_mma(target, ConvMmaOperands::HalfPair, tile, None).map_err(|e| format!("{e:?}"))?,
+        conv_mma(target, ConvMmaOperands::HalfPair, tile, None, &[])
+            .map_err(|e| format!("{e:?}"))?,
         &mut keep,
     )?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + m));
@@ -301,13 +302,13 @@ fn check_shape(
         };
         let fused = load(
             card,
-            conv_mma(target, ConvMmaOperands::HalfPair, tile, Some(&tail))
+            conv_mma(target, ConvMmaOperands::HalfPair, tile, Some(&tail), &[])
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
         let chain_kernel = load(
             card,
-            chain_f32(target, "graph_chain_test", classes.len(), &steps)
+            chain_f32(target, "graph_chain_test", classes.len(), &steps, &[])
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
@@ -520,7 +521,7 @@ fn check_tail_kernel(
         let fused = load(card, build(&tail), &mut keep)?;
         let chain_kernel = load(
             card,
-            chain_f32(target, "graph_chain_test", classes.len(), &steps)
+            chain_f32(target, "graph_chain_test", classes.len(), &steps, &[])
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
@@ -650,7 +651,7 @@ fn the_depthwise_tail_answers_the_conv_then_the_chain() {
         let kernel32 = [kernel[0] as u32, kernel[1] as u32];
         let plain = load(
             &card,
-            conv_depthwise_f32(target, kernel32, None).unwrap(),
+            conv_depthwise_f32(target, kernel32, None, &[]).unwrap(),
             &mut keep,
         )
         .unwrap();
@@ -677,7 +678,7 @@ fn the_depthwise_tail_answers_the_conv_then_the_chain() {
                 "depthwise {n}x{c}x{h}x{w} kernel {kernel:?} stride {stride} dilation {dilation}"
             ),
             &plain,
-            &|tail| conv_depthwise_f32(target, kernel32, Some(tail)).unwrap(),
+            &|tail| conv_depthwise_f32(target, kernel32, Some(tail), &[]).unwrap(),
             (conv_depthwise_threads(n * c, ho, wo), GRAPH_KERNEL_BLOCK),
             &[&xb, &wb, &bb],
             &words,
@@ -726,7 +727,7 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
         for per_thread in CONVTRANSPOSE_PER_THREAD {
             let plain = load(
                 &card,
-                convtranspose_f32(target, per_thread, None).unwrap(),
+                convtranspose_f32(target, per_thread, None, &[]).unwrap(),
                 &mut keep,
             )
             .unwrap();
@@ -736,7 +737,7 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
                     "convtranspose {n}x{c}x{h}x{w} -> {m} {kh}x{kw}, {per_thread} filters a thread"
                 ),
                 &plain,
-                &|tail| convtranspose_f32(target, per_thread, Some(tail)).unwrap(),
+                &|tail| convtranspose_f32(target, per_thread, Some(tail), &[]).unwrap(),
                 (
                     convtranspose_threads(outputs, m, kh * kw, per_thread),
                     GRAPH_KERNEL_BLOCK,
@@ -832,7 +833,7 @@ fn check_f32_conv(
 fn the_direct3_tail_answers_the_conv_then_the_chain() {
     check_f32_conv(
         "direct3",
-        &|target, tail| conv_direct3_f32(target, tail).unwrap(),
+        &|target, tail| conv_direct3_f32(target, tail, &[]).unwrap(),
         &|outputs, m| {
             (
                 conv_threads(ConvVariant::Direct3, outputs, m),
@@ -855,7 +856,7 @@ fn the_direct3_tail_answers_the_conv_then_the_chain() {
 fn the_general_tail_answers_the_conv_then_the_chain() {
     check_f32_conv(
         "general",
-        &|target, tail| conv_f32(target, tail).unwrap(),
+        &|target, tail| conv_f32(target, tail, &[]).unwrap(),
         &|outputs, m| {
             (
                 conv_threads(ConvVariant::General, outputs, m),
@@ -879,7 +880,7 @@ fn the_general_tail_answers_the_conv_then_the_chain() {
 fn the_dense_tail_answers_the_conv_then_the_chain() {
     check_f32_conv(
         "dense",
-        &|target, tail| conv_dense_f32(target, tail).unwrap(),
+        &|target, tail| conv_dense_f32(target, tail, &[]).unwrap(),
         &|outputs, m| {
             (
                 conv_threads(ConvVariant::Dense, outputs, m),
@@ -920,7 +921,7 @@ fn the_pointwise_tails_answer_the_conv_then_the_chain() {
     for tile in PointwiseTile::ALL {
         check_f32_conv(
             tile.label(),
-            &|target, tail| conv_pointwise_f32(target, tile, tail).unwrap(),
+            &|target, tail| conv_pointwise_f32(target, tile, tail, &[]).unwrap(),
             &|outputs, m| (tile.threads(target, outputs, m), tile.block(target)),
             &shapes,
         );
@@ -941,11 +942,11 @@ fn the_pointwise_tiles_answer_the_general_conv() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let general = load(&card, conv_f32(target, None).unwrap(), &mut keep).unwrap();
+    let general = load(&card, conv_f32(target, None, &[]).unwrap(), &mut keep).unwrap();
     let tiles: Vec<(PointwiseTile, Function)> = PointwiseTile::ALL
         .iter()
         .map(|&tile| {
-            let kernel = conv_pointwise_f32(target, tile, None).unwrap();
+            let kernel = conv_pointwise_f32(target, tile, None, &[]).unwrap();
             (tile, load(&card, kernel, &mut keep).unwrap())
         })
         .collect();

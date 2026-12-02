@@ -52,44 +52,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let f = module.function(&k.descriptor.name)?;
             Ok((module, f))
         };
-    let (_m0, conv) = load(g::conv_f32(target, None).map_err(e)?)?;
+    let (_m0, conv) = load(g::conv_f32(target, None, &[]).map_err(e)?)?;
     let (_mpw, conv_pw) =
-        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None).map_err(e)?)?;
+        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None, &[]).map_err(e)?)?;
     let mut conv_tiles = Vec::new();
     for tile in g::PointwiseTile::ALL {
         conv_tiles.push((
             tile,
-            load(g::conv_pointwise_f32(target, tile, None).map_err(e)?)?,
+            load(g::conv_pointwise_f32(target, tile, None, &[]).map_err(e)?)?,
         ));
     }
-    let (_mrw, conv_rw) = load(g::conv_row_f32(target).map_err(e)?)?;
-    let (_mx3, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
-    let (_mdn, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
+    let (_mrw, conv_rw) = load(g::conv_row_f32(target, &[]).map_err(e)?)?;
+    let (_mx3, conv_x3) = load(g::conv_direct3_f32(target, None, &[]).map_err(e)?)?;
+    let (_mdn, conv_dn) = load(g::conv_dense_f32(target, None, &[]).map_err(e)?)?;
     // a depthwise Conv runs the kernel built for its size (the served road runs a one-row output on the general kernel; this checks the kernel)
     let depthwise = |kernel: [u64; 2]| {
-        load(g::conv_depthwise_f32(target, [kernel[0] as u32, kernel[1] as u32], None).map_err(e)?)
+        load(
+            g::conv_depthwise_f32(target, [kernel[0] as u32, kernel[1] as u32], None, &[])
+                .map_err(e)?,
+        )
     };
-    let (_m1, pool) = load(g::maxpool_f32(target).map_err(e)?)?;
-    let (_m2, relu) = load(g::relu_f32(target).map_err(e)?)?;
-    let (_m3, sigmoid) = load(g::sigmoid_f32(target).map_err(e)?)?;
-    let (_m4, gather) = load(g::gather_f32(target).map_err(e)?)?;
-    let (_m6, mul) = load(g::mul_f32(target).map_err(e)?)?;
-    let (_m7, concat_copy) = load(g::concat_copy_f32(target).map_err(e)?)?;
-    let (_m5, add) = load(g::add_f32(target).map_err(e)?)?;
-    let (_mh, hardsigmoid) = load(g::hardsigmoid_f32(target).map_err(e)?)?;
-    let (_mb, batchnorm) = load(g::batchnorm_f32(target).map_err(e)?)?;
-    let (_mg, globalavgpool) = load(g::globalavgpool_f32(target).map_err(e)?)?;
-    let (_mt, convtranspose) = load(g::convtranspose_f32(target, 1, None).map_err(e)?)?;
-    let (_ms, sub) = load(g::sub_f32(target).map_err(e)?)?;
-    let (_md, div) = load(g::div_f32(target).map_err(e)?)?;
-    let (_mq, sqrt) = load(g::sqrt_f32(target).map_err(e)?)?;
-    let (_mw, square) = load(g::square_f32(target).map_err(e)?)?;
-    let (_mr, reducemean) = load(g::reducemean_f32(target).map_err(e)?)?;
-    let (_mx, softmax) = load(g::softmax_f32(target).map_err(e)?)?;
-    let (_mxr, softmax_rows) = load(g::softmax_rows_f32(target).map_err(e)?)?;
-    let (_mm, matmul) = load(g::matmul_f32(target).map_err(e)?)?;
-    let (_mmt, matmul_tiled) = load(g::matmul_tiled_f32(target).map_err(e)?)?;
-    let (_ma, averagepool) = load(g::averagepool_f32(target).map_err(e)?)?;
+    let (_m1, pool) = load(g::maxpool_f32(target, &[]).map_err(e)?)?;
+    let (_m2, relu) = load(g::relu_f32(target, &[]).map_err(e)?)?;
+    let (_m3, sigmoid) = load(g::sigmoid_f32(target, &[]).map_err(e)?)?;
+    let (_m4, gather) = load(g::gather_f32(target, &[]).map_err(e)?)?;
+    let (_m6, mul) = load(g::mul_f32(target, &[]).map_err(e)?)?;
+    let (_m7, concat_copy) = load(g::concat_copy_f32(target, &[]).map_err(e)?)?;
+    let (_m5, add) = load(g::add_f32(target, &[]).map_err(e)?)?;
+    let (_mh, hardsigmoid) = load(g::hardsigmoid_f32(target, &[]).map_err(e)?)?;
+    let (_mb, batchnorm) = load(g::batchnorm_f32(target, &[]).map_err(e)?)?;
+    let (_mg, globalavgpool) = load(g::globalavgpool_f32(target, &[]).map_err(e)?)?;
+    let (_mt, convtranspose) = load(g::convtranspose_f32(target, 1, None, &[]).map_err(e)?)?;
+    let (_ms, sub) = load(g::sub_f32(target, &[]).map_err(e)?)?;
+    let (_md, div) = load(g::div_f32(target, &[]).map_err(e)?)?;
+    let (_mq, sqrt) = load(g::sqrt_f32(target, &[]).map_err(e)?)?;
+    let (_mw, square) = load(g::square_f32(target, &[]).map_err(e)?)?;
+    let (_mr, reducemean) = load(g::reducemean_f32(target, &[]).map_err(e)?)?;
+    let (_mx, softmax) = load(g::softmax_f32(target, &[]).map_err(e)?)?;
+    let (_mxr, softmax_rows) = load(g::softmax_rows_f32(target, &[]).map_err(e)?)?;
+    let (_mm, matmul) = load(g::matmul_f32(target, &[]).map_err(e)?)?;
+    let (_mmt, matmul_tiled) = load(g::matmul_tiled_f32(target, &[]).map_err(e)?)?;
+    let (_ma, averagepool) = load(g::averagepool_f32(target, &[]).map_err(e)?)?;
     let bytes_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     let up = |bytes: &[u8]| -> Result<Buffer, Box<dyn std::error::Error>> {
         let b = card.alloc(bytes.len().max(16))?;
@@ -2169,13 +2172,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "Version 6 elementwise (bit for bit with the CPU oracle, `tenta-numerics` in binary64)"
         );
-        let (_me, erf) = load(g::erf_f32(target).map_err(e)?)?;
-        let (_mt2, tanh) = load(g::tanh_f32(target).map_err(e)?)?;
-        let (_msn, sin) = load(g::sin_f32(target).map_err(e)?)?;
-        let (_mcs, cos) = load(g::cos_f32(target).map_err(e)?)?;
-        let (_mex, exp) = load(g::exp_f32(target).map_err(e)?)?;
-        let (_msp, softplus) = load(g::softplus_f32(target).map_err(e)?)?;
-        let (_mrc, reciprocal) = load(g::reciprocal_f32(target).map_err(e)?)?;
+        let (_me, erf) = load(g::erf_f32(target, &[]).map_err(e)?)?;
+        let (_mt2, tanh) = load(g::tanh_f32(target, &[]).map_err(e)?)?;
+        let (_msn, sin) = load(g::sin_f32(target, &[]).map_err(e)?)?;
+        let (_mcs, cos) = load(g::cos_f32(target, &[]).map_err(e)?)?;
+        let (_mex, exp) = load(g::exp_f32(target, &[]).map_err(e)?)?;
+        let (_msp, softplus) = load(g::softplus_f32(target, &[]).map_err(e)?)?;
+        let (_mrc, reciprocal) = load(g::reciprocal_f32(target, &[]).map_err(e)?)?;
         // the inputs: a dense grid of ordinary values, the specials of `value`, and the boundaries of the definitions
         let mut xs: Vec<f32> = Vec::new();
         let mut v = -40.0_f32;
@@ -2253,7 +2256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         // Clip with each bound present or absent
-        let (_mcl, clip) = load(g::clip_f32(target).map_err(e)?)?;
+        let (_mcl, clip) = load(g::clip_f32(target, &[]).map_err(e)?)?;
         for (lo, hi) in [
             (Some(-1.5_f32), Some(2.5_f32)),
             (Some(0.0), None),
@@ -2293,13 +2296,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         // the comparison, the choice and the cast, with a broadcast shape
-        let (_mpr, prelu) = load(g::prelu_f32(target).map_err(e)?)?;
-        let (_meq, equal) = load(g::equal_f32(target).map_err(e)?)?;
-        let (_mwh, where_k) = load(g::where_f32(target).map_err(e)?)?;
-        let (_mc0, cast_ff) = load(g::cast_f32(target, 66, 66).map_err(e)?)?;
-        let (_mc1, cast_fu) = load(g::cast_f32(target, 66, 100).map_err(e)?)?;
-        let (_mc2, cast_uf) = load(g::cast_f32(target, 100, 66).map_err(e)?)?;
-        let (_mc3, cast_uu) = load(g::cast_f32(target, 100, 100).map_err(e)?)?;
+        let (_mpr, prelu) = load(g::prelu_f32(target, &[]).map_err(e)?)?;
+        let (_meq, equal) = load(g::equal_f32(target, &[]).map_err(e)?)?;
+        let (_mwh, where_k) = load(g::where_f32(target, &[]).map_err(e)?)?;
+        let (_mc0, cast_ff) = load(g::cast_f32(target, 66, 66, &[]).map_err(e)?)?;
+        let (_mc1, cast_fu) = load(g::cast_f32(target, 66, 100, &[]).map_err(e)?)?;
+        let (_mc2, cast_uf) = load(g::cast_f32(target, 100, 66, &[]).map_err(e)?)?;
+        let (_mc3, cast_uu) = load(g::cast_f32(target, 100, 100, &[]).map_err(e)?)?;
         for (a_dims, b_dims, label) in [
             (vec![4_u64, 5, 6], vec![4_u64, 5, 6], "same shape"),
             (vec![2, 3, 4, 5], vec![1, 3, 1, 1], "a channel slope"),
@@ -2556,9 +2559,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // version 7: Expand and Tile and Pad-edge (the gather kernel through their tables), Pad-constant, and the float fill
         println!("Expand, Tile, Pad and the fill (bit for bit with the CPU oracle)");
-        let (_mg, gather) = load(g::gather_f32(target).map_err(e)?)?;
-        let (_mp, pad_k) = load(g::pad_f32(target).map_err(e)?)?;
-        let (_mf, fill_k) = load(g::fill_f32(target).map_err(e)?)?;
+        let (_mg, gather) = load(g::gather_f32(target, &[]).map_err(e)?)?;
+        let (_mp, pad_k) = load(g::pad_f32(target, &[]).map_err(e)?)?;
+        let (_mf, fill_k) = load(g::fill_f32(target, &[]).map_err(e)?)?;
         // (input dims, output dims for Expand, repeats for Tile, before and after for Pad)
         for (in_dims, expand_to, repeats, before, after) in [
             (
@@ -2719,7 +2722,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // the tiled Transpose that swaps the last two axes: every shape class (a tile edge, a prime extent, a batch, a long thin matrix)
         println!("Transpose swap (bit for bit with the CPU oracle)");
-        let (_mt, swap_k) = load(g::transpose_swap_f32(target).map_err(e)?)?;
+        let (_mt, swap_k) = load(g::transpose_swap_f32(target, &[]).map_err(e)?)?;
         for dims in [
             vec![1_u64, 512, 160],
             vec![3, 5, 7],
@@ -2781,10 +2784,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // the periodic binary kernels (no index tables): every operand pattern they take, against the oracle's broadcast
         println!("Periodic Add, Mul, Sub and Div (bit for bit with the CPU oracle)");
-        let (_pa, add_p) = load(g::add_periodic_f32(target).map_err(e)?)?;
-        let (_pm, mul_p) = load(g::mul_periodic_f32(target).map_err(e)?)?;
-        let (_ps, sub_p) = load(g::sub_periodic_f32(target).map_err(e)?)?;
-        let (_pd, div_p) = load(g::div_periodic_f32(target).map_err(e)?)?;
+        let (_pa, add_p) = load(g::add_periodic_f32(target, &[]).map_err(e)?)?;
+        let (_pm, mul_p) = load(g::mul_periodic_f32(target, &[]).map_err(e)?)?;
+        let (_ps, sub_p) = load(g::sub_periodic_f32(target, &[]).map_err(e)?)?;
+        let (_pd, div_p) = load(g::div_periodic_f32(target, &[]).map_err(e)?)?;
         let cases: [(&[u64], &[u64], &[u64]); 9] = [
             (&[3, 5, 7], &[3, 5, 7], &[3, 5, 7]),
             (&[3, 5, 7], &[7], &[3, 5, 7]),
@@ -2870,7 +2873,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // version 7: the embedding lookup, rows by int64 indices, negative and out-of-range ones included
         println!("Embedding (bit for bit with the CPU oracle)");
-        let (_me, emb_k) = load(g::embedding_f32(target).map_err(e)?)?;
+        let (_me, emb_k) = load(g::embedding_f32(target, &[]).map_err(e)?)?;
         for (rows, row, count) in [
             (1_u64, 1_u64, 1_u64),
             (7, 3, 9),
@@ -2941,7 +2944,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // version 7: the list node, a table copied bit for bit (every bit pattern of the counting list a Cast gives, and awkward ones)
         println!("Constant list (bit for bit with the CPU oracle)");
-        let (_mc, list_k) = load(g::constlist_f32(target).map_err(e)?)?;
+        let (_mc, list_k) = load(g::constlist_f32(target, &[]).map_err(e)?)?;
         for total in [1_u64, 7, 256, 1000, 1024] {
             let values: Vec<u32> = (0..total)
                 .map(|i| match i % 5 {
@@ -2979,9 +2982,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // version 7: the last-axis sum and LayerNormalization, bit for bit with the oracle
         println!("ReduceSum and LayerNormalization (bit for bit with the CPU oracle)");
-        let (_ms, sum_k) = load(g::reducesum_f32(target).map_err(e)?)?;
-        let (_ml, norm_k) = load(g::layernorm_f32(target).map_err(e)?)?;
-        let (_mr, norm_rows_k) = load(g::layernorm_rows_f32(target).map_err(e)?)?;
+        let (_ms, sum_k) = load(g::reducesum_f32(target, &[]).map_err(e)?)?;
+        let (_ml, norm_k) = load(g::layernorm_f32(target, &[]).map_err(e)?)?;
+        let (_mr, norm_rows_k) = load(g::layernorm_rows_f32(target, &[]).map_err(e)?)?;
         for (rows, n) in [
             (1_u64, 1_u64),
             (3, 7),
@@ -3101,7 +3104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // `tenta-erf` v2 over EVERY binary32 pattern: the kernel against the CPU function bit for bit (NaN payloads included), and the positive patterns below the saturation
         // against the true function (a binary64 series, evaluated here) in ulps of the result
         println!("Erf v2: all 2^32 binary32 patterns (TENTA_ERF_SWEEP=1)");
-        let (_me, erf_k) = load(g::erf_f32(target).map_err(e)?)?;
+        let (_me, erf_k) = load(g::erf_f32(target, &[]).map_err(e)?)?;
         let chunk: u64 = 1 << 26;
         let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
         let (mut differing, mut worst_ulp, mut worst_at, mut sum_ulp, mut counted) =
@@ -3201,8 +3204,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     {
         use tenta_device::plugin::repr::GreedyPickRepr;
-        let (_ma, argmax) = load(g::argmax_f32(target).map_err(e)?)?;
-        let (_mr, reducemax) = load(g::reducemax_f32(target).map_err(e)?)?;
+        let (_ma, argmax) = load(g::argmax_f32(target, &[]).map_err(e)?)?;
+        let (_mr, reducemax) = load(g::reducemax_f32(target, &[]).map_err(e)?)?;
         // both kernels over `x` as `rows` rows of `last`: the indices (int64) and the values
         let pick = |x: &[f32],
                     rows: u64,

@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let e = |error| format!("{error:?}");
     let mut keep = Vec::new();
     let general = {
-        let kernel = conv_f32(target, None).map_err(e)?;
+        let kernel = conv_f32(target, None, &[]).map_err(e)?;
         let module = card.load_ptx(kernel.image.text())?;
         let function = module.function(&kernel.descriptor.name)?;
         keep.push(module);
@@ -106,8 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
         let mut args = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
         args.extend(words.iter().map(|v| Arg::U32(*v)));
-        let ptx =
-            conv_depthwise_f32(target, [kernel[0] as u32, kernel[1] as u32], None).map_err(e)?;
+        let ptx = conv_depthwise_f32(target, [kernel[0] as u32, kernel[1] as u32], None, &[])
+            .map_err(e)?;
         let module = card.load_ptx(ptx.image.text())?;
         let depthwise = module.function(&ptx.descriptor.name)?;
         keep.push(module);

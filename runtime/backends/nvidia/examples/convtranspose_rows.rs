@@ -38,7 +38,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keep = Vec::new();
     let mut functions = Vec::new();
     for per_thread in PER_THREAD {
-        let kernel = convtranspose_f32(target, per_thread, None).map_err(|e| format!("{e:?}"))?;
+        let kernel =
+            convtranspose_f32(target, per_thread, None, &[]).map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
         functions.push((per_thread, module.function(&kernel.descriptor.name)?));
         keep.push(module);
