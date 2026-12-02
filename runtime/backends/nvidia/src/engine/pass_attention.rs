@@ -442,7 +442,7 @@ impl PassAttention<'_> {
                         tile / tps * tokens_per + tile % tps * paged_flash::PAGED_FLASH_ROWS
                     };
                     let mut fc = paged_flash_split::paged_flash_split_launch_config(
-                        m, tokens_per, q_heads, splits,
+                        m, tokens_per, q_heads, head_dim, splits,
                     )
                     .ok_or("paged flash split launch")?;
                     fc.grid[1] = count;

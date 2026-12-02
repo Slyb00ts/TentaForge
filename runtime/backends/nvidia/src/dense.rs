@@ -472,7 +472,9 @@ impl KvE4m3Kernels {
         let head_dim = shape.head_dim;
         let t = target_of(card)?;
         let mut keep = Vec::new();
-        if flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits).is_none() {
+        if head_dim == paged_flash::PAGED_FLASH_WIDE_HEAD
+            || flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits).is_none()
+        {
             return Err(unserved_attention(head_dim, shape.q_heads, shape.kv_heads));
         }
         Ok(Self {
@@ -806,7 +808,11 @@ impl LlamaEngine {
             return Err(EngineError(format!("limits {limits:?} hold no step")));
         }
         let mut keep = Vec::new();
-        if flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits).is_none() {
+        // heads of 512 have their split attention, but this engine's layers are not built for them yet
+        if shape.head_dim == paged_flash::PAGED_FLASH_WIDE_HEAD
+            || flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits)
+                .is_none()
+        {
             return Err(unserved_attention(
                 shape.head_dim,
                 shape.q_heads,

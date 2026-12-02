@@ -31,8 +31,9 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::paged_flash::{
-    AttentionAccumulate, emit_half_rescale, emit_half_to_f32, emit_half_widen, emit_half_zero,
-    emit_mma_half, emit_piece_split, key_tile, paged_flash_supports,
+    AttentionAccumulate, PAGED_FLASH_WIDE_HEAD, emit_half_rescale, emit_half_to_f32,
+    emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, key_tile,
+    paged_flash_split_supports,
 };
 
 /// Positions a split covers (a multiple of every key tile) for a rank of many key heads. Part of the numerics of a row.
@@ -185,7 +186,7 @@ const FLASH_BLOCK_POSITIONS: u32 = 16;
 /// Whether the kernel is built for a model of `head_dim` and `q_heads` over `kv_heads` key heads.
 #[must_use]
 pub const fn paged_flash_decode_supports(head_dim: u32, q_heads: u32, kv_heads: u32) -> bool {
-    paged_flash_supports(head_dim)
+    paged_flash_split_supports(head_dim)
         && kv_heads != 0
         && q_heads.is_multiple_of(kv_heads)
         && q_heads / kv_heads <= 16
@@ -231,10 +232,11 @@ pub fn paged_flash_decode_launch_config(
 /// different pools), `scale` (`f32`): the split kernel's, so one workspace and one combine serve both. Then `tier_k`,
 /// `tier_v`, `tier_from`: a table entry at or past `tier_from` names slot `entry - tier_from` of a one-depth tier's
 /// mapped file, read over those bases (`u32::MAX` for none). Under single-precision accumulators a visible `-inf` score
-/// is NaN, so an infinite key makes its head NaN; half accumulators saturate an infinite score (`emit_half_to_f32`).
+/// is NaN, so an infinite key makes its head NaN; half accumulators saturate an infinite score (`emit_half_to_f32`), but
+/// at heads of 512 they widen exactly and take the rule as well.
 ///
 /// # Errors
-/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+/// [`EmitError::BadOperand`] for a head width [`paged_flash_split_supports`] refuses, or a builder error.
 pub fn paged_flash_decode_split_f16(
     target: Target,
     head_dim: u32,
@@ -307,14 +309,26 @@ fn paged_flash_decode_split(
             "a sliding window over an E4M3 pool is not built",
         ));
     }
-    if !paged_flash_supports(head_dim) {
+    if !paged_flash_split_supports(head_dim) {
         return Err(EmitError::BadOperand(
-            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
+            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144, or 512",
+        ));
+    }
+    // heads of 512: warps 0 and 2 form the scores over the first half of the head width, warps 1 and 3 over the second;
+    // every warp sums the two halves in `f32`, so all four hold the same scores
+    let wide_head = head_dim == PAGED_FLASH_WIDE_HEAD;
+    if wide_head && (e4m3 || windowed) {
+        return Err(EmitError::BadOperand(
+            "heads of 512 are built over an f16 pool without a window",
         ));
     }
     let d = head_dim;
     let key_tile = key_tile(d);
     let ksteps = d / 16;
+    // the 16-wide steps of the head width a warp's scores take
+    let qsteps = if wide_head { ksteps / 2 } else { ksteps };
+    // the halves' exchange: eight scores a lane of every warp
+    let exchange_bytes = 4 * 32 * 8 * 4;
     // The four warps all form the scores and the probabilities (the same bits); the output columns are shared: where the
     // 16-column pairs divide by four a warp owns a quarter of them (each output element keeps its own accumulation).
     let split_columns = (d / 16).is_multiple_of(4);
@@ -336,8 +350,18 @@ fn paged_flash_decode_split(
         ),
     )?;
     k.exact_block([128, 1, 1])?;
-    k.min_ctas(flash_split_rule(target).decode_blocks_per_sm);
-    k.shared(2 * tile_bytes, 0);
+    // a block of heads of 512 holds its scores' half, a quarter of the output and both halves' exchange: two an SM at the
+    // most, or it spills
+    let decode_blocks = flash_split_rule(target).decode_blocks_per_sm;
+    k.min_ctas(if wide_head {
+        decode_blocks.min(2)
+    } else {
+        decode_blocks
+    });
+    k.shared(
+        2 * tile_bytes + if wide_head { exchange_bytes } else { 0 },
+        0,
+    );
     for name in ["q", "k_pool", "v_pool", "table", "lens", "partial"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -451,8 +475,16 @@ fn paged_flash_decode_split(
         k.line(format!("@{idle} ret;"));
     }
 
+    // the half of the head width this warp's scores take (heads of 512)
+    let half_of = if wide_head {
+        let h = r(&mut k);
+        k.line(format!("and.b32 {h}, {wid}, 1;"));
+        Some(h)
+    } else {
+        None
+    };
     // Q fragments: the f32 rows rounded to half
-    let afr: Vec<[Reg; 4]> = (0..ksteps)
+    let afr: Vec<[Reg; 4]> = (0..qsteps)
         .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
         .collect();
     {
@@ -463,6 +495,9 @@ fn paged_flash_decode_split(
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
             k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+            if let Some(h) = half_of {
+                k.line(format!("mad.wide.u32 {a}, {h}, {}, {a};", qsteps * 64));
+            }
         }
         for (ks, f) in afr.iter().enumerate() {
             let off = ks as u32 * 64;
@@ -756,8 +791,15 @@ fn paged_flash_decode_split(
         } else {
             k.line(format!("mad.lo.u32 {kbase}, {hi}, 16, {kbase};"));
         }
+        if let Some(h) = half_of {
+            // the warp's half of the key row: its 16-byte pieces past the swizzle's reach
+            k.line(format!(
+                "mad.lo.u32 {kbase}, {h}, {}, {kbase};",
+                qsteps * 32
+            ));
+        }
         let kaddr = r(&mut k);
-        for ks in 0..ksteps {
+        for ks in 0..qsteps {
             if swizzled {
                 k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
                 k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
@@ -794,10 +836,47 @@ fn paged_flash_decode_split(
         }
     }
     for (c, h) in s.iter().zip(&s16) {
-        if windowed {
+        if windowed || wide_head {
             emit_half_widen(&mut k, *h, *c);
         } else {
             emit_half_to_f32(&mut k, *h, *c);
+        }
+    }
+    if wide_head {
+        // the two halves of the head width: each warp's scores through shared memory, then its partner's (warp `wid ^ 1`)
+        // added in `f32`, the same sum in both warps
+        let (xoff, xaddr) = (r(&mut k), r(&mut k));
+        let other_half = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+        k.line(format!("mad.lo.u32 {xoff}, {wid}, 32, {lane};"));
+        k.line(format!("shl.b32 {xoff}, {xoff}, 5;"));
+        k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
+        k.line(format!("add.u32 {xaddr}, {xaddr}, {};", 2 * tile_bytes));
+        for (nt, c) in s.iter().enumerate() {
+            k.line(format!(
+                "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
+                nt * 16,
+                c[0],
+                c[1],
+                c[2],
+                c[3]
+            ));
+        }
+        k.line("bar.sync 0;");
+        k.line(format!("xor.b32 {xoff}, {xoff}, 1024;"));
+        k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
+        k.line(format!("add.u32 {xaddr}, {xaddr}, {};", 2 * tile_bytes));
+        for (nt, c) in s.iter().enumerate() {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
+                other_half[0],
+                other_half[1],
+                other_half[2],
+                other_half[3],
+                nt * 16
+            ));
+            for (reg, other) in c.iter().zip(&other_half) {
+                k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+            }
         }
     }
     for c in &s {
@@ -818,7 +897,7 @@ fn paged_flash_decode_split(
         let (key, bad) = (r(&mut k), p(&mut k));
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
-                if windowed || !half {
+                if windowed || wide_head || !half {
                     k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
                     k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
                 }
@@ -1005,7 +1084,7 @@ fn paged_flash_decode_split(
         }
     }
     for (c, h) in o.iter().zip(&o16) {
-        if windowed {
+        if windowed || wide_head {
             emit_half_widen(&mut k, *h, *c);
         } else {
             emit_half_to_f32(&mut k, *h, *c);

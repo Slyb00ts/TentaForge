@@ -353,8 +353,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::U32(0),
             Arg::U32(q_heads as u32),
         ];
-        let sc = paged_flash_split_launch_config(m as u32, rows as u32, q_heads as u32, splits)
-            .ok_or("split launch")?;
+        let sc = paged_flash_split_launch_config(
+            m as u32,
+            rows as u32,
+            q_heads as u32,
+            d as u32,
+            splits,
+        )
+        .ok_or("split launch")?;
         let cc = paged_flash_combine_launch_config(m as u32, q_heads as u32, d as u32)
             .ok_or("combine launch")?;
         let run = || -> Result<(), Box<dyn std::error::Error>> {

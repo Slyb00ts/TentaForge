@@ -2728,7 +2728,12 @@ impl Engine {
         } else {
             mxfp4_gemm::TILED_STAGES
         };
-        if flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits).is_none() {
+        // heads of 512 have their split attention, but this engine's gated and quantised combines are not built for
+        // them
+        if shape.head_dim == paged_flash::PAGED_FLASH_WIDE_HEAD
+            || flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits)
+                .is_none()
+        {
             return Err(unserved_attention(
                 shape.head_dim,
                 shape.q_heads,
@@ -8794,7 +8799,7 @@ impl Engine {
                                 )
                                 .clamp(1, split.splits);
                                 let fc = paged_flash_split::paged_flash_split_launch_config(
-                                    m, tokens_per, q_heads, splits,
+                                    m, tokens_per, q_heads, head_dim, splits,
                                 )
                                 .ok_or("paged flash split launch")?;
                                 flash.launch(

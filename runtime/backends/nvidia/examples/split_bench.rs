@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let splits = length.div_ceil(base);
     let work = card.alloc((rows * q_heads * splits * (d + 4) * 4) as usize)?;
     let out = card.alloc((rows * q_heads * d * 4) as usize)?;
-    let fc = paged_flash_split_launch_config(rows, rows, heads, splits).ok_or("launch")?;
+    let fc = paged_flash_split_launch_config(rows, rows, heads, d, splits).ok_or("launch")?;
     let cc = paged_flash_combine_launch_config(rows, heads, d).ok_or("combine launch")?;
     let run = |split_only: bool| -> Result<(), Box<dyn std::error::Error>> {
         split.launch(

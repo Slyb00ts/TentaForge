@@ -31,7 +31,25 @@ pub const PAGED_FLASH_ROWS: u32 = 64;
 /// value tiles of 64 would not fit the static shared memory, and whose output fragments leave no registers for wider
 /// scores). Part of the numerics of a row, and one rule for every kernel of the family.
 pub(super) const fn key_tile(head_dim: u32) -> u32 {
-    if head_dim > 144 { 32 } else { 64 }
+    if head_dim > 256 {
+        16
+    } else if head_dim > 144 {
+        32
+    } else {
+        64
+    }
+}
+
+/// The head width past the paged kernels' 256 that the split attention (decode, prompt tile, plain combine) is built for:
+/// Gemma 4's full layers. Its tile is one pool block of keys; each half of the head width forms its half of the scores,
+/// and the two halves are summed in `f32` (`S_lo + S_hi`), one definition for the decode and the prompt tile.
+pub const PAGED_FLASH_WIDE_HEAD: u32 = 512;
+
+/// Whether the split attention is built for heads of `head_dim`: [`paged_flash_supports`]'s widths and
+/// [`PAGED_FLASH_WIDE_HEAD`].
+#[must_use]
+pub const fn paged_flash_split_supports(head_dim: u32) -> bool {
+    paged_flash_supports(head_dim) || head_dim == PAGED_FLASH_WIDE_HEAD
 }
 
 /// What the matrix unit accumulates `Q K^T` and `P V` in, in the split attention kernels (the decode kernel and the prompt
