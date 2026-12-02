@@ -21634,6 +21634,7 @@ mod vector_table_tests {
         };
         (
             ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 64,
@@ -22128,6 +22129,7 @@ pub(crate) mod tests {
 
         fn shape() -> ModelShape {
             ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 24,
@@ -24572,6 +24574,7 @@ pub(crate) mod tests {
         use super::{AttentionGeometry, RecurrentCache};
         use crate::kernels::program::Program;
         let mut shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -25424,6 +25427,7 @@ pub(crate) mod tests {
         };
         use crate::kernels::program::Program;
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 1,
@@ -25661,6 +25665,7 @@ pub(crate) mod tests {
             key_norm: 0x5000,
         };
         let qwen3 = |base: f32| tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -25678,6 +25683,7 @@ pub(crate) mod tests {
             recurrence: None,
         };
         let hybrid = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 64,
@@ -25850,6 +25856,7 @@ pub(crate) mod tests {
         );
         assert!(rows[44..].iter().all(|token| *token == 3));
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -25925,6 +25932,7 @@ pub(crate) mod tests {
             segmented_attention,
         };
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -26213,6 +26221,7 @@ pub(crate) mod tests {
             encode_segments_of, segment_fold_table, segmented_attention, segments_reservation,
         };
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -26416,6 +26425,7 @@ pub(crate) mod tests {
     /// converted file declares it: thirty-two heads of sixty-four over eight.
     fn llama_encoder() -> tenta_core_types::ModelShape {
         tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 16,
@@ -26504,6 +26514,7 @@ pub(crate) mod tests {
             );
         }
         let jina_v5_small = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -26521,6 +26532,7 @@ pub(crate) mod tests {
             recurrence: None,
         };
         let qwen38_27b = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 64,
@@ -28074,6 +28086,7 @@ mod lossy_prototype_tests {
         };
         (
             ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 64,
@@ -31123,6 +31136,7 @@ mod attention_residency_tests {
         };
         (
             ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 64,
@@ -31249,6 +31263,7 @@ mod attention_residency_tests {
     #[test]
     fn an_attention_only_model_keeps_its_attention_whole_on_both_sides() {
         let shape = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 36,
@@ -31359,6 +31374,7 @@ mod packed_prompt_tests {
 
     fn shape() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 64,

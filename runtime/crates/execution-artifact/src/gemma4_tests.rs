@@ -423,6 +423,12 @@ fn a_small_decoder_round_trips_through_the_codec_and_its_manifest() {
         (ple.name, ple.offset, ple.offset + ple.length),
         (GEMMA4_TABLE_PART, table.destination_offset, weights)
     );
+    // a gather reads one token's row: the table's bytes over its rows
+    assert_eq!(rest.row_bytes, 0);
+    assert_eq!(
+        ple.row_bytes * u64::from(table.destination_rows),
+        table.destination_length
+    );
     let constants: u64 = decoded
         .sources
         .iter()

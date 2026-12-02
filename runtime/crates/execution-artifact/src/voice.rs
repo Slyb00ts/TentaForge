@@ -174,6 +174,7 @@ impl VoiceMetadata {
     pub fn model_shape(&self) -> ExecutionArtifactResult<ModelShape> {
         self.admit()?;
         Ok(ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 6,

@@ -206,6 +206,23 @@ pub const fn cache_encodings() -> CacheEncodingRowRepr {
     }
 }
 
+/// **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
+/// widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning layers hold), never a price, so
+/// no placement word answers them; the engine's slice prices `tenta_pool_runtime::KvRows` of the closed shape. Asked
+/// first by [`kv_block_bytes`] and the working set, as AMD's `shape_of` and NVIDIA's `engine_shape` ask it.
+fn refuse_gemma4_text(shape: &ModelShapeRepr) -> AppleResult<()> {
+    if tenta_execution_artifact::gemma4_text_shapes()
+        .unwrap_or_default()
+        .iter()
+        .any(|(known, _)| shape.is_exactly(known))
+    {
+        return Err(AppleRefusal::PlacementUnanswered(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
+        ));
+    }
+    Ok(())
+}
+
 /// **What one block of the Metal engine's pool costs**: every cached layer — every layer of a dense
 /// shape, the attention layers of a recurrent one — holds a key and a value of `kv_elements`
 /// values a position, with no slack past the last block (the engine cuts exactly
@@ -221,6 +238,7 @@ pub fn kv_block_bytes(
     key_encoding: u32,
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
+    refuse_gemma4_text(shape)?;
     let Some(kind) = CacheKind::of_pair(key_encoding, value_encoding) else {
         return Err(AppleRefusal::PlacementUnanswered(
             "the Metal engine's cache holds fp16 beside fp16 or fp8-e4m3 beside fp8-e4m3, and no \
@@ -1356,6 +1374,7 @@ fn working_set_and_parts(
     chunk: u64,
     page: u64,
 ) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
+    refuse_gemma4_text(shape)?;
     let past_sixty_four =
         || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
     let buffers = engine_buffers(shape, seats, positions, chunk)?;
@@ -1693,5 +1712,46 @@ mod seat_record_tests {
             ..shape
         };
         assert_eq!(one_budget_seat_record_buffers(&dense, true), None);
+    }
+}
+
+#[cfg(test)]
+mod gemma4_text_tests {
+    use super::*;
+
+    /// **No placement word answers a Gemma 4 text shape** (ADR-0016 amendment of 2026-12-02, slice 4): the block word and
+    /// the working set refuse its wire shape (the widest figures, never a price) by the engine's sentence; Bielik's shape
+    /// still answers.
+    ///
+    /// **Mutation caught:** the block word's call of `refuse_gemma4_text` dropped (it answers 35 layers of 512); the
+    /// working set asks the block word too, so its own earlier call only refuses before its buffers are sized.
+    #[test]
+    fn no_placement_word_answers_a_gemma4_text_shape() {
+        let refused = |outcome: AppleResult<()>| match outcome {
+            Err(AppleRefusal::PlacementUnanswered(why)) => {
+                assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
+            }
+            other => panic!("{other:?}"),
+        };
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            let repr = shape_repr(&shape);
+            refused(
+                kv_block_bytes(
+                    &repr,
+                    KvBlockBytesRepr::ENCODING_FP16,
+                    KvBlockBytesRepr::ENCODING_FP16,
+                )
+                .map(|_| ()),
+            );
+            refused(working_set(PoolMode::Seats, &repr, 1, 4096, 256, 16_384).map(|_| ()));
+        }
+        let bielik = shape_repr(&tenta_execution_artifact::dense_native_shapes()[0]);
+        kv_block_bytes(
+            &bielik,
+            KvBlockBytesRepr::ENCODING_FP16,
+            KvBlockBytesRepr::ENCODING_FP16,
+        )
+        .expect("Bielik's block answers");
     }
 }

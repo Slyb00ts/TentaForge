@@ -51,6 +51,7 @@ pub(crate) const fn is_dense(kind: ResidentProfileKind) -> bool {
 /// The widths of a dense decoder's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DenseWidths {
+    /// The key/value pool's rows (every layer of a Bielik-shaped model; a Gemma 4 model's `KvRows`).
     pub layers: u64,
     pub hidden: u64,
     pub feed_forward: u64,
@@ -59,7 +60,7 @@ pub(crate) struct DenseWidths {
     pub head_dim: u64,
     pub kv_elements: u64,
     pub vocabulary: u64,
-    /// Every block of the model (the key/value pool's `layers` are its owning ones on a Gemma 4 model).
+    /// Every block of the model (the key/value pool's `layers` are its rows on a Gemma 4 model).
     pub blocks: u64,
     /// The per-layer input values a token carries through a step (Gemma 4's `layers × per_layer`, none on Bielik).
     pub per_layer_inputs: u64,
@@ -84,31 +85,36 @@ pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
         || gemma4_block(shape).is_some()
 }
 
-/// **The Gemma 4 block of a closed Gemma 4 shape** (`tenta_execution_artifact::gemma4_text_shapes`): the per-layer table
-/// the shape cannot carry (which layers own keys and values), `None` for every other shape.
+/// **The closed Gemma 4 shape a shape names, with its block** (`tenta_execution_artifact::gemma4_text_shapes`): the
+/// honest shape, its key/value layout included, which `ModelShapeRepr` has no word for, and the block beside it; `None`
+/// for every other shape.
 pub(crate) fn gemma4_block(
     shape: &ModelShapeRepr,
-) -> Option<tenta_execution_artifact::Gemma4Metadata> {
+) -> Option<(
+    tenta_core_types::ModelShape,
+    tenta_execution_artifact::Gemma4Metadata,
+)> {
     tenta_execution_artifact::gemma4_text_shapes()
         .ok()?
         .into_iter()
         .find(|(known, _)| shape.is_exactly(known))
-        .map(|(_, block)| block)
 }
 
 /// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
-/// its owning layers alone (the shared layers read their producer's keys and values and hold no pool rows), each row the
-/// widest head's.
+/// the shared row layout of its honest shape (`tenta_pool_runtime::KvRows`): its owning layers packed into rows of the
+/// widest owning layer's width (E2B: 9 rows of 512), its shared layers holding none.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
-    if let Some(block) = gemma4_block(shape) {
+    if let Some((honest, block)) = gemma4_block(shape) {
+        let rows = tenta_pool_runtime::KvRows::of(&honest)
+            .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         return Ok(DenseWidths {
-            layers: u64::from(block.owning_layers()),
+            layers: rows.rows() as u64,
             hidden: shape.hidden,
             feed_forward: shape.feed_forward,
             query_heads: shape.query_heads,
             kv_heads: shape.kv_heads,
             head_dim: shape.head_dim,
-            kv_elements: shape.kv_elements,
+            kv_elements: rows.row_elements() as u64,
             vocabulary: shape.vocabulary,
             blocks: shape.layers,
             per_layer_inputs: shape.layers * u64::from(block.per_layer_input),

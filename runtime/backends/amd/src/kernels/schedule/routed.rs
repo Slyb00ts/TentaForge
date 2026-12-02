@@ -600,6 +600,7 @@ mod tests {
     #[test]
     fn a_wide_pass_runs_the_block_in_sub_passes_over_its_own_rows() {
         let shape = ModelShape {
+            kv_layout: None,
             layers: 16,
             hidden: 2_048,
             feed_forward: 1_024,

@@ -147,6 +147,18 @@ pub(crate) fn cache_encodings() -> tenta_device::plugin::repr::CacheEncodingRowR
 /// **A model shape as this backend's engines read it**, or the refusal that says which figure does
 /// not fit this platform's words. The host admitted the shape's rules; this is the conversion.
 pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
+    // **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
+    // widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning layers hold), never a price,
+    // so no placement word answers them; the engine's slice prices `tenta_pool_runtime::KvRows` of the closed shape.
+    if tenta_execution_artifact::gemma4_text_shapes()
+        .unwrap_or_default()
+        .iter()
+        .any(|(known, _)| repr.is_exactly(known))
+    {
+        return Err(unanswered(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
+        ));
+    }
     // **A routed-stream shape has no engine here yet** (ADR-0068): no figure of this backend's
     // describes it, so a placement word answers none rather than the figures of another engine.
     if repr.stream.stream_present != 0 {
@@ -167,6 +179,7 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
         None
     };
     Ok(ModelShape {
+        kv_layout: None,
         moe: repr.moe.shape(),
         stream: repr.stream.shape(),
         layers: word(repr.layers)?,
@@ -2456,6 +2469,7 @@ mod tests {
 
     fn qwen38_27b() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 64,
@@ -2485,6 +2499,7 @@ mod tests {
     /// eight a token, every layer routed, no shared expert.
     fn olmoe() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: Some(MoeShape {
                 expert_count: 64,
                 top_k: 8,
@@ -2709,6 +2724,27 @@ mod tests {
         );
     }
 
+    /// **No placement word answers a Gemma 4 text shape** (ADR-0016 amendment of 2026-12-02, slice 4): its wire shape
+    /// carries the widest figures (35 layers of 512 on E2B), never a price, so `shape_of`, the one door of every
+    /// placement word, refuses it by the engine's sentence; Bielik's shape still answers.
+    ///
+    /// **Mutation caught:** the closed-shape test dropped from `shape_of` (the block word answers 35 layers of 512).
+    #[test]
+    fn no_placement_word_answers_a_gemma4_text_shape() {
+        use KvBlockBytesRepr as Kv;
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            match kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
+                Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
+                    assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let bielik = tenta_execution_artifact::dense_native_shapes()[0];
+        shape_of(&repr(&bielik)).expect("Bielik's shape answers");
+    }
+
     /// **A routed shape loads under schedule class 4 alone, and a span or a shape the routed engine
     /// is not written for is refused by name** (slice S7): `admit_shape` — which every load's first
     /// weights write asks (`plugin::resident`) — admits OLMoE under class 4 and refuses it under
@@ -2872,6 +2908,7 @@ mod tests {
     /// `bielik-7b-Q4_K_M.gguf`'s shape, as its header declares it.
     fn bielik_7b() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 40,
@@ -2961,6 +2998,7 @@ mod tests {
     /// `jina-v5-small-retrieval-Q5_K_M.gguf`'s shape, as its header declares it: dense `qwen3`.
     fn jina_v5_small() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 28,
@@ -3430,6 +3468,7 @@ mod tests {
     fn a_bidirectional_encoders_working_set_follows_its_pass() {
         use crate::kernels::working::{Widths, Working};
         let encoder = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 16,
@@ -3590,6 +3629,7 @@ mod tests {
     #[test]
     fn under_one_budget_an_encoders_working_set_is_constant_in_the_id_bound() {
         let llama_encoder = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 16,

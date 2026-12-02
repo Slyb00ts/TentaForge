@@ -5520,6 +5520,7 @@ mod tests {
     fn the_k_quant_gemma_directory_reaches_metadata_the_codec_admits() {
         use crate::QuantizationType::{Q4K, Q5K, Q6K, Q8_0};
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 24,
@@ -5686,6 +5687,7 @@ mod tests {
     #[test]
     fn an_mlx_gemma_directory_reaches_metadata_the_codec_admits() {
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 24,
@@ -5753,6 +5755,7 @@ mod tests {
     fn gemma_constructor_preserves_declared_geometry_and_leaves_the_projector_on_host() {
         let directory = gemma_directory();
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 24,
@@ -5845,6 +5848,7 @@ mod tests {
 
     /// The Nemotron shape both converted files declare.
     const NEMOTRON_SHAPE: tenta_core_types::ModelShape = tenta_core_types::ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 16,
@@ -5956,6 +5960,7 @@ mod tests {
 
     /// The jina v5 small shape its MLX repository declares.
     const JINA_MLX_SHAPE: tenta_core_types::ModelShape = tenta_core_types::ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 28,

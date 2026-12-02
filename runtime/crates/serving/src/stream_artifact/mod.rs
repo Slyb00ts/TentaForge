@@ -362,6 +362,7 @@ pub fn stream_shape(document: &GgufDocument) -> ServingResult<ModelShape> {
         .and_then(|units| usize::try_from(units).ok())
         .ok_or_else(|| refusal("the file has no shared expert unit"))?;
     let shape = ModelShape {
+        kv_layout: None,
         layers,
         hidden: unsigned(document, "embedding_length")?,
         feed_forward: expert_width,

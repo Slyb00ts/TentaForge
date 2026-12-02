@@ -731,6 +731,7 @@ mod tests {
 
     fn shape() -> ModelShape {
         ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 1,
@@ -888,6 +889,7 @@ mod tests {
         metadata.per_layer_input = 512;
         metadata.schedule_class = 1;
         metadata.shape = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 24,

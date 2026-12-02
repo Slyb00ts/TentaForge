@@ -2235,6 +2235,7 @@ pub(crate) mod tests {
     #[test]
     fn canonical_shape_identity_includes_float_bits_and_recurrence_tag() {
         let mut shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 40,
@@ -2276,6 +2277,7 @@ pub(crate) mod tests {
             ContentHash::new(SchemaId::new(domain, 1).expect("hash schema"), [byte; 32])
         };
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 1,
@@ -2327,6 +2329,7 @@ pub(crate) mod tests {
     #[test]
     fn recurrent_shape_and_snapshot_match_independent_goldens() {
         let shape = tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 1,

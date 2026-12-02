@@ -305,6 +305,7 @@ impl VisionMetadata {
         let hidden = self.hidden as usize;
         let heads = self.heads as usize;
         Ok(ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: self.blocks as usize,

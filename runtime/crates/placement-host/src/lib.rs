@@ -482,6 +482,70 @@ pub const fn weights_on_device(
     }
 }
 
+/// **A weights part read by gather, one row a token** (ADR-0016 amendment of 2026-12-02, decision 5: Gemma 4's
+/// per-layer token table, the `per-layer-token-table` part): it lies at the arena's tail from `start`, on a page, and a
+/// pass reads `row_bytes` of it a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherPart {
+    pub start: u64,
+    pub row_bytes: u64,
+}
+
+/// **Where the weight fit put an arena that ends in a gather part** ([`place_gather_part`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherPlacement {
+    /// Bytes at the start of the arena in the device's own memory.
+    pub card: u64,
+    /// Bytes past them in host memory: the whole gather part where it left the card, and any of the rest the fit could
+    /// not hold.
+    pub host: u64,
+    /// Whether the gather part lies in host memory (its rows reach a pass by gather from there).
+    pub part_in_host: bool,
+    /// **The gather's price on the device**: where the part is in host memory, the bytes of the rows a pass of
+    /// `rows` gathers onto the card (a working-set part, pass scratch); zero where the part is on the card.
+    pub gather_bytes: u64,
+}
+
+/// **The fit of an arena whose tail is a gather part** (ADR-0016 amendment of 2026-12-02, decision 5): the part is the
+/// first to leave the card, and whole. Where the fit's `on_device` holds the arena, everything is on the card. Where it
+/// does not, the part goes to host memory whole (a gather reads its rows from one place, so a part split between the
+/// card and the host would be read from neither), the card keeps at most the arena's head before it, and a pass's
+/// gathered rows are priced on the card: `rows` rows of the part's `row_bytes`. `None` for a part that does not lie
+/// inside the arena on a [`SPILL_PAGE`], or a price past a word.
+#[must_use]
+pub const fn place_gather_part(
+    arena: u64,
+    on_device: u64,
+    part: GatherPart,
+    rows: u64,
+) -> Option<GatherPlacement> {
+    if part.start > arena || !part.start.is_multiple_of(SPILL_PAGE) || part.row_bytes == 0 {
+        return None;
+    }
+    if on_device >= arena {
+        return Some(GatherPlacement {
+            card: arena,
+            host: 0,
+            part_in_host: false,
+            gather_bytes: 0,
+        });
+    }
+    let card = if on_device < part.start {
+        on_device
+    } else {
+        part.start
+    };
+    let Some(gather_bytes) = rows.checked_mul(part.row_bytes) else {
+        return None;
+    };
+    Some(GatherPlacement {
+        card,
+        host: arena - card,
+        part_in_host: true,
+        gather_bytes,
+    })
+}
+
 /// **What a diagnostic budget leaves**: the budget less what the engine allocated since `started`
 /// was read, and never more than the device has `now`.
 ///

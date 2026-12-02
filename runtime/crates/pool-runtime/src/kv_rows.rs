@@ -1,0 +1,128 @@
+// =============================================================================
+// File: kv_rows.rs
+// Description: The one per-layer layout of a key/value pool's rows (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width.
+// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2);
+// =============================================================================
+
+//! **What a pool's row is.** A pool is cut into arenas of one row width each (a position's keys, or its values, of one
+//! row). A model whose every attention layer owns keys and values of one width gives each attention layer its own row,
+//! as every pool did before this module: its rows are its attention layers and its row width is its `kv_elements`, so
+//! its block bytes are byte for byte what they were. A model that states its layers one by one (a
+//! [`tenta_core_types::KvLayout`]: Gemma 4) has rows of its widest owning layer's width, its owning layers packed into
+//! them in layer order (a layer goes into the current row where it fits in what is left of it, else it opens the next
+//! row), and its shared layers hold no row: each maps to the place of the layer it reads.
+//!
+//! E2B: 12 sliding layers of 256 and 3 full layers of 512 pack into 9 rows of 512 (two sliding layers a row), 4,608
+//! elements a position, against the 15 rows of 512 a layer a row would hold and the 35 the widest shape states.
+//!
+//! **One layout every device reads.** A backend writes and reads a layer's keys and values at [`KvRows::place`] and
+//! prices its pool by [`KvRows::rows`] and [`KvRows::block_bytes`]; it decides neither.
+
+use tenta_core_types::{LayerKv, ModelShape};
+
+/// **Where one layer's keys and values lie in a pool's rows**: row `row`, elements `offset .. offset + width` of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowPlace {
+    pub row: usize,
+    pub offset: usize,
+    pub width: usize,
+}
+
+/// **The rows of a model's key/value pool and every layer's place in them.**
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvRows {
+    row_elements: usize,
+    rows: usize,
+    /// One a model layer: its producer's place; `None` for a layer that reads no cache (a recurrent layer).
+    places: Vec<Option<RowPlace>>,
+}
+
+impl KvRows {
+    /// **The rows of `shape`'s pool**: its owning layers packed in layer order into rows of the widest owning layer's
+    /// width, each shared layer at its producer's place. `None` for a shape with no owning layer, a layer wider than
+    /// the row, or a shared layer whose producer owns no place.
+    #[must_use]
+    pub fn of(shape: &ModelShape) -> Option<Self> {
+        let layers: Vec<Option<LayerKv>> = (0..shape.layers)
+            .map(|layer| shape.layer_kv(layer))
+            .collect();
+        let row_elements = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(layer, kv)| kv.filter(|kv| kv.owns(layer)))
+            .map(|kv| kv.widths.kv_elements)
+            .max()
+            .filter(|width| *width > 0)?;
+        let mut places: Vec<Option<RowPlace>> = vec![None; layers.len()];
+        // the row being filled and the elements of it already taken
+        let mut cursor: Option<(usize, usize)> = None;
+        let mut rows = 0;
+        for (layer, kv) in layers.iter().enumerate() {
+            let Some(kv) = kv.filter(|kv| kv.owns(layer)) else {
+                continue;
+            };
+            let width = kv.widths.kv_elements;
+            let (row, offset) = match cursor {
+                Some((row, taken)) if taken + width <= row_elements => (row, taken),
+                _ => {
+                    rows += 1;
+                    (rows - 1, 0)
+                }
+            };
+            cursor = Some((row, offset + width));
+            *places.get_mut(layer)? = Some(RowPlace { row, offset, width });
+        }
+        for (layer, kv) in layers.iter().enumerate() {
+            if let Some(kv) = kv.filter(|kv| !kv.owns(layer)) {
+                let producer = (*places.get(kv.producer)?)?;
+                if producer.width != kv.widths.kv_elements {
+                    return None;
+                }
+                *places.get_mut(layer)? = Some(producer);
+            }
+        }
+        Some(Self {
+            row_elements,
+            rows,
+            places,
+        })
+    }
+
+    /// **The pool's rows**: the arenas a pool holds a side of (its `cache_layers`).
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The elements of one row: the widest owning layer's key/value elements.
+    #[must_use]
+    pub const fn row_elements(&self) -> usize {
+        self.row_elements
+    }
+
+    /// **Where layer `layer` reads and (where it owns them) writes its keys and values**: its producer's place; `None`
+    /// for a layer that reads no cache or past the layers.
+    #[must_use]
+    pub fn place(&self, layer: usize) -> Option<RowPlace> {
+        self.places.get(layer).copied().flatten()
+    }
+
+    /// The key/value elements one position holds in the pool, one side: every row at its width.
+    #[must_use]
+    pub const fn elements_per_position(&self) -> usize {
+        self.rows * self.row_elements
+    }
+
+    /// **One row's block of `block_positions` positions at `element_bytes` an element, one side**: what a pool block
+    /// costs a row (`key_bytes_per_block`, and the same for the values), `None` past 64 bits.
+    #[must_use]
+    pub fn block_bytes(&self, block_positions: u64, element_bytes: u64) -> Option<u64> {
+        (self.row_elements as u64)
+            .checked_mul(block_positions)?
+            .checked_mul(element_bytes)
+    }
+}
+
+#[cfg(test)]
+#[path = "kv_rows_tests.rs"]
+mod tests;

@@ -227,6 +227,7 @@ pub(crate) fn gemma_literal() -> (ResidentMetadata, Vec<u8>, Vec<u8>) {
         model_snapshot_hash: content(),
         architecture_name: "gemma-embedding".to_owned(),
         shape: ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: LAYERS,

@@ -608,6 +608,19 @@ fn a_served_window_has_one_constructor_a_shipped_build_can_reach() {
             // split. Numbers a host reads and hands on; none of them reaches memory, and the
             // decision that does still has no constructor outside `tenta-placement`.
             "pub const fn weights_on_device(",
+            // The ADR-0016 amendment of 2026-12-02 (slice 4): a gather part (Gemma 4's per-layer token table) is the
+            // first to leave the card, whole, and its gathered rows are priced. Numbers, as the fit's are.
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+            "pub struct GatherPart {",
+            "pub start: u64,",
+            "pub row_bytes: u64,",
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+            "pub struct GatherPlacement {",
+            "pub card: u64,",
+            "pub host: u64,",
+            "pub part_in_host: bool,",
+            "pub gather_bytes: u64,",
+            "pub const fn place_gather_part(",
             "pub const fn budgeted_available(started: u64, now: u64, budget: u64) -> u64 {",
             "pub const HOST_RESERVE: u64 = 2 << 30;",
             "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
@@ -1924,5 +1937,80 @@ fn a_fitted_pool_holds_the_backends_block_of_positions_each_up_to_every_seat() {
     assert_eq!(
         shape.fitted_pool_positions(usize::MAX, usize::MAX, usize::MAX),
         usize::MAX
+    );
+}
+
+/// **A gather part is the first to leave the card, and whole** (ADR-0016 amendment of 2026-12-02, decision 5): an arena
+/// the fit holds stays on the card with no gather priced; a fit short of the arena sends the whole part to host memory
+/// before any of the head (the card keeps the head up to the part, never a piece of the part), a fit short of the head
+/// keeps what it holds of it; and the gathered rows of a pass are priced where the part left. E2B's figures: a table of
+/// 262,144 rows of 7,350 bytes at the arena's tail, 128 rows a pass gathering 940,800 bytes.
+///
+/// **Mutation caught:** a piece of the part left on the card (the fit's bytes kept past the part's start), the gather
+/// priced for a part on the card, or a part off a page admitted.
+#[test]
+fn a_gather_part_leaves_the_card_first_and_whole() {
+    use super::{GatherPart, GatherPlacement, place_gather_part};
+    let row_bytes = 8_960 / 256 * 210;
+    let table = 262_144 * row_bytes;
+    let start = 1_400 * 4_096;
+    let arena = start + table;
+    let part = GatherPart { start, row_bytes };
+    assert_eq!(
+        place_gather_part(arena, arena, part, 128),
+        Some(GatherPlacement {
+            card: arena,
+            host: 0,
+            part_in_host: false,
+            gather_bytes: 0
+        })
+    );
+    // short by a byte: the whole table leaves, the head stays
+    let short = place_gather_part(arena, arena - 1, part, 128).expect("a placement");
+    assert_eq!(
+        (short.card, short.host, short.part_in_host),
+        (start, table, true)
+    );
+    assert_eq!(short.gather_bytes, 940_800);
+    // short of the head too: the card keeps what the fit holds of it
+    let shorter = place_gather_part(arena, start - 4_096, part, 1).expect("a placement");
+    assert_eq!((shorter.card, shorter.host), (start - 4_096, table + 4_096));
+    assert_eq!(shorter.gather_bytes, row_bytes);
+    // a part off a page, past the arena or of no row is refused
+    assert_eq!(
+        place_gather_part(
+            arena,
+            0,
+            GatherPart {
+                start: start + 1,
+                row_bytes
+            },
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        place_gather_part(
+            start,
+            0,
+            GatherPart {
+                start: arena,
+                row_bytes
+            },
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        place_gather_part(
+            arena,
+            0,
+            GatherPart {
+                start,
+                row_bytes: 0
+            },
+            1
+        ),
+        None
     );
 }

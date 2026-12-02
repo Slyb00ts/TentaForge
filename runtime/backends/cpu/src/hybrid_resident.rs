@@ -669,6 +669,7 @@ mod tests {
         value_heads: usize,
     ) -> tenta_core_types::ModelShape {
         tenta_core_types::ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers,

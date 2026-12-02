@@ -120,6 +120,7 @@ impl PostNormMetadata {
         let hidden = self.hidden as usize;
         let heads = self.heads as usize;
         Ok(ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: self.layers as usize,

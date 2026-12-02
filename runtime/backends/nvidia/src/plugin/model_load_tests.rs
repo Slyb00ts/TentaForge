@@ -466,6 +466,23 @@ fn the_gemma4_text_profile_is_refused_by_name() {
     }
 }
 
+/// **No placement word answers a Gemma 4 text shape** (ADR-0016 amendment of 2026-12-02, slice 4): `engine_shape`, which
+/// the block and working-set words ask, refuses its wire shape (the widest figures, never a price) by the engine's
+/// sentence.
+///
+/// **Mutation caught:** the closed-shape test dropped (the block word answers 35 layers of 512).
+#[test]
+fn no_placement_word_answers_a_gemma4_text_shape() {
+    for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes") {
+        match crate::plugin::placement::engine_shape(&super::shape_repr(&shape)) {
+            Err(NvidiaRefusal::PlacementUnanswered(why)) => {
+                assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// **Every other registered profile is refused by name**, and so is a reference to no profile.
 #[test]
 fn every_other_profile_is_refused() {

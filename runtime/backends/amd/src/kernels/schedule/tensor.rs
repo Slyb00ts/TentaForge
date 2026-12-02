@@ -6900,6 +6900,7 @@ mod residency_tests {
             full_attention_interval: 4,
         };
         let shape = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 64,

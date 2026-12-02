@@ -18,8 +18,10 @@
 //! `attn_v` or `attn_k_norm`.
 //!
 //! **Two weights parts** (decision 5): the per-layer token table is read by gather, one row a token, so it lies last in
-//! the weights span, on a 4 KiB page, and [`gemma4_weight_parts`] names it apart from the rest. Here the part is only
-//! named, a byte range: no planner reads it yet, and placing it in host memory is slice 4's.
+//! the weights span, on a 4 KiB page, and [`gemma4_weight_parts`] names it apart from the rest with its row's bytes. The
+//! rule that sends it to host memory first and whole and prices its gather is written and tested
+//! (`tenta_placement_host::place_gather_part`), but no planner calls it yet: AMD, NVIDIA and the Apple GPU adopt it in
+//! slices 5 to 7, beside `tenta_pool_runtime::KvRows` and `tenta_schedule::shared_kv`.
 //!
 //! There are no layer records: the sources are found by name and the block's table, as the post-norm encoder's are. Two
 //! regions (prefill and decode) cover every layer with the key/value cache's state role.
@@ -30,7 +32,7 @@ use super::{
 };
 use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
-use tenta_core_types::{ContentHash, ModelShape};
+use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
 
 /// The domain of metadata version 10, which only this profile carries: one byte longer than the domains of versions 1
 /// to 9.
@@ -215,8 +217,8 @@ pub fn gemma4_e2b_block() -> ExecutionArtifactResult<Gemma4Metadata> {
 }
 
 /// **The closed shapes of the profile's files, each with its block**: a backend that is handed only a shape (the
-/// placement words, asked before any load) finds the per-layer table there, which [`Gemma4Metadata::model_shape`] cannot
-/// carry. One row a file the profile admits: E2B's today.
+/// placement words, asked before any load, carry `ModelShapeRepr`, which has no word for the per-layer table) finds the
+/// honest shape there, its [`KvLayout`] included, and the block beside it. One row a file the profile admits: E2B's today.
 ///
 /// # Errors
 ///
@@ -340,17 +342,68 @@ impl Gemma4Metadata {
         Ok(())
     }
 
-    /// **The model shape the block determines** — the widest of each per-layer figure: the widest feed-forward and head,
-    /// every head's elements rotated, the full layers' rotary base (the sliding layers' where there is no full layer), no
-    /// recurrence.
+    /// **The key/value layers the block's table states** (slice 4): each layer sliding (the windowed kind, the block's
+    /// window) or full, the first [`Gemma4Metadata::owning_layers`] owning their keys and values of `kv_heads` heads of
+    /// their kind's width, every later one reading the last owning layer of its kind. Each kind rotates every pair of its
+    /// head: the full layers' factors (`rope_freqs`, a weight, not a block word) leave 64 of E2B's 256 pairs turning and
+    /// the rest at an angle of about `10^-30`, which the CPU oracle turns as llama.cpp does, so the statement is the
+    /// definition's.
     ///
-    /// **Not a price.** `ModelShape` has one key/value width and one rotary width for every layer, so it cannot say
-    /// what this model holds, and these figures over-state it: E2B's shape counts 35 layers of 512 key/value elements a
-    /// position (17,920), where 15 layers own keys and values, 12 sliding at 256 and 3 full at 512 (4,608, 3.9 times
-    /// less, and past the 512-position window only the 3 full layers' 1,536 grow); and it rotates 512 elements of a full
-    /// head where `rope_freqs` turns 64 of its 256 pairs. The shape must be replaced by one that carries the per-layer
-    /// table before any pricing reads it (the amendment's slice 4); until then every backend refuses the profile at its
-    /// load, so no pool is cut from these figures.
+    /// # Errors
+    ///
+    /// A block [`Gemma4Metadata::admit`] refuses, or one past the layout's bounds.
+    pub fn kv_layout(&self) -> ExecutionArtifactResult<KvLayout> {
+        self.admit()?;
+        let kind = |attention: u32, window: Option<usize>| {
+            self.layers
+                .iter()
+                .find(|layer| layer.attention == attention)
+                .map(|layer| {
+                    let head = layer.head_width as usize;
+                    AttentionWidths {
+                        kv_elements: self.kv_heads as usize * head,
+                        head_dim: head,
+                        rotated_pairs: head / 2,
+                        window,
+                    }
+                })
+        };
+        let sliding = kind(GEMMA4_SLIDING_ATTENTION, Some(self.sliding_window as usize));
+        let full = kind(GEMMA4_FULL_ATTENTION, None);
+        // a kind no layer has takes the other's figures: no layer reads them
+        let (sliding, full) = match (sliding, full) {
+            (Some(sliding), Some(full)) => (sliding, full),
+            (Some(sliding), None) => (
+                sliding,
+                AttentionWidths {
+                    window: None,
+                    ..sliding
+                },
+            ),
+            (None, Some(full)) => (
+                AttentionWidths {
+                    window: Some(self.sliding_window as usize),
+                    ..full
+                },
+                full,
+            ),
+            (None, None) => return Err(refusal("the Gemma 4 text block has no layer")),
+        };
+        let windowed: Vec<bool> = self
+            .layers
+            .iter()
+            .map(|layer| layer.attention == GEMMA4_SLIDING_ATTENTION)
+            .collect();
+        KvLayout::new(&windowed, self.owning_layers() as usize, sliding, full)
+            .ok_or_else(|| refusal("the Gemma 4 per-layer table is not a key/value layout"))
+    }
+
+    /// **The model shape the block determines**: the per-layer table as its [`KvLayout`]
+    /// ([`Gemma4Metadata::kv_layout`]), which is what a pool and a working set are priced by (E2B: 15 owning layers,
+    /// 12 sliding of 256 and 3 full of 512, 4,608 key/value elements a position), and beside it the widest of each
+    /// per-layer figure, which `ModelShapeRepr` carries across the Plugin ABI and a backend recognises the closed shape
+    /// by: the widest feed-forward and head, the full layers' rotary base (the sliding layers' where there is no full
+    /// layer), no recurrence. The widest figures are never a price (35 layers of 512 would over-state E2B 3.9 times).
     pub fn model_shape(&self) -> ExecutionArtifactResult<ModelShape> {
         self.admit()?;
         let head_dim = self
@@ -365,6 +418,7 @@ impl Gemma4Metadata {
             self.sliding_rope_base_bits
         };
         Ok(ModelShape {
+            kv_layout: Some(self.kv_layout()?),
             moe: None,
             stream: None,
             layers: self.layers.len(),
@@ -738,11 +792,17 @@ pub struct Gemma4WeightPart {
     pub name: &'static str,
     pub offset: u64,
     pub length: u64,
+    /// **The bytes a gather reads of it a row** (a token's row of the per-layer token table); zero for the part read
+    /// as matrices. `tenta_placement_host::place_gather_part` prices a pass's gathered rows by it (written and tested; no
+    /// planner calls it until slices 5 to 7).
+    pub row_bytes: u64,
 }
 
 /// **The two weights parts of laid-out Gemma 4 metadata**, in arena order: every matrix but the per-layer token table,
-/// then the table, the span's tail from its page to the span's end. This only names the two ranges (decision 5): no
-/// planner reads them yet, and placing the tail in host memory is slice 4's.
+/// then the table, the span's tail from its page to the span's end, with the bytes of one of its rows. The table is a
+/// gather part (decision 5): `tenta_placement_host::place_gather_part` is the rule that sends it to host memory first and
+/// whole when the card cannot hold the arena and prices a pass's gathered rows; it is written and tested, no planner
+/// calls it yet, and the backends adopt it in slices 5 to 7.
 ///
 /// # Errors
 ///
@@ -751,25 +811,33 @@ pub fn gemma4_weight_parts(
     metadata: &ResidentMetadata,
 ) -> ExecutionArtifactResult<[Gemma4WeightPart; 2]> {
     let (offsets, layout) = constructor_offsets(&metadata.sources)?;
-    let table = metadata
+    let (table, row_bytes) = metadata
         .sources
         .iter()
         .zip(&offsets)
         .find(|(source, _)| {
             source.name == GEMMA4_TABLE_SOURCE && source.destination_span == WEIGHTS_SPAN_KIND
         })
-        .map(|(_, offset)| *offset)
-        .ok_or_else(|| refusal("the Gemma 4 metadata holds no per-layer token table"))?;
+        .and_then(|(source, offset)| {
+            let rows = u64::from(source.destination_rows);
+            (rows > 0 && source.destination_length.is_multiple_of(rows))
+                .then(|| (*offset, source.destination_length / rows))
+        })
+        .ok_or_else(|| {
+            refusal("the Gemma 4 metadata holds no per-layer token table of whole rows")
+        })?;
     Ok([
         Gemma4WeightPart {
             name: GEMMA4_WEIGHTS_PART,
             offset: 0,
             length: table,
+            row_bytes: 0,
         },
         Gemma4WeightPart {
             name: GEMMA4_TABLE_PART,
             offset: table,
             length: layout.weight_length - table,
+            row_bytes,
         },
     ])
 }

@@ -929,6 +929,7 @@ dependencies = [
  "ring",
  "sha2",
  "tenta-cache",
+ "tenta-core-types",
  "tenta-device",
  "tenta-execution-artifact",
  "tenta-placement-host",

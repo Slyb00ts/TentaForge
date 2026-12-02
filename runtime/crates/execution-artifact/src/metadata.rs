@@ -622,6 +622,9 @@ impl ResidentMetadata {
             model_snapshot_hash,
             architecture_name,
             shape: ModelShape {
+                // The key/value layout is the Gemma 4 block's table (the wire shape carries none); a block it
+                // cannot state is refused where the shape is held to the block's.
+                kv_layout: gemma4.as_ref().and_then(|block| block.kv_layout().ok()),
                 // The routed block's counts are the shape's (the wire shape carries none); under
                 // version 8 they are the stream block's router record, and its stream shape the
                 // shape's stream block.
@@ -952,6 +955,7 @@ fn validate_attention_kinds(
 #[must_use]
 pub fn dense_native_shapes() -> [ModelShape; 2] {
     let dense_7b = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 40,
@@ -969,6 +973,7 @@ pub fn dense_native_shapes() -> [ModelShape; 2] {
         recurrence: None,
     };
     let dense_11b = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 50,
@@ -988,12 +993,23 @@ pub fn dense_native_shapes() -> [ModelShape; 2] {
     [dense_7b, dense_11b]
 }
 
-fn validate_shape(
-    metadata: &ResidentMetadata,
-    profile: ResidentProfileKind,
-) -> ExecutionArtifactResult<()> {
+/// **The closed shapes [`validate_shape`] admits under the profiles whose rule is this module's**: the dense native
+/// pair, the mixed 27B, the `qwen3` identities, the small Qwen3.5 hybrids, the Llama bidirectional encoders and
+/// EmbeddingGemma 2.
+struct ProfileShapes {
+    dense_7b: ModelShape,
+    dense_11b: ModelShape,
+    mixed: ModelShape,
+    qwen3: [ModelShape; 5],
+    qwen35: [ModelShape; 3],
+    llama_bidirectional: ModelShape,
+    gemma: ModelShape,
+}
+
+fn profile_shapes() -> ProfileShapes {
     let [dense_7b, dense_11b] = dense_native_shapes();
     let mixed = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 64,
@@ -1027,6 +1043,7 @@ fn validate_shape(
                  vocabulary: usize,
                  context: usize,
                  rope_base: f32| ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers,
@@ -1063,6 +1080,7 @@ fn validate_shape(
                   query_heads: usize,
                   kv_heads: usize,
                   value_heads: usize| ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers,
@@ -1099,6 +1117,7 @@ fn validate_shape(
     // of 64 over 8 key-value heads, so a 512-element cache row, and the rotary over the whole head
     // at base 5e5; the Llama-3 scaling is the `rope_freqs.weight` constant, not a shape field.
     let llama_bidirectional = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 16,
@@ -1116,6 +1135,7 @@ fn validate_shape(
         recurrence: None,
     };
     let gemma = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 24,
@@ -1132,6 +1152,65 @@ fn validate_shape(
         vocabulary: 262_144,
         recurrence: None,
     };
+    ProfileShapes {
+        dense_7b,
+        dense_11b,
+        mixed,
+        qwen3: qwen3_shapes,
+        qwen35: qwen35_shapes,
+        llama_bidirectional,
+        gemma,
+    }
+}
+
+/// **Every closed shape a registered decoder or encoder profile admits**, named: the shapes of this module's rule, the
+/// routed experts, Qwen3-ASR's decoder, Qwen3.8-Flash-Next and Gemma 4's text decoders. What a pool and a working set are
+/// priced over; a test holds every one of them to its figures.
+///
+/// # Errors
+///
+/// None for the admitted files' figures (Gemma 4's table's own refusals otherwise).
+pub fn registered_shapes() -> ExecutionArtifactResult<Vec<(&'static str, ModelShape)>> {
+    let shapes = profile_shapes();
+    let mut named = vec![
+        ("bielik-7b", shapes.dense_7b),
+        ("bielik-11b", shapes.dense_11b),
+        ("qwen38-27b-mixed", shapes.mixed),
+        ("jina-v5-small", shapes.qwen3[0]),
+        ("qwen3-reranker-0.6b", shapes.qwen3[1]),
+        ("jina-v5-small-mlx", shapes.qwen3[2]),
+        ("jina-reranker-v3", shapes.qwen3[3]),
+        ("qwen3-reranker-4b", shapes.qwen3[4]),
+        ("qwen35-0.8b", shapes.qwen35[0]),
+        ("qwen35-4b", shapes.qwen35[1]),
+        ("qwen38-27b", shapes.qwen35[2]),
+        ("llama-bidirectional-1b", shapes.llama_bidirectional),
+        ("embeddinggemma2", shapes.gemma),
+        ("olmoe-1b-7b", crate::moe_shapes()[0]),
+        ("qwen3-asr-1.7b", crate::asr_shapes()[0]),
+        ("qwen38-flash-next", crate::flash_next_shape()),
+    ];
+    named.extend(
+        crate::gemma4_text_shapes()?
+            .into_iter()
+            .map(|(shape, _)| ("gemma4-e2b", shape)),
+    );
+    Ok(named)
+}
+
+fn validate_shape(
+    metadata: &ResidentMetadata,
+    profile: ResidentProfileKind,
+) -> ExecutionArtifactResult<()> {
+    let ProfileShapes {
+        dense_7b,
+        dense_11b,
+        mixed,
+        qwen3: qwen3_shapes,
+        qwen35: qwen35_shapes,
+        llama_bidirectional,
+        gemma,
+    } = profile_shapes();
     let expected = match profile {
         ResidentProfileKind::GemmaEmbedding2
             if metadata.architecture_name == "gemma-embedding2" =>
@@ -3245,6 +3324,7 @@ fn encode_shape(writer: &mut Writer, shape: &ModelShape) {
 
 fn decode_shape(reader: &mut Reader<'_>) -> ExecutionArtifactResult<ModelShape> {
     Ok(ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: reader.u32()? as usize,
@@ -3602,6 +3682,7 @@ mod tests {
     /// Jina embeddings v5 small's shape, as its file declares it.
     /// `Qwen3.5-0.8B`'s closed shape (ADR-0016 amendment of 2026-10-06).
     const QWEN35_0_8B_SHAPE: ModelShape = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 24,
@@ -3626,6 +3707,7 @@ mod tests {
     };
 
     const QWEN3_JINA_SHAPE: ModelShape = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 28,
@@ -3645,6 +3727,7 @@ mod tests {
 
     /// The Llama bidirectional encoders' shape, as both converted Nemotron files declare it.
     const NEMOTRON_SHAPE: ModelShape = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 16,
@@ -3696,6 +3779,7 @@ mod tests {
             ResidentProfileKind::DenseNative => (
                 "llama".to_owned(),
                 ModelShape {
+                    kv_layout: None,
                     moe: None,
                     stream: None,
                     layers: 40,
@@ -3718,6 +3802,7 @@ mod tests {
             | ResidentProfileKind::Qwen38Mxfp4 => (
                 "qwen35".to_owned(),
                 ModelShape {
+                    kv_layout: None,
                     moe: None,
                     stream: None,
                     layers: 64,
@@ -3750,6 +3835,7 @@ mod tests {
             ResidentProfileKind::GemmaEmbedding2 => (
                 "gemma-embedding2".to_owned(),
                 ModelShape {
+                    kv_layout: None,
                     moe: None,
                     stream: None,
                     layers: 24,

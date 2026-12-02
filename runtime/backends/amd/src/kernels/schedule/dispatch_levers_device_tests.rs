@@ -333,6 +333,7 @@ fn the_gate_storing_both_gathers_writes_what_the_gate_copy_and_quantization_writ
 fn the_head_preparation_writes_what_the_norms_rotaries_and_append_write() {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let shape = ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 64,
@@ -667,6 +668,7 @@ fn the_folded_head_preparation_writes_what_the_batched_norms_rotaries_and_append
 /// pair: twelve query heads over two key heads of 256, a rotated quarter).
 fn gated_shape() -> ModelShape {
     ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 64,

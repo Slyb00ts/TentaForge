@@ -183,6 +183,7 @@ impl SpeechMetadata {
         let text_state = self.text_state as usize;
         let heads = self.text_heads as usize;
         Ok(ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: (self.audio_layers + self.text_layers) as usize,

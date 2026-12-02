@@ -358,6 +358,7 @@ impl MoeMetadata {
 #[must_use]
 pub fn moe_shapes() -> [ModelShape; 1] {
     [ModelShape {
+        kv_layout: None,
         moe: Some(MoeMetadata::olmoe().moe_shape()),
         layers: 16,
         hidden: 2_048,

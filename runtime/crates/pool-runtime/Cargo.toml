@@ -26,6 +26,8 @@ tenta-device = { path = "../device" }
 # The drafter ring's reclaim bound (`RING_RECLAIM_PASSES`, ADR-0069 step 4a's records): one constant, defined where
 # the drafters' artifact is (sha2 and core-types only).
 tenta-execution-artifact = { path = "../execution-artifact" }
+# The model shape and its per-layer key/value layout (`kv_rows`: the pool's rows, ADR-0016 amendment of 2026-12-02).
+tenta-core-types = { path = "../core-types" }
 
 # The key/value disk tier's seal (ADR-0069 B2, `kv_disk`, `--nvme-seal on`): AES-256-GCM under a key held only in this
 # process, in `ring`'s assembly (pinned exactly in the workspace; the owner's approval of 2026-11-23).

@@ -21,6 +21,12 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-02, ADR-0016 amendment of 2026-12-02, Gemma 4 text slice 4 (the shared runtime).** `tenta-placement-host`
+  0 -> **2**: `GatherPart` (a weights part read by gather, the per-layer token table) and `GatherPlacement` (where the fit
+  put it, and its gather's price) are what `place_gather_part` takes and answers; the engines that place the table (AMD,
+  NVIDIA and the Apple GPU, slices 5 to 7) name them, and the count falls then. `tenta-core-types` stays at 2: its new
+  `KvLayout` and `AttentionWidths` are named by the Gemma 4 block, `LayerKv` by the pool's `KvRows`.
+
 - **2026-12-02, the Qwen3-Reranker 4B kept as released (owner decision of 2026-12-02).** `tenta-fetch` 7 → **6**:
   `HubCaches` is named by `tenta-serving`'s converter test, which finds the pinned release in the machine's Hugging Face
   hub cache (the one model storage scheme) and holds the converted `BF16` file's matrices to its bytes.
@@ -1189,6 +1195,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-model-formats` — 67
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
+- `tenta-placement-host` — 2
 - `tenta-plan` — 10
 - `tenta-pool-runtime` — 21
 - `tenta-processors` — 25

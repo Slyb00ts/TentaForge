@@ -1224,6 +1224,7 @@ pub(crate) mod tests {
             ),
             architecture_name: "llama".to_owned(),
             shape: ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 1,

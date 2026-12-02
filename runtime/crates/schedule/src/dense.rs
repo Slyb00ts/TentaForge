@@ -535,6 +535,7 @@ mod geometry_tests {
             model_snapshot_hash: hash(2),
             architecture_name: "llama".to_owned(),
             shape: tenta_core_types::ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 2,

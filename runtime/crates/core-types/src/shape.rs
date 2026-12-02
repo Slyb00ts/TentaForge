@@ -127,6 +127,163 @@ pub struct StreamShape {
     pub draft_layers: usize,
 }
 
+/// The most layers a [`KvLayout`] states.
+pub const KV_LAYOUT_MAX_LAYERS: usize = 256;
+
+/// **One attention kind's figures** in a [`KvLayout`]: what a layer of that kind holds a position and how it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionWidths {
+    /// Elements one cache position of one layer of this kind holds: its key/value heads times its head width.
+    pub kv_elements: usize,
+    /// Elements of one head.
+    pub head_dim: usize,
+    /// The frequency pairs of a head the rotary turns; the rest of the head is carried through unrotated.
+    pub rotated_pairs: usize,
+    /// The positions a query sees, its own included (a sliding window); `None` for every earlier position.
+    pub window: Option<usize>,
+}
+
+/// **What one layer holds and reads of the key/value cache**, as [`ModelShape::layer_kv`] states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerKv {
+    /// The layer whose keys and values this layer reads: itself where it owns them.
+    pub producer: usize,
+    /// The layer's own attention figures (its widths, its rotated pairs, its window).
+    pub widths: AttentionWidths,
+}
+
+impl LayerKv {
+    /// Whether layer `layer` (this statement's) writes keys and values of its own.
+    #[must_use]
+    pub const fn owns(&self, layer: usize) -> bool {
+        self.producer == layer
+    }
+}
+
+/// **A model's key/value layers stated one by one** (ADR-0016 amendment of 2026-12-02, slice 4): every layer is of one
+/// of two attention kinds (a windowed kind and a full kind, each with its own widths, rotated pairs and window); the
+/// first [`KvLayout::owning_layers`] layers own their keys and values, and every later layer owns none and reads the last
+/// owning layer of its own kind (Gemma 4's shared key/value layers). A model whose every layer owns the keys and values
+/// of one width states none: [`ModelShape::layer_kv`] answers that model from the shape's own figures.
+///
+/// `Copy` and fixed in size, as [`ModelShape`] is: the layers' kinds are one bit a layer, at most
+/// [`KV_LAYOUT_MAX_LAYERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvLayout {
+    layers: usize,
+    owning: usize,
+    /// Bit `l` set: layer `l` is of the windowed kind.
+    windowed: [u64; KV_LAYOUT_MAX_LAYERS / 64],
+    windowed_kind: AttentionWidths,
+    full_kind: AttentionWidths,
+}
+
+impl KvLayout {
+    /// **The layout of `windowed.len()` layers**, `windowed[l]` saying layer `l` is of the windowed kind, the first
+    /// `owning` owning their keys and values. `None` where there is no layer or more than [`KV_LAYOUT_MAX_LAYERS`], no
+    /// owning layer or more owning layers than layers, a shared layer whose kind no owning layer has, a kind whose figures
+    /// are empty or rotate more pairs than half its head, the windowed kind without a positive window or the full kind with
+    /// one.
+    #[must_use]
+    pub fn new(
+        windowed: &[bool],
+        owning: usize,
+        windowed_kind: AttentionWidths,
+        full_kind: AttentionWidths,
+    ) -> Option<Self> {
+        let layers = windowed.len();
+        if layers == 0 || layers > KV_LAYOUT_MAX_LAYERS || owning == 0 || owning > layers {
+            return None;
+        }
+        let kind_admitted = |kind: &AttentionWidths| {
+            kind.kv_elements > 0
+                && kind.head_dim > 0
+                && kind.kv_elements.is_multiple_of(kind.head_dim)
+                && kind.rotated_pairs <= kind.head_dim / 2
+        };
+        if !kind_admitted(&windowed_kind)
+            || !kind_admitted(&full_kind)
+            || windowed_kind.window.is_none_or(|window| window == 0)
+            || full_kind.window.is_some()
+        {
+            return None;
+        }
+        let mut bits = [0_u64; KV_LAYOUT_MAX_LAYERS / 64];
+        for (layer, _) in windowed.iter().enumerate().filter(|(_, it)| **it) {
+            if let Some(word) = bits.get_mut(layer / 64) {
+                *word |= 1 << (layer % 64);
+            }
+        }
+        let layout = Self {
+            layers,
+            owning,
+            windowed: bits,
+            windowed_kind,
+            full_kind,
+        };
+        (owning..layers)
+            .all(|layer| layout.producer(layer).is_some())
+            .then_some(layout)
+    }
+
+    /// Layers the layout states.
+    #[must_use]
+    pub const fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// The layers that own their keys and values: the first ones.
+    #[must_use]
+    pub const fn owning_layers(&self) -> usize {
+        self.owning
+    }
+
+    /// Whether layer `layer` is of the windowed kind.
+    #[must_use]
+    pub fn is_windowed(&self, layer: usize) -> bool {
+        layer < self.layers
+            && self
+                .windowed
+                .get(layer / 64)
+                .is_some_and(|word| (word >> (layer % 64)) & 1 == 1)
+    }
+
+    /// The figures of layer `layer`'s kind.
+    #[must_use]
+    pub fn kind_of(&self, layer: usize) -> AttentionWidths {
+        if self.is_windowed(layer) {
+            self.windowed_kind
+        } else {
+            self.full_kind
+        }
+    }
+
+    /// The layer whose keys and values layer `layer` reads: itself where it owns them, else the last owning layer of its
+    /// kind. `None` past the layers, or for a shared layer whose kind no owning layer has.
+    #[must_use]
+    pub fn producer(&self, layer: usize) -> Option<usize> {
+        if layer >= self.layers {
+            return None;
+        }
+        if layer < self.owning {
+            return Some(layer);
+        }
+        let windowed = self.is_windowed(layer);
+        (0..self.owning)
+            .rev()
+            .find(|earlier| self.is_windowed(*earlier) == windowed)
+    }
+
+    /// What layer `layer` holds and reads, `None` past the layers.
+    #[must_use]
+    pub fn layer(&self, layer: usize) -> Option<LayerKv> {
+        Some(LayerKv {
+            producer: self.producer(layer)?,
+            widths: self.kind_of(layer),
+        })
+    }
+}
+
 /// **Every width an execution plan is built from, and nothing an engine had to know by name.**
 ///
 /// One type for both families. `TF-P02-055`: two engines each read their own shape into their own
@@ -171,6 +328,13 @@ pub struct ModelShape {
     /// Present when the model declares a hyper-connected residual stream (ADR-0068); absent
     /// otherwise.
     pub stream: Option<StreamShape>,
+    /// **The key/value layers stated one by one** where they differ (ADR-0016 amendment of 2026-12-02, slice 4: Gemma
+    /// 4's owning and shared layers, its two head widths, its window and its rotated pairs); absent where every attention
+    /// layer owns keys and values of [`ModelShape::kv_elements`], rotates [`ModelShape::rotary_dim`] and sees every
+    /// earlier position. Where it is present, `kv_elements`, `head_dim` and `rotary_dim` are the widest layer's, never a
+    /// price: [`ModelShape::layer_kv`] and the figures behind it are what a pool is priced by. It does not cross the
+    /// Plugin ABI (`ModelShapeRepr` has no word for it): a backend finds it beside the closed shape it recognises.
+    pub kv_layout: Option<KvLayout>,
 }
 
 impl ModelShape {
@@ -205,14 +369,56 @@ impl ModelShape {
         self.recurrence.is_none()
     }
 
-    /// How many blocks of the model are full attention, which is how many hold a key and value
-    /// cache.
+    /// How many blocks of the model are full attention (a [`KvLayout`]'s layers among them, owning or not).
     #[must_use]
     pub fn attention_layers(&self) -> usize {
         match self.recurrence {
             None => self.layers,
             Some(recurrence) => recurrence.attention_layers(self.layers),
         }
+    }
+
+    /// **What layer `layer` holds and reads of the key/value cache**: the layout's statement where the shape carries
+    /// one; else, for an attention layer, its own keys and values of [`ModelShape::kv_elements`] rotating
+    /// `rotary_dim / 2` pairs over every earlier position; `None` for a recurrent layer and past the layers.
+    #[must_use]
+    pub fn layer_kv(&self, layer: usize) -> Option<LayerKv> {
+        if layer >= self.layers {
+            return None;
+        }
+        if let Some(layout) = &self.kv_layout {
+            return layout.layer(layer);
+        }
+        (self.kind_of(layer) == LayerKind::FullAttention).then_some(LayerKv {
+            producer: layer,
+            widths: AttentionWidths {
+                kv_elements: self.kv_elements,
+                head_dim: self.head_dim,
+                rotated_pairs: self.rotary_dim / 2,
+                window: None,
+            },
+        })
+    }
+
+    /// **The layers that hold keys and values of their own**: a layout's owning layers, every attention layer otherwise.
+    #[must_use]
+    pub fn kv_layers(&self) -> usize {
+        (0..self.layers)
+            .filter(|layer| self.layer_kv(*layer).is_some_and(|kv| kv.owns(*layer)))
+            .count()
+    }
+
+    /// **The key/value elements one position holds over every owning layer**, each at its own width: what a pool
+    /// position is priced by (one side; keys and values are two).
+    #[must_use]
+    pub fn kv_elements_per_position(&self) -> usize {
+        (0..self.layers)
+            .filter_map(|layer| {
+                self.layer_kv(layer)
+                    .filter(|kv| kv.owns(layer))
+                    .map(|kv| kv.widths.kv_elements)
+            })
+            .sum()
     }
 }
 
@@ -231,12 +437,15 @@ pub const fn truncation_is_exact(rewinds: bool, positions: u64, holds: u64) -> b
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerKind, ModelShape, RecurrenceShape, truncation_is_exact};
+    use super::{
+        AttentionWidths, KvLayout, LayerKind, ModelShape, RecurrenceShape, truncation_is_exact,
+    };
 
     fn shape(recurrence: Option<RecurrenceShape>) -> ModelShape {
         ModelShape {
             moe: None,
             stream: None,
+            kv_layout: None,
             layers: 4,
             hidden: 8,
             feed_forward: 16,
@@ -299,5 +508,93 @@ mod tests {
             }
         }
         assert_eq!(shape(None).attention_layers(), 4);
+    }
+
+    /// **A layout states each layer's ownership, producer and widths, and the pricing counts the owning layers at
+    /// theirs**: E2B's 35 layers (four sliding then one full, seven times), the first 15 owning, the later ones reading
+    /// layer 13 (sliding) or 14 (full); 12 sliding layers of 256 and 3 full of 512 hold 4,608 elements a position. A
+    /// shape without a layout answers every attention layer its own, as before.
+    ///
+    /// **Mutation caught:** a shared layer reading the first owning layer of its kind instead of the last, a shared
+    /// layer counted in the price, or the producer rule ignoring the kind.
+    #[test]
+    fn a_layout_states_its_owning_and_shared_layers_and_prices_the_owning_ones() {
+        let sliding = AttentionWidths {
+            kv_elements: 256,
+            head_dim: 256,
+            rotated_pairs: 128,
+            window: Some(512),
+        };
+        let full = AttentionWidths {
+            kv_elements: 512,
+            head_dim: 512,
+            rotated_pairs: 256,
+            window: None,
+        };
+        let windowed: Vec<bool> = (0..35).map(|layer| layer % 5 != 4).collect();
+        let layout = KvLayout::new(&windowed, 15, sliding, full).expect("E2B's layout");
+        let mut e2b = shape(None);
+        e2b.layers = 35;
+        e2b.kv_elements = 512;
+        e2b.kv_layout = Some(layout);
+        assert_eq!(e2b.kv_layers(), 15);
+        assert_eq!(e2b.kv_elements_per_position(), 12 * 256 + 3 * 512);
+        assert_eq!(
+            e2b.layer_kv(3).map(|kv| (kv.producer, kv.widths)),
+            Some((3, sliding))
+        );
+        assert_eq!(
+            e2b.layer_kv(14).map(|kv| (kv.producer, kv.widths)),
+            Some((14, full))
+        );
+        assert_eq!(e2b.layer_kv(15).map(|kv| kv.producer), Some(13));
+        assert_eq!(e2b.layer_kv(19).map(|kv| kv.producer), Some(14));
+        assert_eq!(
+            e2b.layer_kv(34).map(|kv| (kv.producer, kv.widths)),
+            Some((14, full))
+        );
+        assert!(e2b.layer_kv(15).is_some_and(|kv| !kv.owns(15)));
+        assert_eq!(e2b.layer_kv(35), None);
+        // no shared layer without an owning layer of its kind, no windowed kind without a window, no full kind with one
+        assert_eq!(KvLayout::new(&[false, true], 1, sliding, full), None);
+        assert_eq!(
+            KvLayout::new(
+                &[true],
+                1,
+                AttentionWidths {
+                    window: None,
+                    ..sliding
+                },
+                full
+            ),
+            None
+        );
+        assert_eq!(
+            KvLayout::new(
+                &[true],
+                1,
+                sliding,
+                AttentionWidths {
+                    window: Some(4),
+                    ..full
+                }
+            ),
+            None
+        );
+        assert_eq!(KvLayout::new(&[true], 0, sliding, full), None);
+        // without a layout: every attention layer its own, a recurrent one none
+        let dense = shape(None);
+        assert_eq!(dense.kv_layers(), 4);
+        assert_eq!(dense.kv_elements_per_position(), 16);
+        assert_eq!(dense.layer_kv(2).map(|kv| kv.widths.rotated_pairs), Some(2));
+        let mixed = shape(Some(RecurrenceShape {
+            state: 4,
+            key_heads: 1,
+            value_heads: 1,
+            conv_kernel: 4,
+            full_attention_interval: 4,
+        }));
+        assert_eq!(mixed.layer_kv(0), None);
+        assert_eq!(mixed.kv_layers(), mixed.attention_layers());
     }
 }

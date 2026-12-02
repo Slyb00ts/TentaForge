@@ -53,6 +53,8 @@ use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
 };
+use tenta_pool_runtime::{KvRows, RowPlace};
+use tenta_schedule::shared_kv::{RowsRead, first_visible, rows_read, skip_from, visible_positions};
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -116,6 +118,9 @@ struct Layer {
     sliding: bool,
     /// The key/value layer it reads: itself where it owns them.
     producer: usize,
+    /// Where its producer's keys and values lie in the pool's rows (`tenta_pool_runtime::KvRows`): a shared layer reads
+    /// its producer's place and owns none.
+    place: RowPlace,
     /// The head width of its attention.
     head: usize,
     query: Plane,
@@ -140,7 +145,7 @@ struct Layer {
 #[derive(Debug)]
 pub(crate) struct Gemma4Body {
     layers: Vec<Layer>,
-    /// The layers that own keys and values: the first ones, the key/value pool's layers.
+    /// The layers that own keys and values: the first ones, packed into the key/value pool's rows.
     owning: usize,
     query_heads: usize,
     kv_heads: usize,
@@ -161,6 +166,8 @@ pub(crate) struct Gemma4Body {
     /// A head's worth of ones: the value norm, which has no weight.
     ones: Vec<f32>,
     copied: u64,
+    /// The layer the prefill skip starts at (`tenta_schedule::shared_kv::skip_from`): the first past the last owning one.
+    skip_from: Option<usize>,
     /// **Whether a wave carries only the rows read through the shared layers** (decision 7). Always on; a test turns it
     /// off to hold the rows read to the bits of a wave that carries every row.
     pub(crate) skip: bool,
@@ -322,8 +329,9 @@ fn gather(from: &[f32], width: usize, keep: &[usize]) -> Vec<f32> {
 impl DenseProgram {
     /// **The program of a Gemma 4 text image**: every source the engine reads found by name and held to the block's
     /// dimensions and the file's encodings; the matrices read in place from the weights arena, the vectors copied out of
-    /// the constants. The dense figures the seat words and the pricing read are the pool's: one layer an owning layer,
-    /// one key/value row of the widest head.
+    /// the constants. The dense figures the seat words and the pricing read are the pool's: its rows
+    /// (`tenta_pool_runtime::KvRows`, the owning layers packed at their widths), each of the widest owning layer's
+    /// width.
     pub(crate) fn gemma4(metadata: &ResidentMetadata, constants: &[u8]) -> io::Result<Self> {
         let block: &Gemma4Metadata = metadata
             .gemma4
@@ -352,6 +360,9 @@ impl DenseProgram {
                 "the CPU Gemma 4 engine runs widths of whole 256-column steps",
             ));
         }
+        // the pool's rows: the owning layers packed at their widths, the shared ones at their producers' places
+        let rows = KvRows::of(&metadata.shape)
+            .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         let mut sources = Sources {
             metadata,
             constants,
@@ -384,9 +395,16 @@ impl DenseProgram {
                 None
             };
             let output_scale = sources.vector(&name("layer_output_scale.weight"), 1)?;
+            let place = rows
+                .place(index)
+                .filter(|place| place.width == keys)
+                .ok_or_else(|| {
+                    invalid("a Gemma 4 layer has no place of its width in the pool's rows")
+                })?;
             layers.push(Layer {
                 sliding,
                 producer,
+                place,
                 head,
                 query: sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?,
                 key_value,
@@ -487,13 +505,14 @@ impl DenseProgram {
             full_frequencies,
             ones: vec![1.0; widest],
             copied: sources.copied,
+            skip_from: skip_from(&metadata.shape),
             skip: true,
         };
         let embedding_offset = usize::try_from(embedding.geometry.offset)
             .map_err(|_| invalid("the word table lies past this host's addresses"))?;
         Ok(Self {
             layers: Vec::new(),
-            kv_layers: owning,
+            kv_layers: rows.rows(),
             head: PlaneRef {
                 quant: Quant::Q6K,
                 offset: embedding_offset,
@@ -515,7 +534,7 @@ impl DenseProgram {
             query_heads,
             kv_heads,
             head_dim: widest,
-            kv_elements: kv_heads * widest,
+            kv_elements: rows.row_elements(),
             epsilon,
             frequencies: Vec::new(),
             isa: Isa::detect(),
@@ -693,7 +712,8 @@ impl Gemma4Body {
         Ok(out)
     }
 
-    /// **The attention of `rows`** (each its run's seat and its position) over key/value layer `layer`: every head of
+    /// **The attention of `rows`** (each its run's seat and its position) over the keys and values at `place` of the
+    /// pool's rows: every head of
     /// `head` elements reads its key/value head, a sliding layer the last `window` positions of the row (its own
     /// included), every other the whole context; the scores through the sixteen lanes and the fixed tree, scale 1, the
     /// values summed in ascending position ([`Attend`], the dense decoder's). A sliding row's view starts at its first
@@ -705,10 +725,11 @@ impl Gemma4Body {
         query: &[f32],
         records: &[&KvRecord],
         rows: &[(usize, usize)],
-        layer: usize,
+        place: RowPlace,
         head: usize,
         window: Option<usize>,
     ) -> io::Result<Vec<f32>> {
+        let layer = place.row;
         let heads = self.query_heads;
         let width = heads * head;
         let row_elements = program.kv_elements;
@@ -726,7 +747,7 @@ impl Gemma4Body {
         let group = heads / self.kv_heads;
         let longest = rows
             .iter()
-            .map(|row| window.map_or(row.1 + 1, |window| (row.1 + 1).min(window)))
+            .map(|row| visible_positions(row.1, window))
             .max()
             .unwrap_or(1);
         let mut lease = WorkerPool::global().lease_for_rows(
@@ -740,8 +761,9 @@ impl Gemma4Body {
         lease.run(rows.len() * heads, &|task| {
             let (row, index) = (task / heads, task % heads);
             let (run, position) = rows[row];
-            let low = window.map_or(0, |window| (position + 1).saturating_sub(window));
-            let context = position + 1 - low;
+            // decision 6, the sliding mask: the shared rule's first visible position
+            let low = first_visible(position, window);
+            let context = visible_positions(position, window);
             let (keys, values) = (
                 visible(&blocks[run].0, low, row_elements),
                 visible(&blocks[run].1, low, row_elements),
@@ -760,7 +782,7 @@ impl Gemma4Body {
                     runs: &values,
                     row: row_elements,
                 },
-                offset: (index / group) * head,
+                offset: place.offset + (index / group) * head,
                 context,
                 scale: 1.0,
                 scores: &mut scores,
@@ -804,16 +826,25 @@ impl Gemma4Body {
             }
             tokens.extend_from_slice(&run.tokens[segment.start..segment.start + segment.len]);
         }
-        // the rows whose output is read: a segment that ends its run, of a run that asks for its logits
-        let mut deciding = Vec::new();
-        let mut end = 0;
-        for segment in wave {
-            end += segment.len;
-            let run = &runs[segment.run];
-            if segment.start + segment.len == run.tokens.len() && run.logits.is_some() {
-                deciding.push((segment.run, end - 1));
-            }
-        }
+        // the rows whose output is read (decision 7's shared rule): a segment's last row where it ends its run and the
+        // run asks for its logits
+        let read: Vec<(usize, RowsRead)> = wave
+            .iter()
+            .map(|segment| {
+                let run = &runs[segment.run];
+                let ends = segment.start + segment.len == run.tokens.len();
+                let read = if ends && run.logits.is_some() {
+                    RowsRead::Last
+                } else {
+                    RowsRead::None
+                };
+                (segment.len, read)
+            })
+            .collect();
+        let deciding: Vec<(usize, usize)> = rows_read(&read)
+            .into_iter()
+            .map(|(segment, row)| (wave[segment].run, row))
+            .collect();
         let mut state = vec![0.0_f32; count * hidden];
         for (row, token) in tokens.iter().enumerate() {
             let to = &mut state[row * hidden..(row + 1) * hidden];
@@ -849,7 +880,7 @@ impl Gemma4Body {
         let (mut projected, mut gate, mut up) = (Vec::new(), Vec::new(), Vec::new());
         let mut stopped = false;
         for (ordinal, layer) in self.layers.iter().enumerate() {
-            if ordinal == self.owning && self.skip {
+            if Some(ordinal) == self.skip_from && self.skip {
                 // decision 7: past the last owning layer only the rows read go on
                 let keep: Vec<usize> = deciding.iter().map(|(_, row)| *row).collect();
                 if keep.is_empty() {
@@ -928,14 +959,14 @@ impl Gemma4Body {
                     .map(|(run, positions)| (&run.seat.kv, positions))
                     .collect();
                 let mut writing = Writing::of(&writes)?;
-                let mut blocks = writing.blocks_mut(&writes, layer.producer)?;
+                let mut blocks = writing.blocks_mut(&writes, layer.place.row)?;
                 for (row, (run, position)) in held_rows.iter().enumerate() {
                     let blocks = &mut blocks[*run];
                     for (side, from) in [(Side::Keys, &key), (Side::Values, &value)] {
                         let target = blocks
                             .position(side, *position, program.kv_elements)
                             .ok_or_else(|| invalid("a row past the blocks its wave writes"))?;
-                        for (target, from) in target[..kv_width]
+                        for (target, from) in target[layer.place.offset..][..kv_width]
                             .iter_mut()
                             .zip(&from[row * kv_width..(row + 1) * kv_width])
                         {
@@ -950,7 +981,7 @@ impl Gemma4Body {
                 &query,
                 &records,
                 &held_rows,
-                layer.producer,
+                layer.place,
                 head,
                 layer.sliding.then_some(self.window),
             )?;

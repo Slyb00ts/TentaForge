@@ -101,7 +101,11 @@ fn source_bytes(name: &str, encoding: u32, length: usize, rng: &mut Rng) -> Vec<
 
 /// The small model's program, its weights arena and the per-source bytes it was built from.
 fn program() -> (DenseProgram, Vec<u8>) {
-    let block = block();
+    program_of(block())
+}
+
+/// The program of `block`, its weights arena built from the fixed seed.
+fn program_of(block: Gemma4Metadata) -> (DenseProgram, Vec<u8>) {
     let mut rng = Rng(0x6e44_a4c0_ffee_0001);
     let mut spans = Vec::new();
     let mut at = 0_u64;
@@ -380,4 +384,64 @@ fn a_gemma4_program_answers_one_set_of_bits_at_every_kernel_set() {
     for (set, got) in &answers[1..] {
         assert!(got == definition, "{set} against {first}");
     }
+}
+
+/// **Owning layers packed into a shared row answer the bits of a layer a row** (ADR-0016 amendment of 2026-12-02, slice
+/// 4, permanent): a small Gemma 4 of two sliding layers of 64 and one full of 128 (then a sliding and a full layer that
+/// read layers 1 and 2) holds its pool in `tenta_pool_runtime::KvRows`' two rows of 128, the two sliding layers side by
+/// side in row 0; the same program over a pool of a row a layer (three rows, each layer at offset 0, as slice 3 held it)
+/// answers the same bits alone and in a batch of three.
+///
+/// **Mutation caught:** a layer's write or read at another offset of its row (the packed sliding layer at 0 overwrites
+/// its neighbour), or a shared layer at a place other than its producer's.
+#[test]
+fn packed_rows_answer_the_bits_of_a_row_a_layer() {
+    let mut packed_block = block();
+    packed_block.layers = gemma4_layer_table(
+        &[true, true, false, true, false],
+        2,
+        &[256, 256, 256, 512, 512],
+        (64, 128),
+    )
+    .expect("the packed table");
+    let (packed, weights) = program_of(packed_block.clone());
+    assert_eq!(
+        (packed.kv_layers, packed.kv_elements),
+        (2, 128),
+        "two rows of 128"
+    );
+    let places: Vec<(usize, usize)> = body_of(&packed)
+        .layers
+        .iter()
+        .map(|layer| (layer.place.row, layer.place.offset))
+        .collect();
+    assert_eq!(places, [(0, 0), (0, 64), (1, 0), (0, 64), (1, 0)]);
+    let (mut spread, spread_weights) = program_of(packed_block);
+    assert_eq!(weights, spread_weights, "one seed, one arena");
+    spread.kv_layers = 3;
+    let owning = body(&mut spread).owning;
+    for layer in &mut body(&mut spread).layers {
+        layer.place = RowPlace {
+            row: layer.producer,
+            offset: 0,
+            width: layer.place.width,
+        };
+    }
+    assert_eq!(owning, 3);
+    let solo = alone(&packed, &weights);
+    assert_eq!(
+        solo,
+        alone(&spread, &weights),
+        "packed against a row a layer, alone"
+    );
+    assert_eq!(
+        together(&packed, &weights),
+        together(&spread, &weights),
+        "packed against a row a layer, in a batch"
+    );
+    assert_eq!(solo, together(&packed, &weights), "alone against a batch");
+}
+
+fn body_of(program: &DenseProgram) -> &Gemma4Body {
+    program.gemma4.as_deref().expect("a Gemma 4 program")
 }

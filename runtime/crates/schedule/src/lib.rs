@@ -40,5 +40,6 @@ pub mod pass;
 pub mod plane;
 pub mod planner;
 pub mod seat;
+pub mod shared_kv;
 
 pub use fold::{FOLDED_UNKNOWN, admit_step_base, settle_folds};

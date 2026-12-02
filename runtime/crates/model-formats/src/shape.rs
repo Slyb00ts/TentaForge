@@ -359,6 +359,7 @@ pub fn read_shape(
     };
     let stream = read_stream(document, &key, layers)?;
     Ok(ModelShape {
+        kv_layout: None,
         moe,
         layers,
         hidden: unsigned(document, &key("embedding_length"))?,
@@ -579,6 +580,9 @@ mod tests {
         let document = gemma_document(|_| {});
         let shape = read_shape(&document, FrozenModelProfile::EmbeddingGemma2Q8).unwrap();
         assert_eq!(shape.vocabulary, 32);
+        // a file's shape states no per-layer key/value layout (ADR-0016 amendment of 2026-12-02, slice 4): only kind
+        // 16's block does, so every pricing road reads a file's shape as before
+        assert_eq!(shape.kv_layout, None);
         assert_eq!(
             (
                 shape.kv_heads,

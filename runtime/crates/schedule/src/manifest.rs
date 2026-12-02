@@ -397,6 +397,7 @@ mod tests {
             ),
             architecture_name: "qwen3".to_owned(),
             shape: tenta_core_types::ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 0,

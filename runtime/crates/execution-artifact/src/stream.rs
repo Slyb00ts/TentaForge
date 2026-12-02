@@ -487,6 +487,7 @@ pub const fn flash_next_stream() -> StreamShape {
 pub const fn flash_next_shape() -> ModelShape {
     let router = flash_next_router();
     ModelShape {
+        kv_layout: None,
         layers: 48,
         hidden: 2_560,
         feed_forward: 640,

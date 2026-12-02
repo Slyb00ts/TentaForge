@@ -13101,6 +13101,7 @@ mod tests {
     fn a_mixed_plan() -> MixedPlan {
         MixedPlan {
             shape: ModelShape {
+                kv_layout: None,
                 moe: None,
                 stream: None,
                 layers: 1,
@@ -13875,6 +13876,7 @@ mod tests {
         );
         // A shape the dense engine sizes a window for: `bielik-7b`'s.
         let shape = ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 40,

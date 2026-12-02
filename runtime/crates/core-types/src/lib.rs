@@ -64,7 +64,8 @@ pub use identity::{
 pub use marker::{first_marker_match, held_suffix_offset};
 // `TF-P02-055`: one shape for both model families, in the crate every engine can reach.
 pub use shape::{
-    LayerKind, ModelShape, MoeShape, RecurrenceShape, StreamShape, truncation_is_exact,
+    AttentionWidths, KV_LAYOUT_MAX_LAYERS, KvLayout, LayerKind, LayerKv, ModelShape, MoeShape,
+    RecurrenceShape, StreamShape, truncation_is_exact,
 };
 pub use trust::{NoSecureClock, ProvisionedClock, RevocationEpoch, SecureClock, SecureTimestamp};
 pub use utf8::{Utf8Boundary, utf8_boundary};

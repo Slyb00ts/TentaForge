@@ -245,6 +245,7 @@ impl AsrMetadata {
 #[must_use]
 pub fn asr_shapes() -> [ModelShape; 1] {
     [ModelShape {
+        kv_layout: None,
         moe: None,
         stream: None,
         layers: 28,

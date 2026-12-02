@@ -309,6 +309,7 @@ fn kquant_literal() -> (ResidentMetadata, Vec<u8>, Vec<u8>) {
         model_snapshot_hash: hash(),
         architecture_name: "llama".to_owned(),
         shape: ModelShape {
+            kv_layout: None,
             moe: None,
             stream: None,
             layers: 1,
