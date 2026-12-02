@@ -314,13 +314,55 @@ fn every_tile_answers_the_direct_kernel_bit_for_bit() {
 /// the 3090's table up to sixteen.
 const IMAGES: [u64; 7] = [1, 2, 3, 4, 7, 8, 16];
 
+/// **The rows `conv_tile3` names for [`SHAPES`] at both strides and every count of [`IMAGES`]** on `target`, as
+/// `(stride, filters a thread, patch)`.
+fn rows_reached(target: Target) -> std::collections::BTreeSet<(u32, u32, [u32; 2])> {
+    let mut named = std::collections::BTreeSet::new();
+    for stride in [1_u64, 2] {
+        for (_, c, h, w, m, pads) in SHAPES {
+            for images in IMAGES {
+                if let Some((ho, wo)) = outputs_of((images, c, h, w, m, pads), stride) {
+                    let tile =
+                        conv_tile3(target, 1, [3, 3], [stride, stride], c, ho * wo, m, images)
+                            .unwrap();
+                    named.insert((tile.stride, tile.filters, tile.patch));
+                }
+            }
+        }
+    }
+    named
+}
+
+/// **`target`'s table** (`conv_tile3_rows`) as `(stride, filters a thread, patch)`.
+fn table_rows(target: Target) -> std::collections::BTreeSet<(u32, u32, [u32; 2])> {
+    conv_tile3_rows(target)
+        .iter()
+        .map(|tile| (tile.stride, tile.filters, tile.patch))
+        .collect()
+}
+
+/// **The shapes reach every row of every target's table** (host only): the card test below holds each row it reaches to the direct
+/// kernel's bits, so a row no shape reaches would go unchecked on that target.
+///
+/// **Mutation.** Drop the shapes that name a row, or add a row to a target's table that no shape reaches: the sets differ.
+#[test]
+fn the_shapes_reach_every_row_of_every_target() {
+    for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+        assert_eq!(
+            rows_reached(target),
+            table_rows(target),
+            "{target:?}: the rows the shapes reach, then its table"
+        );
+    }
+}
+
 /// **Every row the card's table names answers the direct 3x3 kernel bit for bit at the images it is named for** (`conv_tile3` picks a row by
 /// the shape and the images of the launch; that is legal only because every row computes the same sums): each shape at both strides and
 /// at 1 to 16 images, with specials planted, runs the row the table names for it, and that row is one the kernel builds. A row the table
 /// gains that breaks the bits, or that the kernel does not build, fails here.
 ///
-/// **Mutation.** Name a row of the table no kernel builds or the target's list lacks, or let a row sum in another order: an assertion
-/// fails.
+/// **Mutation.** Name a row of the table no kernel builds or the target's list lacks, let a row sum in another order, or add a row no shape
+/// reaches: an assertion fails.
 #[test]
 #[ignore = "opens card 0"]
 #[allow(clippy::cast_possible_truncation)]
@@ -382,8 +424,17 @@ fn the_rows_the_table_names_by_images_answer_the_direct_kernel() {
             }
         }
     }
-    // the shapes reach more than one row of the table at each stride
-    assert!(named.len() >= 4, "the table's rows reached: {named:?}");
+    // the shapes reach every row of the card's table, so none goes unchecked here; the loop is `rows_reached`'s, which the host test checks
+    assert_eq!(
+        named,
+        rows_reached(target),
+        "{target:?}: this loop, then rows_reached"
+    );
+    assert_eq!(
+        named,
+        table_rows(target),
+        "{target:?}: the rows reached, then its table"
+    );
 }
 
 /// **The tiled kernel with a chain in its epilogue answers its plain self then the chain kernel bit for bit**, for a lone Relu, a SiLU, the erf GELU and a
