@@ -765,36 +765,6 @@ const fn encode_max_positions(pass: usize) -> usize {
     2 * pass
 }
 
-/// **The most positions one encode request reserves at once on an engine cut for `pass` rows over
-/// a seat of `window` positions** (zero: no window), to whole blocks; `None` for a model that
-/// decodes (`continues`: its single-row pass has a reader), whose request grows a block at a time.
-///
-/// An encode reserves each group's positions before its pass runs and gives them back after it
-/// (`ResidentModel::encode`): a packed group up to [`encode_max_positions`] and the window, an
-/// unpacked input its own length. A bidirectional encoder reads an input whole in one pass, so its
-/// most is the packed bound under the window; an encoder with no continuation reader (the causal
-/// encoders: Jina v5, the Qwen3 reranker) runs a long input unpacked over the whole window.
-pub(crate) const fn encode_request_positions(
-    bidirectional: bool,
-    continues: bool,
-    pass: usize,
-    window: usize,
-) -> Option<usize> {
-    let packed = encode_max_positions(pass);
-    let most = if bidirectional {
-        if window == 0 || window > packed {
-            packed
-        } else {
-            window
-        }
-    } else if !continues {
-        if window == 0 { packed } else { window }
-    } else {
-        return None;
-    };
-    Some(most.next_multiple_of(KV_BLOCK_POSITIONS))
-}
-
 /// **The most inputs one folded append carries**: the entries of the smallest row-table buffer a
 /// cut makes — [`FOLD_STAGES`] tables of the sixteen rows one seat's batched step is cut for — so
 /// a packed pass's segment table always fits it, however wide the pass. A set of more inputs is
@@ -11212,10 +11182,11 @@ impl ScheduleEngine {
                 ) * tenta_cache::kv_extents::extents_of_one_request(
                     &kv_budget::AMD_EXTENTS,
                     &extents,
-                    encode_request_positions(
+                    tenta_cache::kv_extents::encode_request_positions(
+                        KV_BLOCK_POSITIONS,
                         form.bidirectional,
                         attention.continues(),
-                        pass,
+                        encode_max_positions(pass),
                         // the seat's window as the cache was cut for it (at least the served one)
                         logical.positions(),
                     ),
@@ -26461,46 +26432,6 @@ pub(crate) mod tests {
             vocabulary: 128_256,
             recurrence: None,
         }
-    }
-
-    /// **One encode request is what an encode reserves at once** (the one byte budget's check at the
-    /// cut): a bidirectional encoder's packed bound, two passes, under its window (Nemotron's pass of
-    /// 8,192 over a window of 8,192: 8,192; Gemma over a window of 300 cut at 512: 304, to whole
-    /// blocks); an encoder with no continuation reader its whole window (a causal input runs
-    /// unpacked over it: Jina's 40,960); a model that decodes none.
-    ///
-    /// **Mutation caught:** the pass in place of the packed bound (a burst reserving two passes),
-    /// or a causal encoder sized by its pass.
-    #[test]
-    fn one_encode_request_is_what_an_encode_reserves() {
-        assert_eq!(
-            super::encode_request_positions(true, false, 8_192, 8_192),
-            Some(8_192)
-        );
-        assert_eq!(
-            super::encode_request_positions(true, false, 4_096, 8_192),
-            Some(8_192)
-        );
-        assert_eq!(
-            super::encode_request_positions(true, false, 4_096, 0),
-            Some(8_192)
-        );
-        assert_eq!(
-            super::encode_request_positions(true, false, 512, 300),
-            Some(304)
-        );
-        assert_eq!(
-            super::encode_request_positions(false, false, 256, 40_960),
-            Some(40_960)
-        );
-        assert_eq!(
-            super::encode_request_positions(false, false, 256, 100),
-            Some(112)
-        );
-        assert_eq!(
-            super::encode_request_positions(false, true, 256, 262_144),
-            None
-        );
     }
 
     /// **A bidirectional encoder is cut for the window it serves, and a causal model for one chunk**

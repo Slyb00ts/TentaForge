@@ -469,11 +469,18 @@ fn horner_f32(out: &mut Source, coefficients: &[u32], var: u32, acc: u32) {
 
 /// **Erf-13, `tenta-erf` v2** on the binary32 `v3`, in place.
 fn erf(out: &mut Source) {
-    let (sign, a, t, near, far, one) = (WORK, WORK + 1, WORK + 2, WORK + 3, WORK + 4, WORK + 5);
+    erf_in_place(out, 3, WORK, MASK_NAN);
+}
+
+/// **Erf-13, `tenta-erf` v2** on the binary32 `v{x}`, in place: six work registers from `v{work}`,
+/// the NaN mask in `s{nan}`, `vcc` clobbered. The one sequence every program that computes Erf-13
+/// emits.
+pub(crate) fn erf_in_place(out: &mut Source, x: u32, work: u32, nan: u32) {
+    let (sign, a, t, near, far, one) = (work, work + 1, work + 2, work + 3, work + 4, work + 5);
     out.comment("erf: a = |x|, the sign kept apart; a NaN answers itself");
-    out.line(&format!("v_cmp_u_f32_e64 s{MASK_NAN}, v3, v3"));
-    out.line(&format!("v_and_b32 v{sign}, 0x80000000, v3"));
-    out.line(&format!("v_and_b32 v{a}, 0x7fffffff, v3"));
+    out.line(&format!("v_cmp_u_f32_e64 s{nan}, v{x}, v{x}"));
+    out.line(&format!("v_and_b32 v{sign}, 0x80000000, v{x}"));
+    out.line(&format!("v_and_b32 v{a}, 0x7fffffff, v{x}"));
     out.comment("a < 1: z = a * a, t = z * 2 - 1, y = a * near(t)");
     out.line(&format!("v_mul_f32 v{t}, v{a}, v{a}"));
     out.line(&format!("v_mul_f32 v{t}, 2.0, v{t}"));
@@ -499,7 +506,7 @@ fn erf(out: &mut Source) {
     out.line(&format!("v_cndmask_b32 v{far}, v{far}, v{one}, vcc_lo"));
     out.comment("the sign put back; a NaN answers itself");
     out.line(&format!("v_or_b32 v{far}, v{far}, v{sign}"));
-    out.line(&format!("v_cndmask_b32_e64 v3, v{far}, v3, s{MASK_NAN}"));
+    out.line(&format!("v_cndmask_b32_e64 v{x}, v{far}, v{x}, s{nan}"));
 }
 
 /// **Tanh-13, `tenta-tanh` v1** of `v[X]` into `v[Y]`.

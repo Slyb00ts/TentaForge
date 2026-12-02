@@ -233,10 +233,44 @@ pub fn one_extent_charge(
             .sum::<u64>()
 }
 
+/// **The most positions one encode request reserves at once**, for every device: an encoder's seat
+/// holds nothing between passes, and its encode reserves a group's positions before its pass runs
+/// and gives them back after it. `packed` is the most positions the device's packed group writes
+/// (AMD: two passes); `window` the seat's window (zero: none); `block_positions` the device's block.
+///
+/// - A bidirectional encoder reads an input whole in one pass: the packed bound under the window.
+/// - A causal encoder with no continuation reader (Jina v5, the Qwen3 rerankers) runs a long input
+///   over the whole window, in passes of the device's own grid: the window.
+/// - A model that decodes (`continues`: its single-row pass has a reader) grows a block at a time:
+///   `None`.
+///
+/// Whole blocks, never a function of the batch.
+#[must_use]
+pub const fn encode_request_positions(
+    block_positions: usize,
+    bidirectional: bool,
+    continues: bool,
+    packed: usize,
+    window: usize,
+) -> Option<usize> {
+    let most = if bidirectional {
+        if window == 0 || window > packed {
+            packed
+        } else {
+            window
+        }
+    } else if !continues {
+        if window == 0 { packed } else { window }
+    } else {
+        return None;
+    };
+    Some(most.next_multiple_of(block_positions))
+}
+
 /// **The extents of every arena one request needs backed at once**: one for a model whose request
 /// grows a block at a time (it decodes, and waits for its next block); for an encoder, whose seat
 /// holds nothing between passes and whose encode reserves a group's positions before its pass runs
-/// (AMD's `encode_request_positions`, `request_positions`), the extents that
+/// ([`encode_request_positions`]), the extents that
 /// hand out that many blocks with the slack a kernel reads past the last ([`KvExtents::limit`]).
 #[must_use]
 pub fn extents_of_one_request(
@@ -478,6 +512,26 @@ pub fn budget_range_blocks(budget: u64, layers: usize, block: [u64; 2], most: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **One encode request is what an encode reserves**, on AMD's row (a block of 16, a packed
+    /// group of two passes): a bidirectional encoder's packed bound under the window, a causal
+    /// encoder's whole window (Jina's 40,960), a model that decodes none.
+    ///
+    /// **Mutation caught:** the pass in place of the packed bound, a causal encoder sized by its
+    /// pass, or no rounding to whole blocks.
+    #[test]
+    fn one_encode_request_is_what_an_encode_reserves() {
+        let reserve = |bidirectional, continues, pass: usize, window| {
+            encode_request_positions(16, bidirectional, continues, 2 * pass, window)
+        };
+        assert_eq!(reserve(true, false, 8_192, 8_192), Some(8_192));
+        assert_eq!(reserve(true, false, 4_096, 8_192), Some(8_192));
+        assert_eq!(reserve(true, false, 4_096, 0), Some(8_192));
+        assert_eq!(reserve(true, false, 512, 300), Some(304));
+        assert_eq!(reserve(false, false, 256, 40_960), Some(40_960));
+        assert_eq!(reserve(false, false, 256, 100), Some(112));
+        assert_eq!(reserve(false, true, 256, 262_144), None);
+    }
 
     /// **AMD's row of the constants** (`backends/amd`, its constant tables verbatim): the figures
     /// these tests were written against before the arithmetic moved here.

@@ -6,6 +6,7 @@
 
 use super::graph_program::GraphKernel;
 use super::hash::sha256;
+use super::post_norm_program::PostNormKernel;
 use super::vits_program::VitsKernel;
 use super::whisper_program::WhisperKernel;
 use super::{
@@ -199,6 +200,10 @@ use super::{
     graph_embedding_program, graph_global_average_pool_program, graph_layernorm_program,
     graph_matmul_program, graph_row_pick_program, graph_softmax_program, graph_transcend_program,
     graph_transpose_tile_program, graph_where_program,
+};
+use super::{
+    post_norm_attention_program, post_norm_layer_norm_program, post_norm_linear_narrow_program,
+    post_norm_linear_scalar_program,
 };
 use super::{
     vits_attention_program, vits_conv_program, vits_conv_transpose_program,
@@ -1243,6 +1248,79 @@ pub(super) fn build_graph_conv_pointwise_tile(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, graph_conv_pointwise_tile_spec())
+}
+
+/// One of the post-norm encoder's own programs' code object (the AMD levers of 2026-12-02).
+pub(super) fn build_post_norm(
+    emitter: Emitter,
+    kernel: PostNormKernel,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, post_norm_spec(kernel)?)
+}
+
+/// The spec of one of the post-norm encoder's own programs.
+fn post_norm_spec(kernel: PostNormKernel) -> Result<ModuleSpec, EmitterError> {
+    match kernel {
+        PostNormKernel::LinearNarrow => Ok(post_norm_linear_narrow_spec()),
+        PostNormKernel::Attention => Ok(post_norm_attention_spec()),
+        PostNormKernel::LayerNorm => Ok(post_norm_layer_norm_spec()),
+        PostNormKernel::LinearScalar => Ok(post_norm_linear_scalar_spec()),
+        PostNormKernel::Embedding | PostNormKernel::Add => Err(EmitterError::ArtifactInvalid),
+    }
+}
+
+/// The narrow product: `v0` to `v159` (32 staged values), twenty granules. Its granule is asserted
+/// against the source by `kernel-forge --check`.
+fn post_norm_linear_narrow_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-post-norm-linear-narrow-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PostNormKernel::LinearNarrow.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0013,
+        source_bytes: PostNormKernel::LinearNarrow.source_ir(),
+        program: post_norm_linear_narrow_program().to_vec(),
+    }
+}
+
+/// The scalar-weight product: `v0` to `v135` (two sets of 16 tokens' values, 16 staged, 32 sums,
+/// the epilogue's values, residual and GELU work), seventeen granules. Its granule is asserted
+/// against the source by `kernel-forge --check`.
+fn post_norm_linear_scalar_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-post-norm-linear-scalar-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PostNormKernel::LinearScalar.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0010,
+        source_bytes: PostNormKernel::LinearScalar.source_ir(),
+        program: post_norm_linear_scalar_program().to_vec(),
+    }
+}
+
+/// The LayerNorm: `v0` to `v199` (four banks of 32 values, then eight quotients' scratch),
+/// twenty-five granules. Its granule is asserted
+/// against the source by `kernel-forge --check`.
+fn post_norm_layer_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-post-norm-layer-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PostNormKernel::LayerNorm.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0018,
+        source_bytes: PostNormKernel::LayerNorm.source_ir(),
+        program: post_norm_layer_norm_program().to_vec(),
+    }
+}
+
+/// The attention: `v0` to `v223` (the query, the output, the scores and the maximum's tree), 28
+/// granules. Its granule is asserted against the source by `kernel-forge --check`.
+fn post_norm_attention_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-post-norm-attention-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: PostNormKernel::Attention.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001b,
+        source_bytes: PostNormKernel::Attention.source_ir(),
+        program: post_norm_attention_program().to_vec(),
+    }
 }
 
 /// One Whisper program's code object (TF-P02-129).
@@ -6081,6 +6159,10 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-whisper-flash-v1" => Ok(whisper_flash_spec()),
         "gfx1201-whisper-flash-d80-v1" => Ok(whisper_flash_d80_spec()),
         "gfx1201-whisper-rotary-table-v1" => Ok(whisper_rotary_table_spec()),
+        "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
+        "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
+        "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),
+        "gfx1201-post-norm-linear-scalar-v1" => Ok(post_norm_linear_scalar_spec()),
         "gfx1201-vits-conv-v1" => Ok(vits_conv_spec()),
         "gfx1201-vits-conv-transpose-v1" => Ok(vits_conv_transpose_spec()),
         "gfx1201-vits-layer-norm-v1" => Ok(vits_layer_norm_spec()),

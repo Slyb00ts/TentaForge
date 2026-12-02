@@ -5,6 +5,12 @@
 // =============================================================================
 
 use super::post_norm::{AmdPostNormEngine, PostNormCut, PostNormRow};
+use super::whisper_runner::WhisperRunner;
+use crate::emitter::post_norm_program::{
+    AttentionArguments, LinearArguments, LinearTile, POST_NORM_ATTENTION_TILE, PostNormKernel,
+    attention_blocks,
+};
+use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use tenta_execution_artifact::{post_norm_layout, post_norm_resident_metadata};
 
@@ -307,7 +313,7 @@ fn the_first_layers_answer_the_f64_definition() {
     for layers in 0..=2 {
         let got = reranker
             .engine
-            .stream_after(&ids, layers)
+            .stream_after(&[&ids], layers)
             .expect("the stream");
         let want = reranker.definition(&ids, layers);
         let worst = got
@@ -326,6 +332,104 @@ fn the_first_layers_answer_the_f64_definition() {
             &want[..4]
         );
         assert!(worst < 1e-3, "after {layers} layers: {worst}");
+    }
+}
+
+/// **Sixteen sequences of 531 tokens**, the served cell's shape (8,496 rows): the reference pairs' ids
+/// joined and cut, every id a real token.
+pub(crate) fn served_cell_sequences() -> Vec<Vec<u32>> {
+    let pool: Vec<u32> = reference_pairs()
+        .into_iter()
+        .flat_map(|pair| pair.3)
+        .collect();
+    (0..16)
+        .map(|s| (0..531).map(|t| pool[(s * 97 + t) % pool.len()]).collect())
+        .collect()
+}
+
+/// Each sequence asked for its first row.
+pub(crate) fn firsts(sequences: &[Vec<u32>]) -> Vec<(&[u32], PostNormRow)> {
+    sequences
+        .iter()
+        .map(|tokens| (tokens.as_slice(), PostNormRow::First))
+        .collect()
+}
+
+/// **Where a served cell's time goes** (diagnostic, not a gate): the sixteen sequences of the served
+/// cell through the engine at the served window, timed whole and then with every dispatch flushed
+/// alone, its wall added to its program's and workgroups' entry.
+#[test]
+#[ignore = "opens /dev/kfd and reads the converted Polish reranker from <test models>"]
+fn post_norm_profile_of_the_served_cell() {
+    let context = NativeContext::open_primary().expect("the card");
+    let mut reranker = load(&context, 8192);
+    let sequences = served_cell_sequences();
+    let h = reranker.engine.shape().hidden;
+    let mut answers = vec![vec![0.0_f32; h]; sequences.len()];
+    for round in 0..3 {
+        let began = std::time::Instant::now();
+        reranker
+            .engine
+            .encode_many(&firsts(&sequences), &mut answers)
+            .expect("encoded");
+        println!(
+            "post_norm_profile round={round} sequences=16 rows={} wall_ms={:.2}",
+            sequences.iter().map(Vec::len).sum::<usize>(),
+            began.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let lengths: Vec<Vec<Vec<u32>>> = [12, 64, 128, 256]
+        .iter()
+        .map(|n| vec![sequences[0][..*n].to_vec()])
+        .collect();
+    let mut cases = vec![(&sequences[..1], "1".to_string())];
+    for one in &lengths {
+        cases.push((&one[..], format!("1-of-{}", one[0].len())));
+    }
+    for (one, name) in cases {
+        for round in 0..3 {
+            let began = std::time::Instant::now();
+            reranker
+                .engine
+                .encode_many(&firsts(one), &mut answers[..1])
+                .expect("encoded");
+            println!(
+                "post_norm_profile round={round} sequences={name} rows={} wall_ms={:.2}",
+                one[0].len(),
+                began.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+    for asked in [1, sequences.len()] {
+        reranker.engine.runner_mut().profile = Some(std::collections::BTreeMap::new());
+        let began = std::time::Instant::now();
+        reranker
+            .engine
+            .encode_many(&firsts(&sequences[..asked]), &mut answers[..asked])
+            .expect("encoded");
+        let profiled = began.elapsed().as_secs_f64() * 1e3;
+        let profile = reranker
+            .engine
+            .runner_mut()
+            .profile
+            .take()
+            .expect("profile");
+        let (mut dispatches, mut total) = (0_u32, 0.0_f64);
+        for ((kernel, groups), (count, seconds)) in &profile {
+            dispatches += count;
+            total += seconds;
+            println!(
+                "post_norm_profile sequences={asked} kernel={kernel:?} workgroups={groups} \
+                 count={count} ms={:.2} each_us={:.1}",
+                seconds * 1e3,
+                seconds * 1e6 / f64::from(*count),
+            );
+        }
+        println!(
+            "post_norm_profile sequences={asked} profiled_wall_ms={profiled:.2} sum_ms={:.2} \
+             dispatches={dispatches}",
+            total * 1e3
+        );
     }
 }
 
@@ -378,5 +482,455 @@ fn the_reranker_answers_the_hugging_face_logits_on_the_card() {
             index
         };
         assert_eq!(order(|pair| pair.0), order(|pair| pair.1));
+    }
+}
+
+/// A deterministic stream of values in `[-1, 1)`.
+fn values(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..count)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1_u64 << 23) as f32) - 1.0
+        })
+        .collect()
+}
+
+fn card_buffer(context: &NativeContext, values: &[f32], extra: usize) -> MemoryBuffer {
+    let bytes = ((values.len() + extra) * 4).max(4096) as u64;
+    let mut buffer = MemoryBuffer::allocate(
+        context,
+        bytes.next_multiple_of(4096),
+        MemoryKind::DeviceData,
+    )
+    .expect("a buffer");
+    buffer.zero().expect("zeroed");
+    buffer.write_f32(0, values).expect("written");
+    buffer
+}
+
+/// **Both product tiles answer the definition bit for bit**: an output `acc = +0`, then
+/// `fma(x[t][k], w[o][k], acc)` for `k` ascending, then the bias, then the residual, each rounded
+/// once, on shapes that fill a tile, leave a partial one, write rows past their outputs (`q`, `k` and
+/// `v` side by side) and carry a residual.
+///
+/// **Mutation caught.** A tile that walks a chunk's `k` in another order, or adds the bias first,
+/// moves the bits of most outputs.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_two_product_tiles_answer_the_fma_definition_bit_for_bit() {
+    let context = NativeContext::open_primary().expect("the card");
+    let mut runner = WhisperRunner::<PostNormKernel>::open(&context).expect("the runner");
+    for (case, &(rows, k, o, residual, stride)) in [
+        (1_usize, 64_usize, 128_usize, false, 128_usize),
+        (37, 64, 128, true, 128),
+        (130, 128, 256, false, 768),
+        (531, 1024, 1024, true, 1024),
+        (777, 512, 512, true, 512),
+        (300, 1024, 4096, false, 4096),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seed = case as u64 * 4;
+        let x = values(rows * k, seed + 1);
+        let w = values(o * k, seed + 2);
+        let bias = values(o, seed + 3);
+        let res = values(rows * stride, seed + 4);
+        let (xb, wb, bb, rb) = (
+            card_buffer(&context, &x, 0),
+            card_buffer(&context, &w, 0),
+            card_buffer(&context, &bias, 0),
+            card_buffer(&context, &res, 0),
+        );
+        let mut want = vec![0_u32; rows * o];
+        for t in 0..rows {
+            for out in 0..o {
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc = x[t * k + kk].mul_add(w[out * k + kk], acc);
+                }
+                acc += bias[out];
+                if residual {
+                    acc += res[t * stride + out];
+                }
+                want[t * o + out] = acc.to_bits();
+            }
+        }
+        for tile in [LinearTile::NARROW, LinearTile::SCALAR] {
+            let cb = card_buffer(&context, &vec![f32::NAN; rows * stride], 0);
+            let args = LinearArguments::with_tile(
+                cb.va(),
+                xb.va(),
+                wb.va(),
+                bb.va(),
+                residual.then(|| rb.va()),
+                rows as u64,
+                k as u64,
+                o as u64,
+                tile,
+            )
+            .and_then(|args| args.with_stride(stride as u64))
+            .expect("the arguments");
+            runner
+                .push(args.kernel(), args.workgroups(), &args.kernarg())
+                .expect("pushed");
+            runner.flush().expect("ran");
+            let got = cb.read_f32(0, rows * stride).expect("read");
+            let mut differing = 0;
+            for t in 0..rows {
+                for out in 0..o {
+                    if got[t * stride + out].to_bits() != want[t * o + out] {
+                        differing += 1;
+                    }
+                }
+                // the row's values past its outputs are untouched
+                assert!(
+                    got[t * stride + o..(t + 1) * stride]
+                        .iter()
+                        .all(|v| v.is_nan())
+                );
+            }
+            println!(
+                "post_norm_linear rows={rows} k={k} o={o} residual={residual} stride={stride} \
+                 tile={}x{} differing={differing}",
+                tile.tokens, tile.outputs
+            );
+            assert_eq!(differing, 0, "{rows} {k} {o} {tile:?}");
+        }
+    }
+}
+
+/// **The GELU in the up product's epilogue is the graph chain's bits**: the product with its GELU
+/// word against the same product then the chain program's `Mul(u, 1/√2)`, Erf-13, `Add 1`,
+/// `Mul u`, `Mul 0.5` (the engine's road before the levers of 2026-12-02), every output, both tiles,
+/// over sums that reach erf's near and far pieces, its saturation and the negative side.
+///
+/// **Mutation caught.** An epilogue that scales by `0.5` before the `· u`, or adds the one before the
+/// erf, moves the bits.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_fused_gelu_answers_the_chain_programs_bits() {
+    use crate::emitter::graph_program::{
+        ChainArguments, ChainKind, GraphKernel, TranscendOperation,
+    };
+    let context = NativeContext::open_primary().expect("the card");
+    let mut runner = WhisperRunner::<PostNormKernel>::open(&context).expect("the runner");
+    let mut graph = WhisperRunner::<GraphKernel>::open(&context).expect("the graph runner");
+    let (rows, k, o) = (300_usize, 256_usize, 512_usize);
+    // sums spread over about [-6, 6]
+    let x: Vec<f32> = values(rows * k, 91).iter().map(|v| v * 0.75).collect();
+    let w: Vec<f32> = values(o * k, 92).iter().map(|v| v * 0.75).collect();
+    let bias = values(o, 93);
+    let (xb, wb, bb) = (
+        card_buffer(&context, &x, 0),
+        card_buffer(&context, &w, 0),
+        card_buffer(&context, &bias, 0),
+    );
+    let scalars = card_buffer(&context, &[std::f32::consts::FRAC_1_SQRT_2, 1.0, 0.5], 0);
+    let mut geometry =
+        MemoryBuffer::allocate(&context, 4096, MemoryKind::DeviceData).expect("geometry");
+    let ops = [
+        (ChainKind::Mul, false),
+        (ChainKind::Transcend(TranscendOperation::Erf), false),
+        (ChainKind::Add, false),
+        (ChainKind::Mul, false),
+        (ChainKind::Mul, false),
+    ];
+    for tile in [LinearTile::NARROW, LinearTile::SCALAR] {
+        let fused = card_buffer(&context, &vec![0.0; rows * o], 0);
+        let chained = card_buffer(&context, &vec![0.0; rows * o], 0);
+        let product = |dst: u64| {
+            LinearArguments::with_tile(
+                dst,
+                xb.va(),
+                wb.va(),
+                bb.va(),
+                None,
+                rows as u64,
+                k as u64,
+                o as u64,
+                tile,
+            )
+            .expect("the arguments")
+        };
+        let gelu = product(fused.va()).with_gelu().expect("the GELU");
+        runner
+            .push(gelu.kernel(), gelu.workgroups(), &gelu.kernarg())
+            .expect("pushed");
+        runner.flush().expect("ran");
+        let plain = product(chained.va());
+        runner
+            .push(plain.kernel(), plain.workgroups(), &plain.kernarg())
+            .expect("pushed");
+        runner.flush().expect("ran");
+        let (at, dims, s) = (chained.va(), [(rows * o) as u64], scalars.va());
+        let operands: [(u64, &[u64]); 6] = [
+            (at, &dims),
+            (s, &[1]),
+            (at, &dims),
+            (s + 4, &[1]),
+            (at, &dims),
+            (s + 8, &[1]),
+        ];
+        let chain =
+            ChainArguments::new(at, geometry.va(), &dims, &operands, &ops).expect("the chain");
+        geometry
+            .write(0, &chain.block().expect("the block"))
+            .expect("written");
+        graph
+            .push(GraphKernel::Chain, chain.workgroups(), &chain.kernarg())
+            .expect("pushed");
+        graph.flush().expect("ran");
+        let got = fused.read_f32(0, rows * o).expect("read");
+        let want = chained.read_f32(0, rows * o).expect("read");
+        let differing = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let (low, high) = want
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        println!(
+            "post_norm_gelu tile={}x{} outputs={} differing={differing} range=[{low:.3}, {high:.3}]",
+            tile.tokens,
+            tile.outputs,
+            got.len()
+        );
+        assert_eq!(differing, 0);
+    }
+}
+
+/// **The LayerNorm a lane a row is the graph LayerNorm's bits**: rows of 1,024 values (and one
+/// row count that leaves a wave partly empty) through both programs, among them a row of one value
+/// (no variance), a row with a NaN, a row of subnormals and a row of large values.
+///
+/// **Mutation caught.** A sum that adds a step's values in another order, or divides by the root's
+/// reciprocal, moves the bits.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_layer_norm_answers_the_graph_layer_norms_bits() {
+    use crate::emitter::graph_program::{GraphKernel, LayerNormArguments as GraphLayerNorm};
+    use crate::emitter::post_norm_program::LayerNormArguments;
+    let context = NativeContext::open_primary().expect("the card");
+    let mut runner = WhisperRunner::<PostNormKernel>::open(&context).expect("the runner");
+    let mut graph = WhisperRunner::<GraphKernel>::open(&context).expect("the graph runner");
+    let n = 1024_usize;
+    let epsilon = 1e-5_f32.to_bits();
+    for rows in [531_usize, 77] {
+        let mut x: Vec<f32> = values(rows * n, 51)
+            .iter()
+            .map(|v| v * 3.0 + 0.25)
+            .collect();
+        x[..n].fill(1.5);
+        x[n + 17] = f32::NAN;
+        for v in &mut x[2 * n..3 * n] {
+            *v = f32::from_bits(v.to_bits() & 0x807f_ffff);
+        }
+        for v in &mut x[3 * n..4 * n] {
+            *v *= 1e18;
+        }
+        let scale = values(n, 52);
+        let bias = values(n, 53);
+        let (xb, sb, bb) = (
+            card_buffer(&context, &x, 0),
+            card_buffer(&context, &scale, 0),
+            card_buffer(&context, &bias, 0),
+        );
+        let lane = card_buffer(&context, &vec![0.0; rows * n], 0);
+        let wave = card_buffer(&context, &vec![0.0; rows * n], 0);
+        let own = LayerNormArguments::new(
+            lane.va(),
+            xb.va(),
+            sb.va(),
+            bb.va(),
+            rows as u64,
+            n as u64,
+            epsilon,
+        )
+        .expect("the arguments");
+        runner
+            .push(PostNormKernel::LayerNorm, own.workgroups(), &own.kernarg())
+            .expect("pushed");
+        runner.flush().expect("ran");
+        let theirs = GraphLayerNorm::new(
+            wave.va(),
+            xb.va(),
+            sb.va(),
+            Some(bb.va()),
+            &[rows as u64, n as u64],
+            epsilon,
+        )
+        .expect("the graph arguments");
+        graph
+            .push(
+                GraphKernel::LayerNorm,
+                theirs.workgroups(),
+                &theirs.kernarg(),
+            )
+            .expect("pushed");
+        graph.flush().expect("ran");
+        let got = lane.read_f32(0, rows * n).expect("read");
+        let want = wave.read_f32(0, rows * n).expect("read");
+        let differing = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("post_norm_layer_norm rows={rows} n={n} differing={differing}");
+        assert_eq!(differing, 0);
+    }
+}
+
+/// **The attention within `2e-5` of an `f64` definition**, and every sequence the same bits alone as
+/// packed beside the others in one dispatch: lengths 1, 31, 32, 33, 100, 531 and 2,100 of two heads,
+/// `q`, `k` and `v` side by side in one row as the engine lays them.
+///
+/// **Mutation caught.** A tile whose keys start at the pass's first row rather than the
+/// sequence's, or a key past the sequence weighed, moves the packed bits or the bound.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_attention_answers_its_definition_and_a_sequence_alone_and_packed() {
+    let context = NativeContext::open_primary().expect("the card");
+    let mut runner = WhisperRunner::<PostNormKernel>::open(&context).expect("the runner");
+    let (heads, d) = (2_usize, 64_usize);
+    let (h, stride) = (heads * d, 3 * heads * d);
+    let scale = 1.0 / (d as f32).sqrt();
+    let lengths = [1_usize, 31, 32, 33, 100, 531, 2100];
+    let rows: usize = lengths.iter().sum();
+    let qkv: Vec<f32> = values(rows * stride, 77)
+        .into_iter()
+        .map(|value| value * 2.0)
+        .collect();
+    let input = card_buffer(&context, &qkv, POST_NORM_ATTENTION_TILE as usize * stride);
+    let run = |runner: &mut WhisperRunner<PostNormKernel>, spans: &[(u64, u64)]| -> Vec<f32> {
+        let mut table =
+            MemoryBuffer::allocate(&context, 1 << 16, MemoryKind::DeviceData).expect("table");
+        let blocks = attention_blocks(spans);
+        table.write(0, &blocks).expect("table written");
+        let out = card_buffer(&context, &vec![f32::NAN; rows * h], 0);
+        let args = AttentionArguments::new(
+            out.va(),
+            input.va(),
+            input.va() + h as u64 * 4,
+            input.va() + 2 * h as u64 * 4,
+            table.va(),
+            (blocks.len() / 16) as u64,
+            rows as u64,
+            stride as u64,
+            h as u64,
+            heads as u64,
+            scale,
+        )
+        .expect("the arguments");
+        runner
+            .push(
+                PostNormKernel::Attention,
+                args.workgroups(),
+                &args.kernarg(),
+            )
+            .expect("pushed");
+        runner.flush().expect("ran");
+        out.read_f32(0, rows * h).expect("read")
+    };
+    let mut spans = Vec::new();
+    let mut first = 0_u64;
+    for n in lengths {
+        spans.push((first, n as u64));
+        first += n as u64;
+    }
+    let packed = run(&mut runner, &spans);
+    let mut worst = 0.0_f64;
+    for &(first, n) in &spans {
+        let (first, n) = (first as usize, n as usize);
+        let alone = run(&mut runner, &[(first as u64, n as u64)]);
+        for row in first..first + n {
+            for c in 0..h {
+                assert_eq!(
+                    alone[row * h + c].to_bits(),
+                    packed[row * h + c].to_bits(),
+                    "length {n} row {row}"
+                );
+            }
+        }
+        for head in 0..heads {
+            for i in first..first + n {
+                let q = |e: usize| f64::from(qkv[i * stride + head * d + e]);
+                let scores: Vec<f64> = (first..first + n)
+                    .map(|j| {
+                        (0..d)
+                            .map(|e| q(e) * f64::from(qkv[j * stride + h + head * d + e]))
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                for e in 0..d {
+                    let want = (first..first + n)
+                        .zip(&weights)
+                        .map(|(j, p)| p * f64::from(qkv[j * stride + 2 * h + head * d + e]))
+                        .sum::<f64>()
+                        / total;
+                    let got = f64::from(packed[i * h + head * d + e]);
+                    worst = worst.max((got - want).abs());
+                }
+            }
+        }
+        println!("post_norm_attention length={n} worst_so_far={worst:.3e}");
+    }
+    assert!(worst < 2e-5, "{worst}");
+}
+
+/// **A sequence's rows are the same bits alone and packed among sixteen and more**: the thirteen
+/// reference pairs and the served cell's sixteen sequences in one pass, in either order, each
+/// sequence's first and last rows against the sequence run alone.
+#[test]
+#[ignore = "opens /dev/kfd and reads the converted Polish reranker from <test models>"]
+fn a_sequence_answers_the_same_bits_alone_and_packed() {
+    let context = NativeContext::open_primary().expect("the card");
+    let mut reranker = load(&context, 8192);
+    let h = reranker.engine.shape().hidden;
+    let mut sequences: Vec<Vec<u32>> = reference_pairs().into_iter().map(|pair| pair.3).collect();
+    sequences.extend(served_cell_sequences());
+    for reversed in [false, true] {
+        let mut order = sequences.clone();
+        if reversed {
+            order.reverse();
+        }
+        let mut inputs = Vec::new();
+        for tokens in &order {
+            inputs.push((tokens.as_slice(), PostNormRow::First));
+            inputs.push((tokens.as_slice(), PostNormRow::Last));
+        }
+        let mut packed = vec![vec![0.0_f32; h]; inputs.len()];
+        reranker
+            .engine
+            .encode_many(&inputs, &mut packed)
+            .expect("packed");
+        for (input, row) in inputs.iter().zip(&packed) {
+            let mut alone = vec![0.0_f32; h];
+            reranker
+                .engine
+                .encode(input.0, input.1, &mut alone)
+                .expect("alone");
+            assert!(
+                alone
+                    .iter()
+                    .zip(row)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "a sequence of {} tokens, reversed {reversed}",
+                input.0.len()
+            );
+        }
+        println!(
+            "post_norm_packed sequences={} reversed={reversed} rows_same_bits={}",
+            order.len(),
+            packed.len()
+        );
     }
 }

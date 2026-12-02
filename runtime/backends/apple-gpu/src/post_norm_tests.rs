@@ -448,18 +448,6 @@ fn a_pass_past_the_window_holds_several_sequences_with_their_own_bits() {
     }
 }
 
-/// **A pass holds sixteen sequences of the window, at most 16,384 rows, never under the window.**
-#[test]
-fn a_pass_holds_sixteen_windows_up_to_its_bound() {
-    use crate::placement::post_norm_pass_rows;
-    assert_eq!(post_norm_pass_rows(8192), 16_384);
-    assert_eq!(post_norm_pass_rows(1024), 16_384);
-    assert_eq!(post_norm_pass_rows(512), 8192);
-    assert_eq!(post_norm_pass_rows(1), 16);
-    assert_eq!(post_norm_pass_rows(20_000), 20_000);
-    assert_eq!(post_norm_pass_rows(u64::MAX), u64::MAX);
-}
-
 /// **The products' two tiles answer the same bits**: sequences of 7 and 1,030 tokens alone run their products on the
 /// narrow tile, and beside a sequence of `GEMM_WIDE_ROWS` tokens in one pass on the wide one; every output is the same
 /// bits.

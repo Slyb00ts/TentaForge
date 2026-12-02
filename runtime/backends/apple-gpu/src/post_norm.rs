@@ -27,7 +27,7 @@
 //!
 //! **One pass.** Several sequences share one pass: their rows lie one after another, every product
 //! and norm runs over all of them, and each row's attention reads its own sequence's keys (the
-//! tiles in `ATTENTION_TILES`). A pass holds `pass_rows` rows (`placement::post_norm_pass_rows`: sixteen sequences of the
+//! tiles in `ATTENTION_TILES`). A pass holds `pass_rows` rows (`tenta_execution_artifact::post_norm_pass_rows`: sixteen sequences of the
 //! window, at most 16,384 rows, never under the window), a sequence at most the window's; the engine cuts a longer call into passes
 //! in input order. Each pass is one command buffer.
 
@@ -497,7 +497,7 @@ impl PostNormEngine {
         self.window
     }
 
-    /// The rows one pass holds (`placement::post_norm_pass_rows`), the window or more.
+    /// The rows one pass holds (`tenta_execution_artifact::post_norm_pass_rows`), the window or more.
     pub(crate) const fn pass_rows(&self) -> usize {
         self.capacity
     }

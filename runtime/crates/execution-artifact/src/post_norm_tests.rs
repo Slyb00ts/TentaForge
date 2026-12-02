@@ -392,3 +392,14 @@ fn a_post_norm_block_is_refused_under_another_profile() {
         .contains("the post-norm block is not admitted under this profile")
     );
 }
+
+/// **The pass rule is sixteen sequences of the window, at most 16,384 rows, never fewer than the window** (ADR-0043
+/// amendment of 2026-12-01), a function of the window alone.
+#[test]
+fn a_pass_holds_sixteen_windows_within_its_ceiling() {
+    assert_eq!(post_norm_pass_rows(512), 8192);
+    assert_eq!(post_norm_pass_rows(1024), 16_384);
+    assert_eq!(post_norm_pass_rows(8192), 16_384);
+    assert_eq!(post_norm_pass_rows(40_960), 40_960);
+    assert_eq!(post_norm_pass_rows(usize::MAX), usize::MAX);
+}

@@ -848,6 +848,25 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::graph_conv::pointwise_tiled(),
             "graph_conv_pointwise_tile_gfx1201_v1.s",
         ),
+        // **The post-norm cross-encoder's own programs** (ADR-0043 amendment of 2026-12-01, the AMD
+        // levers of 2026-12-02): its product in two tiles of the same sums, its attention and its
+        // LayerNorm.
+        "post-norm-linear-narrow" => (
+            kernels::post_norm::write_linear(kernels::post_norm::LINEAR_NARROW),
+            "post_norm_linear_narrow_gfx1201_v1.s",
+        ),
+        "post-norm-attention" => (
+            kernels::post_norm::write_attention(),
+            "post_norm_attention_gfx1201_v1.s",
+        ),
+        "post-norm-linear-scalar" => (
+            kernels::post_norm::write_linear_scalar(),
+            "post_norm_linear_scalar_gfx1201_v1.s",
+        ),
+        "post-norm-layer-norm" => (
+            kernels::post_norm::write_layer_norm(),
+            "post_norm_layer_norm_gfx1201_v1.s",
+        ),
         // The patch matrix of a group-one Conv, read by the tiled product (the YOLOX lowering of TF-P02-080).
         "graph-conv-direct-tile" => (
             kernels::graph_conv::direct_tile(),
@@ -1355,6 +1374,10 @@ const EVERY: &[(&str, &str)] = &[
     ("graph-where", "graph_where"),
     ("graph-conv-depthwise", "graph_conv_depthwise"),
     ("graph-conv-pointwise-tile", "graph_conv_pointwise_tile"),
+    ("post-norm-linear-narrow", "post_norm_linear_narrow"),
+    ("post-norm-attention", "post_norm_attention"),
+    ("post-norm-linear-scalar", "post_norm_linear_scalar"),
+    ("post-norm-layer-norm", "post_norm_layer_norm"),
     ("graph-embedding", "graph_embedding"),
     ("graph-layernorm", "graph_layernorm"),
     ("graph-chain", "graph_chain"),
@@ -3068,6 +3091,54 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::vits::FLAT_THREADS),
             host: "backends/amd/src/emitter/vits_program.rs",
             constant: "VITS_FLAT_THREADS",
+        },
+        // **The post-norm cross-encoder's programs** (the AMD levers of 2026-12-02): the argument
+        // blocks, the product's chunk, the attention's tile, head width and block entry, the
+        // LayerNorm's rows a workgroup and values a step, as `post_norm_program.rs` reads them.
+        HostConstant {
+            generated: u64::from(kernels::post_norm::LINEAR_KERNARG_BYTES),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_LINEAR_KERNARG_BYTES",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::LINEAR_CHUNK),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_LINEAR_CHUNK",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::ATTENTION_KERNARG_BYTES),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_ATTENTION_KERNARG_BYTES",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::ATTENTION_TILE),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_ATTENTION_TILE",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::ATTENTION_HEAD_WIDTH),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_ATTENTION_HEAD_WIDTH",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::ATTENTION_BLOCK_BYTES),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_ATTENTION_BLOCK_BYTES",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::LAYER_NORM_KERNARG_BYTES),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_LAYER_NORM_KERNARG_BYTES",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::LAYER_NORM_ROWS),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_LAYER_NORM_ROWS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::post_norm::LAYER_NORM_STEP),
+            host: "backends/amd/src/emitter/post_norm_program.rs",
+            constant: "POST_NORM_LAYER_NORM_STEP",
         },
         // **The Whisper programs** (TF-P02-129): the product's argument block and flags, the
         // widest row, the keys held and the attention's local memory, as `whisper_program.rs` reads them.

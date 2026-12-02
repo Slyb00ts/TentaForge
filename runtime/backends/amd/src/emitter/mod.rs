@@ -234,6 +234,11 @@ mod nvfp4_gemm_f16_t16;
 mod nvfp4_gemm_f16_t256;
 mod nvfp4_gemm_f16_t32;
 mod object;
+mod post_norm_attention;
+mod post_norm_layer_norm;
+mod post_norm_linear_narrow;
+mod post_norm_linear_scalar;
+pub(crate) mod post_norm_program;
 mod prefill_half;
 mod prefill_half_mx;
 mod prefill_quantize;
@@ -653,6 +658,10 @@ pub enum Instruction {
     WhisperFlashProgram,
     WhisperFlashD80Program,
     WhisperRotaryTableProgram,
+    PostNormLinearNarrowProgram,
+    PostNormAttentionProgram,
+    PostNormLayerNormProgram,
+    PostNormLinearScalarProgram,
     // The Piper VITS voice's programs (TF-P02-082), which have their own list.
     VitsConvProgram,
     VitsConvTransposeProgram,
@@ -7361,6 +7370,22 @@ impl Emitter {
                 output.extend_from_slice(&whisper_rotary_table::program());
                 return Ok(());
             }
+            Instruction::PostNormLinearNarrowProgram => {
+                output.extend_from_slice(&post_norm_linear_narrow::program());
+                return Ok(());
+            }
+            Instruction::PostNormAttentionProgram => {
+                output.extend_from_slice(&post_norm_attention::program());
+                return Ok(());
+            }
+            Instruction::PostNormLayerNormProgram => {
+                output.extend_from_slice(&post_norm_layer_norm::program());
+                return Ok(());
+            }
+            Instruction::PostNormLinearScalarProgram => {
+                output.extend_from_slice(&post_norm_linear_scalar::program());
+                return Ok(());
+            }
             Instruction::VitsConvProgram => {
                 output.extend_from_slice(&vits_conv::program());
                 return Ok(());
@@ -8740,6 +8765,22 @@ impl Emitter {
         object::build_whisper(self, whisper_program::WhisperKernel::RotaryTable)
     }
 
+    pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
+        object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
+    }
+
+    pub fn emit_post_norm_attention(self) -> Result<NativeModule, EmitterError> {
+        object::build_post_norm(self, post_norm_program::PostNormKernel::Attention)
+    }
+
+    pub fn emit_post_norm_layer_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_post_norm(self, post_norm_program::PostNormKernel::LayerNorm)
+    }
+
+    pub fn emit_post_norm_linear_scalar(self) -> Result<NativeModule, EmitterError> {
+        object::build_post_norm(self, post_norm_program::PostNormKernel::LinearScalar)
+    }
+
     pub fn emit_vits_conv(self) -> Result<NativeModule, EmitterError> {
         object::build_vits(self, vits_program::VitsKernel::Conv)
     }
@@ -10020,6 +10061,22 @@ fn whisper_flash_d80_program() -> [Instruction; 1] {
 
 fn whisper_rotary_table_program() -> [Instruction; 1] {
     [Instruction::WhisperRotaryTableProgram]
+}
+
+fn post_norm_linear_narrow_program() -> [Instruction; 1] {
+    [Instruction::PostNormLinearNarrowProgram]
+}
+
+fn post_norm_attention_program() -> [Instruction; 1] {
+    [Instruction::PostNormAttentionProgram]
+}
+
+fn post_norm_layer_norm_program() -> [Instruction; 1] {
+    [Instruction::PostNormLayerNormProgram]
+}
+
+fn post_norm_linear_scalar_program() -> [Instruction; 1] {
+    [Instruction::PostNormLinearScalarProgram]
 }
 
 fn vits_conv_program() -> [Instruction; 1] {

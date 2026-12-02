@@ -840,8 +840,7 @@ mod imp {
             account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
             let (seats, window) = seats_window;
-            let pass_rows = usize::try_from(crate::placement::post_norm_pass_rows(window as u64))
-                .map_err(|_| crate::refusal::AppleRefusal::OutOfRange)?;
+            let pass_rows = tenta_execution_artifact::post_norm_pass_rows(window);
             crate::post_norm::PostNormEngine::from_resident(
                 device.metal(),
                 metadata,

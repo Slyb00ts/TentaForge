@@ -1,6 +1,6 @@
 // =============================================================================
 // File: post_norm.rs
-// Description: The post-norm cross-encoder on one AMD card (profile kind 15, ADR-0043 amendment of 2026-12-01): the RoBERTa-style encoder of the Polish reranker as a chain of the tensor-graph programs over its F32 weights as stored, every product and activation f32, one sequence a chain, answering the first or the last hidden row.
+// Description: The post-norm cross-encoder on one AMD card (profile kind 15, ADR-0043 amendment of 2026-12-01, the AMD levers of 2026-12-02): the RoBERTa-style encoder of the Polish reranker over its F32 weights as stored, every product and activation f32, the sequences of one encode word packed into passes of up to 16,384 rows (attention per sequence), answering each sequence's first or last hidden row.
 // Example: let mut cut = PostNormCut::new(&context, &metadata, window)?; cut.place(offset, bytes)?; let engine = cut.finish(&constants)?;
 // =============================================================================
 
@@ -8,48 +8,51 @@
 //! position[t])`; then each layer, post-norm, `x = LayerNorm(x + O·attention(Qx+q, Kx+k, Vx+v) + o)` and
 //! `x = LayerNorm(x + D·GELU(Ux+u) + d)`; bidirectional attention of `heads` heads scaled by `1/√(head width)`.
 //!
-//! **The chain of one sequence of `n` tokens**, every value `f32`, every program a tensor-graph program
-//! ([`GraphKernel`]) on its own code buffer ([`WhisperRunner`] over the graph list):
+//! **A pass of many sequences** (the AMD levers of 2026-12-02): the inputs of one encode word are cut
+//! into passes of at most [`post_norm_pass_rows`] rows, in their order, each sequence whole in one pass; every
+//! value `f32`, every row token-major (`[rows, hidden]`), every program one of the encoder's list
+//! ([`PostNormKernel`]) on its own code buffer ([`WhisperRunner`]):
 //!
-//! - the embedding gather of the ids, the Add of the position rows `0..n`, the LayerNorm into the stream `x`
-//!   (`[n, h]`, token-major);
-//! - per layer: `x` transposed into `t` (`[h, n]`); the query, key and value products as the tiled
-//!   pointwise product over `t` with the weights `[out, in]` as stored and the bias in its epilogue, into
-//!   `[h, n]` each; the query times the scale (exact: the scale is a power of two); the query and the value
-//!   transposed per head into `[heads, n, d]`; per group of heads the scores `q · kᵀ` and the context
-//!   `softmax(scores) · v` as the tiled MatMul over batched operands; the context transposed back into
-//!   `[h, n]`; the output product; the residual Add with `t`; the transpose into `[n, h]` and the
-//!   LayerNorm into `x`; then the up product, the GELU (`0.5 · u · (1 + erf(u / √2))` as one chain of the
-//!   chain program, binary32 `erf`), the down product, the residual, the transpose and the LayerNorm;
-//! - the last layer's last LayerNorm writes only the rows asked for.
+//! - the embedding gather of the ids and of each sequence's positions `0..n`, their Add, the LayerNorm
+//!   into the stream `x`;
+//! - per layer: the query, key and value products of `x` side by side in one row of `3 · hidden`
+//!   (three [`LinearArguments`] that run beside one another, the weights `[out, in]` as stored, the
+//!   bias in the epilogue); the attention of each sequence over its own rows
+//!   ([`AttentionArguments`], one table of blocks of 32 queries);
+//!   the output product with the residual `x` in its epilogue; the LayerNorm into `x`; the up product
+//!   with the GELU in its epilogue (the graph chain's `((erf(u · (1/√2)) + 1) · u) · 0.5`, Erf-13,
+//!   the same bits as the chain program); the down product with the residual; the LayerNorm into `x`;
+//! - the rows asked for read from `x`.
 //!
-//! **Numerics.** Weights as released (F32), every product `Σ_k` ascending from `+0` as `acc + f32(a · b)`
-//! (the graph programs' `matmul-9-s11-v1` order), the softmax the graph program's `tenta-exp` in binary64,
-//! LayerNorm the graph program's, denormals kept. No bit identity with the CPU oracle is claimed; it is a
-//! tolerance. **A sequence is a chain of its own**, its every dispatch a function of its own length (the
-//! heads a score group holds included, [`score_heads`]), so its rows are the same bits alone or beside
-//! any other sequence in one word.
+//! **Numerics.** Weights as released (F32). A product's output is `Σ_k` ascending from `+0`, one
+//! `fma` a column, then the bias, then the residual or the GELU, each rounded once, whatever its
+//! tile (the narrow tile up to 256 rows, the scalar-weight tile past them, held to the same bits).
+//! The attention is the encoder's flash attention: a score one `fma` a dimension ascending, key
+//! tiles of 32 from the sequence's first row, `v_exp_f32` weights with an online rescale, held
+//! within `2e-5` of an `f64` definition. The LayerNorm a lane a row, the graph LayerNorm's bits (its
+//! ascending serial sums), denormals kept. No bit identity with the CPU oracle is claimed; it is a
+//! tolerance. **A sequence's rows are a function of its own rows and length alone**: a product's
+//! tile changes only which workgroup computes an output, a LayerNorm and the GELU are row- and
+//! element-wise, and the attention reads one sequence's rows; so a sequence is the same bits alone
+//! or packed beside any other in one pass.
 
 use std::io;
 
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::graph_program::{
-    ChainArguments, ChainKind, ConvArguments, EmbeddingArguments, GRAPH_ADD_MUL, GatherArguments,
-    GatherGeometry, GraphArgumentError, GraphConvShape, GraphKernel, LayerNormArguments,
-    SoftmaxArguments, TranscendOperation, TransposeTileArguments,
+    EmbeddingArguments, GatherArguments, GatherGeometry, GraphArgumentError,
+};
+use crate::emitter::post_norm_program::{
+    AttentionArguments, LayerNormArguments, LinearArguments, POST_NORM_ATTENTION_BLOCK_BYTES,
+    POST_NORM_ATTENTION_HEAD_WIDTH, POST_NORM_ATTENTION_TILE, PostNormArgumentError,
+    PostNormKernel, attention_blocks,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
-use tenta_execution_artifact::{PostNormMetadata, ResidentMetadata};
+use tenta_execution_artifact::{PostNormMetadata, ResidentMetadata, post_norm_pass_rows};
 
-/// The bytes the score buffer holds at most beside one head's scores: a group of heads takes what fits.
-const SCORE_BYTES: u64 = 256 << 20;
-/// The elements one GELU chain dispatch covers at most (the chain program's offsets stay below 2²⁴).
-const GELU_PIECE: u64 = 1 << 23;
-/// The geometry buffer: the four scalars, then one 256-byte slot a geometry block.
-const GEOMETRY_SLOT: u64 = 256;
-/// The scalars at the geometry buffer's start: `1/√2`, `1`, `1/2` and the attention's scale.
-const SCALARS: u64 = 16;
+/// The geometry buffer: the embedding's Add's block.
+const GEOMETRY_BYTES: u64 = 256;
 
 fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.into())
@@ -57,6 +60,10 @@ fn invalid(what: impl Into<String>) -> io::Error {
 
 fn argument(error: GraphArgumentError) -> io::Error {
     invalid(format!("a post-norm dispatch: {error:?}"))
+}
+
+fn own_argument(error: PostNormArgumentError) -> io::Error {
+    invalid(format!("a post-norm dispatch: {}", error.0))
 }
 
 /// **A post-norm encoder's geometry**, the block's words as host sizes.
@@ -97,39 +104,33 @@ impl AmdPostNormShape {
     }
 }
 
-/// **The heads one score group holds for a sequence of `n` tokens**: as many as fit [`SCORE_BYTES`], at
-/// least one. A function of the sequence's own length alone.
-pub(crate) fn score_heads(shape: &AmdPostNormShape, n: usize) -> usize {
-    let one = (n as u64) * (n as u64) * 4;
-    usize::try_from(SCORE_BYTES / one.max(1))
-        .unwrap_or(usize::MAX)
-        .clamp(1, shape.heads)
+/// The values of the work buffer a pass of `rows` takes: the query, key and value rows of `3 · hidden`
+/// (a tile of rows more, which the attention's last tile reads past the last sequence) and the
+/// attention's result, or the up product's rows, whichever is longer (the up product writes over the
+/// first two once they are read).
+const fn work_values(shape: &AmdPostNormShape, rows: u64) -> u64 {
+    let (h, f) = (shape.hidden as u64, shape.feed_forward as u64);
+    let attention = (rows + POST_NORM_ATTENTION_TILE) * 3 * h + rows * h;
+    let up = rows * f;
+    if attention > up { attention } else { up }
 }
 
 /// **The buffers an engine cut for a window of `window` tokens asks for**, in bytes before the page
-/// rounding, every one on the card: `ids, x, y, t, qkv, q, v, scores, up, geometry, answer`. The one list
-/// [`PostNormCut::finish`] allocates and the pricing word sums ([`post_norm_working_set`]).
-pub(crate) fn scratch_bytes(shape: &AmdPostNormShape, window: usize) -> [u64; 11] {
-    let (w, h, f) = (
-        window as u64,
-        shape.hidden as u64,
-        shape.feed_forward as u64,
-    );
-    let one = w * w * 4;
-    let scores = (shape.heads as u64 * one).min(SCORE_BYTES.max(one));
-    let pieces = (f * w).div_ceil(GELU_PIECE);
+/// rounding, every one on the card: `ids, x, y, work, blocks, geometry`, each for a pass of
+/// [`post_norm_pass_rows`]. The one list [`PostNormCut::finish`] allocates and the pricing word sums
+/// ([`post_norm_working_set`]).
+pub(crate) fn scratch_bytes(shape: &AmdPostNormShape, window: usize) -> [u64; 6] {
+    let rows = post_norm_pass_rows(window) as u64;
+    let h = shape.hidden as u64;
     [
-        w * 8,
-        w * h * 4,
-        w * h * 4,
-        w * h * 4,
-        3 * w * h * 4,
-        w * h * 4,
-        w * h * 4,
-        scores,
-        w * f * 4,
-        SCALARS + GEOMETRY_SLOT * (4 + pieces),
-        2 * h * 4,
+        // the token ids, then the position ids, `int64` each
+        2 * rows * 8,
+        rows * h * 4,
+        rows * h * 4,
+        work_values(shape, rows) * 4,
+        // a block a sequence at most (a sequence of one token is one block)
+        rows * POST_NORM_ATTENTION_BLOCK_BYTES,
+        GEOMETRY_BYTES,
     ]
 }
 
@@ -172,7 +173,8 @@ pub(crate) fn post_norm_weight_bytes(metadata: &ResidentMetadata) -> io::Result<
 
 /// **What a post-norm engine holds beside its weights** (ABI 51's parts, priced from the resident
 /// metadata, ABI 58): the runner's code and queue on the card (`code`), one sequence's buffers at the
-/// window on the card (`pass_scratch`), and the runner's arguments in host memory (`host_held_bytes`).
+/// pass's buffers at the window's pass rows on the card (`pass_scratch`), and the runner's arguments
+/// in host memory (`host_held_bytes`).
 ///
 /// # Errors
 /// A metadata with no post-norm block, or a window past its position table or of no token.
@@ -183,7 +185,7 @@ pub(crate) fn post_norm_working_set(
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let shape = shape_of(metadata)?;
     let window = admit_window(&shape, window)?;
-    let (code, arguments) = WhisperRunner::<GraphKernel>::bytes();
+    let (code, arguments) = WhisperRunner::<PostNormKernel>::bytes();
     let mut runner = vec![code];
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     let scratch: Vec<u64> = scratch_bytes(&shape, window)
@@ -343,19 +345,14 @@ impl Sources<'_> {
     }
 }
 
-/// The device buffers of one sequence at the window.
+/// The device buffers of one pass at the window's pass rows.
 struct Scratch {
     ids: MemoryBuffer,
     x: MemoryBuffer,
     y: MemoryBuffer,
-    t: MemoryBuffer,
-    qkv: MemoryBuffer,
-    q: MemoryBuffer,
-    v: MemoryBuffer,
-    scores: MemoryBuffer,
-    up: MemoryBuffer,
+    work: MemoryBuffer,
+    blocks: MemoryBuffer,
     geometry: MemoryBuffer,
-    answer: MemoryBuffer,
 }
 
 /// **The bytes this engine holds**, for the placement ledger.
@@ -363,7 +360,7 @@ struct Scratch {
 pub(crate) struct PostNormBytes {
     /// The weights arena and the constants, on the card.
     pub weights: u64,
-    /// One sequence's buffers and the code, on the card.
+    /// One pass's buffers and the code, on the card.
     pub working: u64,
     /// The runner's argument arena, in host memory.
     pub host: u64,
@@ -381,9 +378,11 @@ pub struct AmdPostNormEngine {
     context: NativeContext,
     /// What the card had free when the engine's context opened, as every engine's report reads it.
     opened_with: u64,
-    runner: WhisperRunner<GraphKernel>,
+    runner: WhisperRunner<PostNormKernel>,
     shape: AmdPostNormShape,
     window: usize,
+    /// The rows one pass holds ([`post_norm_pass_rows`] of the window).
+    pass: usize,
     _arena: MemoryBuffer,
     _constants: MemoryBuffer,
     token_table: u64,
@@ -444,29 +443,25 @@ impl AmdPostNormEngine {
         let token_table = sources.find("token_embd.weight", 0, shape.vocabulary as u64 * h)?;
         let position_table = sources.find("position_embd.weight", 0, shape.positions as u64 * h)?;
         let embedding_norm = sources.norm("token_embd_norm", h)?;
-        if shape.hidden % shape.heads != 0 {
-            return Err(invalid("the post-norm heads do not divide the width"));
+        if shape.hidden % shape.heads != 0
+            || shape.head_width() as u64 != POST_NORM_ATTENTION_HEAD_WIDTH
+            || !shape.heads.is_power_of_two()
+        {
+            return Err(invalid(
+                "the post-norm attention takes a power-of-two count of heads of 64",
+            ));
         }
         let sizes = scratch_bytes(&shape, window);
-        let mut scratch = Scratch {
+        let scratch = Scratch {
             ids: device(&context, sizes[0])?,
             x: device(&context, sizes[1])?,
             y: device(&context, sizes[2])?,
-            t: device(&context, sizes[3])?,
-            qkv: device(&context, sizes[4])?,
-            q: device(&context, sizes[5])?,
-            v: device(&context, sizes[6])?,
-            scores: device(&context, sizes[7])?,
-            up: device(&context, sizes[8])?,
-            geometry: device(&context, sizes[9])?,
-            answer: device(&context, sizes[10])?,
+            work: device(&context, sizes[3])?,
+            blocks: device(&context, sizes[4])?,
+            geometry: device(&context, sizes[5])?,
         };
-        let scale = 1.0 / (shape.head_width() as f32).sqrt();
-        scratch
-            .geometry
-            .write_f32(0, &[std::f32::consts::FRAC_1_SQRT_2, 1.0, 0.5, scale])?;
-        let runner = WhisperRunner::<GraphKernel>::open(&context)?;
-        let (code, arguments) = WhisperRunner::<GraphKernel>::bytes();
+        let runner = WhisperRunner::<PostNormKernel>::open(&context)?;
+        let (code, arguments) = WhisperRunner::<PostNormKernel>::bytes();
         let bytes = PostNormBytes {
             weights: arena.size() as u64 + constants_buffer.size() as u64,
             working: allocated(code) + sizes.iter().map(|bytes| allocated(*bytes)).sum::<u64>(),
@@ -478,6 +473,7 @@ impl AmdPostNormEngine {
             runner,
             shape,
             window,
+            pass: post_norm_pass_rows(window),
             _arena: arena,
             _constants: constants_buffer,
             token_table,
@@ -545,311 +541,284 @@ impl AmdPostNormEngine {
         Ok((plan, self.context.retention_report()))
     }
 
-    /// **One hidden row of one sequence** (`hidden` values into `into`): the sequence's chain run alone
+    /// **One hidden row of one sequence** (`hidden` values into `into`): the sequence's pass alone
     /// on the card, its first or its last row answered.
     ///
     /// # Errors
-    /// An empty sequence, one past the window, a token past the vocabulary, a destination of another
-    /// width (each before anything runs), or the card's refusal.
+    /// As [`Self::encode_many`].
+    #[cfg(test)]
     pub(crate) fn encode(
         &mut self,
         tokens: &[u32],
         row: PostNormRow,
         into: &mut [f32],
     ) -> io::Result<()> {
-        let n = tokens.len();
-        if n == 0 || n > self.window {
-            return Err(invalid(format!(
-                "a post-norm sequence holds 1 to {} tokens, not {n}",
-                self.window
-            )));
-        }
-        if into.len() != self.shape.hidden {
-            return Err(invalid("a post-norm answer is one hidden row"));
-        }
-        if let Some(token) = tokens
-            .iter()
-            .find(|token| **token as usize >= self.shape.vocabulary)
-        {
-            return Err(invalid(format!(
-                "token {token} is past the vocabulary of {}",
-                self.shape.vocabulary
-            )));
-        }
-        let ids: Vec<u8> = tokens
-            .iter()
-            .flat_map(|token| i64::from(*token).to_le_bytes())
-            .collect();
-        self.scratch.ids.write(0, &ids)?;
-        let row = match row {
-            PostNormRow::First => 0,
-            PostNormRow::Last => n - 1,
-        };
-        let outcome = self
-            .chain(n, Some(row), self.layers.len())
-            .and_then(|()| self.runner.flush());
-        if outcome.is_err() {
-            self.runner.discard();
-        }
-        outcome?;
-        self.scratch.answer.read_f32_into(0, into)
+        let mut answers = vec![Vec::new()];
+        self.encode_many(&[(tokens, row)], &mut answers)?;
+        into.copy_from_slice(&answers[0]);
+        Ok(())
     }
 
-    /// **The stream after the first `layers` layers** (`n x hidden` values), for the checks that hold
-    /// each stage to the host's definition.
+    /// **Many sequences' rows**, each `(tokens, row)` answered into its own destination: the inputs
+    /// cut in their order into passes of at most the pass's rows, each sequence whole in one pass.
+    ///
+    /// # Errors
+    /// An empty sequence, one past the window, a token past the vocabulary, a destination of another
+    /// count (each before anything runs), or the card's refusal.
+    pub(crate) fn encode_many(
+        &mut self,
+        inputs: &[(&[u32], PostNormRow)],
+        into: &mut [Vec<f32>],
+    ) -> io::Result<()> {
+        if inputs.len() != into.len() {
+            return Err(invalid("a post-norm answer a sequence"));
+        }
+        for (tokens, _) in inputs {
+            let n = tokens.len();
+            if n == 0 || n > self.window {
+                return Err(invalid(format!(
+                    "a post-norm sequence holds 1 to {} tokens, not {n}",
+                    self.window
+                )));
+            }
+            if let Some(token) = tokens
+                .iter()
+                .find(|token| **token as usize >= self.shape.vocabulary)
+            {
+                return Err(invalid(format!(
+                    "token {token} is past the vocabulary of {}",
+                    self.shape.vocabulary
+                )));
+            }
+        }
+        let mut first = 0;
+        while first < inputs.len() {
+            let mut last = first;
+            let mut rows = 0;
+            while last < inputs.len() && rows + inputs[last].0.len() <= self.pass {
+                rows += inputs[last].0.len();
+                last += 1;
+            }
+            let pass = &inputs[first..last];
+            let lengths: Vec<usize> = pass.iter().map(|(tokens, _)| tokens.len()).collect();
+            self.write_pass(pass.iter().map(|(tokens, _)| *tokens))?;
+            let outcome = self
+                .pass(&lengths, self.layers.len())
+                .and_then(|()| self.runner.flush());
+            if outcome.is_err() {
+                self.runner.discard();
+            }
+            outcome?;
+            let h = self.shape.hidden;
+            let mut at = 0;
+            for ((tokens, row), answer) in pass.iter().zip(&mut into[first..last]) {
+                let index = match row {
+                    PostNormRow::First => 0,
+                    PostNormRow::Last => tokens.len() - 1,
+                };
+                answer.resize(h, 0.0);
+                self.scratch.x.read_f32_into((at + index) * h * 4, answer)?;
+                at += tokens.len();
+            }
+            first = last;
+        }
+        Ok(())
+    }
+
+    /// The dispatch road, for the checks' per-dispatch profile.
     #[cfg(test)]
-    pub(crate) fn stream_after(&mut self, tokens: &[u32], layers: usize) -> io::Result<Vec<f32>> {
-        let ids: Vec<u8> = tokens
-            .iter()
-            .flat_map(|token| i64::from(*token).to_le_bytes())
-            .collect();
-        self.scratch.ids.write(0, &ids)?;
-        self.chain(tokens.len(), None, layers)?;
-        self.runner.flush()?;
-        self.scratch.x.read_f32(0, tokens.len() * self.shape.hidden)
+    pub(crate) fn runner_mut(&mut self) -> &mut WhisperRunner<PostNormKernel> {
+        &mut self.runner
     }
 
-    /// Queues one sequence's chain of `n` tokens through its first `layers` layers; with `row`, the
-    /// last layer's last LayerNorm writes that row alone into `answer`.
+    /// **The stream after the first `layers` layers** of one pass of `sequences` (`rows x hidden`
+    /// values, the sequences' rows in their order), for the checks that hold each stage to the host's
+    /// definition.
+    #[cfg(test)]
+    pub(crate) fn stream_after(
+        &mut self,
+        sequences: &[&[u32]],
+        layers: usize,
+    ) -> io::Result<Vec<f32>> {
+        self.write_pass(sequences.iter().copied())?;
+        let lengths: Vec<usize> = sequences.iter().map(|tokens| tokens.len()).collect();
+        self.pass(&lengths, layers)?;
+        self.runner.flush()?;
+        let rows: usize = lengths.iter().sum();
+        self.scratch.x.read_f32(0, rows * self.shape.hidden)
+    }
+
+    /// The pass's token ids, then its position ids (each sequence's `0..n`), then its attention's
+    /// blocks, on the card.
+    fn write_pass<'a>(
+        &mut self,
+        sequences: impl Iterator<Item = &'a [u32]> + Clone,
+    ) -> io::Result<()> {
+        let tokens: Vec<u8> = sequences
+            .clone()
+            .flat_map(|tokens| tokens.iter().map(|token| i64::from(*token)))
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let positions: Vec<u8> = sequences
+            .clone()
+            .flat_map(|tokens| 0..tokens.len() as i64)
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let mut first = 0_u64;
+        let spans: Vec<(u64, u64)> = sequences
+            .map(|tokens| {
+                let span = (first, tokens.len() as u64);
+                first += tokens.len() as u64;
+                span
+            })
+            .collect();
+        self.scratch.ids.write(0, &tokens)?;
+        self.scratch.ids.write(self.pass * 8, &positions)?;
+        self.scratch.blocks.write(0, &attention_blocks(&spans))?;
+        Ok(())
+    }
+
+    /// Queues one pass of sequences of `lengths` (their ids and blocks written) through its first
+    /// `layers` layers, the stream left in `x`.
     #[allow(clippy::too_many_lines)]
-    fn chain(&mut self, n: usize, row: Option<usize>, layers: usize) -> io::Result<()> {
+    fn pass(&mut self, lengths: &[usize], layers: usize) -> io::Result<()> {
         let s = self.shape;
-        let (h, f, d) = (
-            s.hidden as u64,
-            s.feed_forward as u64,
-            s.head_width() as u64,
-        );
-        let heads = s.heads as u64;
-        let w = n as u64;
+        let (h, f) = (s.hidden as u64, s.feed_forward as u64);
+        let w: u64 = lengths.iter().map(|n| *n as u64).sum();
+        let blocks: u64 = lengths
+            .iter()
+            .map(|n| (*n as u64).div_ceil(POST_NORM_ATTENTION_TILE))
+            .sum();
         let epsilon = s.epsilon.to_bits();
         let sc = &self.scratch;
-        let (ids, x, y, t) = (sc.ids.va(), sc.x.va(), sc.y.va(), sc.t.va());
-        let (qkv, q, v, scores, up) = (
-            sc.qkv.va(),
-            sc.q.va(),
-            sc.v.va(),
-            sc.scores.va(),
-            sc.up.va(),
-        );
-        let (q_t, k_t, v_t) = (qkv, qkv + w * h * 4, qkv + 2 * w * h * 4);
+        let (ids, x, y, work) = (sc.ids.va(), sc.x.va(), sc.y.va(), sc.work.va());
+        let table = sc.blocks.va();
+        let positions = ids + self.pass as u64 * 8;
+        // the query, key and value rows side by side; the attention's result after a tile of rows
+        // more; the up product over both once they are read
+        let qkv = work;
+        let context = work + (self.pass as u64 + POST_NORM_ATTENTION_TILE) * 3 * h * 4;
+        let up = work;
         let geometry = sc.geometry.va();
-        let (inverse_root_two, one, half, scale) =
-            (geometry, geometry + 4, geometry + 8, geometry + 12);
-        // the geometry blocks of this length: the elementwise Add, the scale's Mul and the GELU's pieces
-        let slot = |k: u64| geometry + SCALARS + k * GEOMETRY_SLOT;
         let same = GatherGeometry::broadcast(&[w * h], &[w * h]).map_err(argument)?;
-        let scalar = GatherGeometry::broadcast(&[w * h], &[1]).map_err(argument)?;
-        let mut blocks: Vec<(u64, Vec<u8>)> = vec![
-            (slot(0), same.encode().map_err(argument)?),
-            (slot(1), scalar.encode().map_err(argument)?),
-        ];
-        let gelu_ops = [
-            (ChainKind::Mul, false),
-            (ChainKind::Transcend(TranscendOperation::Erf), false),
-            (ChainKind::Add, false),
-            (ChainKind::Mul, false),
-            (ChainKind::Mul, false),
-        ];
-        let mut gelus = Vec::new();
-        let count = w * f;
-        let mut start = 0;
-        while start < count {
-            let piece = GELU_PIECE.min(count - start);
-            let at = up + start * 4;
-            let dims = [piece];
-            let operands: [(u64, &[u64]); 6] = [
-                (at, &dims),
-                (inverse_root_two, &[1]),
-                (at, &dims),
-                (one, &[1]),
-                (at, &dims),
-                (half, &[1]),
-            ];
-            let address = slot(2 + gelus.len() as u64);
-            let args =
-                ChainArguments::new(at, address, &dims, &operands, &gelu_ops).map_err(argument)?;
-            blocks.push((address, args.block().map_err(argument)?));
-            gelus.push(args);
-            start += piece;
+        let block = same.encode().map_err(argument)?;
+        if block.len() as u64 > GEOMETRY_BYTES {
+            return Err(invalid("a post-norm geometry block past its buffer"));
         }
-        for (address, block) in &blocks {
-            if block.len() as u64 > GEOMETRY_SLOT {
-                return Err(invalid("a post-norm geometry block past its slot"));
-            }
-            self.scratch
-                .geometry
-                .write((address - geometry) as usize, block)?;
-        }
+        self.scratch.geometry.write(0, &block)?;
         let runner = &mut self.runner;
-        let add = |runner: &mut WhisperRunner<GraphKernel>,
-                   dst: u64,
-                   a: u64,
-                   b: u64,
-                   flags: u32,
-                   geometry: (u64, &GatherGeometry)|
-         -> io::Result<()> {
-            let args =
-                GatherArguments::new(GraphKernel::Add, dst, [a, b], geometry.0, geometry.1, flags)
-                    .map_err(argument)?;
-            runner.push(GraphKernel::Add, args.workgroups(), &args.kernarg())
-        };
-        let transpose = |runner: &mut WhisperRunner<GraphKernel>,
-                         dst: u64,
-                         src: u64,
-                         dims: &[u64],
-                         beside: bool|
-         -> io::Result<()> {
-            let perm: Vec<usize> = match dims.len() {
-                2 => vec![1, 0],
-                _ => vec![0, 2, 1],
-            };
-            let args = TransposeTileArguments::new(dst, src, dims, &perm).map_err(argument)?;
-            if beside {
-                runner.push_beside(
-                    GraphKernel::TransposeTile,
-                    args.workgroups(),
-                    &args.kernarg(),
-                )
-            } else {
-                runner.push(
-                    GraphKernel::TransposeTile,
-                    args.workgroups(),
-                    &args.kernarg(),
-                )
-            }
-        };
-        let pointwise = GraphConvShape {
-            group: 1,
-            kernel: [1, 1],
-            pads: [0; 4],
-            strides: [1, 1],
-            dilations: [1, 1],
-        };
-        // `dst [rows, n] = weight [rows, columns] · src [columns, n] + bias`
-        let product = |runner: &mut WhisperRunner<GraphKernel>,
+        // `dst [w, rows] = src [w, columns] · weightᵀ + bias (+ residual)`, rows `stride` apart
+        let product = |runner: &mut WhisperRunner<PostNormKernel>,
                        dst: u64,
                        src: u64,
                        linear: &Linear,
+                       residual: Option<u64>,
+                       stride: u64,
+                       gelu: bool,
                        beside: bool|
          -> io::Result<()> {
-            let args = ConvArguments::new(
-                GraphKernel::ConvPointwiseTile,
+            let args = LinearArguments::new(
                 dst,
                 src,
                 linear.weight,
-                Some(linear.bias),
-                false,
-                &[1, linear.columns, 1, w],
-                &[linear.rows, linear.columns, 1, 1],
-                pointwise,
+                linear.bias,
+                residual,
+                w,
+                linear.columns,
+                linear.rows,
             )
-            .map_err(argument)?;
+            .and_then(|args| args.with_stride(stride))
+            .and_then(|args| if gelu { args.with_gelu() } else { Ok(args) })
+            .map_err(own_argument)?;
             if beside {
-                runner.push_beside(
-                    GraphKernel::ConvPointwiseTile,
-                    args.workgroups(),
-                    &args.kernarg(),
-                )
+                runner.push_beside(args.kernel(), args.workgroups(), &args.kernarg())
             } else {
-                runner.push(
-                    GraphKernel::ConvPointwiseTile,
-                    args.workgroups(),
-                    &args.kernarg(),
-                )
+                runner.push(args.kernel(), args.workgroups(), &args.kernarg())
             }
         };
-        let norm = |runner: &mut WhisperRunner<GraphKernel>,
-                    dst: u64,
-                    src: u64,
-                    gain: &Norm,
-                    rows: u64|
-         -> io::Result<()> {
-            let args =
-                LayerNormArguments::new(dst, src, gain.gain, Some(gain.bias), &[rows, h], epsilon)
-                    .map_err(argument)?;
-            runner.push(GraphKernel::LayerNorm, args.workgroups(), &args.kernarg())
+        let norm = |runner: &mut WhisperRunner<PostNormKernel>, dst: u64, src: u64, gain: &Norm| {
+            let args = LayerNormArguments::new(dst, src, gain.gain, gain.bias, w, h, epsilon)
+                .map_err(own_argument)?;
+            runner.push(
+                PostNormKernel::LayerNorm,
+                args.workgroups(),
+                &args.kernarg(),
+            )
         };
-        let same = (slot(0), &same);
-        let scalar = (slot(1), &scalar);
-        // the embedding: the token rows, the position rows `0..n`, the norm
-        let gather = EmbeddingArguments::new(y, self.token_table, ids, w, s.vocabulary as u64, h)
+        // the embedding: the token rows, each sequence's position rows, their sum, the norm
+        let tokens = EmbeddingArguments::new(y, self.token_table, ids, w, s.vocabulary as u64, h)
             .map_err(argument)?;
         runner.push(
-            GraphKernel::Embedding,
-            gather.workgroups(),
-            &gather.kernarg(),
+            PostNormKernel::Embedding,
+            tokens.workgroups(),
+            &tokens.kernarg(),
         )?;
-        add(runner, y, y, self.position_table, 0, same)?;
-        norm(runner, x, y, &self.embedding_norm, w)?;
-        let group = score_heads(&s, n) as u64;
-        let last = self.layers.len() - 1;
-        for (index, layer) in self.layers.iter().enumerate().take(layers) {
-            // attention: t = xᵀ; the three products; the query scaled; q and v per head
-            transpose(runner, t, x, &[w, h], false)?;
-            product(runner, q_t, t, &layer.query, false)?;
-            product(runner, k_t, t, &layer.key, true)?;
-            product(runner, v_t, t, &layer.value, true)?;
-            add(runner, q_t, q_t, scale, GRAPH_ADD_MUL, scalar)?;
-            transpose(runner, q, q_t, &[heads, d, w], false)?;
-            transpose(runner, v, v_t, &[heads, d, w], true)?;
-            let mut first = 0;
-            while first < heads {
-                let g = group.min(heads - first);
-                let at = first * w * d * 4;
-                let scored =
-                    ConvArguments::matmul_tile(scores, q + at, k_t + at, &[g, w, d], &[g, d, w])
-                        .map_err(argument)?;
-                runner.push(
-                    GraphKernel::ConvPointwiseTile,
-                    scored.workgroups(),
-                    &scored.kernarg(),
-                )?;
-                let softmax =
-                    SoftmaxArguments::new(scores, scores, &[g, w, w]).map_err(argument)?;
-                runner.push(
-                    GraphKernel::Softmax,
-                    softmax.workgroups(),
-                    &softmax.kernarg(),
-                )?;
-                // the context into q's rows of these heads, which their scores have read
-                let context =
-                    ConvArguments::matmul_tile(q + at, scores, v + at, &[g, w, w], &[g, w, d])
-                        .map_err(argument)?;
-                runner.push(
-                    GraphKernel::ConvPointwiseTile,
-                    context.workgroups(),
-                    &context.kernarg(),
-                )?;
-                first += g;
-            }
-            // the context back to `[h, n]`, the output product, the residual, `[n, h]`, the norm
-            transpose(runner, q_t, q, &[heads, w, d], false)?;
-            product(runner, k_t, q_t, &layer.output, false)?;
-            add(runner, v_t, k_t, t, 0, same)?;
-            transpose(runner, y, v_t, &[h, w], false)?;
-            norm(runner, x, y, &layer.attention_norm, w)?;
-            // the feed-forward
-            transpose(runner, t, x, &[w, h], false)?;
-            product(runner, up, t, &layer.up, false)?;
-            for gelu in &gelus {
-                runner.push(GraphKernel::Chain, gelu.workgroups(), &gelu.kernarg())?;
-            }
-            product(runner, q_t, up, &layer.down, false)?;
-            add(runner, k_t, q_t, t, 0, same)?;
-            transpose(runner, y, k_t, &[h, w], false)?;
-            if let Some(row) = row.filter(|_| index == last) {
-                // only the row asked for: a LayerNorm row is a wave of its own, the same bits alone
-                let answer = self.scratch.answer.va();
-                norm(
-                    runner,
-                    answer,
-                    y + row as u64 * h * 4,
-                    &layer.output_norm,
-                    1,
-                )?;
-            } else {
-                norm(runner, x, y, &layer.output_norm, w)?;
-            }
+        let rows = EmbeddingArguments::new(
+            work,
+            self.position_table,
+            positions,
+            w,
+            s.positions as u64,
+            h,
+        )
+        .map_err(argument)?;
+        runner.push_beside(
+            PostNormKernel::Embedding,
+            rows.workgroups(),
+            &rows.kernarg(),
+        )?;
+        let sum = GatherArguments::new(
+            crate::emitter::graph_program::GraphKernel::Add,
+            y,
+            [y, work],
+            geometry,
+            &same,
+            0,
+        )
+        .map_err(argument)?;
+        runner.push(PostNormKernel::Add, sum.workgroups(), &sum.kernarg())?;
+        norm(runner, x, y, &self.embedding_norm)?;
+        let attention = AttentionArguments::new(
+            context,
+            qkv,
+            qkv + h * 4,
+            qkv + 2 * h * 4,
+            table,
+            blocks,
+            w,
+            3 * h,
+            h,
+            s.heads as u64,
+            1.0 / (s.head_width() as f32).sqrt(),
+        )
+        .map_err(own_argument)?;
+        for layer in self.layers.iter().take(layers) {
+            // attention: the query, key and value products side by side in a row, each sequence
+            // over its own rows
+            product(runner, qkv, x, &layer.query, None, 3 * h, false, false)?;
+            product(runner, qkv + h * 4, x, &layer.key, None, 3 * h, false, true)?;
+            product(
+                runner,
+                qkv + 2 * h * 4,
+                x,
+                &layer.value,
+                None,
+                3 * h,
+                false,
+                true,
+            )?;
+            runner.push(
+                PostNormKernel::Attention,
+                attention.workgroups(),
+                &attention.kernarg(),
+            )?;
+            // the output product and the residual, the norm
+            product(runner, y, context, &layer.output, Some(x), h, false, false)?;
+            norm(runner, x, y, &layer.attention_norm)?;
+            // the feed-forward, the GELU in the up product's epilogue
+            product(runner, up, x, &layer.up, None, f, true, false)?;
+            product(runner, y, up, &layer.down, Some(x), h, false, false)?;
+            norm(runner, x, y, &layer.output_norm)?;
         }
         Ok(())
     }

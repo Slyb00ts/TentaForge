@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use crate::aql::{FenceScope, KernelDispatchPacket};
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
+use crate::emitter::post_norm_program::PostNormKernel;
 use crate::emitter::whisper_program::WHISPER_CODE_BYTES;
 use crate::emitter::whisper_program::{
     WHISPER_FLASH_D80_HEAD_WIDTH, WHISPER_FLASH_QUERY_TILES, WHISPER_GEMM_DECODE_STEPS,
@@ -97,6 +98,31 @@ impl RunnerProgram for GraphKernel {
     const CODE_BYTES: u64 = GRAPH_CODE_BYTES;
     const MODULE_BYTES: u64 = GRAPH_MODULE_BYTES;
     // the Conv's 176 bytes, rounded to the arena's 64-byte alignment
+    const KERNARG_SLOT: usize = 192;
+    fn all() -> &'static [Self] {
+        &Self::ALL
+    }
+    fn index(self) -> usize {
+        Self::index(self)
+    }
+    fn threads(self) -> u16 {
+        Self::threads(self)
+    }
+    fn kernarg_bytes(self) -> u16 {
+        Self::kernarg_bytes(self)
+    }
+    fn group_segment(self) -> u32 {
+        Self::group_segment(self)
+    }
+    fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
+        Self::build(self, emitter)
+    }
+}
+
+impl RunnerProgram for PostNormKernel {
+    const CODE_BYTES: u64 = GRAPH_MODULE_BYTES * PostNormKernel::ALL.len() as u64;
+    const MODULE_BYTES: u64 = GRAPH_MODULE_BYTES;
+    // the borrowed Conv-free graph blocks and the encoder's own 64 bytes fit the graph list's slot
     const KERNARG_SLOT: usize = 192;
     fn all() -> &'static [Self] {
         &Self::ALL
@@ -838,6 +864,7 @@ mod tests {
         }
         fits::<WhisperKernel>();
         fits::<GraphKernel>();
+        fits::<PostNormKernel>();
     }
 
     #[test]

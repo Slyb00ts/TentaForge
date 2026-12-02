@@ -5025,8 +5025,8 @@ impl LoadedModel {
         matches!(self.engine, ResidentEngine::PostNorm(_))
     }
 
-    /// **The post-norm encoder's encode word** (profile kind 15): each input its own chain on the
-    /// card, its first (ABI 68) or its last hidden row answered; a mean and selected logits are
+    /// **The post-norm encoder's encode word** (profile kind 15): the inputs packed in their order
+    /// into passes on the card, each its first (ABI 68) or its last hidden row answered; a mean and selected logits are
     /// refused by name before anything runs. Every answer is computed before any destination is
     /// written; the seat holds nothing before or after.
     fn encode_post_norm(
@@ -5047,17 +5047,21 @@ impl LoadedModel {
         let ResidentEngine::PostNorm(engine) = &mut self.engine else {
             return Err(AmdPluginRefusal::NoResidentModel("not a post-norm encoder"));
         };
+        let asked: Vec<(&[u32], PostNormRow)> = inputs
+            .iter()
+            .map(|input| {
+                let row = if input.first {
+                    PostNormRow::First
+                } else {
+                    PostNormRow::Last
+                };
+                (input.tokens.as_slice(), row)
+            })
+            .collect();
         let mut answers = vec![vec![0.0_f32; hidden]; inputs.len()];
-        for (input, answer) in inputs.iter().zip(&mut answers) {
-            let row = if input.first {
-                PostNormRow::First
-            } else {
-                PostNormRow::Last
-            };
-            engine
-                .encode(&input.tokens, row, answer)
-                .map_err(|error| encode_refusal(&error))?;
-        }
+        engine
+            .encode_many(&asked, &mut answers)
+            .map_err(|error| encode_refusal(&error))?;
         for (output, answer) in outputs.iter_mut().zip(&answers) {
             output.copy_from_slice(answer);
         }

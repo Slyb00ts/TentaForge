@@ -26,6 +26,28 @@ pub const POST_NORM_ARCHITECTURE: &str = "roberta";
 pub const POST_NORM_SCHEDULE_CLASS: u32 = 1;
 /// Every tensor's encoding: `F32`, fixed code 0, as source and as destination.
 pub const POST_NORM_ENCODING: u32 = 0;
+/// **The most rows one pass of the post-norm encoder holds beside a window shorter than it** (ADR-0043 amendment of
+/// 2026-12-01): a whole `/v1/rerank` request of sixteen pairs of up to 1,024 tokens in one pass. A function of the window
+/// alone, never of the batch.
+pub const POST_NORM_PASS_ROWS: usize = 16_384;
+/// **The sequences of a window's length one pass of the post-norm encoder holds**, up to [`POST_NORM_PASS_ROWS`] rows
+/// (ADR-0043 amendment of 2026-12-01). A function of the window alone, never of the batch.
+pub const POST_NORM_PASS_SEQUENCES: usize = 16;
+
+/// **The rows one pass of the post-norm encoder holds at a window of `window` tokens** (ADR-0043 amendment of
+/// 2026-12-01): [`POST_NORM_PASS_SEQUENCES`] sequences of the window, at most [`POST_NORM_PASS_ROWS`], never fewer than
+/// the window: 8,192 at a window of 512, 16,384 at 1,024 and at 8,192, 40,960 at 40,960. A function of the window alone,
+/// never of the batch; every backend's engine cut and working-set word read it.
+#[must_use]
+pub const fn post_norm_pass_rows(window: usize) -> usize {
+    let sequences = window.saturating_mul(POST_NORM_PASS_SEQUENCES);
+    let pass = if sequences < POST_NORM_PASS_ROWS {
+        sequences
+    } else {
+        POST_NORM_PASS_ROWS
+    };
+    if window > pass { window } else { pass }
+}
 /// The weights span's planes start on this boundary.
 const WEIGHT_ALIGNMENT: u64 = 256;
 /// The constants cursor's metadata alignment.

@@ -1097,7 +1097,7 @@ impl AppleBackend {
             chunk,
         )?;
         // **A post-norm encoder's working set is its own** (kind 15, `crate::post_norm`): the vectors and one pass's
-        // rows (`placement::post_norm_pass_rows` of the window), the same for any number of seats. Read off the manifest's profile the word is asked
+        // rows (`tenta_execution_artifact::post_norm_pass_rows` of the window), the same for any number of seats. Read off the manifest's profile the word is asked
         // beside; asked from the shape alone the shape's engine is priced.
         if let Some((manifest, _)) = model
             && tenta_execution_artifact::ExecutionManifest::decode(manifest).is_ok_and(|manifest| {

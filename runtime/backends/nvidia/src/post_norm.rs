@@ -116,21 +116,14 @@ impl NvidiaPostNormShape {
         self.positions
     }
 
-    /// The most rows of one pass: [`PASS_ROWS`], or the window where it is longer.
+    /// The most rows of one pass: `tenta_execution_artifact::post_norm_pass_rows` of the window (sixteen sequences of it,
+    /// at most 16,384 rows, never fewer than the window), the rule of every backend. The engine's cut and the working-set
+    /// word both read it.
     #[must_use]
     pub const fn pass_rows(&self) -> usize {
-        if self.positions > PASS_ROWS {
-            self.positions
-        } else {
-            PASS_ROWS
-        }
+        tenta_execution_artifact::post_norm_pass_rows(self.positions)
     }
 }
-
-/// **The rows one pass takes at least**: sixteen 512-token pairs (8,502 rows of the Polish reranker) run as one pass, where
-/// a pass of the 8,192-row window ran them as fifteen and one, the one at a third of the large pass's rate a row (28 against
-/// 19 ms for its 521 rows on a 3090).
-pub const PASS_ROWS: usize = 16_384;
 
 /// **The step buffers of a pass of `window` rows, in the build's order**: the residual stream, the query, key and value
 /// planes, the attention's output, the feed-forward's rows and the token ids.
@@ -863,11 +856,21 @@ mod tests {
 
     /// **A pass's step buffers are a pass's rows of every plane**: the reranker's sequence of at most 8,192 rows, a pass
     /// of 16,384, so 64 MiB of residual stream at 16,384 rows of 1,024, the query, key and value three times that, the
-    /// feed-forward's four times; a window past [`PASS_ROWS`] is a pass's rows.
+    /// feed-forward's four times; a window past 16,384 is a pass's rows.
     #[test]
     fn the_step_buffers_are_a_passs_rows() {
         let shape = NvidiaPostNormShape::of(&reranker()).expect("the shape");
         assert_eq!((shape.window(), shape.pass_rows()), (8192, 16_384));
+        // The shared rule (ADR-0043 amendment of 2026-12-01): at a short window a pass is sixteen windows, not 16,384
+        // rows as this engine's own constant held it before; its step buffers and working-set word shrink with it.
+        assert_eq!(
+            NvidiaPostNormShape {
+                positions: 512,
+                ..shape
+            }
+            .pass_rows(),
+            8192
+        );
         assert_eq!(
             NvidiaPostNormShape {
                 positions: 20_000,
