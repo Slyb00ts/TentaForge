@@ -1096,6 +1096,12 @@ pub const CATALOGUE: &[ModelEntry] = &[
         P::Qwen3Reranker4BQ8,
     ),
     converted(
+        "qwen3-reranker-4b-bf16",
+        Rerank,
+        "qwen3-reranker",
+        P::Qwen3Reranker4BBf16,
+    ),
+    converted(
         "jina-reranker-v3-q8",
         Rerank,
         "jina-reranker",

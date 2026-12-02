@@ -180,6 +180,8 @@ tenta-schedule = { path = "../schedule" }
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.
 tenta-test-models = { path = "../test-models" }
+# Where a pinned release lies in the machine's Hugging Face hub cache (the one model storage scheme).
+tenta-fetch = { path = "../fetch" }
 # The row oracle the pick decode is compared with in the tests.
 tenta-tensor-processors = { path = "../tensor-processors", features = ["row-oracle"] }
 tenta-device = { path = "../device", features = ["fixture"] }

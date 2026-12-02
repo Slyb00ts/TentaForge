@@ -108,6 +108,7 @@ impl ContractRule {
             | FrozenModelProfile::JinaRerankerV3Q8
             | FrozenModelProfile::JinaRerankerV3MlxQ8
             | FrozenModelProfile::Qwen3Reranker4BQ8
+            | FrozenModelProfile::Qwen3Reranker4BBf16
             | FrozenModelProfile::Qwen35_08BQ4Km
             | FrozenModelProfile::Qwen35_4BQ4Km
             | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
@@ -624,6 +625,7 @@ mod tests {
             | FrozenModelProfile::JinaRerankerV3Q8
             | FrozenModelProfile::JinaRerankerV3MlxQ8
             | FrozenModelProfile::Qwen3Reranker4BQ8
+            | FrozenModelProfile::Qwen3Reranker4BBf16
             | FrozenModelProfile::NemotronEmbed1bQ8
             | FrozenModelProfile::NemotronRerank1bQ8
             | FrozenModelProfile::Olmoe1b7bQ4Km => metadata.push(entry(

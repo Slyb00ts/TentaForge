@@ -34,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "jina-reranker-v3-q8" => FrozenModelProfile::JinaRerankerV3Q8,
         "jina-reranker-v3-mlx-q8" => FrozenModelProfile::JinaRerankerV3MlxQ8,
         "qwen3-reranker-4b-q8" => FrozenModelProfile::Qwen3Reranker4BQ8,
+        "qwen3-reranker-4b-bf16" => FrozenModelProfile::Qwen3Reranker4BBf16,
         "nemotron-embed-1b-q8" => FrozenModelProfile::NemotronEmbed1bQ8,
         "nemotron-rerank-1b-q8" => FrozenModelProfile::NemotronRerank1bQ8,
         "embeddinggemma-2-q8" => FrozenModelProfile::EmbeddingGemma2Q8,

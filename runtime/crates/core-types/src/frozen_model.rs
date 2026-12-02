@@ -232,6 +232,10 @@ pub enum WeightTransformation {
     /// embedding sum is the same `f32`); the position table's two rows below the padding offset dropped, so position
     /// `p` is row `p`. Converter version 1.
     F32AsReleased,
+    /// **Nothing done to a number** (owner decision of 2026-12-02: performance is compared on identical weights only):
+    /// every matrix and the embedding `BF16` as released, byte for byte; every norm widened to `f32` exactly. Converter
+    /// version 1.
+    Bf16AsReleased,
 }
 
 /// **The measured quality a lossy weight transformation was admitted under** — the accepted rule
@@ -507,6 +511,12 @@ const JINA_RERANKER_V3_MLX_Q8: (u64, [u8; 32]) = (
     642_594_336,
     hex_digest(b"6fb82e8f6e60cdb6ac2ffedf23aad936aa475f7a880d2f357497aefd564470aa"),
 );
+/// The `BF16` file `convert_pinned_release` writes from the same release (pinned after the first conversion,
+/// 2026-12-02; converting again gives these bytes).
+const QWEN3_RERANKER_4B_BF16: (u64, [u8; 32]) = (
+    8_049_912_704,
+    hex_digest(b"9b084481bb68e0a3ca5031e154f5bcf3bfbffa4e0591a8d8a3e370a7ec3eef84"),
+);
 const QWEN3_RERANKER_4B_Q8: (u64, [u8; 32]) = (
     4_279_673_376,
     hex_digest(b"a8cd8bc3d6cf5af22c5fec657e1548bef81313a54f22f90134d3efbe68cab179"),
@@ -763,47 +773,65 @@ const JINA_RERANKER_V3_MLX_LINEAGE: WeightLineage = WeightLineage {
         evidence: Q8_EVIDENCE,
     },
 };
+/// **The official Qwen3-Reranker 4B release** at its pinned revision: both the `Q8_0` and the `BF16` profile are
+/// written from exactly these files.
+const QWEN3_RERANKER_4B_REVISION: &str = "22e683669bc0f0bd69640a1354a6d0aebcfeede5";
+const QWEN3_RERANKER_4B_FILES: &[PinnedSourceFile] = &[
+    PinnedSourceFile {
+        path: "config.json",
+        bytes: 727,
+        sha256: hex_digest(b"38bff5eac700032a185745e4076eccad7aa453473cafc2a27de412cdb7b79e19"),
+    },
+    PinnedSourceFile {
+        path: "tokenizer.json",
+        bytes: 11_422_654,
+        sha256: hex_digest(b"aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"),
+    },
+    PinnedSourceFile {
+        path: "tokenizer_config.json",
+        bytes: 9_706,
+        sha256: hex_digest(b"253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"),
+    },
+    PinnedSourceFile {
+        path: "model.safetensors.index.json",
+        bytes: 32_819,
+        sha256: hex_digest(b"18a783f197360068da36d2ff9ecffce0121542a87598fd1fef3079ead1c3cc08"),
+    },
+    PinnedSourceFile {
+        path: "model-00001-of-00002.safetensors",
+        bytes: 4_058_781_760,
+        sha256: hex_digest(b"cf2e87cbf71fa628961532232e04dd6c19702a0a057f5e2aff95ea1aca4fd488"),
+    },
+    PinnedSourceFile {
+        path: "model-00002-of-00002.safetensors",
+        bytes: 3_984_833_200,
+        sha256: hex_digest(b"78946d22b7f6456ea7a5358dbdf3982de36c5bac1f166a5fd58e18e31db8048a"),
+    },
+];
 const QWEN3_RERANKER_4B_LINEAGE: WeightLineage = WeightLineage {
     repository: "Qwen/Qwen3-Reranker-4B",
-    revision: "22e683669bc0f0bd69640a1354a6d0aebcfeede5",
-    files: &[
-        PinnedSourceFile {
-            path: "config.json",
-            bytes: 727,
-            sha256: hex_digest(b"38bff5eac700032a185745e4076eccad7aa453473cafc2a27de412cdb7b79e19"),
-        },
-        PinnedSourceFile {
-            path: "tokenizer.json",
-            bytes: 11_422_654,
-            sha256: hex_digest(b"aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"),
-        },
-        PinnedSourceFile {
-            path: "tokenizer_config.json",
-            bytes: 9_706,
-            sha256: hex_digest(b"253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0"),
-        },
-        PinnedSourceFile {
-            path: "model.safetensors.index.json",
-            bytes: 32_819,
-            sha256: hex_digest(b"18a783f197360068da36d2ff9ecffce0121542a87598fd1fef3079ead1c3cc08"),
-        },
-        PinnedSourceFile {
-            path: "model-00001-of-00002.safetensors",
-            bytes: 4_058_781_760,
-            sha256: hex_digest(b"cf2e87cbf71fa628961532232e04dd6c19702a0a057f5e2aff95ea1aca4fd488"),
-        },
-        PinnedSourceFile {
-            path: "model-00002-of-00002.safetensors",
-            bytes: 3_984_833_200,
-            sha256: hex_digest(b"78946d22b7f6456ea7a5358dbdf3982de36c5bac1f166a5fd58e18e31db8048a"),
-        },
-    ],
+    revision: QWEN3_RERANKER_4B_REVISION,
+    files: QWEN3_RERANKER_4B_FILES,
     transformation: WeightTransformation::Q8_0FromSixteenBit,
     quality: WeightQualityProfile {
         evaluation: "eval-set-v2",
         rule: RERANK_RULE,
         measured_worst: 0.0847,
         evidence: Q8_EVIDENCE,
+    },
+};
+/// **The same release with every weight as released** (owner decision of 2026-12-02): the file a comparison against
+/// PyTorch on the same weights reads. Nothing is lossy, so the rule is identity: each matrix's bytes are the release's.
+const QWEN3_RERANKER_4B_BF16_LINEAGE: WeightLineage = WeightLineage {
+    repository: "Qwen/Qwen3-Reranker-4B",
+    revision: QWEN3_RERANKER_4B_REVISION,
+    files: QWEN3_RERANKER_4B_FILES,
+    transformation: WeightTransformation::Bf16AsReleased,
+    quality: WeightQualityProfile {
+        evaluation: "none: no lossy step",
+        rule: "exact: every matrix and the embedding BF16 byte for byte as released, every norm widened to f32 exactly",
+        measured_worst: 0.0,
+        evidence: "tenta-serving convert::tests::a_bf16_release_keeps_every_matrix_byte_for_byte",
     },
 };
 
@@ -1146,6 +1174,11 @@ pub enum FrozenModelProfile {
     /// last 20 read the keys and values of an earlier layer and carry none), per-layer embeddings, a head tied to
     /// the `Q6_K` word table and soft-capped at 30. Admitted by identity; no engine serves it yet.
     Gemma4E2bQatQ4_0,
+    /// **Qwen3-Reranker 4B with every weight as released** (owner decision of 2026-12-02): the same release, block,
+    /// tensor names, shapes and yes/no answer as [`Self::Qwen3Reranker4BQ8`], every matrix and the tied embedding
+    /// `BF16` byte for byte, every norm widened to `F32` exactly. The identical-weights twin a comparison against
+    /// PyTorch reads; no backend declares its `BF16` encoder product yet, so a load is refused by name.
+    Qwen3Reranker4BBf16,
 }
 
 impl FrozenModelProfile {
@@ -1227,6 +1260,7 @@ impl FrozenModelProfile {
                 | Self::JinaRerankerV3Q8
                 | Self::JinaRerankerV3MlxQ8
                 | Self::Qwen3Reranker4BQ8
+                | Self::Qwen3Reranker4BBf16
         )
     }
 
@@ -1311,6 +1345,7 @@ impl FrozenModelProfile {
             Self::JinaRerankerV3Q8 => Some(&JINA_RERANKER_V3_LINEAGE),
             Self::JinaRerankerV3MlxQ8 => Some(&JINA_RERANKER_V3_MLX_LINEAGE),
             Self::Qwen3Reranker4BQ8 => Some(&QWEN3_RERANKER_4B_LINEAGE),
+            Self::Qwen3Reranker4BBf16 => Some(&QWEN3_RERANKER_4B_BF16_LINEAGE),
             Self::NemotronEmbed1bQ8 => Some(&NEMOTRON_EMBED_LINEAGE),
             Self::NemotronRerank1bQ8 => Some(&NEMOTRON_RERANK_LINEAGE),
             Self::EmbeddingGemma2Q8 => Some(&GEMMA_EMBEDDING2_Q8_LINEAGE),
@@ -1360,6 +1395,7 @@ impl FrozenModelProfile {
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
             | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16
             | Self::Qwen35_08BQ4Km
             | Self::Qwen35_4BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1403,6 +1439,7 @@ impl FrozenModelProfile {
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
             | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16
             | Self::NemotronEmbed1bQ8
             | Self::NemotronRerank1bQ8
             | Self::EmbeddingGemma2Q8
@@ -1459,6 +1496,7 @@ impl FrozenModelProfile {
             Self::JinaRerankerV3Q8 => JINA_RERANKER_V3_Q8.0,
             Self::JinaRerankerV3MlxQ8 => JINA_RERANKER_V3_MLX_Q8.0,
             Self::Qwen3Reranker4BQ8 => QWEN3_RERANKER_4B_Q8.0,
+            Self::Qwen3Reranker4BBf16 => QWEN3_RERANKER_4B_BF16.0,
             Self::Qwen35_08BQ4Km => 532_517_120,
             Self::Qwen35_4BQ4Km => 2_740_937_888,
             Self::NemotronEmbed1bQ8 => NEMOTRON_EMBED_Q8.0,
@@ -1498,6 +1536,7 @@ impl FrozenModelProfile {
             Self::JinaRerankerV3Q8 => JINA_RERANKER_V3_Q8.1,
             Self::JinaRerankerV3MlxQ8 => JINA_RERANKER_V3_MLX_Q8.1,
             Self::Qwen3Reranker4BQ8 => QWEN3_RERANKER_4B_Q8.1,
+            Self::Qwen3Reranker4BBf16 => QWEN3_RERANKER_4B_BF16.1,
             Self::Qwen35_08BQ4Km => QWEN35_08B_SHA256,
             Self::Qwen35_4BQ4Km => QWEN35_4B_SHA256,
             Self::NemotronEmbed1bQ8 => NEMOTRON_EMBED_Q8.1,
@@ -1560,7 +1599,7 @@ impl FrozenModelProfile {
             // The 28 layers' 310 tensors and the projector's two.
             Self::JinaRerankerV3Q8 | Self::JinaRerankerV3MlxQ8 => 312,
             // 36 layers of 11 tensors, the embedding and the output norm.
-            Self::Qwen3Reranker4BQ8 => 398,
+            Self::Qwen3Reranker4BQ8 | Self::Qwen3Reranker4BBf16 => 398,
             // 18 recurrent layers of 14 tensors, 6 attention layers of 11, the embedding and the
             // output norm (no `output.weight`: the head is tied).
             Self::Qwen35_08BQ4Km => 320,
@@ -1621,7 +1660,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1666,7 +1706,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.attention.head_count",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.head_count",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1710,7 +1751,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.context_length",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.context_length",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1750,7 +1792,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.embedding_length",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.embedding_length",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1790,7 +1833,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.attention.head_count_kv",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.head_count_kv",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1830,7 +1874,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.attention.key_length",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.key_length",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1873,7 +1918,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.attention.layer_norm_rms_epsilon",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.layer_norm_rms_epsilon",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1923,6 +1969,7 @@ impl FrozenModelProfile {
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
             | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16
             | Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -1964,7 +2011,8 @@ impl FrozenModelProfile {
             | Self::JinaV5SmallTextMatchingQ8
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8 => "qwen3.rope.freq_base",
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => "qwen3.rope.freq_base",
             Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -2015,6 +2063,7 @@ impl FrozenModelProfile {
             | Self::JinaRerankerV3Q8
             | Self::JinaRerankerV3MlxQ8
             | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16
             | Self::EmbeddingGemma2Q8
             | Self::EmbeddingGemma2UdQ4KXl
             | Self::EmbeddingGemma2UdQ5KXl
@@ -2067,7 +2116,7 @@ impl FrozenModelProfile {
     /// **Every frozen profile, in declaration order.** [`Self::ordinal`] is an exhaustive `match`, so a variant added to the enum does not compile until it
     /// has an ordinal, and `every_profile_is_listed_once_in_order` holds this list to those ordinals: nothing that walks the profiles (the model catalogue)
     /// can miss one.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::BielikQ4Km,
         Self::Bielik7BQ4Km,
         Self::Qwen36Nvfp4,
@@ -2102,6 +2151,7 @@ impl FrozenModelProfile {
         Self::Qwen3827BNvfp4,
         Self::PolishRerankerRobertaV3F32,
         Self::Gemma4E2bQatQ4_0,
+        Self::Qwen3Reranker4BBf16,
     ];
 
     /// The position of this profile in [`Self::ALL`].
@@ -2142,6 +2192,7 @@ impl FrozenModelProfile {
             Self::Olmoe1b7bQ4Km => 30,
             Self::Qwen3827BNvfp4 => 31,
             Self::Gemma4E2bQatQ4_0 => 33,
+            Self::Qwen3Reranker4BBf16 => 34,
         }
     }
 }
@@ -2150,7 +2201,7 @@ impl FrozenModelProfile {
 mod tests {
     use super::*;
 
-    const ALL: [FrozenModelProfile; 27] = [
+    const ALL: [FrozenModelProfile; 28] = [
         FrozenModelProfile::BielikQ4Km,
         FrozenModelProfile::Bielik7BQ4Km,
         FrozenModelProfile::Qwen36Nvfp4,
@@ -2167,6 +2218,7 @@ mod tests {
         FrozenModelProfile::JinaRerankerV3Q8,
         FrozenModelProfile::JinaRerankerV3MlxQ8,
         FrozenModelProfile::Qwen3Reranker4BQ8,
+        FrozenModelProfile::Qwen3Reranker4BBf16,
         FrozenModelProfile::EmbeddingGemma2Q8,
         FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
         FrozenModelProfile::EmbeddingGemma2UdQ5KXl,
@@ -2361,7 +2413,8 @@ mod tests {
                         .all(|other| other.path != file.path)
                 );
             }
-            // An MLX release's quantized file is converted exactly; every other one through `Q8_0`.
+            // An MLX release's quantized file is converted exactly, the 4B reranker's BF16 twin keeps every weight
+            // as released; every other one goes through `Q8_0`.
             let exact = lineage
                 .files
                 .iter()
@@ -2370,6 +2423,8 @@ mod tests {
                 lineage.transformation,
                 if exact {
                     WeightTransformation::MlxAffineExact
+                } else if profile == FrozenModelProfile::Qwen3Reranker4BBf16 {
+                    WeightTransformation::Bf16AsReleased
                 } else {
                     WeightTransformation::Q8_0FromSixteenBit
                 }

@@ -79,6 +79,10 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     FrozenModelProfile::JinaRerankerV3Q8,
     FrozenModelProfile::JinaRerankerV3MlxQ8,
     FrozenModelProfile::Qwen3Reranker4BQ8,
+    // The same 4B release with every weight as released (owner decision of 2026-12-02): admitted by identity and
+    // tokenizer under the dense `qwen3` kind; the producer refuses its BF16 matrices by name until a backend declares
+    // the product (`producer::QWEN3_BF16_ENCODER_NOT_LANDED`).
+    FrozenModelProfile::Qwen3Reranker4BBf16,
     // NVIDIA's Llama bidirectional encoders converted to `Q8_0` (TF-P02-079, PM decision C).
     FrozenModelProfile::NemotronEmbed1bQ8,
     FrozenModelProfile::NemotronRerank1bQ8,
@@ -1221,7 +1225,8 @@ pub const fn resident_profile_kind(profile: FrozenModelProfile) -> Option<Reside
         | FrozenModelProfile::JinaV5SmallTextMatchingQ8
         | FrozenModelProfile::JinaRerankerV3Q8
         | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8 => ResidentProfileKind::Qwen3Dense,
+        | FrozenModelProfile::Qwen3Reranker4BQ8
+        | FrozenModelProfile::Qwen3Reranker4BBf16 => ResidentProfileKind::Qwen3Dense,
         // The Llama block run bidirectionally, with no Q/K norm, a tied `Q8_0` head and the
         // Llama-3 rotary divisors as a constant, has its own profile (ADR-0016 amendment of
         // 2026-10-07, PM decision D); the reranker's score row stays on the host.
@@ -1822,6 +1827,7 @@ const fn profile_code(profile: FrozenModelProfile) -> u8 {
         FrozenModelProfile::Qwen3827BNvfp4 => 32,
         FrozenModelProfile::PolishRerankerRobertaV3F32 => 33,
         FrozenModelProfile::Gemma4E2bQatQ4_0 => 34,
+        FrozenModelProfile::Qwen3Reranker4BBf16 => 35,
     }
 }
 

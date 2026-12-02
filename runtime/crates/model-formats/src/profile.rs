@@ -148,9 +148,16 @@ pub fn validate_frozen_profile(
             | FrozenModelProfile::JinaV5SmallTextMatchingQ8
             | FrozenModelProfile::JinaRerankerV3Q8
             | FrozenModelProfile::JinaRerankerV3MlxQ8
-            | FrozenModelProfile::Qwen3Reranker4BQ8 => qwen3_q8_tensor(
+            | FrozenModelProfile::Qwen3Reranker4BQ8 => qwen3_converted_tensor(
                 &tensor.name,
                 tensor.quantization,
+                QuantizationType::Q8_0,
+                profile.is_listwise_reranker(),
+            ),
+            FrozenModelProfile::Qwen3Reranker4BBf16 => qwen3_converted_tensor(
+                &tensor.name,
+                tensor.quantization,
+                QuantizationType::Bf16,
                 profile.is_listwise_reranker(),
             ),
             FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
@@ -715,15 +722,22 @@ fn qwen3_dense_tensor(name: &str, quantization: QuantizationType) -> bool {
 }
 
 /// The dense `qwen3` block **converted from a pinned safetensors release** (TF-P02-079 slice 4): the
-/// same names as [`qwen3_dense_tensor`], every weight matrix `Q8_0` and every norm `F32`, no
-/// separate head; a listwise reranker's file also carries its projector's two matrices as `F32`,
-/// for the host. A tensor of any other name or encoding is refused.
-fn qwen3_q8_tensor(name: &str, quantization: QuantizationType, listwise: bool) -> bool {
+/// same names as [`qwen3_dense_tensor`], every weight matrix and the tied embedding in the one
+/// `matrix` encoding the profile names (`Q8_0`, or `BF16` as released for the 4B reranker's twin)
+/// and every norm `F32`, no separate head; a listwise reranker's file also carries its projector's
+/// two matrices as `F32`, for the host. A tensor of any other name or encoding is refused, so a
+/// `Q8_0` matrix in a `BF16` profile is not that profile's file.
+fn qwen3_converted_tensor(
+    name: &str,
+    quantization: QuantizationType,
+    matrix: QuantizationType,
+    listwise: bool,
+) -> bool {
     match name {
         "projector.0.weight" | "projector.2.weight" => {
             listwise && quantization == QuantizationType::F32
         }
-        "token_embd.weight" => quantization == QuantizationType::Q8_0,
+        "token_embd.weight" => quantization == matrix,
         "output_norm.weight" => quantization == QuantizationType::F32,
         _ => match block_suffix(name) {
             Some(
@@ -733,7 +747,7 @@ fn qwen3_q8_tensor(name: &str, quantization: QuantizationType, listwise: bool) -
             Some(
                 "attn_q.weight" | "attn_k.weight" | "attn_v.weight" | "attn_output.weight"
                 | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight",
-            ) => quantization == QuantizationType::Q8_0,
+            ) => quantization == matrix,
             _ => false,
         },
     }
@@ -919,6 +933,48 @@ impl std::error::Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The 4B reranker's twins differ only in their matrices' encoding**: the `BF16` profile admits every matrix
+    /// and the tied embedding `BF16` and every norm `F32`, and refuses a `Q8_0` matrix or embedding, a `BF16` norm,
+    /// a separate head and a projector; the `Q8_0` profile refuses the `BF16` matrices back.
+    #[test]
+    fn a_bf16_reranker_refuses_a_q8_0_matrix() {
+        use QuantizationType::{Bf16, F16, F32, Q8_0};
+        let bf16 = |name, quantization| qwen3_converted_tensor(name, quantization, Bf16, false);
+        let q8 = |name, quantization| qwen3_converted_tensor(name, quantization, Q8_0, false);
+        for name in [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.17.attn_v.weight",
+            "blk.35.attn_output.weight",
+            "blk.35.ffn_gate.weight",
+            "blk.35.ffn_up.weight",
+            "blk.35.ffn_down.weight",
+        ] {
+            assert!(bf16(name, Bf16), "{name}");
+            assert!(
+                !bf16(name, Q8_0),
+                "{name}: a Q8_0 matrix in the BF16 profile"
+            );
+            assert!(!bf16(name, F16), "{name}");
+            assert!(q8(name, Q8_0), "{name}");
+            assert!(!q8(name, Bf16), "{name}: a BF16 matrix in the Q8_0 profile");
+        }
+        for name in [
+            "output_norm.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_norm.weight",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.attn_k_norm.weight",
+        ] {
+            assert!(bf16(name, F32), "{name}");
+            assert!(!bf16(name, Bf16), "{name}: a norm stays F32");
+        }
+        for name in ["output.weight", "projector.0.weight", "blk.0.attn_q.bias"] {
+            assert!(!bf16(name, Bf16) && !bf16(name, F32), "{name}");
+        }
+    }
 
     /// **Gemma 4 E2B's QAT file, tensor by tensor** (ADR-0016 amendment of 2026-12-02): the first 15 layers own
     /// keys and values and the last 20 carry none; every layer matrix is `Q4_0`, the two token tables `Q6_K`, the

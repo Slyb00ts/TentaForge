@@ -5290,7 +5290,8 @@ fn is_qwen(
         | tenta_serving::FrozenModelProfile::JinaV5SmallTextMatchingQ8
         | tenta_serving::FrozenModelProfile::JinaRerankerV3Q8
         | tenta_serving::FrozenModelProfile::JinaRerankerV3MlxQ8
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BQ8 => true,
+        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BQ8
+        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BBf16 => true,
         // The Llama bidirectional encoders (Nemotron) run on the same schedule engine, with no
         // recurrence and no causal mask (`amd-llama-bidirectional`, TF-P02-079).
         tenta_serving::FrozenModelProfile::NemotronEmbed1bQ8
@@ -7948,6 +7949,7 @@ fn measurement_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel
         FrozenModelProfile::JinaRerankerV3Q8 => "jina-reranker-v3-q8",
         FrozenModelProfile::JinaRerankerV3MlxQ8 => "jina-reranker-v3-mlx-q8",
         FrozenModelProfile::Qwen3Reranker4BQ8 => "qwen3-reranker-4b-q8",
+        FrozenModelProfile::Qwen3Reranker4BBf16 => "qwen3-reranker-4b-bf16",
         FrozenModelProfile::NemotronEmbed1bQ8 => "nemotron-embed-1b-q8",
         FrozenModelProfile::NemotronRerank1bQ8 => "nemotron-rerank-1b-q8",
         FrozenModelProfile::Qwen35_08BQ4Km => "qwen35-08b",

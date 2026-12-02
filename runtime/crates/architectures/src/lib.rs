@@ -795,6 +795,7 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3Q8
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
+        | FrozenModelProfile::Qwen3Reranker4BBf16
         | FrozenModelProfile::NemotronEmbed1bQ8
         | FrozenModelProfile::NemotronRerank1bQ8
         | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
@@ -856,6 +857,7 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3Q8
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
+        | FrozenModelProfile::Qwen3Reranker4BBf16
         | FrozenModelProfile::NemotronEmbed1bQ8
         | FrozenModelProfile::NemotronRerank1bQ8
         | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
@@ -916,6 +918,7 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3Q8
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
+        | FrozenModelProfile::Qwen3Reranker4BBf16
         | FrozenModelProfile::NemotronEmbed1bQ8
         | FrozenModelProfile::NemotronRerank1bQ8
         | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
@@ -965,6 +968,7 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3Q8
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
+        | FrozenModelProfile::Qwen3Reranker4BBf16
         | FrozenModelProfile::NemotronEmbed1bQ8
         | FrozenModelProfile::NemotronRerank1bQ8
         | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
@@ -1151,6 +1155,7 @@ fn read_architecture(
             | FrozenModelProfile::JinaRerankerV3Q8
             | FrozenModelProfile::JinaRerankerV3MlxQ8
             | FrozenModelProfile::Qwen3Reranker4BQ8
+            | FrozenModelProfile::Qwen3Reranker4BBf16
             | FrozenModelProfile::NemotronEmbed1bQ8
             | FrozenModelProfile::NemotronRerank1bQ8
             | FrozenModelProfile::PolishRerankerRobertaV3F32 => {

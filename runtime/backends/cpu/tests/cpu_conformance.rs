@@ -1746,6 +1746,7 @@ fn actual_dense_qwen3_consumers_execute_or_refuse_policy_identically_in_both_hos
             | FrozenModelProfile::JinaRerankerV3MlxQ8
             | FrozenModelProfile::Qwen3Reranker06BQ8
             | FrozenModelProfile::Qwen3Reranker4BQ8
+            | FrozenModelProfile::Qwen3Reranker4BBf16
             | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
             | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
             | FrozenModelProfile::JinaV5SmallQ5Km

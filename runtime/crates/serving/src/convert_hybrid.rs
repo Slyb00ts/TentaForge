@@ -1226,7 +1226,7 @@ fn rebuild_from_document(
 }
 
 /// Reads the GGUF at `path` whole (its digest and each tensor's are taken as it is read).
-fn read_gguf(
+pub(crate) fn read_gguf(
     path: &Path,
 ) -> ServingResult<tenta_model_formats::GgufReadConstruction<std::io::Empty>> {
     let mut original = tenta_model_formats::GgufReadConstruction::<std::io::Empty>::holding(

@@ -21,6 +21,9 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-02, the Qwen3-Reranker 4B kept as released (owner decision of 2026-12-02).** `tenta-fetch` 7 → **6**:
+  `HubCaches` is named by `tenta-serving`'s converter test, which finds the pinned release in the machine's Hugging Face
+  hub cache (the one model storage scheme) and holds the converted `BF16` file's matrices to its bytes.
 - **2026-12-01, the hand profiles (TF-P02-104, ADR-0045 amendment of 2026-12-01, the hand profiles).** `tenta-tensor-processors`
   27 → **30**: `hand::PalmSpec` and its `hand::AnchorLayer`, the constants of `decode-palm` v1, and `hand::HandSpec`, those of
   `decode-hand` v1. They are fields of the profiles `mediapipe-palm-v1` and `mediapipe-hand-v1`, which serving reads through
@@ -1169,7 +1172,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-distributed` — 53
 - `tenta-execution-artifact` — 14
 - `tenta-executor` — 75
-- `tenta-fetch` — 7
+- `tenta-fetch` — 6
 - `tenta-graph` — 1
 - `tenta-ir` — 6
 - `tenta-ir-verifier` — 6

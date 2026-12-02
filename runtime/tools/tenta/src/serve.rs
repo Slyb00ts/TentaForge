@@ -1595,7 +1595,8 @@ impl EncoderDeclaration {
             }
             Profile::Qwen3Reranker06BQ5Km
             | Profile::Qwen3Reranker06BQ8
-            | Profile::Qwen3Reranker4BQ8 => {
+            | Profile::Qwen3Reranker4BQ8
+            | Profile::Qwen3Reranker4BBf16 => {
                 let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
                 Self::yes_no_of(|word| {
                     encoder

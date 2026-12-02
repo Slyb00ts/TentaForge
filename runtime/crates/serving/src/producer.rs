@@ -1721,6 +1721,12 @@ fn source_encoding(descriptor: &TensorDescriptor, profile: ProducerProfile) -> S
         // The release's 16-bit matrices kept 16-bit (owner rule of 2026-11-13): the embedding and
         // the recurrence gates of the NVFP4 file converted from safetensors.
         crate::QuantizationType::Bf16 if profile == ProducerProfile::Nvfp4 => Ok(1),
+        // **A dense `qwen3` encoder kept as released** (`Qwen3Reranker4BBf16`, owner decision of 2026-12-02): no
+        // backend's dense `qwen3` engine declares a BF16 product yet, and the file exists to compare identical
+        // weights, so it crosses no `Q8_0` bridge: the load is refused by name.
+        crate::QuantizationType::Bf16 if profile == ProducerProfile::Qwen3Dense => Err(refusal(
+            format!("{} {}", descriptor.name, QWEN3_BF16_ENCODER_NOT_LANDED),
+        )),
         // A dense `qwen3` file converted from a pinned 16-bit release stores every matrix as
         // `Q8_0` (ADR-0016 amendment of 2026-10-06), and so does a converted Llama bidirectional
         // encoder (amendment of 2026-10-07).
@@ -1741,6 +1747,13 @@ fn source_encoding(descriptor: &TensorDescriptor, profile: ProducerProfile) -> S
         ))),
     }
 }
+
+/// **Why a dense `qwen3` encoder with `BF16` matrices is admitted and not loaded**: the file keeps every weight as
+/// released, and no backend declares the `BF16` product of the dense `qwen3` encoder yet; a bridge to `Q8_0` would
+/// make it a different model from the one it is compared against.
+pub const QWEN3_BF16_ENCODER_NOT_LANDED: &str = "is BF16 as released, and no backend declares the dense qwen3 \
+     encoder's BF16 product yet: the file is admitted by identity and tokenizer, and its load is refused rather than \
+     bridged to Q8_0 (Qwen3Reranker4BBf16)";
 
 struct DestinationLayout {
     encoding: u32,
@@ -4329,6 +4342,54 @@ mod tests {
         ];
         assert_eq!(weights_end(&tensors), 5096);
         assert_eq!(weights_end(&tensors[2..]), 0, "no weights, no arena");
+    }
+
+    /// **The 4B reranker kept as released is admitted, and its load is refused by name on every backend** (ignored: it
+    /// hashes the 8 GB converted file). The file is the `BF16` profile's exact identity, its shape is the `Q8_0`
+    /// twin's (36 layers of width 2560, 32 query heads over 8 key heads), and the manifest is refused at its first
+    /// `BF16` matrix with or without the bridges NVIDIA and the Apple GPU cross for the NVFP4 profile: no backend is
+    /// handed a `BF16` encoder matrix it does not compute, and none reads it as `Q8_0`. Skipped, with a note, where the
+    /// file is absent.
+    #[test]
+    #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file without a device"]
+    fn the_bf16_reranker_is_admitted_and_its_load_refused_by_name() {
+        let path = Path::new(tenta_test_models::path(
+            "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf",
+        ));
+        if !path.is_file() {
+            eprintln!(
+                "skipped: the converted Qwen3-Reranker 4B BF16 file is absent at {}",
+                path.display()
+            );
+            return;
+        }
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        assert!(
+            crate::model::AdmittedModel::admit(&mut original, path),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = original.model().expect("admitted reranker");
+        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BBf16);
+        let shape = model.declared_shape().expect("the dense qwen3 shape");
+        assert_eq!(shape.layers, 36);
+        assert_eq!(shape.hidden, 2560);
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        for bridges in [
+            WeightBridges::NONE,
+            WeightBridges {
+                fp8_channel_to_q8_0: true,
+                bf16_to_q8_0: true,
+            },
+        ] {
+            let refusal = ManifestProducer::produce_with(model, &schema, None, bridges)
+                .map(|_| ())
+                .expect_err("no backend computes a BF16 encoder matrix");
+            assert!(
+                refusal.to_string().contains(QWEN3_BF16_ENCODER_NOT_LANDED),
+                "{refusal}"
+            );
+        }
     }
 
     /// **The converted Polish reranker is admitted by its frozen identity and produced through the post-norm road**

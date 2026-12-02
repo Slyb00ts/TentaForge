@@ -1046,6 +1046,7 @@ dependencies = [
  "tenta-device",
  "tenta-execution-artifact",
  "tenta-executor",
+ "tenta-fetch",
  "tenta-graph",
  "tenta-ir",
  "tenta-memory",

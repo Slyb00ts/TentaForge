@@ -29,6 +29,12 @@
 //! decoded or re-quantized; the setting (bits, group, scale dtype) is what the three tensors' shapes
 //! and dtype say, which the resident codec holds to a row of its profile. The file is this
 //! runtime's admission container, not a llama.cpp model: no other GGUF reader computes MLX affine.
+//!
+//! **A 16-bit release kept as released** ([`WeightTransformation::Bf16AsReleased`], owner decision of
+//! 2026-12-02: performance is compared on identical weights only): the [`qwen3_plan`] map with every
+//! matrix and the tied embedding written as the release's own `BF16` bytes, copied unchanged, and every
+//! norm widened to `F32` exactly. A matrix the release stores in any other dtype is refused; nothing
+//! is ever re-quantized on this road.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -395,6 +401,22 @@ pub(crate) fn raw_type(dtype: SafetensorsDtype) -> Option<QuantizationType> {
         SafetensorsDtype::Bf16 => Some(QuantizationType::Bf16),
         _ => None,
     }
+}
+
+/// **The `qwen3` map of a 16-bit release kept as released**: every matrix row of [`qwen3_plan`] (the
+/// tied embedding included) becomes the release's own `BF16` bytes, copied unchanged; every norm stays
+/// widened to `F32`. A matrix stored in any other dtype is refused where the plan is checked against
+/// the release (`raw_type`), so nothing is re-quantized on this road.
+fn bf16_as_released_plan(plan: Vec<MapRow>) -> Vec<MapRow> {
+    plan.into_iter()
+        .map(|(gguf, published, encoding, shape)| {
+            let encoding = match encoding {
+                Encoding::Q8_0 => Encoding::Raw(QuantizationType::Bf16),
+                other => other,
+            };
+            (gguf, published, encoding, shape)
+        })
+        .collect()
 }
 
 /// **The `qwen3` map of an MLX release**: every matrix row of [`qwen3_plan`] becomes its three
@@ -1300,9 +1322,10 @@ pub fn convert_pinned_release(
             report.bytes == profile.file_len() && report.sha256 == profile.sha256();
         return Ok(report);
     }
-    let exact = match lineage.transformation {
-        WeightTransformation::Q8_0FromSixteenBit => false,
-        WeightTransformation::MlxAffineExact => true,
+    let (exact, as_released) = match lineage.transformation {
+        WeightTransformation::Q8_0FromSixteenBit => (false, false),
+        WeightTransformation::MlxAffineExact => (true, false),
+        WeightTransformation::Bf16AsReleased => (false, true),
         WeightTransformation::QuarkMxfp4Exact | WeightTransformation::CompressedNvfp4 => {
             return Err(refused("the 27B hybrid took its own conversion above"));
         }
@@ -1402,6 +1425,14 @@ pub fn convert_pinned_release(
         plan = mlx_affine_plan(plan, &|published| {
             find(published).map(|tensor| (tensor.dtype, tensor.shape.clone()))
         })?;
+    }
+    if as_released {
+        if llama || profile.has_score_head() || profile.is_listwise_reranker() {
+            return Err(refused(format!(
+                "{profile:?}: a BF16 release kept as released is defined for the qwen3 encoder block only"
+            )));
+        }
+        plan = bf16_as_released_plan(plan);
     }
     // A reranker's one-row score head travels as `F32` for the host, under llama.cpp's
     // classification-output name.
@@ -1510,6 +1541,9 @@ pub fn convert_pinned_release(
         transformation: if exact {
             "mlx-affine-exact/1: every MLX affine weight's codes (u32 words as I32), scales \
              and biases copied byte for byte, every norm widened to f32 (exact)"
+        } else if as_released {
+            "bf16-as-released/1: every matrix and the embedding BF16 copied byte for byte as \
+             released, every norm widened to f32 (exact)"
         } else {
             "q8_0-from-16-bit/1: every weight matrix to Q8_0 (lossy), every norm widened to \
              f32 (exact)"
@@ -1522,6 +1556,14 @@ pub fn convert_pinned_release(
     if exact {
         metadata
             .retain(|(key, _)| key != "general.file_type" && key != "general.quantization_version");
+    }
+    // **A file kept as released names ggml's `MOSTLY_BF16`** (32), as llama.cpp's converter writes a BF16 file.
+    if as_released {
+        for (key, value) in &mut metadata {
+            if key == "general.file_type" {
+                *value = WrittenValue::Uint32(32);
+            }
+        }
     }
     if llama {
         // **What the block is, in llama.cpp's own keys**, so llama.cpp runs the same file the same
@@ -2089,6 +2131,136 @@ mod tests {
                     .iter()
                     .all(|other| other.1 != row.1 && other.0 != row.0)
             );
+        }
+    }
+
+    /// **A 16-bit release kept as released writes every matrix as its own `BF16` bytes**: every row the `Q8_0` road
+    /// encodes (the seven matrices of a layer and the tied embedding) becomes `Raw(BF16)`, and every norm stays the
+    /// exact `F32` widening, under the same names and shapes as the `Q8_0` map.
+    ///
+    /// Mutation caught: a matrix row left `Q8_0` (the release re-quantized) or a norm copied raw.
+    #[test]
+    fn a_bf16_release_maps_every_matrix_to_its_own_bytes() {
+        let plan = one_layer_plan();
+        let kept = super::bf16_as_released_plan(plan.clone());
+        assert_eq!(kept.len(), plan.len());
+        let mut matrices = 0;
+        for ((gguf, published, encoding, shape), (q8_gguf, q8_published, q8_encoding, q8_shape)) in
+            kept.iter().zip(&plan)
+        {
+            assert_eq!((gguf, published, shape), (q8_gguf, q8_published, q8_shape));
+            match q8_encoding {
+                Encoding::Q8_0 => {
+                    assert_eq!(*encoding, Encoding::Raw(QuantizationType::Bf16), "{gguf}");
+                    matrices += 1;
+                }
+                Encoding::F32 => assert_eq!(*encoding, Encoding::F32, "{gguf}"),
+                other => panic!("{gguf}: the qwen3 map holds no {other:?}"),
+            }
+        }
+        assert_eq!(matrices, 7 + 1, "seven matrices a layer and the embedding");
+    }
+
+    /// **The converted `BF16` reranker holds the release's own bytes** (ignored: it reads the 8 GB converted file
+    /// whole, and the matrices it compares from the release in the Hugging Face hub cache). Each compared matrix is
+    /// `BF16` in the file with the SHA-256 of the safetensors tensor's stored bytes; each compared norm is `F32`
+    /// with the SHA-256 of its exact widening. Skipped, with a note, where either file is absent.
+    #[test]
+    #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file and its release"]
+    fn a_bf16_release_keeps_every_matrix_byte_for_byte() {
+        use sha2::{Digest, Sha256};
+        let profile = tenta_core_types::FrozenModelProfile::Qwen3Reranker4BBf16;
+        let lineage = profile.lineage().expect("a converted profile");
+        let converted = std::path::Path::new(tenta_test_models::path(
+            "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf",
+        ));
+        let snapshot = tenta_fetch::HubCaches::from_environment()
+            .read
+            .iter()
+            .map(|cache| {
+                cache
+                    .join(format!("models--{}", lineage.repository.replace('/', "--")))
+                    .join("snapshots")
+                    .join(lineage.revision)
+            })
+            .find(|directory| directory.is_dir());
+        let (true, Some(source)) = (converted.is_file(), snapshot) else {
+            eprintln!(
+                "skipped: the converted file ({}) or {} at {} in a hub cache is absent",
+                converted.display(),
+                lineage.repository,
+                lineage.revision
+            );
+            return;
+        };
+        let tenta_model_formats::GgufReadOutcome::Ready(ready) =
+            crate::convert_hybrid::read_gguf(converted)
+                .expect("a GGUF")
+                .into_ready()
+        else {
+            panic!("no completed read");
+        };
+        let document = ready.document();
+        assert_eq!(document.file_len(), profile.file_len());
+        assert_eq!(document.sha256(), profile.sha256());
+        let sources = super::source_tensors(lineage, &source).expect("the pinned release");
+        let digest_of = |gguf: &str| {
+            let index = document
+                .tensors()
+                .iter()
+                .position(|tensor| tensor.name == gguf)
+                .expect(gguf);
+            (
+                document.tensors()[index].quantization,
+                document.tensor_sha256(index).expect("a tensor digest"),
+            )
+        };
+        let source_of = |published: &str| {
+            &sources
+                .iter()
+                .find(|(name, _)| name == published)
+                .expect(published)
+                .1
+        };
+        for (gguf, published) in [
+            ("token_embd.weight", "model.embed_tokens.weight"),
+            (
+                "blk.0.attn_q.weight",
+                "model.layers.0.self_attn.q_proj.weight",
+            ),
+            (
+                "blk.17.attn_v.weight",
+                "model.layers.17.self_attn.v_proj.weight",
+            ),
+            (
+                "blk.35.ffn_down.weight",
+                "model.layers.35.mlp.down_proj.weight",
+            ),
+        ] {
+            let tensor = source_of(published);
+            assert_eq!(tensor.dtype, SafetensorsDtype::Bf16, "{published}");
+            let expected: [u8; 32] =
+                Sha256::digest(super::stored_bytes(tensor).expect("stored")).into();
+            assert_eq!(
+                digest_of(gguf),
+                (QuantizationType::Bf16, expected),
+                "{gguf}"
+            );
+        }
+        for (gguf, published) in [
+            ("output_norm.weight", "model.norm.weight"),
+            (
+                "blk.35.attn_k_norm.weight",
+                "model.layers.35.self_attn.k_norm.weight",
+            ),
+        ] {
+            let widened: Vec<u8> = super::widened(source_of(published))
+                .expect("widened")
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let expected: [u8; 32] = Sha256::digest(widened).into();
+            assert_eq!(digest_of(gguf), (QuantizationType::F32, expected), "{gguf}");
         }
     }
 }
