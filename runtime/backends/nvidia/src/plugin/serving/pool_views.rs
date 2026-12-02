@@ -49,7 +49,7 @@ use tenta_pool_runtime::{
 pub(crate) enum ServedPoolDevice<'a> {
     Card(NvidiaPoolDevice<'a>),
     /// The dense llama engine's pools on its card (no scratch block, no host store).
-    Dense(NvidiaPoolDevice<'a, crate::dense::LlamaEngine>),
+    Dense(NvidiaPoolDevice<'a, crate::dense::DenseEngine>),
     /// The host tests' scripted arenas ([`scripted::ScriptedArenas`]).
     #[cfg(test)]
     Scripted(&'a mut scripted::ScriptedArenas),

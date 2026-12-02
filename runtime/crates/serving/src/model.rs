@@ -368,10 +368,39 @@ impl AdmittedModel {
         }
     }
 
+    /// **Where the file's end tokens disagree with its profile's expectation**, named (admission refuses it): the
+    /// file's end-of-sequence token against `FrozenModelProfile::expected_end_of_sequence`, each turn stop's
+    /// spelling against `FrozenModelProfile::turn_stop_tokens`, and an end-of-turn or end-of-message id the file
+    /// declares (`tokenizer.ggml.eot_token_id`, `tokenizer.ggml.eom_token_id`) against the profile's end tokens
+    /// where the profile names any. `None` where they agree, or the profile expects nothing.
+    fn end_tokens_disagreement(&self) -> Option<String> {
+        use tenta_model_formats::MetadataValue;
+        let spelling = |id: u32| {
+            self.tokenizer().ok().and_then(|tokenizer| {
+                tokenizer
+                    .vocabulary()
+                    .token_spelling(id)
+                    .ok()
+                    .map(<[u8]>::to_vec)
+            })
+        };
+        let declared = |key: &str| match self.source().metadata(key) {
+            Some(MetadataValue::Unsigned(id)) => Some(u32::try_from(*id).unwrap_or(u32::MAX)),
+            _ => None,
+        };
+        end_tokens_disagreement(
+            self.profile.expected_end_of_sequence(),
+            self.profile.turn_stop_tokens(),
+            self.eos_token,
+            &spelling,
+            &declared,
+        )
+    }
+
     /// The end-of-generation tokens the file declares **besides** its end-of-sequence token:
     /// `tokenizer.ggml.eot_token_id` and `tokenizer.ggml.eom_token_id`, when present and inside the
-    /// vocabulary, then the profile's turn stops (`FrozenModelProfile::turn_stop_tokens`) where the
-    /// vocabulary spells each as the profile says. The end-of-sequence token ends a run on its own.
+    /// vocabulary, then the profile's turn stops (`FrozenModelProfile::turn_stop_tokens`), which admission
+    /// held to the file's vocabulary. The end-of-sequence token ends a run on its own.
     #[must_use]
     pub fn declared_stop_tokens(&self) -> Vec<u32> {
         use tenta_model_formats::MetadataValue;
@@ -386,14 +415,8 @@ impl AdmittedModel {
                 tokens.push(id);
             }
         }
-        for &(id, spelling) in self.profile.turn_stop_tokens() {
-            let spelled = self.tokenizer().is_ok_and(|tokenizer| {
-                tokenizer
-                    .vocabulary()
-                    .token_spelling(id)
-                    .is_ok_and(|bytes| bytes == spelling.as_bytes())
-            });
-            if spelled && id != self.eos_token && !tokens.contains(&id) {
+        for &(id, _) in self.profile.turn_stop_tokens() {
+            if id != self.eos_token && !tokens.contains(&id) {
                 tokens.push(id);
             }
         }
@@ -611,6 +634,16 @@ impl AdmittedModel {
                 body.refuse(ModelAdmissionCause::Reentry);
                 return false;
             };
+            if let Some(reason) = model.end_tokens_disagreement() {
+                body.retain_refusal(
+                    ModelAdmissionCause::Tokenizer,
+                    ServingRefusal::ModelAdmissionRefused {
+                        subject: "the file's end tokens",
+                        reason,
+                    },
+                );
+                return false;
+            }
             body.share_entered = true;
             body.model = Some(std::rc::Rc::new(model));
             body.share_returned = true;
@@ -1840,6 +1873,59 @@ const fn profile_code(profile: FrozenModelProfile) -> u8 {
     }
 }
 
+/// **The end tokens' agreement, from what the profile expects and what the file says** (a function of its
+/// inputs, so a disagreement is testable without a file): `expected_eos` against the file's end-of-sequence
+/// token `eos`, each of `turn_stops` against the file's spelling of it, and the file's declared end-of-turn and
+/// end-of-message ids against the profile's end tokens where it names any.
+fn end_tokens_disagreement(
+    expected_eos: Option<(u32, &str)>,
+    turn_stops: &[(u32, &str)],
+    eos: u32,
+    spelling: &dyn Fn(u32) -> Option<Vec<u8>>,
+    declared: &dyn Fn(&str) -> Option<u32>,
+) -> Option<String> {
+    let spelled = |id: u32| {
+        spelling(id).map_or_else(
+            || "as nothing (outside the vocabulary)".to_owned(),
+            |bytes| format!("`{}`", String::from_utf8_lossy(&bytes)),
+        )
+    };
+    if let Some((id, expected)) = expected_eos {
+        if eos != id {
+            return Some(format!(
+                "the file's end-of-sequence token is {eos}, the profile's is {id} (`{expected}`)"
+            ));
+        }
+        if spelling(id).as_deref() != Some(expected.as_bytes()) {
+            return Some(format!(
+                "the file spells its end-of-sequence token {id} {}, the profile `{expected}`",
+                spelled(id)
+            ));
+        }
+    }
+    for &(id, expected) in turn_stops {
+        if spelling(id).as_deref() != Some(expected.as_bytes()) {
+            return Some(format!(
+                "the file spells the turn stop {id} {}, the profile `{expected}`",
+                spelled(id)
+            ));
+        }
+    }
+    if expected_eos.is_some() || !turn_stops.is_empty() {
+        for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+            if let Some(id) = declared(key)
+                && id != eos
+                && !turn_stops.iter().any(|(stop, _)| *stop == id)
+            {
+                return Some(format!(
+                    "the file declares `{key}` {id}, which is none of the profile's end tokens"
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) mod tests {
     use super::*;
@@ -2578,6 +2664,58 @@ pub(crate) mod tests {
                 "{profile:?}"
             );
         }
+    }
+
+    /// **A file's end tokens are held to its profile's expectation, a disagreement refused by name**: Gemma 4's
+    /// expectation (`<eos>` 1, `<turn|>` 106, `<|tool_response>` 50) against a vocabulary that agrees, one that
+    /// spells a stop otherwise, an end-of-sequence id other than 1, and a declared end-of-turn id that is none of
+    /// the end tokens; a profile that expects nothing takes any file.
+    ///
+    /// Mutation caught: drop the turn stops' spelling check, and the second row answers `None`.
+    #[test]
+    fn a_files_end_tokens_are_held_to_its_profile() {
+        let profile = FrozenModelProfile::Gemma4E2bQatQ4_0;
+        let (eos, stops) = (
+            profile.expected_end_of_sequence(),
+            profile.turn_stop_tokens(),
+        );
+        let vocabulary = |id: u32| match id {
+            1 => Some(b"<eos>".to_vec()),
+            106 => Some(b"<turn|>".to_vec()),
+            50 => Some(b"<|tool_response>".to_vec()),
+            _ => Some(b"x".to_vec()),
+        };
+        let none = |_: &str| None;
+        assert_eq!(
+            end_tokens_disagreement(eos, stops, 1, &vocabulary, &none),
+            None
+        );
+        let respelled = |id: u32| {
+            if id == 50 {
+                Some(b"<tool>".to_vec())
+            } else {
+                vocabulary(id)
+            }
+        };
+        let refusal = end_tokens_disagreement(eos, stops, 1, &respelled, &none).expect("refused");
+        assert!(refusal.contains("turn stop 50 `<tool>`"), "{refusal}");
+        let refusal = end_tokens_disagreement(eos, stops, 2, &vocabulary, &none).expect("refused");
+        assert!(refusal.contains("end-of-sequence token is 2"), "{refusal}");
+        let eot = |key: &str| (key == "tokenizer.ggml.eot_token_id").then_some(107);
+        let refusal = end_tokens_disagreement(eos, stops, 1, &vocabulary, &eot).expect("refused");
+        assert!(
+            refusal.contains("`tokenizer.ggml.eot_token_id` 107"),
+            "{refusal}"
+        );
+        let eot = |key: &str| (key == "tokenizer.ggml.eot_token_id").then_some(106);
+        assert_eq!(
+            end_tokens_disagreement(eos, stops, 1, &vocabulary, &eot),
+            None
+        );
+        assert_eq!(
+            end_tokens_disagreement(None, &[], 7, &respelled, &eot),
+            None
+        );
     }
 
     /// **Gemma 4 E2B's QAT file is admitted** — its identity, every tensor's name and encoding, its tokenizer. The

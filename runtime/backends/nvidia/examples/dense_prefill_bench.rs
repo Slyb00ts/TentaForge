@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_prefill_bench.rs
-// Description: Times prefill chunks of the dense llama engine (`dense::LlamaEngine`): `--rows` tokens of one seat at
+// Description: Times prefill chunks of the dense llama engine (`dense::DenseEngine`): `--rows` tokens of one seat at
 //              `--chunks` consecutive chunk positions, the warm median a chunk and the tokens a second (diagnostic; run it
 //              under `nsys profile` for the kernels' share).
 // Example: cargo run --release -p tenta-backend-nvidia --example dense_prefill_bench -- <gguf> [--rows 256] [--chunks 4]
@@ -10,7 +10,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, time::Instant};
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_pages: 0,
         attention_accumulate: None,
     };
-    let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+    let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
     engine.set_table_row(0, &(0..max_blocks as u32).collect::<Vec<_>>())?;
     let half = args.iter().any(|a| a == "--half");
     if half {

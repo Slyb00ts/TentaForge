@@ -1,7 +1,7 @@
 // =============================================================================
 // File: dense_kv_quality.rs
 // Description: The E4M3 key/value cache against the half-precision cache on real text, teacher forced: the dense engine
-//              (`dense::LlamaEngine`) reads each named prompt of a prompt-id file one token at a time, once with the f16
+//              (`dense::DenseEngine`) reads each named prompt of a prompt-id file one token at a time, once with the f16
 //              pool and once with the E4M3 pool, and the logits of every position are compared: mean negative
 //              log-likelihood of the text's next token under each cache (the perplexity), the mean KL divergence
 //              exact -> E4M3 over the softmax, the largest logit difference, and how often the top-1 token agrees.
@@ -14,7 +14,7 @@ mod real {
     use std::env;
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -59,7 +59,7 @@ mod real {
         let mut file = GgufFile::open(gguf)?;
         let driver = Driver::load()?;
         let card = driver.open(0)?;
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
         if e4m3 {
             engine.set_kv_e4m3()?;
         }

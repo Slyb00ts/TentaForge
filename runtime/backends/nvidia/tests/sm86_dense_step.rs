@@ -1,6 +1,6 @@
 // =============================================================================
 // File: sm86_dense_step.rs
-// Description: The dense llama step (`dense::LlamaEngine`) on a real sm_86 card: the kernels it adds or reworks
+// Description: The dense llama step (`dense::DenseEngine`) on a real sm_86 card: the kernels it adds or reworks
 //              (interleaved rotary, the four-wide loads of `rms_norm_f32` and of `decode_attention_f16`,
 //              `decode_attention_wide_f16`, the tiled `prompt_attention_f16`) against their CPU references bit for
 //              bit, and on the Bielik 7B file a row's logits the same bits alone, in a batch and
@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use tenta_backend_nvidia::dense::LlamaEngine;
+use tenta_backend_nvidia::dense::DenseEngine;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, ModuleMap};
 use tenta_backend_nvidia::emitter::kernels::attention::{
     attention_launch_config, decode_attention_f16, decode_attention_reference,
@@ -454,7 +454,7 @@ fn bielik_row_invariance(e4m3: bool) {
         state_pages: 0,
         attention_accumulate: None,
     };
-    let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, Some(8)).unwrap();
+    let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, Some(8)).unwrap();
     if e4m3 {
         engine.set_kv_e4m3().unwrap();
         assert!(engine.kv_e4m3());

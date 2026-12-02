@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_step.rs
-// Description: The dense llama engine (`dense::LlamaEngine`) on Bielik: each named prompt of a prompt-id file
+// Description: The dense llama engine (`dense::DenseEngine`) on Bielik: each named prompt of a prompt-id file
 //              prefilled in chunks and greedily decoded, printing every token with its top-1 and top-2 logits and
 //              the step times, against AMD's tokens when given; `--bench` times decode steps of several rows at a
 //              context and prompt passes in chunks; `--reference` then compares the last logits of prompt prefixes
@@ -14,7 +14,7 @@ mod real {
     use std::{env, io, time::Instant};
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -72,7 +72,7 @@ mod real {
     }
 
     /// Prefills `prompt` on seat 0 in chunks of `chunk` and decodes `steps` greedy tokens after the first.
-    fn run(engine: &mut LlamaEngine, prompt: &[u32], chunk: usize, steps: usize) -> R<Run> {
+    fn run(engine: &mut DenseEngine, prompt: &[u32], chunk: usize, steps: usize) -> R<Run> {
         let started = Instant::now();
         let mut done = 0;
         let mut last = 0;
@@ -124,7 +124,7 @@ mod real {
     /// time and holds no GPU process), and each prefix runs through the reference.
     fn reference(
         gguf: &str,
-        mut engine: LlamaEngine,
+        mut engine: DenseEngine,
         card: std::sync::Arc<tenta_backend_nvidia::driver::Card>,
         prompt: &[u32],
         counts: &[usize],
@@ -201,7 +201,7 @@ mod real {
     }
 
     fn bench(
-        engine: &mut LlamaEngine,
+        engine: &mut DenseEngine,
         prompt: &[u32],
         rows_list: &[usize],
         context: usize,
@@ -327,7 +327,7 @@ mod real {
         let mut file = GgufFile::open(&args[1])?;
         let driver = Driver::load()?;
         let card = driver.open(0)?;
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, layers)?;
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, layers)?;
         if std::env::var("DENSE_STEP_KV_E4M3").is_ok_and(|v| v == "1") {
             engine.set_kv_e4m3()?;
         }

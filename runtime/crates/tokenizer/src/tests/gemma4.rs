@@ -735,7 +735,8 @@ fn chat_corpus() -> (Vec<ChatCase>, String) {
 /// and model turns, thinking off and on, Polish and English, code, emoji, tool declarations and calls, and
 /// client text that spells the markers), encoded as serving encodes a prompt — the template's markers as
 /// markup, the client's text never parsed for them (ADR-0051), no framing added (the template writes
-/// `<bos>`) — against llama.cpp's ids for the same file. Zero tolerance.
+/// `<bos>`) — against llama.cpp's ids for the same file, and where a client's text spells a user-defined marker
+/// against the release's `tokenizers`, which reads it as text as serving does (row 8). Zero tolerance.
 ///
 /// The stops are checked where the template writes them: a closed model turn ends `<turn|>` (106) and its
 /// newline, and a pending tool call ends `<tool_call|>` then `<|tool_response>` (50).
@@ -744,6 +745,9 @@ fn chat_corpus() -> (Vec<ChatCase>, String) {
 /// (`3689`, `What`, to `3690`).** The assertion below failed on that one row.
 #[test]
 fn gemma4_e2b_reproduces_llama_cpp_on_the_chat_corpus() {
+    /// The rows whose client text spells user-defined markers: held to the release's `tokenizers`, which reads them
+    /// as text as serving does (ADR-0016 amendment of 2026-12-02, row 8), where llama.cpp makes them markers.
+    const CLIENT_USER_DEFINED_ROWS: &[&str] = &["marker-text/user-user-defined"];
     let Some(tokenizer) = gemma4_e2b() else {
         return;
     };
@@ -756,7 +760,14 @@ fn gemma4_e2b_reproduces_llama_cpp_on_the_chat_corpus() {
             .encode_prompt(&case.prompt, AddedTokens::None)
             .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
         agree_tokenizers += usize::from(encoded == case.tokenizers);
-        if encoded != case.llama_cpp {
+        // a client's user-defined spelling is text (row 8): there the release's `tokenizers` is the oracle, since
+        // llama.cpp splits the user-defined markers out of a client's text too
+        let oracle = if CLIENT_USER_DEFINED_ROWS.contains(&case.name.as_str()) {
+            &case.tokenizers
+        } else {
+            &case.llama_cpp
+        };
+        if encoded != *oracle {
             failures.push(case.name.as_str());
         }
     }

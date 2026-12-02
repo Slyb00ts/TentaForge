@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-use tenta_backend_nvidia::dense::{DenseShape, LlamaEngine};
+use tenta_backend_nvidia::dense::{DenseEngine, DenseShape};
 use tenta_backend_nvidia::driver::Driver;
 use tenta_backend_nvidia::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
 use tenta_backend_nvidia::engine::{
@@ -54,7 +54,7 @@ trait ChainSubject {
     fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick>;
 }
 
-impl ChainSubject for LlamaEngine {
+impl ChainSubject for DenseEngine {
     fn set_table(&mut self, slot: usize, row: &[u32]) {
         self.set_table_row(slot, row).unwrap();
     }
@@ -273,7 +273,7 @@ fn dense_chained_picks_are_the_unchained_picks() {
     let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
     let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let card = Driver::load().unwrap().open(0).expect("open card 0");
-    let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
+    let mut engine = DenseEngine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
     chained_matches_unchained(&mut engine, 32_000, "dense");
 }
 
@@ -387,9 +387,9 @@ fn no_token_row_round(seats: usize) {
         attention_accumulate: None,
     };
     let mut engine =
-        LlamaEngine::from_source_kv(&card, &shape, &mut source, limits, None, false).unwrap();
+        DenseEngine::from_source_kv(&card, &shape, &mut source, limits, None, false).unwrap();
     let nan_seat = seats / 2;
-    let prepare = |engine: &mut LlamaEngine| -> Vec<u32> {
+    let prepare = |engine: &mut DenseEngine| -> Vec<u32> {
         let mut tokens = Vec::new();
         for slot in 0..seats {
             let table: Vec<u32> = (0..max_blocks)

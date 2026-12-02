@@ -12,8 +12,11 @@
 //!
 //! Closed is the property that matters; small is how the closure is kept checkable. The subset grew
 //! on 2026-08-26 from the six statements Bielik's 209 bytes need to what
-//! `qwen38-27b-Q4_K_M.gguf`'s 8 952 bytes need, and every addition below is here because a
-//! template a model file declares writes it. Nothing was added speculatively, and the rule that
+//! `qwen38-27b-Q4_K_M.gguf`'s 8 952 bytes need, and on 2026-12-02 to what Gemma 4 E2B's 18,569
+//! bytes need (list literals, adjacent literals joined, `{% set name %}` blocks, `dictsort`, `map`,
+//! `list`, `default(value, true)`, `is boolean`, `range`, a map's `get`, a key a map lacks as
+//! unsupplied, `and`/`or` answering their deciding operand, equality by value), and every addition
+//! below is here because a template a model file declares writes it. Nothing was added speculatively, and the rule that
 //! anything outside the list is a refusal rather than text passed through did not move.
 //!
 //! ## The closed set of statements
@@ -23,7 +26,7 @@
 //! | output | `{{ expr }}` |
 //! | condition | `{% if cond %}` … `{% elif cond %}` … `{% else %}` … `{% endif %}` |
 //! | iteration | `{% for name in expr %}` … `{% endfor %}`, and `{% for k, v in expr %}` |
-//! | binding | `{% set name = expr %}` and `{% set namespace.attribute = expr %}` |
+//! | binding | `{% set name = expr %}`, `{% set namespace.attribute = expr %}` and `{% set name %}` … `{% endset %}` |
 //! | macro | `{% macro name(param, param=default) %}` … `{% endmacro %}` |
 //! | comment | `{# … #}` |
 //! | whitespace control | `{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}` |
@@ -53,17 +56,20 @@
 //! 9. `|` filters
 //! 10. `.name`, `['key']`, `[0]`, `[a:b:c]`, `name(args)`, `.method(args)`
 //!
-//! There is no `*`, `/`, `//`, `%` or `**`; no list or dictionary literal; and the only callable
-//! things are the two named functions below and the macros the template itself defined. A call
+//! There is no `*`, `/`, `//`, `%` or `**`; no dictionary literal (a list literal `[a, b]` is here); and
+//! the only callable things are the named functions below and the macros the template itself defined.
+//! `and` and `or` answer the operand that decided them, as Python does; `==` compares by value, never
+//! by whose bytes a text is. A subscript of a key a map lacks is an unsupplied name (below), as
+//! Jinja's undefined: a test, a truth test or `default` may read it, nothing else. A call
 //! whose callee is not a plain name — `a.b.c()` beyond the method set, or an expression that
 //! evaluates to something callable — does not parse.
 //!
 //! | closed set | members | anything else |
 //! |---|---|---|
-//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` | [`TemplateRefusal::UnknownFilter`] |
-//! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `true` `false` | [`TemplateRefusal::UnknownTest`] |
-//! | functions | `namespace` `raise_exception` | [`TemplateRefusal::UnknownCallable`] |
-//! | methods | `startswith` `endswith` | [`TemplateRefusal::UnknownCallable`] |
+//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` | [`TemplateRefusal::UnknownFilter`] |
+//! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean` | [`TemplateRefusal::UnknownTest`] |
+//! | functions | `namespace` `raise_exception` `range` | [`TemplateRefusal::UnknownCallable`] |
+//! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` on a map | [`TemplateRefusal::UnknownCallable`] |
 //! | `loop` | `index0` `index` `first` `last` `length` `previtem` `nextitem` | [`TemplateRefusal::UnknownVariable`] |
 //!
 //! ## Why an unknown name is still a refusal — and what changed
@@ -140,14 +146,31 @@ pub const MAX_EXPRESSION_DEPTH: u32 = 24;
 /// The most macros one template may define.
 pub const MAX_MACROS: usize = 32;
 
-/// The most `namespace()` objects one evaluation may create.
-pub const MAX_NAMESPACES: usize = 64;
+/// The most `namespace()` objects one evaluation may create. Nothing is freed within a render, so this is a
+/// bound on creations; each namespace is charged to the memory budget too ([`NAMESPACE_BYTES`] and its entries).
+///
+/// Gemma 4's template creates several a message (a tool response flag, the next non-tool turn's scan, one a tool
+/// call's arguments, one a model turn's thinking stripped): a chat of 512 messages, the most a conversation holds,
+/// renders under this bound and the memory budget (`SandboxBudget::for_content`), 128 rounds of a user turn, a tool
+/// call, its response and a model turn with thinking. The 250 ms wall clock binds first, since the template scans
+/// every later turn for each turn: some 350 turns with tool calls and 470 without on the AMD host's CPU.
+pub const MAX_NAMESPACES: usize = 4_096;
+
+/// The bytes one namespace is charged beside its entries': its slot in the store, so that a namespace with no
+/// entry still costs the memory budget something.
+pub const NAMESPACE_BYTES: u64 = 64;
 
 /// The deepest a macro may call a macro. Checked before entering the body.
 pub const MAX_CALL_DEPTH: u32 = 8;
 
 /// The most arguments one call may carry.
 pub const MAX_CALL_ARGUMENTS: usize = 16;
+
+/// Why a subscript of a key a map lacks is unsupplied ([`Value::Unset`]).
+const MISSING_KEY: &str = "the map has no such key";
+
+/// The most integers one `range()` may answer. Gemma 4's template ranges over a conversation's turns.
+pub const MAX_RANGE: i64 = 1 << 16;
 
 /// A value the render environment holds.
 ///
@@ -211,6 +234,44 @@ impl Value {
                     .collect(),
             ),
         }
+    }
+
+    /// **Whether two values are equal as Jinja compares them**: by what they hold, never by whose bytes they are (a
+    /// client's `"system"` equals the template's `'system'`). Walked without recursion.
+    fn same(&self, other: &Self) -> bool {
+        let mut pairs = vec![(self, other)];
+        while let Some(pair) = pairs.pop() {
+            match pair {
+                (Self::Text(first, _), Self::Text(second, _)) => {
+                    if first != second {
+                        return false;
+                    }
+                }
+                (Self::List(first), Self::List(second)) => {
+                    if first.len() != second.len() {
+                        return false;
+                    }
+                    pairs.extend(first.iter().zip(second));
+                }
+                (Self::Map(first), Self::Map(second)) => {
+                    if first.len() != second.len() {
+                        return false;
+                    }
+                    for ((key, _, held), (other_key, _, other_held)) in first.iter().zip(second) {
+                        if key != other_key {
+                            return false;
+                        }
+                        pairs.push((held, other_held));
+                    }
+                }
+                (first, second) => {
+                    if first != second {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// A short name for the kind, for a type-mismatch refusal.
@@ -409,8 +470,9 @@ enum Filter {
     Upper,
     Lower,
     Length,
-    /// Replaces an unsupplied optional name with the argument. One of the three constructs that
-    /// may see a [`Value::Unset`], and the only one that consumes it.
+    /// Replaces an unsupplied optional name with the argument (and, under a second argument `true`,
+    /// a value that tests false). One of the three constructs that may see a [`Value::Unset`], and
+    /// the only one that consumes it.
     Default,
     String,
     ToJson,
@@ -419,6 +481,15 @@ enum Filter {
     /// tokenizer, not HTML — so `safe` marks nothing and changes nothing. It is in the set because
     /// a model file's template writes it and refusing it would refuse the template for a no-op.
     Safe,
+    /// A map's `[key, value]` pairs ordered by key, letters compared without case (Jinja's default,
+    /// `case_sensitive=false`), keys equal so stay in the map's order. Gemma 4's template walks a
+    /// tool's parameters and a call's arguments this way.
+    DictSort,
+    /// `map('filter')`: the named filter of this set applied to every item of a list. Only a filter
+    /// that takes no argument may be named; an attribute map (`map(attribute=…)`) is not here.
+    Map,
+    /// A list as itself: what `map` answers is already a list, so `| list` keeps it.
+    List,
 }
 
 impl Filter {
@@ -432,6 +503,9 @@ impl Filter {
         ("tojson", Self::ToJson),
         ("items", Self::Items),
         ("safe", Self::Safe),
+        ("dictsort", Self::DictSort),
+        ("map", Self::Map),
+        ("list", Self::List),
     ];
 
     fn parse(name: &str) -> TemplateResult<Self> {
@@ -447,7 +521,7 @@ impl Filter {
     /// How many arguments this filter takes. A call with the wrong count is a refusal.
     const fn arity(self) -> usize {
         match self {
-            Self::Default => 1,
+            Self::Default | Self::Map => 1,
             _ => 0,
         }
     }
@@ -466,6 +540,8 @@ enum Test {
     Sequence,
     True,
     False,
+    /// `true` or `false` itself, not a value that merely tests as one.
+    Boolean,
 }
 
 impl Test {
@@ -479,6 +555,7 @@ impl Test {
         ("sequence", Self::Sequence),
         ("true", Self::True),
         ("false", Self::False),
+        ("boolean", Self::Boolean),
     ];
 
     fn parse(name: &str) -> TemplateResult<Self> {
@@ -522,6 +599,7 @@ impl Test {
             }
             Self::True => matches!(value, Value::Bool(true)),
             Self::False => matches!(value, Value::Bool(false)),
+            Self::Boolean => matches!(value, Value::Bool(_)),
         }
     }
 }
@@ -534,6 +612,9 @@ enum Function {
     Namespace,
     /// Ends the rendering with the message the template wrote.
     RaiseException,
+    /// `range(stop)` and `range(start, stop)`: the integers from `start` (zero) below `stop`, at most
+    /// [`MAX_RANGE`] of them. Gemma 4's template scans the turns after one by position this way.
+    Range,
 }
 
 impl Function {
@@ -541,6 +622,7 @@ impl Function {
         match name {
             "namespace" => Some(Self::Namespace),
             "raise_exception" => Some(Self::RaiseException),
+            "range" => Some(Self::Range),
             _ => None,
         }
     }
@@ -559,6 +641,9 @@ enum Method {
     Strip,
     LeftStrip,
     RightStrip,
+    /// `map.get(key)` and `map.get(key, default)`: the key's value, or the default (`none`) where the
+    /// map has no such key, as Python's `dict.get` answers. The one way to read a key a map may lack.
+    Get,
 }
 
 impl Method {
@@ -570,6 +655,7 @@ impl Method {
             "strip" => Ok(Self::Strip),
             "lstrip" => Ok(Self::LeftStrip),
             "rstrip" => Ok(Self::RightStrip),
+            "get" => Ok(Self::Get),
             other => Err(TemplateRefusal::UnknownCallable {
                 name: other.to_owned(),
             }),
@@ -613,7 +699,7 @@ enum Node {
     Bool(bool),
     None,
     Name(String),
-    /// A parenthesised comma-separated list. Only ever read as a membership set by `in`.
+    /// A parenthesised comma-separated list, or a list literal `[a, b]`: a list of its items.
     Tuple(Vec<Node>),
     Attribute {
         base: Box<Node>,
@@ -707,6 +793,11 @@ enum Statement {
     Set {
         target: SetTarget,
         value: Expression,
+    },
+    /// `{% set name %}…{% endset %}`: the body's output, with its provenance, bound to `name`.
+    SetBlock {
+        name: String,
+        body: Vec<Statement>,
     },
     Macro(MacroDefinition),
 }
@@ -1435,7 +1526,10 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
         if parser.take_symbol("(") {
             arguments = parse_positional_arguments(parser, depth.saturating_add(1))?;
         }
-        if arguments.len() != filter.arity() {
+        // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument)
+        let takes = arguments.len() == filter.arity()
+            || (filter == Filter::Default && arguments.len() == 2);
+        if !takes {
             return Err(TemplateRefusal::FilterArity {
                 name: name.clone(),
                 given: arguments.len(),
@@ -1558,7 +1652,15 @@ fn parse_primary(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
         return Err(parser.malformed("writes an expression with no term"));
     };
     match lexeme {
-        Lexeme::Text(text) => Ok(Node::Text(text.clone())),
+        Lexeme::Text(text) => {
+            // adjacent literals are one text, as Python and Jinja join them
+            let mut joined = text.clone();
+            while let Some(Lexeme::Text(next)) = parser.peek() {
+                joined.push_str(next);
+                parser.advance();
+            }
+            Ok(Node::Text(joined))
+        }
         Lexeme::Number(number) => Ok(Node::Number(*number)),
         Lexeme::Name(name) => match name.as_str() {
             "true" | "True" => Ok(Node::Bool(true)),
@@ -1600,8 +1702,21 @@ fn parse_primary(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
                     .ok_or_else(|| parser.malformed("writes an empty parenthesis"))
             }
         }
-        Lexeme::Symbol("[") => Err(parser
-            .malformed("writes a list literal, and this subset builds no collections of its own")),
+        Lexeme::Symbol("[") => {
+            // A list literal of at most `MAX_CALL_ARGUMENTS` items, the empty one too.
+            let mut items = Vec::new();
+            while !parser.take_symbol("]") {
+                if items.len() >= MAX_CALL_ARGUMENTS {
+                    return Err(parser.malformed("writes a longer list than this subset reads"));
+                }
+                items.push(parse_conditional(parser, depth.saturating_add(1))?);
+                if !parser.take_symbol(",") {
+                    parser.expect_symbol("]", "opens a list it never closes")?;
+                    break;
+                }
+            }
+            Ok(Node::Tuple(items))
+        }
         Lexeme::Symbol(other) => Err(TemplateRefusal::MalformedSource {
             at: parser.at,
             reason: why_a_symbol_cannot_start_a_term(other),
@@ -1669,6 +1784,8 @@ enum BlockEnd {
     EndFor,
     EndIf,
     EndMacro,
+    /// A `{% set name %}` block's body.
+    EndSet,
     /// An `if` body, which may also end at `elif` or `else`.
     IfArm,
 }
@@ -1679,6 +1796,7 @@ impl BlockEnd {
             Self::EndFor => "`{% endfor %}`",
             Self::EndIf | Self::IfArm => "`{% endif %}`",
             Self::EndMacro => "`{% endmacro %}`",
+            Self::EndSet => "`{% endset %}`",
         }
     }
 
@@ -1687,6 +1805,7 @@ impl BlockEnd {
             Self::EndFor => keyword == "endfor",
             Self::EndIf => keyword == "endif",
             Self::EndMacro => keyword == "endmacro",
+            Self::EndSet => keyword == "endset",
             Self::IfArm => matches!(keyword, "endif" | "elif" | "else"),
         }
     }
@@ -1743,15 +1862,28 @@ fn parse_block(
                         statements.push(parse_if(body, token.at, tokens, cursor, depth, session)?);
                     }
                     "set" => {
-                        statements.push(parse_set(body, token.at)?);
                         *cursor = cursor.saturating_add(1);
+                        if let Some(name) = set_block_name(body, token.at)? {
+                            // `{% set name %}…{% endset %}`: the block's output bound as text
+                            let inner = parse_block(
+                                tokens,
+                                cursor,
+                                depth.saturating_add(1),
+                                Some(BlockEnd::EndSet),
+                                session,
+                            )?;
+                            expect_keyword(tokens, cursor, "endset", token.at)?;
+                            statements.push(Statement::SetBlock { name, body: inner });
+                        } else {
+                            statements.push(parse_set(body, token.at)?);
+                        }
                     }
                     "macro" => {
                         *cursor = cursor.saturating_add(1);
                         statements
                             .push(parse_macro(body, token.at, tokens, cursor, depth, session)?);
                     }
-                    "endfor" | "endif" | "elif" | "else" | "endmacro" => {
+                    "endfor" | "endif" | "elif" | "else" | "endmacro" | "endset" => {
                         return Err(TemplateRefusal::UnbalancedBlock {
                             at: token.at,
                             expected: "a block opener before it",
@@ -1910,6 +2042,15 @@ fn parse_if(
     }
 }
 
+/// The name a `{% set name %}` block binds, or `None` for a `set` that binds an expression.
+fn set_block_name(body: &str, at: usize) -> TemplateResult<Option<String>> {
+    let lexemes = lex(body, at)?;
+    Ok(match lexemes.as_slice() {
+        [Lexeme::Name(keyword), Lexeme::Name(name)] if keyword == "set" => Some(name.clone()),
+        _ => None,
+    })
+}
+
 fn parse_set(body: &str, at: usize) -> TemplateResult<Statement> {
     let lexemes = lex(body, at)?;
     let mut parser = Parser::new(&lexemes, at);
@@ -2018,6 +2159,7 @@ fn expect_keyword(
     let expected = match keyword {
         "endfor" => "`{% endfor %}`",
         "endmacro" => "`{% endmacro %}`",
+        "endset" => "`{% endset %}`",
         _ => "`{% endif %}`",
     };
     let token = tokens
@@ -2104,6 +2246,21 @@ impl Machine<'_> {
                     self.emit(&text, &provenance)?;
                 }
                 Statement::Set { target, value } => self.execute_set(target, value)?,
+                Statement::SetBlock { name, body } => {
+                    // captured as a macro's output is, then bound where a `set` binds
+                    self.capture.push((String::new(), Provenance::none()));
+                    let outcome = self.execute(body, depth.saturating_add(1));
+                    let (captured, provenance) = self.capture.pop().unwrap_or_default();
+                    outcome?;
+                    let frame = self
+                        .scopes
+                        .last_mut()
+                        .ok_or(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "binds a name with no scope to bind it in",
+                        })?;
+                    frame.push((name.clone(), Value::Text(captured, provenance)));
+                }
                 Statement::Macro(definition) => {
                     if self.macros.len() >= MAX_MACROS {
                         return Err(TemplateRefusal::MalformedSource {
@@ -2457,12 +2614,13 @@ impl Machine<'_> {
         // `and` and `or` short-circuit, which is what lets `loop.previtem and loop.previtem.role`
         // be written at all: on the first iteration the left side is unsupplied and the right side
         // is never evaluated.
+        // Each answers the operand that decided it, as Python and Jinja do (`name or 'unknown'` is a text), so a
+        // condition reads the same truth it always did.
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let first = self.eval(left, spelling)?.is_truthy();
-            return match (op, first) {
-                (BinaryOp::And, false) => Ok(Value::Bool(false)),
-                (BinaryOp::Or, true) => Ok(Value::Bool(true)),
-                _ => Ok(Value::Bool(self.eval(right, spelling)?.is_truthy())),
+            let first = self.eval(left, spelling)?;
+            return match (op, first.is_truthy()) {
+                (BinaryOp::And, false) | (BinaryOp::Or, true) => Ok(first),
+                _ => self.eval(right, spelling),
             };
         }
         let left = self.eval(left, spelling)?;
@@ -2526,8 +2684,8 @@ impl Machine<'_> {
                 self.session.release(bytes);
                 Ok(Value::Text(joined, provenance))
             }
-            BinaryOp::Equals => Ok(Value::Bool(left == right)),
-            BinaryOp::NotEquals => Ok(Value::Bool(left != right)),
+            BinaryOp::Equals => Ok(Value::Bool(left.same(right))),
+            BinaryOp::NotEquals => Ok(Value::Bool(!left.same(right))),
             BinaryOp::Less
             | BinaryOp::Greater
             | BinaryOp::LessOrEqual
@@ -2612,14 +2770,64 @@ impl Machine<'_> {
                     expected: 1,
                 })?
                 .clone();
+            let falsy_too = matches!(arguments.get(1), Some(Value::Bool(true)));
             return Ok(match value {
                 Value::Unset(_) => replacement,
+                held if falsy_too && !held.is_truthy() => replacement,
                 held => held,
             });
         }
         let value = value.used(spelling)?.clone();
         match (filter, value) {
             (Filter::Safe, held) => Ok(held),
+            (Filter::List, Value::List(items)) => Ok(Value::List(items)),
+            (Filter::DictSort, Value::Map(mut entries)) => {
+                entries.sort_by_cached_key(|(key, _, _)| key.to_lowercase());
+                let pairs = Value::List(
+                    entries
+                        .into_iter()
+                        .map(|(key, provenance, held)| {
+                            Value::List(vec![Value::Text(key, provenance), held])
+                        })
+                        .collect(),
+                );
+                self.session.hold(pairs.byte_size())?;
+                Ok(pairs)
+            }
+            (Filter::Map, Value::List(items)) => {
+                let named = match arguments.first() {
+                    Some(Value::Text(name, _)) => Filter::parse(name)?,
+                    _ => {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "the name of a filter, which is what `map` applies",
+                            found: arguments.first().map_or("nothing", Value::kind),
+                        });
+                    }
+                };
+                if named.arity() != 0 || matches!(named, Filter::Map) {
+                    return Err(TemplateRefusal::FilterArity {
+                        name: "map".to_owned(),
+                        given: 1,
+                        expected: 0,
+                    });
+                }
+                let mut mapped = Vec::with_capacity(items.len());
+                for item in items {
+                    mapped.push(self.apply_filter(named, item, &[], spelling)?);
+                }
+                Ok(Value::List(mapped))
+            }
+            (Filter::List | Filter::Map, other) => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a list, which `map` and `list` walk",
+                found: other.kind(),
+            }),
+            (Filter::DictSort, other) => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a map, which `dictsort` orders",
+                found: other.kind(),
+            }),
             (Filter::String, held) => {
                 let (text, provenance) = held.render_text(spelling)?;
                 Ok(Value::Text(text, provenance))
@@ -2726,7 +2934,7 @@ impl Machine<'_> {
                 let charged: u64 = entries
                     .iter()
                     .map(|(key, value)| (key.len() as u64).saturating_add(value.byte_size()))
-                    .fold(0_u64, |total, size| total.saturating_add(size));
+                    .fold(NAMESPACE_BYTES, |total, size| total.saturating_add(size));
                 self.session.hold(charged)?;
                 self.namespaces.push(entries);
                 Ok(Value::Namespace(self.namespaces.len().saturating_sub(1)))
@@ -2747,6 +2955,46 @@ impl Machine<'_> {
                 Err(TemplateRefusal::TemplateRaised {
                     message: value.render(spelling)?,
                 })
+            }
+            Some(Function::Range) => {
+                let mut bounds = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    if argument.name.is_some() {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "calls `range` with a named argument",
+                        });
+                    }
+                    match self.eval(&argument.value, spelling)?.used(spelling)? {
+                        Value::Number(number) => bounds.push(*number),
+                        other => {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "a number, which a `range` bound is",
+                                found: other.kind(),
+                            });
+                        }
+                    }
+                }
+                let (start, stop) = match bounds.as_slice() {
+                    [stop] => (0, *stop),
+                    [start, stop] => (*start, *stop),
+                    _ => {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "calls `range` with other than one or two bounds",
+                        });
+                    }
+                };
+                if stop.saturating_sub(start) > MAX_RANGE {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "calls `range` past the integers this subset answers",
+                    });
+                }
+                let list = Value::List((start..stop.max(start)).map(Value::Number).collect());
+                self.session.hold(list.byte_size())?;
+                Ok(list)
             }
             None => self.call_macro(name, arguments, spelling),
         }
@@ -2862,7 +3110,7 @@ fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<
             Ok(entries.iter().any(|(held, _, _)| held == key))
         }
         (Value::Text(text, _), Value::Text(part, _)) => Ok(text.contains(part.as_str())),
-        (Value::List(items), _) => Ok(items.iter().any(|item| item == needle)),
+        (Value::List(items), _) => Ok(items.iter().any(|item| item.same(needle))),
         (Value::Map(_) | Value::Text(..), other) => Err(TemplateRefusal::TypeMismatch {
             path: spelling.to_owned(),
             expected: "text on the left of `in`, which is what a map key and a substring are",
@@ -2879,13 +3127,13 @@ fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<
 /// `base[key]`, by quoted key on a map or by integer position on a list.
 fn index_value(base: &Value, key: &Value, spelling: &str) -> TemplateResult<Value> {
     match (base, key) {
-        (Value::Map(entries), Value::Text(name, _)) => entries
+        // **a key a map lacks is unsupplied, never a refusal by itself**: request data (a tool's schema) names the
+        // keys it has, and a template asks `value['description']` of each before it writes it, as Jinja's undefined
+        // answers; anything but a test, a truth test or `default` still refuses by name
+        (Value::Map(entries), Value::Text(name, _)) => Ok(entries
             .iter()
             .find(|(held, _, _)| held == name)
-            .map(|(_, _, value)| value.clone())
-            .ok_or_else(|| TemplateRefusal::UnknownVariable {
-                path: format!("{spelling} — the key `{name}`"),
-            }),
+            .map_or(Value::Unset(MISSING_KEY), |(_, _, value)| value.clone())),
         (Value::List(items), Value::Number(position)) => {
             let resolved = resolve_position(*position, items.len()).ok_or(
                 TemplateRefusal::IndexOutOfRange {
@@ -3000,6 +3248,27 @@ fn apply_method(
     arguments: &[Value],
     spelling: &str,
 ) -> TemplateResult<Value> {
+    if method == Method::Get {
+        let Value::Map(entries) = value else {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a map, which `get` reads",
+                found: value.kind(),
+            });
+        };
+        let (Some(Value::Text(key, _)), true) = (arguments.first(), arguments.len() <= 2) else {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a quoted key and at most a default",
+                found: "other arguments",
+            });
+        };
+        return Ok(entries
+            .iter()
+            .find(|(held, _, _)| held == key)
+            .map(|(_, _, held)| held.clone())
+            .unwrap_or_else(|| arguments.get(1).cloned().unwrap_or(Value::None)));
+    }
     let Value::Text(text, provenance) = value else {
         return Err(TemplateRefusal::TypeMismatch {
             path: spelling.to_owned(),
@@ -3077,6 +3346,7 @@ fn apply_method(
         Method::Strip => stripped(part, true, true),
         Method::LeftStrip => stripped(part, true, false),
         Method::RightStrip => stripped(part, false, true),
+        Method::Get => unreachable_binary(spelling)?,
     })
 }
 

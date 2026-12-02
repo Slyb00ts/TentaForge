@@ -11,7 +11,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::env;
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         emitter::kernels::paged_flash::AttentionAccumulate,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_pages: 0,
         attention_accumulate: accumulate,
     };
-    let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+    let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
     engine.set_table_row(0, &(0..max_blocks as u32).collect::<Vec<_>>())?;
     engine.set_half_prompt_attention(true)?;
     let top = |l: &[f32]| {

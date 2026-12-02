@@ -15,7 +15,7 @@ mod real {
     use std::env;
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
         loader::GgufFile,
@@ -204,7 +204,7 @@ mod real {
                 )?);
             }
         } else {
-            let mut e = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+            let mut e = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
             e.set_table_row(0, &table)?;
             for half in [false, true, false] {
                 e.set_half_prompt_attention(half)?;

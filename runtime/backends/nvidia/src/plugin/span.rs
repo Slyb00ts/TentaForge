@@ -307,7 +307,7 @@ impl NvidiaTensorGroup {
 pub(crate) enum NvidiaResidentEngine {
     Card(Box<Engine>),
     /// The dense llama engine (`amd-dense-native`): one card, no recurrence, no drafter.
-    Dense(Box<crate::dense::LlamaEngine>),
+    Dense(Box<crate::dense::DenseEngine>),
     /// The whole-input encoder (`amd-qwen3-dense`): no cache, no state, `encode` only.
     Encoder(Box<crate::encoder::NvidiaEncoderEngine>),
     /// The post-norm cross-encoder (`post-norm-encoder`, the Polish reranker): no cache, no state, `encode` only.
@@ -792,7 +792,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
                 "the dense engine runs on one card; a tensor group of it is not built".to_owned(),
             ));
         }
-        return crate::dense::LlamaEngine::from_source_kv_budget(
+        return crate::dense::DenseEngine::from_source_kv_budget(
             card,
             &sealed.shape.dense(),
             &mut weights,

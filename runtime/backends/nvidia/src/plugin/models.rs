@@ -2883,7 +2883,7 @@ mod tests {
     fn bielik_on(
         card: &Arc<crate::driver::Card>,
         limits: EngineLimits,
-    ) -> Option<ServedCell<crate::dense::LlamaEngine>> {
+    ) -> Option<ServedCell<crate::dense::DenseEngine>> {
         let mut file = crate::loader::GgufFile::open(bielik_file()).ok()?;
         let dense = crate::dense::DenseShape::of(&file).expect("a llama shape");
         let shape = crate::engine::EngineShape {
@@ -2903,7 +2903,7 @@ mod tests {
             vocabulary: dense.vocabulary,
             feed_forward: dense.feed_forward,
         };
-        let engine = crate::dense::LlamaEngine::from_gguf(card, &mut file, limits, None)
+        let engine = crate::dense::DenseEngine::from_gguf(card, &mut file, limits, None)
             .expect("the dense engine");
         Some(ServedCell::new(
             ServedModel::new(engine, &shape, &limits).expect("served"),

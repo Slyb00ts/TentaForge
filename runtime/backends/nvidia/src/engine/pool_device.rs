@@ -369,7 +369,7 @@ pub(crate) struct NvidiaPoolDevice<'a, E: PoolEngine + ?Sized = Engine> {
 }
 
 /// **What the pool device reads its engine through** (ADR-0069: one device for every NVIDIA engine whose pool is backed in
-/// growable extents, the hybrid [`Engine`] and the dense `LlamaEngine`): the pools' growable buffers (every attention
+/// growable extents, the hybrid [`Engine`] and the dense `DenseEngine`): the pools' growable buffers (every attention
 /// layer's keys, then its values, the arenas' order), the true bytes of one block of one pool, the card's blocks and the
 /// mapped frontier, whether the pool is growable at all, the card, the compute stream, a table row's blocks and its write
 /// (the manager maps the extents a row names itself), the attention pools and whether a scratch block follows the card's
@@ -1993,7 +1993,7 @@ mod tests {
     }
 
     /// A dense engine's resolver: `layers` attention layers' pools of `card` blocks of `bytes`, no store, every block
-    /// mapped (`resolve_of` over a `LlamaEngine`, whose pools need a card).
+    /// mapped (`resolve_of` over a `DenseEngine`, whose pools need a card).
     fn dense_resolve(layers: usize, card: u32, bytes: u64) -> NvidiaResolve {
         NvidiaResolve {
             pools: (0..2 * layers as u64)
@@ -2123,7 +2123,7 @@ mod tests {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let mut engine = crate::dense::LlamaEngine::from_source_kv_budget(
+        let mut engine = crate::dense::DenseEngine::from_source_kv_budget(
             &card,
             &shape,
             &mut crate::engine::GgufSource(&mut file),

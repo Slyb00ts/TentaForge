@@ -1,10 +1,10 @@
 // =============================================================================
 // File: dense_step.rs
 // Description: The serving step logic's engine calls (`plugin::serving::StepEngine`) on the dense llama engine
-//              (`dense::LlamaEngine`): table rows, steps, logits and the key/value block images go to the engine;
+//              (`dense::DenseEngine`): table rows, steps, logits and the key/value block images go to the engine;
 //              it holds no recurrent state and no drafter, so a seat's reset is a bounds check, its snapshot page
 //              is empty, a verify pass is a decode step over the proposed rows, and drafting is refused by name.
-// Example: let served = ServedModel::new(llama_engine, &shape, &limits)?;
+// Example: let served = ServedModel::new(dense_engine, &shape, &limits)?;
 // =============================================================================
 
 //! **What a dense seat is.** Everything the engine keeps of a seat is its block-table row and the key/value blocks
@@ -13,7 +13,7 @@
 //! The key/value image is the one `Engine::export_blocks` writes, every layer's keys of the blocks then its values,
 //! so a dense prefix crosses the host's tiers as a hybrid model's attention layers do.
 
-use crate::dense::LlamaEngine;
+use crate::dense::DenseEngine;
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::StepEngine;
 use tenta_execution_artifact::DFlashShape;
@@ -23,7 +23,7 @@ fn dense_refuses(what: &str) -> EngineError {
     EngineError(format!("{what} is not built for the dense engine"))
 }
 
-impl StepEngine for LlamaEngine {
+impl StepEngine for DenseEngine {
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
         Self::set_table_row(self, slot, row)
     }
@@ -196,7 +196,7 @@ impl StepEngine for LlamaEngine {
         ))
     }
 
-    /// A streamed host store's spills, or the store that is the disk tier's ([`LlamaEngine::store_is_the_tier`]).
+    /// A streamed host store's spills, or the store that is the disk tier's ([`DenseEngine::store_is_the_tier`]).
     fn spills_on_its_device(&self) -> bool {
         self.kv_stream().streams() || Self::store_is_the_tier(self)
     }
@@ -347,9 +347,9 @@ mod tests {
     #[test]
     fn the_dense_engine_is_a_step_engine() {
         const fn holds<E: StepEngine + ?Sized>() {}
-        holds::<LlamaEngine>();
+        holds::<DenseEngine>();
         holds::<dyn StepEngine>();
-        let _coerce: fn(&mut LlamaEngine) -> &mut dyn StepEngine = |engine| engine;
+        let _coerce: fn(&mut DenseEngine) -> &mut dyn StepEngine = |engine| engine;
     }
 
     /// The words the dense engine has no part for are refused by name.
@@ -436,14 +436,14 @@ mod tests {
         // a first build, so the kernels' modules and the driver's own pools are in the reading already, and so the
         // reading is known to move with a build on this card (it answers zero where NVML answers nothing)
         let first_before = card.audit_before();
-        let first = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+        let first = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
         let reading_moves = first_before.is_some_and(|before| card.audit_fall(before) > 0);
         drop(first);
         let mut file = GgufFile::open(bielik_file()).unwrap();
         let before = card.audit_before();
         let refused = {
             let _refuse = crate::engine::held::RefuseSmallMap::after(8);
-            LlamaEngine::from_gguf(&card, &mut file, limits, None)
+            DenseEngine::from_gguf(&card, &mut file, limits, None)
         };
         let Err(error) = refused else {
             panic!("the build went through: the switch refused no small buffer");
@@ -477,7 +477,7 @@ mod tests {
             _ => eprintln!("a discrete card's fall, not asserted"),
         }
         let mut file = GgufFile::open(bielik_file()).unwrap();
-        let engine = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+        let engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
         assert!(engine.held_on_card_bytes().0 > 0);
     }
 
@@ -511,7 +511,7 @@ mod tests {
         let run = |skipped: bool| {
             crate::driver::ffi::SKIP_CAPTURES.with(|skip| skip.set(skipped));
             let mut file = GgufFile::open(bielik_file()).unwrap();
-            let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+            let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
             let table: Vec<u32> = (0..max_blocks as u32).collect();
             engine.set_table_row(0, &table).unwrap();
             let (tokens, logits) = through_the_trait(&mut engine, 0, &prompt, steps);
@@ -567,7 +567,7 @@ mod tests {
         // decodes the request, skipping every capture from the decode step `skip_from` on
         let run = |skip_from: Option<usize>| {
             let mut file = GgufFile::open(bielik_file()).unwrap();
-            let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+            let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
             let table: Vec<u32> = (0..max_blocks as u32).collect();
             engine.set_table_row(0, &table).unwrap();
             let rows: Vec<StepRow> = (0..prompt.len())
@@ -652,7 +652,7 @@ mod tests {
         };
         // what the build takes of the card, by the audit's reading, and what the card's ledger backs before it
         let (taken_before, backed_before) = (card.audit_before(), card.ledger().backed());
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
         // **the engine's weights and step buffers are accounts of the card's ledger** (ADR-0069 step 2a), and its key
         // and value pools, cut whole for the seats here, are on neither: the ledger backs what the build counted (a
         // figure charged from the same count, so it shows the accounts were opened), and on a card that shares the
@@ -821,7 +821,7 @@ mod tests {
     }
 
     /// Writes `tokens` on `slot` from position zero, in prompt chunks of at most `chunk` rows.
-    fn prefill(engine: &mut LlamaEngine, slot: u32, tokens: &[u32], chunk: usize) {
+    fn prefill(engine: &mut DenseEngine, slot: u32, tokens: &[u32], chunk: usize) {
         for (c, part) in tokens.chunks(chunk).enumerate() {
             let rows: Vec<StepRow> = part
                 .iter()
@@ -838,7 +838,7 @@ mod tests {
 
     /// The logits of `tokens` stepped one row at a time on `slot` from `first`.
     fn sequential(
-        engine: &mut LlamaEngine,
+        engine: &mut DenseEngine,
         slot: u32,
         first: u32,
         tokens: &[u32],
@@ -897,7 +897,7 @@ mod tests {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
         let vocabulary = engine.shape().vocabulary;
         for slot in 0..seats {
             let row: Vec<u32> = (0..max_blocks)
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     /// The logits a step answers, as bits: each seat's last row of a prompt pass, every row of a decode or verify pass.
-    fn dense_step_logits(engine: &LlamaEngine, step: &DenseScriptStep) -> Vec<Vec<u32>> {
+    fn dense_step_logits(engine: &DenseEngine, step: &DenseScriptStep) -> Vec<Vec<u32>> {
         (0..step.rows.len() / step.per_seat)
             .map(|seat| {
                 engine
@@ -1088,7 +1088,7 @@ mod tests {
 
     /// Takes a script step on `engine`: a pass of rows, or a verify pass of each seat's run and its commit.
     fn take_dense_step(
-        engine: &mut LlamaEngine,
+        engine: &mut DenseEngine,
         step: &DenseScriptStep,
     ) -> Result<(), EngineError> {
         if step.kept.is_none() {
@@ -1115,9 +1115,9 @@ mod tests {
         limits: EngineLimits,
         tables: &[Vec<u32>],
         (kv_e4m3, stream): (bool, Option<(usize, u32)>),
-    ) -> LlamaEngine {
+    ) -> DenseEngine {
         let mut file = GgufFile::open(bielik_file()).expect("the model");
-        let mut engine = LlamaEngine::from_gguf(card, &mut file, limits, None).expect("engine");
+        let mut engine = DenseEngine::from_gguf(card, &mut file, limits, None).expect("engine");
         if kv_e4m3 {
             engine.set_kv_e4m3().expect("the E4M3 pool");
         }
@@ -1136,7 +1136,7 @@ mod tests {
     /// of the engine): its card's pool is the resident blocks, not the total its tables name; its spills are jobs of the
     /// card's copy queue; and every store slot the script wrote resolves, through the device's resolver, to the bytes the
     /// store holds there, for every layer's keys and values.
-    fn dense_pool_device_names_its_store(engine: &LlamaEngine, (pool, ring_slots): (&str, u32)) {
+    fn dense_pool_device_names_its_store(engine: &DenseEngine, (pool, ring_slots): (&str, u32)) {
         use crate::engine::pool_device::{Located, PoolEngine, pool_caps, resolve_of};
         let label = format!("{pool}, ring {ring_slots}");
         assert_eq!(

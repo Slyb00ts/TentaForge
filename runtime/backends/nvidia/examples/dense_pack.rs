@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_pack.rs
-// Description: Diagnostic: the dense llama engine (`dense::LlamaEngine`) on Bielik prefilling one prompt a seat
+// Description: Diagnostic: the dense llama engine (`dense::DenseEngine`) on Bielik prefilling one prompt a seat
 //              in chunks of `width` tokens, `seats` seats' chunks packed into each pass (`seats x width` rows of
 //              `width` a seat), against the same prompts one chunk a pass. Prints the median time of a pass and
 //              the prompt tokens a second for each plan, and checks every seat's last logits are the same bits
@@ -13,7 +13,7 @@ mod real {
     use std::{env, io, time::Instant};
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -31,7 +31,7 @@ mod real {
     /// Prefills `prompts[i]` on seat `i` in chunks of `width`, `pack` seats' chunks a pass; answers the time of
     /// every pass in milliseconds and each seat's last logits.
     fn prefill(
-        engine: &mut LlamaEngine,
+        engine: &mut DenseEngine,
         prompts: &[Vec<u32>],
         width: usize,
         pack: usize,
@@ -118,7 +118,7 @@ mod real {
         let mut file = GgufFile::open(&args[1])?;
         let driver = Driver::load()?;
         let card = driver.open(0)?;
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
         for slot in 0..seats {
             let row: Vec<u32> = (0..max_blocks)
                 .map(|b| (slot * max_blocks + b) as u32)

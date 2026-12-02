@@ -1218,6 +1218,18 @@ impl FrozenModelProfile {
         }
     }
 
+    /// **The end-of-sequence token the profile expects its file to declare**, with its spelling; admission
+    /// refuses a file whose `tokenizer.ggml.eos_token_id` or vocabulary says otherwise. `None` for a profile
+    /// that takes the file's declaration as it stands. Gemma 4's release's `generation_config.json` ends on
+    /// `1` (`<eos>`) besides its turn stops.
+    #[must_use]
+    pub const fn expected_end_of_sequence(self) -> Option<(u32, &'static str)> {
+        match self {
+            Self::Gemma4E2bQatQ4_0 => Some((1, "<eos>")),
+            _ => None,
+        }
+    }
+
     /// **Whether this is a Gemma 4 text identity** (ADR-0016 amendment of 2026-12-02): admitted by its exact
     /// identity and its tokenizer; a load is refused by name at the resident profile until the Gemma 4 text
     /// engine lands.
@@ -2452,10 +2464,16 @@ mod tests {
             gemma.turn_stop_tokens(),
             &[(106, "<turn|>"), (50, "<|tool_response>")]
         );
+        assert_eq!(gemma.expected_end_of_sequence(), Some((1, "<eos>")));
         for profile in FrozenModelProfile::ALL {
             assert_eq!(profile.is_gemma4_text(), profile == gemma, "{profile:?}");
             assert_eq!(
                 profile.turn_stop_tokens().is_empty(),
+                profile != gemma,
+                "{profile:?}"
+            );
+            assert_eq!(
+                profile.expected_end_of_sequence().is_none(),
                 profile != gemma,
                 "{profile:?}"
             );

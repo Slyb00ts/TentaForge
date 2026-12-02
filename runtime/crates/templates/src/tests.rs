@@ -9,6 +9,7 @@ use crate::chat::{
     ChatMessage, ChatRole, Conversation, MessageSegment, Modality, ModalityInput, RoleSet,
 };
 use crate::error::TemplateRefusal;
+use crate::jinja::MAX_NAMESPACES;
 use crate::policy::{BosEosPolicy, GenerationPrompt};
 use crate::template::{
     ConversationTemplate, PromptOrigin, RenderOptions, RenderedPrompt, TemplateFormat,
@@ -1447,6 +1448,227 @@ fn every_construct_qwens_template_needs_is_evaluated() {
     }
 }
 
+/// **Every construct Gemma 4 E2B's declared template needs** (18,569 bytes, the subset's growth of 2026-12-02), each
+/// fragment shaped from the file and what this build renders for it; the whole file's render is held to llama.cpp's
+/// in `tenta-serving` (`declared_templates_render_byte_for_byte_as_llama_cpp_renders_them`).
+///
+/// **Mutation, `jinja.rs`: make `or` answer a boolean again.** The `or` row prints `true`. **Mutation: drop the
+/// `{% set name %}` block's capture push.** The block's text reaches the prompt and the row shifts.
+#[test]
+fn every_construct_gemma4s_template_needs_is_evaluated() {
+    const NEEDED: &[(&str, &str)] = &[
+        (
+            "{%- if messages[0]['role'] in ['system', 'developer'] %}yes{%- endif %}",
+            "yes",
+        ),
+        ("{%- for x in [] %}x{%- endfor %}{{ [1, 2] | length }}", "2"),
+        ("{{- 'a ' 'b' }}", "a b"),
+        (
+            "{%- set captured -%}{{ 'x' }}{%- if true %}y{%- endif %}{%- endset -%}[{{ captured }}]",
+            "[xy]",
+        ),
+        (
+            "{%- set m = messages[0] -%}{%- for k, v in m | dictsort -%}{{ k }};{%- endfor -%}",
+            "content;reasoning_content;role;tool_calls;",
+        ),
+        ("{{- ['a', 'b'] | map('upper') | list | length }}", "2"),
+        (
+            "{{- '' | default('unknown', true) }}|{{ 'x' | default('y', true) }}",
+            "unknown|x",
+        ),
+        (
+            "{%- if true is boolean and 1 is not boolean %}b{%- endif %}",
+            "b",
+        ),
+        (
+            "{%- for i in range(1, 3) %}{{ i }}{%- endfor %}{{ range(2) | length }}",
+            "122",
+        ),
+        (
+            "{{- messages[0].get('role') }}|{{ messages[0].get('reasoning') is none }}|{{ messages[0].get('x', 'd') }}",
+            "system|true|d",
+        ),
+        (
+            "{%- if messages[0]['nothing'] %}x{%- else %}absent{%- endif %}",
+            "absent",
+        ),
+        ("{{- messages[0].get('name') or 'unknown' }}", "unknown"),
+        (
+            "{%- if messages[0]['role'] == 'system' %}eq{%- endif %}",
+            "eq",
+        ),
+    ];
+
+    for (fragment, expected) in NEEDED {
+        let template = jinja_template(fragment, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        let rendered = render(
+            &template,
+            &coverage,
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .unwrap_or_else(|refusal| panic!("{fragment} was refused: {refusal}"));
+        assert_eq!(rendered.text, *expected, "for {fragment}");
+    }
+}
+
+/// A Gemma-4-shaped template: every namespace pattern the file's template has, a namespace a message (a tool
+/// response flag, the next non-tool turn's scan), one a tool call's arguments, and one a macro call that strips a
+/// model turn's thinking.
+const NAMESPACE_A_MESSAGE: &str = "\
+{%- macro strip_thinking(text) -%}{%- set ns = namespace(result='') -%}\
+{%- for part in text.split('<channel|>') -%}{%- if '<|channel>' in part -%}\
+{%- set ns.result = ns.result + part.split('<|channel>')[0] -%}\
+{%- else -%}{%- set ns.result = ns.result + part -%}{%- endif -%}{%- endfor -%}\
+{{ ns.result | trim }}{%- endmacro -%}\
+{%- set ns = namespace(prev=none) -%}\
+{%- for message in messages -%}\
+{%- set ns_tr_out = namespace(flag=false) -%}\
+{%- if message['tool_calls'] -%}{%- for call in message['tool_calls'] -%}\
+{%- set ns_args = namespace(first=true) -%}call:{{ call['function']['name'] }}(\
+{%- for key, value in call['function']['arguments'] | dictsort -%}\
+{%- if not ns_args.first %},{% endif %}{{ key }}={{ value }}{%- set ns_args.first = false -%}\
+{%- endfor -%}){%- set ns_tr_out.flag = true -%}{%- endfor -%}{%- endif -%}\
+{%- set next_nt = namespace(role=none, found=false) -%}\
+{%- for j in range(loop.index0 + 1, messages | length) -%}\
+{%- if not next_nt.found and messages[j]['role'] != 'tool' -%}\
+{%- set next_nt.role = messages[j]['role'] -%}{%- set next_nt.found = true -%}{%- endif -%}{%- endfor -%}\
+{{ message['role'] }}>{{ next_nt.role or 'end' }}:{{ strip_thinking(message['content']) }}\
+{%- if ns_tr_out.flag %}<|tool_response>{% endif %}|{%- set ns.prev = message['role'] -%}\
+{%- endfor -%}";
+
+/// A 60-turn chat of 15 rounds: a user turn, a model turn that calls a tool, the tool's answer and a model turn
+/// whose content carries its thinking.
+fn sixty_turns() -> Conversation {
+    use crate::chat::{TemplateData, ToolCall};
+    let mut messages = Vec::new();
+    for round in 0..15 {
+        messages.push(
+            ChatMessage::user(vec![MessageSegment::text(&format!("Weather {round}?"))])
+                .expect("a user turn"),
+        );
+        messages.push(
+            ChatMessage::assistant(vec![MessageSegment::text("")])
+                .expect("a model turn")
+                .with_tool_calls(vec![ToolCall {
+                    id: format!("c{round}"),
+                    name: "get_weather".to_owned(),
+                    arguments: TemplateData::Map(vec![
+                        ("city".to_owned(), TemplateData::Text("Poznan".to_owned())),
+                        ("day".to_owned(), TemplateData::Text(round.to_string())),
+                    ]),
+                }])
+                .expect("a call"),
+        );
+        messages.push(
+            ChatMessage::tool("get_weather", vec![MessageSegment::text("12 C")])
+                .expect("a tool turn"),
+        );
+        messages.push(
+            ChatMessage::assistant(vec![MessageSegment::text(
+                "<|channel>thought\nIt is cold.<channel|>Twelve degrees.",
+            )])
+            .expect("a model turn"),
+        );
+    }
+    Conversation::new(messages).expect("a 60-turn conversation")
+}
+
+/// **The namespace bound and the memory budget hold a long chat and refuse what passes them** (the review of
+/// 2026-12-02: nothing is freed within a render, so the bound is on creations, at [`MAX_NAMESPACES`]). A 60-turn
+/// chat of a Gemma-shaped template (a namespace a message, one a tool call, one a model turn's thinking stripped)
+/// renders; a template creating one namespace past the bound is refused by name; a list of namespaces walked by a
+/// loop reads each its own; and nested ranges that would hold past the memory budget are refused by it.
+///
+/// **Mutation, `jinja.rs`: compare the bound with `>` for `>=`.** The 4,097th namespace is created and the
+/// refusal row fails. **Mutation: drop the `range` list's `hold`.** The nested ranges render.
+#[test]
+fn namespaces_are_bounded_and_a_long_chat_fits() {
+    let render_plain = |source: &str, conversation: &Conversation| {
+        let template = jinja_template(source, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        render(
+            &template,
+            &coverage,
+            conversation,
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+    };
+    let rendered = render_plain(NAMESPACE_A_MESSAGE, &sixty_turns())
+        .unwrap_or_else(|refusal| panic!("a 60-turn chat was refused: {refusal}"));
+    assert_eq!(
+        rendered.text.matches('|').count(),
+        60 + 15,
+        "{}",
+        rendered.text
+    );
+    assert_eq!(
+        rendered
+            .text
+            .matches("call:get_weather(city=Poznan,day=")
+            .count(),
+        15
+    );
+    assert_eq!(
+        rendered
+            .text
+            .matches("assistant>user:Twelve degrees.|")
+            .count(),
+        14
+    );
+    assert!(
+        rendered.text.ends_with("assistant>end:Twelve degrees.|"),
+        "{}",
+        rendered.text
+    );
+    assert!(!rendered.text.contains("It is cold"));
+
+    let creating = |count: usize| {
+        format!(
+            "{{%- for i in range({count}) -%}}{{%- set ns = namespace(a=i) -%}}{{%- endfor -%}}done"
+        )
+    };
+    assert_eq!(
+        render_plain(&creating(MAX_NAMESPACES), &two_turns())
+            .expect("the bound's namespaces")
+            .text,
+        "done"
+    );
+    let refusal = render_plain(&creating(MAX_NAMESPACES + 1), &two_turns())
+        .expect_err("one namespace past the bound");
+    assert!(
+        refusal
+            .to_string()
+            .contains("creates more namespaces than this subset holds"),
+        "{refusal}"
+    );
+
+    let walked = render_plain(
+        "{%- for ns in [namespace(a=1), namespace(a=2)] -%}{{ ns.a }}{%- endfor -%}",
+        &two_turns(),
+    )
+    .expect("a list of namespaces walked");
+    assert_eq!(walked.text, "12");
+
+    // a range of 65,536 numbers in each of 256 iterations: some 134 MB if each were not charged, past the 8 MiB
+    // budget at the 17th
+    let refusal = render_plain(
+        "{%- for i in range(256) -%}{%- if range(65536) | length -%}{%- endif -%}{%- endfor -%}",
+        &two_turns(),
+    )
+    .expect_err("nested ranges past the memory budget");
+    assert!(
+        matches!(
+            processor_refusal(&refusal),
+            ProcessorRefusal::SandboxMemoryExhausted { .. }
+        ),
+        "{refusal}"
+    );
+}
+
 /// What is still outside the subset after it grew, each refused and each refusal naming the
 /// construct rather than the symptom.
 ///
@@ -1481,10 +1703,6 @@ fn constructs_outside_the_grown_subset_are_still_refused_by_name() {
         ("{{ 6 * 7 }}", "this subset has no multiplication"),
         ("{{ 6 / 7 }}", "this subset has no division"),
         ("{{ 7 % 2 }}", "this subset has no modulo"),
-        (
-            "{{ ['a', 'b'] }}",
-            "writes a list literal, and this subset builds no collections of its own",
-        ),
         ("{{ 6 == 6 == 6 }}", "chains a comparison"),
         (
             "{{ messages | reverse }}",
@@ -1495,8 +1713,8 @@ fn constructs_outside_the_grown_subset_are_still_refused_by_name() {
             "asks `is divisibleby`, which is not a test this build has",
         ),
         (
-            "{{ range(3) }}",
-            "calls `range`, which is neither a function",
+            "{{ joiner(3) }}",
+            "calls `joiner`, which is neither a function",
         ),
         (
             "{{ 'a'.upper() }}",

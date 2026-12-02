@@ -15331,7 +15331,7 @@ mod tests {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let engine = crate::dense::LlamaEngine::from_source_kv_budget(
+        let engine = crate::dense::DenseEngine::from_source_kv_budget(
             card,
             &dense,
             &mut crate::engine::GgufSource(&mut file),
@@ -17292,7 +17292,7 @@ mod tests {
                 vocabulary: shape_of.vocabulary,
                 feed_forward: shape_of.feed_forward,
             };
-            let engine = crate::dense::LlamaEngine::from_gguf(&card, &mut file, limits, None)
+            let engine = crate::dense::DenseEngine::from_gguf(&card, &mut file, limits, None)
                 .expect("the dense engine");
             let mut served = ServedModel::new(engine, &shape, &limits).expect("served");
             lifecycle(&mut served, "Bielik 7B", false);
@@ -17345,7 +17345,7 @@ mod tests {
                 state_pages: 0,
                 attention_accumulate: None,
             };
-            let engine = crate::dense::LlamaEngine::from_gguf(&card, &mut file, limits, None)
+            let engine = crate::dense::DenseEngine::from_gguf(&card, &mut file, limits, None)
                 .expect("the dense engine");
             ServedModel::new(engine, &shape, &limits).expect("served")
         };
@@ -17544,7 +17544,7 @@ mod tests {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let engine = crate::dense::LlamaEngine::from_gguf(&card, &mut file, limits, None)
+        let engine = crate::dense::DenseEngine::from_gguf(&card, &mut file, limits, None)
             .expect("the dense engine");
         let mut served = ServedModel::new(engine, &shape, &limits).expect("served");
         overlap_measurement(&mut served, seats, "dense Bielik 7B");

@@ -562,7 +562,7 @@ impl OneDepthReads {
 }
 
 /// **An engine that opens its pool's store as the one-depth tier** (the hybrid [`Engine`] and the dense
-/// `crate::dense::LlamaEngine`): what the one body below reads of it, so both engines open the tier, answer its words and
+/// `crate::dense::DenseEngine`): what the one body below reads of it, so both engines open the tier, answer its words and
 /// price its sets by the same functions, each engine's methods one-line callers of them.
 pub(crate) trait OneDepthEngine {
     /// The engine's card.

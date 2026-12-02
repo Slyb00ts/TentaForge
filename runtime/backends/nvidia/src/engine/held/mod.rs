@@ -193,7 +193,7 @@ pub fn weights_on_card_bytes(
     Some(held_bytes(sizes, integrated))
 }
 
-/// **The bytes the dense decoder's weights take on its card** (`dense::LlamaEngine::from_source`), as its build uploads them
+/// **The bytes the dense decoder's weights take on its card** (`dense::DenseEngine::from_source`), as its build uploads them
 /// ([`held_bytes`]): a layer's `q`, `k` and `v` joined into one matrix a run of one encoding, its gate and up the same
 /// (`dense::joined`), its output and down matrices and its two `f32` norms; then the embedding's rows, the head's and the
 /// output norm. A K-quant matrix (`Q4_K`, `Q6_K`, the ggml rows the profile records) is its rows' blocks. `None` for a model with no layer, a layer
@@ -613,7 +613,7 @@ mod tests {
         );
     }
 
-    /// **The dense decoder's weights are priced as its build joins and uploads them** (`dense::LlamaEngine`): Bielik 7B
+    /// **The dense decoder's weights are priced as its build joins and uploads them** (`dense::DenseEngine`): Bielik 7B
     /// `Q4_K_M`'s 40 layers (gate and up joined, the output matrix, two norms; where `v` and down are `Q6_K`, the file's
     /// 20 layers of more bits, `q` and `k` are joined and `v` is alone, elsewhere `q`, `k` and `v` are one matrix), its
     /// `Q4_K` embedding, `Q6_K` head and output norm, at **4,502,978,560 bytes on the GB10, its

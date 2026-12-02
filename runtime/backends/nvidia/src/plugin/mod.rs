@@ -100,7 +100,7 @@ pub fn hybrid_card_profile(profile: &str) -> bool {
     model_load::PROFILE_NAMES[..4].contains(&profile)
 }
 
-/// **Whether a model of resident profile `profile` runs on the dense decoder** (`dense::LlamaEngine`).
+/// **Whether a model of resident profile `profile` runs on the dense decoder** (`dense::DenseEngine`).
 #[must_use]
 pub(crate) fn dense_card_profile(profile: &str) -> bool {
     profile == model_load::NVIDIA_DENSE_PROFILE_NAME

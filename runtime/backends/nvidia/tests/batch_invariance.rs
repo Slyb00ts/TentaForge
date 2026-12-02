@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
-use tenta_backend_nvidia::dense::{DenseShape, LlamaEngine};
+use tenta_backend_nvidia::dense::{DenseEngine, DenseShape};
 use tenta_backend_nvidia::driver::{Card, Driver};
 use tenta_backend_nvidia::emitter::kernels::paged_flash_decode::paged_flash_decode_effective_split;
 use tenta_backend_nvidia::emitter::kernels::recurrence::StateFormat;
@@ -124,7 +124,7 @@ trait RowInvarianceSubject {
     }
 }
 
-impl RowInvarianceSubject for LlamaEngine {
+impl RowInvarianceSubject for DenseEngine {
     fn set_table(&mut self, slot: usize, row: &[u32]) {
         self.set_table_row(slot, row).unwrap();
     }
@@ -527,11 +527,11 @@ fn prompt_cuts_agree(
     }
 }
 
-fn dense(e4m3: bool) -> (LlamaEngine, u64) {
+fn dense(e4m3: bool) -> (DenseEngine, u64) {
     let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
     let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let mut engine =
-        LlamaEngine::from_gguf(&open_card(), &mut file, limits(), Some(LAYERS)).unwrap();
+        DenseEngine::from_gguf(&open_card(), &mut file, limits(), Some(LAYERS)).unwrap();
     if e4m3 {
         engine.set_kv_e4m3().unwrap();
     }
@@ -665,10 +665,10 @@ impl WeightSource for SyntheticDense {
 }
 
 /// [`synthetic_dense`] over a served window of `positions` and `seats` seats.
-fn synthetic_dense_window(head_dim: u32, positions: usize, seats: usize) -> LlamaEngine {
+fn synthetic_dense_window(head_dim: u32, positions: usize, seats: usize) -> DenseEngine {
     let mut source = SyntheticDense::new(head_dim);
     let shape = source.shape;
-    LlamaEngine::from_source_kv(
+    DenseEngine::from_source_kv(
         &open_card(),
         &shape,
         &mut source,
@@ -679,11 +679,11 @@ fn synthetic_dense_window(head_dim: u32, positions: usize, seats: usize) -> Llam
     .unwrap_or_else(|e| panic!("width {head_dim}: {e}"))
 }
 
-fn synthetic_dense(head_dim: u32, e4m3: bool) -> (LlamaEngine, u64) {
+fn synthetic_dense(head_dim: u32, e4m3: bool) -> (DenseEngine, u64) {
     let mut source = SyntheticDense::new(head_dim);
     let shape = source.shape;
     let engine =
-        LlamaEngine::from_source_kv(&open_card(), &shape, &mut source, limits(), None, e4m3)
+        DenseEngine::from_source_kv(&open_card(), &shape, &mut source, limits(), None, e4m3)
             .unwrap_or_else(|e| panic!("width {head_dim}: {e}"));
     (engine, u64::from(shape.vocabulary))
 }
@@ -806,7 +806,7 @@ fn synthetic_dense_rows_of_many_seats_do_not_depend_on_their_batch() {
         let shape = source.shape;
         let wide = limits_of(seats, WIDE_POSITIONS, PROMPT_LEN);
         let mut engine =
-            LlamaEngine::from_source_kv(&open_card(), &shape, &mut source, wide, None, false)
+            DenseEngine::from_source_kv(&open_card(), &shape, &mut source, wide, None, false)
                 .unwrap();
         many_seats_match_solo(
             &mut engine,

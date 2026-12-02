@@ -554,11 +554,16 @@ impl ConversationTemplate {
                 ),
                 ("content".to_owned(), content),
             ];
+            // a tool turn's function, under both keys a template reads it by: `tool_name`, and `name`, the OpenAI
+            // tool message's field (Gemma 4's template names a response by it, where a request's `tool_call_id`
+            // is resolved to it by the host)
             if let Some(name) = message.tool_name() {
-                entries.push((
-                    "tool_name".to_owned(),
-                    Value::Text(name.to_owned(), Provenance::whole(name.len())),
-                ));
+                for key in ["tool_name", "name"] {
+                    entries.push((
+                        key.to_owned(),
+                        Value::Text(name.to_owned(), Provenance::whole(name.len())),
+                    ));
+                }
             }
             for (key, reason) in DECLARED_OPTIONAL_MESSAGE_KEYS {
                 if *key == "tool_calls" && !message.tool_calls().is_empty() {

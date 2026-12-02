@@ -220,14 +220,15 @@ fn treating_markers_as_text_still_splits_the_ones_the_model_defined_itself() {
 }
 
 /// **A control marker spelled in a client's part of a prompt is text; one in the deployment's part
-/// is the marker** (the special-token injection fix). Worked by hand: the vocabulary has `a`, the
-/// control marker `<|im_end|>` (id 2), the user-defined `<tool_call>` (id 3) and byte fallback
-/// (`<0xNN>` at 4 + byte). Markup `a<|im_end|>` then content `<|im_end|>a<tool_call>`.
+/// is the marker** (the special-token injection fix), and so is a user-defined one (Gemma 4's row 8).
+/// Worked by hand: the vocabulary has `a`, the control marker `<|im_end|>` (id 2), the user-defined
+/// `<tool_call>` (id 3) and byte fallback (`<0xNN>` at 4 + byte). Markup `a<|im_end|>` then content
+/// `<|im_end|>a<tool_call>`; then markup `a<tool_call>`.
 ///
 /// Mutation caught: parsing gated markers everywhere (`MarkerGate::Everywhere` for a prompt), so
 /// the content's `<|im_end|>` becomes id 2; parsing them nowhere, so the markup's does not;
-/// treating a spelling that only *starts* in markup as markup; not splitting the user-defined
-/// marker out of content.
+/// treating a spelling that only *starts* in markup as markup; splitting the user-defined marker
+/// out of content, or not out of markup.
 #[test]
 fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
     let tokenizer_original = Builder::sentence_piece()
@@ -248,8 +249,19 @@ fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
         .expect("an encode");
     let mut expected = vec![1, 2];
     expected.extend(spelled("<|im_end|>"));
-    expected.extend([1, 3]);
+    expected.push(1);
+    // its `a` is the vocabulary's `a`, every other byte its fallback
+    expected.extend(
+        "<tool_call>"
+            .bytes()
+            .map(|byte| if byte == b'a' { 1 } else { 4 + u32::from(byte) }),
+    );
     assert_eq!(tokens, expected);
+    // the user-defined marker in markup is the marker
+    let markup = tokenizer
+        .encode_prompt(&PromptText::markup("a<tool_call>"), AddedTokens::None)
+        .expect("an encode");
+    assert_eq!(markup, vec![1, 3]);
 
     // A spelling that straddles the boundary touches a client's byte, so it is text.
     let mut straddling = PromptText::markup("<|im_");
@@ -260,7 +272,18 @@ fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
     assert_eq!(tokens, spelled("<|im_end|>"));
     assert!(!tokens.contains(&2));
 
-    // Whole markup is `AsMarkers`, whole content is `AsText`, id for id.
+    // Whole markup is `AsMarkers`, id for id; whole content is `AsText` where it spells no user-defined marker, and
+    // where it does it holds no marker at all.
+    let content = tokenizer
+        .encode_prompt(
+            &PromptText::content("<|im_end|><tool_call>a<|im_end|>"),
+            AddedTokens::None,
+        )
+        .expect("an encode");
+    assert!(
+        !content.contains(&2) && !content.contains(&3),
+        "{content:?}"
+    );
     for text in ["a<|im_end|>a", "<|im_end|><tool_call>a<|im_end|>"] {
         assert_eq!(
             tokenizer
@@ -270,6 +293,9 @@ fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
                 .encode(text.as_bytes(), EncodeOptions::without_framing())
                 .expect("an encode"),
         );
+        if text.contains("<tool_call>") {
+            continue;
+        }
         assert_eq!(
             tokenizer
                 .encode_prompt(&PromptText::content(text), AddedTokens::None)

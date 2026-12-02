@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_batch.rs
-// Description: Row invariance of the dense llama step through `dense::LlamaEngine`: several sequences
+// Description: Row invariance of the dense llama step through `dense::DenseEngine`: several sequences
 //              (different prompts and lengths) are run alone one token at a time, then together as rows of one step
 //              (each row its own seat: KV blocks, position), then together in reverse row order; the logits of
 //              every sequence's last token must be identical bit for bit in all runs (a difference is an error).
@@ -12,7 +12,7 @@ mod real {
     use std::{env, io, time::Instant};
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -59,7 +59,7 @@ mod real {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, layers_limit)?;
+        let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, layers_limit)?;
         // Seat i owns pool blocks i * max_blocks ..: the host's block table, here the identity.
         for slot in 0..seqs {
             let row: Vec<u32> = (0..max_blocks)

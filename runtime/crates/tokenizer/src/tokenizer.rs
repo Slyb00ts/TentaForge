@@ -996,7 +996,9 @@ impl Tokenizer {
     /// [`SpecialTokenParsing::AsMarkers`] reads it; a spelling that touches any byte a client wrote
     /// is text, exactly as [`SpecialTokenParsing::AsText`] reads it. Tokens the model's own tooling
     /// splits out of every input whatever the caller asks — the `UserDefined` kind — are split out
-    /// of both parts, as they are under `AsText`. For a prompt with no control-marker spelling in
+    /// of the deployment's part only: one that touches a client's byte is that client's text too,
+    /// so a client cannot write a turn or a tool response a model reads as its own (Gemma 4's
+    /// `<|turn>` and `<|tool_response>` are user-defined). For a prompt with no marker spelling in
     /// its client part the tokens are exactly `encode(prompt.as_str(), AsMarkers)`'s.
     pub fn encode_prompt(
         &self,
@@ -1223,6 +1225,10 @@ impl Tokenizer {
             if gated && matches!(gate, MarkerGate::Nowhere) {
                 continue;
             }
+            // **a client's text never yields a marker** (ADR-0051, Gemma 4's row 8): under a prompt's gate a
+            // user-defined spelling (Gemma 4's `<|turn>`, `<|tool_response>`, `<|channel>`) touching a client's byte is
+            // that client's text, as a control spelling is; outside a prompt it is split as the model's tokenizer does
+            let gated = gated || matches!(gate, MarkerGate::OutsideOf(_));
             let marker = self.vocabulary.token_spelling(*special)?;
             let mut next = Vec::with_capacity(fragments.len());
             for fragment in fragments {

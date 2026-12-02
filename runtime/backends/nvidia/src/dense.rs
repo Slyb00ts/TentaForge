@@ -7,7 +7,7 @@
 //              bit-identical to its single-token step whatever else is in the call (`examples/dense_batch.rs`,
 //              `tests/sm86_dense_step.rs`). A decode step replays the CUDA graph recorded on the first step of
 //              its row count (under the kernel profile every kernel launches directly).
-// Example: let mut engine = LlamaEngine::from_source(&card, &shape, &mut GgufSource(&mut file), EngineLimits { seats: 4, pool_blocks: 64, max_blocks: 16, max_rows: 32, verify_lanes: 0 }, None)?;
+// Example: let mut engine = DenseEngine::from_source(&card, &shape, &mut GgufSource(&mut file), EngineLimits { seats: 4, pool_blocks: 64, max_blocks: 16, max_rows: 32, verify_lanes: 0 }, None)?;
 // =============================================================================
 
 //! **The step** (`tenta_reference::bielik::whole_model_logits` is the CPU definition): the Q4_K embedding gather;
@@ -225,7 +225,7 @@ impl DenseShape {
     }
 
     /// **The step buffers the build allocates for `limits` on a card of `target`**, each a buffer's bytes in the build's
-    /// order (`LlamaEngine::from_source`'s `DenseBuffers` and rotary tables): the rows' activations, the one-row
+    /// order (`DenseEngine::from_source`'s step buffers and rotary tables): the rows' activations, the one-row
     /// attention's workspace as that card allocates it (`None`: the widest target's, an upper bound), the products'
     /// codes and scales, the logits, the picks and the rows' words, their block-table rows and the rotary tables. The
     /// seats' block tables are host memory and are not here.
@@ -418,8 +418,9 @@ struct DenseLayer {
     out: KMatrix,
     gate_up: Vec<Joined>,
     down: KMatrix,
-    k_pool: DeviceBuffer,
-    v_pool: DeviceBuffer,
+    /// The key/value row of the engine's pools ([`DenseEngine::pools`]) this layer writes and reads its keys and values
+    /// in: its own row, one a layer.
+    row: usize,
 }
 
 struct DenseKernels {
@@ -455,7 +456,7 @@ struct DenseKernels {
     prompt_flash: Option<Function>,
 }
 
-/// The kernels of an E4M3 key/value cache ([`LlamaEngine::set_kv_e4m3`]): the keys' rotary with the quantising append
+/// The kernels of an E4M3 key/value cache ([`DenseEngine::set_kv_e4m3`]): the keys' rotary with the quantising append
 /// (the same rotation bits as the f16 pool's rotary of the keys), and the attention over its rows.
 struct KvE4m3Kernels {
     _modules: Vec<Arc<LoadedModule>>,
@@ -468,14 +469,18 @@ struct KvE4m3Kernels {
 }
 
 impl KvE4m3Kernels {
-    fn load(card: &Arc<Card>, shape: &DenseShape, limits: &EngineLimits) -> R<Self> {
-        let head_dim = shape.head_dim;
+    /// The kernels for heads of `head_dim`, `q_heads` query heads over `kv_heads` key heads.
+    fn load(
+        card: &Arc<Card>,
+        (q_heads, kv_heads, head_dim): (u32, u32, u32),
+        limits: &EngineLimits,
+    ) -> R<Self> {
         let t = target_of(card)?;
         let mut keep = Vec::new();
         if head_dim == paged_flash::PAGED_FLASH_WIDE_HEAD
-            || flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits).is_none()
+            || flash_decode_plan(t, head_dim, q_heads, kv_heads, limits).is_none()
         {
-            return Err(unserved_attention(head_dim, shape.q_heads, shape.kv_heads));
+            return Err(unserved_attention(head_dim, q_heads, kv_heads));
         }
         Ok(Self {
             append: load_kernel(card, e(kv_e4m3::kv_append_e4m3(t))?, &mut keep)?,
@@ -489,7 +494,7 @@ impl KvE4m3Kernels {
                 None
             },
             flash_decode: {
-                flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits)
+                flash_decode_plan(t, head_dim, q_heads, kv_heads, limits)
                     .map(|plan| {
                         Ok::<_, EngineError>(FlashDecode {
                             decode: load_kernel(
@@ -538,7 +543,9 @@ impl KvE4m3Kernels {
     }
 }
 
-struct DenseBuffers {
+/// The step buffers only the Llama-family forward pass reads: the rows' activations, the one-row attention's records and
+/// the products' quantised rows.
+struct LlamaBuffers {
     x: DeviceBuffer,
     h_last: DeviceBuffer,
     q: DeviceBuffer,
@@ -553,9 +560,13 @@ struct DenseBuffers {
     xq: DeviceBuffer,
     xd: DeviceBuffer,
     xa: DeviceBuffer,
+}
+
+/// The step buffers every program's step reads: the logits, the picks and the rows' words and table rows.
+struct DenseBuffers {
     logits: DeviceBuffer,
     /// The pick records of the pick kernels, two slots: a chained ticket alternates them, every other step uses the
-    /// slot [`LlamaEngine::pick_slot`] names.
+    /// slot [`DenseEngine::pick_slot`] names.
     picked: [DeviceBuffer; 2],
     ids: DeviceBuffer,
     /// The row of the previous ticket's picks each row of a chained step reads its token from.
@@ -566,7 +577,7 @@ struct DenseBuffers {
 }
 
 /// **A key or value pool of `bytes`**: allocated whole, or in the one-budget mode reserved whole in address space with
-/// nothing mapped; [`LlamaEngine::set_table_row`] maps the blocks a row names.
+/// nothing mapped; [`DenseEngine::set_table_row`] maps the blocks a row names.
 fn dense_pool(
     card: &Arc<Card>,
     bytes: usize,
@@ -583,23 +594,119 @@ fn dense_pool(
     Ok(view)
 }
 
-/// **The attention of a dense engine of `shape` on `card` at `limits`** a streamed history is read by.
-const fn dense_attention<'a>(
+/// **The attention of a dense engine running `program` on `card` at `limits`** a streamed history is read by.
+fn dense_attention<'a>(
     card: &'a Arc<Card>,
-    shape: &DenseShape,
+    program: &DenseProgram,
     limits: &'a EngineLimits,
 ) -> StreamAttention<'a> {
     StreamAttention {
         card,
-        kv_heads: shape.kv_heads,
-        q_heads: shape.q_heads,
-        head_dim: shape.head_dim,
+        kv_heads: program.kv_heads(),
+        q_heads: program.q_heads(),
+        head_dim: program.head_dim(),
         limits,
     }
 }
 
+/// **The program a dense engine runs over its pools**: the weights, kernels and buffers its own forward pass reads, apart
+/// from the seats, the pools, their tables and every road below the card, which are the engine's. The engine's shared
+/// roads read a program through the accessors below; only a program's own forward pass reads its fields.
+enum DenseProgram {
+    /// The Llama-family forward pass (GGUF `llama`: Bielik).
+    Llama(Box<LlamaPart>),
+}
+
+impl DenseProgram {
+    /// The Llama-family program's part, for its forward pass.
+    fn llama(&self) -> &LlamaPart {
+        match self {
+            Self::Llama(llama) => llama,
+        }
+    }
+
+    /// The model's shape.
+    fn shape(&self) -> &DenseShape {
+        match self {
+            Self::Llama(llama) => &llama.shape,
+        }
+    }
+
+    /// The query heads of an attention layer.
+    fn q_heads(&self) -> u32 {
+        self.shape().q_heads
+    }
+
+    /// The key/value heads of a pool row.
+    fn kv_heads(&self) -> u32 {
+        self.shape().kv_heads
+    }
+
+    /// The width of a key or value head of a pool row.
+    fn head_dim(&self) -> u32 {
+        self.shape().head_dim
+    }
+
+    /// The logits of one row.
+    fn vocabulary(&self) -> u32 {
+        self.shape().vocabulary
+    }
+
+    /// The tensor-core one-row decode attention over an f16 pool.
+    fn flash_decode(&self) -> Option<&FlashDecode> {
+        match self {
+            Self::Llama(llama) => llama.kernels.flash_decode.as_ref(),
+        }
+    }
+
+    /// The tensor-core prompt attention with half probabilities over an f16 pool.
+    fn prompt_flash(&self) -> Option<&Function> {
+        match self {
+            Self::Llama(llama) => llama.kernels.prompt_flash.as_ref(),
+        }
+    }
+
+    /// The greedy pick over the logits.
+    fn greedy_pick(&self) -> &Function {
+        match self {
+            Self::Llama(llama) => &llama.kernels.greedy_pick,
+        }
+    }
+
+    /// The copy of a chained step's tokens from the previous ticket's picks.
+    fn chain_ids(&self) -> &Function {
+        match self {
+            Self::Llama(llama) => &llama.kernels.chain_ids,
+        }
+    }
+
+    /// Drops the f16 pool's one-row decode attention.
+    #[cfg(test)]
+    fn drop_flash_decode(&mut self) {
+        match self {
+            Self::Llama(llama) => llama.kernels.flash_decode = None,
+        }
+    }
+}
+
+/// **The Llama-family forward pass's own part of a dense engine** ([`DenseProgram::Llama`]).
+struct LlamaPart {
+    shape: DenseShape,
+    kernels: DenseKernels,
+    layers: Vec<DenseLayer>,
+    /// The ggml Q4_K embedding table as stored (the gather reads it row by row).
+    embedding: DeviceBuffer,
+    head: KMatrix,
+    output_norm: DeviceBuffer,
+    cos: DeviceBuffer,
+    sin: DeviceBuffer,
+    buffers: LlamaBuffers,
+    /// The [`dense_min_blocks`] of the card.
+    min_blocks: u32,
+}
+
 /// The resident dense model, the shared KV pool and the step buffers on one card.
-pub struct LlamaEngine {
+pub struct DenseEngine {
     /// The card's transfer jobs (group 44), first so they drop (their stream waited) before any pool they name.
     transfer: crate::engine::transfer::TransferJobs,
     /// The streamed key/value history, the hybrid engine's one member ([`KvStreamSide`]): nothing streamed until the
@@ -609,16 +716,11 @@ pub struct LlamaEngine {
     /// it too.
     ledger: Option<Arc<tenta_cache::device_ledger::Account>>,
     card: Arc<Card>,
-    shape: DenseShape,
     limits: EngineLimits,
-    kernels: DenseKernels,
-    layers: Vec<DenseLayer>,
-    /// The ggml Q4_K embedding table as stored (the gather reads it row by row).
-    embedding: DeviceBuffer,
-    head: KMatrix,
-    output_norm: DeviceBuffer,
-    cos: DeviceBuffer,
-    sin: DeviceBuffer,
+    program: DenseProgram,
+    /// **The key and value pools, one pair a key/value row**, in row order (the order of every image and of
+    /// [`crate::engine::pool_device::PoolEngine::kv_pools`]); a layer reads its pair through its row.
+    pools: Vec<[DeviceBuffer; 2]>,
     tables: Vec<u8>,
     /// Rows a seat had in the last step: above one only each seat's last row has logits.
     last_per_seat: usize,
@@ -633,8 +735,6 @@ pub struct LlamaEngine {
     chain: Option<crate::engine::ChainPlan>,
     /// The page-locked host buffers the pick records are copied into, one for each pick slot.
     pick_staging: [crate::driver::PinnedBuffer; 2],
-    /// The [`dense_min_blocks`] of the card.
-    min_blocks: u32,
     /// Whether a prompt pass takes the half-probability tensor-core attention (the `attention-qk`/`attention-pv` plan roles
     /// in half precision) instead of the exact one.
     half_prompt: bool,
@@ -651,7 +751,7 @@ pub struct LlamaEngine {
     /// The page-locked block a deferred step's logits are copied into ([`Self::step_submit`]), allocated at the build
     /// (`EngineShape::host_pinned_bytes` prices it).
     logits_pinned: Option<crate::driver::PinnedBuffer>,
-    /// **The one-budget mode's pool reservations** (ABI 50), a key and a value pool a layer, each its whole size in
+    /// **The one-budget mode's pool reservations** (ABI 50), a key and a value pool a row, each its whole size in
     /// address space with physical memory mapped as table rows name blocks ([`Self::set_table_row`]); empty in every other
     /// mode, where the pools are allocated whole.
     pool_maps: Vec<crate::driver::GrowableBuffer>,
@@ -689,7 +789,7 @@ const fn dense_chained(n: u32, m: u32) -> bool {
     m <= 16 && n / 16 < DENSE_CHAIN_TILES
 }
 
-impl LlamaEngine {
+impl DenseEngine {
     /// Loads the llama model of `file` onto `card` with `limits`: [`Self::from_source`] over the file's shape and
     /// its tensors.
     ///
@@ -965,13 +1065,18 @@ impl LlamaEngine {
         };
         let pool_bytes = limits.pool_blocks * pool_block_bytes;
         let kv_kernels = if kv_e4m3 {
-            Some(KvE4m3Kernels::load(card, &shape, &limits)?)
+            Some(KvE4m3Kernels::load(
+                card,
+                (shape.q_heads, shape.kv_heads, shape.head_dim),
+                &limits,
+            )?)
         } else {
             None
         };
         let attention_width = shape.q_heads * shape.head_dim;
         let kv_width = shape.kv_heads * shape.head_dim;
         let mut layers = Vec::new();
+        let mut pools = Vec::new();
         let mut pool_maps: Vec<crate::driver::GrowableBuffer> = Vec::new();
         for layer in 0..shape.layers.min(layers_limit.unwrap_or(usize::MAX)) {
             let n = |s: &str| format!("blk.{layer}.{s}");
@@ -1022,21 +1127,24 @@ impl LlamaEngine {
                 out,
                 gate_up,
                 down,
-                k_pool: dense_pool(
-                    card,
-                    pool_bytes,
-                    pool_block_bytes,
-                    one_budget,
-                    &mut pool_maps,
-                )?,
-                v_pool: dense_pool(
-                    card,
-                    pool_bytes,
-                    pool_block_bytes,
-                    one_budget,
-                    &mut pool_maps,
-                )?,
+                row: pools.len(),
             });
+            pools.push([
+                dense_pool(
+                    card,
+                    pool_bytes,
+                    pool_block_bytes,
+                    one_budget,
+                    &mut pool_maps,
+                )?,
+                dense_pool(
+                    card,
+                    pool_bytes,
+                    pool_block_bytes,
+                    one_budget,
+                    &mut pool_maps,
+                )?,
+            ]);
         }
         let max_positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let (cos, sin) =
@@ -1045,7 +1153,7 @@ impl LlamaEngine {
         let rows = limits.max_rows;
         let fbuf = |n: u32| held::step_zeros(card, n as usize * 4 * rows);
         let widest = dense_widest_k(&shape) as usize;
-        let buffers = DenseBuffers {
+        let forward = LlamaBuffers {
             x: fbuf(shape.hidden)?,
             h_last: fbuf(shape.hidden)?,
             q: fbuf(attention_width)?,
@@ -1069,6 +1177,8 @@ impl LlamaEngine {
             xq: held::step_zeros(card, widest * rows)?,
             xd: held::step_zeros(card, widest / 32 * 4 * rows)?,
             xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
+        };
+        let buffers = DenseBuffers {
             logits: fbuf(shape.vocabulary)?,
             picked: [
                 held::step_zeros(card, 16 * rows)?,
@@ -1093,15 +1203,20 @@ impl LlamaEngine {
             kv: KvStreamSide::default(),
             ledger: None,
             card: card.clone(),
-            shape,
             limits,
-            kernels,
-            layers,
-            embedding,
-            head,
-            output_norm,
-            cos,
-            sin,
+            program: DenseProgram::Llama(Box::new(LlamaPart {
+                shape,
+                kernels,
+                layers,
+                embedding,
+                head,
+                output_norm,
+                cos,
+                sin,
+                buffers: forward,
+                min_blocks: dense_min_blocks(card.info().compute_capability),
+            })),
+            pools,
             tables: vec![0; 4 * limits.seats * limits.max_blocks],
             half_prompt: false,
             pass_firsts: Vec::new(),
@@ -1124,7 +1239,6 @@ impl LlamaEngine {
                 card.alloc_pinned(16 * rows).map_err(fail)?,
                 card.alloc_pinned(16 * rows).map_err(fail)?,
             ],
-            min_blocks: dense_min_blocks(card.info().compute_capability),
             graph_set: dense_graph_set(),
             decode_grid: std::cell::Cell::new(0),
             launched_grid: std::cell::Cell::new(0),
@@ -1153,8 +1267,8 @@ impl LlamaEngine {
 
     /// The model's shape.
     #[must_use]
-    pub const fn shape(&self) -> &DenseShape {
-        &self.shape
+    pub fn shape(&self) -> &DenseShape {
+        self.program.shape()
     }
 
     /// Writes seat `slot`'s block-table row (pool block ids of its positions, in order); entries past `row` keep
@@ -1315,8 +1429,8 @@ impl LlamaEngine {
     }
 
     /// **The attention this engine's streamed history is read by** ([`StreamAttention`]).
-    pub(crate) const fn stream_attention(&self) -> StreamAttention<'_> {
-        dense_attention(&self.card, &self.shape, &self.limits)
+    pub(crate) fn stream_attention(&self) -> StreamAttention<'_> {
+        dense_attention(&self.card, &self.program, &self.limits)
     }
 
     /// The streamed key/value history ([`KvStreamSide`]).
@@ -1335,7 +1449,7 @@ impl LlamaEngine {
         part_rows: u32,
         longest: usize,
     ) -> R<()> {
-        let attention = dense_attention(&self.card, &self.shape, &self.limits);
+        let attention = dense_attention(&self.card, &self.program, &self.limits);
         self.kv.make_rings(
             (attention, &self.stream, self.ledger.as_ref()),
             streamed_blocks,
@@ -1368,9 +1482,9 @@ impl LlamaEngine {
     ) -> R<()> {
         let arena_block_bytes = usize::try_from(self.pool_block_bytes()).map_err(fail)?;
         self.kv.enable(
-            dense_attention(&self.card, &self.shape, &self.limits),
+            dense_attention(&self.card, &self.program, &self.limits),
             self.one_row_attention().is_some(),
-            (total_blocks, self.layers.len()),
+            (total_blocks, self.pools.len()),
             arena_block_bytes,
             (ring_slots, part_rows),
             rings_now,
@@ -1422,7 +1536,7 @@ impl LlamaEngine {
     /// Drops the one-row decode attention (a card test's hook: a streamed pass is then refused by name).
     #[cfg(test)]
     pub(crate) fn drop_one_row_attention(&mut self) {
-        self.kernels.flash_decode = None;
+        self.program.drop_flash_decode();
         if let Some(cache) = self.kv_e4m3.as_mut() {
             cache.flash_decode = None;
         }
@@ -1443,7 +1557,7 @@ impl LlamaEngine {
     fn one_row_attention(&self) -> Option<&FlashDecode> {
         match &self.kv_e4m3 {
             Some(cache) => cache.flash_decode.as_ref(),
-            None => self.kernels.flash_decode.as_ref(),
+            None => self.program.flash_decode(),
         }
     }
 
@@ -1473,12 +1587,12 @@ impl LlamaEngine {
     /// Bytes of the key and value blocks [`Self::export_blocks`] reads for `blocks` blocks: every layer's keys of
     /// the blocks, then its values.
     pub(crate) fn kv_image_bytes(&self, blocks: usize) -> u64 {
-        self.layers.len() as u64 * blocks as u64 * 2 * self.pool_block_bytes()
+        self.pools.len() as u64 * blocks as u64 * 2 * self.pool_block_bytes()
     }
 
     /// The layers whose key/value blocks an image carries: every layer of the dense engine.
     pub(crate) fn cached_layers(&self) -> usize {
-        self.layers.len()
+        self.pools.len()
     }
 
     /// Bytes one block of one layer's key pool (or value pool) takes: the f16 rows, or the E4M3 rows with their scales.
@@ -1486,12 +1600,13 @@ impl LlamaEngine {
     pub fn pool_block_bytes(&self) -> u64 {
         if self.kv_e4m3.is_some() {
             kv_e4m3::block_bytes(
-                self.shape.kv_heads,
+                self.program.kv_heads(),
                 CUDA_POOL_BLOCK_POSITIONS,
-                self.shape.head_dim,
+                self.program.head_dim(),
             )
         } else {
-            self.shape.kv_block_bytes_per_layer() / 2
+            u64::from(self.program.kv_heads() * CUDA_POOL_BLOCK_POSITIONS * self.program.head_dim())
+                * 2
         }
     }
 
@@ -1525,14 +1640,18 @@ impl LlamaEngine {
                 "a one-budget pool keeps the cache encoding its load named; load the model with the E4M3 cache instead".into(),
             ));
         }
-        let d = self.shape.head_dim;
+        let d = self.program.head_dim();
         if !kv_e4m3_width_served(d) {
             return Err(EngineError(format!(
                 "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention, not {d}"
             )));
         }
         let card = &self.card;
-        let loaded = KvE4m3Kernels::load(card, &self.shape, &self.limits)?;
+        let loaded = KvE4m3Kernels::load(
+            card,
+            (self.program.q_heads(), self.program.kv_heads(), d),
+            &self.limits,
+        )?;
         if self.half_prompt && loaded.prompt_flash.is_none() && loaded.flash_decode.is_none() {
             return Err(EngineError(
                 "the half-probability prompt attention over an E4M3 cache is built for sm_121a"
@@ -1540,13 +1659,13 @@ impl LlamaEngine {
             ));
         }
         let bytes = self.limits.pool_blocks
-            * kv_e4m3::block_bytes(self.shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, d) as usize;
-        for layer in &mut self.layers {
+            * kv_e4m3::block_bytes(self.program.kv_heads(), CUDA_POOL_BLOCK_POSITIONS, d) as usize;
+        for [k_pool, v_pool] in &mut self.pools {
             // the old pools go first, so the card never holds both
-            layer.k_pool = plain_zeros(card, 16)?;
-            layer.v_pool = plain_zeros(card, 16)?;
-            layer.k_pool = plain_zeros(card, bytes)?;
-            layer.v_pool = plain_zeros(card, bytes)?;
+            *k_pool = plain_zeros(card, 16)?;
+            *v_pool = plain_zeros(card, 16)?;
+            *k_pool = plain_zeros(card, bytes)?;
+            *v_pool = plain_zeros(card, bytes)?;
         }
         self.graph_set = dense_graph_set();
         self.kv_e4m3 = Some(loaded);
@@ -1592,8 +1711,8 @@ impl LlamaEngine {
             .filter(|limit| *limit <= image_bytes)
             .ok_or_else(|| EngineError("a window past the key/value image".into()))?;
         let mut at = 0;
-        for layer in &self.layers {
-            for pool in [&layer.k_pool, &layer.v_pool] {
+        for pair in &self.pools {
+            for pool in pair {
                 let mut index = 0;
                 while index < blocks.len() {
                     let mut end = index + 1;
@@ -1636,7 +1755,7 @@ impl LlamaEngine {
         } else {
             row
         };
-        let bytes = self.shape.vocabulary as usize * 4;
+        let bytes = self.program.vocabulary() as usize * 4;
         let mut out = vec![0u8; bytes];
         self.buffers
             .logits
@@ -1697,14 +1816,14 @@ impl LlamaEngine {
     fn queue_picks(&self, rows: usize) -> R<()> {
         let launch = greedy_pick::launch_config(rows as u32).ok_or("greedy pick launch")?;
         let slot = self.pick_slot;
-        self.kernels.greedy_pick.launch(
+        self.program.greedy_pick().launch(
             launch.grid,
             launch.block,
             0,
             &[
                 Arg::Ptr(&self.buffers.logits),
                 Arg::Ptr(&self.buffers.picked[slot]),
-                Arg::U32(self.shape.vocabulary),
+                Arg::U32(self.program.vocabulary()),
             ],
             Some(&self.stream),
         )?;
@@ -1817,10 +1936,10 @@ impl LlamaEngine {
                     .into(),
             ));
         }
-        if on && self.kernels.prompt_flash.is_none() {
+        if on && self.program.prompt_flash().is_none() {
             return Err(EngineError(format!(
                 "the half-precision prompt attention is built for heads of 64 and 128, not {}",
-                self.shape.head_dim
+                self.program.head_dim()
             )));
         }
         self.half_prompt = on;
@@ -1864,7 +1983,7 @@ impl LlamaEngine {
         for row in rows {
             if row.slot as usize >= self.limits.seats
                 || row.position as usize >= positions
-                || row.token >= self.shape.vocabulary
+                || row.token >= self.program.vocabulary()
             {
                 return Err(EngineError(format!(
                     "row of seat {} at position {} with token {} is outside the limits",
@@ -1890,7 +2009,7 @@ impl LlamaEngine {
             .collect();
         // a streamed pass's plan comes first: the rows' pool tables are written over it; the dense engine has no disk
         // tier below its store, so no row names a deep slot
-        let (kv_heads, target) = (self.shape.kv_heads, target_of(&self.card)?);
+        let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
         let one_row_attention = self.one_row_attention().is_some();
         self.kv.begin_pass(
             rows,
@@ -1900,9 +2019,9 @@ impl LlamaEngine {
             (kv_heads, target, one_row_attention, per_seat == 1),
             &self.stream,
             || {
-                self.layers
+                self.pools
                     .iter()
-                    .map(|layer| (&layer.k_pool, &layer.v_pool))
+                    .map(|[k_pool, v_pool]| (k_pool, v_pool))
                     .collect()
             },
         )?;
@@ -1914,8 +2033,8 @@ impl LlamaEngine {
             return Ok(());
         }
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
-        let grid = self.kernels.flash_decode.as_ref().map_or(0, |fd| {
-            crate::engine::flash_decode_grid(&fd.plan, self.shape.kv_heads, longest)
+        let grid = self.program.flash_decode().map_or(0, |fd| {
+            crate::engine::flash_decode_grid(&fd.plan, self.program.kv_heads(), longest)
         });
         self.decode_grid.set(grid);
         let launched = self.launch_decode(m, grid);
@@ -1969,7 +2088,7 @@ impl LlamaEngine {
         let start = self.card.create_event().map_err(fail)?;
         start.record(Some(&self.stream)).map_err(fail)?;
         self.queue_with(rows, 1, false)?;
-        let bytes = self.shape.vocabulary as usize * 4;
+        let bytes = self.program.vocabulary() as usize * 4;
         let Some(pinned) = self.logits_pinned.as_ref() else {
             return Err(EngineError("no pinned logits buffer".into()));
         };
@@ -1990,7 +2109,7 @@ impl LlamaEngine {
             return Ok(());
         };
         let launch = elementwise::chain_ids_launch(rows as u32).ok_or("chain ids launch")?;
-        self.kernels.chain_ids.launch(
+        self.program.chain_ids().launch(
             launch.grid,
             launch.block,
             0,
@@ -2080,8 +2199,8 @@ impl LlamaEngine {
         }
         let m = rows.len() as u32;
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
-        let grid = self.kernels.flash_decode.as_ref().map_or(0, |fd| {
-            crate::engine::flash_decode_grid(&fd.plan, self.shape.kv_heads, longest)
+        let grid = self.program.flash_decode().map_or(0, |fd| {
+            crate::engine::flash_decode_grid(&fd.plan, self.program.kv_heads(), longest)
         });
         !self.graph_set.contains(m) || self.graph_set.would_retarget(m, grid)
     }
@@ -2105,7 +2224,7 @@ impl LlamaEngine {
         copiers: usize,
     ) -> R<()> {
         flight.wait().map_err(fail)?;
-        let width = self.shape.vocabulary as usize;
+        let width = self.program.vocabulary() as usize;
         if into.len() != flight.rows() || into.iter().any(|row| row.len() != width) {
             return Err(EngineError(format!(
                 "{} destinations for the {} rows of a step of {width} values each",
@@ -2173,9 +2292,11 @@ impl LlamaEngine {
         self.launched_grid.get()
     }
 
-    /// Queues one step's launches on the engine's stream for `m` rows of `per_seat` a seat; nothing a launch takes
-    /// depends on more than `m` and `per_seat`, so a recorded graph of them serves every step of that shape.
+    /// Queues one step's launches, the Llama-family program's forward pass, on the engine's stream for `m` rows of
+    /// `per_seat` a seat; nothing a launch takes depends on more than `m` and `per_seat`, so a recorded graph of them
+    /// serves every step of that shape.
     fn launches(&self, m: u32, per_seat: usize, prompt: bool) -> R<()> {
+        let llama = self.program.llama();
         let DenseShape {
             hidden,
             q_heads,
@@ -2184,8 +2305,9 @@ impl LlamaEngine {
             eps,
             vocabulary,
             ..
-        } = self.shape;
-        let (kernels, b, stream) = (&self.kernels, &self.buffers, &self.stream);
+        } = llama.shape;
+        let (kernels, b, io, stream) =
+            (&llama.kernels, &llama.buffers, &self.buffers, &self.stream);
         let max_blocks = self.limits.max_blocks as u32;
         let cache_block_bytes = u32::try_from(self.pool_block_bytes()).map_err(fail)?;
         let l1 = |n: u32| [n.div_ceil(256), 1, 1];
@@ -2234,7 +2356,7 @@ impl LlamaEngine {
         };
         // the product of the quantised rows the last `quantise` left; `parts` splits its rows into outputs of
         // their own (the widths of all but the last)
-        let min_blocks = self.min_blocks;
+        let min_blocks = llama.min_blocks;
         let products = |w: &KMatrix, outs: &[&DeviceBuffer], parts: &[u32], rows: u32| -> R<()> {
             let (kernel, c) = if outs.len() == 1 && dense_chained(w.n, rows) {
                 let kernel = if w.q6 {
@@ -2313,8 +2435,8 @@ impl LlamaEngine {
             g.block,
             0,
             &[
-                Arg::Ptr(&self.embedding),
-                Arg::Ptr(&b.ids),
+                Arg::Ptr(&llama.embedding),
+                Arg::Ptr(&io.ids),
                 Arg::Ptr(&b.x),
                 Arg::U32(hidden),
                 Arg::U32(vocabulary),
@@ -2323,7 +2445,8 @@ impl LlamaEngine {
         )?;
         // the residual of the previous layer's down product, added by the norm that follows it
         let mut pending = false;
-        for (ordinal, layer) in self.layers.iter().enumerate() {
+        for layer in &llama.layers {
+            let [k_pool, v_pool] = &self.pools[layer.row];
             // set when the attention's combine already quantised its row for the output product
             let mut quantised = false;
             rms_quantise(&b.x, pending.then_some(&b.proj), &layer.attn_norm, m)?;
@@ -2342,9 +2465,9 @@ impl LlamaEngine {
                     0,
                     &[
                         Arg::Ptr(rows),
-                        Arg::Ptr(&self.cos),
-                        Arg::Ptr(&self.sin),
-                        Arg::Ptr(&b.pos),
+                        Arg::Ptr(&llama.cos),
+                        Arg::Ptr(&llama.sin),
+                        Arg::Ptr(&io.pos),
                         Arg::U32(heads),
                         Arg::U32(head_dim),
                         Arg::U32(head_dim / 2),
@@ -2356,8 +2479,8 @@ impl LlamaEngine {
             let append = match &self.kv_e4m3 {
                 Some(cache) => KeyAppend::E4m3 {
                     append: &cache.append,
-                    cos: &self.cos,
-                    sin: &self.sin,
+                    cos: &llama.cos,
+                    sin: &llama.sin,
                     block_bytes: cache_block_bytes,
                 },
                 None => KeyAppend::F16 {
@@ -2369,16 +2492,16 @@ impl LlamaEngine {
             // tile of its rows
             let flash = match &self.kv_e4m3 {
                 Some(cache) => cache.prompt_flash.as_ref(),
-                None => self.kernels.prompt_flash.as_ref(),
+                None => kernels.prompt_flash.as_ref(),
             }
             .filter(|_| self.half_prompt && prompt && flash_decode.is_none());
             layer_rounds(
                 &self.kv,
-                (ordinal, stream),
+                (layer.row, stream),
                 || {
-                    self.layers
+                    self.pools
                         .iter()
-                        .map(|layer| (&layer.k_pool, &layer.v_pool))
+                        .map(|[k_pool, v_pool]| (k_pool, v_pool))
                         .collect()
                 },
                 |ring| {
@@ -2386,26 +2509,20 @@ impl LlamaEngine {
                         KeyRows {
                             keys: &b.kproj,
                             values: &b.vproj,
-                            positions: &b.pos,
+                            positions: &io.pos,
                             kv_heads,
                             head_dim,
                             block_positions: CUDA_POOL_BLOCK_POSITIONS,
                         },
                         &write_runs(ring, m),
                         ring,
-                        ([&layer.k_pool, &layer.v_pool, &b.table], max_blocks),
+                        ([k_pool, v_pool, &io.table], max_blocks),
                         stream,
                     )?;
                     if let Some(flash) = flash {
                         // the half-probability tensor-core attention over the pool: pointers, then the counts and the scale
-                        let [q, kp, vp, tb, ln, out] = [
-                            &b.q,
-                            &layer.k_pool,
-                            &layer.v_pool,
-                            &b.table,
-                            &b.lens,
-                            &b.attn_out,
-                        ];
+                        let [q, kp, vp, tb, ln, out] =
+                            [&b.q, k_pool, v_pool, &io.table, &io.lens, &b.attn_out];
                         let args = vec![
                             Arg::Ptr(q),
                             Arg::Ptr(kp),
@@ -2429,9 +2546,9 @@ impl LlamaEngine {
                             fd,
                             target: target_of(&self.card)?,
                             q: &b.q,
-                            table: &b.table,
+                            table: &io.table,
                             table_blocks: max_blocks,
-                            lens: &b.lens,
+                            lens: &io.lens,
                             work: &b.flash_work,
                             out: &b.attn_out,
                             gate: None,
@@ -2446,7 +2563,7 @@ impl LlamaEngine {
                             prompt_tiles: per_seat > 1,
                             quantized: Some((&b.xq, &b.xd, &b.xa)),
                         }
-                        .pass(&layer.k_pool, &layer.v_pool, ring)?;
+                        .pass(k_pool, v_pool, ring)?;
                     } else {
                         return Err("an attention the engine does not hold".into());
                     }
@@ -2498,20 +2615,20 @@ impl LlamaEngine {
                 ],
                 Some(stream),
             )?;
-            rms_quantise(&b.h_last, None, &self.output_norm, seats)?;
+            rms_quantise(&b.h_last, None, &llama.output_norm, seats)?;
             seats
         } else {
-            rms_quantise(&b.x, pending.then_some(&b.proj), &self.output_norm, m)?;
+            rms_quantise(&b.x, pending.then_some(&b.proj), &llama.output_norm, m)?;
             m
         };
-        product(&self.head, &b.logits, head_m)
+        product(&llama.head, &io.logits, head_m)
     }
 }
 
 /// **The dense engine as the pool device's engine** (ADR-0069: one device for every NVIDIA engine whose pool is growable):
 /// its pools every attention layer's keys then its values, the kernels' own block, no scratch block (a decode graph a row
 /// count, no padded row), and where it streams the host store's chunks past its card blocks.
-impl LlamaEngine {
+impl DenseEngine {
     /// **This engine's card transfer lent for one word** (its card, its compute stream, where its blocks lie now).
     pub(crate) fn card_transfer(&mut self) -> crate::engine::transfer::CardLender<'_> {
         let resolve = crate::engine::pool_device::resolve_of(&*self);
@@ -2524,7 +2641,7 @@ impl LlamaEngine {
     }
 }
 
-impl crate::engine::tier_store::OneDepthEngine for LlamaEngine {
+impl crate::engine::tier_store::OneDepthEngine for DenseEngine {
     fn tier_card(&self) -> &Arc<Card> {
         &self.card
     }
@@ -2550,11 +2667,11 @@ impl crate::engine::tier_store::OneDepthEngine for LlamaEngine {
     }
 
     fn tier_kv_heads(&self) -> u32 {
-        self.shape.kv_heads
+        self.program.kv_heads()
     }
 
     fn tier_head_dim(&self) -> u32 {
-        self.shape.head_dim
+        self.program.head_dim()
     }
 
     fn tier_cached_layers(&self) -> usize {
@@ -2579,7 +2696,7 @@ impl crate::engine::tier_store::OneDepthEngine for LlamaEngine {
     }
 }
 
-impl crate::engine::pool_device::PoolEngine for LlamaEngine {
+impl crate::engine::pool_device::PoolEngine for DenseEngine {
     fn pool_maps(&self) -> &[crate::driver::GrowableBuffer] {
         &self.pool_maps
     }
@@ -2629,9 +2746,9 @@ impl crate::engine::pool_device::PoolEngine for LlamaEngine {
     }
 
     fn kv_pools(&self) -> Vec<[&DeviceBuffer; 2]> {
-        self.layers
+        self.pools
             .iter()
-            .map(|layer| [&layer.k_pool, &layer.v_pool])
+            .map(|[k_pool, v_pool]| [k_pool, v_pool])
             .collect()
     }
 

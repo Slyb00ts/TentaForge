@@ -15,7 +15,7 @@ mod real {
     use std::{env, path::Path, time::Instant};
 
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
         loader::GgufFile,
@@ -27,7 +27,7 @@ mod real {
     enum Runner {
         Group(ShardedEngine),
         Hybrid(Box<Engine>),
-        Dense(Box<LlamaEngine>),
+        Dense(Box<DenseEngine>),
     }
 
     impl Runner {
@@ -167,7 +167,7 @@ mod real {
             }
             _ => {
                 let mut file = GgufFile::open(&args[1])?;
-                let mut e = LlamaEngine::from_gguf(&opened[0], &mut file, limits, None)?;
+                let mut e = DenseEngine::from_gguf(&opened[0], &mut file, limits, None)?;
                 e.set_table_row(0, &table)?;
                 Runner::Dense(Box::new(e))
             }

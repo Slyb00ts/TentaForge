@@ -12,7 +12,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::env;
     use tenta_backend_nvidia::{
-        dense::LlamaEngine,
+        dense::DenseEngine,
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
         loader::GgufFile,
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_pages: 0,
         attention_accumulate: None,
     };
-    let mut engine = LlamaEngine::from_gguf(&card, &mut file, limits, None)?;
+    let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None)?;
     engine.set_table_row(0, &(0..max_blocks as u32).collect::<Vec<_>>())?;
     let top2 = |l: &[f32]| {
         let (mut a, mut b) = (usize::MAX, usize::MAX);
