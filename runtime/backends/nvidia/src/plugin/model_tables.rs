@@ -292,9 +292,22 @@ extern "C" fn get_workspace_capacity(
         }
         answering(out, || {
             admitted(GroupFunction::GetWorkspaceCapacity)?;
-            let state = models();
-            let dev = state.device_of_workspace(workspace)?;
-            state.workspace_capacity(&dev, workspace, &context)
+            let (mut capacity, sealed) = {
+                let state = models();
+                let dev = state.device_of_workspace(workspace)?;
+                state.workspace_capacity(&dev, workspace, &context)?
+            };
+            // a sealed encoder answers the longest input its engine takes (one pass, or what its pool holds), so the host
+            // refuses a longer one by name before the encode word
+            if let Some(sealed) = sealed {
+                let encodes = sealed.with_word(
+                    crate::plugin::models::word_settle(GroupFunction::GetWorkspaceCapacity),
+                    |served| Ok(served.encode_window().0),
+                )?;
+                capacity.served_window =
+                    crate::plugin::models::served_window_of(capacity.served_window, encodes);
+            }
+            Ok(capacity)
         })
     })
 }

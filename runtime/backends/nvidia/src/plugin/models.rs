@@ -266,6 +266,15 @@ pub(crate) enum LiveTicket {
     Failed(tenta_device::plugin::status::Status),
 }
 
+/// **The window a workspace serves**: the one it was cut for, held to the longest input its sealed model encodes where
+/// it encodes (`encodes` zero: no encoder, nothing narrowed).
+pub(crate) fn served_window_of(window: u64, encodes: usize) -> u64 {
+    match u64::try_from(encodes) {
+        Ok(0) | Err(_) => window,
+        Ok(encodes) => window.min(encodes),
+    }
+}
+
 /// One served model behind its own lock; `None` once the model is released.
 pub(crate) struct ServedCell<E: crate::plugin::serving::StepEngine>(
     Arc<Mutex<Option<ServedModel<E>>>>,
@@ -1800,27 +1809,35 @@ impl Models {
         ))
     }
 
-    /// `get_workspace_capacity`.
+    /// `get_workspace_capacity`, with the cell of the model sealed on the workspace: the caller narrows the window by it
+    /// ([`served_window_of`]) once the map's lock is dropped, as every model's lock is taken.
     pub(crate) fn workspace_capacity(
         &self,
         device: &ModelDevice,
         workspace: WorkspaceHandle,
         context: &ModelLoadContextRepr,
-    ) -> NvidiaResult<WorkspaceCapacityRepr> {
+    ) -> NvidiaResult<(WorkspaceCapacityRepr, Option<SharedServed>)> {
         Self::admit_context(device, context, GroupFunction::GetWorkspaceCapacity)?;
         Self::fence(device.generation, workspace.generation())?;
         let record = self
             .workspaces
             .get(&workspace.0.raw)
             .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
-        Ok(WorkspaceCapacityRepr {
-            struct_size: std::mem::size_of::<WorkspaceCapacityRepr>(),
-            served_window: record.served_window,
-            seats: record.policy.seats,
-            seats_reserved: 0,
-            admission_padding: u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS),
-            pool_blocks: record.limits.pool_blocks as u64,
-        })
+        let sealed = record
+            .model
+            .and_then(|raw| self.models.get(&raw))
+            .map(|model| model.served.clone());
+        Ok((
+            WorkspaceCapacityRepr {
+                struct_size: std::mem::size_of::<WorkspaceCapacityRepr>(),
+                served_window: record.served_window,
+                seats: record.policy.seats,
+                seats_reserved: 0,
+                admission_padding: u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS),
+                pool_blocks: record.limits.pool_blocks as u64,
+            },
+            sealed,
+        ))
     }
 
     /// `release_workspace`: the workspace given back, its model resident or not (the host's order is the workspace,
@@ -2526,6 +2543,19 @@ mod tests {
 
     use super::*;
     use crate::engine::{EngineError, SpeculativeRun, StepRow};
+
+    /// **A workspace's window is held to what its sealed encoder takes**: a bidirectional encoder's one pass, a causal
+    /// encoder's pool bound, the window itself for a model that does not encode or encodes past it.
+    ///
+    /// **Mutation.** Answer the workspace's window alone: a Nemotron input of 9K and a reranker input past its pool are
+    /// admitted by the host and refused by the encode word as a fault, never by name.
+    #[test]
+    fn a_workspaces_window_is_its_encoders_bound() {
+        assert_eq!(served_window_of(40_960, 0), 40_960);
+        assert_eq!(served_window_of(32_768, 8_192), 8_192);
+        assert_eq!(served_window_of(40_960, 21_000), 21_000);
+        assert_eq!(served_window_of(4_096, 8_192), 4_096);
+    }
 
     /// **A released text model gives its tower back its windows**: the pairing is forgotten and the rows its seats consumed
     /// are zeroed where the tower reads them (a tower released instead drops only the link).
