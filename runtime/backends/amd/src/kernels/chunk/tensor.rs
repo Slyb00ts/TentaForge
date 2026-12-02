@@ -604,12 +604,14 @@ impl NativePrefillEngine {
             ));
         }
         let layers = self
+            .program
+            .bielik()
             .resident
             .as_ref()
             .ok_or_else(|| refused("no model is resident in this engine"))?
             .layers
             .clone();
-        let tiers = self.weights.tiers();
+        let tiers = self.program.bielik().weights.tiers();
         let window = tiers
             .window()
             .ok_or_else(|| refused("a sharded card holds a window of the arena"))?;
@@ -1036,7 +1038,9 @@ impl NativePrefillEngine {
 
     /// The layers a resident model has, zero before one is.
     fn resident_layers(&self) -> usize {
-        self.resident
+        self.program
+            .bielik()
+            .resident
             .as_ref()
             .map_or(0, |resident| resident.layers.len())
     }

@@ -299,6 +299,8 @@ impl NativePrefillEngine {
             (peer, state.slots.va(), state.signals.va())
         };
         let layers_total = self
+            .program
+            .bielik()
             .resident
             .as_ref()
             .ok_or_else(|| io::Error::other("no model is resident in this engine"))?
@@ -536,11 +538,19 @@ impl NativePrefillEngine {
 
     /// The seam copy of a pass: this card's rows into the other card's slot.
     pub(super) fn seam_export(&self, destination: u64, rows: usize) -> Dispatch {
-        copy(destination, self.working.hidden.va(), rows * HIDDEN * 4)
+        copy(
+            destination,
+            self.program.bielik().working.hidden.va(),
+            rows * HIDDEN * 4,
+        )
     }
 
     /// The seam copy of a pass: the rows the other card handed over, into this card's hidden state.
     pub(super) fn seam_import(&self, source: u64, rows: usize) -> Dispatch {
-        copy(self.working.hidden.va(), source, rows * HIDDEN * 4)
+        copy(
+            self.program.bielik().working.hidden.va(),
+            source,
+            rows * HIDDEN * 4,
+        )
     }
 }

@@ -2257,25 +2257,33 @@ pub struct ResidentLayout {
     pub vocabulary: usize,
 }
 
-/// Runs whole prefill chunks. Every stage of every layer is staged into one kernel-argument arena
-/// and published as one deferred run, so a chunk costs one host round trip rather than one per
-/// stage.
-pub struct NativePrefillEngine {
-    /// **The one submission runner, shared with the mixed engine.**
-    ///
-    /// These were seven fields — queue, signal, code, descriptor table, argument arena, its address
-    /// and the context — written here and again in `DispatchRunner`, together with a forty-line
-    /// dispatch loop that differed in one acquire scope and in which diagnostic switches it read.
-    /// `TF-P02-055` step five made them one; the switches are handed over rather than read here.
-    runner: super::qwen::DispatchRunner,
+/// **The program a dense engine runs over its pool**: its own buffers, weights and resident description, apart from
+/// the seats, the pool, its table and every road below the card, which are the engine's (the owner's order of
+/// 2026-12-02: Gemma 4 is a dense model like the others, a program of this engine).
+pub(crate) enum ProgramPart {
+    /// The Bielik layer plan (`LayerPlan`, `run_with`, the decode and verify steps).
+    Bielik(Box<BielikPart>),
+}
+
+impl ProgramPart {
+    /// The Bielik layer plan's part.
+    pub(crate) fn bielik(&self) -> &BielikPart {
+        match self {
+            Self::Bielik(program) => program,
+        }
+    }
+
+    /// The Bielik layer plan's part, to write.
+    pub(crate) fn bielik_mut(&mut self) -> &mut BielikPart {
+        match self {
+            Self::Bielik(program) => program,
+        }
+    }
+}
+
+/// **The Bielik layer plan's own part of a dense engine** ([`ProgramPart::Bielik`]).
+pub(crate) struct BielikPart {
     token_ids: MemoryBuffer,
-    /// **How many streams of the last batched step were real rather than padding.**
-    ///
-    /// `NativePrefillEngine::tokens` is the width the matrix products ran, which is the batch rounded
-    /// up to the product's token tile. This is what the caller asked for, and it is what the
-    /// attention dispatched and what the selection reports — so a padded row never touches a cache
-    /// region and never produces a token.
-    streams: usize,
     /// **One position per stream, for the step the decode attention is about to run.**
     ///
     /// The fused decode attention reads its stream's position from here rather than taking one
@@ -2295,20 +2303,6 @@ pub struct NativePrefillEngine {
     normed_attention: MemoryBuffer,
     activated: MemoryBuffer,
     rotary: RotaryTable,
-    /// **Each layer's key and value halves, across the card and host memory at one address each**
-    /// (TF-P02-068 phase C item 2, slice D2): the low blocks of the pool in the card's own memory,
-    /// the rest — when the pool was fitted with a host allowance — in host memory the card reads
-    /// over the bus. Every dispatch reaches a block as the layer's base plus the table's entry
-    /// times the block stride, which holds across the seam because `SplitArena` reserves the span
-    /// once and places both pieces inside it. A pool the card holds whole is one card piece: the
-    /// allocation `MemoryBuffer::allocate(DeviceData)` made before. Each is held as the mixed
-    /// engine holds its own ([`CacheArena`]), so the shared pool's device reads both engines' arenas
-    /// alike (ADR-0069); every pool this engine cuts today is a split arena.
-    key_cache: Vec<CacheArena>,
-    value_cache: Vec<CacheArena>,
-    /// The formats the key and value pools hold. They decide the programs that write and read the
-    /// cache and each pool's bytes a block, and nothing else: every argument block is the same.
-    cache: crate::kernels::catalogue::CacheStreams,
     logits: MemoryBuffer,
     /// **Where a batched step's rows are read from, and it is not where the head wrote them.**
     ///
@@ -2323,6 +2317,51 @@ pub struct NativePrefillEngine {
     /// prefix with — one megabyte for eight streams at `20.5 GB/s`, about fifty microseconds — and the
     /// host reads them at `1.6 µs` a row.
     batch_logits: MemoryBuffer,
+    /// **The resident description of the model this engine runs.**
+    ///
+    /// Held here since `TF-P02-055` step six. It used to live in `runtime/tools/tenta`'s `Session`,
+    /// which passed five of these into every decode call — while the mixed engine held its own and
+    /// took none. That asymmetry, and nothing else, is why the two sessions could not be one type:
+    /// one of them was a thin delegator and the other carried the model.
+    resident: Option<ResidentLayout>,
+}
+
+/// Runs whole prefill chunks. Every stage of every layer is staged into one kernel-argument arena
+/// and published as one deferred run, so a chunk costs one host round trip rather than one per
+/// stage.
+pub struct NativePrefillEngine {
+    /// **The one submission runner, shared with the mixed engine.**
+    ///
+    /// These were seven fields — queue, signal, code, descriptor table, argument arena, its address
+    /// and the context — written here and again in `DispatchRunner`, together with a forty-line
+    /// dispatch loop that differed in one acquire scope and in which diagnostic switches it read.
+    /// `TF-P02-055` step five made them one; the switches are handed over rather than read here.
+    runner: super::qwen::DispatchRunner,
+    /// **The program this engine runs over its pool** ([`ProgramPart`]): the Bielik layer plan's buffers, weights and
+    /// resident description. The seats, the pool, its table and every road below the card are the engine's, whatever
+    /// program runs over them.
+    program: ProgramPart,
+    /// **How many streams of the last batched step were real rather than padding.**
+    ///
+    /// `NativePrefillEngine::tokens` is the width the matrix products ran, which is the batch rounded
+    /// up to the product's token tile. This is what the caller asked for, and it is what the
+    /// attention dispatched and what the selection reports — so a padded row never touches a cache
+    /// region and never produces a token.
+    streams: usize,
+    /// **Each layer's key and value halves, across the card and host memory at one address each**
+    /// (TF-P02-068 phase C item 2, slice D2): the low blocks of the pool in the card's own memory,
+    /// the rest — when the pool was fitted with a host allowance — in host memory the card reads
+    /// over the bus. Every dispatch reaches a block as the layer's base plus the table's entry
+    /// times the block stride, which holds across the seam because `SplitArena` reserves the span
+    /// once and places both pieces inside it. A pool the card holds whole is one card piece: the
+    /// allocation `MemoryBuffer::allocate(DeviceData)` made before. Each is held as the mixed
+    /// engine holds its own ([`CacheArena`]), so the shared pool's device reads both engines' arenas
+    /// alike (ADR-0069); every pool this engine cuts today is a split arena.
+    key_cache: Vec<CacheArena>,
+    value_cache: Vec<CacheArena>,
+    /// The formats the key and value pools hold. They decide the programs that write and read the
+    /// cache and each pool's bytes a block, and nothing else: every argument block is the same.
+    cache: crate::kernels::catalogue::CacheStreams,
     tokens: usize,
     dispatch_count: usize,
     /// **The pipeline stage this engine is, when its model spans cards** (ADR-0034 group 23): its
@@ -2378,13 +2417,6 @@ pub struct NativePrefillEngine {
     /// at 512 positions on a forty-layer model and 160 MiB at 1 024 — so a bound in prefixes is a
     /// bound whose real size nobody can know. It was a count until 2026-08-28.
     parked_limit: u64,
-    /// **The resident description of the model this engine runs.**
-    ///
-    /// Held here since `TF-P02-055` step six. It used to live in `runtime/tools/tenta`'s `Session`,
-    /// which passed five of these into every decode call — while the mixed engine held its own and
-    /// took none. That asymmetry, and nothing else, is why the two sessions could not be one type:
-    /// one of them was a thin delegator and the other carried the model.
-    resident: Option<ResidentLayout>,
     /// The one source of this cache's shape. Every position bound, every stream stride and every
     /// per-position table below comes from here; nothing multiplies its way to one of them.
     geometry: CacheGeometry,
@@ -3832,6 +3864,20 @@ impl NativePrefillEngine {
             None => None,
         };
         let engine = Self {
+            program: ProgramPart::Bielik(Box::new(BielikPart {
+                token_ids,
+                step_positions,
+                attention_scratch,
+                weights,
+                norm_weights,
+                working,
+                normed_attention,
+                activated,
+                rotary,
+                logits,
+                batch_logits,
+                resident: None,
+            })),
             stage,
             tensor: None,
             sharded,
@@ -3841,7 +3887,6 @@ impl NativePrefillEngine {
             feed_forward,
             query_heads,
             heads,
-            token_ids,
             streams: 0,
             opened_with: context.opened_with(),
             weight_bytes: placed_bytes,
@@ -3856,18 +3901,8 @@ impl NativePrefillEngine {
             fitted_from,
             pool_asked: pool,
             fitted_to,
-            step_positions,
-            attention_scratch,
-            weights,
-            norm_weights,
-            working,
-            normed_attention,
-            activated,
-            rotary,
             key_cache,
             cache: streams,
-            logits,
-            batch_logits,
             value_cache,
             tokens: 0,
             dispatch_count: 0,
@@ -3880,7 +3915,6 @@ impl NativePrefillEngine {
             importing: None,
             moving_seats: Vec::new(),
             parked_limit: 0,
-            resident: None,
             runner,
             geometry,
             sequences,
@@ -3926,7 +3960,7 @@ impl NativePrefillEngine {
     /// unguarded base-plus-offset to anyone who asked; it had no caller, and a boundary with a
     /// second ungated exit would be the rotary hole again.
     pub fn load_weights(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.weights.write(offset, bytes)
+        self.program.bielik_mut().weights.write(offset, bytes)
     }
 
     /// **Stages layer `index` before the plan being built names it** (ADR-0040): a no-op for a
@@ -3940,16 +3974,16 @@ impl NativePrefillEngine {
         plan: &mut Vec<Dispatch>,
         dispatched: &mut usize,
     ) -> io::Result<Duration> {
-        if !self.weights.tiers().streams_layer(index) {
+        if !self.program.bielik().weights.tiers().streams_layer(index) {
             return Ok(Duration::ZERO);
         }
         let mut elapsed = Duration::ZERO;
-        if self.weights.tiers().needs_flush(index) {
+        if self.program.bielik().weights.tiers().needs_flush(index) {
             *dispatched += plan.len();
             elapsed = self.submit_streamed(plan)?;
             plan.clear();
         }
-        self.weights.tiers_mut().stage(index)?;
+        self.program.bielik_mut().weights.tiers_mut().stage(index)?;
         Ok(elapsed)
     }
 
@@ -3958,9 +3992,9 @@ impl NativePrefillEngine {
     /// so a slot is rewritten only after the submission that read it has been observed done. A
     /// submission that fails leaves its slots named, and the next pass refuses.
     fn submit_streamed(&mut self, plan: &[Dispatch]) -> io::Result<Duration> {
-        self.weights.tiers_mut().submitting();
+        self.program.bielik_mut().weights.tiers_mut().submitting();
         let elapsed = self.submit(plan)?;
-        self.weights.tiers_mut().completed();
+        self.program.bielik_mut().weights.tiers_mut().completed();
         Ok(elapsed)
     }
 
@@ -3968,7 +4002,7 @@ impl NativePrefillEngine {
     /// what its spill file takes on disk, and the first streamed layer — the operator's figures.
     #[must_use]
     pub fn weight_tiers(&self) -> (u64, u64, u64, Option<usize>) {
-        let tiers = self.weights.tiers();
+        let tiers = self.program.bielik().weights.tiers();
         (
             tiers.streamed_bytes(),
             tiers.staging_bytes(),
@@ -4007,7 +4041,7 @@ impl NativePrefillEngine {
         for value in values {
             raw.extend_from_slice(&value.to_le_bytes());
         }
-        self.working.hidden.write(0, &raw)?;
+        self.program.bielik_mut().working.hidden.write(0, &raw)?;
         Ok(())
     }
 
@@ -4017,11 +4051,11 @@ impl NativePrefillEngine {
     /// table. Doing this on the device is what keeps the card busy between chunks: expanding a
     /// 256-token chunk on the host leaves it idle for a fifth of a chunk's own time.
     pub fn embed_tokens(&mut self, tokens: &[u32]) -> io::Result<Duration> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let (table_offset, row_bytes) = (resident.embedding_offset, resident.embedding_row_bytes);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         self.embed_tokens_with(tokens, table_offset, row_bytes)
     }
 
@@ -4041,13 +4075,13 @@ impl NativePrefillEngine {
         for token in tokens {
             raw.extend_from_slice(&token.to_le_bytes());
         }
-        self.token_ids.write(0, &raw)?;
+        self.program.bielik_mut().token_ids.write(0, &raw)?;
         self.tokens = tokens.len();
-        let table_va = self.weights.region(table_offset)?;
+        let table_va = self.program.bielik().weights.region(table_offset)?;
         let arguments = vec![
-            (0, self.working.hidden.va()),
+            (0, self.program.bielik().working.hidden.va()),
             (8, table_va),
-            (16, self.token_ids.va()),
+            (16, self.program.bielik().token_ids.va()),
             (32, (HIDDEN / 256) as u64),
             (36, row_bytes as u64),
         ];
@@ -4067,7 +4101,10 @@ impl NativePrefillEngine {
     /// caller who forgets this gets an error naming the missing table rather than a query and a key
     /// multiplied to zero. Three probes in `examples/` were living in that second state.
     pub fn build_rotary_table(&mut self, frequency_base: f32) -> io::Result<()> {
-        self.rotary.build(frequency_base, &self.geometry)
+        self.program
+            .bielik_mut()
+            .rotary
+            .build(frequency_base, &self.geometry)
     }
 
     /// **Rotates one token's key elements by `at`, and answers what came back.**
@@ -4096,10 +4133,19 @@ impl NativePrefillEngine {
         for value in values {
             bytes.extend_from_slice(&value.to_bits().to_le_bytes());
         }
-        self.working.key_stage.write(0, &bytes)?;
-        let plan = [self.rotary_stage(self.working.key_stage.va(), KV_ELEMENTS, 1, at)?];
+        self.program
+            .bielik_mut()
+            .working
+            .key_stage
+            .write(0, &bytes)?;
+        let plan = [self.rotary_stage(
+            self.program.bielik().working.key_stage.va(),
+            KV_ELEMENTS,
+            1,
+            at,
+        )?];
         self.submit(&plan)?;
-        Self::read_f32(&self.working.key_stage, KV_ELEMENTS)
+        Self::read_f32(&self.program.bielik().working.key_stage, KV_ELEMENTS)
     }
 
     /// How many layers the resident model has, and how wide its vocabulary is. Zero before
@@ -4111,12 +4157,20 @@ impl NativePrefillEngine {
     /// exactly that reason, and it is the only loop in this tree shaped that way.
     #[must_use]
     pub fn layers(&self) -> usize {
-        self.resident.as_ref().map_or(0, |it| it.layers.len())
+        self.program
+            .bielik()
+            .resident
+            .as_ref()
+            .map_or(0, |it| it.layers.len())
     }
 
     #[must_use]
     pub fn vocabulary(&self) -> usize {
-        self.resident.as_ref().map_or(0, |it| it.vocabulary)
+        self.program
+            .bielik()
+            .resident
+            .as_ref()
+            .map_or(0, |it| it.vocabulary)
     }
 
     /// **One prompt chunk, on the seat this engine has selected, answering the last row.**
@@ -4238,7 +4292,7 @@ impl NativePrefillEngine {
             && self.tensor.is_none()
             && !self.is_pipelined()
             && self.omission == StageOmission::default()
-            && self.resident.is_some()
+            && self.program.bielik().resident.is_some()
     }
 
     /// **Several seats' prompt chunks as one packed pass** (TF-P02-100, ADR-0058), each chunk
@@ -4315,12 +4369,12 @@ impl NativePrefillEngine {
         let ran = self.run(0);
         self.packed_runs.clear();
         elapsed += ran?;
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let answered =
             self.prefill_packed_with(&resident.output_norm, resident.head, &runs, chunks, rows);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         answered.map(|heads| elapsed + heads)
     }
 
@@ -4350,10 +4404,11 @@ impl NativePrefillEngine {
                     start + width,
                 )
                 .and_then(|_| {
-                    let values = self.read_logits_row(&self.batch_logits, 0, head.rows)?;
+                    let values =
+                        self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)?;
                     self.confirm_selection(
                         0,
-                        ScannedRow::new(&self.batch_logits, 0, head.rows),
+                        ScannedRow::new(&self.program.bielik().batch_logits, 0, head.rows),
                         &values,
                     )?;
                     Ok(values)
@@ -4393,14 +4448,14 @@ impl NativePrefillEngine {
     /// examples, which own no model; a caller that hands a resident engine somebody else's plans
     /// gets what it asked for, and this refusal was never the thing standing in its way.
     pub fn make_resident(&mut self, resident: ResidentLayout) -> io::Result<()> {
-        if self.resident.is_some() {
+        if self.program.bielik().resident.is_some() {
             return Err(io::Error::other(
                 "this engine already runs a resident model, and a second description would name \
                  layers the loaded weights do not hold",
             ));
         }
         self.load_norm_weights(&resident.layers)?;
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         Ok(())
     }
 
@@ -4410,7 +4465,7 @@ impl NativePrefillEngine {
     /// refusal was added — so the one thing the refusal was written to prevent could still be done
     /// through the door beside it. A critic found the gap the same day.
     pub fn load_norm_weights(&mut self, layers: &[LayerPlan]) -> io::Result<()> {
-        if self.resident.is_some() {
+        if self.program.bielik().resident.is_some() {
             return Err(io::Error::other(
                 "this engine already runs a resident model, so rewriting its norm table would \
                  leave the description and the weights describing different models",
@@ -4438,7 +4493,10 @@ impl NativePrefillEngine {
                 raw.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.norm_weights.load(&raw, layers.len())
+        self.program
+            .bielik_mut()
+            .norm_weights
+            .load(&raw, layers.len())
     }
 
     /// The argument block for one dispatch, cleared before it is filled.
@@ -4464,29 +4522,38 @@ impl NativePrefillEngine {
     }
 
     pub fn read_hidden(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.hidden, self.tokens * HIDDEN)
+        Self::read_f32(&self.program.bielik().working.hidden, self.tokens * HIDDEN)
     }
 
     pub fn read_normed(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.normed, self.tokens * HIDDEN)
+        Self::read_f32(&self.program.bielik().working.normed, self.tokens * HIDDEN)
     }
 
     /// The attention block's normalization keeps its own buffer, so a stage check can read the
     /// exact activation the projections consumed rather than the feed-forward one that follows.
     pub fn read_normed_attention(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.normed_attention, self.tokens * HIDDEN)
+        Self::read_f32(
+            &self.program.bielik().normed_attention,
+            self.tokens * HIDDEN,
+        )
     }
 
     pub fn read_query(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.query, self.tokens * HIDDEN)
+        Self::read_f32(&self.program.bielik().working.query, self.tokens * HIDDEN)
     }
 
     pub fn read_key(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.key_stage, self.tokens * KV_ELEMENTS)
+        Self::read_f32(
+            &self.program.bielik().working.key_stage,
+            self.tokens * KV_ELEMENTS,
+        )
     }
 
     pub fn read_attention(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.attended, self.tokens * HIDDEN)
+        Self::read_f32(
+            &self.program.bielik().working.attended,
+            self.tokens * HIDDEN,
+        )
     }
 
     /// The gated activation of a **decode** step, in single precision.
@@ -4497,7 +4564,10 @@ impl NativePrefillEngine {
     /// after a prefill and getting a vector of zeros whose maximum error was exactly the reference's
     /// own scale. [`Self::read_activated_half`] is the one to ask after a prefill.
     pub fn read_activated(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.activated, self.tokens * self.feed_forward)
+        Self::read_f32(
+            &self.program.bielik().activated,
+            self.tokens * self.feed_forward,
+        )
     }
 
     /// The gated activation of a **prefill** chunk, converted from the half-precision tile the
@@ -4511,7 +4581,12 @@ impl NativePrefillEngine {
         let count = self.tokens * self.feed_forward;
         let mut values = Vec::with_capacity(count);
         for index in 0..count.div_ceil(2) {
-            let word = self.working.half_feed.read_u32_volatile(index * 4)?;
+            let word = self
+                .program
+                .bielik()
+                .working
+                .half_feed
+                .read_u32_volatile(index * 4)?;
             for half in [word as u16, (word >> 16) as u16] {
                 if values.len() < count {
                     values.push(crate::kernels::gemm::half_value(half));
@@ -4533,32 +4608,44 @@ impl NativePrefillEngine {
     /// arithmetic, which agreed with the first until it did not and answered `-inf` with nothing
     /// noticing.
     pub fn read_value(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.value_stage, self.tokens * KV_ELEMENTS)
+        Self::read_f32(
+            &self.program.bielik().working.value_stage,
+            self.tokens * KV_ELEMENTS,
+        )
     }
 
     /// The attention output projection, before the residual is added to it.
     pub fn read_projected(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.projected, self.tokens * HIDDEN)
+        Self::read_f32(
+            &self.program.bielik().working.projected,
+            self.tokens * HIDDEN,
+        )
     }
 
     /// The feed-forward gate projection, before the activation consumes it.
     pub fn read_gate(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.feed_a, self.tokens * self.feed_forward)
+        Self::read_f32(
+            &self.program.bielik().working.feed_a,
+            self.tokens * self.feed_forward,
+        )
     }
 
     /// The feed-forward up projection, beside the gate.
     pub fn read_up(&self) -> io::Result<Vec<f32>> {
-        Self::read_f32(&self.working.feed_b, self.tokens * self.feed_forward)
+        Self::read_f32(
+            &self.program.bielik().working.feed_b,
+            self.tokens * self.feed_forward,
+        )
     }
 
     /// Builds and submits every stage of `layers` over the resident chunk, and returns the wall
     /// time of the submission.
     pub fn run(&mut self, first_position: u32) -> io::Result<Duration> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.run_with(&resident.layers, first_position);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -4634,20 +4721,24 @@ impl NativePrefillEngine {
         }
         let inverse = (1.0f32 / HIDDEN as f32).to_bits() as u64;
         let epsilon = u64::from(self.rms_epsilon_bits);
-        let norm_va = self.norm_weights.base(base + layers.len())?;
+        let norm_va = self
+            .program
+            .bielik()
+            .norm_weights
+            .base(base + layers.len())?;
         let vas = Vas {
-            hidden: self.working.hidden.va(),
-            normed: self.working.normed.va(),
-            normed_attention: self.normed_attention.va(),
-            half_hidden: self.working.half_hidden.va(),
-            half_feed: self.working.half_feed.va(),
-            query: self.working.query.va(),
-            key: self.working.key_stage.va(),
-            value: self.working.value_stage.va(),
-            attention: self.working.attended.va(),
-            projected: self.working.projected.va(),
-            gate: self.working.feed_a.va(),
-            up: self.working.feed_b.va(),
+            hidden: self.program.bielik().working.hidden.va(),
+            normed: self.program.bielik().working.normed.va(),
+            normed_attention: self.program.bielik().normed_attention.va(),
+            half_hidden: self.program.bielik().working.half_hidden.va(),
+            half_feed: self.program.bielik().working.half_feed.va(),
+            query: self.program.bielik().working.query.va(),
+            key: self.program.bielik().working.key_stage.va(),
+            value: self.program.bielik().working.value_stage.va(),
+            attention: self.program.bielik().working.attended.va(),
+            projected: self.program.bielik().working.projected.va(),
+            gate: self.program.bielik().working.feed_a.va(),
+            up: self.program.bielik().working.feed_b.va(),
         };
         // **Tensor-parallel: a chunk of a prompt splits its feed-forward between the cards like a
         // step does** (ADR-0048), and its attention by key heads where the group's cut split them
@@ -4659,7 +4750,7 @@ impl NativePrefillEngine {
             self.tensor_frame(tokens)?
         };
 
-        self.weights.tiers_mut().begin_pass()?;
+        self.program.bielik_mut().weights.tiers_mut().begin_pass()?;
         let mut streamed = Duration::ZERO;
         let mut dispatched = 0;
         for (layer_index, layer) in layers.iter().enumerate() {
@@ -4953,7 +5044,11 @@ impl NativePrefillEngine {
             .stage
             .as_ref()
             .ok_or_else(|| io::Error::other("an import on an engine that is no stage"))?;
-        let dispatch = port.import(0, self.working.hidden.va(), rows * HIDDEN * 4)?;
+        let dispatch = port.import(
+            0,
+            self.program.bielik().working.hidden.va(),
+            rows * HIDDEN * 4,
+        )?;
         self.tokens = rows;
         self.submit(&[dispatch])
     }
@@ -4973,12 +5068,12 @@ impl NativePrefillEngine {
     /// selection that names a token whose logit is not the largest is the row being read from the
     /// wrong offset — a defect this file has already paid for once, in the margin instrument.
     pub fn run_output_head_logits(&mut self, position: usize) -> io::Result<Vec<f32>> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome =
             self.run_output_head_logits_with(&resident.output_norm, resident.head, position);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -4991,10 +5086,10 @@ impl NativePrefillEngine {
         let _row = self.run_output_head_dispatch(norm_weight, head, position)?;
         // The head wrote the row in VRAM and the dispatch copied it out; both hold the same bytes and
         // cost five hundred times apart to read. See the copy in `run_output_head_dispatch`.
-        let values = self.read_logits_row(&self.batch_logits, 0, head.rows)?;
+        let values = self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)?;
         self.confirm_selection(
             0,
-            ScannedRow::new(&self.batch_logits, 0, head.rows),
+            ScannedRow::new(&self.program.bielik().batch_logits, 0, head.rows),
             &values,
         )?;
         Ok(values)
@@ -5011,12 +5106,12 @@ impl NativePrefillEngine {
         position: usize,
         admission: DeviceArgmaxAdmission,
     ) -> io::Result<usize> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome =
             self.run_output_head_with(&resident.output_norm, resident.head, position, admission);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5029,7 +5124,7 @@ impl NativePrefillEngine {
     ) -> io::Result<usize> {
         Self::require_identity(admission)?;
         let row = self.run_output_head_dispatch(norm_weight, head, position)?;
-        self.selected_token(&self.logits, 0, row, head.rows)
+        self.selected_token(&self.program.bielik().logits, 0, row, head.rows)
     }
 
     /// Normalizes the chunk, converts it, applies the output head and scans it, returning the byte
@@ -5067,7 +5162,10 @@ impl NativePrefillEngine {
                 "the output head needs a model-wide weight, a 128-row vocabulary and a resident chunk",
             ));
         }
-        self.norm_weights.write_final_norm(norm_weight)?;
+        self.program
+            .bielik_mut()
+            .norm_weights
+            .write_final_norm(norm_weight)?;
         // The head reads the last whole tile of the chunk, so the position of interest is measured
         // from the start of that tile.
         let first = end - HEAD_TOKENS;
@@ -5077,13 +5175,13 @@ impl NativePrefillEngine {
                 "the output head covers only the last tile of the chunk",
             ));
         }
-        let hidden = self.working.hidden.va() + (first * HIDDEN * 4) as u64;
-        let normed = self.working.normed.va();
-        let half = self.working.half_hidden.va();
-        let logits = self.logits.va();
+        let hidden = self.program.bielik().working.hidden.va() + (first * HIDDEN * 4) as u64;
+        let normed = self.program.bielik().working.normed.va();
+        let half = self.program.bielik().working.half_hidden.va();
+        let logits = self.program.bielik().logits.va();
         let inverse = (1.0f32 / HIDDEN as f32).to_bits() as u64;
         let epsilon = u64::from(self.rms_epsilon_bits);
-        let norm_va = self.norm_weights.base(0)?;
+        let norm_va = self.program.bielik().norm_weights.base(0)?;
         let mut plan = Vec::with_capacity(3);
         let d = self.norm_stage(
             normed,
@@ -5106,9 +5204,9 @@ impl NativePrefillEngine {
                 "the selection scans the vocabulary thirty-two lanes at a time",
             ));
         }
-        self.working.selection.arm(0)?;
+        self.program.bielik_mut().working.selection.arm(0)?;
         let arguments = vec![
-            (0, self.working.selection.va()),
+            (0, self.program.bielik().working.selection.va()),
             (8, logits + row),
             (16, head.rows as u64),
         ];
@@ -5130,7 +5228,7 @@ impl NativePrefillEngine {
         let row_bytes = head.rows * 4;
         let quads = row_bytes.div_ceil(COPY_QUAD_BYTES);
         let arguments = vec![
-            (0, self.batch_logits.va()),
+            (0, self.program.bielik().batch_logits.va()),
             (8, logits + row),
             (16, quads as u64),
         ];
@@ -5209,7 +5307,7 @@ impl NativePrefillEngine {
         row: ScannedRow<'_>,
         values: &[f32],
     ) -> io::Result<()> {
-        let selected = self.working.selection.token(stream, row)?;
+        let selected = self.program.bielik().working.selection.token(stream, row)?;
         confirm_selection(selected, values)
     }
 
@@ -5221,6 +5319,8 @@ impl NativePrefillEngine {
         rows: usize,
     ) -> io::Result<usize> {
         let selected = self
+            .program
+            .bielik()
             .working
             .selection
             .token(stream, ScannedRow::new(buffer, logits_offset, rows))?;
@@ -5253,7 +5353,7 @@ impl NativePrefillEngine {
         // verbatim until a critic measured it: seven identical lines in two places, in the two
         // methods a decode step actually runs. They were the same today and that is exactly the
         // state a copy is in on the day before it drifts.
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.decode_step_logits_with(
@@ -5265,7 +5365,7 @@ impl NativePrefillEngine {
             token,
             position,
         );
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5281,7 +5381,7 @@ impl NativePrefillEngine {
         into: &mut [f32],
     ) -> io::Result<Duration> {
         self.admit_unfrozen(self.active_sequence.index(), position as usize)?;
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.decode_step_logits_into_with(
@@ -5294,7 +5394,7 @@ impl NativePrefillEngine {
             position,
             into,
         );
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5312,7 +5412,7 @@ impl NativePrefillEngine {
     ) -> io::Result<(usize, Duration)> {
         // Delegates rather than copies — see [`Self::decode_step_logits`]. The admission is checked
         // by the twin, once, rather than by both.
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.decode_step_with(
@@ -5325,7 +5425,7 @@ impl NativePrefillEngine {
             position,
             admission,
         );
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5350,10 +5450,10 @@ impl NativePrefillEngine {
             token,
             position,
         )?;
-        let values = self.read_logits_row(&self.batch_logits, 0, head.rows)?;
+        let values = self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)?;
         self.confirm_selection(
             0,
-            ScannedRow::new(&self.batch_logits, 0, head.rows),
+            ScannedRow::new(&self.program.bielik().batch_logits, 0, head.rows),
             &values,
         )?;
         Ok((values, elapsed))
@@ -5392,9 +5492,13 @@ impl NativePrefillEngine {
             return Ok(elapsed);
         }
         let span = tenta_device::hot_trace::Span::inner();
-        self.batch_logits.read_f32_into(0, into)?;
+        self.program.bielik().batch_logits.read_f32_into(0, into)?;
         span.stop(tenta_device::hot_trace::Point::EngineRowReadInto);
-        self.confirm_selection(0, ScannedRow::new(&self.batch_logits, 0, head.rows), into)?;
+        self.confirm_selection(
+            0,
+            ScannedRow::new(&self.program.bielik().batch_logits, 0, head.rows),
+            into,
+        )?;
         Ok(elapsed)
     }
 
@@ -5420,7 +5524,7 @@ impl NativePrefillEngine {
             token,
             position,
         )?;
-        let selected = self.selected_token(&self.logits, 0, 0, head.rows)?;
+        let selected = self.selected_token(&self.program.bielik().logits, 0, 0, head.rows)?;
         Ok((selected, elapsed))
     }
 
@@ -5525,7 +5629,7 @@ impl NativePrefillEngine {
             let claim = Claim::step(stream.position as usize);
             raw.extend_from_slice(&self.row_for(seat, claim)?.to_le_bytes());
         }
-        self.step_positions.write(0, &raw)
+        self.program.bielik_mut().step_positions.write(0, &raw)
     }
 
     /// **One step of a batch: every stream advances by one token, sharing the weight stream a single
@@ -5558,7 +5662,7 @@ impl NativePrefillEngine {
         for stream in streams {
             self.admit_unfrozen(stream.region as usize, stream.position as usize)?;
         }
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.decode_batch_with(
@@ -5568,7 +5672,7 @@ impl NativePrefillEngine {
             resident.embedding_row_bytes,
             streams,
         );
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5610,7 +5714,7 @@ impl NativePrefillEngine {
         for stream in streams {
             self.admit_unfrozen(stream.region as usize, stream.position as usize)?;
         }
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.verify_rows_with(
@@ -5620,7 +5724,7 @@ impl NativePrefillEngine {
             resident.embedding_row_bytes,
             streams,
         );
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -5742,7 +5846,7 @@ impl NativePrefillEngine {
         for token in tokens {
             raw.extend_from_slice(&token.to_le_bytes());
         }
-        self.token_ids.write(0, &raw)?;
+        self.program.bielik_mut().token_ids.write(0, &raw)?;
         // **The width is what the matrix products run, and `real` is what answers.** They are two
         // different numbers from here down, and every stage takes the one it is entitled to: the
         // products and the elementwise passes take `count`, the attention and the selection take
@@ -5769,20 +5873,24 @@ impl NativePrefillEngine {
             Some(port) => port.slice(layers)?,
             None => layers,
         };
-        let norm_va = self.norm_weights.base(base + layers.len())?;
+        let norm_va = self
+            .program
+            .bielik()
+            .norm_weights
+            .base(base + layers.len())?;
         let vas = Vas {
-            hidden: self.working.hidden.va(),
-            normed: self.working.normed.va(),
-            normed_attention: self.normed_attention.va(),
-            half_hidden: self.working.half_hidden.va(),
-            half_feed: self.working.half_feed.va(),
-            query: self.working.query.va(),
-            key: self.working.key_stage.va(),
-            value: self.working.value_stage.va(),
-            attention: self.working.attended.va(),
-            projected: self.working.projected.va(),
-            gate: self.working.feed_a.va(),
-            up: self.working.feed_b.va(),
+            hidden: self.program.bielik().working.hidden.va(),
+            normed: self.program.bielik().working.normed.va(),
+            normed_attention: self.program.bielik().normed_attention.va(),
+            half_hidden: self.program.bielik().working.half_hidden.va(),
+            half_feed: self.program.bielik().working.half_feed.va(),
+            query: self.program.bielik().working.query.va(),
+            key: self.program.bielik().working.key_stage.va(),
+            value: self.program.bielik().working.value_stage.va(),
+            attention: self.program.bielik().working.attended.va(),
+            projected: self.program.bielik().working.projected.va(),
+            gate: self.program.bielik().working.feed_a.va(),
+            up: self.program.bielik().working.feed_b.va(),
         };
         // **Tensor-parallel: arms this card's signals and meets the other card before any segment
         // of the step is published** (ADR-0048).
@@ -5794,11 +5902,11 @@ impl NativePrefillEngine {
                 plan.push(port.import(0, vas.hidden, count * HIDDEN * 4)?);
             }
             _ => {
-                let embedding_va = self.weights.region(embedding_offset)?;
+                let embedding_va = self.program.bielik().weights.region(embedding_offset)?;
                 let arguments = vec![
                     (0, vas.hidden),
                     (8, embedding_va),
-                    (16, self.token_ids.va()),
+                    (16, self.program.bielik().token_ids.va()),
                     (32, (HIDDEN / 256) as u64),
                     (36, embedding_row_bytes as u64),
                 ];
@@ -5811,7 +5919,7 @@ impl NativePrefillEngine {
             }
         }
 
-        self.weights.tiers_mut().begin_pass()?;
+        self.program.bielik_mut().weights.tiers_mut().begin_pass()?;
         let mut streamed = Duration::ZERO;
         let mut dispatched = 0;
         for (index, layer) in layers.iter().enumerate() {
@@ -5902,7 +6010,7 @@ impl NativePrefillEngine {
             let (key_va, value_va) = self.cache_va(index);
             // Same table, same refusal, on the batched step. The arguments are written whether or
             // not the dispatch is kept, so the requirement sits with the arguments.
-            let coefficients = self.rotary.addresses()?;
+            let coefficients = self.program.bielik().rotary.addresses()?;
             if !self.omission.attention {
                 // a verify pass's rows attend through the multi-row program, which every geometry
                 // of heads this engine attends has (ADR-0049 S24-7b)
@@ -5923,8 +6031,8 @@ impl NativePrefillEngine {
                         values: value_va,
                         key_stage,
                         value_stage,
-                        scratch: self.attention_scratch.va(),
-                        positions: self.step_positions.va(),
+                        scratch: self.program.bielik().attention_scratch.va(),
+                        positions: self.program.bielik().step_positions.va(),
                         cosine: coefficients.cosine,
                         sine: coefficients.sine,
                         heads: self.heads,
@@ -6644,7 +6752,7 @@ impl NativePrefillEngine {
         // **The weights' device part off the arena's own seam, and both cache figures off the cache
         // arenas' own seams**, since every one of them can be split (slice D2). There is no number
         // at this call site for a later edit to replace: the arenas are the argument.
-        let plan = self.weights.placement(
+        let plan = self.program.bielik().weights.placement(
             self.opened_with,
             self.runner.context().device_memory()?.available(),
             self.weight_bytes,
@@ -6761,11 +6869,11 @@ impl NativePrefillEngine {
     /// The batch case of [`Self::run_output_head_logits`], and the same trade: the host gets a
     /// distribution per stream and pays a walk of the vocabulary per stream for it.
     pub fn run_output_head_batch_logits(&mut self) -> io::Result<Vec<Vec<f32>>> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome = self.run_output_head_batch_logits_with(&resident.output_norm, resident.head);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -6778,12 +6886,12 @@ impl NativePrefillEngine {
     /// row is checked against the device's own selection exactly as the collecting version checks
     /// it. Answers how many rows were written.
     pub fn run_output_head_batch_logits_into(&mut self, into: &mut [f32]) -> io::Result<usize> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome =
             self.run_output_head_batch_logits_into_with(&resident.output_norm, resident.head, into);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -6803,10 +6911,13 @@ impl NativePrefillEngine {
         for (stream, row) in into.chunks_exact_mut(head.rows).take(count).enumerate() {
             let offset = stream * head.rows * 4;
             // From the host-visible copy, as the collecting version reads it.
-            self.batch_logits.read_f32_into(offset, row)?;
+            self.program
+                .bielik()
+                .batch_logits
+                .read_f32_into(offset, row)?;
             self.confirm_selection(
                 stream,
-                ScannedRow::new(&self.batch_logits, offset, head.rows),
+                ScannedRow::new(&self.program.bielik().batch_logits, offset, head.rows),
                 row,
             )?;
         }
@@ -6823,12 +6934,12 @@ impl NativePrefillEngine {
         &mut self,
         rows: &mut [&mut [f32]],
     ) -> io::Result<usize> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome =
             self.run_output_head_batch_logits_rows_with(&resident.output_norm, resident.head, rows);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -6848,10 +6959,13 @@ impl NativePrefillEngine {
         for (stream, row) in rows.iter_mut().take(count).enumerate() {
             let offset = stream * head.rows * 4;
             // From the host-visible copy, as the collecting version reads it.
-            self.batch_logits.read_f32_into(offset, row)?;
+            self.program
+                .bielik()
+                .batch_logits
+                .read_f32_into(offset, row)?;
             self.confirm_selection(
                 stream,
-                ScannedRow::new(&self.batch_logits, offset, head.rows),
+                ScannedRow::new(&self.program.bielik().batch_logits, offset, head.rows),
                 row,
             )?;
         }
@@ -6869,10 +6983,11 @@ impl NativePrefillEngine {
             let offset = stream * head.rows * 4;
             // **From the host-visible copy, not from the head's own output.** The two hold the same
             // bytes and cost three orders of magnitude apart to read. See [`Self::batch_logits`].
-            let values = self.read_logits_row(&self.batch_logits, offset, head.rows)?;
+            let values =
+                self.read_logits_row(&self.program.bielik().batch_logits, offset, head.rows)?;
             self.confirm_selection(
                 stream,
-                ScannedRow::new(&self.batch_logits, offset, head.rows),
+                ScannedRow::new(&self.program.bielik().batch_logits, offset, head.rows),
                 &values,
             )?;
             rows.push(values);
@@ -6888,12 +7003,12 @@ impl NativePrefillEngine {
         &mut self,
         admission: DeviceArgmaxAdmission,
     ) -> io::Result<Vec<usize>> {
-        let resident = self.resident.take().ok_or_else(|| {
+        let resident = self.program.bielik_mut().resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
         let outcome =
             self.run_output_head_batch_with(&resident.output_norm, resident.head, admission);
-        self.resident = Some(resident);
+        self.program.bielik_mut().resident = Some(resident);
         outcome
     }
 
@@ -6908,7 +7023,7 @@ impl NativePrefillEngine {
         let mut selected = Vec::with_capacity(count);
         for stream in 0..count {
             selected.push(self.selected_token(
-                &self.logits,
+                &self.program.bielik().logits,
                 stream,
                 stream * head.rows * 4,
                 head.rows,
@@ -6942,25 +7057,34 @@ impl NativePrefillEngine {
                 "the batched head reports one selection per stream",
             ));
         }
-        self.norm_weights.write_final_norm(norm_weight)?;
+        self.program
+            .bielik_mut()
+            .norm_weights
+            .write_final_norm(norm_weight)?;
         let inverse = (1.0f32 / HIDDEN as f32).to_bits() as u64;
         let epsilon = u64::from(self.rms_epsilon_bits);
-        let norm_va = self.norm_weights.base(0)?;
-        let logits = self.logits.va();
+        let norm_va = self.program.bielik().norm_weights.base(0)?;
+        let logits = self.program.bielik().logits.va();
         let mut plan = Vec::with_capacity(3 + count);
         let d = self.norm_stage(
-            self.working.normed.va(),
-            self.working.hidden.va(),
+            self.program.bielik().working.normed.va(),
+            self.program.bielik().working.hidden.va(),
             norm_va + FINAL_NORM_OFFSET,
             inverse,
             epsilon,
-            self.working.hidden.va(),
+            self.program.bielik().working.hidden.va(),
             0.0,
-            self.working.half_hidden.va(),
+            self.program.bielik().working.half_hidden.va(),
             if real == 1 { 1 } else { count },
         )?;
         plan.push(d);
-        let d = self.row_stage(head, logits, self.working.half_hidden.va(), count, real)?;
+        let d = self.row_stage(
+            head,
+            logits,
+            self.program.bielik().working.half_hidden.va(),
+            count,
+            real,
+        )?;
         plan.push(d);
         // **The rows the host is about to read, moved out of the aperture by the card.**
         //
@@ -6972,7 +7096,7 @@ impl NativePrefillEngine {
         for stream in 0..real {
             let at = (stream * row_bytes) as u64;
             let arguments = vec![
-                (0, self.batch_logits.va() + at),
+                (0, self.program.bielik().batch_logits.va() + at),
                 (8, logits + at),
                 (16, quads as u64),
             ];
@@ -6988,9 +7112,12 @@ impl NativePrefillEngine {
             });
         }
         for stream in 0..real {
-            self.working.selection.arm(stream)?;
+            self.program.bielik_mut().working.selection.arm(stream)?;
             let arguments = vec![
-                (0, self.working.selection.va() + (stream * 4) as u64),
+                (
+                    0,
+                    self.program.bielik().working.selection.va() + (stream * 4) as u64,
+                ),
                 (8, logits + (stream * head.rows * 4) as u64),
                 (16, head.rows as u64),
             ];
@@ -7181,7 +7308,7 @@ impl NativePrefillEngine {
             barrier: true,
             arguments: super::qwen::gemm_arguments(
                 output,
-                self.weights.region(projection.offset)?,
+                self.program.bielik().weights.region(projection.offset)?,
                 activation,
                 projection.rows,
                 projection.columns,
@@ -7202,7 +7329,7 @@ impl NativePrefillEngine {
     ) -> io::Result<Dispatch> {
         matrix_product(Product {
             plane: projection,
-            weights: self.weights.region(projection.offset)?,
+            weights: self.program.bielik().weights.region(projection.offset)?,
             // This family packs no encoding with a scale plane of its own.
             scales: 0,
             output,
@@ -7282,7 +7409,7 @@ impl NativePrefillEngine {
         // The refusal lands here, while the plan is still being built and before a single dispatch
         // has been submitted, so a caller who never built the table gets an error naming it instead
         // of a chunk rotated by nothing.
-        let coefficients = self.rotary.addresses()?;
+        let coefficients = self.program.bielik().rotary.addresses()?;
         let arguments = vec![
             (0, buffer),
             (8, buffer),
@@ -7480,7 +7607,7 @@ impl NativePrefillEngine {
         // One stored Q4_K super-block, from the one place this tree declares it.
         let row_bytes = superblocks * 144;
         // Through the gate, so a probe cannot reach an arena address the rest of this file may not.
-        let weight_va = self.weights.region(weight_offset)?;
+        let weight_va = self.program.bielik().weights.region(weight_offset)?;
         let mut plan = Vec::with_capacity(repeats);
         for index in 0..repeats {
             let arguments = vec![
@@ -8234,7 +8361,7 @@ impl NativePrefillEngine {
         kv_stage::submit_staged_pass(
             kv_stage::StagedPass {
                 runner: &mut self.runner,
-                weights: Some(self.weights.tiers_mut()),
+                weights: Some(self.program.bielik_mut().weights.tiers_mut()),
                 stage,
                 reads,
                 arenas,
@@ -13889,7 +14016,7 @@ pub(crate) mod tests {
         // Every place a rotation's coefficients reach a kernel argument block: the chunk rotation
         // and the fused decode step, which a single step shares with a batched one since
         // speculation phase 2. Each one asks the gate.
-        let gate = format!("self.{}.addresses()?", "rotary");
+        let gate = format!("self.program.bielik().{}.addresses()?", "rotary");
         assert_eq!(
             text.matches(gate.as_str()).count(),
             2,
@@ -14067,15 +14194,17 @@ pub(crate) mod tests {
         // decode embedding, the stage products, the one-row products of `row_stage` (speculation
         // phase 2), and `gemv_probe` — which is a development probe and asks the gate for exactly
         // that reason, so a probe cannot reach an arena address the rest of this file may not.
-        let region_gate = format!("self.{}.region(", "weights");
+        // (read with no whitespace: a chain the formatter wraps is the same reader)
+        let packed: String = text.split_whitespace().collect();
+        let region_gate = format!("self.program.bielik().{}.region(", "weights");
         assert_eq!(
-            text.matches(&region_gate).count(),
+            packed.matches(&region_gate).count(),
             5,
             "an arena reader was added or removed without its gate"
         );
         let base_gate = format!("{}{}", ".norm_weights", ".base(");
         assert_eq!(
-            text.matches(&base_gate).count(),
+            packed.matches(&base_gate).count(),
             4,
             "a norm reader was added or removed without its gate"
         );
@@ -14429,7 +14558,7 @@ pub(crate) mod tests {
     ///
     /// A text assertion over this file, and it says so. There is no way to build a
     /// [`NativePrefillEngine`] without a device; the mutation this exists for — reading the single
-    /// step's row back from `self.logits` — compiles, runs, answers correctly and only shows up as a
+    /// step's row back from `self.program.bielik().logits` — compiles, runs, answers correctly and only shows up as a
     /// number in a benchmark: a row behind the PCIe aperture costs milliseconds to read.
     #[test]
     fn the_decode_step_writes_scans_and_reads_one_buffer() {
@@ -14451,9 +14580,9 @@ pub(crate) mod tests {
             "the single step's head is not the batched head"
         );
         for reader in [
-            "ScannedRow::new(&self.batch_logits, 0, head.rows)",
-            "self.read_logits_row(&self.batch_logits, 0, head.rows)",
-            "self.batch_logits.read_f32_into(0, into)?",
+            "ScannedRow::new(&self.program.bielik().batch_logits, 0, head.rows)",
+            "self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)",
+            "self.program.bielik().batch_logits.read_f32_into(0, into)?",
         ] {
             assert!(
                 source.contains(reader),
@@ -14462,25 +14591,25 @@ pub(crate) mod tests {
         }
         // **No host readback names the head's own VRAM buffer, and that is the stronger rule.**
         //
-        // This used to assert that the prefill head reads `self.logits`, which kept the two heads on
+        // This used to assert that the prefill head reads `self.program.bielik().logits`, which kept the two heads on
         // separate buffers and stopped there. Measured with `examples/logit-readback-profile`, a host
         // read of one row out of that buffer costs `6 748 µs` against `13.5 µs` out of a host-visible
         // one — five hundred times — because it is VRAM behind the PCIe aperture. The batched head
         // was doing it once a stream and gave back most of what batching bought; the prefill head was
         // doing it once a prompt, a seventh of the time to first token. Both now let the card copy the
         // row out with `Program::CopyFlat` and read it from GTT, so what this file must never grow back is a
-        // **host read of `self.logits` at all**.
+        // **host read of `self.program.bielik().logits` at all**.
         assert!(
-            !source.contains("read_logits_row(&self.logits"),
+            !source.contains("read_logits_row(&self.program.bielik().logits"),
             "a host readback of the head's VRAM buffer is back; a row there costs 6.7 ms"
         );
         assert!(
-            !source.contains("ScannedRow::new(&self.logits"),
+            !source.contains("ScannedRow::new(&self.program.bielik().logits"),
             "a selection check reads the head's VRAM buffer; a row there costs 6.7 ms"
         );
         for reader in [
-            "self.read_logits_row(&self.batch_logits, 0, head.rows)",
-            "self.read_logits_row(&self.batch_logits, offset, head.rows)",
+            "self.read_logits_row(&self.program.bielik().batch_logits, 0, head.rows)",
+            "self.read_logits_row(&self.program.bielik().batch_logits, offset, head.rows)",
         ] {
             assert!(
                 source.contains(reader),
@@ -14542,7 +14671,7 @@ pub(crate) mod tests {
                 .split_once("\n    }\n")
                 .unwrap_or_else(|| panic!("{name} does not end"));
             assert!(
-                body.contains("self.resident.take()"),
+                body.contains("self.program.bielik_mut().resident.take()"),
                 "{name} stopped reading the resident model"
             );
             assert!(
@@ -14551,7 +14680,7 @@ pub(crate) mod tests {
                  encodings of one rule, which is what this test exists for"
             );
             assert!(
-                body.contains("self.resident = Some(resident);"),
+                body.contains("self.program.bielik_mut().resident = Some(resident);"),
                 "{name} takes the resident model and does not give it back"
             );
         }
@@ -14559,7 +14688,9 @@ pub(crate) mod tests {
         // And the count: exactly one `take` site per entry point, so one more cannot be added
         // without being named above.
         assert_eq!(
-            shipped.matches("self.resident.take()").count(),
+            shipped
+                .matches("self.program.bielik_mut().resident.take()")
+                .count(),
             RESIDENT.len(),
             "the number of resident entry points changed and the list above did not"
         );
