@@ -322,7 +322,8 @@ pub use config::{
 };
 pub use encode::{EncoderOutcome, PreprocessingVersions, ResultCacheKey, ResultKeyInput};
 pub use entry::{
-    EncoderAnswer, ServingAnswer, ServingEntry, ServingOutcome, StagedEncode, TensorGraphAnswer,
+    EncodeRound, EncoderAnswer, ServingAnswer, ServingEntry, ServingOutcome, StagedEncode,
+    TensorGraphAnswer,
 };
 pub use error::{ServingRefusal, ServingRefusalView, ServingResult, SpeechCode};
 pub use execute::{

@@ -6530,7 +6530,8 @@ impl ServingHost {
     }
 
     /// **Runs staged encoder requests of one model through shared forward passes and writes each
-    /// its own answer** (TF-P02-105), on the socket it arrived on, in the order they were staged.
+    /// its own answer** (TF-P02-105), on the socket it arrived on, in the order they were staged:
+    /// each as soon as the call holding its inputs has run, before the next call starts.
     #[allow(clippy::too_many_arguments)]
     fn answer_encoders(
         &self,
@@ -6548,8 +6549,13 @@ impl ServingHost {
         if staged.is_empty() {
             return;
         }
-        let outcomes = driver.finish_encoders(staged, encoder, results, clock, audit);
-        for ((at, mut seated), outcome) in owners.into_iter().zip(outcomes) {
+        let mut round = tenta_serving::EncodeRound::new(staged);
+        for (at, mut seated) in owners {
+            let Some(outcome) =
+                driver.finish_next_encoder(&mut round, encoder, results, clock, &mut *audit)
+            else {
+                break;
+            };
             // **an encode the one budget cannot back now waits** (AMD's review M2 of 2026-11-17): back to the head of the
             // queue inside the pool's drain deadline, answered as a room refusal only past it
             if let Err(ServingRefusal::EncoderRoomShort { detail }) = &outcome

@@ -1000,8 +1000,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         audit: &mut dyn AuditSink,
     ) -> ServingResult<crate::entry::ServingOutcome> {
         let staged = self.stage_encoder(request, ports, &*encoder, results, clock, audit)?;
-        self.finish_encoders(vec![staged], encoder, results, clock, audit)
-            .pop()
+        let mut round = crate::entry::EncodeRound::new(vec![staged]);
+        self.finish_next_encoder(&mut round, encoder, results, clock, audit)
             .unwrap_or(Err(ServingRefusal::PortNotInstalled {
                 port: "an answer the encoder flow produced",
             }))
@@ -1009,8 +1009,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
 
     /// **Steps 1 to 7 of one embedding or reranking request** (TF-P02-105): authentication, quota,
     /// tokenization and the result-cache lookups, with nothing run on the device. The staged
-    /// request is answered by [`Self::finish_encoders`], alone or with the others the host staged
-    /// for its model. A generation or tensor-graph request is refused.
+    /// request is answered by [`Self::finish_next_encoder`] in an [`crate::entry::EncodeRound`], alone
+    /// or with the others the host staged for its model. A generation or tensor-graph request is refused.
     pub fn stage_encoder<
         'r,
         E: crate::ports::EncoderModel,
@@ -1055,25 +1055,27 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         )
     }
 
-    /// **Answers several staged requests of one model through shared forward passes**
-    /// (TF-P02-105): the answers of [`Self::serve_encoder`] each, bit for bit, in the staged
-    /// requests' order, one result apiece (see [`crate::entry::ServingEntry::finish_encodes`] for
-    /// how they are packed).
-    pub fn finish_encoders<E: crate::ports::EncoderModel, C: crate::ports::EmbeddingResultCache>(
+    /// **The next answer of a round of staged requests of one model, their forward passes shared**
+    /// (TF-P02-105): the answer of [`Self::serve_encoder`], bit for bit, of the round's next request
+    /// in the staged order; `None` once the round is answered. A request is answered as soon as the
+    /// call holding its missed inputs has run, so the caller writes each answer before it asks for
+    /// the next (see [`crate::entry::ServingEntry::finish_next_encode`] for how calls are cut).
+    pub fn finish_next_encoder<
+        E: crate::ports::EncoderModel,
+        C: crate::ports::EmbeddingResultCache,
+    >(
         &mut self,
-        staged: Vec<crate::entry::StagedEncode<'_>>,
+        round: &mut crate::entry::EncodeRound<'_>,
         encoder: &mut E,
         results: &mut C,
         clock: &dyn SecureClock,
         audit: &mut dyn AuditSink,
-    ) -> Vec<ServingResult<crate::entry::ServingOutcome>> {
+    ) -> Option<ServingResult<crate::entry::ServingOutcome>> {
         self.entry
-            .finish_encodes(staged, encoder, results, clock, audit)
-            .into_iter()
+            .finish_next_encode(round, encoder, results, clock, audit)
             .map(|answer| {
                 answer.map(|answer| crate::entry::ServingOutcome::Encoded(Box::new(answer)))
             })
-            .collect()
     }
 
     /// **The tenant `presented` authenticates as**, by the entry's full check that opens nothing

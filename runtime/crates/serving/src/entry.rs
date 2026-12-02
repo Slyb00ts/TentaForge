@@ -2546,7 +2546,7 @@ impl ServingEntry {
 
     /// Chapter 38.2: the encoder flow, with no decode loop and no state budget.
     ///
-    /// One request is a batch of one: the same code as [`Self::finish_encodes`], so a request's
+    /// One request is a round of one: the same code as [`Self::finish_next_encode`], so a request's
     /// answer does not depend on whether others rode with it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode<E: EncoderModel, C: EmbeddingResultCache>(
@@ -2567,8 +2567,8 @@ impl ServingEntry {
             timeline: timeline.clone(),
         };
         let staged = self.stage_encode(job, &*encoder, results)?;
-        self.finish_encodes(vec![staged], encoder, results, clock, audit)
-            .pop()
+        let mut round = EncodeRound::new(vec![staged]);
+        self.finish_next_encode(&mut round, encoder, results, clock, audit)
             .unwrap_or(Err(ServingRefusal::PortNotInstalled {
                 port: "an answer the encoder flow produced",
             }))
@@ -2576,7 +2576,7 @@ impl ServingEntry {
 
     /// **Steps 5 to 7 of one prepared encoder request** (TF-P02-105): its fingerprints and cache
     /// lookups, with nothing run on the device. The staged request is closed by
-    /// [`Self::finish_encodes`], alone or with others of its model.
+    /// [`Self::finish_next_encode`], alone or in an [`EncodeRound`] with others of its model.
     pub(crate) fn stage_encode<'r, E: EncoderModel, C: EmbeddingResultCache>(
         &mut self,
         job: EncodeJob<'r>,
@@ -2624,112 +2624,101 @@ impl ServingEntry {
         })
     }
 
-    /// **Several staged encoder requests of one model, their forward passes shared**
-    /// (TF-P02-105): the inputs the cache did not answer go through as few calls of the encode
-    /// word as the bounds allow (requests of one kind, pooled or scored, together; at most
-    /// [`crate::encoder_model::ENCODER_MAX_INPUTS`] inputs, the word's own bound, and
-    /// [`StagedEncode::pass_rows`] rows a call), and every request then finishes alone. Each input
-    /// is answered bit for bit as the word answers it alone, so a request's answer is the same
-    /// alone and inside any batch.
+    /// **The next answer of a round of staged encoder requests of one model, their forward passes
+    /// shared** (TF-P02-105): the inputs the cache did not answer go through as few calls of the
+    /// encode word as the bounds allow ([`EncodeRound::new`] cuts them), and each request finishes
+    /// alone as soon as the call holding its missed inputs has run. Each input is answered bit for
+    /// bit as the word answers it alone, so a request's answer is the same alone and inside any
+    /// round; only the time of the answer depends on its place in the round.
     ///
-    /// The answers come back in the staged requests' order, each its own result: a shared pass
-    /// that fails is run again one request at a time, so the request at fault is the one that is
-    /// refused. A listwise request has its own word and runs alone.
-    pub(crate) fn finish_encodes<E: EncoderModel, C: EmbeddingResultCache>(
+    /// The answers come in the staged requests' order, one a call, each its own result; `None` once
+    /// every request of the round is answered. The caller hands each answer to its client before it
+    /// asks for the next, so a request waits only for the calls up to its own, never for the
+    /// round's last. A shared pass that fails is run again one request at a time, so the request at
+    /// fault is the one that is refused. A listwise request has its own word and runs at its turn.
+    pub(crate) fn finish_next_encode<E: EncoderModel, C: EmbeddingResultCache>(
         &mut self,
-        mut staged: Vec<StagedEncode<'_>>,
+        round: &mut EncodeRound<'_>,
         encoder: &mut E,
         results: &mut C,
         clock: &dyn SecureClock,
         audit: &mut dyn AuditSink,
-    ) -> Vec<ServingResult<EncoderAnswer>> {
-        // Step 8, shared: the missed inputs of each kind, in request order, cut into calls.
-        for cross_encoder in [false, true] {
-            let mut group: Vec<&mut StagedEncode<'_>> = Vec::new();
-            let (mut inputs, mut tokens) = (0_usize, 0_usize);
-            for item in &mut staged {
-                let (rows, row_tokens) = item.missed_demand(cross_encoder);
-                if rows == 0 {
-                    continue;
-                }
-                if !group.is_empty()
-                    && (inputs + rows > crate::encoder_model::ENCODER_MAX_INPUTS
-                        || tokens + row_tokens > item.pass_rows())
-                {
-                    StagedEncode::run_group(&mut group, encoder, cross_encoder);
-                    group.clear();
-                    (inputs, tokens) = (0, 0);
-                }
-                inputs += rows;
-                tokens += row_tokens;
-                group.push(item);
-            }
-            if !group.is_empty() {
-                StagedEncode::run_group(&mut group, encoder, cross_encoder);
-            }
+    ) -> Option<ServingResult<EncoderAnswer>> {
+        let at = round.next;
+        // Step 8, shared: the call holding this request's missed inputs, run at the first of its
+        // members the round reaches (its lowest, so every member is still staged).
+        if let Some(group) = round.group_of.get(at).copied().flatten() {
+            round.run_group(group, encoder);
         }
+        let one = round.staged.get_mut(at)?.take()?;
+        round.next += 1;
+        Some(self.close_encode(one, encoder, results, clock, audit))
+    }
 
-        // Steps 9 to 11 of every request, then the entry's own close.
-        staged
-            .into_iter()
-            .map(|one| {
-                let StagedEncode {
-                    request,
-                    context,
-                    resolved,
-                    preprocessing,
-                    input_tokens,
-                    hold,
-                    mut trace,
-                    mut timeline,
-                    identifier,
-                    flow,
-                    vectors,
-                } = one;
-                let outcome = match flow {
-                    crate::encode::EncoderFlow::Listwise => crate::encode::run_encoder_flow(
+    /// Steps 9 to 11 of one staged request whose forward pass has run, then the entry's own close.
+    fn close_encode<E: EncoderModel, C: EmbeddingResultCache>(
+        &mut self,
+        one: StagedEncode<'_>,
+        encoder: &mut E,
+        results: &mut C,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<EncoderAnswer> {
+        let StagedEncode {
+            request,
+            context,
+            resolved,
+            preprocessing,
+            input_tokens,
+            hold,
+            mut trace,
+            mut timeline,
+            identifier,
+            flow,
+            vectors,
+        } = one;
+        let outcome = match flow {
+            crate::encode::EncoderFlow::Listwise => crate::encode::run_encoder_flow(
+                request,
+                &context,
+                &resolved,
+                &input_tokens,
+                &preprocessing,
+                &self.rerank,
+                encoder,
+                results,
+                &mut trace,
+                &mut timeline,
+            ),
+            crate::encode::EncoderFlow::Pointwise(flow) => vectors
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .and_then(|vectors| {
+                    crate::encode::finish_encoder_flow(
+                        flow,
                         request,
-                        &context,
-                        &resolved,
                         &input_tokens,
-                        &preprocessing,
-                        &self.rerank,
-                        encoder,
+                        vectors,
                         results,
                         &mut trace,
                         &mut timeline,
-                    ),
-                    crate::encode::EncoderFlow::Pointwise(flow) => vectors
-                        .unwrap_or_else(|| Ok(Vec::new()))
-                        .and_then(|vectors| {
-                            crate::encode::finish_encoder_flow(
-                                flow,
-                                request,
-                                &input_tokens,
-                                vectors,
-                                results,
-                                &mut trace,
-                                &mut timeline,
-                            )
-                        }),
-                }?;
-                self.gate.still_authorised(
-                    &context,
-                    clock,
-                    AuthorizedOperationKind::OutboxDispatch,
-                    audit,
-                )?;
-                self.governor.settle(hold, 0);
-                Ok(EncoderAnswer {
-                    request: identifier,
-                    outcome,
-                    trace,
-                    timeline,
-                    // No point is defined for chapter 38.2. See `EncoderAnswer::measurement_point`.
-                    measurement_point: None,
-                })
-            })
-            .collect()
+                    )
+                }),
+        }?;
+        self.gate.still_authorised(
+            &context,
+            clock,
+            AuthorizedOperationKind::OutboxDispatch,
+            audit,
+        )?;
+        self.governor.settle(hold, 0);
+        Ok(EncoderAnswer {
+            request: identifier,
+            outcome,
+            trace,
+            timeline,
+            // No point is defined for chapter 38.2. See `EncoderAnswer::measurement_point`.
+            measurement_point: None,
+        })
     }
 
     /// The next request identifier. Refuses rather than wrapping: a reused identifier is a reused
@@ -2802,9 +2791,8 @@ fn refuse_more_tokens_than_allowed(
     Ok(total)
 }
 
-/// **One encoder request between its lookup and its close** inside
-/// [`ServingEntry::finish_encodes`]: what steps 1 to 7 left, and the vectors the shared forward
-/// pass answered for its missed inputs.
+/// **One encoder request between its lookup and its close** inside an [`EncodeRound`]: what steps
+/// 1 to 7 left, and the vectors the shared forward pass answered for its missed inputs.
 pub struct StagedEncode<'r> {
     request: &'r ServingRequest,
     context: SecurityContext,
@@ -2895,7 +2883,105 @@ impl StagedEncode<'_> {
     }
 }
 
-/// **One prepared encoder request for [`ServingEntry::finish_encodes`]**: the request, what steps 1
+/// **Staged encoder requests of one model, answered one at a time as their shared forward passes
+/// run** (TF-P02-105): [`ServingEntry::finish_next_encode`] gives the next answer. The calls are
+/// cut once, here, in request order; a call runs when the round reaches the first request it
+/// holds, so the answers come first in, first out, and a request never waits for a call past its
+/// own.
+///
+/// **A round is drained to its end**: each request's admission hold is settled by its own answer,
+/// and a round dropped half drained would leave the rest of its holds unsettled.
+pub struct EncodeRound<'r> {
+    /// The staged requests in their order; a request leaves when it is answered.
+    staged: Vec<Option<StagedEncode<'r>>>,
+    /// The calls of the encode word: their kind, their members in request order, whether they ran.
+    groups: Vec<EncodeGroup>,
+    /// The call holding each request's missed inputs; `None` for a request that owes none.
+    group_of: Vec<Option<usize>>,
+    /// The next request to answer.
+    next: usize,
+}
+
+/// One call of the encode word inside an [`EncodeRound`].
+struct EncodeGroup {
+    cross_encoder: bool,
+    members: Vec<usize>,
+    ran: bool,
+}
+
+impl<'r> EncodeRound<'r> {
+    /// **Cuts the staged requests' missed inputs into calls**: of each kind, pooled or scored, in
+    /// request order, at most [`crate::encoder_model::ENCODER_MAX_INPUTS`] inputs, the word's own
+    /// bound, and [`StagedEncode::pass_rows`] rows a call. A request's inputs are never split
+    /// across calls.
+    #[must_use]
+    pub fn new(staged: Vec<StagedEncode<'r>>) -> Self {
+        let mut groups = Vec::new();
+        let mut group_of = vec![None; staged.len()];
+        for cross_encoder in [false, true] {
+            let mut members: Vec<usize> = Vec::new();
+            let (mut inputs, mut tokens) = (0_usize, 0_usize);
+            for (at, item) in staged.iter().enumerate() {
+                let (rows, row_tokens) = item.missed_demand(cross_encoder);
+                if rows == 0 {
+                    continue;
+                }
+                if !members.is_empty()
+                    && (inputs + rows > crate::encoder_model::ENCODER_MAX_INPUTS
+                        || tokens + row_tokens > item.pass_rows())
+                {
+                    groups.push(EncodeGroup {
+                        cross_encoder,
+                        members: std::mem::take(&mut members),
+                        ran: false,
+                    });
+                    (inputs, tokens) = (0, 0);
+                }
+                inputs += rows;
+                tokens += row_tokens;
+                if let Some(slot) = group_of.get_mut(at) {
+                    *slot = Some(groups.len());
+                }
+                members.push(at);
+            }
+            if !members.is_empty() {
+                groups.push(EncodeGroup {
+                    cross_encoder,
+                    members,
+                    ran: false,
+                });
+            }
+        }
+        Self {
+            staged: staged.into_iter().map(Some).collect(),
+            groups,
+            group_of,
+            next: 0,
+        }
+    }
+
+    /// Runs call `group` once; a call that ran already is left alone.
+    fn run_group<E: EncoderModel>(&mut self, group: usize, encoder: &mut E) {
+        let Some(call) = self.groups.get_mut(group) else {
+            return;
+        };
+        if call.ran {
+            return;
+        }
+        call.ran = true;
+        let (cross_encoder, members) = (call.cross_encoder, &call.members);
+        let mut riders: Vec<&mut StagedEncode<'r>> = self
+            .staged
+            .iter_mut()
+            .enumerate()
+            .filter(|(at, _)| members.binary_search(at).is_ok())
+            .filter_map(|(_, one)| one.as_mut())
+            .collect();
+        StagedEncode::run_group(&mut riders, encoder, cross_encoder);
+    }
+}
+
+/// **One prepared encoder request for an [`EncodeRound`]**: the request, what steps 1
 /// to 6 produced, and the trace and timeline it has so far.
 pub(crate) struct EncodeJob<'r> {
     pub(crate) request: &'r ServingRequest,

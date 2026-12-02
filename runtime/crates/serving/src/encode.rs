@@ -248,7 +248,7 @@ pub(crate) enum EncoderFlow {
 /// (TF-P02-105): the fingerprint and the cache lookup of every input are done, and what the cache
 /// did not answer waits for a forward pass. The pass may be this request's alone
 /// ([`run_encoder_flow`]) or shared with other requests' misses of the same kind
-/// ([`crate::entry::ServingEntry::finish_encodes`]); either way [`finish_encoder_flow`] takes the vectors
+/// ([`crate::entry::ServingEntry::finish_next_encode`]); either way [`finish_encoder_flow`] takes the vectors
 /// the pass answered, so a request's steps 9 to 11 are one code for both.
 #[derive(Debug)]
 pub(crate) struct PointwiseFlow {
@@ -307,7 +307,7 @@ pub(crate) fn forward_pass<E: EncoderModel>(
 /// the absence rather than having to know about it.
 ///
 /// This is one request alone; [`begin_encoder_flow`] and [`finish_encoder_flow`] are its two
-/// halves, which [`crate::entry::ServingEntry::finish_encodes`] runs around one forward pass shared
+/// halves, which [`crate::entry::ServingEntry::finish_next_encode`] runs around one forward pass shared
 /// by several requests. A request's answer is the same either way (the encode word answers each
 /// input bit for bit as it would alone).
 #[allow(clippy::too_many_arguments)]

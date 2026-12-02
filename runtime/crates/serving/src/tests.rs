@@ -18116,7 +18116,7 @@ fn the_concurrent_driver_serves_an_encoder_request_whole_on_a_free_seat() {
 /// are the same alone and inside any batch).
 ///
 /// Four requests (two embeddings of different shapes, a rerank by cosine, and one refused for
-/// its credential) are staged and answered through `stage_encoder` / `finish_encoders`: the encoder sees exactly one call of its many-input word for the pooled
+/// its credential) are staged and answered through `stage_encoder` / `finish_next_encoder`: the encoder sees exactly one call of its many-input word for the pooled
 /// inputs, the refused request fails alone, and every answer equals the answer of the same request
 /// served by `serve_encoder` on its own.
 ///
@@ -18203,10 +18203,17 @@ fn concurrent_encoder_requests_share_one_pass_and_answer_as_each_alone() {
             Err(refusal) => together.push(Some(Err(refusal))),
         }
     }
-    let answers =
-        world
-            .serving
-            .finish_encoders(staged, &mut encoder, &mut results, &clock, &mut world.audit);
+    let mut round = crate::entry::EncodeRound::new(staged);
+    let answers = std::iter::from_fn(|| {
+        world.serving.finish_next_encoder(
+            &mut round,
+            &mut encoder,
+            &mut results,
+            &clock,
+            &mut world.audit,
+        )
+    })
+    .collect::<Vec<_>>();
     for (index, answer) in staged_at.into_iter().zip(answers) {
         together[index] = Some(answer);
     }
@@ -18296,16 +18303,252 @@ fn a_shared_pass_is_cut_where_its_rows_fill_the_models_window() {
         })
         .collect();
     assert!(staged.iter().all(|one| one.missed_tokens() == 500));
-    let answers =
-        world
-            .serving
-            .finish_encoders(staged, &mut encoder, &mut results, &clock, &mut world.audit);
+    let mut round = crate::entry::EncodeRound::new(staged);
+    let answers = std::iter::from_fn(|| {
+        world.serving.finish_next_encoder(
+            &mut round,
+            &mut encoder,
+            &mut results,
+            &clock,
+            &mut world.audit,
+        )
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 3);
     assert!(answers.iter().all(Result::is_ok));
     assert_eq!(
         encoder.many_calls(),
         2,
         "two requests fill the 1,024-row pass, the third is a pass of its own"
     );
+}
+
+/// **An encoder that writes down every call of its many-input word**, and refuses every input of
+/// `refused` tokens, so a test can see when each call ran against when each answer came out and
+/// which requests a failing call refuses. Its vectors are [`FixtureEncoderModel`]'s.
+struct WatchedEncoder {
+    inner: FixtureEncoderModel,
+    events: Vec<String>,
+    refused: Option<usize>,
+}
+
+impl WatchedEncoder {
+    fn new(refused: Option<usize>) -> Self {
+        Self {
+            inner: FixtureEncoderModel::new(),
+            events: Vec::new(),
+            refused,
+        }
+    }
+}
+
+impl crate::ports::EncoderModel for WatchedEncoder {
+    fn encode_and_pool(&mut self, tokens: &[u32]) -> ServingResult<Vec<f32>> {
+        if Some(tokens.len()) == self.refused {
+            return Err(ServingRefusal::RequestFieldMissing { field: "input" });
+        }
+        crate::ports::EncoderModel::encode_and_pool(&mut self.inner, tokens)
+    }
+
+    fn encode_and_pool_many(&mut self, inputs: &[&[u32]]) -> ServingResult<Vec<Vec<f32>>> {
+        self.events.push(format!("call of {} inputs", inputs.len()));
+        inputs
+            .iter()
+            .map(|tokens| self.encode_and_pool(tokens))
+            .collect()
+    }
+
+    fn current_versions(&self) -> ServingResult<tenta_request_runtime::intake::PinnedVersions> {
+        crate::ports::EncoderModel::current_versions(&self.inner)
+    }
+}
+
+/// Three embedding requests of `lengths` tokens each (the fixture tokenizes a byte a token).
+fn embeddings_of(lengths: &[usize]) -> Vec<ServingRequest> {
+    lengths
+        .iter()
+        .enumerate()
+        .map(|(at, length)| {
+            ServingRequest::encoder(
+                credential(),
+                ServiceClass::Embedding,
+                MODEL,
+                vec![format!("{at}{}", "x".repeat(length - 1))],
+            )
+        })
+        .collect()
+}
+
+/// **A request of a round is answered as soon as the call holding its inputs has run, before the
+/// round's next call** (the NVIDIA session's rerank burst of 2026-12-02: every request answered
+/// only when the whole burst was done). Three requests of 500 tokens cut into calls {0, 1} and
+/// {2}: the first two answers come out between the two calls, the third after the second, and
+/// every answer equals the same request served alone, bit for bit.
+///
+/// **Mutation caught:** running every call of the round before the first answer (the events read
+/// call, call, answer, answer, answer), answers out of the staged order, a call run twice.
+#[test]
+fn a_rounds_request_is_answered_before_the_next_call_runs() {
+    let mut world =
+        ConcurrentWorld::over(ScriptedSteps::new(vec![0; 24])).expect("a one-seat world");
+    let requests = embeddings_of(&[500, 500, 500]);
+    let clock = clock();
+    let ports = InstalledPorts {
+        verifier: Some(&world.verifier),
+        template: Some(&world.template),
+        encoder: Some(&world.prompt_encoder),
+        catalog: Some(&world.catalog),
+    };
+    let mut solo_encoder = FixtureEncoderModel::new();
+    let mut solo_results = FixtureResultCache::new();
+    let solo: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            world
+                .serving
+                .serve_encoder(
+                    request,
+                    &ports,
+                    &mut solo_encoder,
+                    &mut solo_results,
+                    &clock,
+                    &mut world.audit,
+                )
+                .expect("a request is served alone")
+        })
+        .collect();
+    let mut encoder = WatchedEncoder::new(None);
+    let mut results = FixtureResultCache::new();
+    let staged: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            world
+                .serving
+                .stage_encoder(
+                    request,
+                    &ports,
+                    &encoder,
+                    &mut results,
+                    &clock,
+                    &mut world.audit,
+                )
+                .expect("a request stages")
+        })
+        .collect();
+    let mut round = crate::entry::EncodeRound::new(staged);
+    let mut answers = Vec::new();
+    while let Some(answer) = world.serving.finish_next_encoder(
+        &mut round,
+        &mut encoder,
+        &mut results,
+        &clock,
+        &mut world.audit,
+    ) {
+        encoder.events.push(format!("answer {}", answers.len()));
+        answers.push(answer.expect("every request is answered"));
+    }
+    assert_eq!(
+        encoder.events,
+        [
+            "call of 2 inputs",
+            "answer 0",
+            "answer 1",
+            "call of 1 inputs",
+            "answer 2"
+        ],
+        "a request is answered as soon as its own call ran, before the round's next call"
+    );
+    for (index, (together, alone)) in answers.iter().zip(&solo).enumerate() {
+        let (ServingOutcome::Encoded(together), ServingOutcome::Encoded(alone)) = (together, alone)
+        else {
+            panic!("request {index} was not answered as an encoder answer");
+        };
+        assert_eq!(
+            together.outcome().pooled(),
+            alone.outcome().pooled(),
+            "request {index}: the same vectors in a round and alone"
+        );
+    }
+}
+
+/// **A call that fails refuses only the requests whose inputs fail, and the round goes on**: of
+/// three requests cut into calls {0, 1} and {2}, request 1's input is refused by the word; the
+/// shared call is run again one request at a time, request 0 is answered as alone, request 1 is
+/// refused, and request 2, whose call comes after, is answered as alone.
+///
+/// **Mutation caught:** a failing shared call that refuses every member, a refusal that ends the
+/// round, a refused request that takes its neighbour's answer.
+#[test]
+fn a_failing_call_refuses_only_its_own_request_and_the_round_goes_on() {
+    let mut world =
+        ConcurrentWorld::over(ScriptedSteps::new(vec![0; 24])).expect("a one-seat world");
+    let requests = embeddings_of(&[500, 499, 500]);
+    let clock = clock();
+    let ports = InstalledPorts {
+        verifier: Some(&world.verifier),
+        template: Some(&world.template),
+        encoder: Some(&world.prompt_encoder),
+        catalog: Some(&world.catalog),
+    };
+    let mut solo_encoder = WatchedEncoder::new(Some(499));
+    let mut solo_results = FixtureResultCache::new();
+    let solo: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            world.serving.serve_encoder(
+                request,
+                &ports,
+                &mut solo_encoder,
+                &mut solo_results,
+                &clock,
+                &mut world.audit,
+            )
+        })
+        .collect();
+    let mut encoder = WatchedEncoder::new(Some(499));
+    let mut results = FixtureResultCache::new();
+    let staged: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            world
+                .serving
+                .stage_encoder(
+                    request,
+                    &ports,
+                    &encoder,
+                    &mut results,
+                    &clock,
+                    &mut world.audit,
+                )
+                .expect("a request stages")
+        })
+        .collect();
+    let mut round = crate::entry::EncodeRound::new(staged);
+    let answers = std::iter::from_fn(|| {
+        world.serving.finish_next_encoder(
+            &mut round,
+            &mut encoder,
+            &mut results,
+            &clock,
+            &mut world.audit,
+        )
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 3, "every request of the round is answered");
+    assert_eq!(
+        answers[1].as_ref().map(|_| ()),
+        Err(&ServingRefusal::RequestFieldMissing { field: "input" }),
+        "the request whose input the word refuses is refused"
+    );
+    assert!(solo[1].is_err(), "it is refused alone as well");
+    for index in [0, 2] {
+        let (Ok(ServingOutcome::Encoded(together)), Ok(ServingOutcome::Encoded(alone))) =
+            (&answers[index], &solo[index])
+        else {
+            panic!("request {index} was not answered");
+        };
+        assert_eq!(together.outcome().pooled(), alone.outcome().pooled());
+    }
 }
 
 /// **A generation request to an encoder-only model is refused by identity at step 2** (TF-P02-079
