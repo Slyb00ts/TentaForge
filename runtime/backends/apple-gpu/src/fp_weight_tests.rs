@@ -1341,6 +1341,39 @@ fn encoder_pass_products_at_8192_rows() {
             }
             let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
             flops_layer += flops;
+            // cold weights: four copies, one a dispatch, so no dispatch finds its weights in a cache the one before
+            // filled (a served pass reads each matrix once)
+            let copies: Vec<MetalBuffer> = (0..4_u8)
+                .map(|copy| {
+                    filled(
+                        device,
+                        &content
+                            .iter()
+                            .map(|byte| byte ^ (copy & 0x0F))
+                            .collect::<Vec<u8>>(),
+                    )
+                })
+                .collect();
+            for tile in [128_usize, 64] {
+                let mut cold = f64::MAX;
+                for _ in 0..4 {
+                    let dispatches: Vec<_> = outputs
+                        .iter_mut()
+                        .zip(&copies)
+                        .map(|(output, weights)| {
+                            kernels
+                                .gemm_mpp_f16_tiled(shape, tile, weights, &half_input, output)
+                                .expect("a dispatch")
+                        })
+                        .collect();
+                    cold = cold.min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+                }
+                eprintln!(
+                    "PASSGEMM {format:?} (cold weights, tile {tile}) {tokens}x{rows}x{columns}: {:.3} ms, {:.1} TFLOPS",
+                    cold * 1e3,
+                    flops / cold / 1e12
+                );
+            }
             let mut narrow = f64::MAX;
             for _ in 0..4 {
                 let dispatches: Vec<_> = outputs

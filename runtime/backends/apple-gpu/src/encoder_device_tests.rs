@@ -788,97 +788,117 @@ fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder
 #[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn diagnostic_encoder_attention_at_long_inputs() {
     let device = MetalDevice::open_default().expect("designated Metal device");
-    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
-    let (query_heads, kv_heads, width) = (32_usize, 8_usize, 128_usize);
-    for length in [8_192_usize, 32_768] {
-        let blocks = length.div_ceil(16);
-        let q: Vec<f32> = (0..length * query_heads * width)
-            .map(|i| ((i.wrapping_mul(2_654_435_761) >> 7) % 257) as f32 / 256.0 - 0.5)
-            .collect();
-        let paging = KvPaging::new((kv_heads * width) as u32, 16, blocks as u32).unwrap();
-        let cache = |salt: usize| -> Vec<u8> {
-            (0..length * kv_heads * width)
-                .flat_map(|i| {
-                    f32_to_fp16(((i.wrapping_mul(40_503) + salt) % 199) as f32 / 128.0 - 0.75)
-                        .to_le_bytes()
-                })
-                .collect()
-        };
-        let query = uploaded(&device, &floats(&q)).unwrap();
-        let keys = uploaded(&device, &cache(3)).unwrap();
-        let values = uploaded(&device, &cache(11)).unwrap();
-        let table_bytes: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
-        let table = uploaded(&device, &table_bytes).unwrap();
-        let mut words: Vec<u32> = Vec::new();
-        for first in (0..length).step_by(64) {
-            words.extend([
-                0,
-                length as u32,
-                0,
-                first as u32,
-                (length - first).min(64) as u32,
-            ]);
-        }
-        let tiles = uploaded(
-            &device,
-            &words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<u8>>(),
+    // the served library, then probe libraries on the same bytes at 8,192 positions: no key or value read, no
+    // exponent, no P V product
+    let libraries: Vec<(&str, KernelSet)> = [
+        ("served", None),
+        ("no kv", Some("#define ATTN_PROBE_NO_KV 1\n")),
+        ("no exp", Some("#define ATTN_PROBE_NO_EXP 1\n")),
+        ("no pv", Some("#define ATTN_PROBE_NO_PV 1\n")),
+    ]
+    .into_iter()
+    .map(|(label, text)| {
+        (
+            label,
+            KernelSet::compile_probing(&device, text).expect("family-7-valid source compiles"),
         )
-        .unwrap();
-        let shape = EncoderAttentionShape::new(
-            query_heads as u32,
-            kv_heads as u32,
-            width as u32,
-            length as u32,
-            (words.len() / ENCODER_TILE_WORDS) as u32,
-            blocks as u32 * 16,
-            None,
-            1.0 / (width as f32).sqrt(),
-        )
-        .unwrap()
-        .with_causal(true);
-        let mut output =
-            uploaded(&device, &floats(&vec![0.0; length * query_heads * width])).unwrap();
-        let mut times = Vec::new();
-        for run in 0..6 {
-            let started = std::time::Instant::now();
-            device
-                .run(&[kernels
-                    .encoder_attention_paged_f16(
-                        shape,
-                        paging,
-                        &query,
-                        &tiles,
-                        &table,
-                        (&keys, &values),
-                        &mut output,
-                    )
-                    .unwrap()])
-                .unwrap();
-            if run > 0 {
-                times.push(started.elapsed().as_secs_f64());
+    })
+    .collect();
+    for (label, kernels) in &libraries {
+        let (query_heads, kv_heads, width) = (32_usize, 8_usize, 128_usize);
+        for length in [8_192_usize, 32_768] {
+            if *label != "served" && length > 8_192 {
+                continue;
             }
-        }
-        let digest = output
-            .as_bytes()
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-            });
-        let best = times.iter().copied().fold(f64::INFINITY, f64::min);
-        // the causal products: QK^T and PV over half the square, per head
-        let flops =
-            4.0 * (length as f64) * (length as f64) / 2.0 * width as f64 * query_heads as f64;
-        eprintln!(
-            "encoder attention length={length} best_ms={:.2} times_ms={:?} tflops={:.1} digest={digest:016x}",
-            best * 1e3,
-            times
+            let blocks = length.div_ceil(16);
+            let q: Vec<f32> = (0..length * query_heads * width)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 7) % 257) as f32 / 256.0 - 0.5)
+                .collect();
+            let paging = KvPaging::new((kv_heads * width) as u32, 16, blocks as u32).unwrap();
+            let cache = |salt: usize| -> Vec<u8> {
+                (0..length * kv_heads * width)
+                    .flat_map(|i| {
+                        f32_to_fp16(((i.wrapping_mul(40_503) + salt) % 199) as f32 / 128.0 - 0.75)
+                            .to_le_bytes()
+                    })
+                    .collect()
+            };
+            let query = uploaded(&device, &floats(&q)).unwrap();
+            let keys = uploaded(&device, &cache(3)).unwrap();
+            let values = uploaded(&device, &cache(11)).unwrap();
+            let table_bytes: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+            let table = uploaded(&device, &table_bytes).unwrap();
+            let mut words: Vec<u32> = Vec::new();
+            for first in (0..length).step_by(64) {
+                words.extend([
+                    0,
+                    length as u32,
+                    0,
+                    first as u32,
+                    (length - first).min(64) as u32,
+                ]);
+            }
+            let tiles = uploaded(
+                &device,
+                &words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+            let shape = EncoderAttentionShape::new(
+                query_heads as u32,
+                kv_heads as u32,
+                width as u32,
+                length as u32,
+                (words.len() / ENCODER_TILE_WORDS) as u32,
+                blocks as u32 * 16,
+                None,
+                1.0 / (width as f32).sqrt(),
+            )
+            .unwrap()
+            .with_causal(true);
+            let mut output =
+                uploaded(&device, &floats(&vec![0.0; length * query_heads * width])).unwrap();
+            let mut times = Vec::new();
+            for run in 0..6 {
+                let started = std::time::Instant::now();
+                device
+                    .run(&[kernels
+                        .encoder_attention_paged_f16(
+                            shape,
+                            paging,
+                            &query,
+                            &tiles,
+                            &table,
+                            (&keys, &values),
+                            &mut output,
+                        )
+                        .unwrap()])
+                    .unwrap();
+                if run > 0 {
+                    times.push(started.elapsed().as_secs_f64());
+                }
+            }
+            let digest = output
+                .as_bytes()
                 .iter()
-                .map(|t| (t * 1e5).round() / 100.0)
-                .collect::<Vec<_>>(),
-            flops / best / 1e12
-        );
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+                });
+            let best = times.iter().copied().fold(f64::INFINITY, f64::min);
+            // the causal products: QK^T and PV over half the square, per head
+            let flops =
+                4.0 * (length as f64) * (length as f64) / 2.0 * width as f64 * query_heads as f64;
+            eprintln!(
+                "encoder attention ({label}) length={length} best_ms={:.2} times_ms={:?} tflops={:.1} digest={digest:016x}",
+                best * 1e3,
+                times
+                    .iter()
+                    .map(|t| (t * 1e5).round() / 100.0)
+                    .collect::<Vec<_>>(),
+                flops / best / 1e12
+            );
+        }
     }
 }

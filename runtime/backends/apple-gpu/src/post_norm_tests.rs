@@ -4,7 +4,7 @@
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib post_norm
 // =============================================================================
 
-use crate::device::MetalDevice;
+use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::DEVICE;
 use crate::post_norm::PostNormEngine;
 use crate::refusal::AppleRefusal;
@@ -975,3 +975,160 @@ fn diagnostic_one_and_sixteen_512_token_pairs() {
     drop(reranker);
     crate::executor::reset();
 }
+
+/// **Diagnostic: the post-norm kernels at a pass of 8,192 rows** (ignored; prints `PNKERNEL`): the attention over one
+/// 8,192-token sequence of 16 heads of 64 for the served source and for the probe sources `PN_PROBES` names (defines put
+/// in front of the post-norm source, a diagnostic's libraries only), the best of four runs; and the served wide product
+/// at the Polish reranker's three shapes, the best of four runs of four dispatches. FLOPs: the attention's two products over the whole square,
+/// a product's `2 M N K`.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn diagnostic_post_norm_kernels_at_8192_rows() {
+    use crate::device::{MetalBinding, MetalDispatch};
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let filled = |values: &[f32]| {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut buffer = device.allocate(bytes.len()).expect("a buffer");
+        buffer.write(&bytes).expect("same length");
+        buffer
+    };
+    let noise = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                ((i.wrapping_mul(2_654_435_761).wrapping_add(salt) >> 7) % 257) as f32 / 256.0 - 0.5
+            })
+            .collect()
+    };
+    let (rows, heads, hidden) = (8_192_usize, 16_usize, 1_024_usize);
+    let padded = rows + 64;
+    let (q, k, v) = (
+        filled(&noise(padded * hidden, 1)),
+        filled(&noise(padded * hidden, 2)),
+        filled(&noise(padded * hidden, 3)),
+    );
+    let tiles = {
+        let words: Vec<u32> = (0..rows as u32)
+            .step_by(32)
+            .flat_map(|first| [0, rows as u32, first, 0])
+            .collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut buffer = device.allocate(bytes.len()).expect("a buffer");
+        buffer.write(&bytes).expect("same length");
+        buffer
+    };
+    let words = |values: &[u32]| crate::whisper::params(values);
+    let scale = (1.0_f32 / 8.0).to_bits();
+    let mut context = filled(&vec![0.0; padded * hidden]);
+    // the wide product's shapes: q, k, v and o (1,024 x 1,024), up (4,096 x 1,024), down (1,024 x 4,096)
+    let shapes = [(1_024_usize, 1_024_usize), (4_096, 1_024), (1_024, 4_096)];
+    let inputs: Vec<MetalBuffer> = [1_024_usize, 4_096]
+        .iter()
+        .map(|depth| filled(&noise(padded * depth, 4)))
+        .collect();
+    let weights: Vec<(MetalBuffer, MetalBuffer)> = shapes
+        .iter()
+        .map(|(columns, depth)| {
+            (
+                filled(&noise(columns * depth, 5)),
+                filled(&noise(*columns, 6)),
+            )
+        })
+        .collect();
+    let mut outputs: Vec<MetalBuffer> =
+        (0..4).map(|_| filled(&vec![0.0; padded * 4_096])).collect();
+    for (label, prefix) in PN_PROBES {
+        let library = device
+            .compile(&format!(
+                "{}\n{prefix}{}",
+                crate::whisper::WHISPER_SOURCE,
+                crate::post_norm::POST_NORM_SOURCE
+            ))
+            .expect("the post-norm source compiles");
+        let attention = device
+            .pipeline(&library, "pn_attention")
+            .expect("a pipeline");
+        let gemm = device
+            .pipeline(&library, "pn_gemm_f32_wide")
+            .expect("a pipeline");
+        let mut best = f64::MAX;
+        let mut digest = 0_u64;
+        for _ in 0..4 {
+            let dispatch = MetalDispatch::checked(
+                &attention,
+                vec![
+                    MetalBinding::Read(&q),
+                    MetalBinding::Read(&k),
+                    MetalBinding::Read(&v),
+                    MetalBinding::Read(&tiles),
+                    MetalBinding::Write(&mut context),
+                    MetalBinding::Inline(words(&[rows as u32, heads as u32, scale])),
+                ],
+                [rows / 32, heads, 1],
+                [128, 1, 1],
+            );
+            best = best.min(device.run(&[dispatch]).expect("ran").gpu_seconds);
+            digest = context.as_bytes()[..rows * hidden * 4]
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+                });
+        }
+        let flops = 4.0 * (rows as f64).powi(2) * hidden as f64;
+        eprintln!(
+            "PNKERNEL ({label}) attention {rows}x{heads}x64: {:.3} ms, {:.1} TFLOPS digest={digest:016x}",
+            best * 1e3,
+            flops / best / 1e12
+        );
+        if label != "served" {
+            continue;
+        }
+        for ((columns, depth), (weight, bias)) in shapes.iter().zip(&weights) {
+            let input = &inputs[usize::from(*depth == 4_096)];
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let dispatches: Vec<_> = outputs
+                    .iter_mut()
+                    .map(|output| {
+                        MetalDispatch::checked(
+                            &gemm,
+                            vec![
+                                MetalBinding::Read(input),
+                                MetalBinding::Read(weight),
+                                MetalBinding::Read(bias),
+                                MetalBinding::Read(input),
+                                MetalBinding::Write(output),
+                                MetalBinding::Inline(words(&[
+                                    rows as u32,
+                                    *columns as u32,
+                                    *depth as u32,
+                                    0,
+                                ])),
+                            ],
+                            [columns / 64, rows / 64, 1],
+                            [64, 1, 1],
+                        )
+                    })
+                    .collect();
+                best = best.min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+            }
+            let flops = 2.0 * rows as f64 * *columns as f64 * *depth as f64;
+            eprintln!(
+                "PNKERNEL ({label}) product {rows}x{columns}x{depth}: {:.3} ms, {:.1} TFLOPS",
+                best * 1e3,
+                flops / best / 1e12
+            );
+        }
+    }
+}
+
+/// The probe sources of [`diagnostic_post_norm_kernels_at_8192_rows`]: a label and the defines put in front.
+const PN_PROBES: [(&str, &str); 5] = [
+    ("served", ""),
+    ("no exp", "#define PN_PROBE_NO_EXP 1\n"),
+    ("no rescale", "#define PN_PROBE_NO_RESCALE 1\n"),
+    ("no pv", "#define PN_PROBE_NO_PV 1\n"),
+    ("no scores", "#define PN_PROBE_NO_SCORES 1\n"),
+];

@@ -27,11 +27,13 @@ constant uint PN_P_STRIDE = 36;
 // of 32 queries of one sequence and one head, `tiles[4 t]` the sequence's first row, `tiles[4 t + 1]` its length and
 // `tiles[4 t + 2]` the tile's first query; a sequence's tiles start at its own first row, so a tile holds the same
 // queries alone and in any batch. Each simdgroup holds eight queries' rows of Q and of the output as 8 x 8 fragments.
-// The keys are walked in ascending steps of 32: the scores Q K^T (each a sum over the head's 64 dimensions in ascending
-// steps of eight), scaled; a key past the sequence is minus infinity; the row's running maximum and sum (online
-// softmax, the four lanes of a row combined in one fixed order); the output rescaled by exp(old maximum - new) as a
-// diagonal product; then the weights times the step's values, staged in threadgroup memory with zeros past the
-// sequence. A query past its sequence in the tile keeps weights of zero and a rescale of one, so its fragment rows stay
+// The keys are walked in ascending steps of 32: the scores as S^T = K Q^T (each a sum over the head's 64 dimensions in
+// ascending steps of eight; the keys are the left operand, read row by row as they lie, and Q^T is held from the start;
+// S^T is stored transposed, so the weight tile is Q K^T's: the same products in the same order as Q K^T, which reads
+// no key fragment transposed), scaled; a key past the sequence is minus infinity; the row's running maximum and
+// sum (online softmax, the four lanes of a row combined in one fixed order); the output rescaled by
+// exp(old maximum - new) as a diagonal product; then the weights times the step's values, staged in threadgroup
+// memory with zeros past the sequence. A query past its sequence in the tile keeps weights of zero and a rescale of one, so its fragment rows stay
 // exactly zero: neither another row's value nor another row's query (the next sequence's, or a stale row past the pass,
 // even a non-finite one) reaches a live row's sum. Every sum's order is a function of the row's own sequence, so a row
 // is the same bits whatever else the pass holds. The row buffers hold 32 rows past the pass, which a tile's last step
@@ -59,7 +61,7 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
     simdgroup_float8x8 qf[8], of[8];
     device const float *query_rows = q + ulong(queries) * row_width + column;
     for (uint d = 0; d < 8; ++d) {
-        simdgroup_load(qf[d], query_rows + d * 8, row_width);
+        simdgroup_load(qf[d], query_rows + d * 8, row_width, 0, true);
         of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
     device const float *keys = k + ulong(first) * row_width + column;
@@ -84,10 +86,13 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
             device const float *key_rows = keys + ulong(base + j * 8) * row_width;
             for (uint d = 0; d < 8; ++d) {
                 simdgroup_float8x8 kf;
-                simdgroup_load(kf, key_rows + d * 8, row_width, 0, true);
-                simdgroup_multiply_accumulate(score, qf[d], kf, score);
+                simdgroup_load(kf, key_rows + d * 8, row_width);
+// `PN_PROBE_*`: a timing probe's library (`diagnostic_post_norm_kernels_at_8192_rows`) leaves one part of the step out
+#if !defined(PN_PROBE_NO_SCORES)
+                simdgroup_multiply_accumulate(score, kf, qf[d], score);
+#endif
             }
-            simdgroup_store(score, weights + j * 8, PN_P_STRIDE);
+            simdgroup_store(score, weights + j * 8, PN_P_STRIDE, 0, true);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         float scores[8];
@@ -100,10 +105,18 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
         step_best = max(step_best, simd_shuffle_xor(step_best, 1));
         step_best = max(step_best, simd_shuffle_xor(step_best, 2));
         const float next = max(best, step_best);
+#if defined(PN_PROBE_NO_EXP)
+        const float rescale = live ? best - next : 1.0f;
+#else
         const float rescale = live ? exp(best - next) : 1.0f;
+#endif
         float step_total = 0.0f;
         for (uint c = 0; c < 8; ++c) {
+#if defined(PN_PROBE_NO_EXP)
+            const float weight = live ? scores[c] - next : 0.0f;
+#else
             const float weight = live ? exp(scores[c] - next) : 0.0f;
+#endif
             weights[r * PN_P_STRIDE + c0 + c] = weight;
             step_total += weight;
         }
@@ -118,18 +131,22 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
         diagonal[lane + 32] = (lane + 32) % 9 == 0 ? lower : 0.0f;
         simdgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !defined(PN_PROBE_NO_RESCALE)
         simdgroup_float8x8 dm;
         simdgroup_load(dm, diagonal, 8);
         for (uint j = 0; j < 8; ++j) {
             simdgroup_multiply(of[j], dm, of[j]);
         }
+#endif
         for (uint kb = 0; kb < 4; ++kb) {
             simdgroup_float8x8 pf;
             simdgroup_load(pf, weights + kb * 8, PN_P_STRIDE);
             for (uint j = 0; j < 8; ++j) {
                 simdgroup_float8x8 vf;
                 simdgroup_load(vf, v_tile + kb * 8 * PN_V_STRIDE + j * 8, PN_V_STRIDE);
+#if !defined(PN_PROBE_NO_PV)
                 simdgroup_multiply_accumulate(of[j], pf, vf, of[j]);
+#endif
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -41,7 +41,7 @@ use tenta_device::plugin::repr::{
 use tenta_execution_artifact::ResidentMetadata;
 
 /// The Metal source of the post-norm encoder's own kernels, compiled after `WHISPER_SOURCE`.
-const POST_NORM_SOURCE: &str = include_str!("post_norm.metal");
+pub(crate) const POST_NORM_SOURCE: &str = include_str!("post_norm.metal");
 
 /// The rows from which a pass's products take the wide tile (`pn_gemm_f32_wide`, two simdgroups of 32 rows by 64
 /// columns) over the narrow one (`pn_gemm_f32_narrow`, one simdgroup of 32 by 32): the wide reloads A half as often,
@@ -723,6 +723,10 @@ impl PostNormEngine {
             layer_norm(&mut pass, pipelines, &words, layer.output_norm)?;
         }
         pass.batch.finish()?;
+        crate::device::profile_report(&format!(
+            "post-norm encoder pass of {} inputs",
+            inputs.len()
+        ));
         Ok(self.answers(inputs, output))
     }
 

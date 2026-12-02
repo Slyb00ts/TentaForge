@@ -2192,7 +2192,12 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
             for (uint nn = 0; nn < 2; ++nn) {
                 #pragma unroll
                 for (uint ri = 0; ri < 2; ++ri) {
+// `ATTN_PROBE_NO_KV`: a timing probe's library reads no key or value (`diagnostic_encoder_attention_at_long_inputs`)
+#if defined(ATTN_PROBE_NO_KV)
+                    const half4 k = half4(half(id), half(nn), half(ri), half(fn));
+#else
                     half4 k = *(device const half4 *)(keys + base[nn * 2 + ri] + id * 16 + fn);
+#endif
                     key_hand[nn * 8 + ri * 4 + 0] = k.x;
                     key_hand[nn * 8 + ri * 4 + 1] = k.y;
                     key_hand[nn * 8 + ri * 4 + 2] = k.z;
@@ -2242,7 +2247,12 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
                 #pragma unroll
                 for (uint j = 0; j < 4; ++j) {
                     float value = s[nn * 8 + ri * 4 + j];
+// `ATTN_PROBE_NO_EXP`: a timing probe's library takes no exponent
+#if defined(ATTN_PROBE_NO_EXP)
+                    float p = value <= -1.0e29f ? 0.0f : value - row_max[ri];
+#else
                     float p = value <= -1.0e29f ? 0.0f : exp2(value - row_max[ri]);
+#endif
                     s[nn * 8 + ri * 4 + j] = p;
                     sum_now[ri] += p;
                 }
@@ -2265,6 +2275,11 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
                 }
             }
         }
+// `ATTN_PROBE_NO_PV`: a timing probe's library runs no P V product
+#if defined(ATTN_PROBE_NO_PV)
+        o[0][0] += s[0] + s[15];
+        continue;
+#endif
         // O += P V, sixteen keys at a time: the two halves accumulate into one destination in turn,
         // so each 32-column block of O crosses the exchange once for both.
         auto pa0 = op_o.get_left_input_cooperative_tensor<half, half, float>();
@@ -2294,8 +2309,12 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
                 for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
                     for (uint ri = 0; ri < 2; ++ri) {
+#if defined(ATTN_PROBE_NO_KV)
+                        const half4 v = half4(half(c), half(nn), half(ri), half(ik));
+#else
                         half4 v = *(device const half4 *)(
                             values + base[ik * 2 + ri] + c * 32 + nn * 16 + fn);
+#endif
                         value_hand[nn * 8 + ri * 4 + 0] = v.x;
                         value_hand[nn * 8 + ri * 4 + 1] = v.y;
                         value_hand[nn * 8 + ri * 4 + 2] = v.z;
