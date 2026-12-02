@@ -188,9 +188,10 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
-    gemma4_attention_program, gemma4_gather_program, gemma4_gelu_gate_program, gemma4_norm_program,
-    gemma4_product_f16_program, gemma4_product_q4_0_program, gemma4_product_q6_k_program,
-    gemma4_quantize_program, gemma4_rotary_program, gemma4_scale_add_program,
+    gemma4_attention_program, gemma4_gather_program, gemma4_gelu_gate_program,
+    gemma4_kv_write_program, gemma4_norm_program, gemma4_product_f16_program,
+    gemma4_product_q4_0_program, gemma4_product_q6_k_program, gemma4_quantize_program,
+    gemma4_rotary_program, gemma4_scale_add_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1277,6 +1278,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::Rotary => gemma4_rotary_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
+        Gemma4Kernel::KvWrite => gemma4_kv_write_spec(),
     }
 }
 
@@ -1340,13 +1342,13 @@ fn gemma4_norm_spec() -> ModuleSpec {
     }
 }
 
-/// The GELU gate: `v0` to `v15`, two granules.
+/// The GELU gate: `v0` to `v21`, three granules.
 fn gemma4_gelu_gate_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-gelu-gate-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::GeluGate.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0001,
+        compute_pgm_rsrc1: 0xe00f_0002,
         source_bytes: Gemma4Kernel::GeluGate.source_ir(),
         program: gemma4_gelu_gate_program().to_vec(),
     }
@@ -1397,6 +1399,18 @@ fn gemma4_scale_add_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0000,
         source_bytes: Gemma4Kernel::ScaleAdd.source_ir(),
         program: gemma4_scale_add_program().to_vec(),
+    }
+}
+
+/// The key/value write: `v0` to `v5`, one granule.
+fn gemma4_kv_write_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-kv-write-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::KvWrite.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0000,
+        source_bytes: Gemma4Kernel::KvWrite.source_ir(),
+        program: gemma4_kv_write_program().to_vec(),
     }
 }
 
@@ -6319,6 +6333,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-rotary-v1" => Ok(gemma4_rotary_spec()),
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
+        "gfx1201-gemma4-kv-write-v1" => Ok(gemma4_kv_write_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),

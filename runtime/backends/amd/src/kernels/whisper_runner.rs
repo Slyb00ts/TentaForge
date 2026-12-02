@@ -300,6 +300,12 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         Ok(())
     }
 
+    /// The dispatches every flush so far ran.
+    #[cfg(test)]
+    pub(crate) const fn dispatched(&self) -> u64 {
+        self.dispatched
+    }
+
     /// **Forgets every queued dispatch**: a word that failed part way through its chain leaves
     /// nothing for the next word's flush to run.
     pub(crate) fn discard(&mut self) {

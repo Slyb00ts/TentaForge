@@ -124,6 +124,7 @@ mod gelu_tanh_half;
 mod gemma4_attention;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
+mod gemma4_kv_write;
 mod gemma4_norm;
 mod gemma4_product_f16;
 mod gemma4_product_q4_0;
@@ -680,6 +681,7 @@ pub enum Instruction {
     Gemma4RotaryProgram,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
+    Gemma4KvWriteProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7432,6 +7434,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_scale_add::program());
                 return Ok(());
             }
+            Instruction::Gemma4KvWriteProgram => {
+                output.extend_from_slice(&gemma4_kv_write::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -8877,6 +8883,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::ScaleAdd)
     }
 
+    /// **Gemma 4: an owning layer's keys and values into the paged pool, in half precision.**
+    pub fn emit_gemma4_kv_write(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::KvWrite)
+    }
+
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
     }
@@ -10213,6 +10224,10 @@ fn gemma4_gather_program() -> [Instruction; 1] {
 
 fn gemma4_scale_add_program() -> [Instruction; 1] {
     [Instruction::Gemma4ScaleAddProgram]
+}
+
+fn gemma4_kv_write_program() -> [Instruction; 1] {
+    [Instruction::Gemma4KvWriteProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

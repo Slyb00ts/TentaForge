@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_engine_tests.rs
-// Description: The CPU Gemma 4 oracle's permanent controls: a seat's rows alone and inside a batch of three, the prefill skip's last rows, and every kernel set, over a small Gemma 4 image built through the profile's own metadata.
+// Description: The CPU Gemma 4 oracle's permanent controls: a seat's rows alone and inside a batch of three, the prefill skip's last rows, and every kernel set, over a small Gemma 4 image built through the profile's own metadata; and, run by hand on the E2B file, the oracle's own drift when its norms' last bit moves (the measure a GPU's end-to-end bound is stated in).
 // Example: cargo test -p tenta-backend-cpu gemma4_engine
 // =============================================================================
 
@@ -516,6 +516,121 @@ fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest
             bits(&attend(&isa, &clean_keys, 0, true)),
             bits(&attend(&isa, &clean_keys, 0, false)),
             "{level:?}"
+        );
+    }
+}
+
+thread_local! {
+    /// **The drift control's fault**: while set on the stepping thread, the last bit of every third value the engine's
+    /// norms answer (`Gemma4Body::normed`: the attention, feed-forward and final norms) is flipped.
+    pub(super) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// **The oracle's own last-bit spread**: E2B's logits with the last bit of every third norm value flipped against the
+/// oracle's own, as a relative error to a row's largest magnitude, and whether any greedy token moves; prompts of 1 and 8
+/// tokens, and one of 530 with four decode tokens (the same tokens as AMD's card check). A GPU's logits are held within
+/// twice the widest figure (`evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`). Reads the E2B file; run by hand.
+#[test]
+#[ignore = "reads the E2B file"]
+fn the_oracles_own_drift_when_a_norms_last_bit_moves() {
+    use tenta_model_formats::{
+        GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+    };
+    let path = tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf");
+    let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+        GgufReadInput::Path {
+            path: path.to_owned().into(),
+        },
+        GgufLimits::default(),
+    );
+    GgufDocument::read(&mut read, None).expect("read");
+    let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+        panic!("not read");
+    };
+    let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+    let binding = tenta_execution_artifact::BindingSchemaExpectation {
+        id: schema.id().as_str().to_owned(),
+        version: schema.version().get(),
+        hash: schema.canonical_hash().clone(),
+    };
+    let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
+        .expect("the resident metadata")
+        .metadata;
+    let file = std::fs::read(path).expect("the file");
+    let end = |span: u32| {
+        metadata
+            .sources
+            .iter()
+            .filter(|source| source.destination_span == span)
+            .map(|source| (source.destination_offset + source.destination_length) as usize)
+            .max()
+            .unwrap_or(0)
+    };
+    let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+    for source in &metadata.sources {
+        let from = source.source_byte_offset as usize;
+        let bytes = &file[from..from + source.source_byte_length as usize];
+        let into = if source.destination_span == 0 {
+            &mut weights
+        } else {
+            &mut constants
+        };
+        let at = source.destination_offset as usize;
+        into[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    // the AMD card check's tokens
+    let tokens = |count: usize, seed: u64| -> Vec<u32> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % 200_000) as u32 + 100
+            })
+            .collect()
+    };
+    let argmax = |row: &[f32]| {
+        row.iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |(best, value), (index, held)| {
+                if *held > value {
+                    (index, *held)
+                } else {
+                    (best, value)
+                }
+            })
+            .0
+    };
+    for (length, decodes) in [(1_usize, 0_usize), (8, 0), (530, 4)] {
+        let (prompt, decodes) = (tokens(length, 3), tokens(decodes, 5));
+        let run = || {
+            crate::gemma4_oracle::model_logits(
+                &metadata, &constants, &weights, 2048, &prompt, &decodes,
+            )
+            .expect("the oracle")
+        };
+        let want = run();
+        NORM_LAST_BIT_FLIPPED.set(true);
+        let got = run();
+        NORM_LAST_BIT_FLIPPED.set(false);
+        let (mut worst, mut greedy_differing) = (0.0_f64, 0);
+        for (got, want) in got.iter().zip(&want) {
+            let largest = want
+                .iter()
+                .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
+            let error = got
+                .iter()
+                .zip(want)
+                .map(|(got, want)| f64::from(*got - *want).abs())
+                .fold(0.0_f64, f64::max)
+                / largest;
+            worst = worst.max(error);
+            greedy_differing += usize::from(argmax(got) != argmax(want));
+        }
+        println!(
+            "gemma4_oracle_drift prompt={length} decodes={} worst_relative={worst:.3e} greedy_differing={greedy_differing}",
+            decodes.len()
         );
     }
 }

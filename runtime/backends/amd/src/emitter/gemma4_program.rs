@@ -40,7 +40,7 @@ const NORM_KERNARG_BYTES: u16 = 64;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2048;
 /// The GELU gate's argument block and workgroup.
-const GELU_KERNARG_BYTES: u16 = 32;
+const GELU_KERNARG_BYTES: u16 = 40;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
 /// The rotary's, the gather's and the scaled sum's workgroup, and their argument blocks.
 pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
@@ -51,6 +51,9 @@ const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 pub(crate) const GEMMA4_ATTENTION_THREADS: u64 = 256;
 pub(crate) const GEMMA4_ATTENTION_GROUP_BYTES: u64 = 3_136;
 const ATTENTION_KERNARG_BYTES: u16 = 72;
+/// The key/value write's argument block and the widest row it takes (kernel-forge's `KV_WRITE_WIDEST`).
+const KV_WRITE_KERNARG_BYTES: u16 = 64;
+pub(crate) const GEMMA4_KV_WRITE_WIDEST: u64 = 1024;
 
 /// **Gemma 4's programs.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,10 +68,11 @@ pub(crate) enum Gemma4Kernel {
     Gather,
     ScaleAdd,
     Attention,
+    KvWrite,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Quantize,
         Self::ProductQ4_0,
         Self::ProductQ6K,
@@ -79,6 +83,7 @@ impl Gemma4Kernel {
         Self::Gather,
         Self::ScaleAdd,
         Self::Attention,
+        Self::KvWrite,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -93,7 +98,9 @@ impl Gemma4Kernel {
             }
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
-            Self::Rotary | Self::Gather | Self::ScaleAdd => GEMMA4_ELEMENT_THREADS as u16,
+            Self::Rotary | Self::Gather | Self::ScaleAdd | Self::KvWrite => {
+                GEMMA4_ELEMENT_THREADS as u16
+            }
             Self::Attention => GEMMA4_ATTENTION_THREADS as u16,
         }
     }
@@ -108,6 +115,7 @@ impl Gemma4Kernel {
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
             Self::Attention => ATTENTION_KERNARG_BYTES,
+            Self::KvWrite => KV_WRITE_KERNARG_BYTES,
         }
     }
 
@@ -134,6 +142,7 @@ impl Gemma4Kernel {
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
             Self::Attention => b"tf.gemma4.attention",
+            Self::KvWrite => b"tf.gemma4.kv_write",
         };
         let mut bytes = [0_u8; 24];
         bytes[..name.len()].copy_from_slice(name);
@@ -158,6 +167,7 @@ impl Gemma4Kernel {
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
             Self::Attention => emitter.emit_gemma4_attention(),
+            Self::KvWrite => emitter.emit_gemma4_kv_write(),
         }
     }
 }
@@ -508,13 +518,17 @@ impl NormArguments {
     }
 }
 
-/// **One GELU gate's arguments**: `out[i] = gelu(gate[i]) · other[i]` over `count` values.
+/// **One GELU gate's arguments**: `out[i] = gelu(gate[i]) · other[j]` over `count` values, `j = i` or, with
+/// [`GeluArguments::with_other_rows`], row `i / width` of the other operand `stride` values apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GeluArguments {
     out: u64,
     gate: u64,
     other: u64,
     count: u32,
+    /// `log2` of the other operand's row; 31 reads it whole.
+    shift: u32,
+    stride: u32,
 }
 
 impl GeluArguments {
@@ -535,7 +549,35 @@ impl GeluArguments {
             gate,
             other,
             count: size(count)?,
+            shift: 31,
+            stride: 0,
         })
+    }
+
+    /// The other operand read a row of `width` values (a power of two) at a time, its rows `stride` values apart: one
+    /// layer's per-layer input inside rows of every layer's.
+    ///
+    /// # Errors
+    /// A width that is not a power of two, a count that is not whole rows, a stride below the width, or rows past
+    /// 32-bit offsets.
+    pub(crate) fn with_other_rows(
+        mut self,
+        width: u64,
+        stride: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        let count = u64::from(self.count);
+        if !width.is_power_of_two() || !count.is_multiple_of(width) || stride < width {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 GELU gate's other rows not whole powers of two inside their stride",
+            ));
+        }
+        below_offsets(
+            (count / width) * stride * 4,
+            "a Gemma 4 GELU gate's other rows past 32-bit offsets",
+        )?;
+        self.shift = width.trailing_zeros();
+        self.stride = size(stride)?;
+        Ok(self)
     }
 
     pub(crate) fn kernarg(&self) -> Vec<u8> {
@@ -544,6 +586,8 @@ impl GeluArguments {
         put_u64(&mut block, 0x08, self.gate);
         put_u64(&mut block, 0x10, self.other);
         put_u32(&mut block, 0x18, self.count);
+        put_u32(&mut block, 0x1c, self.shift);
+        put_u32(&mut block, 0x20, self.stride);
         block
     }
 
@@ -728,7 +772,83 @@ impl ScaleAddArguments {
     }
 }
 
-/// **Where a layer's keys and values lie in the pool** for the attention: the key and value arenas of its producer's
+/// **One key/value write's arguments**: `rows` rows of `width` binary32 keys and values into the pool at `place`, each row
+/// at its seat's position (`row_table`: two `u32` a row, as the attention reads them).
+///
+/// **The program trusts the row table** as the attention does: the engine promises every row's position within its
+/// seat's mapped blocks by a host check before the dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvWriteArguments {
+    keys: u64,
+    values: u64,
+    place: PoolPlace,
+    table: u64,
+    row_table: u64,
+    rows: u32,
+    width: u32,
+}
+
+impl KvWriteArguments {
+    /// # Errors
+    /// No row; a width of none or past [`GEMMA4_KV_WRITE_WIDEST`]; a place whose width passes its row; or rows past
+    /// 32-bit offsets.
+    pub(crate) fn new(
+        keys: u64,
+        values: u64,
+        place: PoolPlace,
+        table: u64,
+        row_table: u64,
+        rows: u64,
+        width: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if rows == 0 || width == 0 || width > GEMMA4_KV_WRITE_WIDEST {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 key/value write of no row or of a width past the program's",
+            ));
+        }
+        if (place.offset + width) * 2 > place.row_bytes {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 key/value write past its pool row",
+            ));
+        }
+        below_offsets(
+            rows * width * 4,
+            "a Gemma 4 key/value write's rows past 32-bit offsets",
+        )?;
+        // the pool row's bytes and the place's offset are 32-bit words of the arguments
+        size(place.row_bytes)?;
+        size(place.offset)?;
+        Ok(Self {
+            keys,
+            values,
+            place,
+            table,
+            row_table,
+            rows: size(rows)?,
+            width: size(width)?,
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(KV_WRITE_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.keys);
+        put_u64(&mut block, 0x08, self.values);
+        put_u64(&mut block, 0x10, self.place.keys);
+        put_u64(&mut block, 0x18, self.place.values);
+        put_u64(&mut block, 0x20, self.table);
+        put_u64(&mut block, 0x28, self.row_table);
+        put_u32(&mut block, 0x30, self.place.row_bytes as u32);
+        put_u32(&mut block, 0x34, self.place.offset as u32);
+        put_u32(&mut block, 0x38, self.width);
+        block
+    }
+
+    pub(crate) const fn workgroups(&self) -> u32 {
+        self.rows
+    }
+}
+
+/// **Where a layer's keys and values lie in the pool** for the attention and the key/value write: the key and value arenas of its producer's
 /// pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row `row_bytes` apart, the layer's
 /// key heads from element `offset`, one head width apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,8 +23,13 @@ pub mod fp8_channel;
 #[cfg(test)]
 mod fp8_channel_device_tests;
 pub mod gemm;
+// the engine core of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5); the Plugin ABI's road to it is the next step
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod gemma4;
 #[cfg(test)]
 mod gemma4_device_tests;
+#[cfg(test)]
+mod gemma4_engine_device_tests;
 pub mod group;
 pub mod int4_attention;
 pub mod kv_ring;

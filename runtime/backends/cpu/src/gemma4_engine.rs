@@ -722,6 +722,12 @@ impl Gemma4Body {
                 to,
             );
         });
+        #[cfg(test)]
+        if tests::NORM_LAST_BIT_FLIPPED.get() {
+            for value in out.iter_mut().skip(1).step_by(3) {
+                *value = f32::from_bits(value.to_bits() ^ 1);
+            }
+        }
         out
     }
 

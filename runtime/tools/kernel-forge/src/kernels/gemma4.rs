@@ -822,16 +822,21 @@ pub fn norm() -> String {
 
 /// **The GELU-tanh gate**, one lane a value: `out = gelu(g) · u` with `gelu(x) = 0.5 · x · (1 + tanh(y))` computed as
 /// its equal `x / (1 + e)`, `y = √(2/π) · (x + 0.044715 · x³)` in binary32 and `e = 2^(−2·log2(e)·y)` by
-/// `v_exp_f32`, the quotient IEEE's: no cancellation on either side of zero. Kernel arguments: the output (`0x00`),
-/// the gate (`0x08`), the other operand (`0x10`) and the count (`0x18`).
+/// `v_exp_f32`, the quotient IEEE's: no cancellation on either side of zero. Value `i`'s other operand is element
+/// `(i >> s) · stride + (i & (2^s − 1))`: the per-layer input of one layer, a row's 256 values `stride` apart (a shift
+/// of 31 and a stride of 0 read the operand whole). Kernel arguments: the output (`0x00`), the gate (`0x08`), the
+/// other operand (`0x10`), the count (`0x18`), the shift `s` (`0x1c`) and the stride (`0x20`).
 pub fn gelu_gate() -> String {
     let mut out = Source::new(
         "gemma4_gelu_gate_gfx1201_v1.s",
-        "Project-owned gfx1201 GELU-tanh gate of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one lane a value, out = (g / (1 + e)) * u in binary32, the tanh GELU's equal form, y = sqrt(2/pi) * (g + 0.044715 * g^3), e = v_exp_f32(-2 log2(e) y), the quotient by the IEEE division; denormals kept.",
+        "Project-owned gfx1201 GELU-tanh gate of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one lane a value, out = (g / (1 + e)) * u in binary32 with u read at (i >> s) * stride + (i & (2^s - 1)), the tanh GELU's equal form, y = sqrt(2/pi) * (g + 0.044715 * g^3), e = v_exp_f32(-2 log2(e) y), the quotient by the IEEE division; denormals kept.",
     );
-    out.comment("s[4:5] out, s[6:7] gate, s[8:9] other, s10 count");
+    out.comment(
+        "s[4:5] out, s[6:7] gate, s[8:9] other, s10 count, s11 the other's shift, s14 its stride",
+    );
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_load_dword s14, s[0:1], 0x20");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_lshl_b32 s12, ttmp9, 8");
     out.line("v_add_nc_u32 v1, s12, v0");
@@ -839,8 +844,16 @@ pub fn gelu_gate() -> String {
     out.line("s_and_saveexec_b32 s13, vcc_lo");
     out.line("s_cbranch_execz .Lg_end");
     out.line("v_lshlrev_b32 v2, 2, v1");
+    out.comment("the other operand's element: (i >> s) * stride + (i & (2^s - 1))");
+    out.line("s_lshl_b32 s15, 1, s11");
+    out.line("s_sub_u32 s15, s15, 1");
+    out.line("v_lshrrev_b32 v20, s11, v1");
+    out.line("v_mul_lo_u32 v20, v20, s14");
+    out.line("v_and_b32 v21, s15, v1");
+    out.line("v_add_nc_u32 v20, v20, v21");
+    out.line("v_lshlrev_b32 v20, 2, v20");
     out.line("global_load_dword v3, v2, s[6:7]");
-    out.line("global_load_dword v4, v2, s[8:9]");
+    out.line("global_load_dword v4, v20, s[8:9]");
     out.line("s_wait_loadcnt 0x0");
     out.comment("y = sqrt(2/pi) * (x + 0.044715 * x^3)");
     out.line("v_mul_f32 v5, v3, v3");
@@ -1055,6 +1068,76 @@ pub fn scale_add() -> String {
     out.line("v_mul_f32 v3, s11, v3");
     out.line("global_store_dword v2, v3, s[4:5]");
     out.label(".Ls_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// Elements of a row the key/value write takes: four of the workgroup's lanes' worth (two key heads of 512).
+pub const KV_WRITE_WIDEST: u32 = 4 * ELEMENT_THREADS;
+
+/// **The key/value write** (`gemma4-kv-write`): one workgroup a row, the row's keys and values (`width` binary32 each,
+/// an owning layer's after their norms and rotary) rounded to half precision by `v_cvt_f16_f32` (to nearest, ties to
+/// even: `tenta_quant`'s `f32_to_fp16` for every finite value) and stored at the layer's place in the paged pool: the
+/// row's seat's position `p` in block `table[first + p / 16]`, pool row `16 · block + p % 16`, `row_bytes` apart,
+/// elements `offset ..` of it. **The program trusts the row table** as the attention does: the engine promises every
+/// row's position within its seat's mapped blocks before the dispatch. Kernel arguments: the keys (`0x00`), the
+/// values (`0x08`), the key pool (`0x10`), the value pool (`0x18`), the block table (`0x20`, `u32`), the rows
+/// (`0x28`, two `u32` a row: its seat's first table entry and its position), the pool row's bytes (`0x30`), the
+/// place's element offset (`0x34`) and the width (`0x38`, at most [`KV_WRITE_WIDEST`]).
+pub fn kv_write() -> String {
+    let mut out = Source::new(
+        "gemma4_kv_write_gfx1201_v1.s",
+        "Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the block table, the row's seat's first entry and position from the row table); denormals kept.",
+    );
+    out.comment("s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[12:13] table, s[14:15] rows");
+    out.comment("s16 row bytes, s17 place offset, s18 width");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_load_dwordx4 s[16:19], s[0:1], 0x30");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s22 the seat's first table entry, s23 the position");
+    out.line("s_lshl_b32 s21, ttmp9, 3");
+    out.line("s_load_dwordx2 s[22:23], s[14:15], s21");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshr_b32 s24, s23, 4");
+    out.line("s_add_u32 s24, s24, s22");
+    out.line("s_lshl_b32 s24, s24, 2");
+    out.line("s_load_dword s25, s[12:13], s24");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s25 the pool row; s[26:27] its bytes plus the place's");
+    out.line("s_and_b32 s24, s23, 15");
+    out.line("s_lshl_b32 s25, s25, 4");
+    out.line("s_or_b32 s25, s25, s24");
+    out.line("s_mul_i32 s26, s25, s16");
+    out.line("s_mul_hi_u32 s27, s25, s16");
+    out.line("s_lshl_b32 s24, s17, 1");
+    out.line("s_add_u32 s26, s26, s24");
+    out.line("s_addc_u32 s27, s27, 0");
+    out.line("s_add_u32 s28, s8, s26");
+    out.line("s_addc_u32 s29, s9, s27");
+    out.line("s_add_u32 s30, s10, s26");
+    out.line("s_addc_u32 s31, s11, s27");
+    out.comment("s32 the row's first input byte");
+    out.line("s_mul_i32 s32, ttmp9, s18");
+    out.line("s_lshl_b32 s32, s32, 2");
+    for part in 0..4 {
+        out.line(&format!("v_add_nc_u32 v1, {}, v0", part * ELEMENT_THREADS));
+        out.line("v_cmp_gt_u32 vcc_lo, s18, v1");
+        out.line("s_and_saveexec_b32 s33, vcc_lo");
+        out.line(&format!("s_cbranch_execz .Lw_done{part}"));
+        out.line("v_lshlrev_b32 v2, 2, v1");
+        out.line("v_add_nc_u32 v2, s32, v2");
+        out.line("global_load_dword v3, v2, s[4:5]");
+        out.line("global_load_dword v4, v2, s[6:7]");
+        out.line("s_wait_loadcnt 0x0");
+        out.line("v_cvt_f16_f32 v3, v3");
+        out.line("v_cvt_f16_f32 v4, v4");
+        out.line("v_lshlrev_b32 v5, 1, v1");
+        out.line("global_store_short v5, v3, s[28:29]");
+        out.line("global_store_short v5, v4, s[30:31]");
+        out.label(&format!(".Lw_done{part}"));
+        out.line("s_mov_b32 exec_lo, s33");
+    }
     out.line("s_endpgm");
     out.finish()
 }

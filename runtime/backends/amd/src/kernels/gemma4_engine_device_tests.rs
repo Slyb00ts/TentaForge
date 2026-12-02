@@ -1,0 +1,614 @@
+// =============================================================================
+// File: gemma4_engine_device_tests.rs
+// Description: AMD's Gemma 4 engine on card 1 over the E2B file's own image (ADR-0016 amendment of 2026-12-02, slice 5): logits held to the CPU oracle's within a stated tolerance, a seat's rows the same bits alone and in a batch, in one chunk or several, with and without the prefill skip, and the position promise refusing a run before any effect. Opens /dev/kfd on card 1 and is ignored by the gate.
+// Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_engine_device -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+use super::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run};
+use crate::memory::{MemoryBuffer, MemoryKind};
+use crate::submit::NativeContext;
+use tenta_backend_cpu::gemma4_oracle;
+use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
+
+/// The E2B file under the test-models directory.
+const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+
+/// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
+/// and its weights and constants spans, every source's bytes copied from the file as stored.
+struct Image {
+    metadata: ResidentMetadata,
+    weights: Vec<u8>,
+    constants: Vec<u8>,
+}
+
+impl Image {
+    fn read() -> Self {
+        use tenta_model_formats::{
+            GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+        };
+        let path = tenta_test_models::path(MODEL);
+        let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+            GgufReadInput::Path {
+                path: path.to_owned().into(),
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).expect("read");
+        let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+            panic!("not read");
+        };
+        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+        let binding = BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
+            .expect("the resident metadata")
+            .metadata;
+        let file = std::fs::read(path).expect("the file");
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| (source.destination_offset + source.destination_length) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+        for source in &metadata.sources {
+            assert_eq!(
+                source.source_byte_length, source.destination_length,
+                "{}",
+                source.name
+            );
+            let from = source.source_byte_offset as usize;
+            let bytes = &file[from..from + source.source_byte_length as usize];
+            let into = if source.destination_span == 0 {
+                &mut weights
+            } else {
+                &mut constants
+            };
+            let at = source.destination_offset as usize;
+            into[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        Self {
+            metadata,
+            weights,
+            constants,
+        }
+    }
+
+    /// The engine over this image on `context`'s card beside a test pool of `size`.
+    fn engine(&self, context: &NativeContext, size: PoolSize) -> Rig {
+        let mut weights = MemoryBuffer::allocate(
+            context,
+            (self.weights.len() as u64).next_multiple_of(4096),
+            MemoryKind::DeviceData,
+        )
+        .expect("the weights arena");
+        weights.write(0, &self.weights).expect("the weights");
+        let engine = Gemma4Engine::new(context, &self.metadata, weights, &self.constants)
+            .expect("the engine");
+        let pool = TestPool::new(context, &engine, size);
+        Rig { engine, pool }
+    }
+}
+
+/// **The test's pool**: what the dense machinery's `SeatPool` gives the program in serving (a fixture, not an engine):
+/// one key and one value arena a `KvRows` row, a block table, seats of whole table rows and a free list.
+struct TestPool {
+    keys: Vec<MemoryBuffer>,
+    values: Vec<MemoryBuffer>,
+    table: MemoryBuffer,
+    row_bytes: u64,
+    entries: usize,
+    free: Vec<u32>,
+    seats: Vec<Option<(Vec<u32>, usize)>>,
+}
+
+/// The test pool's blocks, seats and positions a seat reaches.
+#[derive(Clone, Copy)]
+struct PoolSize {
+    blocks: usize,
+    seats: usize,
+    positions: usize,
+}
+
+impl TestPool {
+    fn new(context: &NativeContext, engine: &Gemma4Engine, size: PoolSize) -> Self {
+        let rows = engine.rows();
+        let row_bytes = (rows.row_elements() * 2) as u64;
+        let arena = || {
+            let mut buffer = MemoryBuffer::allocate(
+                context,
+                (size.blocks as u64 * 16 * row_bytes).next_multiple_of(4096),
+                MemoryKind::DeviceData,
+            )
+            .expect("an arena");
+            buffer.zero().expect("zeroed");
+            buffer
+        };
+        let entries = size.positions.div_ceil(16);
+        let mut table = MemoryBuffer::allocate(
+            context,
+            ((size.seats * entries * 4) as u64).next_multiple_of(4096),
+            MemoryKind::DeviceData,
+        )
+        .expect("the table");
+        table.zero().expect("zeroed");
+        Self {
+            keys: (0..rows.rows()).map(|_| arena()).collect(),
+            values: (0..rows.rows()).map(|_| arena()).collect(),
+            table,
+            row_bytes,
+            entries,
+            free: (0..size.blocks as u32).rev().collect(),
+            seats: vec![None; size.seats],
+        }
+    }
+
+    fn view(&self) -> Gemma4PoolView {
+        Gemma4PoolView {
+            keys: self.keys.iter().map(MemoryBuffer::va).collect(),
+            values: self.values.iter().map(MemoryBuffer::va).collect(),
+            row_bytes: self.row_bytes,
+            table: self.table.va(),
+        }
+    }
+}
+
+/// One run the test asks: a seat of the test pool, its tokens, their first position and whether its logits are read.
+struct Ask<'a> {
+    seat: usize,
+    tokens: &'a [u32],
+    first: usize,
+    logits: bool,
+}
+
+/// The engine and the test's pool.
+struct Rig {
+    engine: Gemma4Engine,
+    pool: TestPool,
+}
+
+impl Rig {
+    fn open_seat(&mut self) -> Option<usize> {
+        let free = self.pool.seats.iter().position(Option::is_none)?;
+        self.pool.seats[free] = Some((Vec::new(), 0));
+        Some(free)
+    }
+
+    fn close_seat(&mut self, seat: usize) {
+        if let Some((blocks, _)) = self.pool.seats[seat].take() {
+            self.pool.free.extend(blocks.into_iter().rev());
+        }
+    }
+
+    fn held(&self, seat: usize) -> Option<usize> {
+        self.pool.seats.get(seat)?.as_ref().map(|(_, held)| *held)
+    }
+
+    /// The asks' blocks mapped (the caller's room for the pass), then one step of the program; the seats hold the
+    /// positions written after it.
+    fn step(&mut self, asks: &[Ask<'_>]) -> std::io::Result<Vec<Option<Vec<f32>>>> {
+        let entries = self.pool.entries;
+        for ask in asks {
+            let end = ask.first + ask.tokens.len();
+            let Some(Some((blocks, _))) = self.pool.seats.get_mut(ask.seat) else {
+                return Err(std::io::Error::other("a seat that is not open"));
+            };
+            while blocks.len() < end.div_ceil(16).min(entries) {
+                let Some(block) = self.pool.free.pop() else {
+                    return Err(std::io::Error::other("the test pool is short of blocks"));
+                };
+                let entry = ask.seat * entries + blocks.len();
+                self.pool
+                    .table
+                    .write(entry * 4, &block.to_le_bytes())
+                    .expect("the table");
+                blocks.push(block);
+            }
+        }
+        let runs: Vec<Gemma4Run<'_>> = asks
+            .iter()
+            .map(|ask| {
+                let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
+                Gemma4Run {
+                    first_entry: (ask.seat * entries) as u32,
+                    held: *held,
+                    mapped: blocks.len() * 16,
+                    tokens: ask.tokens,
+                    first: ask.first,
+                    logits: ask.logits,
+                }
+            })
+            .collect();
+        let answers = self.engine.step(&self.pool.view(), &runs)?;
+        for ask in asks {
+            if let Some(Some((_, held))) = self.pool.seats.get_mut(ask.seat) {
+                *held = ask.first + ask.tokens.len();
+            }
+        }
+        Ok(answers)
+    }
+}
+
+fn card() -> NativeContext {
+    NativeContext::open(crate::discovery::Device::Second).expect("card 1")
+}
+
+/// `count` tokens of the vocabulary from `seed`, below the tokens the file reserves at its top.
+fn tokens(count: usize, seed: u64) -> Vec<u32> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..count)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 200_000) as u32 + 100
+        })
+        .collect()
+}
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
+const POOL: PoolSize = PoolSize {
+    blocks: 256,
+    seats: 4,
+    positions: 2048,
+};
+
+/// Every logits row of one seat: its prompt in steps of `chunk` tokens (the last asking for logits), then each
+/// decode token alone.
+fn seat_rows(engine: &mut Rig, prompt: &[u32], chunk: usize, decodes: &[u32]) -> Vec<Vec<f32>> {
+    let seat = engine.open_seat().expect("a seat");
+    let mut rows = Vec::new();
+    let mut at = 0;
+    while at < prompt.len() {
+        let end = (at + chunk).min(prompt.len());
+        let answers = engine
+            .step(&[Ask {
+                seat,
+                tokens: &prompt[at..end],
+                first: at,
+                logits: end == prompt.len(),
+            }])
+            .expect("a prompt step");
+        if end == prompt.len() {
+            rows.push(answers[0].clone().expect("the prompt's logits"));
+        } else {
+            assert!(answers[0].is_none());
+        }
+        at = end;
+    }
+    for (index, token) in decodes.iter().enumerate() {
+        let answers = engine
+            .step(&[Ask {
+                seat,
+                tokens: std::slice::from_ref(token),
+                first: prompt.len() + index,
+                logits: true,
+            }])
+            .expect("a decode step");
+        rows.push(answers[0].clone().expect("the decode's logits"));
+    }
+    engine.close_seat(seat);
+    rows
+}
+
+fn argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |(best, value), (index, held)| {
+            if *held > value {
+                (index, *held)
+            } else {
+                (best, value)
+            }
+        })
+        .0
+}
+
+/// **The engine answers the CPU oracle's logits within twice the oracle's own last-bit spread, and the same greedy
+/// token**:
+/// prompts of 1, 2, 8 and 64 tokens, and one of 530 (past the sliding window of 512 and two tiles of 256) with four
+/// decode tokens, on E2B's own image. Every product is the oracle's bits for the same activations, and the norms, the
+/// gates and the attention are the card's own reductions; a difference in their last bits moves a `Q8` activation code
+/// and the rows drift apart through the 35 layers. Measured (2026-12-02, card 1): 1.7·10^-2 for a prompt of one token
+/// (the attention trivial there), 3.7·10^-2 at most on the short prompts and 6.3·10^-2 over the long prompt and its
+/// decode tokens, every greedy token equal. The drift's source, measured junction by junction: the embedding is the
+/// oracle's bits, the per-layer inputs and the first norm within 9·10^-7; the first jump is the first product (the
+/// query, 4.7·10^-4), where the norm's last bits move `Q8` codes across a rounding edge. The oracle against itself
+/// with the last bit of every third value its norms answer flipped drifts as far (2.0·10^-2, 3.4·10^-2 and 5.4·10^-2 on
+/// the same prompts, every greedy token equal): the figure is the definition's sensitivity to a norm's last bit, not
+/// a fault of the card. The bound is twice the widest of those, 2 · 5.4·10^-2 of a row's largest magnitude; each
+/// program is held tight on its own inputs by its own test (the products bit for bit, the norm and the gates at their
+/// stated ulps).
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
+    // twice the oracle's own widest last-bit spread, `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`
+    const TOLERANCE: f64 = 2.0 * 5.4e-2;
+    let image = Image::read();
+    let context = card();
+    let mut engine = image.engine(&context, POOL);
+    let mut cases: Vec<(Vec<u32>, Vec<u32>)> = [1_usize, 2, 8, 64]
+        .into_iter()
+        .map(|length| (tokens(length, 3), Vec::new()))
+        .collect();
+    cases.push((tokens(530, 3), tokens(4, 5)));
+    let mut worst = 0.0_f64;
+    let mut greedy_differing = 0;
+    for (prompt, decodes) in &cases {
+        let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
+        let want = gemma4_oracle::model_logits(
+            &image.metadata,
+            &image.constants,
+            &image.weights,
+            2048,
+            prompt,
+            decodes,
+        )
+        .expect("the oracle");
+        let mut case_worst = 0.0_f64;
+        for (got, want) in got.iter().zip(&want) {
+            assert!(got.iter().all(|value| value.is_finite()));
+            let largest = want
+                .iter()
+                .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
+            let error = got
+                .iter()
+                .zip(want)
+                .map(|(got, want)| f64::from(*got - *want).abs())
+                .fold(0.0_f64, f64::max)
+                / largest;
+            case_worst = case_worst.max(error);
+            greedy_differing += usize::from(argmax(got) != argmax(want));
+        }
+        println!(
+            "gemma4_engine_against_oracle prompt={} decodes={} worst_relative={case_worst:.3e}",
+            prompt.len(),
+            decodes.len()
+        );
+        worst = worst.max(case_worst);
+    }
+    println!(
+        "gemma4_engine_against_oracle worst_relative={worst:.3e} greedy_differing={greedy_differing}"
+    );
+    assert!(worst <= TOLERANCE, "worst {worst:e}");
+    assert_eq!(greedy_differing, 0);
+}
+
+/// **A seat's rows are the same bits alone, in a batch of three, in chunks and with or without the skip**: three seats'
+/// prompts (37, 300 and 5 tokens) and four decode steps, each alone; the three stepped together (the prompts in one
+/// step, each decode step's three tokens in one step); the three again with each prompt a step after the one before, so a
+/// step carries one seat's prompt rows beside the others' decode rows; the first seat's prompt in chunks of 16 (the last
+/// of five); and the batch again with the skip off (every row carried through the shared layers).
+///
+/// **Mutation caught.** The skip's kept rows read from the wave's first rows instead of the rows read moves the
+/// batch's prompt logits.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip() {
+    let image = Image::read();
+    let context = card();
+    let mut engine = image.engine(&context, POOL);
+    let prompts = [tokens(37, 11), tokens(300, 13), tokens(5, 17)];
+    let decodes = [tokens(4, 19), tokens(4, 23), tokens(4, 29)];
+    let alone: Vec<Vec<Vec<u32>>> = prompts
+        .iter()
+        .zip(&decodes)
+        .map(|(prompt, decode)| {
+            seat_rows(&mut engine, prompt, prompt.len(), decode)
+                .iter()
+                .map(|row| bits(row))
+                .collect()
+        })
+        .collect();
+    let chunked: Vec<Vec<u32>> = seat_rows(&mut engine, &prompts[0], 16, &decodes[0])
+        .iter()
+        .map(|row| bits(row))
+        .collect();
+    // the three seats stepped together, seat `i` beginning its prompt at step `i · lag`: with a lag of one, a step
+    // carries one seat's prompt beside the others' decode rows
+    let together = |engine: &mut Rig, lag: usize| -> Vec<Vec<Vec<u32>>> {
+        let seats: Vec<usize> = (0..3)
+            .map(|_| engine.open_seat().expect("a seat"))
+            .collect();
+        let mut got = vec![Vec::new(), Vec::new(), Vec::new()];
+        for step in 0..=decodes[0].len() + 2 * lag {
+            let mut asked = Vec::new();
+            let runs: Vec<Ask<'_>> = (0..3)
+                .filter_map(|index| {
+                    let own = step.checked_sub(index * lag)?;
+                    let ask = if own == 0 {
+                        Ask {
+                            seat: seats[index],
+                            tokens: &prompts[index],
+                            first: 0,
+                            logits: true,
+                        }
+                    } else {
+                        Ask {
+                            seat: seats[index],
+                            tokens: std::slice::from_ref(decodes[index].get(own - 1)?),
+                            first: prompts[index].len() + own - 1,
+                            logits: true,
+                        }
+                    };
+                    asked.push(index);
+                    Some(ask)
+                })
+                .collect();
+            let answers = engine.step(&runs).expect("a step of three");
+            for (index, answer) in asked.into_iter().zip(answers) {
+                got[index].push(bits(&answer.expect("logits")));
+            }
+        }
+        for seat in seats {
+            engine.close_seat(seat);
+        }
+        got
+    };
+    let batch = together(&mut engine, 0);
+    let mixed = together(&mut engine, 1);
+    engine.engine.skip = false;
+    let unskipped = together(&mut engine, 0);
+    engine.engine.skip = true;
+    let differing = |a: &[Vec<Vec<u32>>], b: &[Vec<Vec<u32>>]| -> usize {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(x, y)| x.iter().zip(y).filter(|(x, y)| x != y).count())
+            .sum()
+    };
+    let (batch_differing, skip_differing) =
+        (differing(&alone, &batch), differing(&alone, &unskipped));
+    let chunk_differing = differing(&alone[..1], &[chunked]);
+    let mixed_differing = differing(&alone, &mixed);
+    println!(
+        "gemma4_engine_bits alone_against_batch={batch_differing} alone_against_mixed={mixed_differing} alone_against_chunks={chunk_differing} skip_against_none={skip_differing}"
+    );
+    assert_eq!(
+        (
+            batch_differing,
+            mixed_differing,
+            chunk_differing,
+            skip_differing
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+/// **The position promise refuses a run before any effect**: a run starting past what its seat holds, a run past the
+/// positions the caller mapped for it, a token past the vocabulary, a pool not laid out by the model's rows and one seat
+/// named twice in a step are each refused by name; the seat steps on after them with the bits a fresh step answers.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_position_promise_refuses_a_run_before_any_effect() {
+    let image = Image::read();
+    let context = card();
+    let mut rig = image.engine(
+        &context,
+        PoolSize {
+            blocks: 8,
+            seats: 2,
+            positions: 2048,
+        },
+    );
+    let prompt = tokens(40, 31);
+    let seat = rig.open_seat().expect("a seat");
+    let ask_once = [Ask {
+        seat,
+        tokens: &prompt,
+        first: 0,
+        logits: true,
+    }];
+    let want = rig.step(&ask_once).expect("a prompt")[0]
+        .clone()
+        .expect("logits");
+    let view = rig.pool.view();
+    let first_entry = (seat * rig.pool.entries) as u32;
+    let run = |tokens: &'static [u32], first: usize, held: usize, mapped: usize| Gemma4Run {
+        first_entry,
+        held,
+        mapped,
+        tokens,
+        first,
+        logits: true,
+    };
+    let mut narrow = view.clone();
+    narrow.row_bytes /= 2;
+    let refusals = [
+        rig.engine.step(&view, &[run(&[100], 41, 40, 48)]),
+        rig.engine.step(&view, &[run(&[100; 9], 40, 40, 48)]),
+        rig.engine.step(&view, &[run(&[262_144], 40, 40, 48)]),
+        rig.engine.step(&narrow, &[run(&[100], 40, 40, 48)]),
+        rig.engine
+            .step(&view, &[run(&[100], 40, 40, 48), run(&[101], 40, 40, 48)]),
+    ];
+    for answer in &refusals {
+        if let Err(error) = answer {
+            println!("gemma4_engine_refusal {error}");
+        }
+    }
+    assert_eq!(
+        refusals.iter().filter(|answer| answer.is_err()).count(),
+        refusals.len()
+    );
+    assert_eq!(rig.held(seat), Some(40));
+    let again = rig.step(&ask_once).expect("the prompt again")[0]
+        .clone()
+        .expect("logits");
+    assert_eq!(bits(&again), bits(&want));
+}
+
+/// **A step that fails part way has no effect**: one seat's decode row beside another seat's prompt of 300 rows (three
+/// waves), the third wave failed by the engine's test fault after its dispatches are queued; the seats hold what they
+/// held, and the same step stepped again answers the bits a rig that never saw the failure answers, running as many
+/// dispatches as it does there.
+///
+/// **Mutation caught.** Without the discard the failed wave's queued dispatches run at the next step's flush (the bits
+/// still agree: the next step rewrites every row they touch), so the next step runs more dispatches than the clean
+/// rig's.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_step_that_fails_part_way_has_no_effect() {
+    let image = Image::read();
+    let context = card();
+    let first = tokens(40, 41);
+    let decode = tokens(1, 43);
+    let second = tokens(300, 47);
+    let run = |rig: &mut Rig, fail: Option<usize>| {
+        let (a, b) = (rig.open_seat().expect("a"), rig.open_seat().expect("b"));
+        rig.step(&[Ask {
+            seat: a,
+            tokens: &first,
+            first: 0,
+            logits: true,
+        }])
+        .expect("a prompt");
+        let both = [
+            Ask {
+                seat: a,
+                tokens: &decode,
+                first: 40,
+                logits: true,
+            },
+            Ask {
+                seat: b,
+                tokens: &second,
+                first: 0,
+                logits: true,
+            },
+        ];
+        if fail.is_some() {
+            rig.engine.fail_after_waves = fail;
+            let error = rig.step(&both).expect_err("the test fault");
+            println!("gemma4_engine_failed_step {error}");
+            assert_eq!((rig.held(a), rig.held(b)), (Some(40), Some(0)));
+        }
+        let before = rig.engine.dispatched();
+        let answers = rig.step(&both).expect("the step");
+        let ran = rig.engine.dispatched() - before;
+        let rows = answers
+            .into_iter()
+            .map(|answer| bits(&answer.expect("logits")))
+            .collect::<Vec<_>>();
+        (rows, ran)
+    };
+    let mut clean = image.engine(&context, POOL);
+    let want = run(&mut clean, None);
+    drop(clean);
+    let mut failed = image.engine(&context, POOL);
+    let got = run(&mut failed, Some(2));
+    println!(
+        "gemma4_engine_after_failure dispatched={} clean={}",
+        got.1, want.1
+    );
+    assert_eq!(got, want);
+}

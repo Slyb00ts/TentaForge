@@ -300,6 +300,47 @@ pub fn per_layer_inputs(
     )
 }
 
+/// **The logits of one seat stepped by the CPU's Gemma 4 engine**: the program of `metadata` and `constants` over the
+/// weights arena `weights`, a seat of `capacity` positions, the prompt in one step and then every decode token alone;
+/// answers the logits row of the prompt's last token, then one a decode token. The same program, seat and words the
+/// CPU engine serves by: a GPU backend's whole step is held to it within a stated tolerance.
+///
+/// # Errors
+///
+/// Metadata that is not a Gemma 4 image, a weights arena short of its planes, an empty prompt, or a refused step.
+pub fn model_logits(
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    constants: &[u8],
+    weights: &[u8],
+    capacity: usize,
+    prompt: &[u32],
+    decodes: &[u32],
+) -> io::Result<Vec<Vec<f32>>> {
+    if metadata.gemma4.is_none() || prompt.is_empty() {
+        return Err(invalid(
+            "the oracle's logits read a Gemma 4 image and a prompt of one token or more",
+        ));
+    }
+    let program = crate::dense_engine::DenseProgram::new(metadata, constants)?;
+    program.admit_arena(weights.len())?;
+    let mut seat = program.seat(capacity)?;
+    let mut rows = Vec::with_capacity(1 + decodes.len());
+    let mut row = vec![0.0_f32; program.vocabulary];
+    program.step(weights, &mut seat, prompt, 0, Some(&mut row))?;
+    rows.push(row.clone());
+    for (index, token) in decodes.iter().enumerate() {
+        program.step(
+            weights,
+            &mut seat,
+            &[*token],
+            prompt.len() + index,
+            Some(&mut row),
+        )?;
+        rows.push(row.clone());
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

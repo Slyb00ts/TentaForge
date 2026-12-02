@@ -7,8 +7,8 @@
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     ActivationBlock, AttentionArguments, GatherArguments, GeluArguments, Gemma4Kernel,
-    NormArguments, PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments, RotaryArguments,
-    ScaleAddArguments,
+    KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments,
+    RotaryArguments, ScaleAddArguments,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -585,9 +585,11 @@ fn the_norm_answers_the_oracle_within_its_tolerance() {
 }
 
 /// **The GELU-tanh gate answers the oracle's within 2^-20 of each value's own magnitude** (or `2^-20` absolute below
-/// one), over gates from −12 to 12 and the activations' own spread; a value's bits are the same in any count.
+/// one), over gates from −12 to 12 and the activations' own spread; a value's bits are the same in any count, and an
+/// other operand read one layer's rows at a time inside wider rows answers the bits of the same values read whole.
 ///
-/// **Mutation caught.** `√(2/π)` rounded to 0.8 moves values by about 10^-2.
+/// **Mutation caught.** `√(2/π)` rounded to 0.8 moves values by about 10^-2; the other operand's row index left
+/// unmultiplied by the stride reads the wrong rows.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_gelu_gate_answers_the_oracle_within_its_tolerance() {
@@ -626,12 +628,46 @@ fn the_gelu_gate_answers_the_oracle_within_its_tolerance() {
         .zip(&got)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
+    // one layer's rows of a wider operand (the per-layer input): five rows of 256 at layer 3 of rows of 8,960 answer
+    // the bits of the same values read whole
+    let (rows, width, stride, layer) = (5_usize, 256_usize, 8960_usize, 3_usize);
+    let wide = activations(rows, stride, 7);
+    let picked: Vec<f32> = (0..rows)
+        .flat_map(|row| wide[row * stride + layer * width..][..width].to_vec())
+        .collect();
+    let (wb, pb) = (
+        buffer(&context, &floats(&wide)),
+        buffer(&context, &floats(&picked)),
+    );
+    let gated = |runner: &mut WhisperRunner<Gemma4Kernel>, other: u64, strided: bool| -> Vec<f32> {
+        let n = rows * width;
+        let out = buffer(&context, &floats(&vec![f32::NAN; n]));
+        let mut args =
+            GeluArguments::new(out.va(), gb.va(), other, n as u64).expect("the arguments");
+        if strided {
+            args = args
+                .with_other_rows(width as u64, stride as u64)
+                .expect("the rows");
+        }
+        runner
+            .push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())
+            .expect("pushed");
+        runner.flush().expect("ran");
+        out.read_f32(0, n).expect("read")
+    };
+    let whole = gated(&mut runner, pb.va(), false);
+    let strided = gated(&mut runner, wb.va() + (layer * width * 4) as u64, true);
+    let strided_differing = whole
+        .iter()
+        .zip(&strided)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
     println!(
-        "gemma4_gelu_gate values={} worst={worst:.3e} few_against_all={differing}",
+        "gemma4_gelu_gate values={} worst={worst:.3e} few_against_all={differing} strided_against_whole={strided_differing}",
         gate.len()
     );
     assert!(worst <= TOLERANCE, "{worst:e}");
-    assert_eq!(differing, 0);
+    assert_eq!((differing, strided_differing), (0, 0));
 }
 
 /// Runs one program over `workgroups` and waits for it.
@@ -1613,4 +1649,130 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     assert_eq!(nan_heads, 2 * reading.heads + 2);
     assert!(worst <= TOLERANCE, "worst {worst:e}");
     assert_eq!(differing, 0);
+}
+
+/// **The key/value write stores each row's keys and values at its seat's position in half precision, the bits of
+/// `tenta_quant`'s `f32_to_fp16` for every finite value and a NaN for a NaN, and nothing else**: E2B's second sliding
+/// layer (elements 256 to 511 of rows of 512) and the two-key-head layout's full layer (rows of 1,024 whole), rows of
+/// three seats whose blocks lie shuffled, the values spread over every binade a half holds, its subnormals, its overflow
+/// to infinity, both zeros and NaN; every other element of the pool keeps its bits.
+///
+/// **Mutation caught.** The value pool's row taken from the key pool's base moves every value.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_kv_write_stores_half_rows_at_their_seats_positions() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let sites = [
+        (0_usize, 0_usize),
+        (0, 17),
+        (1, 511),
+        (1, 512),
+        (2, 900),
+        (2, 1119),
+    ];
+    for (name, layers, owning, key_heads, layer) in [
+        ("e2b", 35_usize, 15_usize, 1_usize, 1_usize),
+        ("two-key-heads", 10, 6, 2, 4),
+    ] {
+        let (shape, rows) = layout(layers, owning, key_heads);
+        let pool = Pool::new(&rows);
+        let cards = PoolCards::new(&context, &pool);
+        let place = rows.place(layer).expect("a place");
+        let width = shape.layer_kv(layer).expect("a layer").widths.kv_elements;
+        let spread = |seed: u64| -> Vec<f32> {
+            let mut values = activations(sites.len(), width, seed);
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = match index % 11 {
+                    0 => *value * 70_000.0,
+                    1 => *value * 1e-6,
+                    2 => *value * 1e-9,
+                    3 => -0.0,
+                    4 => 65_519.0,
+                    5 => 65_520.0,
+                    6 if index % 77 == 6 => f32::NAN,
+                    _ => *value * (1 << (index % 13)) as f32,
+                };
+            }
+            values
+        };
+        let (keys, values) = (spread(81), spread(83));
+        let row_table: Vec<u8> = sites
+            .iter()
+            .flat_map(|(seat, position)| {
+                [(seat * SEAT_ENTRIES) as u32, *position as u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+            })
+            .collect();
+        let row_table = buffer(&context, &row_table);
+        let (kb, vb) = (
+            buffer(&context, &floats(&keys)),
+            buffer(&context, &floats(&values)),
+        );
+        let arena = place.row as u64 * pool.arena_bytes();
+        let args = KvWriteArguments::new(
+            kb.va(),
+            vb.va(),
+            PoolPlace {
+                keys: cards.keys.va() + arena,
+                values: cards.values.va() + arena,
+                row_bytes: (pool.row * 2) as u64,
+                offset: place.offset as u64,
+            },
+            cards.table.va(),
+            row_table.va(),
+            sites.len() as u64,
+            width as u64,
+        )
+        .expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::KvWrite,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        let read = |side: &MemoryBuffer, count: usize| -> Vec<u16> {
+            let mut bytes = vec![0_u8; count * 2];
+            side.read(0, &mut bytes).expect("read");
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect()
+        };
+        let mut want = (pool.keys.clone(), pool.values.clone());
+        for (row, (seat, position)) in sites.iter().enumerate() {
+            for element in 0..width {
+                let at = pool.index(place.row, *seat, *position, place.offset + element);
+                want.0[at] = tenta_quant::encode::f32_to_fp16(keys[row * width + element]);
+                want.1[at] = tenta_quant::encode::f32_to_fp16(values[row * width + element]);
+            }
+        }
+        let is_nan = |bits: u16| bits & 0x7c00 == 0x7c00 && bits & 0x03ff != 0;
+        let mut differing = 0;
+        let mut nans = 0;
+        for (got, want) in [
+            (read(&cards.keys, pool.keys.len()), &want.0),
+            (read(&cards.values, pool.values.len()), &want.1),
+        ] {
+            for (got, want) in got.iter().zip(want.iter()) {
+                if is_nan(*want) {
+                    nans += 1;
+                    differing += usize::from(!is_nan(*got));
+                } else {
+                    differing += usize::from(got != want);
+                }
+            }
+        }
+        println!(
+            "gemma4_kv_write {name} place={}+{} width={width} rows={} nans={nans} differing={differing}",
+            place.row,
+            place.offset,
+            sites.len()
+        );
+        assert!(nans > 0, "{name}");
+        assert_eq!(differing, 0, "{name}");
+    }
 }
