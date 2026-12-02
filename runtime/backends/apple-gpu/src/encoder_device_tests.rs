@@ -794,7 +794,7 @@ fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder
 fn diagnostic_encoder_attention_at_long_inputs() {
     let device = MetalDevice::open_default().expect("designated Metal device");
     // the served library, then probe libraries on the same bytes at 8,192 positions: no key or value read, no
-    // exponent, no P V product, no rescale; and the cache read as one block (flat rows)
+    // exponent, no P V product, no rescale, no value read; and the cache read as one block (flat rows)
     let libraries: Vec<(&str, KernelSet)> = [
         ("served", None),
         ("no kv", Some("#define ATTN_PROBE_NO_KV 1\n")),
@@ -802,6 +802,7 @@ fn diagnostic_encoder_attention_at_long_inputs() {
         ("no pv", Some("#define ATTN_PROBE_NO_PV 1\n")),
         ("no rescale", Some("#define ATTN_PROBE_NO_RESCALE 1\n")),
         ("flat rows", Some("#define ATTN_PROBE_FLAT_ROWS 1\n")),
+        ("no v", Some("#define ATTN_PROBE_NO_V 1\n")),
     ]
     .into_iter()
     .map(|(label, text)| {

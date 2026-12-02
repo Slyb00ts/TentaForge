@@ -2390,7 +2390,8 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
                 for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
                     for (uint ri = 0; ri < 2; ++ri) {
-#if defined(ATTN_PROBE_NO_KV)
+// `ATTN_PROBE_NO_V`: a timing probe's library reads no value (the keys are read)
+#if defined(ATTN_PROBE_NO_KV) || defined(ATTN_PROBE_NO_V)
                         const half4 v = half4(half(c), half(nn), half(ri), half(ik));
 #else
                         half4 v = *(device const half4 *)(
