@@ -1,0 +1,618 @@
+// =============================================================================
+// File: sm86_gemma4_step.rs
+// Description: Gemma 4 E2B stepped by the dense engine on an sm_86 card: its logits against the CPU Gemma 4 oracle
+//              within a stated tolerance and its greedy tokens equal to the oracle's up to the first near-tie, under the
+//              half and the single-precision attention accumulators; a row's bits alone and in a batch of three, a
+//              prompt whole and in chunks of 16, the prefill skip on and off; the architecture's golden digests; and the
+//              word gather's share of a decode step.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_step -- --ignored --test-threads=1
+// =============================================================================
+
+#![cfg(any(target_os = "linux", windows))]
+
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, OnceLock};
+use tenta_backend_cpu::gemma4_oracle;
+use tenta_backend_nvidia::dense::DenseEngine;
+use tenta_backend_nvidia::driver::{Arg, Card, Driver};
+use tenta_backend_nvidia::emitter::kernels::gemma4_head::{
+    gemma4_q6_k_gather_f32, q6_k_interleave,
+};
+use tenta_backend_nvidia::emitter::kernels::kquant_gemm::gather_launch_config;
+use tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate;
+use tenta_backend_nvidia::engine::{EngineLimits, StepRow};
+use tenta_backend_nvidia::kernel::Target;
+use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
+use tenta_schedule::shared_kv::RowsRead;
+
+/// The model file under the test-models directory.
+const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+
+/// The seats and their blocks: each seat its own run of `MAX_BLOCKS` blocks.
+const SEATS: usize = 3;
+const MAX_BLOCKS: usize = 40;
+
+/// The longest prompt the tests feed in one pass: past the sliding window of 512, so the window cuts its rows.
+const LONG_PROMPT: usize = 544;
+
+/// **The end-to-end bound of a row against the oracle's** (the coordinator's decision of 2026-12-02,
+/// `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`, "The bound"): a row's largest absolute difference over that
+/// row's largest oracle magnitude, twice the oracle's own widest spread when one bit of its norms moves (2 · 5.4e-2).
+/// Every product, norm, gather and the head are the oracle's bits on their own inputs; the split attention sums in a
+/// tree of tiles where the oracle sums in lanes, and a difference in its output moves the next product's `Q8` activation
+/// codes across a rounding edge, as a norm's last bit does in the oracle.
+const BOUND: f32 = 1.08e-1;
+
+/// **A gap between the oracle's two largest logits under which the greedy pick is a near-tie**: 4.0, past twice the
+/// largest absolute difference measured on these prompts (1.16), so the two largest can trade places only within it.
+const NEAR_TIE: f32 = 4.0;
+
+/// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
+/// and its weights and constants spans, every source's bytes read from the file as stored.
+struct Image {
+    metadata: ResidentMetadata,
+    weights: Vec<u8>,
+    constants: Vec<u8>,
+}
+
+impl Image {
+    fn read() -> Self {
+        use tenta_model_formats::{
+            GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+        };
+        let path = tenta_test_models::path(MODEL);
+        let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+            GgufReadInput::Path {
+                path: path.to_owned().into(),
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).expect("read");
+        let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+            panic!("not read");
+        };
+        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+        let binding = BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
+            .expect("the resident metadata")
+            .metadata;
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| (source.destination_offset + source.destination_length) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+        let mut file = std::fs::File::open(path).expect("the file");
+        for source in &metadata.sources {
+            assert_eq!(
+                source.source_byte_length, source.destination_length,
+                "{}",
+                source.name
+            );
+            let into = if source.destination_span == 0 {
+                &mut weights
+            } else {
+                &mut constants
+            };
+            let at = source.destination_offset as usize;
+            file.seek(SeekFrom::Start(source.source_byte_offset))
+                .expect("seek");
+            file.read_exact(&mut into[at..at + source.destination_length as usize])
+                .expect("the source's bytes");
+        }
+        Self {
+            metadata,
+            weights,
+            constants,
+        }
+    }
+
+    /// The image, read once a process.
+    fn get() -> &'static Self {
+        static IMAGE: OnceLock<Image> = OnceLock::new();
+        IMAGE.get_or_init(Self::read)
+    }
+
+    fn engine(&self, card: &Arc<Card>, accumulate: Option<AttentionAccumulate>) -> DenseEngine {
+        let limits = EngineLimits {
+            seats: SEATS,
+            pool_blocks: SEATS * MAX_BLOCKS,
+            max_blocks: MAX_BLOCKS,
+            max_rows: LONG_PROMPT,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: accumulate,
+        };
+        let mut engine =
+            DenseEngine::from_gemma4(card, &self.metadata, &self.weights, &self.constants, limits)
+                .expect("the engine");
+        for seat in 0..SEATS {
+            let blocks: Vec<u32> = (0..MAX_BLOCKS)
+                .map(|block| (seat * MAX_BLOCKS + block) as u32)
+                .collect();
+            engine.set_table_row(seat, &blocks).expect("the table row");
+        }
+        engine
+    }
+
+    fn vocabulary(&self) -> u32 {
+        self.metadata.gemma4.as_ref().expect("the block").vocabulary
+    }
+}
+
+fn card() -> Arc<Card> {
+    let card = Driver::load().expect("driver").open(0).expect("card");
+    assert_eq!(
+        Target::of_capability(card.info().compute_capability).expect("a known card"),
+        Target::Sm86,
+        "the test is written for sm_86"
+    );
+    card
+}
+
+/// `count` token ids drawn from `seed` among the vocabulary's ordinary rows, after the beginning of text (2).
+fn prompt(seed: u32, count: usize) -> Vec<u32> {
+    let mut state = seed;
+    std::iter::once(2)
+        .chain((1..count).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            1_000 + state % 30_000
+        }))
+        .collect()
+}
+
+fn rows_of(slot: u32, tokens: &[u32], first: usize) -> Vec<StepRow> {
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(index, &token)| StepRow {
+            slot,
+            token,
+            position: (first + index) as u32,
+        })
+        .collect()
+}
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|v| v.to_bits()).collect()
+}
+
+/// The index of the largest value, the lowest among equals, never a NaN.
+fn argmax(row: &[f32]) -> usize {
+    let mut best = 0;
+    for (index, &value) in row.iter().enumerate() {
+        if !value.is_nan() && (row[best].is_nan() || value > row[best]) {
+            best = index;
+        }
+    }
+    best
+}
+
+/// The gap between the two largest values.
+fn top_gap(row: &[f32]) -> f32 {
+    let best = argmax(row);
+    let second = row
+        .iter()
+        .enumerate()
+        .filter(|(index, value)| *index != best && !value.is_nan())
+        .map(|(_, value)| *value)
+        .fold(f32::NEG_INFINITY, f32::max);
+    row[best] - second
+}
+
+/// FNV-1a over a row's bits.
+fn digest(row: &[f32]) -> u64 {
+    row.iter()
+        .flat_map(|value| value.to_bits().to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// **Seat 0 stepped through `prompt` and `decodes` decode steps**: the prompt's last row and one row a decode step, each
+/// decode token the greedy pick of the row before it, or `forced`'s token where given.
+fn run(
+    engine: &mut DenseEngine,
+    prompt: &[u32],
+    decodes: usize,
+    forced: Option<&[u32]>,
+) -> (Vec<Vec<f32>>, Vec<u32>) {
+    engine
+        .step_prompt(&rows_of(0, prompt, 0), prompt.len())
+        .expect("the prompt");
+    let mut rows = vec![
+        engine
+            .logits(prompt.len() - 1)
+            .expect("the prompt's logits"),
+    ];
+    let mut fed = Vec::new();
+    for step in 0..decodes {
+        let token = match forced {
+            Some(tokens) => tokens[step],
+            None => argmax(rows.last().expect("a row")) as u32,
+        };
+        fed.push(token);
+        engine
+            .step(&rows_of(0, &[token], prompt.len() + step), 1)
+            .expect("the decode step");
+        rows.push(engine.logits(0).expect("the decode's logits"));
+    }
+    (rows, fed)
+}
+
+/// **E2B's logits against the CPU oracle** (ignored: a card and the E2B file): three prompts (7, 40 and 544 tokens, the
+/// last past the window) and twelve decode steps each, under the half accumulators (sm_86's default) and the single
+/// ones: every row's largest absolute difference over its largest oracle magnitude within [`BOUND`]
+/// (`evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`, the bound AMD's step is held to), and the greedy token
+/// of every row that is no near-tie (a gap of the oracle's two largest logits under [`NEAR_TIE`]) the oracle's: the
+/// engine and the oracle step the same tokens, so a row past a near-tie is compared as well. Each case's worst row,
+/// the least gap of a row held to the oracle's pick and every near-tie with its gap and agreement are printed.
+#[test]
+#[ignore = "a card and the E2B file"]
+fn logits_answer_the_cpu_oracle_within_the_bound() {
+    let image = Image::get();
+    let card = card();
+    let decodes = 12;
+    let prompts = [prompt(11, 7), prompt(12, 40), prompt(13, LONG_PROMPT)];
+    let mut fed_tokens = Vec::new();
+    let mut oracle_rows = Vec::new();
+    for (accumulate, name) in [
+        (None, "half accumulators"),
+        (Some(AttentionAccumulate::F32), "single accumulators"),
+    ] {
+        let mut engine = image.engine(&card, accumulate);
+        let mut worst = 0.0_f32;
+        println!(
+            "{name}: | prompt | decode tokens | card against oracle (worst row) | greedy tokens differing past the near-ties | near-ties (row: gap, agree) |"
+        );
+        for (index, prompt) in prompts.iter().enumerate() {
+            // the single run steps the tokens the half run picked, so both answer the oracle's same rows
+            let forced = fed_tokens.get(index).map(Vec::as_slice);
+            let (rows, fed) = run(&mut engine, prompt, decodes, forced);
+            if forced.is_none() {
+                let oracle = gemma4_oracle::model_logits(
+                    &image.metadata,
+                    &image.constants,
+                    &image.weights,
+                    MAX_BLOCKS * 16,
+                    prompt,
+                    &fed,
+                )
+                .expect("the oracle");
+                fed_tokens.push(fed);
+                oracle_rows.push(oracle);
+            }
+            let oracle = &oracle_rows[index];
+            let (mut case_worst, mut least_gap, mut ties) =
+                ((0, 0.0_f32), f32::INFINITY, Vec::new());
+            for (step, (got, want)) in rows.iter().zip(oracle).enumerate() {
+                assert!(
+                    got.iter().all(|v| v.is_finite()),
+                    "{name}: prompt {index} row {step} is not finite"
+                );
+                let difference = got
+                    .iter()
+                    .zip(want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let peak = want.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                let relative = difference / peak;
+                if relative > case_worst.1 {
+                    case_worst = (step, relative);
+                }
+                worst = worst.max(relative);
+                assert!(
+                    relative <= BOUND,
+                    "{name}: prompt {index} row {step} differs by {difference} of a largest magnitude {peak}: \
+                     {relative:.3e} past {BOUND:.3e}"
+                );
+                let gap = top_gap(want);
+                if gap < NEAR_TIE {
+                    ties.push(format!(
+                        "{step}: {gap:.3}, {}",
+                        if argmax(got) == argmax(want) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ));
+                } else {
+                    least_gap = least_gap.min(gap);
+                    assert_eq!(
+                        argmax(got),
+                        argmax(want),
+                        "{name}: prompt {index} row {step}: the greedy token differs from the oracle's (gap {gap})"
+                    );
+                }
+            }
+            println!(
+                "{name}: | {} | {decodes} | {:.3e} (row {}) | 0 (least gap {least_gap:.3}) | {} |",
+                prompt.len(),
+                case_worst.1,
+                case_worst.0,
+                if ties.is_empty() {
+                    "none".to_owned()
+                } else {
+                    ties.join("; ")
+                },
+            );
+        }
+        println!("{name}: the worst row against the oracle {worst:.3e} (bound {BOUND:.3e})");
+    }
+}
+
+/// **A row's bits do not depend on the pass** (ignored: a card and the E2B file): seat 0's prompt and decode rows alone
+/// and in a batch of three seats of other lengths (seat 0 at 24 tokens; seat 1 at 40, past two block boundaries; seat 2
+/// at 544, past the sliding window: the batch's longest row is not seat 0's); a prompt of 544 tokens whole, in chunks of 16 reading none but the last, and in chunks
+/// of 16 each reading its last row, its last row and the decode step after it; and the prefill skip off (every row read)
+/// against on (the last row read).
+#[test]
+#[ignore = "a card and the E2B file"]
+fn a_rows_bits_do_not_depend_on_the_pass() {
+    let image = Image::get();
+    let card = card();
+    let mut engine = image.engine(&card, None);
+    let vocabulary = image.vocabulary();
+    // each seat's prompt: its last `BATCHED` tokens are stepped in the batch, the rest before it alone
+    const BATCHED: usize = 24;
+    let prompts = [prompt(21, BATCHED), prompt(22, 40), prompt(23, LONG_PROMPT)];
+    let decodes: Vec<Vec<u32>> = (0..SEATS as u32)
+        .map(|seat| prompt(31 + seat, 9)[1..].to_vec())
+        .collect();
+    let (solo, _) = run(
+        &mut engine,
+        &prompts[0],
+        decodes[0].len(),
+        Some(&decodes[0]),
+    );
+    for (seat, tokens) in prompts.iter().enumerate().skip(1) {
+        let before = tokens.len() - BATCHED;
+        engine
+            .step_reading(
+                &rows_of(seat as u32, &tokens[..before], 0),
+                before,
+                RowsRead::None,
+            )
+            .expect("a seat's prompt before the batch");
+    }
+    let rows: Vec<StepRow> = (0..SEATS)
+        .flat_map(|seat| {
+            let before = prompts[seat].len() - BATCHED;
+            rows_of(seat as u32, &prompts[seat][before..], before)
+        })
+        .collect();
+    engine
+        .step_prompt(&rows, BATCHED)
+        .expect("the batched prompt");
+    assert_eq!(
+        bits(&engine.logits(BATCHED - 1).expect("seat 0's row")),
+        bits(&solo[0]),
+        "seat 0's prompt row in a batch of three"
+    );
+    for step in 0..decodes[0].len() {
+        let rows: Vec<StepRow> = (0..SEATS)
+            .map(|seat| StepRow {
+                slot: seat as u32,
+                token: decodes[seat][step],
+                position: (prompts[seat].len() + step) as u32,
+            })
+            .collect();
+        engine.step(&rows, 1).expect("the batched decode");
+        assert_eq!(
+            bits(&engine.logits(0).expect("seat 0's row")),
+            bits(&solo[step + 1]),
+            "seat 0's decode step {step} in a batch of three"
+        );
+    }
+    println!(
+        "seat 0's rows alone and in a batch of three seats of {}, {} and {} tokens: the same bits",
+        prompts[0].len(),
+        prompts[1].len(),
+        prompts[2].len()
+    );
+    let long = prompt(41, LONG_PROMPT);
+    let next = 1_234_u32 % vocabulary;
+    let decode_after = |engine: &mut DenseEngine| {
+        engine
+            .step(&rows_of(1, &[next], LONG_PROMPT), 1)
+            .expect("the decode after the prompt");
+        bits(&engine.logits(0).expect("the decode's row"))
+    };
+    engine
+        .step_prompt(&rows_of(1, &long, 0), LONG_PROMPT)
+        .expect("the whole prompt");
+    let whole = bits(&engine.logits(LONG_PROMPT - 1).expect("the last row"));
+    let whole_next = decode_after(&mut engine);
+    for read_before_last in [RowsRead::None, RowsRead::Last] {
+        for (chunk, tokens) in long.chunks(16).enumerate() {
+            let last = (chunk + 1) * 16 >= LONG_PROMPT;
+            engine
+                .step_reading(
+                    &rows_of(1, tokens, chunk * 16),
+                    tokens.len(),
+                    if last {
+                        RowsRead::Last
+                    } else {
+                        read_before_last
+                    },
+                )
+                .expect("a chunk");
+        }
+        assert_eq!(
+            bits(&engine.logits(15).expect("the last chunk's row")),
+            whole,
+            "the last row in chunks of 16 reading {read_before_last:?} before the last"
+        );
+        assert_eq!(
+            decode_after(&mut engine),
+            whole_next,
+            "the decode after chunks of 16 reading {read_before_last:?} before the last"
+        );
+    }
+    println!(
+        "a prompt of {LONG_PROMPT} whole and in chunks of 16: the same last row and the same decode after it"
+    );
+    engine
+        .step_reading(&rows_of(1, &long, 0), LONG_PROMPT, RowsRead::Every)
+        .expect("every row read");
+    assert_eq!(
+        bits(&engine.logits(LONG_PROMPT - 1).expect("the last row")),
+        whole,
+        "the last row with the prefill skip off"
+    );
+    assert!(
+        engine
+            .logits(LONG_PROMPT - 2)
+            .expect("a row before it")
+            .iter()
+            .all(|v| v.is_finite()),
+        "a row before the last with every row read"
+    );
+    engine
+        .step_reading(&rows_of(1, &long[..16], 0), 16, RowsRead::None)
+        .expect("a chunk reading none");
+    assert!(
+        engine.logits(15).is_err(),
+        "a chunk reading none answers logits"
+    );
+    println!("the prefill skip on and off: the same last row");
+}
+
+/// **The golden digests of E2B on sm_86** (ignored: a card and the E2B file): a prompt of 32 tokens and 24 greedy decode
+/// steps alone, every row finite, each row's FNV-1a digest of its bits against
+/// `evidence/TF-P02-104/gemma4-e2b-digests-sm86.txt` (`TENTA_WRITE_DIGESTS=1` writes it). The decode steps run past the
+/// recorded graph's first replays, so a replayed row is held to the eager one's digest.
+#[test]
+#[ignore = "a card and the E2B file"]
+fn the_decode_digests_match_the_architectures_golden() {
+    let image = Image::get();
+    let card = card();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../evidence/TF-P02-104/gemma4-e2b-digests-sm86.txt");
+    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
+    let mut engine = image.engine(&card, None);
+    let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
+    let mut lines = Vec::new();
+    for (step, row) in rows.iter().enumerate() {
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "row {step} is not finite"
+        );
+        let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
+        lines.push(if step == 0 {
+            format!("gemma4-e2b prompt 32 pick {token} {:016x}", digest(row))
+        } else {
+            format!(
+                "gemma4-e2b decode {} pick {token} {:016x}",
+                step - 1,
+                digest(row)
+            )
+        });
+    }
+    let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
+    assert_eq!(distinct.len(), rows.len(), "two rows give the same digest");
+    let text = lines.join("\n") + "\n";
+    if writing {
+        std::fs::write(&file, text).expect("the golden file");
+    } else {
+        let golden = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        assert_eq!(text, golden, "the digests differ from {}", file.display());
+    }
+}
+
+/// **The word gather's share of a decode step** (ignored: a card and the E2B file): the interleaved gather of one row
+/// timed on the card over 2,000 launches against a decode step of one row timed from the host over 200 steps after 20
+/// to warm, both printed with the share (a diagnostic figure, not a gate).
+#[test]
+#[ignore = "a card and the E2B file"]
+fn the_word_gathers_share_of_a_decode_step() {
+    let image = Image::get();
+    let card = card();
+    let mut engine = image.engine(&card, None);
+    let start = prompt(61, 32);
+    engine
+        .step_prompt(&rows_of(0, &start, 0), start.len())
+        .expect("the prompt");
+    let (warm, timed) = (20_u32, 200_u32);
+    let mut step_seconds = 0.0;
+    for step in 0..warm + timed {
+        let row = rows_of(0, &[3_000 + step], start.len() + step as usize);
+        let begun = std::time::Instant::now();
+        engine.step(&row, 1).expect("a decode step");
+        if step >= warm {
+            step_seconds += begun.elapsed().as_secs_f64();
+        }
+    }
+    let step_ms = step_seconds * 1e3 / f64::from(timed);
+    drop(engine);
+    let block = image.metadata.gemma4.as_ref().expect("the block");
+    let (vocabulary, hidden) = (block.vocabulary as usize, block.hidden as usize);
+    let source = image
+        .metadata
+        .sources
+        .iter()
+        .find(|source| source.name == "token_embd.weight")
+        .expect("the word table");
+    let at = source.destination_offset as usize;
+    let plane = &image.weights[at..at + source.destination_length as usize];
+    let interleaved = q6_k_interleave(plane, vocabulary, hidden).expect("whole blocks");
+    let table = card.alloc(interleaved.len()).expect("alloc");
+    table.write(&interleaved).expect("write");
+    drop(interleaved);
+    let (ids, out) = (
+        card.alloc(16).expect("alloc"),
+        card.alloc(hidden * 4).expect("alloc"),
+    );
+    ids.write(&4_242_u32.to_le_bytes()).expect("write");
+    let ptx = gemma4_q6_k_gather_f32(Target::Sm86).expect("gather");
+    let module = card.load_ptx(ptx.image.text()).expect("module");
+    let function = module.function(&ptx.descriptor.name).expect("function");
+    let config = gather_launch_config(1, hidden as u32).expect("launch");
+    let launches = 2_000_u32;
+    let (begun, ended) = (
+        card.create_event().expect("event"),
+        card.create_event().expect("event"),
+    );
+    let gather = || {
+        function
+            .launch(
+                config.grid,
+                config.block,
+                0,
+                &[
+                    Arg::Ptr(&table),
+                    Arg::Ptr(&ids),
+                    Arg::Ptr(&out),
+                    Arg::U32(hidden as u32),
+                    Arg::U32(vocabulary as u32),
+                ],
+                None,
+            )
+            .expect("launch");
+    };
+    gather();
+    begun.record(None).expect("record");
+    for _ in 0..launches {
+        gather();
+    }
+    ended.record(None).expect("record");
+    ended.synchronize().expect("sync");
+    let gather_ms =
+        f64::from(ended.elapsed_ms_since(&begun).expect("elapsed")) / f64::from(launches);
+    println!(
+        "diagnostic: the word gather of one row {:.2} us, a decode step of one row {step_ms:.3} ms: {:.3} % of the step",
+        gather_ms * 1e3,
+        100.0 * gather_ms / step_ms
+    );
+}

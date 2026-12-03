@@ -8945,6 +8945,8 @@ impl Engine {
                                         && runs_plan.is_none()
                                         && verify_plan.is_none(),
                                     quantized: None,
+                                    scale: 1.0 / (head_dim as f32).sqrt(),
+                                    place: None,
                                 }
                                 .pass(k_pool, v_pool, ring)?;
                             } else {

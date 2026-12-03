@@ -21,6 +21,8 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-03, ADR-0016 amendment of 2026-12-02, Gemma 4 slice 6 (NVIDIA's dense program).** `tenta-execution-artifact`
+  16 -> **15**: NVIDIA's Gemma 4 program reads its tables through `ResidentMetadataSource`. The scanner is unchanged.
 - **2026-12-02, ADR-0016 amendment of 2026-12-02, Gemma 4 text slice 4 (the shared runtime).** `tenta-placement-host`
   0 -> **2**: `GatherPart` (a weights part read by gather, the per-layer token table) and `GatherPlacement` (where the fit
   put it, and its gather's price) are what `place_gather_part` takes and answers; the engines that place the table (AMD,
@@ -1184,7 +1186,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 184
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 16
+- `tenta-execution-artifact` — 15
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1

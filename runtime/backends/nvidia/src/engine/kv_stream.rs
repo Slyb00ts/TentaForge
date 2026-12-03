@@ -3666,7 +3666,7 @@ mod tests {
             calls(".begin_pass("),
             named(&[
                 ("engine.rs", "begin_streamed_step"),
-                ("dense.rs", "queue_with"),
+                ("dense.rs", "queue_reading"),
             ]),
             "the one planner's callers: the hybrid's entries and the dense engine's"
         );

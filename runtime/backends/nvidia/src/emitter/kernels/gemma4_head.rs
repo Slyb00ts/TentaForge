@@ -2,7 +2,8 @@
 // File: gemma4_head.rs
 // Description: Gemma 4's tied head, bit for bit the CPU Gemma 4 oracle's: the output norm quantised to the activation
 //              blocks of 256 a Q6_K product reads, and the file's Q6_K word table against them (dp4a), its weights
-//              interleaved once at the load so a warp's load is one contiguous run.
+//              interleaved once at the load so a warp's load is one contiguous run; the token embedding's gather reads
+//              the same one copy of the word table.
 // Example: gemma4_q6_k_gemv(Target::Sm86, 1)?
 // =============================================================================
 
@@ -415,9 +416,165 @@ pub fn head_launch_config(k: u32, n: u32, m: u32, tokens: u32) -> Option<LaunchC
     })
 }
 
+/// Builds `gemma4_q6_k_gather_f32(table, ids, y, k, vocab)`: the rows of the word table by token, read from the one
+/// copy the head reads ([`q6_k_interleave`]'s layout: byte `b < 208` of a row's block at
+/// `record + (b / 16) * 512 + lane * 16 + b % 16`, its `d` at `record + D_AT + lane * 2`), each value
+/// `(d * scale) * (q - 32)` as `kquant_q6k_gather_f32` computes it from the file's rows, bit for bit: the product of `d`
+/// and the signed 8-bit sub-block scale rounded once, then times the exact 6-bit value. `ids` `u32`, `y` `[rows][k]`
+/// `f32`; a token at or past `vocab` writes a NaN row and reads nothing. A warp a block of 256 values, as the file
+/// layout's gather; launch [`super::kquant_gemm::gather_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn gemma4_q6_k_gather_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "gemma4_q6_k_gather_f32")?;
+    k.exact_block([256, 1, 1])?;
+    for name in ["table", "ids", "y"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "vocab"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (table, ids, y) = (k.ld_param("table")?, k.ld_param("ids")?, k.ld_param("y")?);
+    let (kk, vocab) = (k.ld_param("k")?, k.ld_param("vocab")?);
+    let r = regs(&mut k, RegClass::B32, 10);
+    let (tid, lane, sb, nsb, row, id, tmp, sub, group, glane) =
+        (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+    let p = regs(&mut k, RegClass::Pred, 2);
+    let (past, bad) = (p[0], p[1]);
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {sub}, {lane}, 4;"));
+    k.line(format!("mov.u32 {sb}, %ctaid.x;"));
+    k.line(format!("shr.u32 {tmp}, {tid}, 5;"));
+    k.line(format!("mad.lo.u32 {sb}, {sb}, 8, {tmp};"));
+    k.line(format!("shr.u32 {nsb}, {kk}, 8;"));
+    k.line(format!("setp.ge.u32 {past}, {sb}, {nsb};"));
+    k.line(format!("@{past} ret;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    let d = regs(&mut k, RegClass::B64, 5);
+    let (addr, record, al, asc, out) = (d[0], d[1], d[2], d[3], d[4]);
+    k.line(format!("mad.wide.u32 {addr}, {row}, 4, {ids};"));
+    k.line(format!("ld.global.u32 {id}, [{addr}];"));
+    k.line(format!("setp.ge.u32 {bad}, {id}, {vocab};"));
+    k.line(format!("min.u32 {id}, {id}, {vocab};"));
+    // the group's block of this step: table + (group * nsb + sb) * GROUP_BLOCK_BYTES, the token's lane in it
+    k.line(format!("shr.u32 {group}, {id}, 5;"));
+    k.line(format!("and.b32 {glane}, {id}, 31;"));
+    k.line(format!("mad.lo.u32 {tmp}, {group}, {nsb}, {sb};"));
+    k.line(format!(
+        "mad.wide.u32 {record}, {tmp}, {GROUP_BLOCK_BYTES}, {table};"
+    ));
+    // al: the block's byte `lane` (piece `lane / 16`, the token's 16 bytes of it, byte `lane % 16`); asc: the scale of
+    // this lane's 16-element sub-block, in the token's 16 bytes of the scales
+    k.line(format!("shr.u32 {tmp}, {lane}, 4;"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, 512;"));
+    k.line(format!("mad.lo.u32 {tmp}, {glane}, 16, {tmp};"));
+    k.line(format!("and.b32 {id}, {lane}, 15;"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {id};"));
+    k.line(format!("cvt.u64.u32 {al}, {tmp};"));
+    k.line(format!("add.u64 {al}, {al}, {record};"));
+    k.line(format!("mad.lo.u32 {tmp}, {glane}, 16, {sub};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {SCALES_AT};"));
+    k.line(format!("cvt.u64.u32 {asc}, {tmp};"));
+    k.line(format!("add.u64 {asc}, {asc}, {record};"));
+    let (word, h16, df) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B16),
+        k.reg(RegClass::F32),
+    );
+    k.line(format!("mad.lo.u32 {tmp}, {glane}, 2, {D_AT};"));
+    k.line(format!("cvt.u64.u32 {addr}, {tmp};"));
+    k.line(format!("add.u64 {addr}, {addr}, {record};"));
+    k.line(format!("@!{bad} ld.global.nc.u16 {word}, [{addr}];"));
+    k.line(format!("cvt.u16.u32 {h16}, {word};"));
+    k.line(format!("cvt.f32.f16 {df}, {h16};"));
+    // y + (row * K + sb * 256 + lane) * 4
+    k.line(format!("mul.lo.u32 {tmp}, {row}, {kk};"));
+    k.line(format!("mad.lo.u32 {tmp}, {sb}, 256, {tmp};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {lane};"));
+    k.line(format!("mad.wide.u32 {out}, {tmp}, 4, {y};"));
+    let c = regs(&mut k, RegClass::B32, 7);
+    let (ql0, ql1, qh, lo, hi, extra, sc) = (c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+    let f = regs(&mut k, RegClass::F32, 3);
+    let (scf, qf, value) = (f[0], f[1], f[2]);
+    for half in 0..2u32 {
+        // the file's bytes `lane + 64 half`, `lane + 64 half + 32` and `lane + 128 + 32 half`: 32 bytes are two pieces
+        k.line(format!(
+            "@!{bad} ld.global.nc.u8 {ql0}, [{al}+{}];",
+            2048 * half
+        ));
+        k.line(format!(
+            "@!{bad} ld.global.nc.u8 {ql1}, [{al}+{}];",
+            2048 * half + 1024
+        ));
+        k.line(format!(
+            "@!{bad} ld.global.nc.u8 {qh}, [{al}+{}];",
+            4096 + 1024 * half
+        ));
+        for part in 0..4u32 {
+            // the 6-bit code: this part's nibble of ql0 (parts 0 and 2) or ql1 (1 and 3), low for parts 0 and 1, high
+            // for 2 and 3, and the two bits of qh
+            let source = if part % 2 == 0 { ql0 } else { ql1 };
+            if part < 2 {
+                k.line(format!("and.b32 {lo}, {source}, 15;"));
+            } else {
+                k.line(format!("shr.u32 {lo}, {source}, 4;"));
+            }
+            k.line(format!("shr.u32 {hi}, {qh}, {};", 2 * part));
+            k.line(format!("and.b32 {hi}, {hi}, 3;"));
+            k.line(format!("shl.b32 {extra}, {hi}, 4;"));
+            k.line(format!("or.b32 {lo}, {lo}, {extra};"));
+            k.line(format!("sub.s32 {lo}, {lo}, 32;"));
+            k.line(format!("cvt.rn.f32.s32 {qf}, {lo};"));
+            k.line(format!(
+                "@!{bad} ld.global.nc.s8 {sc}, [{asc}+{}];",
+                8 * half + 2 * part
+            ));
+            k.line(format!("cvt.rn.f32.s32 {scf}, {sc};"));
+            k.line(format!("mul.rn.f32 {scf}, {df}, {scf};"));
+            k.line(format!("mul.rn.f32 {value}, {scf}, {qf};"));
+            k.line(format!("@{bad} mov.b32 {value}, 0x7fc00000;"));
+            k.line(format!(
+                "st.global.f32 [{out}+{}], {value};",
+                4 * (128 * half + 32 * part)
+            ));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The file's `Q6_K` block of row `row`, step `step`** of a plane of `columns` columns interleaved by
+    /// [`q6_k_interleave`]: its 210 bytes read back from the places the gather's addresses name, `None` past the plane.
+    /// Byte `b < 208` of the block at `record + (b / 16) * 512 + lane * 16 + b % 16` (the scales are pieces 12 of the
+    /// group), the `d` at `record + D_AT + lane * 2`, `record` the group's block. It states the layout on the host; the
+    /// card test `the_interleaved_gather_answers_the_file_layouts_gather` holds the kernel's own addresses.
+    fn q6_k_interleaved_block(
+        interleaved: &[u8],
+        columns: usize,
+        row: usize,
+        step: usize,
+    ) -> Option<[u8; Q6_K_BLOCK_BYTES]> {
+        let steps = columns / 256;
+        if step >= steps {
+            return None;
+        }
+        let (group, lane) = (row / GROUP_ROWS, row % GROUP_ROWS);
+        let record = interleaved.get((group * steps + step) * GROUP_BLOCK_BYTES..)?;
+        let record = record.get(..GROUP_BLOCK_BYTES)?;
+        let mut block = [0_u8; Q6_K_BLOCK_BYTES];
+        for (b, byte) in block[..208].iter_mut().enumerate() {
+            *byte = record[(b / 16) * 512 + lane * 16 + b % 16];
+        }
+        block[208..].copy_from_slice(&record[D_AT + lane * 2..][..2]);
+        Some(block)
+    }
 
     #[test]
     fn the_interleave_moves_every_byte_of_a_row_to_its_lane() {
@@ -466,6 +623,34 @@ mod tests {
                 .copy_from_slice(&d.to_le_bytes());
             assert!(q6_k_interleave(&bad, rows, columns).is_none());
         }
+    }
+
+    /// **The interleaved layout holds every block of the file's plane at the addresses the gather reads**: each row's
+    /// every step read back from them is the file's block. The host's statement of the layout; the card test holds the
+    /// kernel to it.
+    #[test]
+    fn the_gathers_addresses_read_back_every_block_of_the_interleaved_plane() {
+        let (rows, columns) = (70_usize, 768_usize);
+        let mut plane: Vec<u8> = (0..rows * columns / 256 * Q6_K_BLOCK_BYTES)
+            .map(|i| (i * 13 + i / 97) as u8)
+            .collect();
+        for block in plane.as_chunks_mut::<Q6_K_BLOCK_BYTES>().0 {
+            block[209] &= 0x3f;
+        }
+        let out = q6_k_interleave(&plane, rows, columns).expect("whole blocks");
+        for row in 0..rows {
+            for step in 0..3 {
+                let want = &plane[(row * 3 + step) * Q6_K_BLOCK_BYTES..][..Q6_K_BLOCK_BYTES];
+                assert_eq!(
+                    q6_k_interleaved_block(&out, columns, row, step).expect("a block"),
+                    want,
+                    "row {row} step {step}"
+                );
+            }
+        }
+        assert!(q6_k_interleaved_block(&out, columns, 0, 3).is_none());
+        assert!(q6_k_interleaved_block(&out, columns, 96, 0).is_none());
+        assert!(gemma4_q6_k_gather_f32(Target::Sm86).is_ok());
     }
 
     #[test]

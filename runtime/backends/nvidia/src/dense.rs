@@ -47,6 +47,11 @@ use crate::engine::{
 };
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values};
+use tenta_schedule::shared_kv::RowsRead;
+
+#[path = "dense_gemma4.rs"]
+mod gemma4;
+use gemma4::Gemma4Part;
 
 type R<T> = Result<T, EngineError>;
 
@@ -576,6 +581,25 @@ struct DenseBuffers {
     table: DeviceBuffer,
 }
 
+impl DenseBuffers {
+    /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits.
+    fn new(card: &Arc<Card>, limits: &EngineLimits, vocabulary: u32) -> R<Self> {
+        let rows = limits.max_rows;
+        Ok(Self {
+            logits: held::step_zeros(card, vocabulary as usize * 4 * rows)?,
+            picked: [
+                held::step_zeros(card, 16 * rows)?,
+                held::step_zeros(card, 16 * rows)?,
+            ],
+            ids: held::step_zeros(card, 4 * rows)?,
+            chain_src: held::step_zeros(card, 4 * rows)?,
+            pos: held::step_zeros(card, 4 * rows)?,
+            lens: held::step_zeros(card, 4 * rows)?,
+            table: held::step_zeros(card, 4 * rows * limits.max_blocks)?,
+        })
+    }
+}
+
 /// **A key or value pool of `bytes`**: allocated whole, or in the one-budget mode reserved whole in address space with
 /// nothing mapped; [`DenseEngine::set_table_row`] maps the blocks a row names.
 fn dense_pool(
@@ -615,20 +639,26 @@ fn dense_attention<'a>(
 enum DenseProgram {
     /// The Llama-family forward pass (GGUF `llama`: Bielik).
     Llama(Box<LlamaPart>),
+    /// Gemma 4's text forward pass (GGUF `gemma4`: E2B), [`gemma4`].
+    Gemma4(Box<Gemma4Part>),
 }
 
 impl DenseProgram {
-    /// The Llama-family program's part, for its forward pass.
-    fn llama(&self) -> &LlamaPart {
-        match self {
-            Self::Llama(llama) => llama,
-        }
-    }
-
-    /// The model's shape.
+    /// The model's shape (Gemma 4's: the pool's figures, [`Gemma4Part`]).
     fn shape(&self) -> &DenseShape {
         match self {
             Self::Llama(llama) => &llama.shape,
+            Self::Gemma4(gemma) => gemma.shape(),
+        }
+    }
+
+    /// **The refusal of a road Gemma 4's program does not take** (`what`, named), `Ok` for every other program.
+    fn refuse_for_gemma4(&self, what: &str) -> R<()> {
+        match self {
+            Self::Llama(_) => Ok(()),
+            Self::Gemma4(_) => Err(EngineError(format!(
+                "Gemma 4's program on this engine takes no {what}"
+            ))),
         }
     }
 
@@ -656,6 +686,7 @@ impl DenseProgram {
     fn flash_decode(&self) -> Option<&FlashDecode> {
         match self {
             Self::Llama(llama) => llama.kernels.flash_decode.as_ref(),
+            Self::Gemma4(gemma) => Some(gemma.full_attention()),
         }
     }
 
@@ -663,6 +694,7 @@ impl DenseProgram {
     fn prompt_flash(&self) -> Option<&Function> {
         match self {
             Self::Llama(llama) => llama.kernels.prompt_flash.as_ref(),
+            Self::Gemma4(_) => None,
         }
     }
 
@@ -670,6 +702,7 @@ impl DenseProgram {
     fn greedy_pick(&self) -> &Function {
         match self {
             Self::Llama(llama) => &llama.kernels.greedy_pick,
+            Self::Gemma4(gemma) => gemma.greedy_pick(),
         }
     }
 
@@ -677,14 +710,16 @@ impl DenseProgram {
     fn chain_ids(&self) -> &Function {
         match self {
             Self::Llama(llama) => &llama.kernels.chain_ids,
+            Self::Gemma4(gemma) => gemma.chain_ids(),
         }
     }
 
-    /// Drops the f16 pool's one-row decode attention.
+    /// Drops the f16 pool's one-row decode attention (Gemma 4's program streams nothing, so it keeps its own).
     #[cfg(test)]
     fn drop_flash_decode(&mut self) {
         match self {
             Self::Llama(llama) => llama.kernels.flash_decode = None,
+            Self::Gemma4(_) => {}
         }
     }
 }
@@ -724,6 +759,9 @@ pub struct DenseEngine {
     tables: Vec<u8>,
     /// Rows a seat had in the last step: above one only each seat's last row has logits.
     last_per_seat: usize,
+    /// **The rows of each seat of the last step whose logits it answered**: each seat's last (every row of a decode step),
+    /// every row, or none (Gemma 4's program, [`Self::step_reading`]; the Llama-family program answers the last).
+    read: RowsRead,
     buffers: DenseBuffers,
     /// The stream every launch of a step is queued on (blocking, so ordered against the legacy stream's copies).
     stream: Stream,
@@ -1178,22 +1216,46 @@ impl DenseEngine {
             xd: held::step_zeros(card, widest / 32 * 4 * rows)?,
             xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
         };
-        let buffers = DenseBuffers {
-            logits: fbuf(shape.vocabulary)?,
-            picked: [
-                held::step_zeros(card, 16 * rows)?,
-                held::step_zeros(card, 16 * rows)?,
-            ],
-            ids: held::step_zeros(card, 4 * rows)?,
-            chain_src: held::step_zeros(card, 4 * rows)?,
-            pos: held::step_zeros(card, 4 * rows)?,
-            lens: held::step_zeros(card, 4 * rows)?,
-            table: held::step_zeros(card, 4 * rows * limits.max_blocks)?,
-        };
+        let buffers = DenseBuffers::new(card, &limits, shape.vocabulary)?;
         let (cos, sin) = (
             held::step_upload(card, &words(&cos))?,
             held::step_upload(card, &words(&sin))?,
         );
+        let program = DenseProgram::Llama(Box::new(LlamaPart {
+            shape,
+            kernels,
+            layers,
+            embedding,
+            head,
+            output_norm,
+            cos,
+            sin,
+            buffers: forward,
+            min_blocks: dense_min_blocks(card.info().compute_capability),
+        }));
+        Self::assemble(
+            card,
+            limits,
+            program,
+            (pools, pool_maps),
+            (buffers, kv_kernels),
+            (weights_held, steps_held),
+        )
+    }
+
+    /// **The engine around `program`**: its pools (`pools`, and their maps under one budget), its step buffers and the E4M3
+    /// cache's kernels, the build's counts of what it holds closed (`held`), and the stream, the staging and the picks every
+    /// program's step reads.
+    fn assemble(
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        program: DenseProgram,
+        (pools, pool_maps): (Vec<[DeviceBuffer; 2]>, Vec<crate::driver::GrowableBuffer>),
+        (buffers, kv_kernels): (DenseBuffers, Option<KvE4m3Kernels>),
+        (weights_held, steps_held): (held::Held, held::Held),
+    ) -> R<Self> {
+        let rows = limits.max_rows;
+        let vocabulary = program.vocabulary() as usize;
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
@@ -1204,24 +1266,14 @@ impl DenseEngine {
             ledger: None,
             card: card.clone(),
             limits,
-            program: DenseProgram::Llama(Box::new(LlamaPart {
-                shape,
-                kernels,
-                layers,
-                embedding,
-                head,
-                output_norm,
-                cos,
-                sin,
-                buffers: forward,
-                min_blocks: dense_min_blocks(card.info().compute_capability),
-            })),
+            program,
             pools,
             tables: vec![0; 4 * limits.seats * limits.max_blocks],
             half_prompt: false,
             pass_firsts: Vec::new(),
             kv_e4m3: kv_kernels,
             last_per_seat: 1,
+            read: RowsRead::Last,
             buffers,
             stream: card
                 .create_stream(crate::driver::StreamKind::blocking())
@@ -1244,7 +1296,7 @@ impl DenseEngine {
             launched_grid: std::cell::Cell::new(0),
             // at the build, so no request pays its page-locking and the working set's host part prices it held
             logits_pinned: Some(
-                card.alloc_pinned(limits.max_rows * shape.vocabulary as usize * 4)
+                card.alloc_pinned(limits.max_rows * vocabulary * 4)
                     .map_err(fail)?,
             ),
             pool_maps,
@@ -1449,6 +1501,8 @@ impl DenseEngine {
         part_rows: u32,
         longest: usize,
     ) -> R<()> {
+        self.program
+            .refuse_for_gemma4("streamed key/value history")?;
         let attention = dense_attention(&self.card, &self.program, &self.limits);
         self.kv.make_rings(
             (attention, &self.stream, self.ledger.as_ref()),
@@ -1480,6 +1534,8 @@ impl DenseEngine {
         part_rows: u32,
         rings_now: bool,
     ) -> R<()> {
+        self.program
+            .refuse_for_gemma4("streamed key/value history")?;
         let arena_block_bytes = usize::try_from(self.pool_block_bytes()).map_err(fail)?;
         self.kv.enable(
             dense_attention(&self.card, &self.program, &self.limits),
@@ -1530,6 +1586,7 @@ impl DenseEngine {
         ask: &tenta_pool_runtime::deep_queue::DiskStoreAsk,
         ring_most: u32,
     ) -> R<()> {
+        self.program.refuse_for_gemma4("key/value disk tier")?;
         crate::engine::tier_store::open_store_as_the_tier_of(self, table, ask, ring_most)
     }
 
@@ -1628,6 +1685,7 @@ impl DenseEngine {
         if self.kv_e4m3.is_some() {
             return Ok(());
         }
+        self.program.refuse_for_gemma4("E4M3 key/value cache")?;
         // the store's slots are laid out at the pool's block bytes when the engine begins to stream
         if self.kv.streams() {
             return Err(EngineError(
@@ -1736,7 +1794,8 @@ impl DenseEngine {
         Ok(())
     }
 
-    /// The logits of row `row` of the last step; after a prompt pass only each seat's last row has them.
+    /// The logits of row `row` of the last step; after a prompt pass only each seat's last row has them (every row after a
+    /// step that read every row, none after one that read none: [`Self::step_reading`]).
     ///
     /// # Errors
     /// A row outside the limits, a row with no logits, or a driver refusal.
@@ -1744,7 +1803,15 @@ impl DenseEngine {
         if row >= self.limits.max_rows {
             return Err(EngineError(format!("row {row} is outside the limits")));
         }
-        let per = self.last_per_seat;
+        let per = match self.read {
+            RowsRead::Last => self.last_per_seat,
+            RowsRead::Every => 1,
+            RowsRead::None => {
+                return Err(EngineError(
+                    "the last step read no row, so none has logits".into(),
+                ));
+            }
+        };
         let row = if per > 1 {
             if row % per != per - 1 {
                 return Err(EngineError(format!(
@@ -1786,10 +1853,15 @@ impl DenseEngine {
     /// the row's values alone.
     ///
     /// # Errors
-    /// More rows than the limits or a driver refusal.
+    /// More rows than the limits, a last step that read no row ([`RowsRead::None`]) or a driver refusal.
     pub fn greedy_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
         if rows > self.limits.max_rows {
             return Err(EngineError(format!("{rows} rows are outside the limits")));
+        }
+        if self.read == RowsRead::None {
+            return Err(EngineError(
+                "the last step read no row, so none has a greedy pick".into(),
+            ));
         }
         if rows == 0 {
             return Ok(Vec::new());
@@ -1921,6 +1993,10 @@ impl DenseEngine {
     /// # Errors
     /// On for a head width the kernel is not built for.
     pub fn set_half_prompt_attention(&mut self, on: bool) -> R<()> {
+        if on {
+            self.program
+                .refuse_for_gemma4("half-probability prompt attention")?;
+        }
         if on && self.has_flash_decode() {
             self.half_prompt = true;
             return Ok(());
@@ -1966,8 +2042,37 @@ impl DenseEngine {
         Ok(())
     }
 
+    /// **A prompt step whose logits are those of `read`'s rows of each seat** (decision 7, Gemma 4's program): each seat's
+    /// last row ([`Self::step_prompt`]'s), every row (a verify segment's), or none (a chunk before a prompt's last, whose
+    /// rows go through no layer past the last that writes keys and values). Every row read answers the bits it answers in
+    /// any other reading. The Llama-family program answers each seat's last row only.
+    ///
+    /// # Errors
+    /// As [`Self::step`], and a reading the program does not take.
+    pub fn step_reading(&mut self, rows: &[StepRow], per_seat: usize, read: RowsRead) -> R<()> {
+        if read != RowsRead::Last && matches!(self.program, DenseProgram::Llama(_)) {
+            return Err(EngineError(
+                "the Llama-family program answers each seat's last row".into(),
+            ));
+        }
+        self.queue_reading(rows, per_seat, true, read)?;
+        self.card.synchronize()?;
+        Ok(())
+    }
+
     /// [`Self::step_with`] without the wait: the rows written and the launches queued on the engine's stream.
     fn queue_with(&mut self, rows: &[StepRow], per_seat: usize, prompt: bool) -> R<()> {
+        self.queue_reading(rows, per_seat, prompt, RowsRead::Last)
+    }
+
+    /// [`Self::queue_with`] answering the logits of `read`'s rows of each seat ([`Self::step_reading`]).
+    fn queue_reading(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        prompt: bool,
+        read: RowsRead,
+    ) -> R<()> {
         if rows.is_empty()
             || per_seat == 0
             || !rows.len().is_multiple_of(per_seat)
@@ -2002,6 +2107,7 @@ impl DenseEngine {
             }
         }
         self.last_per_seat = per_seat;
+        self.read = read;
         self.pass_firsts = rows
             .iter()
             .step_by(per_seat)
@@ -2296,7 +2402,10 @@ impl DenseEngine {
     /// `per_seat` a seat; nothing a launch takes depends on more than `m` and `per_seat`, so a recorded graph of them
     /// serves every step of that shape.
     fn launches(&self, m: u32, per_seat: usize, prompt: bool) -> R<()> {
-        let llama = self.program.llama();
+        let llama = match &self.program {
+            DenseProgram::Llama(llama) => llama,
+            DenseProgram::Gemma4(gemma) => return self.gemma4_launches(gemma, m, per_seat),
+        };
         let DenseShape {
             hidden,
             q_heads,
@@ -2562,6 +2671,8 @@ impl DenseEngine {
                             launched_grid: &self.launched_grid,
                             prompt_tiles: per_seat > 1,
                             quantized: Some((&b.xq, &b.xd, &b.xa)),
+                            scale: 1.0 / (head_dim as f32).sqrt(),
+                            place: None,
                         }
                         .pass(k_pool, v_pool, ring)?;
                     } else {

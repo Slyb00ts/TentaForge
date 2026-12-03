@@ -30,7 +30,8 @@ const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 /// combine. The cuts and the summation order follow the rows' own lengths, the pass's first
 /// positions, the ring's spans and the engine's own constants: the card's `target` (its split rule), the decode plan in
 /// `fd`, the workspace `work` and the decode grid. A caller fills those from the engine and the card, never from the
-/// batch.
+/// batch. `scale` multiplies the scores (`1 / sqrt(head_dim)`, or 1 for Gemma 4's unscaled scores); `place`, where
+/// given, is a layer of a position-major pool whose `fd` holds the windowed builds ([`WindowedPlace`]).
 #[derive(Clone, Copy)]
 pub(crate) struct PassAttention<'a> {
     pub(crate) stream: &'a Stream,
@@ -53,6 +54,63 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) launched_grid: &'a Cell<u32>,
     pub(crate) prompt_tiles: bool,
     pub(crate) quantized: Option<(&'a DeviceBuffer, &'a DeviceBuffer, &'a DeviceBuffer)>,
+    pub(crate) scale: f32,
+    pub(crate) place: Option<WindowedPlace>,
+}
+
+/// **A layer's place in a position-major pool and the window its rows see** (`tenta_pool_runtime::KvRows`, Gemma 4's
+/// sliding layers): the attention reads the pools from their bases at `offset` elements, `pitch` elements a position,
+/// through the windowed builds (`paged_flash_decode_split_windowed_f16`, `paged_flash_prompt_split_windowed_f16` and
+/// `paged_flash_combine_windowed_f32`), and a row of `len` positions sees `max(0, len - window) .. len`. No streamed
+/// pass reads one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowedPlace {
+    pub(crate) offset: u32,
+    pub(crate) pitch: u32,
+    pub(crate) window: u32,
+}
+
+impl PassAttention<'_> {
+    /// **The pools' bases the kernels read**: the pools themselves, or (a windowed place) views from the layer's offset.
+    /// Only the plain split kernels and the plain combine take a place's arguments, so a windowed place with a gate, a
+    /// quantised combine or a streamed pass (whose part launches take the ring's spans) is refused before any launch.
+    fn bases<'p>(
+        &self,
+        k_pool: &'p DeviceBuffer,
+        v_pool: &'p DeviceBuffer,
+        streamed: bool,
+    ) -> R<Option<[crate::driver::DeviceView<'p>; 2]>> {
+        let Some(place) = self.place else {
+            return Ok(None);
+        };
+        if streamed {
+            return Err("a streamed pass reads no windowed layer of a position-major pool".into());
+        }
+        if self.gate.is_some() || self.quantized.is_some() {
+            return Err(
+                "a windowed layer of a position-major pool takes no gated or quantised combine"
+                    .into(),
+            );
+        }
+        let at = place.offset as usize * 2;
+        let view = |pool: &'p DeviceBuffer| {
+            pool.view(at, pool.len().saturating_sub(at))
+                .map_err(super::fail)
+        };
+        Ok(Some([view(k_pool)?, view(v_pool)?]))
+    }
+
+    /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`), or after a combine's
+    /// (`window`); none without a place.
+    fn place_tail(&self, attention: bool) -> Vec<Arg<'static>> {
+        self.place.map_or_else(Vec::new, |place| {
+            if attention {
+                vec![Arg::U32(place.window), Arg::U32(place.pitch)]
+            } else {
+                vec![Arg::U32(place.window)]
+            }
+        })
+    }
 }
 
 impl PassAttention<'_> {
@@ -91,6 +149,7 @@ impl PassAttention<'_> {
         let gated = gate.is_some();
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
+        let bases = self.bases(k_pool, v_pool, ring.is_some())?;
         // the rows in launches of at most `plan.rows`, the workspace reused in stream order
         let (plan, mut first) = (fd.plan, rows_from);
         let width = (q_heads * head_dim) as usize;
@@ -152,31 +211,33 @@ impl PassAttention<'_> {
                 .ok_or("flash decode launch")?;
                 let mut grid = fc.grid;
                 grid[2] = splits;
-                fd.decode.launch(
-                    grid,
-                    fc.block,
-                    0,
-                    &[
-                        Arg::View(&rows_of(&qrow, width, from, count)?),
-                        keys,
-                        values,
-                        Arg::View(&rows_of(table, table_blocks as usize, from, count)?),
-                        Arg::View(&rows_of(&len_d, 1, from, count)?),
-                        Arg::View(&work_of(from, count)?),
-                        Arg::U32(q_heads),
-                        Arg::U32(kv_heads),
-                        Arg::U32(table_blocks),
-                        Arg::U32(1),
-                        Arg::U32(plan.splits),
-                        Arg::U32(plan.split),
-                        Arg::U32(first_split),
-                        f(1.0 / (head_dim as f32).sqrt()),
-                        Arg::U64(tier_k),
-                        Arg::U64(tier_v),
-                        Arg::U32(tier_from),
-                    ],
-                    Some(stream),
-                )?;
+                let (rows_q, rows_table, rows_len, rows_work) = (
+                    rows_of(&qrow, width, from, count)?,
+                    rows_of(table, table_blocks as usize, from, count)?,
+                    rows_of(&len_d, 1, from, count)?,
+                    work_of(from, count)?,
+                );
+                let mut args = vec![
+                    Arg::View(&rows_q),
+                    keys,
+                    values,
+                    Arg::View(&rows_table),
+                    Arg::View(&rows_len),
+                    Arg::View(&rows_work),
+                    Arg::U32(q_heads),
+                    Arg::U32(kv_heads),
+                    Arg::U32(table_blocks),
+                    Arg::U32(1),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(first_split),
+                    f(self.scale),
+                    Arg::U64(tier_k),
+                    Arg::U64(tier_v),
+                    Arg::U32(tier_from),
+                ];
+                args.extend(self.place_tail(true));
+                fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?;
                 Ok(())
             };
             match ring {
@@ -284,13 +345,11 @@ impl PassAttention<'_> {
                     }
                 }
                 None => {
-                    span(
-                        (Arg::Ptr(k_pool), Arg::Ptr(v_pool), NO_TIER),
-                        (&table_d, max_blocks),
-                        (first_row, rows),
-                        0,
-                        grid,
-                    )?;
+                    let pools = match &bases {
+                        Some([keys, values]) => (Arg::View(keys), Arg::View(values), NO_TIER),
+                        None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool), NO_TIER),
+                    };
+                    span(pools, (&table_d, max_blocks), (first_row, rows), 0, grid)?;
                 }
             }
             let cc = paged_flash_split::paged_flash_combine_launch_config(count, q_heads, head_dim)
@@ -340,23 +399,20 @@ impl PassAttention<'_> {
                     Some(stream),
                 )?;
             } else {
-                fd.combine.launch(
-                    cc.grid,
-                    cc.block,
-                    0,
-                    &[
-                        Arg::View(&records),
-                        Arg::View(&v_len),
-                        Arg::View(&v_out),
-                        Arg::U32(q_heads),
-                        Arg::U32(plan.splits),
-                        Arg::U32(plan.split),
-                        Arg::U32(0),
-                        Arg::U32(0),
-                        Arg::U32(q_heads),
-                    ],
-                    Some(stream),
-                )?;
+                let mut args = vec![
+                    Arg::View(&records),
+                    Arg::View(&v_len),
+                    Arg::View(&v_out),
+                    Arg::U32(q_heads),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(q_heads),
+                ];
+                args.extend(self.place_tail(false));
+                fd.combine
+                    .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
             }
             first += count;
         }
@@ -409,6 +465,11 @@ impl PassAttention<'_> {
             return Ok(fused);
         };
         let width = (q_heads * head_dim) as usize;
+        let bases = self.bases(k_pool, v_pool, ring.is_some())?;
+        let pools = || match &bases {
+            Some([keys, values]) => (Arg::View(keys), Arg::View(values)),
+            None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool)),
+        };
         for run in paged_flash_split::prompt_runs(
             target,
             tokens_per,
@@ -514,7 +575,7 @@ impl PassAttention<'_> {
                                     Arg::U32(splits),
                                     Arg::U32(split),
                                     Arg::U32(0u32.wrapping_sub(from)),
-                                    f(1.0 / (head_dim as f32).sqrt()),
+                                    f(self.scale),
                                     Arg::U32(tile_first),
                                     Arg::U32(0),
                                     Arg::U32(q_heads),
@@ -646,8 +707,7 @@ impl PassAttention<'_> {
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
                         fc.grid[0] = heads;
-                        let span = |keys: &DeviceBuffer,
-                                    values: &DeviceBuffer,
+                        let span = |(keys, values): (Arg<'_>, Arg<'_>),
                                     (table, table_blocks): (&DeviceBuffer, u32),
                                     (tile_first, tiles_count): (u32, u32),
                                     first_split: u32,
@@ -656,30 +716,32 @@ impl PassAttention<'_> {
                             let mut grid = fc.grid;
                             grid[1] = tiles_count;
                             grid[2] = splits_count;
+                            let mut args = vec![
+                                Arg::Ptr(&qrow),
+                                keys,
+                                values,
+                                Arg::Ptr(table),
+                                Arg::Ptr(&len_d),
+                                Arg::Ptr(&flash_work),
+                                Arg::U32(q_heads),
+                                Arg::U32(kv_heads),
+                                Arg::U32(table_blocks),
+                                Arg::U32(tokens_per),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0u32.wrapping_sub(first_row)),
+                                f(self.scale),
+                                Arg::U32(tile_first),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                                Arg::U32(first_split),
+                            ];
+                            args.extend(self.place_tail(true));
                             tiles.launch(
                                 grid,
                                 fc.block,
                                 fc.dynamic_shared_bytes,
-                                &[
-                                    Arg::Ptr(&qrow),
-                                    Arg::Ptr(keys),
-                                    Arg::Ptr(values),
-                                    Arg::Ptr(table),
-                                    Arg::Ptr(&len_d),
-                                    Arg::Ptr(&flash_work),
-                                    Arg::U32(q_heads),
-                                    Arg::U32(kv_heads),
-                                    Arg::U32(table_blocks),
-                                    Arg::U32(tokens_per),
-                                    Arg::U32(splits),
-                                    Arg::U32(split),
-                                    Arg::U32(0u32.wrapping_sub(first_row)),
-                                    f(1.0 / (head_dim as f32).sqrt()),
-                                    Arg::U32(tile_first),
-                                    Arg::U32(head_first),
-                                    Arg::U32(heads),
-                                    Arg::U32(first_split),
-                                ],
+                                &args,
                                 Some(stream),
                             )?;
                             Ok(())
@@ -687,12 +749,11 @@ impl PassAttention<'_> {
                         for &(tile_first, tiles_count, zr, tail) in &tile_runs {
                             let part = (tile_first, tiles_count);
                             if zr > 0 {
-                                span(k_pool, v_pool, (&table_d, max_blocks), part, 0, zr)?;
+                                span(pools(), (&table_d, max_blocks), part, 0, zr)?;
                             }
                             if let Some(ring) = ring.filter(|_| tail > zr) {
                                 span(
-                                    ring.keys,
-                                    ring.values,
+                                    (Arg::Ptr(ring.keys), Arg::Ptr(ring.values)),
                                     (ring.table, ring.table_blocks),
                                     part,
                                     zr,
@@ -700,14 +761,7 @@ impl PassAttention<'_> {
                                 )?;
                             }
                             if splits > tail {
-                                span(
-                                    k_pool,
-                                    v_pool,
-                                    (&table_d, max_blocks),
-                                    part,
-                                    tail,
-                                    splits - tail,
-                                )?;
+                                span(pools(), (&table_d, max_blocks), part, tail, splits - tail)?;
                             }
                         }
                         // the combine of the run's rows within `[lo, hi)`, their records from
@@ -754,23 +808,20 @@ impl PassAttention<'_> {
                                 Some(stream),
                             )?;
                         } else {
-                            fd.combine.launch(
-                                cc.grid,
-                                cc.block,
-                                0,
-                                &[
-                                    Arg::View(&records),
-                                    Arg::View(&v_len),
-                                    Arg::View(&v_out),
-                                    Arg::U32(q_heads),
-                                    Arg::U32(splits),
-                                    Arg::U32(split),
-                                    Arg::U32(0),
-                                    Arg::U32(head_first),
-                                    Arg::U32(heads),
-                                ],
-                                Some(stream),
-                            )?;
+                            let mut args = vec![
+                                Arg::View(&records),
+                                Arg::View(&v_len),
+                                Arg::View(&v_out),
+                                Arg::U32(q_heads),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                            ];
+                            args.extend(self.place_tail(false));
+                            fd.combine
+                                .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
                         }
                     }
                 }

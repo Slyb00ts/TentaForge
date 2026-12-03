@@ -1,7 +1,8 @@
 // =============================================================================
 // File: sm86_gemma4_head.rs
 // Description: Gemma 4's tied head on a card answers the CPU Gemma 4 oracle bit for bit: the output norm's activation
-//              blocks of 256 are the oracle's quantiser's, and the Q6_K product its product, at every token count.
+//              blocks of 256 are the oracle's quantiser's, and the Q6_K product its product, at every token count; the
+//              token embedding's gather over the head's interleaved table answers the file layout's gather.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_head -- --ignored --test-threads=1
 // =============================================================================
 
@@ -11,9 +12,13 @@ use std::sync::Arc;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver};
 use tenta_backend_nvidia::emitter::kernels::gemma4_head::{
-    HEAD_MOST_TOKENS, gemma4_norm_q6_f32, gemma4_q6_k_gemv, head_launch_config, q6_k_interleave,
+    HEAD_MOST_TOKENS, gemma4_norm_q6_f32, gemma4_q6_k_gather_f32, gemma4_q6_k_gemv,
+    head_launch_config, q6_k_interleave,
 };
 use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::row_launch_config;
+use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{
+    gather_launch_config, q6k_embedding_gather,
+};
 use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 use tenta_quant::Q6_K_BLOCK_BYTES;
@@ -262,5 +267,82 @@ fn the_head_product_answers_the_oracle_bit_for_bit() {
             }
         }
         println!("{n} rows of {columns}: every token count answers the oracle");
+    }
+}
+
+/// **The token embedding's gather over the head's interleaved table is the file layout's gather, bit for bit**
+/// (ignored: a card): E2B's 1,536-wide rows and 2,560-wide ones, tokens in either half of a group of 32 and in the
+/// last, partly filled group, a repeated token, and tokens at and past the vocabulary, whose rows are NaN on both.
+#[test]
+#[ignore = "a card"]
+fn the_interleaved_gather_answers_the_file_layouts_gather() {
+    let (card, target) = card();
+    let load = |ptx: tenta_backend_nvidia::emitter::PtxKernel| {
+        let module = card.load_ptx(ptx.image.text()).expect("module");
+        let function = module.function(&ptx.descriptor.name).expect("function");
+        (module, function)
+    };
+    let (_interleaved_module, interleaved_gather) =
+        load(gemma4_q6_k_gather_f32(target).expect("gather"));
+    let (_file_module, file_gather) = load(q6k_embedding_gather(target).expect("gather"));
+    let mut draw = Draw(0x5eed_0f0d);
+    for (n, columns) in [(1_000_usize, 1536_usize), (77, 2560)] {
+        let plane = draw.plane(n, columns);
+        let interleaved = q6_k_interleave(&plane, n, columns).expect("whole blocks");
+        let (file_table, interleaved_table) = (upload(&card, &plane), upload(&card, &interleaved));
+        let ids: Vec<u32> = vec![
+            0,
+            31,
+            32,
+            63,
+            n as u32 - 1,
+            17,
+            17,
+            500 % n as u32,
+            n as u32,
+            u32::MAX,
+        ];
+        let id_buffer = upload(&card, &bytes_of(&ids, u32::to_le_bytes));
+        let config = gather_launch_config(ids.len() as u32, columns as u32).expect("launch");
+        let mut rows = Vec::new();
+        for (function, table) in [
+            (&file_gather, &file_table),
+            (&interleaved_gather, &interleaved_table),
+        ] {
+            let out = upload(&card, &vec![0xff_u8; ids.len() * columns * 4]);
+            launch(
+                &card,
+                function,
+                config,
+                &[
+                    Arg::Ptr(table),
+                    Arg::Ptr(&id_buffer),
+                    Arg::Ptr(&out),
+                    Arg::U32(columns as u32),
+                    Arg::U32(n as u32),
+                ],
+            );
+            rows.push(words(&read(&out, ids.len() * columns * 4)));
+        }
+        let differing = rows[0]
+            .iter()
+            .zip(&rows[1])
+            .filter(|(a, b)| !same(f32::from_bits(**a), f32::from_bits(**b)))
+            .count();
+        assert_eq!(differing, 0, "{n}x{columns}: {differing} values differ");
+        let bad = ids.iter().position(|&id| id >= n as u32).expect("a bad id");
+        assert!(
+            rows[1][bad * columns..]
+                .iter()
+                .all(|&w| f32::from_bits(w).is_nan()),
+            "{n}x{columns}: a token past the vocabulary is not NaN"
+        );
+        assert!(
+            rows[1][..bad * columns]
+                .iter()
+                .all(|&w| f32::from_bits(w).is_finite()),
+            "{n}x{columns}: a row read is not finite"
+        );
+        println!("{n} rows of {columns}: the interleaved gather is the file layout's");
     }
 }
