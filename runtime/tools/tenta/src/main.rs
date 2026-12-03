@@ -1779,16 +1779,20 @@ impl CachePositions {
         })
     }
 
-    /// The reach of one one-shot invocation: the prompt, `--predict`, and the token the prompt
-    /// itself decides.
+    /// The reach of one one-shot invocation: the most its request ever claims at its open
+    /// ([`tenta_serving::promise_for`], the ceiling the pool is asked for), over the prompt and the
+    /// tokens the pass asks ([`serve::one_shot_output_tokens`]: the token the prompt decides and
+    /// `--predict` more). The engine's padding is not known before the load: the CPU's least
+    /// prefill chunk is one position, below the output's term, and a GPU's chunk is added under a
+    /// budget ([`budgeted_dense_extent`]). The pool rounds the reach up to its block.
     /// See [`Self::gate_pass`] on why the prompt is read rather than taken.
     fn one_shot(arguments: &Arguments) -> Self {
-        let reach = arguments
-            .prompt
-            .tokens()
-            .len()
-            .saturating_add(arguments.predict)
-            .saturating_add(1);
+        let reach = tenta_serving::promise_for(
+            arguments.prompt.tokens().len(),
+            serve::one_shot_output_tokens(arguments.predict),
+            0,
+            0,
+        );
         Self(if arguments.positions_named {
             arguments.positions.max(reach)
         } else {
@@ -2253,8 +2257,11 @@ fn group_offered_a_store_below(
     gemma4_text: bool,
     shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> bool {
+    // (Gemma 4's text block forms no tensor group: its program runs on one card)
     shape.recurrence_present != 0
-        || (!mixed && seats_that_rewind_take_stores(backend, mixed, gemma4_text, shape))
+        || (!mixed
+            && !gemma4_text
+            && seats_that_rewind_take_stores(backend, mixed, gemma4_text, shape))
 }
 
 /// **The host bytes a served model may swap requests out to by default** (ADR-0055): about six
@@ -6074,6 +6081,17 @@ fn serve_detects_prompt_shape(arguments: &Arguments) -> bool {
 /// is only what the command is: the window it answers inside (`serve` derives it from memory, a
 /// one-shot command cuts it for its prompt) and where its prompt shape comes from (`serve` reads a
 /// request's `content`, the one-shot commands `--text` or `--prompt`).
+/// **The output ceiling a composition's verifier admits**: a one-shot command's is its pass's own (`run` and `bench`
+/// ask [`serve::one_shot_output_tokens`] over the reach they were cut for), never half that window; a server's is the
+/// operator's cap or half its served window.
+fn composition_output_ceiling(arguments: &Arguments) -> serve::MaxOutputTokens {
+    if matches!(arguments.command, Command::Run | Command::Bench) {
+        arguments.max_output_tokens.for_one_shot(arguments.predict)
+    } else {
+        arguments.max_output_tokens
+    }
+}
+
 fn resident_composition(
     session: crate::plugin_session::PluginSession,
     arguments: &Arguments,
@@ -6113,7 +6131,7 @@ fn resident_composition(
         resident
     };
     Ok(resident
-        .with_max_output_tokens(arguments.max_output_tokens)
+        .with_max_output_tokens(composition_output_ceiling(arguments))
         .sharing_prefixes(prefix_sharing_of(arguments)?)
         .over_cache_tiers(per_model_disk(
             cache_tiers_announced(arguments)?.for_model(name),
@@ -9689,6 +9707,8 @@ fn report_served(
             println!("tenta run row_peak position={position} token={token} logit={logit:.6}");
         }
     }
+    // what ended the answer, as `bench` records it for each pass (a turn's stop, the budget or a refusal)
+    println!("tenta run stop_reason={:?}", answer.stop_reason());
     let committed = answer.committed_tokens();
     let (first, rest) = committed.split_first().ok_or_else(|| {
         io::Error::other("the request committed no token, so there is no answer to print")
@@ -20911,8 +20931,8 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 mod tests {
     /// **Every frozen profile keeps the engine family it had, and Gemma 4's text block is the dense decoders'** (the owner's
     /// order of 2026-12-02: kind 16 is a dense model like the others): the dense family is Bielik's two profiles and Gemma
-    /// 4 E2B, every other profile the mixed schedule's, as the boolean this replaced answered. And no backend's dense
-    /// engine takes the stores below its device for Gemma 4 yet (`backend::gemma4_text_takes_stores`).
+    /// 4 E2B, every other profile the mixed schedule's, as the boolean this replaced answered. And AMD's dense engine
+    /// alone takes the stores below its device for Gemma 4 (`backend::gemma4_text_takes_stores`, 2026-12-03).
     #[test]
     fn every_profile_keeps_its_engine_family_and_gemma4_text_is_dense() {
         use tenta_serving::FrozenModelProfile as Profile;
@@ -20940,8 +20960,9 @@ mod tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             crate::backend::Backend::Nvidia,
         ] {
-            assert!(
-                !crate::backend::gemma4_text_takes_stores(backend),
+            assert_eq!(
+                crate::backend::gemma4_text_takes_stores(backend),
+                backend == crate::backend::Backend::Amd,
                 "{backend:?}"
             );
         }
@@ -20949,11 +20970,11 @@ mod tests {
 
     /// **Gemma 4's store offers are keyed on its profile, never on its shape** (the review of d97a44251, its Medium):
     /// a shape that drifted from the closed one, or a shape the closed list cannot be read for, is still answered Gemma
-    /// 4's row (`backend::gemma4_text_takes_stores`, no store on any backend today), and the same shape under another
-    /// profile is answered the dense engines' row.
+    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's alone), and the same shape under another profile is answered
+    /// the dense engines' row. A tensor group of Gemma 4 is offered none (its program runs on one card).
     ///
     /// **Mutation caught:** `seats_that_rewind_take_stores` reading the shape again (`is_gemma4_text_shape`) answers
-    /// the drifted shape AMD's dense row and offers it the host store.
+    /// the drifted shape the CPU's dense row and offers it the host store; a group offered Gemma 4's row.
     #[test]
     fn gemma4_texts_store_offers_follow_its_profile_not_its_shape() {
         use crate::backend::Backend;
@@ -20961,7 +20982,14 @@ mod tests {
         let mut drifted = crate::backend::drafter_sizing_tests::qwen38_27b();
         drifted.recurrence_present = 0;
         assert!(offered_a_store_below(Backend::Amd, false, false, &drifted));
-        assert!(!offered_a_store_below(Backend::Amd, false, true, &drifted));
+        assert!(offered_a_store_below(Backend::Amd, false, true, &drifted));
+        assert!(offered_a_store_below(Backend::Cpu, false, false, &drifted));
+        assert!(group_offered_a_store_below(
+            Backend::Amd,
+            false,
+            false,
+            &drifted
+        ));
         assert!(!group_offered_a_store_below(
             Backend::Amd,
             false,
@@ -20969,7 +20997,7 @@ mod tests {
             &drifted
         ));
         for one_memory in [false, true] {
-            assert!(!offered_a_disk_store_below(
+            assert!(offered_a_disk_store_below(
                 Backend::Amd,
                 false,
                 true,
@@ -20987,12 +21015,85 @@ mod tests {
         assert!(!offered_a_store_below(Backend::Cpu, false, true, &drifted));
     }
 
+    /// **A one-shot pass asks what its composition admits and its cache holds** (the 3090's Gemma 4 runs of 2026-12-03):
+    /// `run --predict 8/12/20` on an 8-token prompt asked `max-tokens` 9, 13 and 21 against a ceiling of half its own
+    /// window (8, 10 and 14) and was refused before any step, and `run --prompt 64 --predict 31` on the CPU was cut a
+    /// pool of 6 blocks (96 positions) for an open that asks 97 (7 blocks). One count of the pass's tokens
+    /// (`serve::one_shot_output_tokens`) now sizes the request's `max-tokens`, the composition's ceiling and the reach,
+    /// and the reach is the opening ceiling (`tenta_serving::promise_for`) at the CPU's least padding of one position.
+    ///
+    /// **Mutation caught:** the composition's ceiling left at half the window (no `for_one_shot`), the reach counting
+    /// `--predict` alone, or the pass asking `--predict` tokens while the reach counts one more.
+    #[test]
+    fn a_one_shot_pass_asks_what_its_composition_admits_and_its_cache_holds() {
+        const BLOCK: usize = 16;
+        let arguments_of = |command: &str, prompt: &str, predict: usize| {
+            let mut arguments = parsed_arguments(words(&[
+                "--model",
+                "/dev/null",
+                command,
+                "--prompt",
+                prompt,
+            ]))
+            .expect("a command line parses");
+            arguments.predict = predict;
+            arguments.positions = 1 << 20;
+            assert!(!arguments.positions_named);
+            arguments
+        };
+        let reach_of = |prompt: &str, predict: usize| {
+            one_shot_cache_positions(&arguments_of("run", prompt, predict)).get()
+        };
+        for (prompt, predict) in [(8, 8), (8, 12), (8, 20), (64, 31), (512, 4), (1, 0)] {
+            let asked = serve::one_shot_output_tokens(predict);
+            assert_eq!(
+                asked,
+                predict + 1,
+                "the token the prompt decides and --predict more"
+            );
+            let reach = reach_of(&prompt.to_string(), predict);
+            // the ceiling the composition's verifier admits, over the window the pass is cut for
+            for command in ["run", "bench"] {
+                let admitted = composition_output_ceiling(&arguments_of(
+                    command,
+                    &prompt.to_string(),
+                    predict,
+                ))
+                .resolve(reach as u64)
+                .expect("a ceiling");
+                assert_eq!(
+                    admitted, asked as u64,
+                    "{command}: prompt {prompt}, --predict {predict}"
+                );
+            }
+            // the most the open asks at the CPU's least prefill chunk, within the blocks the reach is cut to
+            let open = tenta_serving::promise_for(prompt, asked, 1, 0);
+            assert!(
+                open.div_ceil(BLOCK) <= reach.div_ceil(BLOCK),
+                "prompt {prompt}, --predict {predict}: the open asks {open} positions of a {reach}-position cut"
+            );
+        }
+        // the CPU's refused case, by its blocks
+        assert_eq!(reach_of("64", 31).div_ceil(BLOCK), 7);
+        // an operator's cap still binds a one-shot pass, and serve's half-window default is unchanged
+        let capped = serve::MaxOutputTokens::new(4).expect("a cap");
+        assert_eq!(capped.for_one_shot(31).resolve(97).expect("a ceiling"), 4);
+        let serving = parsed_arguments(words(&["--model", "/dev/null", "serve"])).expect("serve");
+        assert_eq!(
+            composition_output_ceiling(&serving)
+                .resolve(17)
+                .expect("a ceiling"),
+            8
+        );
+    }
+
     /// **Gemma 4 E2B's own load snapshot's shape through the store offers** (the review of d97a44251): the shape the
-    /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered no store on
-    /// any backend, and the CPU's dense row would have offered it one.
+    /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered the host and
+    /// the disk store on AMD alone (`backend::gemma4_text_takes_stores`), never as a tensor group, and the CPU's dense
+    /// row would have offered it one.
     #[test]
     #[ignore = "admits Gemma 4 E2B's 3.3 GB QAT file without a device"]
-    fn gemma4_e2bs_load_snapshot_shape_is_offered_no_store() {
+    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_alone() {
         use crate::backend::Backend;
         let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
         assert!(path.is_file(), "Gemma 4 E2B's GGUF at {}", path.display());
@@ -21020,8 +21121,10 @@ mod tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             Backend::Nvidia,
         ] {
-            assert!(
-                !offered_a_store_below(backend, false, true, &shape),
+            let amd = backend == Backend::Amd;
+            assert_eq!(
+                offered_a_store_below(backend, false, true, &shape),
+                amd,
                 "{backend:?}"
             );
             assert!(
@@ -21029,8 +21132,9 @@ mod tests {
                 "{backend:?}"
             );
             for one_memory in [false, true] {
-                assert!(
-                    !offered_a_disk_store_below(backend, false, true, &shape, one_memory),
+                assert_eq!(
+                    offered_a_disk_store_below(backend, false, true, &shape, one_memory),
+                    amd,
                     "{backend:?}"
                 );
             }
@@ -25510,9 +25614,13 @@ mod tests {
             16384 + 257
         );
 
-        // And the one-shot rule beside it, on the same window, so the two cannot drift apart.
+        // And the one-shot rule beside it, on the same window, so the two cannot drift apart: the
+        // opening ceiling of the prompt and the pass's five tokens (the one the prompt decides and four).
         arguments.predict = 4;
-        assert_eq!(one_shot_cache_positions(&arguments).get(), 512 + 4 + 1);
+        assert_eq!(
+            one_shot_cache_positions(&arguments).get(),
+            512 + (4 + 1) + 1
+        );
 
         // **Zero is not a window.** `resolve_declared_window` fills an unset `--positions` from
         // the model's declaration and cannot tell an unset flag from an explicit zero, so

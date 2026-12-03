@@ -27,6 +27,7 @@
 //! one only the rows read go on (a run's last row where it asks for logits); the final norm and the tied `Q6_K` head.
 //! The soft-cap is the pick's, not the engine's: the engine answers the raw head, as the oracle does.
 
+use super::schedule::kv_stage::StagedReads;
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     ActivationBlock, AttentionArguments, GEMMA4_ROW_ENTRY_BYTES, GatherArguments, GeluArguments,
@@ -800,8 +801,24 @@ impl Gemma4Engine {
         &mut self,
         pool: &Gemma4PoolView,
         runs: &[Gemma4Run<'_>],
+        staged: Option<&mut StagedReads<'_>>,
     ) -> io::Result<Vec<Option<Vec<f32>>>> {
         self.admit(pool, runs)?;
+        self.runner.stage(staged.is_some());
+        let answered = self.waves(pool, runs, staged);
+        self.runner.stage(false);
+        answered
+    }
+
+    /// [`Self::step`]'s waves, each published as a staged pass where `staged` names the tier's reads (every row of the
+    /// pool a load: a wave's attention reads the staged seat's blocks on the tier through the stage window, row by
+    /// row, by the one rule of `kv_stage::stage_marks`).
+    fn waves(
+        &mut self,
+        pool: &Gemma4PoolView,
+        runs: &[Gemma4Run<'_>],
+        mut staged: Option<&mut StagedReads<'_>>,
+    ) -> io::Result<Vec<Option<Vec<f32>>>> {
         let mut answers: Vec<Option<Vec<f32>>> = vec![None; runs.len()];
         // every row of the step: (run, position, token), in run order
         let rows: Vec<(usize, usize, u32)> = runs
@@ -842,7 +859,7 @@ impl Gemma4Engine {
                 .into_iter()
                 .map(|(segment, row)| (segments[segment].0, row))
                 .collect();
-            let logits = match self.wave(pool, runs, wave, &deciding) {
+            let logits = match self.wave(pool, runs, wave, &deciding, staged.as_deref_mut()) {
                 Ok(logits) => logits,
                 Err(error) => {
                     // a wave that failed part way leaves no queued dispatch for the next step's flush
@@ -908,6 +925,14 @@ impl Gemma4Engine {
             base
         } else {
             base + (GEMMA4_WAVE_ROWS * 2 * low * 4) as u64
+        }
+    }
+
+    /// **Publishes the wave queued so far and waits for it**: as a staged pass where `staged` names the tier's reads.
+    fn flush(&mut self, staged: Option<&mut StagedReads<'_>>) -> io::Result<()> {
+        match staged {
+            Some(staged) => staged.run(&mut self.runner),
+            None => self.runner.flush(),
         }
     }
 
@@ -1032,6 +1057,7 @@ impl Gemma4Engine {
         runs: &[Gemma4Run<'_>],
         wave: &[(usize, usize, u32)],
         deciding: &[(usize, usize)],
+        staged: Option<&mut StagedReads<'_>>,
     ) -> io::Result<Vec<Vec<f32>>> {
         let count = wave.len();
         let figures = self.figures.clone();
@@ -1124,7 +1150,7 @@ impl Gemma4Engine {
             None => {}
         }
         if stopped || deciding.is_empty() {
-            self.runner.flush()?;
+            self.flush(staged)?;
             return Ok(Vec::new());
         }
         if !cut {
@@ -1148,7 +1174,7 @@ impl Gemma4Engine {
         self.quantize(normed, read, hidden, ActivationBlock::Of256)?;
         let (embedding, logits) = (self.embedding, s(&self.scratch.logits));
         self.product(embedding, logits, read, 0)?;
-        self.runner.flush()?;
+        self.flush(staged)?;
         let all = self.scratch.logits.read_f32(0, read * figures.vocabulary)?;
         Ok(all
             .chunks_exact(figures.vocabulary)
@@ -1252,7 +1278,13 @@ impl Gemma4Engine {
             let args =
                 KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
                     .map_err(argument)?;
-            self.push(Gemma4Kernel::KvWrite, args.workgroups(), &args.kernarg())?;
+            // (a load of a staged pass: the pool's row it names)
+            self.runner.push_reading(
+                Gemma4Kernel::KvWrite,
+                args.workgroups(),
+                &args.kernarg(),
+                place.row,
+            )?;
         }
         let args = AttentionArguments::new(
             attended,
@@ -1266,7 +1298,12 @@ impl Gemma4Engine {
             sliding.then_some(figures.window as u64),
         )
         .map_err(argument)?;
-        self.push(Gemma4Kernel::Attention, args.workgroups(), &args.kernarg())?;
+        self.runner.push_reading(
+            Gemma4Kernel::Attention,
+            args.workgroups(),
+            &args.kernarg(),
+            place.row,
+        )?;
         // h += rms(O · a) · w_post_attn
         self.quantize(attended, rows, heads * head, ActivationBlock::Of32)?;
         self.product(output, projected, rows, 0)?;

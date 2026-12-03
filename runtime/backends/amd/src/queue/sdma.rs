@@ -873,7 +873,7 @@ mod card_tests {
                 &[aql_copy(out.va(), ring.va(), bytes)],
                 0,
                 &[],
-                Some(signals.va(1)),
+                &[signals.va(1)],
                 true,
             )
             .expect("the read");

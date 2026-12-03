@@ -12790,7 +12790,7 @@ impl ScheduleEngine {
                             &plan[start..cut.at],
                             start,
                             &wait.map(|signal| link.wait(signal)).unwrap_or_default(),
-                            cut.raise.map(|signal| link.raise(signal)),
+                            cut.raise.map(|signal| link.raise(signal)).as_slice(),
                             false,
                         )?;
                     }
@@ -12801,7 +12801,7 @@ impl ScheduleEngine {
                     &plan[start..],
                     start,
                     &wait.map(|signal| link.wait(signal)).unwrap_or_default(),
-                    None,
+                    &[],
                     true,
                 )?;
                 if ahead {
@@ -12820,7 +12820,7 @@ impl ScheduleEngine {
             )),
             None if ahead => {
                 self.runner
-                    .enqueue_linked(&plan, 0, &[], None, true)
+                    .enqueue_linked(&plan, 0, &[], &[], true)
                     .map(|submitted| {
                         self.runner.leave_pending(submitted);
                         crate::kernels::round_clock::mark("draft.queued", 0);

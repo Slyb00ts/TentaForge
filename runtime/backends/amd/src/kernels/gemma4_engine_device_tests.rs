@@ -336,7 +336,7 @@ impl Rig {
                 }
             })
             .collect();
-        let answers = self.engine.step(&self.pool.view(), &runs)?;
+        let answers = self.engine.step(&self.pool.view(), &runs, None)?;
         for ask in asks {
             if let Some(Some((_, held))) = self.pool.seats.get_mut(ask.seat) {
                 *held = ask.first + ask.tokens.len();
@@ -636,12 +636,15 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
     let mut narrow = view.clone();
     narrow.row_bytes /= 2;
     let refusals = [
-        rig.engine.step(&view, &[run(&[100], 41, 40, 48)]),
-        rig.engine.step(&view, &[run(&[100; 9], 40, 40, 48)]),
-        rig.engine.step(&view, &[run(&[262_144], 40, 40, 48)]),
-        rig.engine.step(&narrow, &[run(&[100], 40, 40, 48)]),
-        rig.engine
-            .step(&view, &[run(&[100], 40, 40, 48), run(&[101], 40, 40, 48)]),
+        rig.engine.step(&view, &[run(&[100], 41, 40, 48)], None),
+        rig.engine.step(&view, &[run(&[100; 9], 40, 40, 48)], None),
+        rig.engine.step(&view, &[run(&[262_144], 40, 40, 48)], None),
+        rig.engine.step(&narrow, &[run(&[100], 40, 40, 48)], None),
+        rig.engine.step(
+            &view,
+            &[run(&[100], 40, 40, 48), run(&[101], 40, 40, 48)],
+            None,
+        ),
         rig.engine.step(
             &view,
             &[
@@ -651,6 +654,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
                     ..run(&[101], 0, 0, 16)
                 },
             ],
+            None,
         ),
     ];
     for answer in &refusals {

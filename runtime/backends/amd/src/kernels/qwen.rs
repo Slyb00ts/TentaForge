@@ -1673,8 +1673,8 @@ impl DispatchRunner {
     /// being matched to a copy: barrier-AND packets on every signal of `gate` ahead of the plan's
     /// first dispatch (the queue waits on the other cards' signals, on the device: five a packet,
     /// chained when a gate waits on more peers, ADR-0049 decision 5 — each packet keeps its barrier
-    /// bit, so the next waits for it), and a barrier-AND that decrements `handoff` after the plan's
-    /// last dispatch has retired (the other cards' gates open on it). The plan's
+    /// bit, so the next waits for it), and a barrier-AND that decrements each signal of `handoff`
+    /// after the plan's last dispatch has retired (the other cards' gates open on it). The plan's
     /// argument blocks go at `block` in the arena, so a segment still in flight keeps its own. Only a
     /// plan enqueued with `completion` signals this runner's completion signal; wait for it with
     /// [`Self::wait_enqueued`].
@@ -1687,7 +1687,7 @@ impl DispatchRunner {
         plan: &[Dispatch],
         block: usize,
         gate: &[u64],
-        handoff: Option<u64>,
+        handoff: &[u64],
         completion: bool,
     ) -> io::Result<u64> {
         match self.lane {
@@ -1743,7 +1743,7 @@ impl DispatchRunner {
         plan: &[Dispatch],
         block: usize,
         gate: &[u64],
-        handoff: Option<u64>,
+        handoff: &[u64],
         completion: bool,
     ) -> io::Result<u64> {
         self.settle_behind(block, plan.len())?;
@@ -1843,7 +1843,7 @@ impl DispatchRunner {
                 submitted = index;
             }
         }
-        if let Some(signal) = handoff {
+        for &signal in handoff {
             let barrier = BarrierAndPacket::new(&[], signal, FenceScope::None, FenceScope::System)
                 .map_err(|error| io::Error::other(format!("invalid handoff packet: {error:?}")))?;
             submitted = self.queue.publish_barrier_deferred(barrier)?;

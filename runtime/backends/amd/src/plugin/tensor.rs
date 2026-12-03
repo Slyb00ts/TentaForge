@@ -3901,7 +3901,7 @@ mod emulated_exchange {
                 .map(|peer| copy(map.slot_on[peer][parity], self.partial.va(), bytes))
                 .collect();
             self.runner
-                .enqueue_linked(&sends, 0, &[], Some(map.out_signals[exchange]), false)?;
+                .enqueue_linked(&sends, 0, &[], &[map.out_signals[exchange]], false)?;
             let operand = |rank: usize| {
                 if rank == self.group.rank() {
                     self.partial.va()
@@ -3917,7 +3917,7 @@ mod emulated_exchange {
             let gate = if self.ungated { &[] } else { map.gate(&on)? };
             let submitted = self
                 .runner
-                .enqueue_linked(&sums, sends.len(), gate, None, true)?;
+                .enqueue_linked(&sums, sends.len(), gate, &[], true)?;
             self.runner
                 .wait_enqueued(submitted, Duration::from_secs(30))?;
             let sum = self.sum.read_f32(0, ELEMENTS)?;

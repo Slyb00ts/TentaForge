@@ -1816,7 +1816,7 @@ impl ProbeCard<'_> {
                 plan,
                 block,
                 &waits,
-                Some(card.map.out_signals[exchange]),
+                &[card.map.out_signals[exchange]],
                 false,
             )?;
             block += plan.len();
@@ -1902,7 +1902,7 @@ impl ProbeCard<'_> {
         }
         let submitted = self
             .runner
-            .enqueue_linked(&plan, block, &waits, None, true)?;
+            .enqueue_linked(&plan, block, &waits, &[], true)?;
         self.runner.wait_enqueued(submitted, PROBE_TIMEOUT)?;
         let elapsed = started.elapsed();
         self.meeting.wait()?;
@@ -1970,7 +1970,7 @@ impl ProbeCard<'_> {
                     &plan,
                     trip,
                     &waits,
-                    Some(self.map.out_signals[2 * trip]),
+                    &[self.map.out_signals[2 * trip]],
                     false,
                 )?;
             }
@@ -1980,7 +1980,7 @@ impl ProbeCard<'_> {
                 &last,
                 trips,
                 &[self.signal_of(b, 2 * trips - 1)],
-                None,
+                &[],
                 true,
             )?);
         } else if rank == b {
@@ -1990,7 +1990,7 @@ impl ProbeCard<'_> {
                     &plan,
                     trip,
                     &[self.signal_of(a, 2 * trip)],
-                    Some(self.map.out_signals[2 * trip + 1]),
+                    &[self.map.out_signals[2 * trip + 1]],
                     trip + 1 == trips,
                 )?);
             }
@@ -2460,7 +2460,7 @@ mod tests {
         let mut gate = HostGate::closed(&card)?;
         assert!(!gate.is_open()?);
         let plan = [copy_exact(target.va(), target.va(), 16)];
-        let submitted = runner.enqueue_linked(&plan, 0, &[gate.va()], None, true)?;
+        let submitted = runner.enqueue_linked(&plan, 0, &[gate.va()], &[], true)?;
         std::thread::sleep(Duration::from_millis(50));
         assert!(!gate.is_open()?, "nothing but the guard opens the gate");
         drop(gate);

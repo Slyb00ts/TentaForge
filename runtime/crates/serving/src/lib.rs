@@ -332,7 +332,7 @@ pub use execute::{
     BackendDeclarations, BatchedStep, BusyWithoutEffect, ExecutorBackend,
     ExecutorConstructionError, ExecutorEvent, ExecutorFlowRuntime, ExecutorObserver,
     ModelStepExecutor, OutputTransformFactory, PrefixSharing, PrefixTier, PrefixTierBudgets,
-    RequestIdentity, SharedExecutor, SwapCounts,
+    RequestIdentity, SharedExecutor, SwapCounts, promise_for,
 };
 pub use http::{HttpLimits, HttpRequest, HttpResponse};
 pub use measure::{

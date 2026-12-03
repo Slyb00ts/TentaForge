@@ -15455,12 +15455,10 @@ pub const PROMISE_MARGIN: usize = 64;
 /// swapped request (and every newcomer behind it) out long after the pool had room (review M2).
 pub const SWAP_IN_HEADROOM_QUANTA: usize = 2;
 
-pub(crate) fn promise_for(
-    prompt: usize,
-    max_tokens: usize,
-    padding: usize,
-    restoring: usize,
-) -> usize {
+/// **The most a request of `prompt` tokens that may generate `max_tokens` ever claims**, at an open's `padding` (the
+/// engine's least prefill chunk) and past what a restore claims: the ceiling of every opening promise. A one-shot command
+/// cuts its cache to it (`tenta`'s one-shot reach), so the pool it cut holds what the open asks.
+pub fn promise_for(prompt: usize, max_tokens: usize, padding: usize, restoring: usize) -> usize {
     prompt
         .saturating_add(padding)
         .max(prompt.saturating_add(max_tokens).saturating_add(1))

@@ -21,7 +21,7 @@
 use std::io;
 use std::time::Duration;
 
-use crate::aql::{FenceScope, KernelDispatchPacket};
+use crate::aql::{BarrierAndPacket, FenceScope, KernelDispatchPacket};
 use crate::emitter::gemma4_program::Gemma4Kernel;
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
 use crate::emitter::post_norm_program::PostNormKernel;
@@ -178,9 +178,13 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     _code: MemoryBuffer,
     descriptors: Vec<u64>,
     kernargs: MemoryBuffer,
-    /// The dispatches pushed since the last flush: the program, its workgroups, its slot and
-    /// whether it waits for every dispatch before it (the barrier bit).
-    pending: Vec<(K, u32, usize, bool)>,
+    /// The dispatches pushed since the last flush: the program, its workgroups, its slot,
+    /// whether it waits for every dispatch before it (the barrier bit) and the load of a staged
+    /// pass it reads ([`Self::push_reading`]).
+    pending: Vec<(K, u32, usize, bool, Option<usize>)>,
+    /// **Whether the queued pass is a staged one** ([`Self::stage`]): a full argument arena then
+    /// refuses the next dispatch instead of flushing part of the pass ungated.
+    staging: bool,
     /// Dispatches submitted since the runner opened, for the timing lines.
     dispatched: u64,
     /// **The checks' per-dispatch profile**: when set, every push is flushed alone and its wall
@@ -228,6 +232,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             descriptors,
             kernargs,
             pending: Vec::new(),
+            staging: false,
             dispatched: 0,
             #[cfg(test)]
             profile: None,
@@ -247,7 +252,25 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// An argument block of another length than the program reads, no workgroup, or a refusal of
     /// the flush a full arena makes.
     pub(crate) fn push(&mut self, kernel: K, workgroups: u32, args: &[u8]) -> io::Result<()> {
-        self.queue_dispatch(kernel, workgroups, args, true)
+        self.queue_dispatch(kernel, workgroups, args, true, None)
+    }
+
+    /// [`Self::push`] for a dispatch that reads load `load` of a staged pass (a row of the pool's
+    /// arenas, `kv_stage::stage_marks`): its gate and handoff are placed by it.
+    pub(crate) fn push_reading(
+        &mut self,
+        kernel: K,
+        workgroups: u32,
+        args: &[u8],
+        load: usize,
+    ) -> io::Result<()> {
+        self.queue_dispatch(kernel, workgroups, args, true, Some(load))
+    }
+
+    /// **Says whether the dispatches queued from now are a staged pass's**: a full argument arena
+    /// then refuses a dispatch rather than flush part of the pass ungated.
+    pub(crate) fn stage(&mut self, staging: bool) {
+        self.staging = staging;
     }
 
     /// [`Self::push`] for a dispatch that reads nothing the dispatch before it writes and writes
@@ -260,7 +283,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         workgroups: u32,
         args: &[u8],
     ) -> io::Result<()> {
-        self.queue_dispatch(kernel, workgroups, args, false)
+        self.queue_dispatch(kernel, workgroups, args, false, None)
     }
 
     fn queue_dispatch(
@@ -269,6 +292,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         workgroups: u32,
         args: &[u8],
         barrier: bool,
+        load: Option<usize>,
     ) -> io::Result<()> {
         if args.len() != usize::from(kernel.kernarg_bytes()) || workgroups == 0 {
             return Err(invalid("a Whisper dispatch of another argument block"));
@@ -279,13 +303,19 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         {
             return Err(invalid("a Whisper dispatch past the grid's width"));
         }
-        // A full arena flushes first, which also orders a dispatch beside its predecessor.
+        // A full arena flushes first, which also orders a dispatch beside its predecessor; a
+        // staged pass is published whole or not at all
         if self.pending.len() == KERNARG_SLOTS {
+            if self.staging {
+                return Err(invalid(
+                    "a staged pass past the dispatches one argument arena holds",
+                ));
+            }
             self.flush()?;
         }
         let slot = self.pending.len();
         self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
-        self.pending.push((kernel, workgroups, slot, barrier));
+        self.pending.push((kernel, workgroups, slot, barrier, load));
         #[cfg(test)]
         if self.profile.is_some() {
             let began = std::time::Instant::now();
@@ -317,6 +347,19 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// # Errors
     /// A packet the queue refuses, or a chain that faults or outlives [`DEADLINE`].
     pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.flush_marked(&[], &[], DEADLINE)
+    }
+
+    /// [`Self::flush`] with a barrier-AND waiting on each `gates` signal before the dispatch it
+    /// names and one lowering each `handoffs` signal after the dispatch it names (a staged pass,
+    /// [`kv_stage::StagedPublish`](crate::kernels::schedule::kv_stage::StagedPublish)), waited
+    /// for up to `wait`.
+    fn flush_marked(
+        &mut self,
+        gates: &[(usize, u64)],
+        handoffs: &[(usize, u64)],
+        wait: Duration,
+    ) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -326,7 +369,16 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.signal.arm()?;
         let last = pending.len() - 1;
         let mut submitted = None;
-        for (position, (kernel, workgroups, slot, barrier)) in pending.iter().copied().enumerate() {
+        for (position, (kernel, workgroups, slot, barrier, _)) in
+            pending.iter().copied().enumerate()
+        {
+            let gated = gates.iter().any(|(at, _)| *at == position);
+            for (_, signal) in gates.iter().filter(|(at, _)| *at == position) {
+                let gate =
+                    BarrierAndPacket::new(&[*signal], 0, FenceScope::System, FenceScope::None)
+                        .map_err(|error| io::Error::other(format!("a staged gate: {error:?}")))?;
+                self.queue.publish_barrier_deferred(gate)?;
+            }
             let threads = kernel.threads();
             let packet = KernelDispatchPacket::new(
                 [threads, 1, 1],
@@ -340,7 +392,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 },
             )
             .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
-            let acquire = if position == 0 {
+            // (what the tier read behind a gate is fresh to the dispatch after it)
+            let acquire = if position == 0 || gated {
                 FenceScope::System
             } else {
                 FenceScope::Agent
@@ -351,12 +404,21 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 FenceScope::Agent
             };
             let mut packet = packet.with_fence_scopes(acquire, release);
-            // the last packet signals the chain's end, so it always waits for every one before it
-            if !barrier && position != last {
+            // the last packet signals the chain's end, so it always waits for every one before it;
+            // a dispatch behind a gate waits for the gate
+            if !barrier && !gated && position != last {
                 packet = packet.without_barrier();
             }
             packet.group_segment_size = kernel.group_segment();
             submitted = Some(self.queue.publish_deferred(packet)?);
+            for (_, signal) in handoffs.iter().filter(|(at, _)| *at == position) {
+                let handoff =
+                    BarrierAndPacket::new(&[], *signal, FenceScope::None, FenceScope::System)
+                        .map_err(|error| {
+                            io::Error::other(format!("a staged handoff: {error:?}"))
+                        })?;
+                submitted = Some(self.queue.publish_barrier_deferred(handoff)?);
+            }
         }
         let Some(submitted) = submitted else {
             return Ok(());
@@ -364,8 +426,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.queue.commit_deferred(submitted)?;
         #[cfg(test)]
         let committed = std::time::Instant::now();
-        self.queue
-            .wait_completion(&self.signal, submitted, DEADLINE)?;
+        self.queue.wait_completion(&self.signal, submitted, wait)?;
         #[cfg(test)]
         {
             self.split.0 += (committed - began).as_secs_f64();
@@ -373,6 +434,38 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         }
         self.dispatched += pending.len() as u64;
         Ok(())
+    }
+}
+
+impl<K: RunnerProgram> crate::kernels::schedule::kv_stage::StagedPublish for WhisperRunner<K> {
+    fn staged_loads(&self) -> Vec<Option<usize>> {
+        self.pending.iter().map(|(.., load)| *load).collect()
+    }
+
+    fn publish_staged(
+        &mut self,
+        marks: &crate::kernels::schedule::kv_stage::StageMarks,
+        ready_at: &[u64],
+        consumed_at: &[Option<u64>],
+        wait: Duration,
+    ) -> io::Result<()> {
+        let gates: Vec<(usize, u64)> = marks
+            .first
+            .iter()
+            .copied()
+            .zip(ready_at.iter().copied())
+            .collect();
+        let handoffs: Vec<(usize, u64)> = marks
+            .last
+            .iter()
+            .zip(consumed_at)
+            .filter_map(|(at, signal)| signal.map(|signal| (*at, signal)))
+            .collect();
+        self.flush_marked(&gates, &handoffs, wait)
+    }
+
+    fn discard_staged(&mut self) {
+        self.discard();
     }
 }
 

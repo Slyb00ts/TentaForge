@@ -1210,7 +1210,7 @@ impl NativePrefillEngine {
             remote.cut(exchange)?;
         }
         self.runner
-            .enqueue_linked(plan, frame.next_block, gate, handoff, false)?;
+            .enqueue_linked(plan, frame.next_block, gate, handoff.as_slice(), false)?;
         frame.next_block += plan.len();
         frame.segments += 1;
         frame.slot_cuts += 1;
@@ -1506,7 +1506,7 @@ impl NativePrefillEngine {
         }
         let submitted = self
             .runner
-            .enqueue_linked(plan, frame.next_block, gate, None, true)?;
+            .enqueue_linked(plan, frame.next_block, gate, &[], true)?;
         frame.next_block += plan.len();
         let published = frame.begun.elapsed();
         self.runner

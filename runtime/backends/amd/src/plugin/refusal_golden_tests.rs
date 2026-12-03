@@ -96,7 +96,6 @@ fn label(refusal: &AmdPluginRefusal) -> &'static str {
         R::PrefillRowsPartial(_) => "PrefillRowsPartial",
         R::PromptPartial(_) => "PromptPartial",
         R::SpanRefused(_) => "SpanRefused",
-        R::StagedSeatRefused(_) => "StagedSeatRefused",
         R::SpannedModelFenced(_) => "SpannedModelFenced",
         R::PrecisionRefused(_) => "PrecisionRefused",
         R::SpeechRefused(_) => "SpeechRefused",
@@ -260,7 +259,6 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
         R::PrefillRowsPartial(text("a chunk failed after a group ran")),
         R::PromptPartial(text("after 1 passes of the prompt were written: x")),
         R::SpanRefused(text("no span")),
-        R::StagedSeatRefused("no staged pass"),
         R::SpannedModelFenced(text("rank 1 broke")),
         R::PrecisionRefused(text("a second plan")),
         R::PrecisionRefused(text("the key encoding 77 is not computed")),
@@ -1005,7 +1003,6 @@ variant:DraftPassFailed	invalid	other	"the drafter's pass failed and the drafter
 variant:PrefillRowsPartial	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a chunk failed after a group ran"	"a batched prefill failed after it began to run and its seats are abandoned: a chunk failed after a group ran"
 variant:PromptPartial	partial	other	"a prompt failed after a pass of it was written and its seat is abandoned: after 1 passes of the prompt were written: x"	"a prompt failed after a pass of it was written and its seat is abandoned: after 1 passes of the prompt were written: x"
 variant:SpanRefused	invalid	other	"the device span refused: no span"	"the device span refused: no span"
-variant:StagedSeatRefused	invalid	other	"the staged seat's pass refused: no staged pass"	"the staged seat's pass refused: no staged pass"
 variant:SpannedModelFenced	device-lost	other	"a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"	"a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"
 variant:PrecisionRefused	invalid	other	"the precision plan refused: a second plan"	"the precision plan refused: a second plan"
 variant:PrecisionRefused	invalid	unsupported-encoding	"the precision plan refused: the key encoding 77 is not computed"	"the precision plan refused: the key encoding 77 is not computed"
@@ -1399,8 +1396,6 @@ prefill_rows_failure:PromptPartial:false	partial	other	"a prompt failed after a 
 prefill_rows_failure:PromptPartial:true	partial	other	"a prompt failed after a pass of it was written and its seat is abandoned: after 1 passes of the prompt were written: x"	"a prompt failed after a pass of it was written and its seat is abandoned: after 1 passes of the prompt were written: x"
 prefill_rows_failure:SpanRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the device span refused: no span"	"a batched prefill failed after it began to run and its seats are abandoned: the device span refused: no span"
 prefill_rows_failure:SpanRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the device span refused: no span"	"a batched prefill failed after it began to run and its seats are abandoned: the device span refused: no span"
-prefill_rows_failure:StagedSeatRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the staged seat's pass refused: no staged pass"	"a batched prefill failed after it began to run and its seats are abandoned: the staged seat's pass refused: no staged pass"
-prefill_rows_failure:StagedSeatRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the staged seat's pass refused: no staged pass"	"a batched prefill failed after it began to run and its seats are abandoned: the staged seat's pass refused: no staged pass"
 prefill_rows_failure:SpannedModelFenced:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"	"a batched prefill failed after it began to run and its seats are abandoned: a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"
 prefill_rows_failure:SpannedModelFenced:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"	"a batched prefill failed after it began to run and its seats are abandoned: a stage of this spanned model failed part way through a word and the model is fenced: rank 1 broke"
 prefill_rows_failure:PrecisionRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the precision plan refused: a second plan"	"a batched prefill failed after it began to run and its seats are abandoned: the precision plan refused: a second plan"

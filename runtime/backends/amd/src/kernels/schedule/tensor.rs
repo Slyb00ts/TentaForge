@@ -2289,7 +2289,7 @@ impl ScheduleEngine {
                 plan,
                 block,
                 &wait.map(|signal| link.wait(signal)).unwrap_or_default(),
-                raise.map(|signal| link.raise(signal)),
+                raise.map(|signal| link.raise(signal)).as_slice(),
                 index == last,
             );
             if submitted.is_err() {
@@ -3086,7 +3086,7 @@ impl TensorStep {
             remote.check(plan)?;
             remote.cut(exchange)?;
         }
-        runner.enqueue_linked(plan, self.next_block, gate, handoff, false)?;
+        runner.enqueue_linked(plan, self.next_block, gate, handoff.as_slice(), false)?;
         self.next_block += plan.len();
         self.segments += 1;
         self.slot_cuts += 1;
@@ -3823,7 +3823,7 @@ impl TensorStep {
             self.map.group().ranks(),
             self.width,
         )?;
-        let submitted = runner.enqueue_linked(&last, self.next_block, gate, None, true)?;
+        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
         self.next_block += last.len();
         Ok((submitted, slot_exchanges(self.slot_cuts, self.head_cut)))
     }
@@ -3868,7 +3868,7 @@ impl TensorStep {
         if let Some(remote) = self.remote.as_ref() {
             remote.check(&last)?;
         }
-        let submitted = runner.enqueue_linked(&last, self.next_block, gate, None, true)?;
+        let submitted = runner.enqueue_linked(&last, self.next_block, gate, &[], true)?;
         // what was published, after the rewrites, as `cut` counts it
         self.next_block += last.len();
         let published = self.begun.elapsed();

@@ -1094,7 +1094,7 @@ impl ScheduleEngine {
                     segment,
                     block,
                     &gate,
-                    handoff,
+                    handoff.as_slice(),
                     index + 1 == count,
                 )?);
                 block += segment.len();

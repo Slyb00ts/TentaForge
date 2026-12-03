@@ -188,7 +188,7 @@ pub fn enqueue_fetch(
 ) -> io::Result<u64> {
     signals.arm(ready)?;
     let gate: Vec<u64> = reuses.iter().map(|slot| signals.va(*slot)).collect();
-    copy.enqueue_linked(plan, 0, &gate, Some(signals.va(ready)), true)
+    copy.enqueue_linked(plan, 0, &gate, &[signals.va(ready)], true)
 }
 
 /// **Enqueues `layer`'s attention on the attention runner**: holds the plan behind `ready` and, after
@@ -205,13 +205,7 @@ pub fn enqueue_read(
     consumed: usize,
 ) -> io::Result<u64> {
     signals.arm(consumed)?;
-    attend.enqueue_linked(
-        plan,
-        0,
-        &[signals.va(ready)],
-        Some(signals.va(consumed)),
-        true,
-    )
+    attend.enqueue_linked(plan, 0, &[signals.va(ready)], &[signals.va(consumed)], true)
 }
 
 #[cfg(test)]
@@ -324,7 +318,7 @@ mod card_tests {
         let time_compute = |attend: &mut DispatchRunner| {
             let started = Instant::now();
             let submitted = attend
-                .enqueue_linked(&compute, 0, &[], None, true)
+                .enqueue_linked(&compute, 0, &[], &[], true)
                 .expect("compute");
             attend.wait_enqueued(submitted, WAIT).expect("compute done");
             started.elapsed().as_secs_f64()
@@ -344,7 +338,7 @@ mod card_tests {
             )
             .expect("fetch");
             let submitted = attend
-                .enqueue_linked(&compute, 0, &[], None, true)
+                .enqueue_linked(&compute, 0, &[], &[], true)
                 .expect("compute");
             attend.wait_enqueued(submitted, WAIT).expect("compute done");
             copy_runner.wait_enqueued(fetch, WAIT).expect("fetch done");

@@ -100,6 +100,16 @@ pub(super) const SLOT_REFERENCE_OUTPUT_TOKENS: u64 = 4096;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MaxOutputTokens {
     declared: Option<u64>,
+    /// A one-shot command's own pass ([`Self::for_one_shot`]): the tokens it asks, the ceiling where the operator
+    /// wrote none, never half its window (the window is cut for the pass).
+    pass: Option<u64>,
+}
+
+/// **The tokens a one-shot pass of `--predict` asks**: the token the prompt itself decides and `predict` more (`tenta run
+/// --predict 4` has printed one token from the prompt and four from the continuation since P01). The one source of the
+/// request's `max_tokens`, of the composition's ceiling ([`MaxOutputTokens::for_one_shot`]) and of the one-shot reach.
+pub(super) const fn one_shot_output_tokens(predict: usize) -> usize {
+    predict.saturating_add(1)
 }
 
 impl MaxOutputTokens {
@@ -109,6 +119,7 @@ impl MaxOutputTokens {
         if value >= 1 {
             return Ok(Self {
                 declared: Some(value),
+                pass: None,
             });
         }
         Err(io::Error::new(
@@ -120,6 +131,10 @@ impl MaxOutputTokens {
     /// The ceiling over a served window of `window` tokens: the operator's cap, or half the
     /// window (at least one token).
     pub(super) fn resolve(self, window: u64) -> io::Result<u64> {
+        // a one-shot pass's window is its own reach: its ceiling is what it asks, or the operator's cap
+        if let Some(pass) = self.pass {
+            return Ok(self.declared.unwrap_or(pass));
+        }
         let half = (window / 2).max(1);
         match self.declared {
             None => Ok(half),
@@ -144,18 +159,31 @@ impl MaxOutputTokens {
         self.declared.unwrap_or(SLOT_REFERENCE_OUTPUT_TOKENS)
     }
 
+    /// **The ceiling of a one-shot command's pass of `predict`**: the tokens it asks
+    /// ([`one_shot_output_tokens`]), where the operator wrote no cap.
+    #[must_use]
+    pub(super) fn for_one_shot(self, predict: usize) -> Self {
+        Self {
+            pass: Some(u64::try_from(one_shot_output_tokens(predict)).unwrap_or(u64::MAX)),
+            ..self
+        }
+    }
+
     /// The cap as written for a log line: the number, or `half-window`.
     #[must_use]
     pub(super) fn written(self) -> String {
         self.declared
+            .or(self.pass)
             .map_or_else(|| "half-window".to_owned(), |value| value.to_string())
     }
 
-    /// Whether the operator supplied the limit explicitly.
+    /// Whether the operator supplied the limit explicitly, or a one-shot pass asks it.
     #[must_use]
     pub(super) const fn provenance(self) -> &'static str {
         if self.declared.is_some() {
             "operator"
+        } else if self.pass.is_some() {
+            "one_shot_pass"
         } else {
             "compiled_default"
         }
@@ -4347,7 +4375,7 @@ fn serve_through_entry(
             "a pass with no client answers nothing",
         ));
     }
-    let context_window = prompt.len().saturating_add(predict).saturating_add(1);
+    let context_window = prompt.len().saturating_add(one_shot_output_tokens(predict));
     let ports = ports_bag.installed(text_prompt.is_some())?;
     // **A fresh entry a pass, over the composition's one runtime** (see [`PassRuntime`]).
     let entry = serving_entry(ports_bag, &executor, &versions, framing, max_output_tokens)?;
@@ -4432,9 +4460,8 @@ fn serve_pass(
         Some(text) => text.to_owned(),
         None => prompt_as_identifiers(prompt),
     };
-    // The run's own two numbers, as request overrides. `--predict` is `max-tokens` minus the token
-    // the prompt itself decides: `tenta run --predict 4` has printed one token from the prompt and
-    // four from the continuation since P01, and the flow counts all five.
+    // The run's own two numbers, as request overrides: `max-tokens` is the pass's own
+    // ([`one_shot_output_tokens`]), which the composition's ceiling admits ([`MaxOutputTokens::for_one_shot`]).
     let mut request = ServingRequest::generation(
         ports_bag.operator.presented(),
         LOCAL_MODEL,
@@ -4442,7 +4469,7 @@ fn serve_pass(
     )
     .overriding(
         ConfigKey::MaxTokens,
-        u64::try_from(predict.saturating_add(1)).unwrap_or(u64::MAX),
+        u64::try_from(one_shot_output_tokens(predict)).unwrap_or(u64::MAX),
     )
     .overriding(
         ConfigKey::ContextWindowTokens,

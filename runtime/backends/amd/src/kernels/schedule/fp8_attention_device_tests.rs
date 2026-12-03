@@ -2300,7 +2300,7 @@ fn fp8_attention_hides_the_streamed_rings_copy() {
             let started = std::time::Instant::now();
             let submitted = world
                 .runner
-                .enqueue_linked(&attention, 0, &[], None, true)
+                .enqueue_linked(&attention, 0, &[], &[], true)
                 .expect("attention");
             world.runner.wait_enqueued(submitted, wait).expect("done");
             seconds(started)
@@ -2326,7 +2326,7 @@ fn fp8_attention_hides_the_streamed_rings_copy() {
             .map(|_| {
                 let started = std::time::Instant::now();
                 let submitted = copier
-                    .enqueue_linked(&fetch, 0, &[], None, true)
+                    .enqueue_linked(&fetch, 0, &[], &[], true)
                     .expect("fetch");
                 copier.wait_enqueued(submitted, wait).expect("done");
                 seconds(started)
@@ -2336,11 +2336,11 @@ fn fp8_attention_hides_the_streamed_rings_copy() {
             .map(|_| {
                 let started = std::time::Instant::now();
                 let fetched = copier
-                    .enqueue_linked(&fetch, 0, &[], None, true)
+                    .enqueue_linked(&fetch, 0, &[], &[], true)
                     .expect("fetch");
                 let attended = world
                     .runner
-                    .enqueue_linked(&attention, 0, &[], None, true)
+                    .enqueue_linked(&attention, 0, &[], &[], true)
                     .expect("attention");
                 world.runner.wait_enqueued(attended, wait).expect("done");
                 copier.wait_enqueued(fetched, wait).expect("done");
@@ -2404,7 +2404,7 @@ fn fp8_attention_hides_an_sdma_fetch() {
             let started = std::time::Instant::now();
             let submitted = world
                 .runner
-                .enqueue_linked(&attention, 0, &[], None, true)
+                .enqueue_linked(&attention, 0, &[], &[], true)
                 .expect("attention");
             world.runner.wait_enqueued(submitted, wait).expect("done");
             seconds(started)
@@ -2436,7 +2436,7 @@ fn fp8_attention_hides_an_sdma_fetch() {
                 let at = sdma.submit(&packets).expect("fetch");
                 let attended = world
                     .runner
-                    .enqueue_linked(&attention, 0, &[], None, true)
+                    .enqueue_linked(&attention, 0, &[], &[], true)
                     .expect("attention");
                 world.runner.wait_enqueued(attended, wait).expect("done");
                 sdma.wait(at, wait).expect("done");

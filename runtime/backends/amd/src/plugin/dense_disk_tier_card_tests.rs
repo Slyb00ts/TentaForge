@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_disk_tier_card_tests.rs
-// Description: One request of the dense engine staged from the key/value disk tier, on card 0 (ADR-0069 amendment of 2026-11-25, step 3, slice (f); decision 8 of the amendment of 2026-11-23): Bielik 7B's long context passes the card and the host store and answers the rows of a pool that holds every block.
+// Description: One request of the dense engine staged from the key/value disk tier, on card 0 (ADR-0069 amendment of 2026-11-25, step 3, slice (f); decision 8 of the amendment of 2026-11-23): Bielik 7B's long context, and Gemma 4 E2B's over its own program's staged waves, passes the card and the host store and answers the rows of a pool that holds every block.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib plugin::dense_disk_tier_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -17,6 +17,12 @@
 //!
 //! **A staged seat verifies no run** on this engine either: the verify word answers its ordinary
 //! wait, names no shortage, and the seats step on.
+//!
+//! **Gemma 4 E2B runs the same script** over its program of the same engine (its budgets scaled
+//! to its blocks so the card and the store hold the same counts): its waves are published as
+//! staged passes by the one rule over the rows its dispatches read
+//! (`kernels::schedule::kv_stage::stage_marks`), the last two rows kept in their sets to the
+//! wave's end for the shared layers.
 //!
 //! The sink and the rise of idle seats under this engine are held by
 //! `dense_store_card_tests::a_dense_seat_reused_inside_a_sunk_block_answers_the_resident_rows`.
@@ -156,12 +162,51 @@ struct Run {
     shifted: u64,
 }
 
+/// **The model a run of the script loads**: Bielik 7B from its file, or Gemma 4 E2B.
+#[derive(Clone, Copy)]
+enum Staged<'a> {
+    Bielik(&'a std::path::Path),
+    Gemma4,
+}
+
+impl Staged<'_> {
+    /// **`bytes` of Bielik's card budget as this model's**: Gemma 4 E2B's block is 27/256 of Bielik 7B's, so the card
+    /// holds the same blocks.
+    const fn scaled(self, bytes: u64) -> u64 {
+        match self {
+            Self::Bielik(_) => bytes,
+            Self::Gemma4 => bytes / 256 * 27,
+        }
+    }
+
+    /// **`bytes` of Bielik's host store as this model's**: the store's slots are cut in the store's own chunks, so the
+    /// same slots take 9/64 of the bytes (`dense_store_card_tests`'s rule).
+    const fn stored(self, bytes: u64) -> u64 {
+        match self {
+            Self::Bielik(_) => bytes,
+            Self::Gemma4 => bytes / 64 * 9,
+        }
+    }
+
+    /// The model's name in a line.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Bielik(_) => "dense",
+            Self::Gemma4 => "gemma4",
+        }
+    }
+}
+
 /// **One run of the script** (the module's doc); `staged` cuts the store and the tier under the
 /// smaller `P`.
-fn script(staged: bool, file: &std::path::Path) -> Run {
+fn script(staged: bool, model: Staged<'_>) -> Run {
     let _lock = executor::plugin_lock();
     executor::reset();
-    super::resident::kv_host_store_for_tests::set(if staged { HOST_STORE_BYTES } else { 0 });
+    super::resident::kv_host_store_for_tests::set(if staged {
+        model.stored(HOST_STORE_BYTES)
+    } else {
+        0
+    });
     super::resident::kv_disk_store_for_tests::set(staged.then_some((DISK_STORE_BYTES, false)));
     let mut host = Host::open();
     host.plan = Some(vec![PrecisionRoleRepr::request(
@@ -172,22 +217,29 @@ fn script(staged: bool, file: &std::path::Path) -> Run {
     )]);
     host.pool = Some((
         WorkspacePolicyRepr::POOL_ONE_BUDGET,
-        if staged {
+        model.scaled(if staged {
             STAGED_BUDGET
         } else {
             RESIDENT_BUDGET
-        },
+        }),
     ));
     if staged {
         // the build directory: a real disk under the checkout, and the tier's file has no name
         host.disk_directory =
             Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
     }
-    let loaded = try_load_qwen_spanning(&mut host, file, 2, WINDOW, false, PASS);
+    let loaded = match model {
+        Staged::Bielik(file) => try_load_qwen_spanning(&mut host, file, 2, WINDOW, false, PASS)
+            .map(|(text, vocabulary, _)| (text, vocabulary)),
+        Staged::Gemma4 => {
+            super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, 2, WINDOW)
+        }
+    };
     super::resident::kv_host_store_for_tests::set(0);
     super::resident::kv_disk_store_for_tests::set(None);
-    let (text, vocabulary, _) =
+    let (text, vocabulary) =
         loaded.unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let name = model.name();
     let workspace = host.seat(&text, 0);
     for slot in 0..2 {
         assert_eq!(
@@ -253,7 +305,7 @@ fn script(staged: bool, file: &std::path::Path) -> Run {
             tier(1).2
         );
         eprintln!(
-            "dense staged seat: {} of its blocks on the tier after a prompt of {LONG} tokens",
+            "{name} staged seat: {} of its blocks on the tier after a prompt of {LONG} tokens",
             tier(0).2
         );
     }
@@ -340,7 +392,7 @@ fn script(staged: bool, file: &std::path::Path) -> Run {
     let (slots, free, held, shifted) = tier(0);
     if staged {
         eprintln!(
-            "dense staged seat: the tier's {slots} slots, {free} free, {held} the seat's at the \
+            "{name} staged seat: the tier's {slots} slots, {free} free, {held} the seat's at the \
              end, {shifted} blocks sunk; words asked again: {counted:?}"
         );
         assert!(
@@ -384,8 +436,29 @@ fn a_dense_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows(
         eprintln!("SKIPPED: {} is absent", file.display());
         return;
     }
-    let resident = script(false, &file);
-    let staged = script(true, &file);
+    compare(Staged::Bielik(&file));
+}
+
+/// **Gemma 4 E2B's request past the card and the store steps staged with the resident rows** (the coordinator's
+/// order of 2026-12-03, the staged pass of Gemma 4's program): the same script over the model's own program, its waves
+/// published as staged passes by the one rule over the rows they read.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock"]
+fn a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows() {
+    if !std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")).exists() {
+        eprintln!("SKIPPED: Gemma 4 E2B's file is absent");
+        return;
+    }
+    compare(Staged::Gemma4);
+}
+
+/// The script resident, then staged, every row equal bit for bit.
+fn compare(model: Staged<'_>) {
+    let name = model.name();
+    let resident = script(false, model);
+    let staged = script(true, model);
     assert_eq!(resident.rows.len(), staged.rows.len());
     for (index, (a, b)) in resident.rows.iter().zip(&staged.rows).enumerate() {
         assert!(
@@ -398,7 +471,7 @@ fn a_dense_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows(
         );
     }
     eprintln!(
-        "dense staged seat: {} rows equal; prompts {SHORT} + {LONG} tokens [diagnostic]: resident \
+        "{name} staged seat: {} rows equal; prompts {SHORT} + {LONG} tokens [diagnostic]: resident \
          prompts {:?} steps {:?}; staged prompts {:?} steps {:?} ({} blocks sunk, {:?})",
         resident.rows.len(),
         resident.prompts,

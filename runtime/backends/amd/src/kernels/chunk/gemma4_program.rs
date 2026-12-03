@@ -49,11 +49,6 @@ pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
 
-/// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
-/// disk tier): the program runs no staged pass yet, so the host offers it no store (`backend::gemma4_text_takes_stores`).
-pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat staged from the key/value disk tier is \
-     not run yet: the program reads no stage window";
-
 impl NativePrefillEngine {
     /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, never a stage of a span or a rank
     /// of a group; the engine's one pool cut over the model's `KvRows` (a key and a value arena a row, half precision,
@@ -273,6 +268,11 @@ impl NativePrefillEngine {
     /// engine's own roads ([`Self::ready_rows`], `row_for`: the write's word, the card's room, a staged seat's stage
     /// row) before the program reads the rows it names; the logits of each run that asks for them come back in order.
     ///
+    /// **A staged seat** (decision 8: the one request past the card and the host store) reads its blocks on the disk
+    /// tier through the stage window: its row names them as the window's slots (`staged_or`), and every wave of the
+    /// step is published as a staged pass (`kv_stage::StagedReads::run`), each row of the pool a load read into its set
+    /// before its first reader and handed on after its last, by the one rule of `kv_stage::stage_marks`.
+    ///
     /// # Errors
     ///
     /// An engine running another program or not yet resident, a seat named twice, the pool's refusal (an ordinary
@@ -310,18 +310,6 @@ impl NativePrefillEngine {
                 "a Gemma 4 run starting past what its seat holds",
             ));
         }
-        // **no staged pass, refused before anything moves**: a staged seat's row names its blocks on the disk tier
-        // as the stage window's slots (`staged_or`), which only `kv_stage::submit_staged_pass` fills, layer by
-        // layer, and this program's dispatches go through its own runner. A peek at the table, nothing taken: before
-        // the room road (which sinks a staged seat's own blocks for its room), any mapping and any rise
-        if let Some(staged) = self.pool.table.staged_region()
-            && runs.iter().any(|(seat, ..)| seat.index() == staged)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                crate::plugin::AmdPluginRefusal::StagedSeatRefused(GEMMA4_STAGED_PASS_REFUSED),
-            ));
-        }
         let ready: Vec<(Seat, usize, usize)> = runs
             .iter()
             .map(|&(seat, tokens, first, _)| (seat, first, first + tokens.len()))
@@ -339,6 +327,26 @@ impl NativePrefillEngine {
                 logits,
             });
         }
+        // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
+        let mut staged = match self
+            .kv_stage
+            .as_mut()
+            .and_then(crate::kernels::schedule::kv_stage::KvStage::take_pass)
+        {
+            Some(tier) => {
+                let reads = self.transfer.stage_reads(self.key_cache.len())?;
+                let stage = self
+                    .kv_stage
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("a staged pass with no stage"))?;
+                Some(crate::kernels::schedule::kv_stage::StagedReads {
+                    stage,
+                    reads,
+                    runs: tier,
+                })
+            }
+            None => None,
+        };
         let view = Gemma4PoolView {
             keys: self.key_cache.iter().map(CacheArena::va).collect(),
             values: self.value_cache.iter().map(CacheArena::va).collect(),
@@ -351,7 +359,7 @@ impl NativePrefillEngine {
             .engine
             .as_mut()
             .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
-        let rows = engine.step(&view, &stepped)?;
+        let rows = engine.step(&view, &stepped, staged.as_mut())?;
         // the pass ran: a rise of its seats is owed no more step
         let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
         self.pool.note_stepped(&seats);
@@ -479,6 +487,19 @@ impl NativePrefillEngine {
                 _ => spans.push((stream.region, index, 1)),
             }
         }
+        // **a staged seat verifies no run** (decision 8 of ADR-0069's amendment of 2026-11-23, every engine's rule):
+        // answered as the verify word's ordinary wait, which a host reads as a plain round, with nothing mapped or
+        // dispatched
+        if let Some(staged) = self.pool.table.staged_region()
+            && streams
+                .iter()
+                .any(|stream| stream.region as usize == staged)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                crate::kernels::schedule::staged_seat_verifies_no_run(staged),
+            ));
+        }
         for (region, start, _) in &spans {
             self.admit_unfrozen(*region as usize, streams[*start].position as usize)?;
         }
@@ -528,16 +549,18 @@ impl NativePrefillEngine {
 
 #[cfg(test)]
 mod tests {
-    /// **A Gemma 4 step refuses a staged seat by name before anything moves**: the peek reads the table's staged
-    /// region alone (nothing taken from the stage), before the room road, the rows' mapping and the program's step,
-    /// and the refusal crosses as the plugin's own (`device_refusal` hands an `AmdPluginRefusal` through, `INVALID`,
-    /// never a lost device). The seat stepping again once unstaged is the card test's
-    /// (`dense_store_card_tests::a_gemma4_staged_seat_is_refused_and_steps_once_unstaged`).
+    /// **A Gemma 4 step over the staged seat reads the tier through the stage window in that order**: the room road and
+    /// the rows (whose staged row is written through the window, `staged_or`) first, the pass's tier runs taken after
+    /// them, and the program's step handed the reads, its pool readers each naming the row it reads (a load of
+    /// `kv_stage::stage_marks`). The bits against a resident run are the card test's
+    /// (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`).
     ///
-    /// **Mutation caught:** the peek moved after `ready_rows` or `row_for`, a stage's pass taken to decide, or an
-    /// untyped error (a lost device).
+    /// **Mutation caught:** the tier's runs taken before the rows are mapped (a stale or missing staged row), the step
+    /// handed no reads, or any pool reader, not only the first of a kernel, that names no row (an ungated read of the
+    /// window): a dispatch handed the pool's address by a plain push, or the key/value write or the attention pushed
+    /// plainly anywhere.
     #[test]
-    fn a_gemma4_step_refuses_a_staged_seat_before_anything_moves() {
+    fn a_gemma4_step_over_the_staged_seat_reads_the_tier_after_its_rows_are_mapped() {
         let source = include_str!("gemma4_program.rs");
         let step = source
             .split_once("pub(crate) fn gemma4_step(")
@@ -546,29 +569,79 @@ mod tests {
             .split_once("\n    }\n")
             .expect("the step's end")
             .0;
-        let peek = step
-            .find("self.pool.table.staged_region()")
-            .expect("the step peeks at the staged region");
-        let refused = step
-            .find("AmdPluginRefusal::StagedSeatRefused(GEMMA4_STAGED_PASS_REFUSED)")
-            .expect("the typed refusal");
-        let ready = step
-            .find("self.ready_rows(&ready)?")
-            .expect("the room road");
-        let mapped = step.find("self.row_for(seat,").expect("the rows mapped");
-        let dispatched = step
-            .find("engine.step(&view, &stepped)")
-            .expect("the dispatch");
-        assert!(peek < refused && refused < ready && ready < mapped && mapped < dispatched);
-        assert!(!step.contains("take_pass") && !step.contains("self.kv_stage"));
-        let crossed = crate::plugin::error::device_refusal(&std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::plugin::AmdPluginRefusal::StagedSeatRefused(super::GEMMA4_STAGED_PASS_REFUSED),
-        ));
-        assert_eq!(
-            crossed,
-            crate::plugin::AmdPluginRefusal::StagedSeatRefused(super::GEMMA4_STAGED_PASS_REFUSED)
+        let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let ready = at("self.ready_rows(&ready)?");
+        let mapped = at("self.row_for(seat,");
+        let taken = at("KvStage::take_pass");
+        let dispatched = at("engine.step(&view, &stepped, staged.as_mut())");
+        assert!(ready < mapped && mapped < taken && taken < dispatched);
+        let program = include_str!("../gemma4.rs");
+        // (the program's own tests are no dispatch of a step)
+        let program = program
+            .split("\n#[cfg(test)]\nmod ")
+            .next()
+            .expect("the program");
+        let pushes = [
+            "self.runner.push_reading(",
+            "self.runner.push(",
+            "self.push(",
+        ];
+        let next_push = |from: usize| {
+            pushes
+                .iter()
+                .filter_map(|push| program[from..].find(push).map(|at| (from + at, *push)))
+                .min()
+                .expect("a push after the pool's address")
+        };
+        let call = |at: usize| program[at..].split(")?;").next().expect("the call");
+        // **every dispatch that is handed the pool's address names the row it reads**: each use of a
+        // name bound from `pool.place(...)` is followed by a reading push that names that place's row
+        let mut uses = 0;
+        for bound in program.match_indices("= pool.place(").map(|(at, _)| at) {
+            let name = program[..bound]
+                .trim_end()
+                .rsplit(' ')
+                .next()
+                .expect("the name");
+            let place = program[bound..]
+                .split_once("pool.place(")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .expect("the place")
+                .0;
+            let after = bound + program[bound..].find(';').expect("the binding's end");
+            for (at, _) in program[after..].match_indices(name) {
+                let (push_at, push) = next_push(after + at);
+                assert_eq!(
+                    push,
+                    "self.runner.push_reading(",
+                    "the use at byte {}",
+                    after + at
+                );
+                assert!(
+                    call(push_at).contains(&format!("{place}.row")),
+                    "the reading push at byte {push_at} names {place}.row"
+                );
+                uses += 1;
+            }
+        }
+        assert!(
+            uses >= 2,
+            "the key/value write and the attention read the pool"
         );
-        assert_eq!(crossed.status(), tenta_device::plugin::Status::INVALID);
+        // the pool-reading kernels are pushed by the reading push alone, every time
+        for kernel in ["Gemma4Kernel::KvWrite", "Gemma4Kernel::Attention"] {
+            let mut seen = 0;
+            for (at, _) in program.match_indices(&format!("{kernel},")) {
+                let before = program[..at].trim_end();
+                assert!(
+                    before.ends_with("self.runner.push_reading("),
+                    "{kernel} at byte {at} is pushed by the reading push"
+                );
+                seen += 1;
+            }
+            assert!(seen >= 1, "{kernel} is pushed");
+        }
+        // and the runner's plain push is reached only through the program's one wrapper
+        assert_eq!(program.matches("self.runner.push(").count(), 1);
     }
 }

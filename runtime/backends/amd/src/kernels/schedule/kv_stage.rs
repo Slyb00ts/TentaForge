@@ -26,6 +26,16 @@
 //! still reads is never written; the first two layers are read at once. Nothing waits on the
 //! host between segments but that thread.
 //!
+//! **One rule** ([`stage_marks`]): the dense and the mixed engine's pass is read for the layer
+//! each dispatch names by its arenas' addresses ([`stage_cuts`]); a program whose dispatches each
+//! say which load (which row of arenas) they read, Gemma 4's on its own runner, names it itself
+//! ([`StagedPublish`], [`StagedReads::run`]). Over either list: every load is read, the
+//! first readers of the loads come in the loads' order, and the last reader of load `a` comes
+//! before the first reader of load `a + 2` (the one that takes its set). The gate of load `a`
+//! stands before its first reader and its handoff after its last, so a load read again later
+//! (Gemma's shared layers read the last two rows to the end of the pass) keeps its set until
+//! then; a pass whose order breaks the rule is refused before anything is queued, never assumed.
+//!
 //! **Bits.** The kernels are the in-place road's over the same bytes at the same offsets of a
 //! row, so every row is the resident run's bit for bit.
 //!
@@ -166,18 +176,19 @@ pub(crate) fn staged_table(
     Ok((row, plan.stage_in))
 }
 
-/// **Where a staged pass is cut**: before the first dispatch that names each attention layer's
-/// arenas (`arenas[layer]` the address ranges of the layer's keys and values), one cut a layer in
-/// the layers' order. A plan that names a layer's arenas anywhere but between that layer's cut
-/// and the next one's is refused: outside it the window holds another layer's slice.
+/// **Where a staged pass is cut, by the one rule** ([`stage_marks`]): each dispatch's load is the
+/// attention layer whose key or value arena (`arenas[layer]`, the address ranges the card reads)
+/// one of its arguments lies in, and the marks of that list are the pass's: the pass is cut
+/// before each layer's first reader, and a layer's handoff follows the segment its last reader
+/// lies in ([`segment_handoffs`]).
 ///
 /// # Errors
-/// A plan that names two layers in one dispatch, a layer out of order, or not every layer.
+/// A dispatch that names two layers' arenas, or a list the rule refuses.
 pub(crate) fn stage_cuts(
     plan: &[Dispatch],
     arenas: &[[std::ops::Range<u64>; 2]],
-) -> io::Result<Vec<usize>> {
-    let mut cuts = Vec::with_capacity(arenas.len());
+) -> io::Result<StageMarks> {
+    let mut reads = Vec::with_capacity(plan.len());
     for (index, dispatch) in plan.iter().enumerate() {
         let mut named = arenas.iter().enumerate().filter(|(_, ranges)| {
             dispatch
@@ -185,32 +196,31 @@ pub(crate) fn stage_cuts(
                 .iter()
                 .any(|(_, value)| ranges.iter().any(|range| range.contains(value)))
         });
-        let Some((layer, _)) = named.next() else {
-            continue;
-        };
+        let load = named.next().map(|(layer, _)| layer);
         if named.next().is_some() {
             return Err(io::Error::other(format!(
                 "dispatch {index} of a staged pass names two layers' caches"
             )));
         }
-        if layer == cuts.len() {
-            cuts.push(index);
-        } else if layer + 1 != cuts.len() {
-            return Err(io::Error::other(format!(
-                "dispatch {index} of a staged pass names layer {layer}'s cache while layer {} \
-                 is read: the window holds one layer's slice a set",
-                cuts.len().saturating_sub(1)
-            )));
+        reads.push(load);
+    }
+    stage_marks(&reads, arenas.len())
+}
+
+/// **The loads each segment of a pass cut at `marks.first` hands off after its last dispatch**:
+/// segment `0` runs before load 0's first reader and segment `a + 1` from load `a`'s; a load hands
+/// its set on after the segment its last reader lies in, where a later load takes that set
+/// (`a + STAGE_SETS` below `loads`). A segment may hand off two loads (one read again past the next
+/// load's first reader).
+pub(crate) fn segment_handoffs(marks: &StageMarks) -> Vec<Vec<usize>> {
+    let loads = marks.first.len();
+    let mut handoffs = vec![Vec::new(); loads + 1];
+    for (load, &last) in marks.last.iter().enumerate() {
+        if load + STAGE_SETS < loads {
+            handoffs[marks.first.partition_point(|&first| first <= last)].push(load);
         }
     }
-    if cuts.len() != arenas.len() {
-        return Err(io::Error::other(format!(
-            "a staged pass names {} of its {} attention layers' caches",
-            cuts.len(),
-            arenas.len()
-        )));
-    }
-    Ok(cuts)
+    handoffs
 }
 
 /// **A staged pass's signals as the shared reading thread's order** ([`read_ahead`]): an
@@ -313,8 +323,9 @@ pub(crate) fn staged_arenas(
 }
 
 /// **Submits a staged pass** (the module's order), over either engine: cut before every
-/// attention layer's first dispatch, every segment shaped by `shape` and published at once on the
-/// linked road, the segment that reads layer `a` behind ready signal `a` and lowering consumed
+/// attention layer's first dispatch by the one rule ([`stage_cuts`]), every segment shaped by
+/// `shape` and published at once on the linked road, the segment that begins at layer `a`'s first
+/// reader behind ready signal `a`, and the segment that holds its last reader lowering consumed
 /// signal `a` where layer `a + 2` is read into its set, the tier read on a thread beside it, and
 /// the last segment waited for. A refusal before anything reached the card is named; a failure
 /// after opens every gate and is the failure of a pass handed to the queue.
@@ -341,10 +352,11 @@ pub(crate) fn submit_staged_pass(
             "a staged pass on a pool whose arenas are not the stage window's",
         ));
     }
-    let cuts = stage_cuts(plan, &arenas)?;
+    let marks = stage_cuts(plan, &arenas)?;
+    let handoffs = segment_handoffs(&marks);
     let mut segments: Vec<Vec<Dispatch>> = Vec::with_capacity(layers + 1);
     let mut rest = std::mem::take(plan);
-    for &cut in cuts.iter().rev() {
+    for &cut in marks.first.iter().rev() {
         segments.push(rest.split_off(cut));
     }
     segments.push(rest);
@@ -422,14 +434,15 @@ pub(crate) fn submit_staged_pass(
                 // segment `index` reads layer `index - 1`'s slice
                 let read = index.checked_sub(1);
                 let gate: Vec<u64> = read.map(|layer| ready_at[layer]).into_iter().collect();
-                let handoff = read
-                    .filter(|layer| layer + STAGE_SETS < layers)
-                    .map(|layer| consumed_at[layer]);
+                let handoff: Vec<u64> = handoffs[index]
+                    .iter()
+                    .map(|&layer| consumed_at[layer])
+                    .collect();
                 last = Some(runner.enqueue_linked(
                     segment,
                     block,
                     &gate,
-                    handoff,
+                    &handoff,
                     index + 1 == count,
                 )?);
                 block += segment.len();
@@ -471,6 +484,208 @@ pub(crate) fn submit_staged_pass(
             error.kind(),
             format!("a staged pass failed, the queue uncertain: {error}"),
         )),
+    }
+}
+
+/// **Where a staged pass that names its loads is gated and handed off** ([`stage_marks`]): load
+/// by load, the index of its first reader (its gate stands before it) and of its last (its
+/// handoff follows it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StageMarks {
+    pub(crate) first: Vec<usize>,
+    pub(crate) last: Vec<usize>,
+}
+
+/// **The one rule of a staged pass whose dispatches name their loads** (the module's doc):
+/// `reads[index]` the load dispatch `index` reads, if any, of `loads` loads. Every load is read,
+/// first read in the loads' order, and the last reader of load `a` comes before the first reader
+/// of load `a + STAGE_SETS`, which takes its set.
+///
+/// # Errors
+/// A load past `loads`, a load no dispatch reads (its handoff would never come and the reading
+/// thread would wait for ever), a load first read before the one before it, or a load read after
+/// the load that takes its set began.
+pub(crate) fn stage_marks(reads: &[Option<usize>], loads: usize) -> io::Result<StageMarks> {
+    let mut first = vec![None; loads];
+    let mut last = vec![0; loads];
+    for (index, load) in reads.iter().enumerate() {
+        let Some(load) = *load else {
+            continue;
+        };
+        if load >= loads {
+            return Err(io::Error::other(format!(
+                "dispatch {index} of a staged pass reads load {load} of {loads}"
+            )));
+        }
+        first[load].get_or_insert(index);
+        last[load] = index;
+    }
+    let first = first
+        .into_iter()
+        .enumerate()
+        .map(|(load, index)| {
+            index.ok_or_else(|| {
+                io::Error::other(format!(
+                    "a staged pass reads no row of load {load} of its {loads}: its set would never \
+                     be handed on"
+                ))
+            })
+        })
+        .collect::<io::Result<Vec<usize>>>()?;
+    for load in 1..loads {
+        if first[load] < first[load - 1] {
+            return Err(io::Error::other(format!(
+                "a staged pass reads load {load} before load {}: the loads are read in order",
+                load - 1
+            )));
+        }
+    }
+    for load in 0..loads.saturating_sub(STAGE_SETS) {
+        if last[load] > first[load + STAGE_SETS] {
+            return Err(io::Error::other(format!(
+                "dispatch {} of a staged pass reads load {load} after load {} took its set",
+                last[load],
+                load + STAGE_SETS
+            )));
+        }
+    }
+    Ok(StageMarks { first, last })
+}
+
+/// **A runner that publishes a staged pass whose dispatches name their loads** (Gemma 4's
+/// `WhisperRunner`): the load each queued dispatch reads, and the queued pass published as one
+/// chain with a barrier-AND on `ready_at[a]` before load `a`'s first reader and one that lowers
+/// `consumed_at[a]` after its last (where the reading thread waits for it), waited for.
+pub(crate) trait StagedPublish {
+    /// The load each queued dispatch reads, in the queue's order.
+    fn staged_loads(&self) -> Vec<Option<usize>>;
+
+    /// Publishes the queued dispatches gated and handed off by `marks` and waits for them, up to
+    /// `wait`; the queue is empty after it whatever it answers.
+    ///
+    /// # Errors
+    /// A packet the queue refuses, or a chain that faults or outlives `wait`.
+    fn publish_staged(
+        &mut self,
+        marks: &StageMarks,
+        ready_at: &[u64],
+        consumed_at: &[Option<u64>],
+        wait: Duration,
+    ) -> io::Result<()>;
+
+    /// Forgets every queued dispatch.
+    fn discard_staged(&mut self);
+}
+
+/// **What a staged pass that names its loads reads the tier with**: the pool's stage, the tier's
+/// reads and the runs of the staged seat's blocks on the tier.
+pub(crate) struct StagedReads<'a> {
+    pub(crate) stage: &'a mut KvStage,
+    pub(crate) reads: tenta_pool_runtime::stage_reads::StageReads,
+    pub(crate) runs: Vec<StagedRun>,
+}
+
+impl StagedReads<'_> {
+    /// **Runs the pass `publisher` holds queued as a staged pass** (the module's rule over its
+    /// loads, [`stage_marks`]): the signals armed, the tier read on a thread beside it (the
+    /// shared [`read_ahead`], load `a` into set `a % 2`), the pass published gated and handed off
+    /// and waited for. A pass the rule refuses is discarded before anything is queued; a failure
+    /// after opens every gate and is the failure of a pass handed to the queue.
+    ///
+    /// # Errors
+    /// The rule's refusal, the signals', the queue's or the tier's.
+    pub(crate) fn run<P: StagedPublish>(&mut self, publisher: &mut P) -> io::Result<()> {
+        let layers = self.stage.layers;
+        let marks = match stage_marks(&publisher.staged_loads(), layers) {
+            Ok(marks) => marks,
+            Err(error) => {
+                publisher.discard_staged();
+                return Err(error);
+            }
+        };
+        let stage = &mut *self.stage;
+        let armed = (|| {
+            (0..layers * 2).try_for_each(|signal| stage.signals.arm(signal))?;
+            let words = |from: usize| {
+                (from..from + layers)
+                    .map(|signal| stage.signals.word(signal))
+                    .collect::<io::Result<Vec<SignalWord>>>()
+            };
+            Ok::<_, io::Error>((words(0)?, words(layers)?))
+        })();
+        let (ready, consumed) = match armed {
+            Ok(words) => words,
+            Err(error) => {
+                publisher.discard_staged();
+                return Err(error);
+            }
+        };
+        let ready_at: Vec<u64> = (0..layers).map(|layer| stage.signals.va(layer)).collect();
+        // (a load whose set no later load takes hands nothing on)
+        let consumed_at: Vec<Option<u64>> = (0..layers)
+            .map(|layer| (layer + STAGE_SETS < layers).then(|| stage.signals.va(layers + layer)))
+            .collect();
+        let abandon = AtomicBool::new(false);
+        let wait = STAGED_PASS_WAIT + STAGED_LAYER_WAIT * layers as u32;
+        let began = Instant::now();
+        let (reads, runs) = (&self.reads, self.runs.as_slice());
+        let (ran, read) = std::thread::scope(|scope| {
+            let reading = std::thread::Builder::new()
+                .name("tenta-kv-stage".to_owned())
+                .spawn_scoped(scope, || {
+                    let arena =
+                        |index: usize| u32::try_from(index).map(ArenaId).map_err(io::Error::other);
+                    let signals = LayerSignals {
+                        ready: &ready,
+                        consumed: &consumed,
+                    };
+                    read_ahead(
+                        reads,
+                        |_| runs,
+                        layers,
+                        |layer| Ok([arena(layer)?, arena(layers + layer)?]),
+                        &signals,
+                        &abandon,
+                    )
+                });
+            let reading = match reading {
+                Ok(reading) => reading,
+                Err(error) => {
+                    publisher.discard_staged();
+                    return (Err(error), Ok((Duration::ZERO, Duration::ZERO)));
+                }
+            };
+            let ran = publisher.publish_staged(&marks, &ready_at, &consumed_at, wait);
+            if ran.is_err() {
+                // the thread ends at its next wait and opens every gate: what was queued retires
+                abandon.store(true, Ordering::Release);
+            }
+            let read = reading.join().unwrap_or_else(|_| {
+                for word in &ready {
+                    word.store(0);
+                }
+                Err(io::Error::other(
+                    "the staged pass's reading thread panicked",
+                ))
+            });
+            (ran, read)
+        });
+        match (ran, read) {
+            (Ok(()), Ok((read, gate))) => {
+                let line =
+                    self.stage
+                        .took
+                        .pass("tenta-backend-amd", runs, read, gate, began.elapsed());
+                if let Some(line) = line {
+                    eprintln!("{line}");
+                }
+                Ok(())
+            }
+            (Err(error), _) | (Ok(()), Err(error)) => Err(io::Error::new(
+                error.kind(),
+                format!("a staged pass failed, the queue uncertain: {error}"),
+            )),
+        }
     }
 }
 
@@ -521,7 +736,7 @@ impl ScheduleEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{stage_cuts, staged_table};
+    use super::{StageMarks, segment_handoffs, stage_cuts, stage_marks, staged_table};
     use crate::kernels::program::{Dispatch, Program};
     use tenta_cache::capacity::UNMAPPED;
     use tenta_pool_runtime::stream_plan::StagedRun;
@@ -586,13 +801,15 @@ mod tests {
     }
 
     /// **A staged pass is cut before each attention layer's first dispatch, the layers in
-    /// order**: a dispatch that names an address inside a layer's key or value arena begins that
-    /// layer's segment where it is the first to, and belongs to it until the next layer's; a
-    /// plan that names a layer again after the next one began, skips a layer, names two layers
-    /// in one dispatch or leaves a layer out is refused.
+    /// order**, by the one rule ([`super::stage_marks`]): a dispatch that names an address inside a
+    /// layer's key or value arena reads that layer; the pass is cut at each layer's first reader
+    /// and a layer's set is handed on after the segment its last reader lies in. A layer read
+    /// again inside the next layer's segment is admitted; one read after the layer that takes its
+    /// set began, a skipped layer, two layers in one dispatch, a layer left out or layers first
+    /// read out of order are refused.
     ///
     /// **Mutation.** Cut at a layer's every dispatch, match an arena's first address alone, or
-    /// allow a layer named again after the next began: each fails.
+    /// hand a layer off after its first reader's segment: each fails.
     #[test]
     fn a_staged_pass_is_cut_before_each_layers_first_dispatch_in_order() {
         let arenas = [
@@ -610,7 +827,20 @@ mod tests {
             dispatch(&[0x6000]),
             dispatch(&[0x7000]),
         ];
-        assert_eq!(stage_cuts(&plan, &arenas).expect("cut"), [1, 4, 6]);
+        let marks = stage_cuts(&plan, &arenas).expect("cut");
+        assert_eq!(marks.first, [1, 4, 6]);
+        // only layer 0 hands a set on (layer 2 takes it); its last reader lies in segment 1
+        assert_eq!(segment_handoffs(&marks), [vec![], vec![0], vec![], vec![]]);
+        // layer 0 read again inside layer 1's segment: admitted, its handoff follows that segment
+        let late = [
+            dispatch(&[0x1000]),
+            dispatch(&[0x3000]),
+            dispatch(&[0x1800]),
+            dispatch(&[0x5000]),
+        ];
+        let marks = stage_cuts(&late, &arenas).expect("cut");
+        assert_eq!(marks.first, [0, 1, 3]);
+        assert_eq!(segment_handoffs(&marks), [vec![], vec![], vec![0], vec![]]);
         let refused =
             |plan: &[Dispatch]| stage_cuts(plan, &arenas).expect_err("refused").to_string();
         let again = [
@@ -619,12 +849,78 @@ mod tests {
             dispatch(&[0x5000]),
             dispatch(&[0x1800]),
         ];
-        assert!(refused(&again).contains("names layer 0's cache while layer 2 is read"));
+        assert!(refused(&again).contains("reads load 0 after load 2 took its set"));
         let skipped = [dispatch(&[0x1000]), dispatch(&[0x5000])];
-        assert!(refused(&skipped).contains("names layer 2's cache while layer 0 is read"));
+        assert!(refused(&skipped).contains("reads no row of load 1"));
         let two = [dispatch(&[0x1000, 0x3000])];
         assert!(refused(&two).contains("names two layers' caches"));
         let short = [dispatch(&[0x1000]), dispatch(&[0x4000])];
-        assert!(refused(&short).contains("names 2 of its 3 attention layers' caches"));
+        assert!(refused(&short).contains("reads no row of load 2 of its 3"));
+        let disordered = [
+            dispatch(&[0x3000]),
+            dispatch(&[0x1000]),
+            dispatch(&[0x5000]),
+        ];
+        assert!(refused(&disordered).contains("reads load 1 before load 0"));
+    }
+
+    /// **Two loads handed off by one segment**: load 0 read again past load 1's first reader
+    /// and load 1 read last in the same segment both hand their sets on after it.
+    #[test]
+    fn a_segment_hands_off_every_load_whose_last_reader_lies_in_it() {
+        let marks = StageMarks {
+            first: vec![1, 3, 6, 8],
+            last: vec![4, 5, 7, 9],
+        };
+        assert_eq!(
+            segment_handoffs(&marks),
+            [vec![], vec![], vec![0, 1], vec![], vec![]]
+        );
+    }
+
+    /// **A staged pass that names its loads is gated before each load's first reader and handed
+    /// off after its last**: Gemma 4's order (rows read in ascending order, the last two read
+    /// again to the pass's end) is admitted, a load's first reader before the one before it, a
+    /// load read after the load two on began, a load nobody reads and a load past the count are
+    /// refused.
+    ///
+    /// **Mutation.** Mark a load's handoff at its first reader, allow a load read after the one
+    /// that takes its set, or admit a load nobody reads: each fails.
+    #[test]
+    fn a_staged_pass_naming_its_loads_is_gated_and_handed_off_by_one_rule() {
+        // loads 0..4: 0 and 1, then 2, then 3 read again among 2's readers' successors
+        let reads = [
+            None,
+            Some(0),
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(3),
+            Some(2),
+            Some(3),
+            Some(2),
+            None,
+        ];
+        assert_eq!(
+            stage_marks(&reads, 4).expect("admitted"),
+            StageMarks {
+                first: vec![1, 3, 5, 6],
+                last: vec![2, 3, 9, 8],
+            }
+        );
+        let refused = |reads: &[Option<usize>], loads: usize| {
+            stage_marks(reads, loads).expect_err("refused").to_string()
+        };
+        assert!(
+            refused(&[Some(1), Some(0)], 2).contains("reads load 1 before load 0"),
+            "first readers out of order"
+        );
+        assert!(
+            refused(&[Some(0), Some(1), Some(2), Some(0)], 3)
+                .contains("dispatch 3 of a staged pass reads load 0 after load 2 took its set")
+        );
+        assert!(refused(&[Some(0), Some(2)], 3).contains("reads no row of load 1 of its 3"));
+        assert!(refused(&[Some(0), Some(3)], 3).contains("reads load 3 of 3"));
     }
 }

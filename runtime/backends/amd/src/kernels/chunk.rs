@@ -5087,9 +5087,9 @@ impl NativePrefillEngine {
             let started = Instant::now();
             let gate = mode.import.map(|(_, signal)| signal);
             let handoff = mode.export.map(|(_, signal)| signal);
-            let submitted = self
-                .runner
-                .enqueue_linked(&plan, 0, gate.as_slice(), handoff, true)?;
+            let submitted =
+                self.runner
+                    .enqueue_linked(&plan, 0, gate.as_slice(), handoff.as_slice(), true)?;
             self.runner
                 .wait_enqueued(submitted, Duration::from_secs(120))?;
             return Ok(streamed + started.elapsed());

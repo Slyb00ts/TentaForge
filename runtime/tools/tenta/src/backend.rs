@@ -839,20 +839,22 @@ pub(crate) const fn rewinding_seats_take_stores(
 /// and 21; ADR-0016 amendment of 2026-12-02, the owner's order that kind 16 is a dense model like the others): its own
 /// row, read before [`rewinding_seats_take_stores`] for a Gemma 4 shape, because the engines that take them for the
 /// other dense models do not yet for it.
-/// - AMD: not yet. Its Gemma 4 program asks the dense engine's write word and room road before its first row
-///   (`NativePrefillEngine::gemma4_step` through `ready_rows`), and an idle seat spilled to the host store or sunk to
-///   the disk tier and reused below what it holds answers a resident pool's rows bit for bit (card checks of
-///   2026-12-03, `dense_store_card_tests::a_gemma4_seat_reused_inside_a_spilled_block_answers_the_resident_rows` and
-///   its sunk twin); a request served from the host store answers a resident start's texts. But a request past the
-///   card and the store is staged from the tier, and the program runs no staged pass (its dispatches go through its own
-///   runner, never `kv_stage::submit_staged_pass`), so it refuses a staged seat by name before anything moves; the
-///   row turns on once a served staged request answers the resident texts
-///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`).
+/// - AMD: yes (2026-12-03). Its Gemma 4 program asks the dense engine's write word and room road before its first
+///   row (`NativePrefillEngine::gemma4_step` through `ready_rows`); an idle seat spilled to the host store or sunk to
+///   the disk tier and reused below what it holds answers a resident pool's rows bit for bit
+///   (`dense_store_card_tests::a_gemma4_seat_reused_inside_a_spilled_block_answers_the_resident_rows` and its sunk
+///   twin); a request past the card and the store is staged from the tier, each wave of the program published as a
+///   staged pass by the one rule over the rows its dispatches read (`kv_stage::stage_marks`), every row a resident
+///   pool's (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`);
+///   and the served requests from the host store and staged from the tier answer a resident start's texts
+///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`). One card only: Gemma 4 forms no tensor group.
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
-/// - The Apple GPU and NVIDIA: no. Neither loads kind 16 yet (slices 6 and 7).
+/// - The Apple GPU and NVIDIA: no. The Apple GPU loads no kind 16 yet; NVIDIA's program of its dense engine
+///   (`4a41a2c80`) has not been checked over the stores.
 pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
     match backend {
-        Backend::Amd | Backend::Cpu => false,
+        Backend::Amd => true,
+        Backend::Cpu => false,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu => false,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
