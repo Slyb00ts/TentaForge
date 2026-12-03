@@ -4,7 +4,7 @@
 //              the device: the append writes the E4M3 codes and scales an independent host
 //              quantizer writes, and every attention kernel reads them as the tested f32
 //              attention reads the dequantized values.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu fp8_cache
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu fp8_cache -- --include-ignored
 // =============================================================================
 
 use super::*;
@@ -177,6 +177,7 @@ fn the_host_quantizer_is_e4m3() {
 /// **Mutation.** Round half up instead of to even, skip the clamp, write the scale of the wrong
 /// head or ignore the table: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_fp8_append_writes_the_codes_and_scales_of_the_host_quantizer() {
     let Opened {
         device, kernels, ..
@@ -268,6 +269,7 @@ fn the_fp8_append_writes_the_codes_and_scales_of_the_host_quantizer() {
 /// **Mutation.** Read a scale of the wrong position or head, or the codes of the wrong block:
 /// this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn fp8_attention_is_the_f32_attention_over_the_dequantized_values() {
     let Opened {
         device, kernels, ..
@@ -404,6 +406,7 @@ fn fp8_attention_is_the_f32_attention_over_the_dequantized_values() {
 ///
 /// **Mutation.** Reset the running sum at a part after the first: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_prompt_attended_in_parts_of_its_span_has_the_resident_bits_over_an_fp8_cache() {
     let Opened {
         device, kernels, ..
@@ -474,6 +477,7 @@ fn a_prompt_attended_in_parts_of_its_span_has_the_resident_bits_over_an_fp8_cach
 /// **Mutation.** Merge a chunk past a SIMD group's own last row, stage the values from the next chunk, or read a key row
 /// one position off: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_fp8_prompt_rows_read_one_staged_copy_bit_for_bit() {
     let Opened {
         device, kernels, ..
@@ -574,6 +578,7 @@ fn the_fp8_prompt_rows_read_one_staged_copy_bit_for_bit() {
 ///
 /// **Mutation.** Let a part write the records of a chunk outside it: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn decode_rows_attended_in_parts_of_their_span_have_the_resident_bits_over_an_fp8_cache() {
     let Opened {
         device, kernels, ..
@@ -638,6 +643,7 @@ fn decode_rows_attended_in_parts_of_their_span_have_the_resident_bits_over_an_fp
 /// cache's scale group, a head width that is not a multiple of eight, a block of positions that
 /// does not keep the scales four-byte aligned.
 #[test]
+#[ignore = "opens the Metal device"]
 fn an_fp8_cache_is_refused_a_head_it_has_no_scales_for() {
     let Opened {
         device, kernels, ..

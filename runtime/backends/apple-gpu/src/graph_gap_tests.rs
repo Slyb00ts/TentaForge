@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_gap_tests.rs
 // Description: The fixed-tree `g_gap` (GlobalAveragePool) on the Metal device: a plane's mean does not depend on how many planes run beside it or where it sits, it is no less accurate than the serial sum against a binary64 oracle, and NaN and infinities propagate as in the serial kernel.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_gap -- --nocapture
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_gap -- --include-ignored --nocapture
 // =============================================================================
 
 //! The serial kernel stays in `graph.metal` as `g_gap_serial` (the order the pins were taken with); the
@@ -51,6 +51,7 @@ fn tree(device: &MetalDevice, count: usize, size: usize, input: &[f32]) -> Vec<f
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_pool_equals_the_restated_reduction_definition_bit_for_bit() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -93,6 +94,7 @@ fn the_pool_equals_the_restated_reduction_definition_bit_for_bit() {
 /// The definition's worked example (from the 3090 session's text; the NVIDIA and AMD kernels do not implement it yet): N = 512, x[0] = 2^24, the rest 1.0: the partials
 /// are 2^24 and 255 twos, the sum 16,777,726, the mean 0x470000ff; the serial sum loses every +1.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_pool_gives_the_definitions_worked_example() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -110,6 +112,7 @@ fn the_pool_gives_the_definitions_worked_example() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_planes_mean_does_not_depend_on_the_planes_beside_it() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -145,6 +148,7 @@ fn a_planes_mean_does_not_depend_on_the_planes_beside_it() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tree_is_no_less_accurate_than_the_serial_sum() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -191,6 +195,7 @@ fn the_tree_is_no_less_accurate_than_the_serial_sum() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tree_carries_nan_and_infinities_like_the_serial_sum() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -237,6 +242,7 @@ fn the_tree_carries_nan_and_infinities_like_the_serial_sum() {
 /// (the sum starts at +0.0, so the mean is +0.0), all subnormal (no flush to zero) and mixed, at
 /// sizes either side of the 256 partials; an empty plane is 0/0, NaN, as the serial kernel's.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_pool_keeps_signed_zeros_subnormals_and_the_empty_plane() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -297,6 +303,7 @@ fn the_pool_keeps_signed_zeros_subnormals_and_the_empty_plane() {
 /// operands to zero in binary32 (the definition says "subnormals kept"), so for those the kernel may give
 /// the flushed answer instead; every other case must match bit for bit.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_pool_matches_the_shared_golden_of_the_definition() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {

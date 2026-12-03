@@ -3,7 +3,7 @@
 // Description: The matrix products over ADR-0016's interleaved resident layouts (destination codes
 //              6, 7, 8 and 121) on the M4, held bit for bit to the same products over the row-major
 //              source the one transcode re-lays.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu interleave
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu interleave -- --include-ignored
 // =============================================================================
 
 //! **Why bit for bit.** An interleaved Q4_K or Q6_K plane holds the source blocks unchanged at other
@@ -81,6 +81,7 @@ fn floats(buffer: &MetalBuffer) -> Vec<u32> {
 /// **Mutation.** Move a block in `block_offset` (add `b` once more to its row term), or drop the
 /// `- 128` of the Q8 step: the interleaved products differ and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn interleaved_products_equal_the_row_major_ones_bit_for_bit() {
     let Opened {
         device, kernels, ..
@@ -183,6 +184,7 @@ fn an_interleave_the_rows_do_not_fill_reads_whole_groups() {
 ///
 /// **Mutation.** Gather the interleaved table at its row-major offsets: the rows differ.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gather_over_an_interleaved_table_equals_the_row_major_one() {
     let Opened {
         device, kernels, ..
@@ -233,6 +235,7 @@ fn the_gather_over_an_interleaved_table_equals_the_row_major_one() {
 /// **Mutation.** Let the matrix product write at the stored group's row stride: the many-token
 /// output moves and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_product_of_part_of_a_group_equals_the_same_rows_of_the_whole_group() {
     let Opened {
         device, kernels, ..

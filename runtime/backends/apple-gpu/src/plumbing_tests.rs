@@ -3,7 +3,7 @@
 // Description: The engine plumbing of TF-P02-077's step B0 on the device: kernels bound to byte
 //              ranges inside one buffer, and a paged half-precision key and value cache — the
 //              append and the attention over it — held to the tested f32 kernels and the reference.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu plumbing
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu plumbing -- --include-ignored
 // =============================================================================
 
 use super::*;
@@ -70,6 +70,7 @@ pub(super) fn u32_bytes(values: &[u32]) -> Vec<u8> {
 /// **Mutation.** Bind every view at offset zero (the old `setBuffer` offset): the product reads
 /// the wrong weights and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_kernel_bound_to_a_view_sees_exactly_its_range() {
     let Opened {
         device, kernels, ..
@@ -178,6 +179,7 @@ pub(super) fn scrambled_table(numbers: &mut Numbers, entries: u32, blocks: u32) 
 /// **Mutation.** Ignore the table (write block `p / block_positions`), or truncate instead of
 /// rounding: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_paged_append_writes_nearest_halves_where_the_table_says() {
     let Opened {
         device, kernels, ..
@@ -249,6 +251,7 @@ fn the_paged_append_writes_nearest_halves_where_the_table_says() {
 /// **Mutation.** Read one position for all of a thread's eight elements where they cross rows, or ignore the table:
 /// this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_encoder_append_writes_each_row_where_its_position_says() {
     let Opened {
         device, kernels, ..
@@ -461,6 +464,7 @@ pub(super) fn decode_parts_match(
 ///
 /// **Mutation.** Let a part write the records of a chunk outside it, or skip the last part's chunks: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn decode_rows_attended_in_parts_of_their_span_have_the_resident_bits() {
     let Opened {
         device, kernels, ..
@@ -527,6 +531,7 @@ fn decode_rows_attended_in_parts_of_their_span_have_the_resident_bits() {
 /// **Mutation.** Reset the running maximum at a part after the first, or let a part before the last write the
 /// output: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_prompt_attended_in_parts_of_its_span_has_the_resident_bits() {
     let Opened {
         device, kernels, ..
@@ -596,6 +601,7 @@ fn a_prompt_attended_in_parts_of_its_span_has_the_resident_bits() {
 /// **Mutation.** Read the table for the wrong block (`position / block_positions + 1`), or the row
 /// within a block from the start: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn paged_half_attention_is_the_f32_attention_over_the_same_values() {
     let Opened {
         device, kernels, ..
@@ -741,6 +747,7 @@ fn paged_half_attention_is_the_f32_attention_over_the_same_values() {
 /// a verify row run) give every row the same bits; and they are within the matrix units' operand
 /// bound of the f32 reference over the rounded values.
 #[test]
+#[ignore = "opens the Metal device"]
 fn attention_rows_have_one_answer_whichever_pass_carries_them() {
     let Opened {
         device, kernels, ..
@@ -971,6 +978,7 @@ fn attention_rows_have_one_answer_whichever_pass_carries_them() {
 /// **Mutation.** Skip `admit_table` in either constructor: the out-of-range entry is dispatched
 /// and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_table_outside_its_cache_is_refused_before_dispatch() {
     let Opened {
         device, kernels, ..
@@ -1032,6 +1040,7 @@ fn interleaved(numbers: &mut Numbers, tokens: u32, heads: u32, width: u32) -> Ve
 /// **Mutation.** Read the input at the output's stride: the gate halves are normalized and this
 /// fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_strided_rms_norm_reads_every_stride_th_row() {
     let Opened {
         device, kernels, ..
@@ -1102,6 +1111,7 @@ fn a_strided_rms_norm_reads_every_stride_th_row() {
 /// **Mutation.** Ignore the group stride (rows read contiguously): the second token's heads are
 /// read from the first token's values and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_grouped_l2_norm_stays_inside_its_groups() {
     let Opened {
         device, kernels, ..
@@ -1170,6 +1180,7 @@ fn a_grouped_l2_norm_stays_inside_its_groups() {
 /// **Mutation.** Read the gate contiguously, or multiply by `exp(-g)` instead of the logistic:
 /// this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_sigmoid_gate_matches_the_reference() {
     let Opened {
         device, kernels, ..
@@ -1227,6 +1238,7 @@ fn the_sigmoid_gate_matches_the_reference() {
 /// **Mutation.** Drop the comparison in `encode`, or let an unreflected index pass: a wrong block
 /// is encoded and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_parameter_block_of_the_wrong_size_is_refused() {
     let Opened { device, .. } = &open!();
     let library = device
@@ -1319,6 +1331,7 @@ fn read_f32(buffer: &MetalBuffer) -> Vec<f32> {
 ///
 /// **Mutation.** Encode the third dispatch's inputs as `c, c`: `a` ends at 6 instead of 5.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_batch_runs_dependent_dispatches_in_order() {
     let Opened {
         device, kernels, ..
@@ -1348,6 +1361,7 @@ fn a_batch_runs_dependent_dispatches_in_order() {
 
 /// A batch dropped without `finish` still commits and waits, so its set is complete afterwards.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_dropped_batch_completes_before_its_set_is_returned() {
     let Opened {
         device, kernels, ..
@@ -1374,6 +1388,7 @@ fn a_dropped_batch_completes_before_its_set_is_returned() {
 ///
 /// **Mutation.** Drop the read check: `([0], [0])` hands out `&` and `&mut` of one buffer.
 #[test]
+#[ignore = "opens the Metal device"]
 fn slots_refuse_aliasing_and_strangers() {
     let Opened { device, .. } = &open!();
     let mut set = vec![
@@ -1777,6 +1792,7 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 /// combined rows are fingerprinted and compared with the fingerprints of 2026-11-11's kernels. A rewrite of the chunk
 /// functions that moves a bit on such a device fails here; another device prints its fingerprints and checks nothing.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_attention_keeps_its_bytes() {
     let Opened {
         device, kernels, ..

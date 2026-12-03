@@ -4,7 +4,7 @@
 //              with: the arena charged at begin and given back on abort, on a poisoning refusal
 //              and on a refused seal; profiles and arenas this backend cannot serve refused before
 //              anything is allocated; a device held open by a load.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu model_device
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu model_device -- --include-ignored
 // =============================================================================
 
 //! The manifests here are synthetic (one weights tensor, one constants tensor, under the dense
@@ -177,6 +177,7 @@ fn page() -> u64 {
 /// **Mutation.** Allocate the arena at the first write instead of at begin, or keep it after an
 /// abort: one of the two counter comparisons fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_arena_is_charged_at_begin_and_given_back_on_abort() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -212,6 +213,7 @@ fn the_arena_is_charged_at_begin_and_given_back_on_abort() {
 /// **Mutation.** Treat an aborted load with a held workspace as reclaimable, or let Begin allocate
 /// its arena before admitting a slot: the quota+1 refusal or the counter comparison fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn acknowledgement_quota_is_shared_and_a_device_close_retires_only_its_owners() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -337,6 +339,7 @@ fn acknowledgement_quota_is_shared_and_a_device_close_retires_only_its_owners() 
 /// recycle a live load's slot, or let a stale handle resolve to a recycled slot: the
 /// cycle count, the victim-order, the live-load or the occupant assertions fail.
 #[test]
+#[ignore = "opens the Metal device"]
 #[allow(clippy::too_many_lines)]
 fn terminal_slots_recycle_past_the_quota_on_one_open_device() {
     use crate::refusal::{AppleHandleKind, AppleRefusal};
@@ -502,6 +505,7 @@ fn terminal_slots_recycle_past_the_quota_on_one_open_device() {
 ///
 /// **Mutation.** Let `poison` keep the arena: the counter stays charged after the refusal.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_poisoning_refusal_gives_the_arena_back_at_once() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -556,6 +560,7 @@ fn a_poisoning_refusal_gives_the_arena_back_at_once() {
 ///
 /// **Mutation.** Let a poisoned acknowledgement hold its device: the close is refused `BUSY`.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_refused_seal_gives_the_arena_back() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -623,6 +628,7 @@ fn a_refused_seal_gives_the_arena_back() {
 /// `StillHeld`. Recycle a poisoned slot whose workspace is still held, or the live load's: the
 /// held-table refusal or the live-load assertions fail.
 #[test]
+#[ignore = "opens the Metal device"]
 #[allow(clippy::too_many_lines)]
 fn refused_seals_recycle_past_the_quota_on_one_open_device() {
     use crate::refusal::{AppleHandleKind, AppleRefusal};
@@ -790,6 +796,7 @@ fn refused_seals_recycle_past_the_quota_on_one_open_device() {
 /// **Mutation.** Let only an unreleased workspace hold the device, or let a released workspace
 /// make a Loading slot terminal: the close succeeds and the assertion fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_loading_load_holds_its_device_after_its_workspace_is_released() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -830,6 +837,7 @@ fn a_loading_load_holds_its_device_after_its_workspace_is_released() {
 /// **Mutation.** Let the capability question answer for a reference no registry holds: the
 /// refusal vanishes.
 #[test]
+#[ignore = "opens the Metal device"]
 fn what_cannot_be_served_is_refused_before_any_allocation() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -868,6 +876,7 @@ fn what_cannot_be_served_is_refused_before_any_allocation() {
 /// **Mutation.** Allocate the arena whole without `placement::admit_allocation`, or let a write
 /// place bytes with no tiers set: the counter moves or the write is answered.
 #[test]
+#[ignore = "opens the Metal device"]
 fn an_arena_past_memory_waits_for_its_disk_tier_with_nothing_allocated() {
     let _turn = turn();
     let counter = MetalDevice::open_default().expect("the M4");
@@ -927,6 +936,7 @@ fn an_arena_past_memory_waits_for_its_disk_tier_with_nothing_allocated() {
 /// **A load holds its device open**, at the plugin itself and not only at the host: `close_device`
 /// is refused `BUSY` until the load is aborted and its workspace owner is released.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_load_holds_its_device_open() {
     let _turn = turn();
     let (mut adapter, backend, device) = opened();
@@ -963,6 +973,7 @@ fn a_load_holds_its_device_open() {
 /// **Mutation.** Drop the envelope comparison from `release_workspace`, from `load_mut` or from
 /// `get_workspace_capacity`, or the tenant half of it, or the single-context rule at `open_device`.
 #[test]
+#[ignore = "opens the Metal device"]
 fn another_context_or_tenant_cannot_reach_a_load() {
     let _turn = turn();
     let (mut adapter, backend, device) = opened();
@@ -1178,6 +1189,7 @@ fn begin_is_admitted_after_file_cache_fills_the_free_list() {
 ///
 /// **Mutation.** Answer a miss (0) before the share's workspace is admitted: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn group_28_refuses_a_share_that_names_no_workspace_and_does_not_fence() {
     use tenta_device::plugin::repr::{ModelHandle, PrefixShareRepr, WorkspaceHandle};
     let _turn = turn();
@@ -1207,6 +1219,7 @@ fn group_28_refuses_a_share_that_names_no_workspace_and_does_not_fence() {
 /// **Group 30 names a workspace**: a share that names none is refused for both words, and neither
 /// fences the adapter (the conformance suite's check 36).
 #[test]
+#[ignore = "opens the Metal device"]
 fn group_30_refuses_a_share_that_names_no_workspace_and_does_not_fence() {
     use tenta_device::plugin::repr::{
         ModelHandle, PrefixShareRepr, PrefixTransferRepr, WorkspaceHandle,
@@ -1246,6 +1259,7 @@ fn group_30_refuses_a_share_that_names_no_workspace_and_does_not_fence() {
 /// **Group 29 names a workspace**: a seat context that names none is refused for both words, and
 /// neither fences the adapter (the conformance suite's check 35).
 #[test]
+#[ignore = "opens the Metal device"]
 fn group_29_refuses_a_seat_that_names_no_workspace_and_does_not_fence() {
     use tenta_device::plugin::repr::{ModelHandle, SeatContextRepr, WorkspaceHandle};
     let _turn = turn();
@@ -1273,6 +1287,7 @@ fn group_29_refuses_a_seat_that_names_no_workspace_and_does_not_fence() {
 /// **Mutation.** Answer `get_seat_supply` or `acquire_seat` before the workspace is admitted, or
 /// read the slot of a workspace word as a seat: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn group_38_refuses_a_seat_that_names_no_workspace_and_does_not_fence() {
     use tenta_device::plugin::repr::{ModelHandle, SeatContextRepr, WorkspaceHandle};
     let _turn = turn();

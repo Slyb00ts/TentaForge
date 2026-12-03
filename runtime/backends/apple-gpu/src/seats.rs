@@ -2600,6 +2600,7 @@ mod tests {
     ///
     /// **Mutation.** Swap two parts of the body, or skip a window's first piece: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_body_read_and_written_in_windows_is_the_whole_body() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -2703,6 +2704,7 @@ mod tests {
     /// **Mutation.** Take a page a buffer off the room before dividing: the whole-page geometry answers 63 at its
     /// own charge.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_room_of_exactly_a_counts_charge_holds_that_count() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -2761,6 +2763,7 @@ mod tests {
     /// **Mutation.** Ask the peak less the account's own promises (the subtraction this replaced): the last case
     /// asks a peak of nothing and passes.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_recuts_peak_stands_beside_the_others_not_its_own_promise() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use tenta_cache::device_ledger::{DeviceLedger, RoomRule};
@@ -2830,6 +2833,7 @@ mod tests {
     /// **Mutation.** Leave the cap off the account, size the first cut within `P`, or read the device's free room alone for
     /// a record: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_capped_account_hands_out_no_block_past_its_cap() {
         const MIB: u64 = 1 << 20;
         let _turn = device_turn();
@@ -2893,6 +2897,7 @@ mod tests {
     /// **Mutation.** Give each pool its own `OneBudget`, leave the block limit unrefit at `recover`, or accept another `P`:
     /// this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn two_pools_of_one_device_share_its_one_budget() {
         const MIB: u64 = 1 << 20;
         let _turn = device_turn();
@@ -2977,6 +2982,7 @@ mod tests {
     ///
     /// **Mutation.** Promise past the caches as cut, keep a refused promise, or grow to exactly the ask: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_promise_backs_its_blocks_before_another_pool_takes_them() {
         const MIB: u64 = 1 << 20;
         const FREE: u64 = 1 << 40;
@@ -3074,6 +3080,7 @@ mod tests {
     ///
     /// **Mutation.** Read a stale limit, or cut a pool alone on its device: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_pool_reads_its_reach_and_cuts_down_only_for_another() {
         const MIB: u64 = 1 << 20;
         let _turn = device_turn();
@@ -3127,6 +3134,7 @@ mod tests {
     ///
     /// **Mutation.** Give each opening a ledger of its own: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn every_opening_of_the_device_holds_one_budget() {
         let first = MetalDevice::open_default().expect("the M4");
         let second = MetalDevice::open_default().expect("the M4 again");
@@ -3152,6 +3160,7 @@ mod tests {
     /// **A pool's account of the device's ledger is its workspace's** (ADR-0069 step 2a): opened with the owner key its
     /// plan names, a pool of records alike; a plan that names no owner opens an account nobody names.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_pools_account_is_its_workspaces() {
         use tenta_cache::device_ledger::{DeviceLedger, OwnerKey};
         let _turn = device_turn();
@@ -3211,6 +3220,7 @@ mod tests {
     /// **Mutation.** Hand out the highest free id, let a retire pass while blocks are held, or keep
     /// the promise of a retired seat: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn seat_ids_are_taken_lowest_first_and_given_back() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -3268,6 +3278,7 @@ mod tests {
     /// **Mutation.** Send no row after a mapping, map a seat's blocks for the other, let a seat
     /// take what another was promised, or keep a released seat's blocks: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn two_seats_share_one_pool_and_give_it_back() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -3348,6 +3359,7 @@ mod tests {
     /// **Mutation.** Count a shared block per row, map the adopter's tail over the shared blocks,
     /// free a block while a handle holds it, or let a cut keep part of a frozen block: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_shared_prefix_is_held_once_and_freed_by_its_last_holder() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -3414,6 +3426,7 @@ mod tests {
     /// **Mutation.** Hand out a block past the buffers, back no whole extent for the pass, grow to exactly the ask, or
     /// leave the extents behind a commit: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn the_table_hands_out_only_what_the_buffers_hold_and_a_growth_goes_ahead() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -3466,6 +3479,7 @@ mod tests {
     ///
     /// **Mutation.** Let the cut through below the promises, or leave the table's limit behind a cut: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_pool_is_never_cut_below_its_promises() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");
@@ -3510,6 +3524,7 @@ mod tests {
     /// **Mutation.** Copy fewer bytes, copy into the wrong offset, or leave the new buffer
     /// uninitialised: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_regrown_buffer_keeps_its_bytes() {
         let _turn = device_turn();
         let device = MetalDevice::open_default().expect("the M4");

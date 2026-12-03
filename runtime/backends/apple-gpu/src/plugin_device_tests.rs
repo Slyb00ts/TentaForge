@@ -2,7 +2,7 @@
 // File: plugin_device_tests.rs
 // Description: The plugin on the Metal device, through the adapter contract the core uses:
 //              registration from the device's facts, memory, queues and events, placement.
-// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu plugin_device
+// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu plugin_device -- --include-ignored
 // =============================================================================
 
 use std::sync::{MutexGuard, PoisonError};
@@ -95,6 +95,7 @@ fn identity(intent: u64) -> BackendSubmitIdentity {
 /// the device by its `registryID`, `get_capabilities` answers the predicates and scopes the
 /// registry admitted, and a physical device that is not this one is refused.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_m4_registers_and_reports_its_own_declaration() {
     let _turn = turn();
     let facts = platform::default_device_facts().expect("the M4 is served");
@@ -145,6 +146,7 @@ fn the_m4_registers_and_reports_its_own_declaration() {
 /// buffer, buffer to host; every range outside a buffer, an empty buffer and one above the device
 /// maximum are refused; a freed handle is gone; a buffer still held keeps its device open.
 #[test]
+#[ignore = "opens the Metal device"]
 fn memory_carries_bytes_and_refuses_what_it_cannot() {
     let _turn = turn();
     let facts = platform::default_device_facts().expect("the M4");
@@ -227,6 +229,7 @@ fn memory_carries_bytes_and_refuses_what_it_cannot() {
 ///
 /// **Mutation.** Answer the registry ID of another device, or zero: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_opened_identity_is_the_registry_id_of_the_device_that_was_opened() {
     let _turn = turn();
     let facts = platform::default_device_facts().expect("the M4");
@@ -267,6 +270,7 @@ fn the_opened_identity_is_the_registry_id_of_the_device_that_was_opened() {
 /// OS figure gates only the first resident-control preparation, which counts reclaimable pages
 /// since the ADR-0039 amendment of 2026-10-09.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_placement_report_counts_what_the_device_holds() {
     let _turn = turn();
     let facts = platform::default_device_facts().expect("the M4");
@@ -335,6 +339,7 @@ extern "C" fn completion(_identity: *const BackendSubmitIdentity, _context: u32)
 /// repeat of the identity gives the same event and no second callback, another tenant is
 /// `DENIED`, and `cancel_event` is refused because nothing is ever in flight.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_submission_runs_on_the_device_and_is_answered_once() {
     let _turn = turn();
     DELIVERED.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -437,6 +442,7 @@ extern "C" fn subscriber(_kind: u32, _context: u64) -> Status {
 /// **Mutation.** Drop `admit_call` from any new-work function (`alloc` among them), or report a
 /// draining backend healthy: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn every_offered_new_work_function_is_refused_while_draining() {
     use tenta_device::plugin::groups::{DrainingAdmission, GroupFunction, PLUGIN_FUNCTION_GROUPS};
     use tenta_device::plugin::lifecycle::LifecyclePhase;
@@ -1390,6 +1396,7 @@ fn every_offered_new_work_function_is_refused_while_draining() {
 /// **Mutation.** Release a submission's leases before its request is retired, let a quiesce pass
 /// with a held request, or take a phase out of order: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_lifecycle_goes_in_order_and_a_quiesce_waits_for_held_work() {
     use tenta_device::plugin::lifecycle::LifecyclePhase;
     let _turn = turn();
@@ -1452,6 +1459,7 @@ fn the_lifecycle_goes_in_order_and_a_quiesce_waits_for_held_work() {
 /// **Mutation.** Drop `admit_identity` from `submit`, or the zero-envelope check from
 /// `open_device`: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_plugin_checks_identities_itself() {
     let _turn = turn();
     let (backend, device) = raw_opened();
@@ -1505,6 +1513,7 @@ fn the_plugin_checks_identities_itself() {
 /// **Mutation.** Let `destroy` ignore a lent list, count a give-back below zero, or rebuild the
 /// list on `create`: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn device_lists_are_lent_once_and_given_back_once() {
     let _turn = turn();
     let core = plugin::core_table();
@@ -1541,6 +1550,7 @@ fn device_lists_are_lent_once_and_given_back_once() {
 /// that amendment this test was refused `BUSY` whenever file cache held the free list at the
 /// target; the headroom contract itself is unchanged.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_headroom_is_the_kernels_free_target_in_bytes() {
     let _turn = turn();
     let mut adapter = hosting::in_process_adapter(1).expect("adapter");
@@ -1568,6 +1578,7 @@ fn the_headroom_is_the_kernels_free_target_in_bytes() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn retiring_one_backend_preserves_the_other_devices_bytes() {
     let _turn = turn();
     let physical = hosting::default_physical_device().expect("the M4");
@@ -1693,6 +1704,7 @@ fn the_control_room_counters_are_the_ones_vm_stat_reports() {
 /// **The refusal-reason group answers for the opened device** (ABI 42, group 39): a device that has refused nothing answers an admitted
 /// record with code `NONE` and no text.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_opened_device_answers_a_refusal_reason_of_none() {
     let _turn = turn();
     let mut adapter = hosting::in_process_adapter(1).expect("adapter");

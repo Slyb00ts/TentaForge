@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_chain_tests.rs
 // Description: The elementwise chains of the Metal graph engine bit for bit: a chain in the epilogue of every register tile, of the matrix-unit pointwise convolution and of the row product g_matmul_row (against the plain product then the chain kernel) against the plain kernel's output run through the chain's operations on the host, with per-channel (the shortcut), periodic, scalar, same-element and row sides (CHANNEL indexing off the shortcut), and the elementwise chain kernel (held-back values, HardSigmoid, Clip, per-channel, periodic and scalar sides) against the same host operations; each alone and as one element of a batch of three.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_chain -- --nocapture --test-threads=1
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_chain -- --include-ignored --nocapture --test-threads=1
 // =============================================================================
 
 //! The chain words are the kernels' contract (`graph.metal`, `chain_values`): a head word (the
@@ -294,6 +294,7 @@ const CONVOLUTIONS: [[u32; 10]; 6] = [
 ];
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_and_in_a_batch() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -512,6 +513,7 @@ fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_
 const ROW_PRODUCTS: [[usize; 2]; 4] = [[63, 672], [1, 672], [8, 300], [13, 300]];
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_row_product_epilogue_gives_the_plain_kernel_then_the_chain_kernel_bits_alone_and_in_a_batch() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -650,6 +652,7 @@ fn a_row_product_epilogue_gives_the_plain_kernel_then_the_chain_kernel_bits_alon
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_alone_and_in_a_batch()
 {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);

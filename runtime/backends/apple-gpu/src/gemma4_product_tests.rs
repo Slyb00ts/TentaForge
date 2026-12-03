@@ -4,7 +4,7 @@
 //              slice 7): the file's Q4_0 matrices and its F16 per-layer projection through the matrix-unit prompt
 //              product and the decode tile, held to the file's meaning, to one order for every pass and to bits a
 //              row that no other row moves.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_product
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_product -- --include-ignored
 // =============================================================================
 
 //! **What is compared.** A Q4_0 plane is laid as the file stores it (row-major, an 18-byte block of an fp16 scale `d`
@@ -122,6 +122,7 @@ fn product(
 /// **Mutation.** Take a Q4_0 element's nibble from the wrong half (`e0 >= 16` to `e0 > 16`), read `d` past the codes,
 /// subtract 7, or multiply in `float` and round after: a weight differs and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_planes_are_read_as_the_file_means() {
     let Opened {
         device, kernels, ..
@@ -163,6 +164,7 @@ fn the_gemma4_planes_are_read_as_the_file_means() {
 /// **Mutation.** Drop a Q4_0 block's scale, read the F16 plane at a step's wrong place, or let the decode tile sum its
 /// K groups in another order than the prompt product: the sum or the bits differ and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_products_hold_every_e2b_shape() {
     let Opened {
         device, kernels, ..

@@ -1329,6 +1329,7 @@ fn two_loads_of_one_graph_share_one_weights_span() {
 /// amendment of 2026-12-01): a document whose arena holds a 4 GiB `Expand` between two small ports asks for about
 /// 256 GiB over its 64 seats, past any Apple GPU's whole working set; that is no wait's `BUSY`.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_graph_load_past_the_whole_device_is_refused_for_good() {
     use crate::graph_ops_tests::{int64s, model, node, value_info};
     let document = model(

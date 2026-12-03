@@ -5,7 +5,7 @@
 //              rows, the sliding layers bounded to their window, held to an f64 reference, the prompt's bits equal to
 //              each row's alone and in a run of decode rows, a NaN or an infinity answering a NaN head, and the
 //              key/value write at the layer's place.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_attention
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_attention -- --include-ignored
 // =============================================================================
 
 //! **What is held, as AMD's slice 5 holds its attention.** The pool is one arena a `KvRows` row (keys and values), 16
@@ -373,6 +373,7 @@ const RUNS: [(usize, usize, usize); 4] =
 /// **Mutation.** A window one position longer (`visible − window` read as `visible − window − 1`) moves the rows past
 /// the window's first edge; a layer read at offset 0 whatever its place answers another layer's keys.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
@@ -427,6 +428,7 @@ type Poisoned = dyn Fn(usize, usize) -> bool;
 ///
 /// **Mutation.** The `−∞` score left to weigh zero (`InfiniteIsNan` off) answers the first run's numbers.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
@@ -507,6 +509,7 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
 /// **Mutation.** The prompt walk started at chunk 0, a decode row's partials written below its window and merged by
 /// the combine, or a later row of a walk merging the chunk below its window, answer NaN on one road.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_sliding_row_reads_its_window_alone() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
@@ -580,6 +583,7 @@ fn a_sliding_row_reads_its_window_alone() {
 ///
 /// **Mutation.** A key or value read past the seat's last position unclamped answers NaN.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_recycled_blocks_rows_past_a_seats_last_token_change_none_of_its_bits() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
@@ -632,6 +636,7 @@ fn a_recycled_blocks_rows_past_a_seats_last_token_change_none_of_its_bits() {
 ///
 /// **Mutation.** The row's offset left out writes the layer's values over its neighbour's.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_kv_write_stores_half_rows_at_their_place() {
     let opened = &open!();
     let Opened {

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: dspine_device_tests.rs
 // Description: The DSpine drafter's Metal kernels (TF-P02-104, Apple port slice A3) on small synthetic inputs against the f64 definitions of tenta-reference::dspine: the bridge's row scale (read and code), message and finish, the ring append, and the causal windowed block attention, its mask exact to the position, and a seat's rows the same bits alone, beside other seats and in a ring slid to another base.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu dspine_device -- --test-threads=1
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu dspine_device -- --include-ignored --test-threads=1
 // =============================================================================
 
 //! **Bounds.** Each kernel computes in `f32` what the reference computes in `f64`; a bound is the
@@ -95,6 +95,7 @@ fn halved(value: f32) -> f32 {
 /// **Mutation.** Divide the sum by the width in the code, drop the `FLT_MIN` floor's `max`, or copy
 /// the anchor into another row: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_row_scale_is_the_bridges_read_and_code() {
     let opened = open!();
     let (device, kernels) = (&opened.device, &opened.kernels);
@@ -199,6 +200,7 @@ fn the_row_scale_is_the_bridges_read_and_code() {
 /// **Mutation.** Take the sender or the value from the same row instead of the one before it, or
 /// let a block's first row read the row before it (the last row of the previous block): this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_message_and_the_finish_are_the_bridges() {
     let opened = open!();
     let (device, kernels) = (&opened.device, &opened.kernels);
@@ -297,6 +299,7 @@ fn the_message_and_the_finish_are_the_bridges() {
 
 /// **The append writes each row's halves where its target names, and nothing for a skipped row.**
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_append_writes_the_named_rows_as_halves() {
     let opened = open!();
     let (device, kernels) = (&opened.device, &opened.kernels);
@@ -619,6 +622,7 @@ fn the_block_attention_timing() {
 /// **Mutation.** Drop the window's lower bound, or make the causal bound inclusive of the next
 /// row, or cut the splits from the ring's base instead of position 0: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_block_attention_is_the_references_and_a_seats_rows_are_its_own() {
     let opened = open!();
     let mut numbers = Numbers(0x5eed_0004);
@@ -719,6 +723,7 @@ fn the_block_attention_is_the_references_and_a_seats_rows_are_its_own() {
 /// **Mutation.** Merge by the higher index among equal keys, let a NaN in, or let a thread skip an
 /// element its stride names: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_candidates_are_each_rows_sixteen_best() {
     use crate::kernels::{DSPINE_TOP, DSPINE_TOP_SLICES};
     let opened = open!();

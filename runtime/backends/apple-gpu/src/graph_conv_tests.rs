@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_conv_tests.rs
 // Description: The register-tiled convolution kernels of the Metal graph engine against the one-thread-per-output reference kernel (`g_conv_ref`), bit for bit, on every convolution geometry the YOLOX-tiny, YuNet and PP-OCRv5 detection and recognition graphs dispatch, and on odd sizes that do not divide the tile.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_conv -- --nocapture
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_conv -- --include-ignored --nocapture
 // =============================================================================
 
 //! A shape is the 18 parameter words of a Conv dispatch (`graph.metal`, words 8 to 25): bias flag,
@@ -65,6 +65,7 @@ fn first_difference(a: &[u32], b: &[u32]) -> Option<(usize, u32, u32)> {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -373,6 +374,7 @@ fn conv_bits(
 /// `g_conv_mu_s2`, with a bias, run as a batch of three rows and each row alone, a cell's sum whole
 /// and split over its threadgroup (`conv_cells_are_split` picks one of the two by the shape).
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {

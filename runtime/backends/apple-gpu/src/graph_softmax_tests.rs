@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_softmax_tests.rs
 // Description: The SIMD-group-a-row `g_softmax` against the thread-a-row `g_softmax_serial` on the Metal device: every output float equal by its bits.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_softmax -- --nocapture
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_softmax -- --include-ignored --nocapture
 // =============================================================================
 
 //! The serial kernel is the reference arithmetic (the maximum with `>`, `precise::exp(x - max)`
@@ -113,6 +113,7 @@ fn same(device: &MetalDevice, label: &str, rows: usize, extent: usize, input: &[
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_row_softmax_equals_the_serial_kernel_bit_for_bit() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -158,6 +159,7 @@ fn the_row_softmax_equals_the_serial_kernel_bit_for_bit() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_row_softmax_keeps_the_serial_kernels_infinities_and_nans() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {

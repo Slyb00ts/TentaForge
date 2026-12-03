@@ -2,7 +2,7 @@
 // File: apple_gpu_hosting.rs
 // Description: The Apple GPU plugin answers the same in this process and from a worker process
 //              over the bridge: the hosting mode is policy, not a change of contract.
-// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu --test apple_gpu_hosting
+// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu --test apple_gpu_hosting -- --include-ignored
 // =============================================================================
 
 //! The worker is a real operating-system process: this test binary, re-executed with an
@@ -487,6 +487,7 @@ fn answers<A: BackendAdapter + TrustedModelTransport>(adapter: &mut A) -> Answer
 /// **Mutation.** Answer anything differently on one side of the bridge — a declaration, a report
 /// that ignores what is held, a byte of the round trip, a refusal's code: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_plugin_answers_the_same_in_both_hosting_modes() {
     let _lock = executor::plugin_lock();
     executor::reset();

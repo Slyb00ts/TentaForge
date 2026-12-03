@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_pad_tests.rs
 // Description: A Pad before a Conv read as the Conv's padding on the Metal graph engine (ADR-0045 amendment of 2026-11-30, a Pad is its Conv's padding): which Pads of a written graph the load folds, the rule that keeps a folded Conv off the matrix units, and on the device the folded list against the list with every Pad a dispatch, byte for byte, infinite weights in the padding among them.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_pad -- --nocapture --test-threads=1
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_pad -- --include-ignored --nocapture --test-threads=1
 // =============================================================================
 
 use crate::graph_device_tests::{floats, signed, with_session};

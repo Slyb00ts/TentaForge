@@ -2,7 +2,7 @@
 // File: test_support.rs
 // Description: What the device tests share: the product of a weight matrix and f32 rows through
 //              the matrix-unit kernels the engines run (there is no other product kernel).
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu -- --include-ignored
 // =============================================================================
 
 use crate::device::{KernelInput, KernelOutput, MetalDevice};

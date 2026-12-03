@@ -38220,6 +38220,7 @@ fn one_budget_applies(",
 
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    #[ignore = "opens the Metal device"]
     fn the_apple_gpu_device_answers_a_consistent_probe_line_through_the_plugin_abi() {
         let mut opening = plugin_session::OriginalPluginHostOpening::prepare();
         let host = plugin_session::PluginHost::opened_on(&mut opening, backend::Backend::AppleGpu)

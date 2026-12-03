@@ -487,35 +487,52 @@ pub fn declared_predicates(facts: Option<&DeviceFacts>) -> PredicateSet {
     target_arch = "aarch64"
 ))]
 mod footprint_tests {
-    /// **The process's footprint is the kernel's figure for this process**: a 64 MiB heap allocation touched page by
-    /// page raises it by that, within 8 MiB (other threads of the test binary allocate meanwhile), and it is at
-    /// least what was just touched.
+    /// **The process's footprint is the kernel's figure for this process**: 64 MiB of fresh anonymous pages written word
+    /// by word with values that do not compress raise it by that, within 8 MiB (other threads of the test binary allocate
+    /// meanwhile).
     ///
-    /// **Mutation.** Read another word of `task_vm_info` (the resident size, the virtual size): the rise is not the
-    /// allocation's and this fails.
+    /// **Mutation.** Read the virtual size of `task_vm_info`: the mapping is counted before the first reading and the
+    /// rise is not the pages' write, so this fails. The resident size and the internal size rise by the same pages
+    /// here, so this test does not tell them from the footprint.
     #[test]
     fn the_footprint_rises_by_what_the_process_touches() {
         const TOUCHED: usize = 64 << 20;
-        // other tests of this binary allocate and free meanwhile: one quiet attempt of five is the proof
-        let rises: Vec<u64> = (0..5)
-            .map(|_| {
+        // other tests of this binary allocate and free meanwhile (its host tests all run in a few hundredths of a
+        // second): one quiet attempt is the proof, the attempts 10 ms apart for up to a second
+        let mut rises = Vec::new();
+        for _ in 0..100 {
+            let rise = {
+                // pages of the test's own, mapped fresh: the heap may hand back pages another test dirtied and freed,
+                // which the footprint already counts
+                let mut pages = crate::ffi::AnonymousPages::map(TOUCHED / 8)
+                    .expect("the system maps the pages");
                 let before =
                     super::process_footprint_bytes().expect("the kernel answers the footprint");
-                let mut held = vec![0_u8; TOUCHED];
-                for page in held.chunks_mut(4096) {
-                    page[0] = 1;
+                // every word written with a different value: a page of one value compresses to nearly nothing under
+                // the system's memory pressure, and the footprint counts a compressed page at its compressed size
+                let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+                for word in pages.words_mut() {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *word = state;
                 }
                 let after =
                     super::process_footprint_bytes().expect("the kernel answers the footprint");
-                std::hint::black_box(&held);
+                drop(pages);
                 after.saturating_sub(before)
-            })
-            .collect();
+            };
+            rises.push(rise);
+            if rise.abs_diff(TOUCHED as u64) < 8 << 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             rises
-                .iter()
-                .any(|rise| rise.abs_diff(TOUCHED as u64) < 8 << 20),
-            "the footprint rose by {rises:?} B across {TOUCHED} B touched, five times"
+                .last()
+                .is_some_and(|rise| rise.abs_diff(TOUCHED as u64) < 8 << 20),
+            "the footprint rose by {rises:?} B across {TOUCHED} B touched"
         );
     }
 

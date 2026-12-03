@@ -1145,6 +1145,7 @@ mod tests {
     ///
     /// **Mutation.** Re-cut without the moves, or answer the extents asked rather than the ones cut: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_cut_with_moves_is_one_recut_and_each_moved_block_keeps_its_bytes() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1180,6 +1181,7 @@ mod tests {
     ///
     /// **Mutation.** Answer a room refusal `Torn`, or give back extents the re-cut did not: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_cut_short_of_room_moves_in_place_and_any_other_refusal_tears_only_with_moves() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1288,6 +1290,7 @@ mod tests {
     /// **Mutation.** Relocate by the default rule (the prefix keeps its blocks and nothing is cut), drop the answered
     /// moves, or leave a failure after the cut untorn: this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_trim_renumbers_every_held_block_below_its_target_and_cuts_once() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1379,6 +1382,7 @@ mod tests {
     /// **Mutation.** Back the pass with no regard for the records, or let a short backing fall through to a plain one:
     /// this fails.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_passs_growth_leaves_the_promised_seats_records_their_room() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1426,6 +1430,7 @@ mod tests {
     /// **The geometry and the caps are this device's**: two arenas a cached layer, an extent of one block, no host
     /// store, no copy queue, one memory, a credit at the unmap.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn the_view_states_the_devices_geometry_and_caps() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1462,6 +1467,7 @@ mod tests {
     /// nothing; an unmap re-cuts down and answers whether it gave anything back; a place resolves only inside what
     /// is cut, and its address expires with the buffer.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_range_is_one_recut_and_what_lives_is_kept() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1545,6 +1551,7 @@ mod tests {
     /// **A range the budget cannot back is refused whole, naming what it was short of**: nothing is cut, no buffer
     /// changes, and the outcome is the manager's `NeedsRoom` for arena zero with the budget's shortfall.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_range_the_budget_cannot_back_is_refused_whole() {
         const MIB: u64 = 1 << 20;
         let _turn = turn();
@@ -1591,6 +1598,7 @@ mod tests {
     /// **An extent that holds a live block is not given back**, with or without a budget, and a pool is never cut
     /// to nothing.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn an_extent_with_a_live_block_is_not_given_back() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");
@@ -1617,6 +1625,7 @@ mod tests {
     /// **A copy is a memory copy between places of the arenas, and a row is written into the block table**; a place
     /// outside what is cut, or a table this device has not, is refused.
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_copy_moves_bytes_between_places_and_a_row_reaches_the_table() {
         let _turn = turn();
         let device = MetalDevice::open_default().expect("the device");

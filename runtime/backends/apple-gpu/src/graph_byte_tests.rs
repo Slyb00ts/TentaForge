@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_byte_tests.rs
 // Description: The byte input of the Metal graph engine bit for bit (ADR-0045 amendment of 2026-11-30): `g_byte_table` (an image's bytes through the host's table of 256 values a channel) against the host's lookup, Cast from a byte against the byte's value, and through the plugin words a graph fed bytes against the same graph fed the host's normalised tensor.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_byte -- --nocapture --test-threads=1
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_byte -- --include-ignored --nocapture --test-threads=1
 // =============================================================================
 
 use crate::device::MetalDevice;
@@ -35,6 +35,7 @@ fn the_byte_kernel_runs_the_elements_a_thread_the_host_counts() {
 /// **Mutations.** The channel left at the thread's first element's; the channel not wrapped at a batch
 /// element; the table indexed by the byte alone: each differs from the host's lookup.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_byte_input_is_the_hosts_table_value_for_every_byte_of_every_channel() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {
@@ -120,6 +121,7 @@ fn a_byte_input_is_the_hosts_table_value_for_every_byte_of_every_channel() {
 /// **Mutation.** The cast answering 1.0 for any byte that is not zero (what it did while a device's
 /// bytes were bools alone): 2 and 255 differ.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_cast_from_a_byte_is_the_bytes_value() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {

@@ -3,7 +3,7 @@
 // Description: Host tests of the card's one job table and the disk store's figures (ADR-0069 B3, commit 2): the
 //              store's slot math and its refusal by name, the spill rule, the arenas' disjoint address spans, and the
 //              card queue's two roads (a body copy done in its call, a block copy only on a pool with a store).
-// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu pool_copies
+// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu pool_copies -- --include-ignored
 // =============================================================================
 
 use super::*;

@@ -4,7 +4,7 @@
 //              blocks spilled to the key/value disk tier as a job of the card's one table and filled back bit for bit,
 //              a re-cut ordered behind the copies, and the store's geometry. Buffers are made and copied by the host;
 //              no kernel runs.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu pool_spill
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu pool_spill -- --include-ignored
 // =============================================================================
 
 use super::*;
@@ -184,6 +184,7 @@ fn over_backing<R>(
 ///
 /// **Mutation.** Seal always, or never: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_disk_tier_is_sealed_exactly_where_the_plan_asks_it() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -201,6 +202,7 @@ fn the_disk_tier_is_sealed_exactly_where_the_plan_asks_it() {
 /// **Mutation.** Take the first id from the blocks cut rather than the pool's, or leave the caps' road `None`: this
 /// fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_store_is_laid_at_pool_set_up_from_the_pools_block_count() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -234,6 +236,7 @@ fn a_store_is_laid_at_pool_set_up_from_the_pools_block_count() {
 /// **Mutation.** Resolve the arenas from one base, seal or open the wrong arena's range, or commit a job before its
 /// copies landed: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_seat_spilled_to_disk_and_filled_back_keeps_its_blocks_bytes() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -306,6 +309,7 @@ fn a_seat_spilled_to_disk_and_filled_back_keeps_its_blocks_bytes() {
 ///
 /// **Mutation.** Drop the order before the re-cut or the places' swap after it (`replace_ordered`): this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_recut_is_ordered_behind_a_running_copy_and_the_places_follow_it() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -384,6 +388,7 @@ fn a_recut_is_ordered_behind_a_running_copy_and_the_places_follow_it() {
 /// **Mutation.** Drop the check in `mapped_blocks`, in `share` or in a step's `row`/`row_from`, answer `BUSY` (`TransferPending`) for it, answer
 /// `body_on_disk` false, or let `read_body` index past a buffer: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_seat_on_disk_is_refused_invalid_by_name_by_every_reader_of_its_body() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -489,6 +494,7 @@ fn a_seat_on_disk_is_refused_invalid_by_name_by_every_reader_of_its_body() {
 ///
 /// **Mutation.** Leave a store slot held by a truncate: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_spilled_seat_given_back_leaves_no_disk_slot_held() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -530,6 +536,7 @@ fn a_spilled_seat_given_back_leaves_no_disk_slot_held() {
 /// **Mutation.** Let `recut` call `replace_arenas` without `replace_ordered`, or drop the swap in it: the fill writes the
 /// old buffers (or the places name them) and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_recut_asked_outside_the_view_orders_behind_a_fill_and_the_places_follow_it() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -605,6 +612,7 @@ fn a_recut_asked_outside_the_view_orders_behind_a_fill_and_the_places_follow_it(
 /// **Mutation** (both run). Pass what the seat holds as the road's `position`: seat 0's oldest 16 blocks spill, blocks
 /// 4 to 15 among them; pass it in `writes` too: seat 1's blocks spill. Either fails this.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_room_road_keeps_a_rewound_steps_blocks_from_its_first_position() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -666,6 +674,7 @@ fn the_room_road_keeps_a_rewound_steps_blocks_from_its_first_position() {
 ///
 /// **Mutation.** Answer `cuts_whole` false on either view: the re-cut count is the blocks given, and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_give_back_after_a_spill_of_several_blocks_is_one_recut() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -809,6 +818,7 @@ fn step_through(host: &mut OneLayer, device: &MetalDevice, seat: usize, blocks: 
 /// **Mutation.** Pass the plain `P` (256: the record not taken off), and the 250-block request is promised from the card
 /// alone, at most 192 blocks, and refused for ever: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_lone_request_short_of_the_card_by_its_own_record_is_the_tiers() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -850,6 +860,7 @@ fn a_lone_request_short_of_the_card_by_its_own_record_is_the_tiers() {
 /// **Mutation.** Promise every seat from the card and the store (the rule before decision 9): the second live request
 /// is granted onto the disk, and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_second_live_request_past_the_card_waits_and_an_idle_seat_spills_for_it() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -893,6 +904,7 @@ fn a_second_live_request_past_the_card_waits_and_an_idle_seat_spills_for_it() {
 ///
 /// **Mutation.** Count a handle's blocks as spillable: the request is granted while they stand, and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_card_full_of_prefixes_answers_the_shortfall_the_give_road_resolves() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -926,6 +938,7 @@ fn a_card_full_of_prefixes_answers_the_shortfall_the_give_road_resolves() {
 /// **Mutation.** Count a checkpoint in the tier's card (128 blocks): the request is tiered needlessly early, and this
 /// fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_checkpoint_the_budget_cannot_back_skips_a_draft_not_the_promise() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -953,6 +966,7 @@ fn a_checkpoint_the_budget_cannot_back_skips_a_draft_not_the_promise() {
 /// **Mutation.** Pass a floor of one block: seat 0 spills below its keep tail's figure and the third request is
 /// granted at once, so this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tiered_seat_gives_way_to_its_floor_and_a_request_past_it_waits() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");
@@ -1006,6 +1020,7 @@ fn a_card_below_the_floor_refuses_the_tier_by_its_whole_sentence() {
 /// the backing cuts the caches for it and the promise is granted. After it every block the table takes of the card is
 /// cut or held ahead in the ledger: the blocks in use, the floor the tiered seat lacks and what the store cannot take.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tiered_seats_floor_is_the_cards_and_is_backed() {
     let _turn = turn();
     let device = MetalDevice::open_default().expect("the device");

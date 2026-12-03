@@ -282,6 +282,7 @@ fn encoder_models(cases: &[(&str, bool)]) {
 /// between the two ids, repeats bit for bit, and an input alone gives the same bits as in a call
 /// with another input beside it.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_qwen3_reranker_answers_its_vocabulary_logits() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
@@ -393,6 +394,7 @@ fn the_qwen3_reranker_answers_its_vocabulary_logits() {
 /// of the test models' directory; a missing file is reported SKIPPED. The 4B kept as released in BF16 is held to the
 /// same in [`the_bf16_reranker_keeps_its_bits_and_answers_the_q8_reranker`].
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_long_input_answers_the_bits_of_one_pass_in_several() {
     long_inputs_answer_the_bits_of_one_pass(&[
         "tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf",
@@ -502,6 +504,7 @@ fn long_inputs_answer_the_bits_of_one_pass(names: &[&str]) {
 /// check over HTTP on the catalogue models is `encoder_pack_identity_apple.py`; the model-free
 /// half is `a_rows_bits_are_the_same_alone_and_in_any_batch`.
 #[test]
+#[ignore = "opens the Metal device"]
 fn an_encoder_input_answers_the_same_alone_and_in_any_pack() {
     encoder_inputs_answer_the_same_alone_and_in_any_pack(&[
         "tf-encoders-20261008/embeddinggemma-2-Q8_0-canonical.gguf",
@@ -3284,6 +3287,7 @@ fn adapter_supply_is_untouched(stepping: &mut Stepping, workspace: &SeatContextR
 /// A missing file is reported SKIPPED. **Mutation.** Let the exhausted acquire take a byte, answer
 /// another code, leave the supply above zero, or keep a retired seat's state: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn zero_seat_supply_is_answered_exhausted_and_takes_nothing_on_hybrid_and_dense() {
     use tenta_device::plugin::repr::SeatAcquireRepr;
     let _plugin = executor::plugin_lock();

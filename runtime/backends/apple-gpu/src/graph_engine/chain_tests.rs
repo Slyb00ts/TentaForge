@@ -1,7 +1,7 @@
 // =============================================================================
 // File: chain_tests.rs
 // Description: The chain words of the Metal graph engine: the engine's reading of a `g_map` operand agrees with the load's (`graph_host::side_modes`), and a group written by `group_step` from members that name unstored values gives, on the device, the bits of its members one by one.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_engine::chain::tests -- --test-threads=1
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_engine::chain::tests -- --include-ignored --test-threads=1
 // =============================================================================
 
 //! The load decides a group from dimensions (`graph_host::side_modes`, `graph_host::chain_plan`,
@@ -369,6 +369,7 @@ mod device {
     /// **Mutation.** `group_step` writes a held operand as a memory read of its unstored home: the
     /// cases with a hold differ (and the dispatch reads past the arena).
     #[test]
+    #[ignore = "opens the Metal device"]
     fn a_group_gives_the_bits_of_its_members_one_by_one() {
         let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(device) = MetalDevice::open_default() else {

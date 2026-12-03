@@ -2,7 +2,7 @@
 // File: precision_tests.rs
 // Description: The pool block costs of the two cache pairs (fp16/fp16 and fp8-e4m3/fp8-e4m3), and
 //              every other pair refused.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu precision
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu precision -- --include-ignored
 // =============================================================================
 
 use crate::placement::kv_block_bytes;

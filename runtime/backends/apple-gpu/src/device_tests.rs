@@ -1,7 +1,7 @@
 // =============================================================================
 // File: device_tests.rs
 // Description: Tests on the Metal device: identity, ledger, refusals and kernels against the reference.
-// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu
+// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu -- --include-ignored
 // =============================================================================
 //! Tolerances follow the operands, not the output: a reordered `f32` sum of `n` terms differs from
 //! the sequential reference by at most about `2 n u` times the sum of the terms' magnitudes, with
@@ -236,6 +236,7 @@ fn filled(device: &MetalDevice, bytes: &[u8]) -> MetalBuffer {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_identity_is_read_from_the_device() {
     let Opened { device, .. } = &open!();
     let identity = device.identity();
@@ -263,6 +264,7 @@ fn the_identity_is_read_from_the_device() {
 /// as by the pages the device took for it and no other class, a buffer a `Pool` account holds moves none, the classes
 /// and the pooled buffers together are every buffer of the device, and a dropped buffer gives its class back.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_buffer_is_held_by_the_class_it_is_allocated_as() {
     use crate::device::HeldAs;
     // the device's turn: its buffers move the device's own counter, which other tests read before and after
@@ -336,6 +338,7 @@ fn a_buffer_is_held_by_the_class_it_is_allocated_as() {
 /// With the device's free figure stated: a promise nothing backs comes off the room, a buffer past the room is refused
 /// with nothing taken, one within it is made, and a dropped promise gives its room back.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_request_past_the_devices_room_is_refused_before_it_is_made() {
     use crate::device::HeldAs;
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -400,6 +403,7 @@ fn a_request_past_the_devices_room_is_refused_before_it_is_made() {
 /// 4 GiB cap is promised where the device has the room, a load past the room is its shortfall by the room's name with
 /// nothing taken, a buffer made for a load is taken off its promise, and what a load gives back is room for the next.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_graph_account_has_no_cap_of_its_own() {
     use crate::device::HeldAs;
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -478,6 +482,7 @@ fn the_reports_baseline_never_passes_the_devices_total() {
 ///
 /// **Mutation.** Leave the report out of `MetalRoom::free_now`: the room is the live one and the request is granted.
 #[test]
+#[ignore = "opens the Metal device"]
 fn an_admission_is_held_to_the_smaller_of_the_live_room_and_the_report() {
     // the device's turn: its buffers move the device's own counter, which other tests read before and after
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -540,6 +545,7 @@ fn an_admission_is_held_to_the_smaller_of_the_live_room_and_the_report() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_ledger_moves_with_the_device_counter() {
     let Opened { device, .. } = &open!();
     let ledger_before = device.ledger();
@@ -584,6 +590,7 @@ fn the_ledger_moves_with_the_device_counter() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_new_buffer_reads_as_zero() {
     let Opened { device, .. } = &open!();
     let buffer = device.allocate(1 << 16).expect("a buffer");
@@ -591,6 +598,7 @@ fn a_new_buffer_reads_as_zero() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn allocations_the_device_cannot_serve_are_refused_by_name() {
     let Opened { device, .. } = &open!();
     assert_eq!(device.allocate(0).err(), Some(MetalError::EmptyBuffer));
@@ -613,6 +621,7 @@ fn allocations_the_device_cannot_serve_are_refused_by_name() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn source_is_compiled_at_run_time_and_its_errors_are_the_compilers() {
     let Opened { device, .. } = &open!();
     let library = device
@@ -644,6 +653,7 @@ fn source_is_compiled_at_run_time_and_its_errors_are_the_compilers() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_dispatch_the_encoder_cannot_take_is_refused_and_submits_nothing() {
     let Opened {
         device, kernels, ..
@@ -727,6 +737,7 @@ fn a_dispatch_the_encoder_cannot_take_is_refused_and_submits_nothing() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn fill_matches_the_reference() {
     let Opened {
         device, kernels, ..
@@ -761,6 +772,7 @@ fn fill_matches_the_reference() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn rms_norm_matches_the_reference_within_its_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -856,6 +868,7 @@ fn q4_k_row_bound(row: &[u8], input: &[f32]) -> f32 {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn q4_k_gemv_matches_the_reference_within_its_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -1006,6 +1019,7 @@ fn gemv_row_bound(format: BlockFormat, row: &[u8], input: &[f32]) -> f32 {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn q5_k_and_q6_k_products_match_the_reference_within_their_operand_bounds() {
     let Opened {
         device, kernels, ..
@@ -1084,6 +1098,7 @@ fn assert_tail_untouched(values: &[f32], from: usize) {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn elementwise_kernels_match_the_reference() {
     let Opened {
         device, kernels, ..
@@ -1139,6 +1154,7 @@ fn elementwise_kernels_match_the_reference() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn rotary_matches_the_reference_in_both_pairings() {
     let Opened {
         device, kernels, ..
@@ -1356,6 +1372,7 @@ fn record_of(row: &[f32]) -> Vec<u8> {
 /// negative infinity or NaN as a candidate, report the bits of another equal element than the
 /// first, or cut the threadgroup by the number of rows: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn pick_rows_answer_the_greedy_pick_rule_bit_for_bit() {
     let opened = &open!();
     for (row, token, value) in tenta_device::plugin::repr::GreedyPickRepr::conformance_rows() {
@@ -1486,6 +1503,7 @@ fn sampled_record_of(
 /// that stops one element early or late, a top-k that counts from one, a weight polynomial
 /// evaluated with unfused operations, or a threadgroup cut by the number of rows: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn sample_rows_answer_the_sampled_pick_definition_bit_for_bit() {
     use tenta_device::plugin::repr::SamplingParamsRepr;
     let opened = &open!();
@@ -1627,6 +1645,7 @@ fn sample_rows_time_against_pick_rows() {
 /// **A pick names only rows the values hold**: an index past them is refused before anything is
 /// encoded.
 #[test]
+#[ignore = "opens the Metal device"]
 fn pick_rows_refuse_a_row_outside_the_values() {
     let Opened {
         device, kernels, ..
@@ -1645,6 +1664,7 @@ fn pick_rows_refuse_a_row_outside_the_values() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn gathered_rows_match_the_references_decoding() {
     let Opened {
         device, kernels, ..
@@ -1720,6 +1740,7 @@ fn gathered_rows_match_the_references_decoding() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn attention_matches_the_reference_within_its_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -1844,6 +1865,7 @@ fn attention_matches_the_reference_within_its_operand_bound() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn kv_append_copies_rows_and_nothing_else() {
     let Opened {
         device, kernels, ..
@@ -1895,6 +1917,7 @@ fn kv_append_copies_rows_and_nothing_else() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn l2_norm_matches_the_reference() {
     let Opened {
         device, kernels, ..
@@ -1946,6 +1969,7 @@ fn l2_norm_matches_the_reference() {
 /// **Mutation.** A `max` that drops a NaN (the library `max`), a lane that feeds a register it never
 /// wrote into a sum, or a partial sum read past the groups that wrote one: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_row_with_no_number_never_moves_a_finite_rows_bits() {
     let Opened {
         device, kernels, ..
@@ -2071,6 +2095,7 @@ fn a_row_with_no_number_never_moves_a_finite_rows_bits() {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn causal_convolution_matches_the_reference_and_carries_its_window() {
     let Opened {
         device, kernels, ..
@@ -2183,6 +2208,7 @@ enum GateRange {
 /// starts the reference from the half-rounded state the kernel reads and allows the final state the
 /// half rounding the kernel writes it with.
 #[test]
+#[ignore = "opens the Metal device"]
 fn gated_delta_matches_the_reference_within_its_operand_bound() {
     let Opened {
         device,
@@ -2452,6 +2478,7 @@ fn gated_delta_cases(device: &MetalDevice, kernels: &KernelSet) {
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn gemm_matches_the_reference_within_its_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -2516,6 +2543,7 @@ fn gemm_matches_the_reference_within_its_operand_bound() {
 /// kernel's operand bound plus two roundings of a half (2^-11 each) over the row's magnitude;
 /// ragged tiles in both axes and the 27B's widths are covered, and nothing is stored past the end.
 #[test]
+#[ignore = "opens the Metal device"]
 fn mpp_gemm_matches_the_reference_within_the_half_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -2601,6 +2629,7 @@ fn mpp_gemm_matches_the_reference_within_the_half_operand_bound() {
 /// for the K-quants, one to twenty tokens, so a K-quant encoder or model reads its short inputs on
 /// the matrix units: `Q5_K` (the fifth bit from `qh`) beside `Q4_K` and `Q6_K`.
 #[test]
+#[ignore = "opens the Metal device"]
 fn nax_decode_matches_the_reference_within_the_half_operand_bound() {
     let Opened {
         device, kernels, ..
@@ -2755,6 +2784,7 @@ fn assert_one_order(
 }
 
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_prompt_product_and_the_decode_tile_sum_in_one_order() {
     let Opened {
         device, kernels, ..
@@ -2912,6 +2942,7 @@ fn step_order_reference_q6k(matrix: &[u8], rows: usize, blocks: usize, input: &[
 /// `step_order_reference`, on the row-major matrix and on ADR-0016's block interleave, at even and odd block counts.
 /// A device that sums otherwise keeps the order by blocks and skips.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_step_order_answers_its_definition_on_every_road() {
     let Opened {
         device, kernels, ..
@@ -2940,6 +2971,7 @@ fn the_step_order_answers_its_definition_on_every_road() {
 /// give the 16-token op's bits (and, on a hand-laid device, keep every lane's elements where the hand layout puts them,
 /// printing those that are not), so the step order's decode words of 5-8 rows pay half the 16-token tile's products.
 #[test]
+#[ignore = "opens the Metal device"]
 fn an_ordered_device_takes_the_narrow_tile() {
     let Opened {
         device, kernels, ..
@@ -3258,6 +3290,7 @@ fn diagnostic_reranker_products_at_8192_rows() {
 /// the same order, so every output element is the same sum. Held bit for bit across formats, token
 /// counts that end a tile, cross one and fall short of one, and a row count that is not a tile.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_narrow_token_tile_writes_the_bits_of_the_wide_one() {
     let Opened {
         device, kernels, ..
@@ -3316,6 +3349,7 @@ fn the_narrow_token_tile_writes_the_bits_of_the_wide_one() {
 /// (The real-model check of the whole encoder is `encoder_pack_identity_apple.py` and
 /// `an_encoder_input_answers_the_same_alone_and_in_any_pack`.)
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_rows_bits_are_the_same_alone_and_in_any_batch() {
     let Opened {
         device, kernels, ..
@@ -4027,6 +4061,7 @@ fn interleaved_rows(matrix: &[u8], rows: u32, columns: u32) -> Vec<u8> {
 /// on 4,096. The spread the engine picks is one of these counts, so its rows are the prompt product's
 /// (`the_prompt_product_and_the_decode_tile_sum_in_one_order`).
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_decode_tile_spread_moves_no_bit() {
     let Opened {
         device, kernels, ..
@@ -4427,6 +4462,7 @@ fn delta_inputs(numbers: &mut Numbers, tokens: usize) -> (DeltaShape, [Vec<f32>;
 /// that column and the head's shared scalars alone, so `gated_delta_blocks` with 1, 2, 4, 8 or 16 threadgroups a head
 /// writes the same output rows and the same state bytes, over one token (decode), a verify-sized run and a prompt chunk.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_delta_rule_column_cut_moves_no_bit() {
     let Opened {
         device, kernels, ..

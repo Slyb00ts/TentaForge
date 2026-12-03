@@ -1,7 +1,7 @@
 // =============================================================================
 // File: graph_resize_tests.rs
 // Description: The linear Resize kernel of the Metal graph engine (`g_resize_linear`, profile version 8) against the CPU oracle (`tenta_backend_cpu::graph_kernels::resize_linear_f32`, which is `tenta_schedule::graph::resize_linear_plane` plane by plane) on every bit, a NaN's payload included.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib graph_resize -- --nocapture
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib graph_resize -- --include-ignored --nocapture
 // =============================================================================
 
 //! The shapes are AMD's (`emitter::graph_device_tests::the_linear_resize_is_the_definition_on_the_card`): the palm
@@ -200,6 +200,7 @@ fn on_device(
 /// **The linear Resize holds the definition's bits on the Apple GPU** (profile version 8; ADR-0045 amendment of
 /// 2026-12-01): every bit, a NaN's payload included, against the CPU oracle.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_linear_resize_is_the_definition_on_the_device() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(device) = MetalDevice::open_default() else {

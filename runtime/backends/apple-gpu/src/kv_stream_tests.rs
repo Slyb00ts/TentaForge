@@ -6,7 +6,7 @@
 //              queue and the window, against the same pass with the seat resident, bit for bit; and the plan's host
 //              checks (no plan where nothing is on disk, the chunk grid, a write-back on the tier refused, a recurrent
 //              seat's restart over blocks on disk refused).
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu kv_stream
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu kv_stream -- --include-ignored
 // =============================================================================
 
 //! **Why cached layers and not the engines.** No dense or hybrid engine of this backend runs without a real model's
@@ -668,6 +668,7 @@ const WIDE: Heads = Heads {
 /// **Mutation.** Each failed this test: the stage-in dropped (the window read stale); the resident prefix's part
 /// skipped; the plan cut on a split of one block (16 positions) instead of one chunk; the on-disk check dropped.
 #[test]
+#[ignore = "opens the Metal device"]
 fn decode_and_verify_rows_of_a_seat_on_disk_have_the_resident_bits() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -755,6 +756,7 @@ fn decode_and_verify_rows_of_a_seat_on_disk_have_the_resident_bits() {
 /// restarted the sums); a window part flagged first after the prefix; a whole round flagged first after the prefix; a
 /// part before the last bound to the span's end; the resident prefix's part skipped; the stage-in dropped.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_prompt_chunk_of_a_seat_on_disk_has_the_resident_bits() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -834,6 +836,7 @@ fn a_prompt_chunk_of_a_seat_on_disk_has_the_resident_bits() {
 ///
 /// **Mutation.** Drop the on-disk check (a card-only pass then asks for a window and plans): this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_pass_with_no_seat_on_disk_builds_no_plan_and_allocates_nothing() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -870,6 +873,7 @@ fn a_pass_with_no_seat_on_disk_builds_no_plan_and_allocates_nothing() {
 /// **Mutations (run).** The device count read without the mapped bytes taken out (`device_count`): the count grows by
 /// the mapping. The mapped bytes never given back at the drop: the count after the drop is short by them.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_tier_mapped_at_the_cut_is_priced_as_the_files_and_a_sealed_tier_is_never_mapped() {
     use std::sync::atomic::Ordering::Relaxed;
     let opened = &match open() {
@@ -974,6 +978,7 @@ const HYBRID_NARROW: Heads = Heads {
 /// **Mutation.** Each failed this test: every layer staged as ordinal 0 (`stage(store, round, 0, ..)`: layer 1 read
 /// layer 0's history); the stage-in dropped; the resident prefix's part skipped.
 #[test]
+#[ignore = "opens the Metal device"]
 fn hybrid_attention_layers_of_a_seat_on_disk_have_the_resident_bits() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -1078,6 +1083,7 @@ fn hybrid_attention_layers_of_a_seat_on_disk_have_the_resident_bits() {
 /// a window); the give-back dropped (seat 0's pass from 0 planned a stream); the trial dropped (the refused start again
 /// let the tier go).
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_hybrid_pass_with_no_run_on_disk_builds_nothing_and_a_restart_on_disk_runs_resident() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -1155,6 +1161,7 @@ fn a_hybrid_pass_with_no_run_on_disk_builds_nothing_and_a_restart_on_disk_runs_r
 /// **Mutation.** Leave the trial's shortfall out of the asked reach (the road asked only for what the seat holds and
 /// the free blocks): the road makes nothing, the trial still refuses and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_start_again_over_the_tier_gets_its_room_before_its_give_back() {
     let opened = &match open() {
         Some(opened) => opened,
@@ -1221,6 +1228,7 @@ fn a_start_again_over_the_tier_gets_its_room_before_its_give_back() {
 /// **Mutation.** Hold the store's part on the card too (the tiered seat's store part left in `hold_promises`'s count):
 /// the ledger refuses the hold of 56 blocks past the forty, the promise comes back short and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_promise_past_the_card_holds_only_the_cards_part_under_one_budget() {
     let opened = &match open() {
         Some(opened) => opened,

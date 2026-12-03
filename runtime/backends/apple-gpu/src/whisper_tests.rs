@@ -351,6 +351,7 @@ fn a_batched_decode_step_answers_each_seats_solo_row_bit_for_bit() {
 /// runs, forced here): the open-time known-answer test of `Pipelines::compile_with` passes, with the
 /// device really opened and no model file read.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_plain_whisper_kernels_pass_their_known_answers_on_this_device() {
     let _turn = DEVICE
         .lock()
@@ -433,6 +434,7 @@ pub(crate) const ORDER_FULL: usize = 2048;
 /// element differs by at most 2 * depth * 2^-24 * (sum |a_k w_k| + |bias|), the bound of two f32
 /// summation orders: rounding, not meaning.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_simdgroup_product_sums_a_row_in_one_order_at_every_token_count() {
     let _turn = DEVICE
         .lock()
@@ -528,6 +530,7 @@ fn the_simdgroup_product_sums_a_row_in_one_order_at_every_token_count() {
 /// inputs, exact f32 probabilities and an f32 output) every element differs by at most 2^-10 (the
 /// half output and the half probabilities of P.V): rounding, not meaning.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_simdgroup_speech_attention_gives_a_row_one_order_at_every_query_count() {
     let _turn = DEVICE
         .lock()

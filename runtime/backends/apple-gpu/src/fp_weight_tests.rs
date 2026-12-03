@@ -3,7 +3,7 @@
 // Description: The resident BF16, MXFP4 and NVFP4 matrix products (destination codes 71, 95 and 5)
 //              on the M4, held to an independent decode of the ggml source bytes the producer's
 //              transcode re-lays.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu fp_weight
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu fp_weight -- --include-ignored
 // =============================================================================
 
 //! **What is compared.** Random source bytes in each format's published (ggml) layout go through
@@ -201,6 +201,7 @@ fn close(label: &str, got: f32, want: f64, scale: f64) {
 /// the lane order of BF16 (`position` to `index`), read the NVFP4 scale at `e / 32`, or take the
 /// MXFP4 scale from byte `e / 16`: the gather differs from the decoded source and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_fp_residents_are_read_as_the_files_they_come_from_mean() {
     let Opened {
         device, kernels, ..
@@ -295,6 +296,7 @@ fn the_fp_residents_are_read_as_the_files_they_come_from_mean() {
 /// **Mutation.** Sum the multi-row kernel's lanes in another order, or leave `scale_in_place` out
 /// of `encode_product`'s NVFP4 path: this test (rows) or the plan test of the hybrid engine fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_multi_row_product_equals_the_single_row_one_and_a_scale_is_exact() {
     let Opened {
         device, kernels, ..
@@ -380,6 +382,7 @@ fn half_to_f32(bits: u16) -> f32 {
 /// **Mutation.** Stage a weight from the wrong step offset (`offset + c` to `c`) or the wrong
 /// format index: the sums differ.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_matrix_unit_product_over_the_fp_residents_is_exact_over_half_inputs() {
     let Opened {
         device, kernels, ..
@@ -465,6 +468,7 @@ fn the_matrix_unit_product_over_the_fp_residents_is_exact_over_half_inputs() {
 /// **Mutation.** Take a lane's values from `s * 32 + fn` instead of `s * 32 + 2 * fn`, or let the
 /// split's partial sums meet in another order: the sums differ or the rows depend on the batch.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_matrix_unit_decode_over_the_fp_residents_is_exact_and_independent_of_the_batch() {
     let Opened {
         device, kernels, ..
@@ -544,6 +548,7 @@ fn the_matrix_unit_decode_over_the_fp_residents_is_exact_and_independent_of_the_
 /// resident Q8 step and Gemma 4's file planes (Q4_0, F16), small matrices and (Q8, Q4_0, F16) one past
 /// `NAXD_SMALL_BYTES`, which takes the split-4 decode tile.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_formats() {
     let Opened {
         device, kernels, ..
@@ -623,6 +628,7 @@ fn the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_form
 /// **Mutation.** Round ties away instead of to even, take the scale from the maximum without the
 /// half-step rounding, or keep the sign of an element that rounds to zero: this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_activation_quantizer_is_quarks_bit_for_bit() {
     let Opened {
         device, kernels, ..
@@ -726,6 +732,7 @@ fn the_activation_quantizer_is_quarks_bit_for_bit() {
 /// **Mutation.** Choose the product's tile by the pass width in a way that changes the summation
 /// order of a row (a different contraction split for a wide pass): this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_token_row_of_the_matrix_unit_product_does_not_depend_on_the_pass_width() {
     let Opened {
         device, kernels, ..
@@ -790,6 +797,7 @@ fn a_token_row_of_the_matrix_unit_product_does_not_depend_on_the_pass_width() {
 /// **The fused residual add and RMS norm gives the two kernels' values bit for bit**, the sum and
 /// the norm of it, for rows of the widths the models use.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_fused_residual_norm_is_the_two_kernels_in_turn() {
     let Opened {
         device, kernels, ..
@@ -846,6 +854,7 @@ fn the_fused_residual_norm_is_the_two_kernels_in_turn() {
 /// sum and the norm are `residual_rms_norm_f32`'s bits and the copy is `convert_f16` of that norm, for row counts of a
 /// decode step, a verify pass and a prompt chunk and the hidden widths of the dense and hybrid models.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_residual_norm_with_its_half_copy_is_the_norm_and_the_conversion() {
     let Opened {
         device, kernels, ..
@@ -924,6 +933,7 @@ fn the_residual_norm_with_its_half_copy_is_the_norm_and_the_conversion() {
 /// norm); the gated GELU with its half copy. Row counts that end a threadgroup wave and ones that
 /// do not, the widths the encoders use.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_fused_encoder_passes_are_the_separate_kernels_in_turn() {
     let Opened {
         device, kernels, ..
@@ -1471,6 +1481,7 @@ fn encoder_pass_products_at_8192_rows() {
 /// **Mutation.** Drop the band's row offset (`within % height`), or take every band whole (`height = tall`): tiles are
 /// never computed, their rows stay the NaN the output was filled with, and this fails.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_tile_band_writes_the_grid_orders_bits() {
     let Opened {
         device, kernels, ..
@@ -1545,6 +1556,7 @@ fn the_tile_band_writes_the_grid_orders_bits() {
 /// reaches (Q4_K, on more than 16 cores) the two passes are asserted to run in different tiles, so the edge itself is
 /// held; the other formats keep the wave model's tile on both sides, and their bits are still compared.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_rows_bits_hold_across_the_long_pass_edge() {
     let Opened {
         device, kernels, ..
@@ -2143,6 +2155,7 @@ fn decode_bandwidth_of_the_vector_products() {
 /// **Mutation.** Form a weight from the wrong nibble or scale, or change the order two split
 /// groups' partial sums meet in: the hash moves.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_matrix_unit_decode_of_the_fp4_residents_gives_the_pinned_bits() {
     let Opened {
         device, kernels, ..
@@ -2286,6 +2299,7 @@ fn tile_residents(
 /// is made from the product's format, rows, columns and tokens and the core count, and the encoder passes the packed
 /// pass's token count, so the choice follows the pack: it is safe only because of this equality.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_two_token_tiles_write_the_same_bits_in_every_format() {
     let Opened {
         device, kernels, ..
@@ -2357,6 +2371,7 @@ fn the_two_token_tiles_write_the_same_bits_in_every_format() {
 /// question, `selftest::mxfp4_stage`), so a wrong stage fails this test by name and is not only a device the self-test
 /// refuses and every opened test skips.
 #[test]
+#[ignore = "opens the Metal device"]
 #[allow(clippy::needless_range_loop)] // a token and a row index three tables at once
 fn the_mxfp4_stage_writes_the_scalar_bits_for_every_code_and_scale() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);

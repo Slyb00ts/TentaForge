@@ -4,7 +4,7 @@
 //              GELU-tanh gate, the rotary from the host's angle tables, the gathers of the Q6_K tables, the scaled sum
 //              and the per-layer inputs composed of them, each through the dense engine's own kernels where it has one,
 //              held to the CPU oracle (`tenta_backend_cpu::gemma4_oracle`) and alone equal to batch.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_block
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_block -- --include-ignored
 // =============================================================================
 
 //! **What is held, as AMD's slice 5 holds its programs.** The norm and the GELU-tanh gate are the device's own
@@ -242,6 +242,7 @@ fn sum_and_scale(
 /// 1,536) and through the residual form (`(h + norm(x) · w) · layer_output_scale`); a segment answers the same bits
 /// alone and among the others.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_norm_answers_the_oracle_within_its_tolerance() {
     const TOLERANCE: f64 = 1.0 / (1 << 19) as f64;
     let Opened {
@@ -328,6 +329,7 @@ fn the_gemma4_norm_answers_the_oracle_within_its_tolerance() {
 /// **Mutations** (run): `√(2/π)` rounded to 0.8 moves values by about 10^-2; the other operand's row index multiplied
 /// by the width instead of the stride reads the wrong rows.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
     const TOLERANCE: f64 = 1.0 / (1 << 20) as f64;
     let Opened {
@@ -397,6 +399,7 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
 ///
 /// **Mutation** (run): the low half written `a·c + b·s` moves most values of every head.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
     use tenta_schedule::rotary::{divided_frequencies, half_frequencies, rotary_angles};
     let Opened {
@@ -521,6 +524,7 @@ fn gather_on_device(
 /// scale (`√1536` rounded to BF16, 39.25) and the per-layer token table's rows of 8,960 times `√256`, at the first and
 /// last rows, BOS and the chat markers.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_gathers_answer_the_cpu_bits_alone_and_in_a_batch() {
     let Opened {
         device, kernels, ..
@@ -562,6 +566,7 @@ fn the_gemma4_gathers_answer_the_cpu_bits_alone_and_in_a_batch() {
 /// **The scaled sum answers the CPU oracle's bits, exact-or-flush, alone and in a batch**: `x · hidden^−½` and `(x + y) · 2^−½` over
 /// rows of 8,960, signed zeros among them.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_scaled_sum_answers_the_cpu_bits_alone_and_in_a_batch() {
     let Opened {
         device, kernels, ..
@@ -615,6 +620,7 @@ fn the_gemma4_scaled_sum_answers_the_cpu_bits_alone_and_in_a_batch() {
 /// takes its activations into integer blocks for the product (the CPU's dense numerics) where the device's product reads
 /// them in half, so the bound is the products' difference carried through the norm.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
     const TOLERANCE: f64 = 1.0 / (1 << 10) as f64;
     let Opened {

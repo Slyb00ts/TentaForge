@@ -315,6 +315,40 @@ mod metal {
         (at as isize != -1 && !at.is_null()).then_some(at as usize)
     }
 
+    /// **Fresh zero pages, private and anonymous, readable and writable**: pages of their own, never the heap's (a test
+    /// that measures what touching memory costs the process). Unmapped when dropped.
+    #[cfg(test)]
+    pub(crate) struct AnonymousPages {
+        at: usize,
+        words: usize,
+    }
+
+    #[cfg(test)]
+    impl AnonymousPages {
+        /// `words` words mapped fresh, or `None` where the system refuses.
+        pub(crate) fn map(words: usize) -> Option<Self> {
+            // SAFETY: a fresh mapping at an address the system picks; PROT_READ | PROT_WRITE = 3, MAP_PRIVATE |
+            // MAP_ANON = 0x1002, no file
+            let at = unsafe { mmap(ptr::null_mut(), words * 8, 3, 0x1002, -1, 0) };
+            (at as isize != -1 && !at.is_null()).then_some(Self {
+                at: at as usize,
+                words,
+            })
+        }
+
+        pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+            // SAFETY: the mapping is `words` page-aligned words, writable, and borrowed through `self` alone.
+            unsafe { std::slice::from_raw_parts_mut(self.at as *mut u64, self.words) }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for AnonymousPages {
+        fn drop(&mut self) {
+            unmap(self.at, self.words * 8);
+        }
+    }
+
     /// Unmaps what [`map_shared_read`] mapped.
     pub(crate) fn unmap(at: usize, length: usize) {
         // SAFETY: `at` and `length` are a mapping this process made and no buffer still names.
@@ -2041,20 +2075,31 @@ mod host_pages {
             let host = HostAllocator;
             let bytes = 512 << 20;
             let layout = Layout::from_size_align(bytes, 8).expect("layout");
-            // SAFETY: the block is written within its layout and freed once with it.
-            let touched = unsafe {
-                let block = host.alloc(layout);
-                assert!(!block.is_null());
-                std::ptr::write_bytes(block, 1, bytes);
-                let touched = resident();
-                host.dealloc(block, layout);
-                touched
-            };
-            let freed = resident();
+            // other tests of this binary allocate and free meanwhile (its host tests all run in a few hundredths of
+            // a second): one quiet attempt is the proof, the attempts 10 ms apart for up to a second
+            let mut falls = Vec::new();
+            for _ in 0..100 {
+                // SAFETY: the block is written within its layout and freed once with it.
+                let touched = unsafe {
+                    let block = host.alloc(layout);
+                    assert!(!block.is_null());
+                    std::ptr::write_bytes(block, 1, bytes);
+                    let touched = resident();
+                    host.dealloc(block, layout);
+                    touched
+                };
+                let fall = touched.saturating_sub(resident());
+                falls.push(fall);
+                if fall >= (bytes as u64) * 9 / 10 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(
-                touched.saturating_sub(freed) >= (bytes as u64) * 9 / 10,
-                "the resident set fell by {} bytes of {bytes}",
-                touched.saturating_sub(freed)
+                falls
+                    .last()
+                    .is_some_and(|fall| *fall >= (bytes as u64) * 9 / 10),
+                "the resident set fell by {falls:?} bytes of {bytes}"
             );
         }
     }

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: post_norm_tests.rs
 // Description: The Metal post-norm encoder against an independent f64 definition of a seeded small encoder, a sequence's bits alone and beside others in one pass, its refusals, and (ignored) the converted Polish reranker through group 20 against the frozen Hugging Face logits.
-// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib post_norm
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib post_norm -- --include-ignored
 // =============================================================================
 
 use crate::device::{MetalBuffer, MetalDevice};
@@ -303,6 +303,7 @@ fn bits(row: &[f32]) -> Vec<u32> {
 /// place of the exact one moves a value far past the bound; an attention that reads past its own sequence's keys
 /// breaks the bits beside another sequence.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_engine_answers_the_f64_definition_and_the_same_bits_in_any_pass() {
     let _turn = DEVICE
         .lock()
@@ -375,6 +376,7 @@ fn the_engine_answers_the_f64_definition_and_the_same_bits_in_any_pass() {
 /// running maximum is updated (so no row ever rescales), leaves a moved row's earlier sums unscaled: the long sequence
 /// misses the definition.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_row_past_the_rescale_slack_answers_the_definition_in_any_pass() {
     let _turn = DEVICE
         .lock()
@@ -436,6 +438,7 @@ fn a_row_past_the_rescale_slack_answers_the_definition_in_any_pass() {
 /// **Mutation caught.** A rescale applied to the queries past a sequence (a diagonal product over the whole fragment)
 /// lets `0 x NaN` reach the live rows.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_sequence_with_no_number_reaches_no_other_sequence() {
     let _turn = DEVICE
         .lock()
@@ -485,6 +488,7 @@ fn a_sequence_with_no_number_reaches_no_other_sequence() {
 /// sequences in one pass with the bits each answers alone, still refuses a 17-token sequence, and a pass under its
 /// window is refused at the cut.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_pass_past_the_window_holds_several_sequences_with_their_own_bits() {
     let _turn = DEVICE
         .lock()
@@ -535,6 +539,7 @@ fn a_pass_past_the_window_holds_several_sequences_with_their_own_bits() {
 ///
 /// **Mutation caught.** A wide tile that rounds its bias otherwise than the narrow.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_wide_tile_answers_the_narrow_tiles_bits() {
     let _turn = DEVICE
         .lock()
@@ -575,6 +580,7 @@ fn the_wide_tile_answers_the_narrow_tiles_bits() {
 /// **A call past one pass is cut into passes in input order, with the same bits**: at a window of 16 rows, five
 /// inputs of 7, 9, 16, 1 and 5 tokens take four passes and answer what each answers alone.
 #[test]
+#[ignore = "opens the Metal device"]
 fn a_call_past_the_window_is_cut_into_passes_with_the_same_bits() {
     let _turn = DEVICE
         .lock()
@@ -601,6 +607,7 @@ fn a_call_past_the_window_is_cut_into_passes_with_the_same_bits() {
 /// vocabulary, an input past the window, a seat past the policy's; an image without the block or with a head width the
 /// attention does not compute is refused at the cut.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_engine_refuses_what_it_cannot_encode() {
     let _turn = DEVICE
         .lock()

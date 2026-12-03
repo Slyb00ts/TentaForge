@@ -171,6 +171,7 @@ fn the_metal_tower_on_larger_windows() {
 /// the hand layout runs, forced here, and the scalar reference): the open-time known-answer tests pass,
 /// the device really opened, no model file read.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_plain_vision_kernels_pass_their_known_answers_on_this_device() {
     let _turn = DEVICE
         .lock()
@@ -189,6 +190,7 @@ fn the_plain_vision_kernels_pass_their_known_answers_on_this_device() {
 /// the scalar reference** (`vt_plain_attention`: exact f32 probabilities, the same half output)
 /// every element differs by at most 2^-10: rounding, not meaning.
 #[test]
+#[ignore = "opens the Metal device"]
 fn the_simdgroup_tower_attention_gives_a_row_one_order_at_every_query_count() {
     use crate::whisper_tests::{ORDER_COUNTS, ORDER_FULL, buffer_of, dispatch, half_noise, halves};
     let _turn = DEVICE
