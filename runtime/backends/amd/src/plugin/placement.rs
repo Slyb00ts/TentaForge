@@ -150,8 +150,8 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // **A Gemma 4 text shape is priced by its rows, never by these figures** (ADR-0016 amendment of 2026-12-02):
     // `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
     // layers hold), so the words that answer it ([`kv_block_bytes`], the plan's working set over the image's metadata)
-    // read `tenta_pool_runtime::KvRows` of the closed shape ([`gemma4_shape`]) first, and every other word refuses it
-    if gemma4_shape(repr).is_some() {
+    // read `tenta_pool_runtime::KvRows` of the closed shape (`tenta_pool_runtime::closed_gemma4`) first, and every other word refuses it
+    if tenta_pool_runtime::closed_gemma4(repr).is_some() {
         return Err(unanswered(GEMMA4_PRICED_BY_ITS_ROWS));
     }
     // **A routed-stream shape has no engine here yet** (ADR-0068): no figure of this backend's
@@ -325,21 +325,10 @@ pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profil
      rows on one AMD card (the pool block and the working set beside its metadata); no span, tensor group or weight \
      stream of it is served on this backend yet";
 
-/// **The closed Gemma 4 shape a wire shape names, with its block** (`tenta_execution_artifact::gemma4_text_shapes`): the
-/// honest shape, its key/value layout included, which `ModelShapeRepr` has no word for; `None` for every other shape.
-pub(crate) fn gemma4_shape(
-    repr: &ModelShapeRepr,
-) -> Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)> {
-    tenta_execution_artifact::gemma4_text_shapes()
-        .ok()?
-        .into_iter()
-        .find(|(known, _)| repr.is_exactly(known))
-}
-
 /// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
 /// [`shape_of`] reads it.
 pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    gemma4_shape(repr).map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
+    tenta_pool_runtime::closed_gemma4(repr).map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
 }
 
 /// **A Gemma 4 pool's block** (profile kind 16, AMD's dense engine): `tenta_pool_runtime::KvRows` rows of its widest
@@ -502,7 +491,7 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, _)) = gemma4_shape(repr) {
+    if let Some((shape, _)) = tenta_pool_runtime::closed_gemma4(repr) {
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
     let shape = shape_of(repr)?;

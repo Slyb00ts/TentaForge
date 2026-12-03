@@ -262,9 +262,14 @@ pub fn paged_flash_decode_split_e4m3(
 }
 
 /// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_decode_split_f16`] over a sliding window.
-/// Its parameters are that kernel's and a last `window` (`u32`): a row of length `len` sees the positions
+/// Its parameters are that kernel's, then `window` and `pitch` (`u32`): a row of length `len` sees the positions
 /// `max(0, len - window) .. len`, its own included (`tenta_schedule::shared_kv::first_visible` of its position), and
-/// every position at `window` 0. The tiles and splits stay absolute: a position below the row's first visible one
+/// every position at `window` 0. Its pools are position-major (`tenta_pool_runtime::KvRows`): a position's row holds
+/// `pitch` elements, the layer's key heads side by side from the pools' bases (the host passes each base, and each
+/// tier base, at the layer's offset in the row), so element `i` of key head `h` at a block's slot `s` is
+/// `(block * 16 + s) * pitch + h * head_dim + i`. The copies are 16 bytes: the host keeps the bases 16-byte aligned
+/// and the pitch and the offset multiples of 8 elements, and bounds the pool's blocks by `pitch`, not by the layer's
+/// width. The tiles and splits stay absolute: a position below the row's first visible one
 /// scores `-inf` and is never read (its copy is zero-filled), and a split wholly below it returns at once, its record
 /// unwritten ([`super::paged_flash_split::paged_flash_combine_windowed_f32`] starts past it). A visible score that is not
 /// finite makes the head's outputs NaN, as the CPU oracle's Gemma 4 attention does: a visible `-inf` is NaN before the
@@ -385,6 +390,7 @@ fn paged_flash_decode_split(
     k.param("tier_from", ArgKind::U32)?;
     if windowed {
         k.param("window", ArgKind::U32)?;
+        k.param("pitch", ArgKind::U32)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -463,6 +469,13 @@ fn paged_flash_decode_split(
     // the row's first visible position: `len - window` where the window is shorter than the row, else 0; a split that
     // ends at or below it has nothing to add
     let low = if windowed { Some(r(&mut k)) } else { None };
+    // under a window the pool is position-major (`tenta_pool_runtime::KvRows`): a position's row holds `pitch` elements,
+    // the layer's from the pool's base (the host passes the base at the layer's offset), its key heads side by side
+    let row_pitch = if windowed {
+        Some(k.ld_param("pitch")?)
+    } else {
+        None
+    };
     if let Some(low) = low {
         let (window, short) = (k.ld_param("window")?, p(&mut k));
         k.line(format!("sub.u32 {low}, {len}, {window};"));
@@ -618,14 +631,23 @@ fn paged_flash_decode_split(
                 tier_from,
                 if values { (tier_v, vp) } else { (tier_k, kp) },
             );
-            k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            if row_pitch.is_some() {
+                k.line(format!("mov.b32 {tmp}, {blk};"));
+            } else {
+                k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            }
             k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
             k.line(format!(
                 "and.b32 {tmp2}, {pos}, {};",
                 FLASH_BLOCK_POSITIONS - 1
             ));
             k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            if let Some(row_pitch) = row_pitch {
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {row_pitch};"));
+                k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
+            } else {
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            }
             k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
             k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             k.line(format!("add.u64 {src_k}, {wide}, {base};"));

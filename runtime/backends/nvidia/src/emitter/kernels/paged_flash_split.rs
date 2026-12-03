@@ -349,9 +349,11 @@ pub fn paged_flash_prompt_split_f16(
 }
 
 /// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_prompt_split_f16`] over a sliding window. Its
-/// parameters are that kernel's and a last `window` (`u32`): a row of length `len` sees the positions
+/// parameters are that kernel's, then `window` and `pitch` (`u32`): a row of length `len` sees the positions
 /// `max(0, len - window) .. len` (`tenta_schedule::shared_kv::first_visible` of its position), every position at
-/// `window` 0. The tiles and splits stay absolute: a position below a row's first visible one scores `-inf`, a position
+/// `window` 0. Its pools are position-major, as the windowed decode kernel's
+/// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and bound it shares).
+/// The tiles and splits stay absolute: a position below a row's first visible one scores `-inf`, a position
 /// below the block's first row's is never read (its copy is zero-filled; a seat's rows hold consecutive positions, so
 /// that row's is the least), and a block whose split lies wholly below it returns at once. A visible score that is not
 /// finite makes the head's outputs NaN, as in the decode kernel. A tile wholly below a row's
@@ -470,6 +472,7 @@ fn paged_flash_split(
     k.param("first_split", ArgKind::U32)?;
     if windowed {
         k.param("window", ArgKind::U32)?;
+        k.param("pitch", ArgKind::U32)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -589,6 +592,13 @@ fn paged_flash_split(
     // under a window: each of this lane's rows' first visible position (`len - window` where the window is shorter
     // than the row, else 0) and the block's least, its first row's; a split that ends at or below the least has nothing
     // to add
+    // under a window the pool is position-major (`tenta_pool_runtime::KvRows`): a position's row holds `pitch` elements,
+    // the layer's from the pool's base (the host passes the base at the layer's offset), its key heads side by side
+    let row_pitch = if windowed {
+        Some(k.ld_param("pitch")?)
+    } else {
+        None
+    };
     let lows = if windowed {
         let window = k.ld_param("window")?;
         let (low0, low1, lowest, short) = (r(&mut k), r(&mut k), r(&mut k), p(&mut k));
@@ -752,10 +762,12 @@ fn paged_flash_split(
                     "and.b32 {tmp2}, {pos}, {};",
                     FLASH_BLOCK_POSITIONS - 1
                 ));
-                k.line(format!(
-                    "mad.lo.u32 {tmp}, {}, {kv_heads}, {kvh};",
-                    blocks[((keys_a_step * j) / FLASH_BLOCK_POSITIONS) as usize]
-                ));
+                let block = blocks[((keys_a_step * j) / FLASH_BLOCK_POSITIONS) as usize];
+                if row_pitch.is_some() {
+                    k.line(format!("mov.b32 {tmp}, {block};"));
+                } else {
+                    k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
+                }
             } else {
                 k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
                 k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
@@ -765,7 +777,11 @@ fn paged_flash_split(
                 k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
                 k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
                 k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
-                k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+                if row_pitch.is_some() {
+                    k.line(format!("mov.b32 {tmp}, {blk};"));
+                } else {
+                    k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+                }
                 k.line(format!(
                     "and.b32 {tmp2}, {pos}, {};",
                     FLASH_BLOCK_POSITIONS - 1
@@ -773,7 +789,12 @@ fn paged_flash_split(
             }
             k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
             k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            if let Some(row_pitch) = row_pitch {
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {row_pitch};"));
+                k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
+            } else {
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            }
             k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
             k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             k.line(format!(
@@ -3071,6 +3092,49 @@ mod flash_order {
         let bytes =
             |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
         let (k_pool, v_pool) = (up(&bytes(&keys)), up(&bytes(&values)));
+        // The windowed kernels read a position-major pool (`tenta_pool_runtime::KvRows`): a position's row of `pitch`
+        // elements, the layer's key heads side by side from element `LAYER_OFFSET`, an infinity in every other element
+        // (a read outside the layer's place makes its head NaN). The host passes the pool's base at the layer's offset.
+        const LAYER_OFFSET: usize = 64;
+        let pitch = (kv_heads * head_dim) as usize + 2 * LAYER_OFFSET;
+        let position_major = |head_major: &[u16]| -> Vec<u16> {
+            let (d, heads) = (head_dim as usize, kv_heads as usize);
+            let mut rows = vec![0x7c00u16; seats as usize * max_blocks * bp as usize * pitch];
+            for block in 0..seats as usize * max_blocks {
+                for head in 0..heads {
+                    for slot in 0..bp as usize {
+                        let from = ((block * heads + head) * bp as usize + slot) * d;
+                        let to = (block * bp as usize + slot) * pitch + LAYER_OFFSET + head * d;
+                        rows[to..to + d].copy_from_slice(&head_major[from..from + d]);
+                    }
+                }
+            }
+            rows
+        };
+        let (k_rows, v_rows) = if window.is_some() {
+            (
+                up(&bytes(&position_major(&keys))),
+                up(&bytes(&position_major(&values))),
+            )
+        } else {
+            (up(&[0u8; 16]), up(&[0u8; 16]))
+        };
+        fn layer_view<'a>(
+            pool: &'a crate::driver::DeviceBuffer,
+            rows: &'a crate::driver::DeviceBuffer,
+            windowed: bool,
+        ) -> crate::driver::DeviceView<'a> {
+            if windowed {
+                rows.view(LAYER_OFFSET * 2, rows.len() - LAYER_OFFSET * 2)
+                    .unwrap()
+            } else {
+                pool.view(0, pool.len()).unwrap()
+            }
+        }
+        let (k_layer, v_layer) = (
+            layer_view(&k_pool, &k_rows, window.is_some()),
+            layer_view(&v_pool, &v_rows, window.is_some()),
+        );
         let width = (q_heads * head_dim) as usize;
         let q: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
         let q_buffer = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
@@ -3097,8 +3161,13 @@ mod flash_order {
             .map(|_| card.alloc(m as usize * width * 4).expect("out"))
             .collect();
         let scale = 1.0 / (head_dim as f32).sqrt();
-        // the window argument a windowed kernel takes last
+        // the window argument a windowed kernel takes last (the attention kernels, the pitch after it)
         let tail: Vec<Arg<'_>> = window.map(Arg::U32).into_iter().collect();
+        let pool_tail: Vec<Arg<'_>> = window
+            .map(|w| [Arg::U32(w), Arg::U32(pitch as u32)])
+            .into_iter()
+            .flatten()
+            .collect();
         let decode_rows = |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
             let mut first = from;
             while first < to {
@@ -3111,8 +3180,8 @@ mod flash_order {
                 let fc = paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
                 let mut args = vec![
                     Arg::View(&v_q),
-                    Arg::Ptr(&k_pool),
-                    Arg::Ptr(&v_pool),
+                    Arg::View(&k_layer),
+                    Arg::View(&v_layer),
                     Arg::View(&v_table),
                     Arg::View(&v_len),
                     Arg::Ptr(&work),
@@ -3128,7 +3197,7 @@ mod flash_order {
                     Arg::U64(0),
                     Arg::U32(u32::MAX),
                 ];
-                args.extend(tail.iter().cloned());
+                args.extend(pool_tail.iter().cloned());
                 decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
                 let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
                 let mut args = vec![
@@ -3175,8 +3244,8 @@ mod flash_order {
                         fc.grid[0] = heads;
                         let mut args = vec![
                             Arg::Ptr(&q_buffer),
-                            Arg::Ptr(&k_pool),
-                            Arg::Ptr(&v_pool),
+                            Arg::View(&k_layer),
+                            Arg::View(&v_layer),
                             Arg::Ptr(&table),
                             Arg::Ptr(&lens_buffer),
                             Arg::Ptr(&work),
@@ -3193,7 +3262,7 @@ mod flash_order {
                             Arg::U32(heads),
                             Arg::U32(0),
                         ];
-                        args.extend(tail.iter().cloned());
+                        args.extend(pool_tail.iter().cloned());
                         tiles
                             .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
                             .unwrap();

@@ -2,7 +2,8 @@
 // File: sm86_gemma4_block.rs
 // Description: The Gemma 4 block's kernels on a card answer their host references bit for bit: the norms that feed a
 //              Q4_0 product (their activation blocks the CPU oracle's quantiser's), the sandwich norms and the output
-//              scale, the tanh GeGLU, the head norms and the rotary, and the per-layer inputs.
+//              scale, the tanh GeGLU, the head norms and the rotary, the per-layer inputs, and the write of a layer's
+//              keys and values into its place of the position-major pool.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_block -- --ignored --test-threads=1
 // =============================================================================
 
@@ -14,9 +15,10 @@ use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, Lo
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
     PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference, gemma4_geglu_q8_f32,
-    gemma4_head_prep_f32, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32, gemma4_sandwich_f32,
-    head_prep_launch_config, head_reference, per_layer_constants, per_layer_launch_config,
-    per_layer_reference, row_launch_config, sandwich_reference,
+    gemma4_head_prep_f32, gemma4_kv_write_f16, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32,
+    gemma4_sandwich_f32, head_prep_launch_config, head_reference, kv_write_launch_config,
+    per_layer_constants, per_layer_launch_config, per_layer_reference, row_launch_config,
+    sandwich_reference,
 };
 use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -498,4 +500,116 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
         );
         println!("{m} rows of {layers} slices: the reference's per-layer inputs");
     }
+}
+
+/// **A layer's keys and values land at their place of E2B's position-major pool, bit for bit, and nowhere else**: rows
+/// of 512 elements; two sliding layers of 256 written into one row's two halves (offsets 0 and 256) and a full layer of
+/// 512 into another pool; rows at shuffled blocks and scattered positions; random 16-bit patterns, both infinities and
+/// NaNs of either sign among them, copied as they are, and every other element of the pool its fill.
+///
+/// **Mutation caught:** the pitch read as the layer's width (the second half's elements land in the next position), or
+/// the slot left out of the address.
+#[test]
+#[ignore = "a card"]
+fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
+    let bench = bench();
+    let (_module, function) = bench.load(gemma4_kv_write_f16(bench.target).expect("kv write"));
+    let mut draw = Draw(0x5eed_1234);
+    let (pitch, block_positions, blocks, max_blocks) = (512_usize, 16_usize, 6_usize, 4_usize);
+    let fill = 0x3c00_u16;
+    let positions: Vec<u32> = vec![0, 17, 33, 47, 5];
+    let m = positions.len();
+    // each row's table: four shuffled blocks of the six
+    let table: Vec<u32> = (0..m)
+        .flat_map(|row| (0..max_blocks).map(move |b| ((b * 5 + row * 2 + 3) % blocks) as u32))
+        .collect();
+    let block_of =
+        |row: usize| table[row * max_blocks + positions[row] as usize / block_positions] as usize;
+    let halves = |bytes: &[u8]| -> Vec<u16> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|h| u16::from_le_bytes(*h))
+            .collect()
+    };
+    let up_halves = |values: &[u16]| {
+        let bytes: Vec<u8> = values.iter().flat_map(|h| h.to_le_bytes()).collect();
+        bench.upload(&bytes)
+    };
+    let (tb, pb) = (
+        bench.upload(
+            &table
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ),
+        bench.upload(
+            &positions
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        ),
+    );
+    let pool_elements = blocks * block_positions * pitch;
+    for layers in [&[(0_usize, 256_usize), (256, 256)][..], &[(0, 512)][..]] {
+        let (k_pool, v_pool) = (
+            up_halves(&vec![fill; pool_elements]),
+            up_halves(&vec![fill; pool_elements]),
+        );
+        let (mut want_k, mut want_v) = (vec![fill; pool_elements], vec![fill; pool_elements]);
+        for &(offset, width) in layers {
+            let mut k: Vec<u16> = (0..m * width).map(|_| draw.next() as u16).collect();
+            let mut v: Vec<u16> = (0..m * width).map(|_| draw.next() as u16).collect();
+            // both infinities and a quiet NaN of either sign, at the first and last elements of rows
+            for (at, bits) in [
+                (0, 0x7c00),
+                (width - 1, 0xfc00),
+                (width, 0x7e00),
+                (m * width - 1, 0xfe00),
+            ] {
+                k[at] = bits;
+                v[m * width - 1 - at] = bits;
+            }
+            let (kb, vb) = (up_halves(&k), up_halves(&v));
+            let bytes = pool_elements * 2;
+            let (k_view, v_view) = (
+                k_pool.view(offset * 2, bytes - offset * 2).expect("view"),
+                v_pool.view(offset * 2, bytes - offset * 2).expect("view"),
+            );
+            bench.run(
+                &function,
+                kv_write_launch_config(m as u32, width as u32).expect("launch"),
+                &[
+                    Arg::Ptr(&kb),
+                    Arg::Ptr(&vb),
+                    Arg::View(&k_view),
+                    Arg::View(&v_view),
+                    Arg::Ptr(&tb),
+                    Arg::Ptr(&pb),
+                    Arg::U32(width as u32),
+                    Arg::U32(pitch as u32),
+                    Arg::U32(max_blocks as u32),
+                ],
+            );
+            for row in 0..m {
+                let at = (block_of(row) * block_positions
+                    + positions[row] as usize % block_positions)
+                    * pitch
+                    + offset;
+                want_k[at..at + width].copy_from_slice(&k[row * width..(row + 1) * width]);
+                want_v[at..at + width].copy_from_slice(&v[row * width..(row + 1) * width]);
+            }
+        }
+        for (what, pool, want) in [("keys", &k_pool, &want_k), ("values", &v_pool, &want_v)] {
+            let got = halves(&read_bytes(pool, pool_elements * 2));
+            let first = got.iter().zip(want.iter()).position(|(a, b)| a != b);
+            assert_eq!(
+                first, None,
+                "{what} of the layers {layers:?}: element {first:?} differs"
+            );
+        }
+    }
+    assert!(kv_write_launch_config(1, 513).is_none());
+    assert!(kv_write_launch_config(1, 1024).is_none());
 }
