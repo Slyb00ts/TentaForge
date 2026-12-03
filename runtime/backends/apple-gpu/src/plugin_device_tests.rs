@@ -1650,11 +1650,15 @@ fn vm_stat_pages(output: &str, label: &str) -> u64 {
 #[ignore = "requires the Apple GPU; compares the kernel counters with the vm_stat tool"]
 fn the_control_room_counters_are_the_ones_vm_stat_reports() {
     const TOLERANCE: u64 = 2_000;
-    // On Darwin 27 (M5 Max, 128 GB) `vm_stat` reports "Pages free" a steady ~15,000 pages (about
-    // 240 MB) above `vm.page_free_count`, while "File-backed pages" agrees to the page. The
+    // On Darwin 27 (M5 Max, 128 GB) `vm_stat` reports "Pages free" a steady offset above
+    // `vm.page_free_count`, while "File-backed pages" agrees to the page: about 15,000 pages
+    // (240 MB) when this was written on 2026-10-20; on macOS 27.0.1 (26A434) on 2026-12-03 it read
+    // 27,359 with 3.35 million pages free, 26,601 to 26,645 with about 12,600 free (the speculative
+    // count 9,818) and 26,748 to 27,129 with 27,000 to 31,000 free (speculative 3,220), so it is an
+    // offset of the tool's, not outside load. The
     // counter is the conservative side (the room it gives is the smaller), so the free reading
     // may sit above the counters by this much, never below them.
-    const FREE_EXCESS: u64 = 20_000;
+    const FREE_EXCESS: u64 = 32_000;
     let within = |label: &str, seen: u64, first: u64, second: u64, excess: u64| {
         let (low, high) = (first.min(second), first.max(second));
         assert!(
