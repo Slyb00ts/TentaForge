@@ -193,6 +193,12 @@ struct ModelRecord {
         crate::emitter::kernels::paged_flash::AttentionAccumulate,
         u32,
     )>,
+    /// The grid a reused prefix may end on, answered in the effective plan's `prompt-pass` (`parameters[1]`, ADR-0052
+    /// amendment): the engine's [`StepEngine::prompt_cut_grid`], zero (none) for every model but Gemma 4's program.
+    reuse_grid: u64,
+    /// The prefill chunk the workspace was cut for, answered as the effective plan's pass (`prompt-pass`'s
+    /// `parameters[0]`).
+    prompt_pass: u64,
 }
 
 /// A sealed DFlash drafter: its shape and its whole image, read out of the arena (which is given back) into host
@@ -1491,6 +1497,7 @@ impl Models {
             }
             _ => None,
         };
+        let reuse_grid = StepEngine::prompt_cut_grid(&engine);
         let (served, taken_store) = crate::plugin::span::served_for_seal(
             engine,
             &shape,
@@ -1507,9 +1514,11 @@ impl Models {
             .get(&load.0.raw)
             .map(|r| r.security)
             .unwrap_or(device.security);
+        let mut prompt_pass = placement::NVIDIA_PROMPT_PASS;
         if let Some(workspace) = self.workspaces.get_mut(&workspace_raw) {
             workspace.model = Some(model_raw);
             workspace.limits.pool_blocks = limits.pool_blocks;
+            prompt_pass = workspace.policy.prefill_chunk_tokens;
         }
         self.models.insert(
             model_raw,
@@ -1541,6 +1550,8 @@ impl Models {
                         }),
                     )
                 }),
+                reuse_grid,
+                prompt_pass,
             },
         );
         if let Some(record) = self.loads.get_mut(&load.0.raw) {
@@ -1733,6 +1744,14 @@ impl Models {
             record.activation,
             record.accumulate,
         );
+        // the pass is the chunk the workspace was cut for, beside the grid a reused prefix may end on
+        if let Some(entry) = plan
+            .iter_mut()
+            .find(|entry| entry.role == tenta_device::plugin::repr::precision_role::PROMPT_PASS)
+        {
+            entry.parameters[0] = record.prompt_pass;
+            entry.parameters[1] = record.reuse_grid;
+        }
         // a role the card does not list is no row of its plan (role 21 on a one-memory card)
         if !crate::plugin::precision::lists_kv_disk_store(
             record.dev.card.stream_wait_gate().is_ok(),

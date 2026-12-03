@@ -3005,6 +3005,14 @@ impl ResidentServing {
         self.ports.live_grid()
     }
 
+    /// The same runner, with the grid this model's shared prefixes end on that its backend declared in the model's own
+    /// effective plan ([`crate::precision::reuse_grid_of`]). Zero is none: the prefill chunk.
+    #[must_use]
+    pub fn on_radix_grid(mut self, tokens: usize) -> Self {
+        self.ports = self.ports.on_radix_grid(tokens);
+        self
+    }
+
     /// The same runner, permitting a warm seat to be reused across `sharing`. See `ADR-0009`.
     #[must_use]
     pub fn sharing_prefixes(mut self, sharing: PrefixSharing) -> Self {
@@ -3202,6 +3210,9 @@ pub struct ServingPorts {
     move_pool: MovePoolReserved,
     /// The grid a live seat's reuse is rounded down to, or nothing for the prefill chunk.
     live_grid: usize,
+    /// The grid this model's shared prefixes end on that its backend declared (ADR-0052 amendment), or nothing for the
+    /// prefill chunk.
+    radix_grid: usize,
     /// Whether this composition reuses a prefix at all. See `ExecutorFlowRuntime::reusing`.
     reusing: bool,
     /// Whether this composition publishes and attaches shared prompt prefixes (ADR-0052). `true`
@@ -3390,6 +3401,13 @@ impl ServingPorts {
         self.live_grid
     }
 
+    /// The same ports, with the grid the model's shared prefixes end on that its backend declared. Zero is none.
+    #[must_use]
+    pub const fn on_radix_grid(mut self, tokens: usize) -> Self {
+        self.radix_grid = tokens;
+        self
+    }
+
     /// The same ports, dividing a thinking model's answer at these markers.
     ///
     /// A builder rather than a parameter of both constructors: a composition that serves a model
@@ -3550,6 +3568,7 @@ impl ServingPorts {
             cache_tiers: tenta_serving::prefix_tiers::TierBudgets::default(),
             move_pool: MovePoolReserved::ByTheRuntime,
             live_grid: 0,
+            radix_grid: 0,
             reusing: true,
             caching: true,
             swapping: true,
@@ -3683,6 +3702,7 @@ impl ServingPorts {
             cache_tiers: tenta_serving::prefix_tiers::TierBudgets::default(),
             move_pool: MovePoolReserved::ByTheRuntime,
             live_grid: 0,
+            radix_grid: 0,
             reusing: true,
             caching: true,
             swapping: true,
@@ -4251,7 +4271,7 @@ fn assemble_runtime(
     .over_cache_tiers(ports_bag.cache_tiers.clone())
     .map_err(refusal_as_io)?
     .on_live_grid(ports_bag.live_grid)
-    .on_radix_grid(crate::precision::declared_reuse_grid())
+    .on_radix_grid(ports_bag.radix_grid)
     .reusing_prefixes(ports_bag.reusing)
     // **`--prefix-cache`: the shared prompt prefix cache, on unless said off** (ADR-0052). The
     // runtime asks for it only of an executor whose seats rewind and whose backend shares.

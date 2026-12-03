@@ -3,7 +3,8 @@
 // Description: Gemma 4 E2B stepped by the dense engine on an sm_86 card: its logits against the CPU Gemma 4 oracle
 //              within twice the oracle's own drift on the same rows and its greedy tokens the oracle's outside that
 //              drift, under the half and the single-precision attention accumulators; a row's bits alone and in a
-//              batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; the architecture's
+//              batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; every row of prompts
+//              of 2,560 and 8,450 tokens the same however its passes of up to 1,536 rows are cut; the architecture's
 //              golden digests; and the word gather's share of a decode step.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_step -- --ignored --test-threads=1
 // =============================================================================
@@ -34,6 +35,13 @@ const MAX_BLOCKS: usize = 40;
 
 /// The longest prompt the tests feed in one pass: past the sliding window of 512, so the window cuts its rows.
 const LONG_PROMPT: usize = 544;
+
+/// **The cut test's prompts**: 2,560 tokens, and 8,450, past 8,192 positions, so the full layers' split attention walks
+/// its records at 8K and beyond (several heads' and tiles' launches under the in-flight record bound).
+const CUT_PROMPTS: [usize; 2] = [2_560, 8_450];
+
+/// The widest pass the cut test runs: 1,536 rows, so a later pass of 1,024 starts off the 1,024 grid.
+const CUT_PASS: usize = 1_536;
 
 /// **The end-to-end bound of a row against the oracle's, as a factor of the oracle's own drift on that row** (the
 /// coordinator's ruling of 2026-12-03, `evidence/TF-P02-104/nvidia-gemma4-oracle-drift-bound-20261203.md`; until then a
@@ -125,15 +133,23 @@ impl Image {
     }
 
     fn engine(&self, card: &Arc<Card>, accumulate: Option<AttentionAccumulate>) -> DenseEngine {
-        let limits = EngineLimits {
-            seats: SEATS,
-            pool_blocks: SEATS * MAX_BLOCKS,
-            max_blocks: MAX_BLOCKS,
-            max_rows: LONG_PROMPT,
-            verify_lanes: 0,
-            state_pages: 0,
-            attention_accumulate: accumulate,
-        };
+        self.engine_with(
+            card,
+            EngineLimits {
+                seats: SEATS,
+                pool_blocks: SEATS * MAX_BLOCKS,
+                max_blocks: MAX_BLOCKS,
+                max_rows: LONG_PROMPT,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: accumulate,
+            },
+        )
+    }
+
+    /// The engine under `limits`, each seat its own run of `limits.max_blocks` blocks.
+    fn engine_with(&self, card: &Arc<Card>, limits: EngineLimits) -> DenseEngine {
+        let (seats, max_blocks) = (limits.seats, limits.max_blocks);
         let mut engine = DenseEngine::from_gemma4(
             card,
             &self.metadata,
@@ -143,9 +159,9 @@ impl Image {
             false,
         )
         .expect("the engine");
-        for seat in 0..SEATS {
-            let blocks: Vec<u32> = (0..MAX_BLOCKS)
-                .map(|block| (seat * MAX_BLOCKS + block) as u32)
+        for seat in 0..seats {
+            let blocks: Vec<u32> = (0..max_blocks)
+                .map(|block| (seat * max_blocks + block) as u32)
                 .collect();
             engine.set_table_row(seat, &blocks).expect("the table row");
         }
@@ -251,6 +267,61 @@ fn digest(row: &[f32]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
+}
+
+/// FNV-1a over a row's bit patterns a word at a time: the cut test's record of a row, compared bit for bit by hash.
+fn row_hash(row: &[f32]) -> u64 {
+    row.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+        (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// **Seat 0 stepped through `prompt` in passes of `widths`** (the last width repeated to the end) and then through
+/// `decodes`: with `every`, every prompt row read and each row's [`row_hash`]; else the server's reading (none before the
+/// last pass, the last row of the last pass) and the last row's alone; then each decode step's row's bits.
+fn cut_run(
+    engine: &mut DenseEngine,
+    prompt: &[u32],
+    widths: &[usize],
+    every: bool,
+    decodes: &[u32],
+) -> (Vec<u64>, Vec<Vec<u32>>) {
+    let mut hashes = Vec::with_capacity(prompt.len());
+    let mut first = 0;
+    let mut pass = 0;
+    while first < prompt.len() {
+        let width = widths[pass.min(widths.len() - 1)].min(prompt.len() - first);
+        let last = first + width == prompt.len();
+        let read = match (every, last) {
+            (true, _) => RowsRead::Every,
+            (false, true) => RowsRead::Last,
+            (false, false) => RowsRead::None,
+        };
+        engine
+            .step_reading(
+                &rows_of(0, &prompt[first..first + width], first),
+                width,
+                read,
+            )
+            .expect("a pass");
+        if every {
+            for row in 0..width {
+                hashes.push(row_hash(&engine.logits(row).expect("a prompt row")));
+            }
+        } else if last {
+            hashes.push(row_hash(&engine.logits(width - 1).expect("the last row")));
+        }
+        first += width;
+        pass += 1;
+    }
+    let mut rows = Vec::with_capacity(decodes.len());
+    for (step, &token) in decodes.iter().enumerate() {
+        engine
+            .step(&rows_of(0, &[token], prompt.len() + step), 1)
+            .expect("a decode step");
+        rows.push(bits(&engine.logits(0).expect("the decode's row")));
+    }
+    (hashes, rows)
 }
 
 /// **Seat 0 stepped through `prompt` and `decodes` decode steps**: the prompt's last row and one row a decode step, each
@@ -604,6 +675,84 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
         "a chunk reading none answers logits"
     );
     println!("the prefill skip on and off: the same last row");
+}
+
+/// **A row's bits do not depend on where its prompt's passes are cut** (ignored: a card and the E2B file; the grid a
+/// served Gemma 4 prompt is cut, published and reused on: passes of 1,024 rows from position 0; after a reused prefix
+/// of a multiple of 256 rows, one pass to the next multiple of 1,024 and passes of 1,024 from there, a shape these cuts
+/// hold by the same rule rather than run): each of [`CUT_PROMPTS`] on one seat in passes of 1,024 from 0,
+/// in one pass of [`CUT_PASS`] rows and then passes of 1,024 (each starting off the 1,024 grid), and, on the shorter
+/// prompt, in six passes of 256 and then passes of 1,024. Every prompt row is read and compared by its bits' hash, and
+/// four decode steps after the prompt bit for bit; the server's reading (no row before the last pass, the last row of
+/// the last pass) answers the same last row and decode steps on each cut.
+#[test]
+#[ignore = "a card and the E2B file"]
+fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let image = Image::get();
+    let card = card();
+    let longest = CUT_PROMPTS[CUT_PROMPTS.len() - 1];
+    let max_blocks = (longest + 8).div_ceil(16);
+    let mut engine = image.engine_with(
+        &card,
+        EngineLimits {
+            seats: 1,
+            pool_blocks: max_blocks,
+            max_blocks,
+            max_rows: CUT_PASS,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        },
+    );
+    let decodes = prompt(61, 5)[1..].to_vec();
+    for (index, &length) in CUT_PROMPTS.iter().enumerate() {
+        let tokens = prompt(51 + index as u32, length);
+        let mut cuts: Vec<(&str, Vec<usize>)> = vec![
+            ("passes of 1,024 from 0", vec![1_024]),
+            ("1,536 rows, then passes of 1,024", vec![CUT_PASS, 1_024]),
+        ];
+        if index == 0 {
+            cuts.push((
+                "six passes of 256, then passes of 1,024",
+                vec![256, 256, 256, 256, 256, 256, 1_024],
+            ));
+        }
+        let (want_rows, want_decodes) = cut_run(&mut engine, &tokens, &cuts[0].1, true, &decodes);
+        assert_eq!(want_rows.len(), length);
+        for (name, widths) in &cuts {
+            let (rows, decoded) = cut_run(&mut engine, &tokens, widths, true, &decodes);
+            if let Some(row) = (0..length).find(|&row| rows[row] != want_rows[row]) {
+                panic!(
+                    "{length} tokens in {name}: row {row} differs from passes of 1,024 from 0 ({} rows differ)",
+                    (0..length)
+                        .filter(|&row| rows[row] != want_rows[row])
+                        .count()
+                );
+            }
+            assert!(
+                decoded == want_decodes,
+                "{length} tokens in {name}: the decode steps after the prompt differ"
+            );
+            let (last, decoded) = cut_run(&mut engine, &tokens, widths, false, &decodes);
+            assert_eq!(
+                last,
+                vec![want_rows[length - 1]],
+                "{length} tokens in {name}, the server's reading: the last row"
+            );
+            assert!(
+                decoded == want_decodes,
+                "{length} tokens in {name}, the server's reading: the decode steps"
+            );
+        }
+        println!(
+            "{length} tokens: every row and {} decode steps the same in {}",
+            decodes.len(),
+            cuts.iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 /// **The golden digests of E2B on sm_86** (ignored: a card and the E2B file): a prompt of 32 tokens and 24 greedy decode

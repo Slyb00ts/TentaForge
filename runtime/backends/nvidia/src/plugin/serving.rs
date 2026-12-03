@@ -667,6 +667,13 @@ pub(crate) trait StepEngine {
     fn one_budget_ring_record(&self) -> u64 {
         0
     }
+    /// **The grid a prompt may be cut on with the same bits**, zero where the engine states none: the seat capacity's
+    /// `minimum_prefill_chunk` (the host pads an opening by it and rounds a live seat's reuse to it) and the effective
+    /// plan's reuse grid (`prompt-pass`'s `parameters[1]`, ADR-0052 amendment), so a wider pass the host cuts promises and
+    /// reuses on this grid.
+    fn prompt_cut_grid(&self) -> u64 {
+        0
+    }
     /// The bytes one seat's verify lane takes as a record of `P` (zero where the lanes are no records, and in every mode
     /// but the one budget).
     fn one_budget_verify_record(&self) -> u64 {
@@ -3682,6 +3689,7 @@ impl<E: StepEngine> ServedModel<E> {
             });
         }
         let mut capacity = self.seats.capacity(index(slot)?)?;
+        capacity.minimum_prefill_chunk = self.engine.prompt_cut_grid();
         // **A workspace alone on its card answers the blocks its budget can ever hold** (the 3090's 32,867-token request on
         // a 2,383-block range was answered 429 "fits when a request in flight finishes" with nothing in flight: `P` less the
         // recurrent pages and the arenas' slack held 1,902 blocks at most): its block limit, refit from the ledger's reach,

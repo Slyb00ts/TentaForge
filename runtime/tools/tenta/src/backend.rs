@@ -2411,7 +2411,8 @@ pub(crate) fn dspine_passed_over(
 ///   1,792 -> 2,313; 32 clients sharing 75 % of a 4,096-token prompt 198.9 -> 206.7 output tok/s,
 ///   23 of 32 hits and 47,104 reused tokens both ways).
 ///
-/// AMD, Metal, the CPU, a small card and a dense model keep 256.
+/// AMD, Metal, the CPU, a small card and a dense model keep 256 here; Gemma 4 on one card cuts its own
+/// ([`nvidia_gemma4_pass`]).
 pub(crate) const fn wide_exact_pass(
     backend: Backend,
     tensor_group: bool,
@@ -2499,6 +2500,33 @@ pub(crate) fn apple_tested_pass(
         return Some(APPLE_WIDE_PASS);
     }
     let _ = (backend, profiles);
+    None
+}
+
+/// **The exact prompt pass of Gemma 4's program on one NVIDIA card** (printed `pass_rule=gemma4-wide-pass`): the
+/// backend's longest pass (1,024 rows) for a model whose identity is Gemma 4's text decoder, served on one card
+/// (`one_card`: no span, no member). `profiles` is the one model's own (a server of several models resolves each
+/// model's precision and pass over its own profile, `configure_precision`), so the pass is the model's whatever it is
+/// served beside. A row's bits do not depend on the pass that holds it or where in the pass it lies (`sm86_gemma4_step`:
+/// `a_rows_bits_do_not_depend_on_the_pass`, `a_rows_bits_do_not_depend_on_where_the_passes_are_cut`), so each pass
+/// reads every weight once for four times the rows and the products run on taller tiles: on the 3090, served cold, 2K
+/// 0.1126 -> 0.0960 s, 8K 0.4504 -> 0.3853 s, 32K 2.1402 -> 1.8677 s to the first token, the texts the same and the
+/// decode unchanged (`evidence/TF-P02-104/nvidia-gemma4-prompt-pass-20261203.md`). The backend states the engine's cut
+/// grid (256 rows) as this model's reuse grid and least chunk, so a shared prefix still ends on 256, a prompt shorter
+/// than 1,024 tokens still hits, and a request is promised its prompt and 256 positions of padding as before.
+pub(crate) fn nvidia_gemma4_pass(
+    backend: Backend,
+    one_card: bool,
+    profiles: &[tenta_serving::FrozenModelProfile],
+) -> Option<usize> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia)
+        && one_card
+        && matches!(profiles, [profile] if profile.is_gemma4_text())
+    {
+        return Some(tenta_backend_nvidia::plugin::NVIDIA_LONGEST_PROMPT_PASS as usize);
+    }
+    let _ = (backend, one_card, profiles);
     None
 }
 
@@ -5153,6 +5181,38 @@ pub(crate) mod drafter_sizing_tests {
                 apple_tested_pass(apple, &[P::Qwen3827BStockQ4Km, P::Qwen35_08BQ4Km]),
                 None
             );
+        }
+    }
+
+    /// **Mutation.** Drop the one-card condition, or take any Gemma 4 among the profiles, and an assertion below fails.
+    #[test]
+    fn only_gemma4_on_one_nvidia_card_cuts_the_wide_pass() {
+        use tenta_serving::FrozenModelProfile as P;
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert_eq!(
+                nvidia_gemma4_pass(backend, true, &[P::Gemma4E2bQatQ4_0]),
+                None
+            );
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let nvidia = Backend::Nvidia;
+            assert_eq!(
+                nvidia_gemma4_pass(nvidia, true, &[P::Gemma4E2bQatQ4_0]),
+                Some(1_024)
+            );
+            // across cards, another model's profile or no profile: 256; the rule is asked one model's own profile, never a
+            // list of several
+            assert_eq!(
+                nvidia_gemma4_pass(nvidia, false, &[P::Gemma4E2bQatQ4_0]),
+                None
+            );
+            assert_eq!(
+                nvidia_gemma4_pass(nvidia, true, &[P::BielikQ4Km, P::Gemma4E2bQatQ4_0]),
+                None
+            );
+            assert_eq!(nvidia_gemma4_pass(nvidia, true, &[P::BielikQ4Km]), None);
+            assert_eq!(nvidia_gemma4_pass(nvidia, true, &[]), None);
         }
     }
 

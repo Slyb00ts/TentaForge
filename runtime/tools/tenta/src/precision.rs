@@ -1061,21 +1061,13 @@ pub(crate) fn sends_graph_plan(realization: &str, speech: bool) -> bool {
         || (speech && realization == tenta_serving::graph::APPLE_GPU_REALIZATION_ID)
 }
 
-/// The grid a shared prefix may end on that the backend declared in its effective plan's
-/// prompt-pass entry (`parameters[1]`, ADR-0052 amendment); zero when it declared none.
-static REUSE_GRID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Keeps the declared reuse grid of the last load, or zero.
-pub(crate) fn keep_reuse_grid(plan: Option<&[Role]>) {
-    let grid = plan
-        .and_then(|plan| plan.iter().find(|entry| entry.role == role::PROMPT_PASS))
-        .map_or(0, |entry| entry.parameters[1] as usize);
-    REUSE_GRID.store(grid, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The grid [`keep_reuse_grid`] kept.
-pub(crate) fn declared_reuse_grid() -> usize {
-    REUSE_GRID.load(std::sync::atomic::Ordering::Relaxed)
+/// **The grid a shared prefix may end on that the backend declared for one model** in that model's effective plan's
+/// prompt-pass entry (`parameters[1]`, ADR-0052 amendment); zero when it declared none or the backend offers no plan.
+/// Read from each model's own plan ([`crate::serve::ResidentServing::on_radix_grid`]): a grid is a model's, never the
+/// process's.
+pub(crate) fn reuse_grid_of(plan: Option<&[Role]>) -> usize {
+    plan.and_then(|plan| plan.iter().find(|entry| entry.role == role::PROMPT_PASS))
+        .map_or(0, |entry| entry.parameters[1] as usize)
 }
 
 /// **What the engines compute, as the backend's effective plan says** (ABI 22

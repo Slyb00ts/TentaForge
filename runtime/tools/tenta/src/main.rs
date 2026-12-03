@@ -6122,6 +6122,8 @@ fn resident_composition(
     } else {
         (framing_of(arguments)?, chat_template_of(arguments)?)
     };
+    // the grid a shared prefix of this model ends on, as its backend declared it in this model's own plan
+    let radix_grid = precision::reuse_grid_of(session.precision_plan()?.as_deref());
     let resident = serve::ResidentServing::over(session, context_window, framing, chat_template)?;
     // Detection already chose the reasoning markers from the template; an absent flag must not
     // overwrite them with "none".
@@ -6138,6 +6140,7 @@ fn resident_composition(
             name,
         )?)
         .on_live_grid(arguments.prefix_grid)
+        .on_radix_grid(radix_grid)
         .reusing_prefixes(arguments.prefix_reuse)
         .caching_prefixes(arguments.prefix_cache)
         .swapping_seats(swap_host_bytes(arguments)? > 0)
@@ -20560,6 +20563,12 @@ fn precision_of(
             (Some(rows), "wide-encoder-pass")
         } else if let Some(rows) = backend::apple_tested_pass(arguments.backend, &profiles) {
             (Some(rows), "apple-tested-pass")
+        } else if let Some(rows) = backend::nvidia_gemma4_pass(
+            arguments.backend,
+            arguments.member.is_none() && arguments.devices.len() <= 1,
+            &profiles,
+        ) {
+            (Some(rows), "gemma4-wide-pass")
         } else {
             (None, "default")
         };
@@ -20677,7 +20686,6 @@ fn confirm_precision(
     // boundary as an in-process backend's does; a backend that offers no plan group computes the
     // native path, which its load already held the plan's required parts to.
     let plan = session.precision_plan()?;
-    precision::keep_reuse_grid(plan.as_deref());
     let Some(plan) = plan else {
         let effective = precision::Effective {
             prompt: ("exact", None),

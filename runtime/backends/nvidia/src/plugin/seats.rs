@@ -889,8 +889,9 @@ impl NvidiaSeatPool {
     }
 
     /// **`get_seat_capacity`'s seat figures.** No prefix store is kept (every park is a miss), so
-    /// every prefix figure is zero; the engine runs a pass of any length up to its rows, so it asks
-    /// for no minimum prefill chunk (zero: the host keeps its own).
+    /// every prefix figure is zero; the engine runs a pass of any length up to its rows, so the pool
+    /// asks for no minimum prefill chunk (zero: the host keeps its own; the served model answers its engine's
+    /// `StepEngine::prompt_cut_grid` in its place).
     pub(crate) fn capacity(&self, seat: usize) -> NvidiaResult<SeatCapacityRepr> {
         self.admit(seat)?;
         Ok(SeatCapacityRepr {

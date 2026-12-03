@@ -995,6 +995,17 @@ impl NvidiaResidentEngine {
 }
 
 impl StepEngine for NvidiaResidentEngine {
+    /// Gemma 4's program: 256 rows ([`crate::plugin::placement::NVIDIA_PROMPT_PASS`]), whose rows are the same bits
+    /// however its prompt is cut and wherever a row lies in its pass (`sm86_gemma4_step`'s pass tests).
+    fn prompt_cut_grid(&self) -> u64 {
+        match self {
+            Self::Dense(engine) if engine.runs_gemma4() => {
+                crate::plugin::placement::NVIDIA_PROMPT_PASS
+            }
+            _ => 0,
+        }
+    }
+
     fn pass_over_drafter(&mut self, on: bool) {
         if let Self::Card(engine) = self {
             engine.set_pass_over(on);
