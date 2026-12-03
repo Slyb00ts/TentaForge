@@ -225,6 +225,11 @@ impl StepEngine for DenseEngine {
         Self::stage_seat(self, seat);
     }
 
+    fn staged_pass_refusal(&self) -> Option<&'static str> {
+        self.runs_gemma4()
+            .then_some(crate::dense::GEMMA4_STAGED_PASS_REFUSED)
+    }
+
     /// A host store's registered bytes, and the tier's bounce and spill sets where the store is the tier.
     fn store_registered_bytes(&self) -> u64 {
         self.kv_stream().host_bytes() + self.bounce_bytes()

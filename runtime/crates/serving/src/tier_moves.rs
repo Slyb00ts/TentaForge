@@ -23,7 +23,7 @@ use tenta_device::plugin::repr::TransferSegmentRepr;
 
 /// **The size of one chunk of a model's move pool** (the AMD agent's shape of 2026-11-17): 256 MiB, registered once; a
 /// 7.7 GB image is 31 of them, and 64 segments a move cover images to 16 GiB.
-pub(crate) const MOVE_CHUNK_BYTES: u64 = 256 << 20;
+pub const MOVE_CHUNK_BYTES: u64 = 256 << 20;
 
 /// **Why a reservation holds less than the tier's share.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

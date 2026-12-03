@@ -52,6 +52,9 @@ use tenta_schedule::shared_kv::RowsRead;
 #[path = "dense_gemma4.rs"]
 mod gemma4;
 use gemma4::Gemma4Part;
+pub(crate) use gemma4::{
+    GEMMA4_STAGED_PASS_REFUSED, gemma4_step_buffer_sizes, gemma4_weight_sizes,
+};
 
 type R<T> = Result<T, EngineError>;
 
@@ -582,20 +585,37 @@ struct DenseBuffers {
 }
 
 impl DenseBuffers {
+    /// **The bytes of the buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits**, in the fields'
+    /// order (the two pick records apart): what [`Self::new`] allocates and a program's working set prices.
+    fn sizes(limits: &EngineLimits, vocabulary: u32) -> [u64; 8] {
+        let rows = limits.max_rows as u64;
+        [
+            u64::from(vocabulary) * 4 * rows,
+            16 * rows,
+            16 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows * limits.max_blocks as u64,
+        ]
+    }
+
     /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits.
     fn new(card: &Arc<Card>, limits: &EngineLimits, vocabulary: u32) -> R<Self> {
-        let rows = limits.max_rows;
+        let [logits, first, second, ids, chain_src, pos, lens, table] =
+            Self::sizes(limits, vocabulary).map(|bytes| usize::try_from(bytes).map_err(fail));
         Ok(Self {
-            logits: held::step_zeros(card, vocabulary as usize * 4 * rows)?,
+            logits: held::step_zeros(card, logits?)?,
             picked: [
-                held::step_zeros(card, 16 * rows)?,
-                held::step_zeros(card, 16 * rows)?,
+                held::step_zeros(card, first?)?,
+                held::step_zeros(card, second?)?,
             ],
-            ids: held::step_zeros(card, 4 * rows)?,
-            chain_src: held::step_zeros(card, 4 * rows)?,
-            pos: held::step_zeros(card, 4 * rows)?,
-            lens: held::step_zeros(card, 4 * rows)?,
-            table: held::step_zeros(card, 4 * rows * limits.max_blocks)?,
+            ids: held::step_zeros(card, ids?)?,
+            chain_src: held::step_zeros(card, chain_src?)?,
+            pos: held::step_zeros(card, pos?)?,
+            lens: held::step_zeros(card, lens?)?,
+            table: held::step_zeros(card, table?)?,
         })
     }
 }
@@ -1321,6 +1341,13 @@ impl DenseEngine {
     #[must_use]
     pub fn shape(&self) -> &DenseShape {
         self.program.shape()
+    }
+
+    /// **Whether the engine runs Gemma 4's program** ([`DenseProgram::Gemma4`]): the roads it does not take are refused by
+    /// name.
+    #[must_use]
+    pub const fn runs_gemma4(&self) -> bool {
+        matches!(self.program, DenseProgram::Gemma4(_))
     }
 
     /// Writes seat `slot`'s block-table row (pool block ids of its positions, in order); entries past `row` keep

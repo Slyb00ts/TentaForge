@@ -911,6 +911,11 @@ pub(crate) trait StepEngine {
     fn stage_seat(&mut self, seat: Option<usize>) {
         let _ = seat;
     }
+    /// **Why this engine steps no seat staged from the key/value disk tier**, `None` where its passes read the stage
+    /// window: a program with no staged pass names itself (Gemma 4's, `dense::GEMMA4_STAGED_PASS_REFUSED`).
+    fn staged_pass_refusal(&self) -> Option<&'static str> {
+        None
+    }
     /// The host bytes the store has registered now (zero for an engine without a store).
     fn store_registered_bytes(&self) -> u64 {
         0
@@ -4179,6 +4184,22 @@ impl<E: StepEngine> ServedModel<E> {
         self.admit_blocks(&reaches)
     }
 
+    /// **A step of a seat staged from the key/value disk tier refused by name before anything moves** (a peek at the
+    /// table's staged region, and on a one-depth tier its tiered region, before the room road, any rise and any mapping),
+    /// where the engine runs no staged pass ([`StepEngine::staged_pass_refusal`]: Gemma 4's program, as AMD's).
+    ///
+    /// # Errors
+    /// One of `seats` is the staged seat and the engine steps none.
+    fn refuse_a_staged_seat(&self, seats: impl IntoIterator<Item = usize>) -> NvidiaResult<()> {
+        if let Some(why) = self.engine.staged_pass_refusal()
+            && let Some(staged) = self.seats.staged_seat().or(self.seats.tiered_seat())
+            && seats.into_iter().any(|seat| seat == staged)
+        {
+            return Err(NvidiaRefusal::NotComputed(why.to_owned()));
+        }
+        Ok(())
+    }
+
     /// **Makes a batch's room on the shared room road before anything runs** (ADR-0069 N1, a pool spilling into a host
     /// store over one card's device; AMD's `room_for_reach`): every seat of the window, the recurrent pages no seat holds
     /// given back first where the batch outgrows the free blocks, then one `SeatPool::card_room_for` for the whole
@@ -4192,6 +4213,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// A seat or a reach outside the window, the store's pages refused, the room short, or the device's refusal of a
     /// backing, a drain, a copy or a row.
     fn admit_room(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        self.refuse_a_staged_seat(runs.iter().map(|&(seat, ..)| seat))?;
         let reaches: Vec<(usize, usize)> =
             runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
         for &(seat, reach) in &reaches {
@@ -5070,6 +5092,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// Maps `seat` through `reach` and hands its row to the engine; a run from zero zeroes the
     /// seat's state first.
     fn prepare(&mut self, seat: usize, reach: usize, from_zero: bool) -> NvidiaResult<()> {
+        self.refuse_a_staged_seat([seat])?;
         // the step writes from where the seat stands (or from zero): only blocks below it may spill
         let before = if from_zero {
             0
@@ -5287,6 +5310,8 @@ mod tests {
         image_rows: Vec<usize>,
         /// An engine that folds runs of any length in one pass (the hybrid engine without a drafter).
         mixed: bool,
+        /// The engine runs no staged pass, by this sentence (Gemma 4's program).
+        staged_refused: Option<&'static str>,
         /// A snapshot record the card refuses (`Some(true)`), one the engine keeps none of (`Some(false)`); `None` the default.
         record_refused: std::cell::Cell<Option<bool>>,
         /// What the card reports free.
@@ -5707,6 +5732,9 @@ mod tests {
     impl StepEngine for FakeEngine {
         fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
             self.card_steps.as_deref()
+        }
+        fn staged_pass_refusal(&self) -> Option<&'static str> {
+            self.staged_refused
         }
 
         fn encode_window(&self) -> usize {
@@ -9713,6 +9741,42 @@ mod tests {
                 Some("staged-request: the staged request holds the room")
             )
         );
+    }
+
+    /// **A step of the seat staged from the disk tier is refused by name before anything moves where the engine runs no
+    /// staged pass** (Gemma 4's program, `dense::GEMMA4_STAGED_PASS_REFUSED`; the coordinator's ruling of 2026-12-03): over
+    /// [`staged_one_depth`], a prompt on the staged seat 0 answers `NOT_COMPUTED` with the program's sentence and its seat
+    /// holds what it held; the same prompt on an engine that runs the staged pass is admitted past that peek, and a prompt
+    /// on another seat is never refused by it.
+    ///
+    /// **Mutation.** Drop the peek in `admit_room`: the first row is admitted and fails; peek at the staged region alone
+    /// (not the one-depth tier's): the same.
+    #[test]
+    fn a_staged_seat_is_refused_by_name_where_the_engine_runs_no_staged_pass() {
+        let mut served = staged_one_depth();
+        served.engine.staged_refused = Some(crate::dense::GEMMA4_STAGED_PASS_REFUSED);
+        let held = served.seats().held(0);
+        let row = served.row_bytes();
+        let Err(refused) = served.execute_payload(true, &payload(0, 0, &[1, 2, 3]), row) else {
+            panic!("the staged seat stepped");
+        };
+        assert!(
+            matches!(&refused, NvidiaRefusal::NotComputed(why) if why == crate::dense::GEMMA4_STAGED_PASS_REFUSED),
+            "{refused:?}"
+        );
+        assert_eq!(served.seats().held(0), held, "nothing moved");
+        assert_eq!(
+            served.seats().tiered_seat(),
+            Some(0),
+            "still the staged seat"
+        );
+        // another seat is not refused by the peek
+        assert!(served.refuse_a_staged_seat([1, 2]).is_ok());
+        // an engine that runs the staged pass passes the peek
+        let mut served = staged_one_depth();
+        assert!(served.refuse_a_staged_seat([0]).is_ok());
+        served.engine.staged_refused = Some(crate::dense::GEMMA4_STAGED_PASS_REFUSED);
+        assert!(served.refuse_a_staged_seat([0]).is_err());
     }
 
     /// **The admission of a step whose seat asks its first page beside the staged request answers the wait on it before

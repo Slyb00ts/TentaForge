@@ -4084,6 +4084,8 @@ pub(crate) trait PlanReadings {
     fn ceiling_on(&self, ordinal: u64) -> Option<CeilingOnDevice>;
     /// [`PluginHost::declares_one_budget_pool`].
     fn declares_one_budget_pool(&self) -> io::Result<bool>;
+    /// [`PluginHost::declares_prefix_transfer_async`].
+    fn declares_prefix_transfer_async(&self) -> io::Result<bool>;
     /// [`PluginHost::declares_seat_lifecycle`].
     fn declares_seat_lifecycle(&self) -> io::Result<bool>;
     /// [`PluginHost::device_probe`].
@@ -4153,6 +4155,9 @@ pub(crate) trait PlanReadings {
 impl PlanReadings for PluginHost {
     fn ceiling(&self) -> Option<crate::memory_ceiling::MemoryCeiling> {
         Self::ceiling(self)
+    }
+    fn declares_prefix_transfer_async(&self) -> io::Result<bool> {
+        Self::declares_prefix_transfer_async(self)
     }
     fn ceiling_on(&self, ordinal: u64) -> Option<CeilingOnDevice> {
         Self::ceiling_on(self, ordinal)

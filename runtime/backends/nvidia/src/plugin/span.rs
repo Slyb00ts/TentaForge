@@ -659,6 +659,39 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let mut weights = ResidentWeights::of(sealed);
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02): one card, a
+    // half-precision pool, built from the sealed arena's two spans read back as the image the program reads (each source
+    // at its destination offset in its span), its pool under the one byte budget where the plan names it
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::GEMMA4_ONE_CARD.to_owned(),
+            ));
+        }
+        if kv_e4m3 {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::GEMMA4_HALF_POOL.to_owned(),
+            ));
+        }
+        let span = |(base, length): (u64, u64)| -> NvidiaResult<Vec<u8>> {
+            let mut bytes =
+                vec![0_u8; usize::try_from(length).map_err(|_| NvidiaRefusal::TooLarge)?];
+            sealed.arena.read_at(base, &mut bytes)?;
+            Ok(bytes)
+        };
+        let (image_weights, image_constants) =
+            (span(sealed.weights_span)?, span(sealed.constants_span)?);
+        return crate::dense::DenseEngine::from_gemma4(
+            card,
+            &sealed.metadata,
+            &image_weights,
+            &image_constants,
+            limits,
+            one_budget,
+        )
+        .map(|engine| NvidiaResidentEngine::Dense(Box::new(engine)))
+        .map_err(not_computed);
+    }
     if kv_e4m3 && cards.is_some() {
         return Err(NvidiaRefusal::NotComputed(
             "the E4M3 key/value cache is built for one card; a tensor group of it is not built"
@@ -1522,6 +1555,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn staged_pass_refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Dense(engine) => StepEngine::staged_pass_refusal(&**engine),
+            _ => None,
+        }
+    }
+
     fn store_registered_bytes(&self) -> u64 {
         match self {
             Self::Card(engine) => engine.store_registered_bytes(),
@@ -2290,6 +2330,9 @@ pub(crate) fn tensor_placement_with(
     compute_capability: Option<(u32, u32)>,
     verify_lanes: Option<u64>,
 ) -> Result<Vec<TensorPlacementRepr>, String> {
+    if tenta_pool_runtime::closed_gemma4(shape).is_some() {
+        return Err(placement::GEMMA4_ONE_CARD.to_owned());
+    }
     let ranks = query.ranks as usize;
     if ranks > NVIDIA_TENSOR_MAX_RANKS {
         return Err(format!(

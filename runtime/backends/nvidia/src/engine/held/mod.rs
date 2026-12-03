@@ -128,6 +128,11 @@ pub fn weights_on_card_bytes(
     if crate::plugin::dense_card_profile(profile) {
         return dense_weights(tensors, integrated);
     }
+    // Gemma 4's program of the dense engine (`dense::DenseEngine::from_gemma4`)
+    if profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+        return crate::dense::gemma4_weight_sizes(tensors)
+            .map(|sizes| held_bytes(sizes, integrated));
+    }
     if !crate::plugin::hybrid_card_profile(profile) {
         return None;
     }
@@ -684,6 +689,89 @@ mod tests {
         tensors.retain(|source| source.name != "blk.7.ffn_down.weight");
         assert_eq!(
             weights_on_card_bytes("amd-dense-native", &tensors, None, true),
+            None
+        );
+    }
+
+    /// **Gemma 4's text weights are priced as its program uploads them** (`dense::DenseEngine::from_gemma4`): a `Q4_0`
+    /// matrix its nibbles (16 bytes a block of 32) and its `f16` scales (2 bytes a block) as two buffers, the `Q6_K` word
+    /// table interleaved in whole groups of 32 rows (E2B's 262,144 rows stay at their stored bytes), the `F16` per-layer
+    /// projection and every `F32` vector as stored, and neither the full layers' `rope_freqs` nor a layer's output scale,
+    /// which the host reads; a record of an encoding the program does not read is the arena's to price.
+    ///
+    /// **Mutations caught:** a `Q4_0` matrix priced as one buffer at its stored bytes, or the two host-read vectors uploaded.
+    #[test]
+    fn gemma4_texts_weights_are_priced_as_its_program_uploads_them() {
+        use tenta_execution_artifact::{GEMMA4_F16, GEMMA4_F32, GEMMA4_Q6_K};
+        let q4_0 = tenta_core_types::encoding_code::Q4_0_SOURCE;
+        let tensor = |name: &str, dimensions: Vec<u64>, encoding: u32| {
+            let values: u64 = dimensions.iter().product();
+            let length = match encoding {
+                _ if encoding == q4_0 => values / 32 * 18,
+                GEMMA4_Q6_K => values / 256 * 210,
+                GEMMA4_F16 => values * 2,
+                _ => values * 4,
+            };
+            tenta_execution_artifact::ManifestTensorDescriptor {
+                role: 0,
+                name: name.to_owned(),
+                dimensions,
+                encoding,
+                span: 0,
+                offset: 0,
+                length,
+                alignment: 256,
+                chunks: Vec::new(),
+                hash: tenta_core_types::hash::ContentHash::new(
+                    tenta_core_types::hash::SchemaId::new("tentaforge-model-tensor", 2)
+                        .expect("a schema"),
+                    [0; 32],
+                ),
+                provenance: "fixture".to_owned(),
+            }
+        };
+        let mut tensors = vec![
+            tensor("token_embd.weight", vec![1_536, 262_144], GEMMA4_Q6_K),
+            tensor(
+                "per_layer_model_proj.weight",
+                vec![1_536, 8_960],
+                GEMMA4_F16,
+            ),
+            tensor("rope_freqs.weight", vec![256], GEMMA4_F32),
+            tensor("output_norm.weight", vec![1_536], GEMMA4_F32),
+            tensor("blk.0.attn_q.weight", vec![1_536, 2_048], q4_0),
+            tensor("blk.0.attn_norm.weight", vec![1_536], GEMMA4_F32),
+            tensor("blk.0.layer_output_scale.weight", vec![1], GEMMA4_F32),
+        ];
+        let blocks = 1_536 * 2_048 / 32;
+        let expected = held_bytes(
+            [
+                262_144 * 6 * 210,
+                1_536 * 8_960 * 2,
+                1_536 * 4,
+                blocks * 16,
+                blocks * 2,
+                1_536 * 4,
+            ],
+            false,
+        );
+        assert_eq!(
+            weights_on_card_bytes(
+                tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+                &tensors,
+                None,
+                false
+            ),
+            Some(expected)
+        );
+        tensors.push(tensor("blk.0.ffn_up.weight", vec![1_536, 6_144], 3));
+        assert_eq!(
+            weights_on_card_bytes(
+                tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+                &tensors,
+                None,
+                false
+            ),
             None
         );
     }

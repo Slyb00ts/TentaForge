@@ -72,8 +72,13 @@ fn model_path() -> PathBuf {
     )
 }
 
-/// The admitted snapshot as `begin_model_load` takes it.
+/// The admitted snapshot as `begin_model_load` takes it: Gemma 4's text block's the one its session plans with
+/// (`gemma4_artifact::gemma4_load_snapshot`, the snapshot its manifest names).
 fn snapshot_of(model: &AdmittedModel) -> ModelSnapshotRepr {
+    if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+        return tenta_serving::gemma4_artifact::gemma4_load_snapshot(model)
+            .expect("the Gemma 4 load snapshot");
+    }
     let snapshot = model.snapshot().expect("the snapshot");
     let hash = |hash| ContentHashRepr::of(hash).expect("a hash");
     ModelSnapshotRepr {
@@ -256,6 +261,138 @@ fn graph_falls(seat: &SeatContextRepr, widths: &[u32], pass: &str) -> Vec<(u32, 
     falls
 }
 
+/// **A sealed load through the words**: the seat context of the model, the load's context and workspace policy, and
+/// the working set the pricing word answered beside its manifest.
+struct Sealed {
+    seat: SeatContextRepr,
+    context: ModelLoadContextRepr,
+    policy: WorkspacePolicyRepr,
+    working: tenta_device::plugin::repr::WorkingSetRepr,
+}
+
+/// **`model`'s manifest `produced` planned, uploaded through group 13 and sealed on `device`** as the host loads it: the
+/// working set priced beside the manifest and its resident metadata, a workspace of [`SEATS`] ids over `positions` under
+/// one byte budget `P` (the plan's `pool-accounting` role), every chunk written and the model sealed.
+fn load_through_the_words(
+    adapter: &mut tenta_device::plugin::hosting::InProcessAdapter,
+    device: tenta_device::plugin::repr::DeviceHandle,
+    model: &AdmittedModel,
+    produced: &tenta_serving::producer::ProducedManifest,
+    snapshot: &ModelSnapshotRepr,
+    positions: u64,
+) -> Sealed {
+    let plan = [Role::request(
+        role::POOL_ACCOUNTING,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [1, 0, 0, 0],
+    )];
+    let manifest_bytes = produced.manifest().encode().expect("encoded");
+    let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
+    let metadata_hash =
+        ContentHashRepr::of(&produced.metadata_address().expect("the metadata's address"))
+            .expect("a hash");
+    let working = adapter
+        .plan_working_set(
+            device,
+            &snapshot.shape,
+            Some((&manifest_bytes, artifact_hash)),
+            Some((produced.metadata(), metadata_hash)),
+            SEATS,
+            positions,
+            &plan,
+        )
+        .expect("the working set");
+
+    static PARENT: u8 = 1;
+    let endpoint = SourceParentEndpoint {
+        struct_size: std::mem::size_of::<SourceParentEndpoint>(),
+        revision: 1,
+        reserved: 0,
+        context: std::ptr::from_ref(&PARENT).cast_mut().cast(),
+        callback: Some(source_parent),
+    };
+    let installation = SourceOperationContext {
+        row_id: 0,
+        row_incarnation: 0,
+        operation_nonce: 0,
+        ..source_context(1)
+    };
+    let mut install_reply: Option<SourceParentInstallReply> = None;
+    adapter
+        .install_source_parent(device, &endpoint, &installation, &mut install_reply)
+        .expect("installed");
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        source_operation: source_context(4),
+    };
+    let policy = WorkspacePolicyRepr {
+        struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        pool_reserved: 0,
+        pool_value: P,
+        weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+        weights_on_card_value: 0,
+        kv_in_host: 0,
+        seats: SEATS as u32,
+        seats_reserved: 0,
+        selected_context: positions,
+        prefill_chunk_tokens: CHUNK,
+    };
+    let mut reply: Option<SourceModelBeginReply> = None;
+    let pair = adapter
+        .begin_model_load(
+            device,
+            &context,
+            &manifest_bytes,
+            artifact_hash,
+            snapshot,
+            &policy,
+            &mut reply,
+        )
+        .expect("begun");
+    let mut answer = vec![Role::UNWRITTEN; plan.len()];
+    adapter
+        .set_precision_plan(pair.load, &context, &plan, &mut answer)
+        .expect("the plan");
+    produced
+        .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
+            adapter
+                .write_model_chunk(
+                    pair.load,
+                    &context,
+                    chunk.component,
+                    chunk.offset,
+                    chunk.bytes,
+                    ContentHashRepr::of(&chunk.hash).expect("a hash"),
+                )
+                .expect("a chunk written");
+            Ok(())
+        })
+        .expect("the upload");
+    let sealed = adapter
+        .seal_model(pair.load, pair.workspace, &context)
+        .expect("sealed");
+
+    let seat = SeatContextRepr {
+        struct_size: std::mem::size_of::<SeatContextRepr>(),
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        model: sealed,
+        workspace: pair.workspace,
+        slot: 0,
+        reserved: 0,
+    };
+    Sealed {
+        seat,
+        context,
+        policy,
+        working,
+    }
+}
+
 /// **What the card holds after the seal is what the words price** (the memory contract's C6, ABI 51), the target alone:
 /// see [`measure`].
 #[test]
@@ -291,6 +428,245 @@ fn the_dense_model_holds_what_the_words_price() {
         PathBuf::from,
     );
     measure(&path, None, false);
+}
+
+/// The Gemma 4 E2B file the program's card tests read.
+const GEMMA4_E2B: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+
+/// **[`what_the_card_holds_after_the_seal_is_what_the_words_price`] for Gemma 4 E2B** (profile kind 16, the dense engine's
+/// Gemma 4 program, ADR-0016 amendment of 2026-12-02): its weights as the program uploads them (each `Q4_0` matrix split
+/// into nibbles and scales, the word table interleaved), its pool of 9 rows of 512 a block under the one byte budget, and
+/// its step buffers with the two angle tables of every position a seat's blocks reach.
+#[test]
+#[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Gemma 4 E2B Q4_0 file"]
+fn the_gemma4_model_holds_what_the_words_price() {
+    measure(
+        &PathBuf::from(tenta_test_models::path(GEMMA4_E2B)),
+        None,
+        true,
+    );
+}
+
+/// **Gemma 4 E2B loaded through the words decodes the tokens of its program built directly**: the model admitted, its
+/// manifest produced, uploaded through group 13 into a workspace under one byte budget and sealed ([`load_through_the_words`]),
+/// a seat acquired and promised, a prompt of text (a beginning-of-text token and seven words' ids) and 32 greedy decode
+/// steps through the served model's prompt and decode words; then, with the backend given back, `DenseEngine::from_gemma4`
+/// built from the same uploaded image on the same card and stepped through the same prompt and greedy steps. The two
+/// token runs are equal, and so is every row's bits (the prompt's last row and each decode step's), and the run is more
+/// than one token repeated.
+///
+/// **Mutation.** Build the served engine from another span (the constants' bytes as the weights), or seal it with the
+/// wire shape's limits: the load refuses or the tokens differ; a program that decodes one token whatever it reads fails
+/// the distinct tokens' check.
+#[test]
+#[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Gemma 4 E2B Q4_0 file"]
+fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
+    use tenta_device::plugin::repr::BatchedStepRepr;
+    const PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
+    const DECODES: usize = 32;
+    const WINDOW: u64 = 4_096;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut admission = ModelAdmissionBody::prepare();
+    assert!(
+        AdmittedModel::admit(
+            &mut admission,
+            std::path::Path::new(tenta_test_models::path(GEMMA4_E2B))
+        ),
+        "admitted"
+    );
+    let model = admission.model().expect("the admitted model");
+    let schema = ManifestProducer::decoder_binding_schema().expect("the binding schema");
+    let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
+    let snapshot = snapshot_of(model);
+    let vocabulary = snapshot.shape.vocabulary as usize;
+    let prompt = PROMPT.to_vec();
+    // FNV-1a over a row's bits
+    let digest = |row: &[f32]| -> u64 {
+        row.iter()
+            .flat_map(|value| value.to_bits().to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+    };
+    let argmax = |row: &[f32]| -> u32 {
+        let mut best = 0;
+        for (index, &value) in row.iter().enumerate() {
+            if !value.is_nan() && (row[best].is_nan() || value > row[best]) {
+                best = index;
+            }
+        }
+        u32::try_from(best).expect("a token")
+    };
+
+    // through the words
+    let mut adapter = hosting::in_process_adapter(1).expect("the adapter builds");
+    let backend = adapter
+        .create(BackendCreateInfo {
+            struct_size: std::mem::size_of::<BackendCreateInfo>(),
+            abi_version: PLUGIN_ABI_VERSION,
+            generation: u32::try_from(adapter.generation()).expect("small"),
+            security: SECURITY,
+        })
+        .expect("created");
+    let device = adapter
+        .open_device(backend, 1, SECURITY)
+        .expect("card 0 opens");
+    let Sealed { seat, context, .. } =
+        load_through_the_words(&mut adapter, device, model, &produced, &snapshot, WINDOW);
+    let slot = adapter.acquire_seat(&seat).expect("a seat").seat;
+    let at = SeatContextRepr { slot, ..seat };
+    assert!(
+        adapter.reserve_seat(&at, WINDOW).expect("asked").granted > 0,
+        "the seat is promised its window"
+    );
+    let served = {
+        let mut state = crate::plugin::models::models();
+        let dev = state.device_of_model(seat.model).expect("the device");
+        state
+            .served(
+                &dev,
+                &at,
+                tenta_device::plugin::groups::GroupFunction::GetSeatCapacity,
+            )
+            .expect("the served model")
+    };
+    let through_the_words = served
+        .with(|model| {
+            assert!(
+                matches!(
+                    model.engine_mut(),
+                    crate::plugin::span::NvidiaResidentEngine::Dense(engine) if engine.runs_gemma4()
+                ),
+                "the dense engine's Gemma 4 program"
+            );
+            let mut row = model.prefill(slot, 0, &prompt, vocabulary * 4)?;
+            let mut tokens = Vec::with_capacity(DECODES);
+            let mut digests = Vec::with_capacity(DECODES + 1);
+            for step in 0..DECODES {
+                digests.push(digest(&row));
+                let token = argmax(&row);
+                tokens.push(token);
+                let mut presence = [0_u8];
+                row = model.decode_batched(
+                    &[BatchedStepRepr {
+                        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                        slot,
+                        token,
+                        position: (prompt.len() + step) as u64,
+                    }],
+                    &mut presence,
+                    vocabulary * 4,
+                )?;
+                assert_eq!(presence, [1]);
+            }
+            digests.push(digest(&row));
+            Ok((tokens, digests))
+        })
+        .expect("the served steps");
+    drop(served);
+    adapter
+        .release_workspace(seat.workspace, &context)
+        .expect("the workspace");
+    adapter
+        .release_model(seat.model, &context)
+        .expect("released");
+    adapter.close_device(device).expect("the device closes");
+    adapter.destroy(backend).expect("the backend goes");
+    drop(adapter);
+    // the tables give the card back, so this process opens it once more
+    executor::reset();
+
+    // the program built directly from the image the words carried
+    let metadata = {
+        let binding = tenta_execution_artifact::BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        tenta_serving::gemma4_artifact::gemma4_resident_of(model, &binding)
+            .expect("the resident metadata")
+            .metadata
+    };
+    let (mut weights, mut constants) = (Vec::new(), Vec::new());
+    produced
+        .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
+            let into = match chunk.component {
+                tenta_execution_artifact::COMPONENT_WEIGHTS => &mut weights,
+                tenta_execution_artifact::COMPONENT_CONSTANTS => &mut constants,
+                _ => return Ok(()),
+            };
+            let at = usize::try_from(chunk.offset).expect("an offset");
+            if into.len() < at + chunk.bytes.len() {
+                into.resize(at + chunk.bytes.len(), 0);
+            }
+            into[at..at + chunk.bytes.len()].copy_from_slice(chunk.bytes);
+            Ok(())
+        })
+        .expect("the image");
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let blocks = WINDOW as usize / crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+    let limits = crate::engine::EngineLimits {
+        seats: 1,
+        pool_blocks: blocks,
+        max_blocks: blocks,
+        max_rows: prompt.len(),
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let mut engine = crate::dense::DenseEngine::from_gemma4(
+        &card, &metadata, &weights, &constants, limits, false,
+    )
+    .expect("the program");
+    let table: Vec<u32> = (0..u32::try_from(blocks).expect("blocks")).collect();
+    engine.set_table_row(0, &table).expect("the table row");
+    let rows = |tokens: &[u32], first: usize| -> Vec<crate::engine::StepRow> {
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(index, &token)| crate::engine::StepRow {
+                slot: 0,
+                token,
+                position: u32::try_from(first + index).expect("a position"),
+            })
+            .collect()
+    };
+    engine
+        .step_prompt(&rows(&prompt, 0), prompt.len())
+        .expect("the prompt");
+    let mut row = engine
+        .logits(prompt.len() - 1)
+        .expect("the prompt's logits");
+    let mut direct = (Vec::with_capacity(DECODES), Vec::with_capacity(DECODES + 1));
+    for step in 0..DECODES {
+        direct.1.push(digest(&row));
+        let token = argmax(&row);
+        direct.0.push(token);
+        engine
+            .step(&rows(&[token], prompt.len() + step), 1)
+            .expect("the decode step");
+        row = engine.logits(0).expect("the decode's logits");
+    }
+    direct.1.push(digest(&row));
+    let distinct = through_the_words
+        .0
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    eprintln!(
+        "gemma4 tokens words={:?} direct={:?} distinct={distinct}",
+        through_the_words.0, direct.0
+    );
+    assert_eq!(
+        through_the_words.0, direct.0,
+        "the words' tokens and the program's"
+    );
+    assert_eq!(through_the_words.1, direct.1, "every row's bits");
+    assert!(
+        distinct > 1,
+        "a text decodes more than one token: {distinct}"
+    );
 }
 
 /// **[`what_the_card_holds_after_the_seal_is_what_the_words_price`] for the whole-input encoder a server holds beside the
@@ -336,8 +712,10 @@ fn the_drafter_holds_after_its_attach_what_its_fixed_part_prices() {
 /// reading is the memory audit's** (every allocation's fall on the card, every map, the graphs and the modules), part by
 /// part against the words' prices: the weights against the ledger, the maps against the pool's mapped bytes, the
 /// allocations, graphs and modules against the working set's parts, and the drafter's allocations against its fixed
-/// part; on a discrete card the free memory's fall past the context (NVML) must also be the audit's sum, so nothing is
-/// held that the audit does not see. **On a card that shares the host's memory** (the GB10) the audit reads the
+/// part; on a discrete card the free memory's fall past the context (NVML) must also be the audit's sum and the page
+/// tables of the host memory the load registered as the code's tables price them
+/// (`runtime_overhead::registration_table_bytes`, which no allocation of the audit names), so nothing is held that the
+/// words do not price. **On a card that shares the host's memory** (the GB10) the audit reads the
 /// process's own card memory from NVML (`Card::audit_fall`: that card's free memory is the host's and measures no
 /// allocation), and the bounds are the ones this card can show until its own prices land: each part priced at or past
 /// what it holds, over by at most its price's granule an allocation ([`Part::holds_its_price`]: 64 KiB for the weights,
@@ -362,18 +740,21 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     let schema = ManifestProducer::decoder_binding_schema().expect("the binding schema");
     let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
     let snapshot = snapshot_of(model);
+    // the host's window, or the model's own where it is shorter
+    let positions = POSITIONS.min(snapshot.shape.context);
 
     // the card's address, read on a card opened and given back before the adapter opens it (one opener at a time); every
     // reading after is NVML's: what this process holds of the card, the fall of the card's free memory on a discrete card
     // and the process's own entry on an integrated one (whose free memory moves with the host's page cache) or wherever
     // NVML answers no free figure
-    let (domain, bus, slot, integrated) = {
+    let (domain, bus, slot, integrated, compute_capability) = {
         let card = Driver::load().expect("the driver").open(0).expect("card 0");
         (
             card.info().pci_domain,
             card.info().pci_bus,
             card.info().pci_device,
             card.info().integrated,
+            card.info().compute_capability,
         )
     };
     let before_context = (!integrated)
@@ -401,110 +782,12 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     let after_context = holds();
     let pinned_before = crate::driver::pinned_live_bytes();
 
-    let plan = [Role::request(
-        role::POOL_ACCOUNTING,
-        Role::REQUIRED,
-        Role::NATIVE,
-        [1, 0, 0, 0],
-    )];
-    let manifest_bytes = produced.manifest().encode().expect("encoded");
-    let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
-    let metadata_hash =
-        ContentHashRepr::of(&produced.metadata_address().expect("the metadata's address"))
-            .expect("a hash");
-    let working = adapter
-        .plan_working_set(
-            device,
-            &snapshot.shape,
-            Some((&manifest_bytes, artifact_hash)),
-            Some((produced.metadata(), metadata_hash)),
-            SEATS,
-            POSITIONS,
-            &plan,
-        )
-        .expect("the working set");
-
-    static PARENT: u8 = 1;
-    let endpoint = SourceParentEndpoint {
-        struct_size: std::mem::size_of::<SourceParentEndpoint>(),
-        revision: 1,
-        reserved: 0,
-        context: std::ptr::from_ref(&PARENT).cast_mut().cast(),
-        callback: Some(source_parent),
-    };
-    let installation = SourceOperationContext {
-        row_id: 0,
-        row_incarnation: 0,
-        operation_nonce: 0,
-        ..source_context(1)
-    };
-    let mut install_reply: Option<SourceParentInstallReply> = None;
-    adapter
-        .install_source_parent(device, &endpoint, &installation, &mut install_reply)
-        .expect("installed");
-    let context = ModelLoadContextRepr {
-        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
-        security: SECURITY,
-        device_incarnation: device.generation(),
-        source_operation: source_context(4),
-    };
-    let policy = WorkspacePolicyRepr {
-        struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
-        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
-        pool_reserved: 0,
-        pool_value: P,
-        weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
-        weights_on_card_value: 0,
-        kv_in_host: 0,
-        seats: SEATS as u32,
-        seats_reserved: 0,
-        selected_context: POSITIONS,
-        prefill_chunk_tokens: CHUNK,
-    };
-    let mut reply: Option<SourceModelBeginReply> = None;
-    let pair = adapter
-        .begin_model_load(
-            device,
-            &context,
-            &manifest_bytes,
-            artifact_hash,
-            &snapshot,
-            &policy,
-            &mut reply,
-        )
-        .expect("begun");
-    let mut answer = vec![Role::UNWRITTEN; plan.len()];
-    adapter
-        .set_precision_plan(pair.load, &context, &plan, &mut answer)
-        .expect("the plan");
-    produced
-        .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
-            adapter
-                .write_model_chunk(
-                    pair.load,
-                    &context,
-                    chunk.component,
-                    chunk.offset,
-                    chunk.bytes,
-                    ContentHashRepr::of(&chunk.hash).expect("a hash"),
-                )
-                .expect("a chunk written");
-            Ok(())
-        })
-        .expect("the upload");
-    let sealed = adapter
-        .seal_model(pair.load, pair.workspace, &context)
-        .expect("sealed");
-
-    let seat = SeatContextRepr {
-        struct_size: std::mem::size_of::<SeatContextRepr>(),
-        security: SECURITY,
-        device_incarnation: device.generation(),
-        model: sealed,
-        workspace: pair.workspace,
-        slot: 0,
-        reserved: 0,
-    };
+    let Sealed {
+        seat,
+        context,
+        policy,
+        working,
+    } = load_through_the_words(&mut adapter, device, model, &produced, &snapshot, positions);
     let ledger = adapter.get_stage_ledger(&seat, 0).expect("the ledger");
     let (_, report) = adapter.get_seat_capacity(&seat).expect("the figures");
 
@@ -558,7 +841,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
             .join(entry.id);
         let image =
             tenta_serving::dflash::load_pinned(entry, &directory, 8).expect("the drafter converts");
-        let load = image.load(POSITIONS).expect("the drafter's load");
+        let load = image.load(positions).expect("the drafter's load");
         let drafter_context = ModelLoadContextRepr {
             source_operation: source_context(5),
             ..context
@@ -638,7 +921,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         (
             at_seal,
             attached,
-            crate::engine::dflash_fixed_device_bytes(&image.shape, rows, POSITIONS, integrated),
+            crate::engine::dflash_fixed_device_bytes(&image.shape, rows, positions, integrated),
             drafter_graphs,
         )
     });
@@ -683,12 +966,26 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         "the word's device_weight_bytes"
     );
     // the image rows a tower's attach allocates are priced and not held before one attaches
-    let image_rows = {
+    // the card's page tables of the host memory the load registered (its page-locked buffers; the plan names no move pool
+    // and no store, and a working set that holds no host byte registers none), priced among the code's tables and held
+    // where the audit sees no allocation
+    let (image_rows, registered) = {
         let mut state = crate::plugin::models::models();
         let dev = state.device_of_model(seat.model).expect("the device");
         let (shape, limits, ..) = state.ledger_inputs(&dev, &seat).expect("the limits");
-        shape.image_buffer_bytes(&limits)
+        (
+            shape.image_buffer_bytes(&limits),
+            if working.host_held_bytes == 0 {
+                Vec::new()
+            } else {
+                shape.host_pinned_pieces(&limits)
+            },
+        )
     };
+    let registration = super::runtime_overhead::registration_table_bytes(
+        Some(compute_capability),
+        registered.iter().copied(),
+    );
     let parts_priced = working.pass_scratch_bytes
         + working.graph_bytes
         + working.code_bytes
@@ -716,7 +1013,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         Part {
             name: "code",
             held: target.modules,
-            priced: working.code_bytes,
+            priced: working.code_bytes - registration,
             allocations: 0,
             over: ALLOCATION_GRANULE,
         },
@@ -732,10 +1029,12 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     let held_target = total(&target);
     // what the process holds past its context also sees what the audit does not
     let past_context = after_target.saturating_sub(after_context);
-    let unseen = i128::from(past_context) - i128::from(held_target);
+    let unseen = i128::from(past_context) - i128::from(held_target) - i128::from(registration);
     eprintln!(
         "context={after_context} unattributed={unattributed} held_past_the_context={past_context} audit={held_target} \
-         unseen={unseen} process_entry={:?}",
+         registration_tables={registration} registered={} pieces={} unseen={unseen} process_entry={:?}",
+        registered.iter().sum::<u64>(),
+        registered.len(),
         nvml_process_used_memory(domain, bus, slot)
     );
     if let Some(((sealed_held, sealed_holds), (attached, attached_holds), fixed, _)) = &drafted {
@@ -854,7 +1153,8 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     };
     assert!(
         unseen.abs() < unseen_most,
-        "the process holds {past_context} bytes past its context and the audit names {held_target}"
+        "the process holds {past_context} bytes past its context and the audit names {held_target} beside \
+         {registration} of page tables priced"
     );
 
     // **the host's order gives everything back** (tools/tenta's `release_the_sealed`: each model's workspace, then the

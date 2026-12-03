@@ -131,9 +131,15 @@ impl Image {
             state_pages: 0,
             attention_accumulate: accumulate,
         };
-        let mut engine =
-            DenseEngine::from_gemma4(card, &self.metadata, &self.weights, &self.constants, limits)
-                .expect("the engine");
+        let mut engine = DenseEngine::from_gemma4(
+            card,
+            &self.metadata,
+            &self.weights,
+            &self.constants,
+            limits,
+            false,
+        )
+        .expect("the engine");
         for seat in 0..SEATS {
             let blocks: Vec<u32> = (0..MAX_BLOCKS)
                 .map(|block| (seat * MAX_BLOCKS + block) as u32)

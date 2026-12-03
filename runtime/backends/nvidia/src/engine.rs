@@ -1821,6 +1821,21 @@ pub(crate) const fn streamed_store_bytes(
     )
 }
 
+/// **The registrations of [`streamed_store_bytes`], one entry a piece**: the store's chunks and its spare block, as
+/// the engine registers them ([`kv_stream::host_store_pieces`]).
+#[must_use]
+pub(crate) fn streamed_store_pieces(
+    attention_layers: usize,
+    block_bytes_per_layer: u64,
+    streamed_blocks: u64,
+) -> Vec<u64> {
+    kv_stream::host_store_pieces(
+        attention_layers,
+        streamed_blocks as usize,
+        (block_bytes_per_layer / 2) as usize,
+    )
+}
+
 /// **Bytes one pool block of one cached layer of `shape` takes**, keys and values: E4M3 rows (`head_dim` codes and an
 /// `f32` scale a position and key head) under `kv_e4m3`, else half precision.
 #[must_use]
@@ -10360,21 +10375,33 @@ impl EngineShape {
     /// where a trimmed head has fewer rows), the two pick staging buffers (16 bytes a pass row each) and the two row
     /// staging regions ([`crate::row_staging::region_bytes`]) and the card transfer's two staging banks
     /// ([`tenta_pool_runtime::transfer::STREAM_BANKS`] of [`tenta_pool_runtime::transfer::STREAM_BANK_BYTES`]). Host
-    /// memory, priced in the working set's `host_held_bytes`, never in its card bytes.
+    /// memory, priced in the working set's `host_held_bytes`, never in its card bytes: the sum of
+    /// [`Self::host_pinned_pieces`].
     #[must_use]
     pub fn host_pinned_bytes(&self, limits: &EngineLimits) -> u64 {
+        self.host_pinned_pieces(limits).iter().sum()
+    }
+
+    /// **The page-locked buffers of [`Self::host_pinned_bytes`], one entry a registration**: the logits block, the two pick
+    /// staging buffers, the two row staging regions and each staging bank.
+    #[must_use]
+    pub fn host_pinned_pieces(&self, limits: &EngineLimits) -> Vec<u64> {
         let logit_rows = if self.is_dense() {
             limits.max_rows
         } else {
             limits.logit_rows()
         } as u64;
         let logits = logit_rows * u64::from(self.vocabulary) * 4;
-        let picks = 2 * 16 * limits.max_rows as u64;
-        let staging =
-            2 * crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks) as u64;
-        let banks = (tenta_pool_runtime::transfer::STREAM_BANKS
-            * tenta_pool_runtime::transfer::STREAM_BANK_BYTES) as u64;
-        logits + picks + staging + banks
+        let pick = 16 * limits.max_rows as u64;
+        let staging = crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks) as u64;
+        let bank = tenta_pool_runtime::transfer::STREAM_BANK_BYTES as u64;
+        [logits, pick, pick, staging, staging]
+            .into_iter()
+            .chain(std::iter::repeat_n(
+                bank,
+                tenta_pool_runtime::transfer::STREAM_BANKS,
+            ))
+            .collect()
     }
 
     /// **The block tables the ids hold**, `seats x max_blocks x 4` bytes of `u32` block ids: host memory (each step writes

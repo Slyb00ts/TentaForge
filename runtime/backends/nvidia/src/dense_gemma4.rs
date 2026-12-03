@@ -36,7 +36,7 @@ use std::sync::Arc;
 use tenta_core_types::encoding_code::{Q4_0_BLOCK_BYTES, Q4_0_SOURCE};
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
-    ResidentMetadata, ResidentMetadataSource,
+    Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
 };
 use tenta_pool_runtime::KvRows;
 use tenta_schedule::rotary::{
@@ -54,10 +54,18 @@ use crate::emitter::kernels::{
 use crate::engine::pass_attention::{PassAttention, WindowedPlace};
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, e, f, fail,
-    flash_decode_allocation, flash_decode_plan, held, load_kernel, target_of, unserved_attention,
+    flash_decode_allocation, flash_decode_bytes, flash_decode_plan, held, load_kernel, target_of,
+    unserved_attention,
 };
 use crate::kernel::LaunchConfig;
+use crate::kernel::Target;
 use tenta_quant::Q6_K_BLOCK_BYTES;
+
+/// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
+/// key/value disk tier): the program reads no stage window, so the host offers it no store
+/// (`backend::gemma4_text_takes_stores`) and a seat staged anyway is refused before anything moves, as AMD's is.
+pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat staged from the key/value disk tier \
+     is not run yet: the program reads no stage window";
 
 /// The most rows a launch of the per-layer projection or of the head carries.
 const ROWS_A_LAUNCH: u32 = 8;
@@ -461,10 +469,12 @@ impl DenseEngine {
     /// source where the image's metadata puts it) onto `card` with `limits`: the layers' `Q4_0` matrices split for the
     /// product, the word table interleaved once for the head and the gather, the per-layer table and projection as
     /// stored, the angle tables of every position the block table reaches, and a pair of pools a row of the pool's rows
-    /// (`KvRows`), allocated whole.
+    /// (`KvRows`): allocated whole, or under the one byte budget (`one_budget`, ABI 50) reserved whole with physical
+    /// memory mapped as table rows name blocks, as the Llama-family program's are.
     ///
     /// # Errors
-    /// A card without the program's `F16` projection (sm_86 only), metadata that is not a Gemma 4 text block this
+    /// A card without the program's `F16` projection (sm_86 only, refused by name at the load's admission and its
+    /// placement, `plugin::placement::gemma4_card_refusal`), metadata that is not a Gemma 4 text block this
     /// program reads (one key/value head, a full layer at a whole row, whole 256-column steps), a source missing or of
     /// another encoding or size, limits that hold no step, or a driver refusal.
     #[allow(clippy::too_many_lines)]
@@ -474,15 +484,11 @@ impl DenseEngine {
         weights: &[u8],
         constants: &[u8],
         limits: EngineLimits,
+        one_budget: bool,
     ) -> R<Self> {
         let weights_held = held::Held::open(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
         let t = target_of(card)?;
-        if gemma4_projection::gemv_build(t, 1).is_none() {
-            return Err(EngineError(format!(
-                "Gemma 4's program is built for sm_86 (its per-layer projection has no build for {t:?})"
-            )));
-        }
         if limits.seats == 0 || limits.max_rows == 0 || limits.max_blocks == 0 {
             return Err(EngineError(format!("limits {limits:?} hold no step")));
         }
@@ -664,16 +670,8 @@ impl DenseEngine {
             .map(|layer| layer.feed_forward)
             .max()
             .unwrap_or(0);
-        let buffers = Gemma4Buffers::new(
-            card,
-            &limits,
-            (hidden, query_heads, full_width.max(sliding_width)),
-            (
-                feed_forward,
-                u32::try_from(width).map_err(fail)?,
-                (sliding_width, full_width),
-            ),
-        )?;
+        let widths = Gemma4Widths::of(block).ok_or("the Gemma 4 block's widths")?;
+        let buffers = Gemma4Buffers::new(card, &buffer_sizes(&widths, &limits, Some(t)))?;
         let shape = DenseShape {
             layers: rows.rows(),
             hidden,
@@ -720,8 +718,8 @@ impl DenseEngine {
         let mut pools = Vec::with_capacity(rows.rows());
         for _ in 0..rows.rows() {
             pools.push([
-                dense_pool(card, pool_bytes, block_bytes, false, &mut maps)?,
-                dense_pool(card, pool_bytes, block_bytes, false, &mut maps)?,
+                dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
+                dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
             ]);
         }
         let buffers = DenseBuffers::new(card, &limits, vocabulary)?;
@@ -1285,19 +1283,79 @@ fn layers_query_heads(layers: &[Gemma4Layer], width: u32) -> u32 {
         .map_or(0, |layer| layer.query.n / width)
 }
 
-impl Gemma4Buffers {
-    /// The buffers of `limits`' rows: `(hidden, query heads, widest head)`, `(widest feed-forward, per-layer inputs a
-    /// row, (sliding head, full head))`.
-    fn new(
-        card: &Arc<Card>,
-        limits: &EngineLimits,
-        (hidden, query_heads, widest): (u32, u32, u32),
-        (feed_forward, inputs, (sliding, full)): (u32, u32, (u32, u32)),
-    ) -> R<Self> {
-        let rows = limits.max_rows;
-        let floats = |n: u32| held::step_zeros(card, n as usize * 4 * rows);
-        let attention = query_heads * widest;
-        let widest_k = [
+/// **The widths Gemma 4's program cuts its step buffers by**, read off its text block: the hidden width, the query heads,
+/// the sliding and the full layers' head widths, the widest feed-forward, every layer's per-layer input a row and the
+/// vocabulary. The build and the working set's price read them from the one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gemma4Widths {
+    hidden: u32,
+    query_heads: u32,
+    sliding: u32,
+    full: u32,
+    feed_forward: u32,
+    inputs: u32,
+    vocabulary: u32,
+}
+
+impl Gemma4Widths {
+    /// The widths of `block`, `None` for a block without sliding and full layers or past 32 bits.
+    pub(crate) fn of(block: &Gemma4Metadata) -> Option<Self> {
+        let head = |full: bool| {
+            block
+                .layers
+                .iter()
+                .find(|layer| (layer.attention == GEMMA4_FULL_ATTENTION) == full)
+                .map(|layer| layer.head_width)
+        };
+        Some(Self {
+            hidden: block.hidden,
+            query_heads: block.query_heads,
+            sliding: head(false)?,
+            full: head(true)?,
+            feed_forward: block.layers.iter().map(|layer| layer.feed_forward).max()?,
+            inputs: u32::try_from(block.layers.len())
+                .ok()?
+                .checked_mul(block.per_layer_input)?,
+            vocabulary: block.vocabulary,
+        })
+    }
+
+    /// The widest head of the two attentions.
+    const fn widest(&self) -> u32 {
+        if self.sliding > self.full {
+            self.sliding
+        } else {
+            self.full
+        }
+    }
+}
+
+/// The step buffers of [`Gemma4Buffers`], one a field in its order.
+const GEMMA4_BUFFERS: usize = 27;
+
+/// **The bytes of [`Gemma4Buffers`]' buffers for `limits`' rows**, in its fields' order: the one definition the build
+/// allocates them by and the working set prices them by. The attention's workspace is `target`'s, or the widest target's
+/// (an upper bound) where none is named.
+fn buffer_sizes(
+    widths: &Gemma4Widths,
+    limits: &EngineLimits,
+    target: Option<Target>,
+) -> [u64; GEMMA4_BUFFERS] {
+    let rows = limits.max_rows as u64;
+    let floats = |n: u32| u64::from(n) * 4 * rows;
+    let Gemma4Widths {
+        hidden,
+        query_heads,
+        sliding,
+        full,
+        feed_forward,
+        inputs,
+        ..
+    } = *widths;
+    let widest = widths.widest();
+    let attention = query_heads * widest;
+    let widest_k = u64::from(
+        [
             hidden,
             attention,
             feed_forward,
@@ -1305,42 +1363,189 @@ impl Gemma4Buffers {
         ]
         .into_iter()
         .max()
-        .unwrap_or(hidden) as usize;
-        let t = target_of(card)?;
-        let work = [sliding, full]
-            .into_iter()
-            .map(|width| flash_decode_allocation(t, width, query_heads, 1, limits))
-            .max()
-            .unwrap_or(0)
-            .max(16);
-        Ok(Self {
-            x: floats(hidden)?,
-            x_cut: floats(hidden)?,
-            inputs_cut: floats(inputs)?,
-            positions_cut: floats(1)?,
-            lens_cut: floats(1)?,
-            table_cut: held::step_zeros(card, 4 * rows * limits.max_blocks)?,
-            projected: floats(inputs)?,
-            table_rows: floats(inputs)?,
-            inputs: floats(inputs)?,
-            sliding_angles: floats(sliding)?,
-            full_angles: floats(full)?,
-            query: floats(attention)?,
-            key: floats(widest)?,
-            value: floats(widest)?,
-            key_half: held::step_zeros(card, widest as usize * 2 * rows)?,
-            value_half: held::step_zeros(card, widest as usize * 2 * rows)?,
-            attention: floats(attention)?,
-            update: floats(hidden)?,
-            gate: floats(feed_forward)?,
-            up: floats(feed_forward)?,
-            gated: floats(gemma4_kernels::PER_LAYER_WIDTH)?,
-            codes: held::step_zeros(card, widest_k * rows)?,
-            records: held::step_zeros(card, widest_k / 32 * 8 * rows)?,
-            head_codes: held::step_zeros(card, hidden as usize * rows)?,
-            head_scales: held::step_zeros(card, hidden as usize / 256 * 4 * rows)?,
-            head_sums: held::step_zeros(card, hidden as usize / 16 * 4 * rows)?,
-            work: held::step_zeros(card, usize::try_from(work).map_err(fail)?)?,
+        .unwrap_or(hidden),
+    );
+    let work = [sliding, full]
+        .into_iter()
+        .map(|width| match target {
+            Some(t) => flash_decode_allocation(t, width, query_heads, 1, limits),
+            None => flash_decode_bytes(width, query_heads, 1, limits),
         })
+        .max()
+        .unwrap_or(0)
+        .max(16);
+    let hidden = u64::from(hidden);
+    [
+        floats(widths.hidden),
+        floats(widths.hidden),
+        floats(inputs),
+        floats(1),
+        floats(1),
+        4 * rows * limits.max_blocks as u64,
+        floats(inputs),
+        floats(inputs),
+        floats(inputs),
+        floats(sliding),
+        floats(full),
+        floats(attention),
+        floats(widest),
+        floats(widest),
+        u64::from(widest) * 2 * rows,
+        u64::from(widest) * 2 * rows,
+        floats(attention),
+        floats(widths.hidden),
+        floats(feed_forward),
+        floats(feed_forward),
+        floats(gemma4_kernels::PER_LAYER_WIDTH),
+        widest_k * rows,
+        widest_k / 32 * 8 * rows,
+        hidden * rows,
+        hidden / 256 * 4 * rows,
+        hidden / 16 * 4 * rows,
+        work,
+    ]
+}
+
+/// **The bytes of one angle table** ([`angle_table`]): a row of `head` values (a cosine and a sine of each of its pairs)
+/// for each of `positions` positions.
+const fn angle_table_bytes(head: u32, positions: usize) -> u64 {
+    positions as u64 * head as u64 * 4
+}
+
+/// **Every step buffer a dense engine running Gemma 4's program allocates at its build**, for `limits` on `target` (the
+/// widest target's attention workspace where `None`): the program's buffers ([`buffer_sizes`]), the engine's own
+/// ([`super::DenseBuffers::sizes`]) and the two angle tables of every position a seat's blocks reach; what the working set
+/// prices as the pass scratch. `None` for a block without sliding and full layers.
+pub(crate) fn gemma4_step_buffer_sizes(
+    block: &Gemma4Metadata,
+    limits: &EngineLimits,
+    target: Option<Target>,
+) -> Option<Vec<u64>> {
+    let widths = Gemma4Widths::of(block)?;
+    let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+    let mut sizes = buffer_sizes(&widths, limits, target).to_vec();
+    sizes.extend(DenseBuffers::sizes(limits, widths.vocabulary));
+    sizes.extend([
+        angle_table_bytes(widths.sliding, positions),
+        angle_table_bytes(widths.full, positions),
+    ]);
+    Some(sizes)
+}
+
+/// **The weights Gemma 4's program uploads, a buffer each**, from the manifest's records as the build reads their sources:
+/// a `Q4_0` matrix its nibbles and its `f16` scales (`q4_0_gemm::q4_0_split`), the `Q6_K` word table interleaved for the
+/// head (`gemma4_head::interleaved_bytes`), the `Q6_K` per-layer token table and the `F16` per-layer projection as
+/// stored, and every `F32` vector but the two the host reads (the full layers' `rope_freqs` and each layer's output
+/// scale). `None` for a record of another encoding or of no whole `Q4_0` blocks.
+pub(crate) fn gemma4_weight_sizes(
+    tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+) -> Option<Vec<u64>> {
+    let mut sizes = Vec::with_capacity(tensors.len() * 2);
+    for source in tensors {
+        match source.encoding {
+            Q4_0_SOURCE => {
+                let block = Q4_0_BLOCK_BYTES as u64;
+                if !source.length.is_multiple_of(block) {
+                    return None;
+                }
+                let blocks = source.length / block;
+                sizes.extend([blocks * 16, blocks * 2]);
+            }
+            GEMMA4_Q6_K if source.name == "token_embd.weight" => {
+                let [columns, rows] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
+                let (columns, rows) = (
+                    usize::try_from(columns?).ok()?,
+                    usize::try_from(rows?).ok()?,
+                );
+                sizes.push(gemma4_head::interleaved_bytes(rows, columns) as u64);
+            }
+            GEMMA4_Q6_K | GEMMA4_F16 => sizes.push(source.length),
+            GEMMA4_F32
+                if source.name == "rope_freqs.weight"
+                    || source.name.ends_with(".layer_output_scale.weight") => {}
+            GEMMA4_F32 => sizes.push(source.length),
+            _ => return None,
+        }
+    }
+    Some(sizes)
+}
+
+impl Gemma4Buffers {
+    /// The buffers of `sizes` ([`buffer_sizes`]), in its order.
+    fn new(card: &Arc<Card>, sizes: &[u64; GEMMA4_BUFFERS]) -> R<Self> {
+        let mut buffers = sizes
+            .iter()
+            .map(|bytes| held::step_zeros(card, usize::try_from(*bytes).map_err(fail)?));
+        let mut next =
+            || -> R<DeviceBuffer> { buffers.next().ok_or("a step buffer past the sizes")? };
+        Ok(Self {
+            x: next()?,
+            x_cut: next()?,
+            inputs_cut: next()?,
+            positions_cut: next()?,
+            lens_cut: next()?,
+            table_cut: next()?,
+            projected: next()?,
+            table_rows: next()?,
+            inputs: next()?,
+            sliding_angles: next()?,
+            full_angles: next()?,
+            query: next()?,
+            key: next()?,
+            value: next()?,
+            key_half: next()?,
+            value_half: next()?,
+            attention: next()?,
+            update: next()?,
+            gate: next()?,
+            up: next()?,
+            gated: next()?,
+            codes: next()?,
+            records: next()?,
+            head_codes: next()?,
+            head_scales: next()?,
+            head_sums: next()?,
+            work: next()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **An angle table is priced at the bytes the build uploads**: for E2B's sliding and full heads (256 and 512), the
+    /// table `from_gemma4` builds from the head's frequencies (`half_frequencies` of the sliding head, `divided_frequencies`
+    /// of the full head over its factors) and uploads as words is [`angle_table_bytes`] long at every reach, the figure
+    /// [`gemma4_step_buffer_sizes`] gives the working set.
+    ///
+    /// **Mutation.** Price a table at a half-width row (a cosine or a sine alone) or at `f16`: every check fails; build
+    /// the table one position short: the reach's bytes differ.
+    #[test]
+    fn an_angle_table_is_priced_at_the_bytes_the_build_uploads() {
+        let (_, block) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(0);
+        let widths = Gemma4Widths::of(&block).expect("the widths");
+        assert_eq!((widths.sliding, widths.full), (256, 512), "E2B's heads");
+        let factors = vec![1.0_f32; widths.full as usize / 2];
+        let sliding = half_frequencies(
+            widths.sliding as usize,
+            f32::from_bits(block.sliding_rope_base_bits),
+        );
+        let full = divided_frequencies(
+            widths.full as usize,
+            f32::from_bits(block.full_rope_base_bits),
+            &factors,
+        );
+        for positions in [16, 4_096, 8_192] {
+            for (frequencies, head) in [(&sliding, widths.sliding), (&full, widths.full)] {
+                assert_eq!(
+                    words(&angle_table(frequencies, positions)).len() as u64,
+                    angle_table_bytes(head, positions),
+                    "{positions} positions of a {head}-wide head"
+                );
+            }
+        }
     }
 }

@@ -45,6 +45,13 @@ pub const HEAD_MOST_TOKENS: u32 = 8;
 /// Rows of a block of [`gemma4_q6_k_gemv`]: four warps of 32.
 const HEAD_BLOCK_ROWS: u32 = 128;
 
+/// **The bytes [`q6_k_interleave`] lays `rows` rows of `columns` columns out in**: whole groups of 32 rows, the last one
+/// padded.
+#[must_use]
+pub const fn interleaved_bytes(rows: usize, columns: usize) -> usize {
+    rows.div_ceil(GROUP_ROWS) * (columns / 256) * GROUP_BLOCK_BYTES
+}
+
 /// **The weights of a `Q6_K` plane as [`gemma4_q6_k_gemv`] reads them**: `rows` rows of `columns` columns (a multiple of
 /// 256) in the file's blocks, row-major, interleaved by groups of 32 rows (the module's layout). `None` for a plane of
 /// another size or a block whose `d` is not finite (the CPU refuses such a block at the load).
@@ -57,8 +64,7 @@ pub fn q6_k_interleave(plane: &[u8], rows: usize, columns: usize) -> Option<Vec<
     {
         return None;
     }
-    let groups = rows.div_ceil(GROUP_ROWS);
-    let mut out = vec![0_u8; groups * steps * GROUP_BLOCK_BYTES];
+    let mut out = vec![0_u8; interleaved_bytes(rows, columns)];
     for (index, block) in plane.as_chunks::<Q6_K_BLOCK_BYTES>().0.iter().enumerate() {
         // an `f16` whose exponent field is all ones is an infinity or a NaN
         if u16::from_le_bytes([block[208], block[209]]) & 0x7c00 == 0x7c00 {

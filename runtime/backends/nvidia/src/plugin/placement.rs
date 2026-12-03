@@ -364,15 +364,85 @@ pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) 
     4 * (encoder_f32 + decoder_f32) + 2 * (encoder_f16 + input_half + vocabulary * d)
 }
 
+/// **Why a road Gemma 4's program does not take on this backend is refused** (ADR-0016 amendment of 2026-12-02,
+/// slice 6): a tensor group and a span by layers (one card), an E4M3 key/value cache (half precision alone), and the
+/// key/value stores below the card (the host store, role 19, and the disk tier, role 21: the coordinator's ruling of
+/// 2026-12-03, until the program runs a staged pass).
+pub(crate) const GEMMA4_ONE_CARD: &str = "a Gemma 4 text model (profile kind 16) runs on one NVIDIA card: no tensor \
+     group and no span by layers of it is served";
+pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision keys and values on this backend: no \
+     E4M3 key/value cache";
+pub(crate) const GEMMA4_NO_STORE_BELOW: &str = "a Gemma 4 pool takes no key/value store below the NVIDIA card yet \
+     (the host store, role 19, and the disk tier, role 21): its program runs no staged pass";
+pub(crate) const GEMMA4_SM86_ONLY: &str = "a Gemma 4 text model (profile kind 16) runs on an sm_86 NVIDIA card only: \
+     its per-layer F16 projection has no build for another architecture";
+
+/// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_SM86_ONLY`] where its per-layer
+/// projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86.
+pub(crate) fn gemma4_card_refusal(compute_capability: (u32, u32)) -> Option<&'static str> {
+    let target = crate::engine::target_of_capability(compute_capability).ok();
+    target
+        .and_then(|target| crate::emitter::kernels::gemma4_projection::gemv_build(target, 1))
+        .is_none()
+        .then_some(GEMMA4_SM86_ONLY)
+}
+
+/// **The entry of a precision plan Gemma 4's program does not take**, by its sentence: a key/value host store (role 19)
+/// or disk store (role 21), [`GEMMA4_NO_STORE_BELOW`], or an E4M3 key/value cache, [`GEMMA4_HALF_POOL`]; `None` for a
+/// plan it runs.
+pub(crate) fn gemma4_plan_refusal(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Option<&'static str> {
+    if crate::plugin::precision::kv_host_store(plan).is_some()
+        || crate::plugin::precision::kv_disk_store_of(plan).is_some()
+    {
+        return Some(GEMMA4_NO_STORE_BELOW);
+    }
+    crate::plugin::precision::kv_e4m3(plan).then_some(GEMMA4_HALF_POOL)
+}
+
+/// **The engine shape of a closed Gemma 4 text shape, priced by its rows** (ADR-0016 amendment of 2026-12-02): the
+/// wire shape carries its widest figures (E2B's 35 layers of 512 key/value elements, 3.9 times what its owning layers
+/// hold), so the dense engine's figures are its `tenta_pool_runtime::KvRows` (a pool row a "layer" of one key/value head
+/// of the row's elements: E2B's 9 rows of 512) beside the block's widths, the shape `DenseEngine::from_gemma4` gives its
+/// program; `None` for every other shape.
+fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
+    let (honest, block) = tenta_pool_runtime::closed_gemma4(shape)?;
+    Some((|| {
+        let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
+            NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
+        )?;
+        let row = u32::try_from(rows.row_elements())
+            .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
+        Ok(EngineShape {
+            layers: rows.rows(),
+            hidden: block.hidden,
+            q_heads: block.query_heads,
+            kv_heads: 1,
+            head_dim: row,
+            rotary_dim: rows.row_elements(),
+            rope_base: f32::from_bits(block.full_rope_base_bits),
+            eps: f32::from_bits(block.epsilon_bits),
+            width: 0,
+            key_heads: 0,
+            value_heads: 0,
+            taps: 0,
+            interval: 1,
+            vocabulary: block.vocabulary,
+            feed_forward: block
+                .layers
+                .iter()
+                .map(|layer| layer.feed_forward)
+                .max()
+                .unwrap_or(0),
+        })
+    })())
+}
+
 /// The engine shape a placement shape names, or the reason the engine does not run it.
 pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> {
-    // **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
-    // widest figures, never a price, so no placement word answers them; the engine's slice prices
-    // `tenta_pool_runtime::KvRows` of the closed shape.
-    if tenta_pool_runtime::closed_gemma4(shape).is_some() {
-        return Err(NvidiaRefusal::PlacementUnanswered(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
-        ));
+    if let Some(gemma) = gemma4_engine_shape(shape) {
+        return gemma;
     }
     let narrow = |value: u64| {
         u32::try_from(value).map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))
@@ -453,6 +523,33 @@ pub(crate) fn kv_block_bytes(
         return Err(NvidiaRefusal::PlacementUnanswered(
             "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3 for a dense model, and no other pair",
         ));
+    }
+    // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
+    // row's block a side), never the wire shape's widest figures
+    if let Some((honest, _)) = tenta_pool_runtime::closed_gemma4(shape) {
+        if e4m3 {
+            return Err(NvidiaRefusal::PlacementUnanswered(GEMMA4_HALF_POOL));
+        }
+        let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
+            NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
+        )?;
+        let side = rows
+            .block_bytes(u64::from(CUDA_POOL_BLOCK_POSITIONS), 2)
+            .filter(|bytes| *bytes > 0)
+            .ok_or(NvidiaRefusal::PlacementUnanswered(
+                "a block past 64 bits or of no bytes",
+            ))?;
+        return Ok(KvBlockBytesRepr {
+            struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+            key_encoding,
+            value_encoding,
+            block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
+            cache_layers: rows.rows() as u64,
+            key_bytes_per_block: side,
+            value_bytes_per_block: side,
+            key_slack_bytes: 0,
+            value_slack_bytes: 0,
+        });
     }
     if is_vision(shape) {
         // A tower's pool holds the rows of its images, not a key/value cache: a block is `CUDA_POOL_BLOCK_POSITIONS` rows
@@ -1097,6 +1194,35 @@ pub(crate) fn host_held_bytes(engine: &EngineShape, cut: Option<StreamedCut>) ->
     })
 }
 
+/// **The registrations of [`host_held_bytes`], one entry a piece**: the store's chunks and spare block
+/// ([`crate::engine::streamed_store_pieces`], [`crate::engine::streamed_store_bytes`] together), the stage window's sets
+/// (two of each of its [`STAGE_SETS`] sets, [`stage_sets_bytes`] together) and the spill sets
+/// ([`crate::engine::tier_store::spill_sets_bytes`] together), as the engine registers them.
+///
+/// [`STAGE_SETS`]: tenta_pool_runtime::stage_reads::STAGE_SETS
+fn host_held_pieces(engine: &EngineShape, cut: Option<StreamedCut>) -> Vec<u64> {
+    cut.map_or_else(Vec::new, |cut| {
+        let block_bytes = crate::engine::pool_block_bytes_of(engine, cut.kv_e4m3);
+        let stage_set = u64::from(cut.stage_slots) * (block_bytes / 2);
+        let spill_set = u64::from(cut.spill_set_blocks) * (block_bytes / 2);
+        crate::engine::streamed_store_pieces(
+            engine.attention_layers(),
+            block_bytes,
+            cut.pool_blocks.saturating_sub(cut.resident_blocks),
+        )
+        .into_iter()
+        .chain(std::iter::repeat_n(
+            stage_set,
+            2 * tenta_pool_runtime::stage_reads::STAGE_SETS,
+        ))
+        .chain(std::iter::repeat_n(
+            spill_set,
+            2 * crate::engine::tier_store::SPILL_SETS,
+        ))
+        .collect()
+    })
+}
+
 /// [`working_set_in`] under a pool mode: [`PoolMode::Seats`] is every pool kind on the wire today, the figure of the
 /// asked seats' state pages and verify lanes; [`PoolMode::OneBudget`] (reached from tests until the wire pool kind of the
 /// memory plan's S2 maps onto it) has no slope in the seats but the block table an id holds. A streamed cut prices the
@@ -1222,7 +1348,8 @@ impl tenta_pool_runtime::Pricing for NvidiaPricing {
 /// **One card's working set, by the part ABI 51 names each allocation under** ([`NvidiaPricing`]'s `parts`): the
 /// engine's pass scratch and graphs ([`EngineShape::working_parts`]), a speech model's encoder and decoder buffers, a
 /// streamed cut's rings, tables and records, a tower's window buffers, and the card's runtime overhead (the context,
-/// the modules and the driver's rounding, one measured figure an architecture) as code; the host bytes beside them (a
+/// the modules and the driver's rounding, one measured figure an architecture) as code, and the card's page tables of the
+/// host memory the start registers as tables ([`registration_tables`], priced as code); the host bytes beside them (a
 /// streamed cut's store, the ids' block tables and the decoder engines' page-locked buffers) and the embedding kept in
 /// host memory. Beside a manifest the weights as the engine uploads them ([`crate::engine::weights_on_card_bytes`], the
 /// embedding's rows past the card where the working set keeps it in host memory) and, beside the resident metadata, a
@@ -1244,6 +1371,9 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
+    if let Some((_, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+        return gemma4_working_parts(shape, &block, query);
+    }
     let engine = engine_shape(shape)?;
     let mut limits = working_limits(
         &engine,
@@ -1363,6 +1493,138 @@ fn card_working_parts(
             parts.graphs = Vec::new();
             parts.host_held = 0;
         }
+    }
+    // every host byte but the ids' block tables is registered with the card; a working set that holds none (a whole-input
+    // encoder's) registers nothing
+    let registered: Vec<u64> = if parts.host_held == 0 {
+        Vec::new()
+    } else {
+        host_held_pieces(&engine, streamed)
+            .into_iter()
+            .chain(if is_speech(shape) {
+                Vec::new()
+            } else {
+                engine.host_pinned_pieces(&limits)
+            })
+            .collect()
+    };
+    parts.tables.extend(registration_tables(
+        registered,
+        beside.as_ref().map(|beside| beside.plan.as_slice()),
+        compute_capability,
+    ));
+    Ok(parts)
+}
+
+/// **The chunk the host registers a move pool in** (`tenta_serving::tier_moves::MOVE_CHUNK_BYTES`, a crate the library
+/// does not link; the test `the_move_pool_is_priced_in_the_hosts_chunks` holds the two equal): each chunk one registration.
+const MOVE_POOL_CHUNK_BYTES: u64 = 256 << 20;
+
+/// **The card's page tables for the host memory a start registers** ([`super::runtime_overhead::registration_table_bytes`]),
+/// one entry of the working set's tables (priced as code): the engine's `registered` pieces (its page-locked buffers and a
+/// streamed cut's store and sets, the role-19 store the plan names among them) and the move pool the `plan` names
+/// (role 20, in its whole chunks of [`MOVE_POOL_CHUNK_BYTES`]: the host reserves no part of a chunk), which the start
+/// registers on the card before it serves. Nothing where the architecture's rule is not measured or nothing is
+/// registered. The figure is this load's own registrations on its card: the one-model road and each replica's card; the
+/// several-model road, a span by layers and a tensor group, where a card also maps the process's other registrations,
+/// are not priced by it yet (`REGISTRATION_TABLES`' doc).
+fn registration_tables(
+    registered: Vec<u64>,
+    plan: Option<&[tenta_device::plugin::repr::PrecisionRoleRepr]>,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<u64> {
+    const CHUNK: u64 = MOVE_POOL_CHUNK_BYTES;
+    let move_pool = plan
+        .and_then(crate::plugin::precision::move_pool)
+        .unwrap_or(0);
+    let chunks = usize::try_from(move_pool / CHUNK).unwrap_or(usize::MAX);
+    Some(super::runtime_overhead::registration_table_bytes(
+        compute_capability,
+        registered
+            .into_iter()
+            .chain(std::iter::repeat_n(CHUNK, chunks)),
+    ))
+    .filter(|bytes| *bytes > 0)
+}
+
+/// **The card bytes Gemma 4's program allocates at its build for `limits` on `target`** (its step buffers, the dense
+/// engine's own and the two angle tables, `dense::gemma4_step_buffer_sizes`), as the card takes them; `None` for every
+/// other shape.
+pub(crate) fn gemma4_working_bytes(
+    shape: &ModelShapeRepr,
+    limits: &EngineLimits,
+    target: Option<crate::kernel::Target>,
+    integrated: bool,
+) -> Option<u64> {
+    let (_, block) = tenta_pool_runtime::closed_gemma4(shape)?;
+    crate::dense::gemma4_step_buffer_sizes(&block, limits, target)
+        .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
+}
+
+/// **One card's working set of a Gemma 4 text model** (profile kind 16, the dense engine's Gemma 4 program): the pass
+/// scratch is every step buffer its build allocates (`dense::gemma4_step_buffer_sizes`: the program's buffers, the
+/// engine's own and the two angle tables of every position a seat's row of blocks reaches, as the card takes them), the
+/// code the card's runtime overhead, no graph priced (the dense engine's are not), the host part the engine's
+/// page-locked buffers (the dense engine keeps its block tables on the card), the tables the card's page tables of what
+/// the start registers ([`registration_tables`]) and, beside a manifest, the weights as the build uploads them
+/// (`engine::weights_on_card_bytes`). The pool's figures are the shape's rows ([`engine_shape`]). A card other than
+/// sm_86 ([`gemma4_card_refusal`]) and a plan naming a road the program does not take ([`gemma4_plan_refusal`]) are
+/// refused by name before anything is priced.
+fn gemma4_working_parts(
+    shape: &ModelShapeRepr,
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    if let Some(why) = query
+        .compute_capability
+        .and_then(gemma4_card_refusal)
+        .or_else(|| {
+            query
+                .beside
+                .as_ref()
+                .and_then(|beside| gemma4_plan_refusal(&beside.plan))
+        })
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(why));
+    }
+    let engine = engine_shape(shape)?;
+    let limits = working_limits(
+        &engine,
+        (query.seats, query.positions, query.chunk_tokens),
+        query.verify_lanes,
+        query.card_total,
+        query.compute_capability,
+    )?;
+    let target = query
+        .compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    let sizes = crate::dense::gemma4_step_buffer_sizes(block, &limits, target).ok_or(
+        NvidiaRefusal::PlacementUnanswered("the Gemma 4 block names no sliding and full layers"),
+    )?;
+    let mut parts = tenta_pool_runtime::WorkingParts {
+        pass_scratch: crate::engine::held::held_allocations(sizes, query.integrated),
+        ..tenta_pool_runtime::WorkingParts::default()
+    };
+    parts.code.extend(
+        Some(super::runtime_overhead::runtime_overhead_bytes(
+            query.compute_capability,
+        ))
+        .filter(|bytes| *bytes > 0),
+    );
+    parts.host_held = engine.host_pinned_bytes(&limits);
+    parts.tables.extend(registration_tables(
+        engine.host_pinned_pieces(&limits),
+        query.beside.as_ref().map(|beside| beside.plan.as_slice()),
+        query.compute_capability,
+    ));
+    if let Some(beside) = &query.beside {
+        parts.device_weights = crate::engine::weights_on_card_bytes(
+            &beside.manifest.profile.name,
+            &beside.manifest.tensors,
+            None,
+            query.integrated,
+        )
+        .unwrap_or(0);
     }
     Ok(parts)
 }
@@ -2765,7 +3027,8 @@ mod tests {
     /// of the 27B's pool reports `host_store_bytes` of its blocks past the resident prefix (two sides, every attention
     /// layer, one spare block) in `host_held_bytes`, the working-set word (no cut) reports zero, and the rest of the
     /// working set does not move. **Mutation.** Count the resident blocks, drop the spare block, a side or a layer, or
-    /// report the cut on the word: this fails.
+    /// report the cut on the word: this fails. The card's part grows by the cut's rings, tables and records and by the
+    /// page tables of the store it registers.
     #[test]
     fn a_streamed_cut_reports_its_host_store_and_the_word_reports_none() {
         let shape = qwen38();
@@ -2847,6 +3110,21 @@ mod tests {
         let rings = 2 * 2 * 513 * side;
         let tables = 2 * 4 * (limits.max_blocks * limits.max_rows) as u64;
         assert_eq!(card, rings + tables + records);
+        // and by the card's page tables of the store it registers beside the page-locked buffers, its pieces the bytes it
+        // reports
+        assert_eq!(
+            host_held_pieces(&engine, Some(cut)).iter().sum::<u64>(),
+            host_held_bytes(&engine, Some(cut))
+        );
+        let pages = |cut| {
+            super::super::runtime_overhead::registration_table_bytes(
+                Some((8, 6)),
+                host_held_pieces(&engine, cut)
+                    .into_iter()
+                    .chain(engine.host_pinned_pieces(&limits)),
+            )
+        };
+        let card = card + pages(Some(cut)) - pages(None);
         assert!(
             streamed.bytes + GRANULE > plain.bytes + card
                 && streamed.bytes < plain.bytes + card + 2 * GRANULE,
@@ -2972,6 +3250,303 @@ mod tests {
                     working.device_weight_bytes,
                 ),
                 (0, 0, 0, 0)
+            );
+        }
+    }
+
+    /// **The move pool is priced in the host's chunks**, each one registration beside the engine's: the backend's chunk
+    /// is the host's, and a plan naming 4 GiB of move pool prices its 16 chunks of 256 MiB (four pages on sm_86, none
+    /// where the architecture is not measured or the plan names none); a part chunk past the whole ones is never
+    /// registered (`tier_moves` reserves whole chunks), so it is priced as nothing.
+    ///
+    /// **Mutation.** Price the move pool as one piece of 4 GiB, or leave it out: the pages below move; price the part
+    /// chunk: the 4 GiB plus 255 MiB plan beside 2,816 MiB of the engine's takes a seventh page.
+    #[test]
+    fn the_move_pool_is_priced_in_the_hosts_chunks() {
+        use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+        assert_eq!(
+            MOVE_POOL_CHUNK_BYTES,
+            tenta_serving::tier_moves::MOVE_CHUNK_BYTES
+        );
+        let plan = [Role::request(
+            tenta_device::plugin::repr::precision_role::MOVE_POOL,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [4 << 30, 0, 0, 0],
+        )];
+        let pages = |registered: Vec<u64>, plan: Option<&[Role]>, at| {
+            registration_tables(registered, plan, at).unwrap_or(0) / (2 << 20)
+        };
+        let part = [Role::request(
+            tenta_device::plugin::repr::precision_role::MOVE_POOL,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [(4 << 30) + (255 << 20), 0, 0, 0],
+        )];
+        // 2,816.5 MiB + 16 x 256.5 MiB + 224 MiB is 7,144.5 MiB: six whole GiB; the part chunk's 255.5 MiB would make
+        // it 7,400 MiB, seven
+        assert_eq!(pages(vec![2816 << 20], Some(&part), Some((8, 6))), 6);
+        assert_eq!(pages(vec![2816 << 20], Some(&plan), Some((8, 6))), 6);
+        // 16 x (256 MiB + 512 KiB) + 224 MiB is 4,328 MiB: four whole GiB
+        assert_eq!(pages(Vec::new(), Some(&plan), Some((8, 6))), 4);
+        // beside E2B's 1.2 GB logits block: five, as the card took them
+        assert_eq!(pages(vec![1_224_720_384], Some(&plan), Some((8, 6))), 5);
+        assert_eq!(pages(vec![1_224_720_384], None, Some((8, 6))), 1);
+        assert_eq!(pages(Vec::new(), Some(&plan), Some((8, 9))), 0);
+        assert_eq!(pages(Vec::new(), None, Some((8, 6))), 0);
+    }
+
+    /// The closed Gemma 4 E2B shape as the wire carries it, and its block.
+    fn gemma4_e2b() -> (ModelShapeRepr, tenta_execution_artifact::Gemma4Metadata) {
+        let (honest, block) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(0);
+        (crate::plugin::model_load::shape_repr(&honest), block)
+    }
+
+    /// **A Gemma 4 pool block is its rows'** (`KvRows`), never the wire shape's widest figures: E2B's 9 rows of 512
+    /// half-precision elements over a block's 16 positions are 16,384 bytes a row a side, 294,912 a block over every row
+    /// and both sides, the figure the engine shape the seal plans its pool by (`plan_workspace`) prices too; an E4M3 pair is
+    /// refused by name.
+    ///
+    /// **Mutation.** Price the wire shape (35 layers of 512): the rows and the block fail; drop the E4M3 refusal: the
+    /// pair is priced at a byte an element and the last check fails.
+    #[test]
+    fn a_gemma4_pool_block_is_its_rows() {
+        let (shape, _) = gemma4_e2b();
+        let fp16 = KvBlockBytesRepr::ENCODING_FP16;
+        let block = kv_block_bytes(&shape, fp16, fp16).expect("a half-precision block");
+        assert_eq!(
+            (
+                block.cache_layers,
+                block.key_bytes_per_block,
+                block.value_bytes_per_block,
+                block.block_positions
+            ),
+            (9, 16_384, 16_384, 16)
+        );
+        let engine = engine_shape(&shape).expect("the rows' shape");
+        assert_eq!(
+            (engine.layers, engine.kv_heads, engine.head_dim),
+            (9, 1, 512)
+        );
+        assert_eq!(engine.interval, 1, "every row caches");
+        assert_eq!(
+            engine.kv_block_bytes_per_layer() * engine.attention_layers() as u64,
+            294_912
+        );
+        let e4m3 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
+        assert!(matches!(
+            kv_block_bytes(&shape, e4m3, e4m3),
+            Err(NvidiaRefusal::PlacementUnanswered(why)) if why == GEMMA4_HALF_POOL
+        ));
+    }
+
+    /// **Gemma 4's pass scratch prices every buffer its build allocates, the angle tables among them**: the two tables of
+    /// `max_blocks * 16` positions (E2B's sliding head of 256 and full head of 512, `f32`) are the sizes' last two and grow
+    /// with the reach a seat's blocks give, the engine's own buffers (`DenseBuffers::sizes`: the logits of a 262,144-word
+    /// vocabulary a row first) are among them, and the working parts' pass scratch is their allocations on the card, the
+    /// figure `plan_workspace` charges ([`gemma4_working_bytes`]), with the card's runtime overhead as code and nothing
+    /// priced for graphs.
+    ///
+    /// **Mutation.** Leave the angle tables out of the sizes (as before this slice): the table checks fail; price the
+    /// Llama program's buffers for the rows' shape: the scratch differs from the sizes' allocations.
+    #[test]
+    fn the_gemma4_working_set_prices_its_angle_tables_and_buffers() {
+        let (shape, block) = gemma4_e2b();
+        let query = |seats: u64, positions: u64| NvidiaCardQuery {
+            mode: PoolMode::Seats,
+            seats,
+            positions,
+            chunk_tokens: 256,
+            state_value_bytes: 2,
+            verify_lanes: None,
+            card_total: Some(24 << 30),
+            compute_capability: Some((8, 6)),
+            streamed: None,
+            integrated: false,
+            beside: None,
+        };
+        let engine = engine_shape(&shape).expect("the rows' shape");
+        for (seats, positions) in [(4, 8_192), (16, 32_768), (1, 131_072)] {
+            let query = query(seats, positions);
+            let limits = working_limits(
+                &engine,
+                (seats, positions, 256),
+                None,
+                query.card_total,
+                query.compute_capability,
+            )
+            .expect("limits");
+            let reach = limits.max_blocks as u64 * 16;
+            assert!(reach >= positions, "{reach} reaches {positions}");
+            let sizes = crate::dense::gemma4_step_buffer_sizes(
+                &block,
+                &limits,
+                Some(crate::kernel::Target::Sm86),
+            )
+            .expect("sizes");
+            assert_eq!(
+                sizes[sizes.len() - 2..],
+                [reach * 256 * 4, reach * 512 * 4],
+                "the angle tables"
+            );
+            assert!(
+                sizes.contains(&(262_144 * 4 * limits.max_rows as u64)),
+                "the logits"
+            );
+            let parts = card_working_parts(&shape, &query).expect("parts");
+            assert_eq!(
+                parts.pass_scratch,
+                crate::engine::held_allocations(sizes, false)
+            );
+            assert_eq!(
+                parts.pass_scratch.iter().sum::<u64>(),
+                gemma4_working_bytes(&shape, &limits, Some(crate::kernel::Target::Sm86), false)
+                    .expect("a Gemma 4 shape")
+            );
+            assert!(parts.graphs.is_empty() && parts.device_weights == 0);
+            assert_eq!(parts.host_held, engine.host_pinned_bytes(&limits));
+            assert_eq!(
+                parts.code.iter().sum::<u64>(),
+                super::super::runtime_overhead::runtime_overhead_bytes(Some((8, 6)))
+            );
+        }
+    }
+
+    /// **Every road Gemma 4's program does not take on this backend is refused by its sentence before anything moves**:
+    /// a tensor group's placement ([`GEMMA4_ONE_CARD`]), a plan naming the key/value host store (role 19) or disk store
+    /// (role 21) ([`GEMMA4_NO_STORE_BELOW`]) or the E4M3 cache ([`GEMMA4_HALF_POOL`]); a plan of the pool's accounting
+    /// alone is run. The working set itself refuses a card other than sm_86 ([`GEMMA4_SM86_ONLY`]: a 4090, a GB10 and a
+    /// card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
+    /// plan word answer.
+    ///
+    /// **Mutation.** Drop any one test: its row answers another sentence (or none) and fails.
+    #[test]
+    fn every_road_gemma4_does_not_take_is_refused_by_name() {
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let (shape, _) = gemma4_e2b();
+        let fp16 = KvBlockBytesRepr::ENCODING_FP16;
+        let group = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
+            2,
+            (fp16, fp16),
+            4,
+            8_192,
+            256,
+        );
+        assert_eq!(
+            crate::plugin::span::tensor_placement_with(&shape, &group, None, Some((8, 6)), None),
+            Err(GEMMA4_ONE_CARD.to_owned())
+        );
+        let entry = |which: u32, encoding: u32, first: u64| {
+            Role::request(which, Role::REQUIRED, encoding, [first, 0, 0, 0])
+        };
+        let accounting = entry(role::POOL_ACCOUNTING, Role::NATIVE, 1);
+        assert_eq!(gemma4_plan_refusal(&[accounting]), None);
+        assert_eq!(
+            gemma4_plan_refusal(&[
+                accounting,
+                entry(role::KV_HOST_STORE, Role::NATIVE, 1 << 30)
+            ]),
+            Some(GEMMA4_NO_STORE_BELOW)
+        );
+        assert_eq!(
+            gemma4_plan_refusal(&[
+                accounting,
+                entry(role::KV_DISK_STORE, Role::NATIVE, 1 << 30)
+            ]),
+            Some(GEMMA4_NO_STORE_BELOW)
+        );
+        let e4m3 = crate::plugin::precision::PLAN_E4M3;
+        assert_eq!(
+            gemma4_plan_refusal(&[
+                entry(role::KV_CACHE_KEY, e4m3, 0),
+                entry(role::KV_CACHE_VALUE, e4m3, 0)
+            ]),
+            Some(GEMMA4_HALF_POOL)
+        );
+        assert_eq!(gemma4_card_refusal((8, 6)), None);
+        for other in [(8, 9), (12, 1), (7, 5)] {
+            assert_eq!(
+                gemma4_card_refusal(other),
+                Some(GEMMA4_SM86_ONLY),
+                "{other:?}"
+            );
+        }
+        let hash = |schema: &str| {
+            tenta_core_types::ContentHash::new(
+                tenta_core_types::SchemaId::new(schema, 1).expect("a schema"),
+                [1; 32],
+            )
+        };
+        let profile = tenta_execution_artifact::resident_profiles()
+            .expect("the profiles")
+            .iter()
+            .find(|profile| profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE)
+            .expect("the Gemma 4 text profile")
+            .descriptor();
+        let parts = |capability, plan: Vec<Role>| {
+            let beside = PricedBeside {
+                manifest: tenta_execution_artifact::ExecutionManifest {
+                    profile: profile.clone(),
+                    model_snapshot_hash: hash("model-snapshot"),
+                    binding_schema_id: "decode-v1".to_owned(),
+                    binding_schema_version: 1,
+                    binding_schema_hash: hash("tentaforge-binding-schema"),
+                    schedule_class: 1,
+                    schedule_hash: hash("tentaforge-execution-schedule"),
+                    spans: Vec::new(),
+                    tensors: Vec::new(),
+                    sections: Vec::new(),
+                    regions: Vec::new(),
+                },
+                metadata: None,
+                plan,
+            };
+            card_working_parts(
+                &shape,
+                &NvidiaCardQuery {
+                    mode: PoolMode::Seats,
+                    seats: 4,
+                    positions: 8_192,
+                    chunk_tokens: 256,
+                    state_value_bytes: 2,
+                    verify_lanes: None,
+                    card_total: Some(24 << 30),
+                    compute_capability: Some(capability),
+                    streamed: None,
+                    integrated: false,
+                    beside: Some(beside),
+                },
+            )
+        };
+        assert!(parts((8, 6), vec![accounting]).is_ok());
+        for (capability, plan, why) in [
+            ((8, 9), vec![accounting], GEMMA4_SM86_ONLY),
+            ((12, 1), vec![accounting], GEMMA4_SM86_ONLY),
+            (
+                (8, 6),
+                vec![
+                    accounting,
+                    entry(role::KV_HOST_STORE, Role::NATIVE, 1 << 30),
+                ],
+                GEMMA4_NO_STORE_BELOW,
+            ),
+            (
+                (8, 6),
+                vec![
+                    accounting,
+                    entry(role::KV_DISK_STORE, Role::NATIVE, 1 << 30),
+                ],
+                GEMMA4_NO_STORE_BELOW,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parts(capability, plan),
+                    Err(NvidiaRefusal::PlacementUnanswered(sentence)) if sentence == why
+                ),
+                "{capability:?}: {why}"
             );
         }
     }

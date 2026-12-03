@@ -6367,9 +6367,28 @@ fn move_pool_planned(
 ///
 /// The backend's role list or predicates unread, or tiers the flags do not express.
 fn plan_move_pool(arguments: &Arguments, host: &plugin_session::PluginHost) -> io::Result<()> {
+    if let Some(planned) = name_the_move_pool(arguments, host)? {
+        println!("tenta serve move_pool_plan bytes={planned}");
+    }
+    Ok(())
+}
+
+/// **Names the move pool in every later load's plan** ([`move_pool_planned`] of the tiers as the flags and the stores' cut
+/// leave them, [`precision::set_move_pool`]) and answers its bytes, `None` where the backend does not list the role: by
+/// [`plan_move_pool`] before the first load, and by a plan before it reads the working set it cuts `P` beside, since a
+/// backend prices what the pool costs the card (NVIDIA's page tables of the host memory it registers) from the plan's
+/// entry.
+///
+/// # Errors
+///
+/// The backend's role list or predicates unread, or tiers the flags do not express.
+fn name_the_move_pool(
+    arguments: &Arguments,
+    host: &impl plugin_session::PlanReadings,
+) -> io::Result<Option<u64>> {
     let lists_role = host.lists_precision_role(tenta_serving::plugin::precision_role::MOVE_POOL)?;
     if !lists_role {
-        return Ok(());
+        return Ok(None);
     }
     let planned = move_pool_planned(
         lists_role,
@@ -6378,8 +6397,7 @@ fn plan_move_pool(arguments: &Arguments, host: &plugin_session::PluginHost) -> i
     )
     .unwrap_or(0);
     precision::set_move_pool(planned);
-    println!("tenta serve move_pool_plan bytes={planned}");
-    Ok(())
+    Ok(Some(planned))
 }
 
 /// [`cache_tiers_of`], with the start-up line that names what each served model keeps below the
@@ -16472,6 +16490,22 @@ fn one_model_plan(
     } else {
         0
     };
+    // the model's placement reports under the plan as it stands, read again where the plan below names more
+    let read_reports = || {
+        let (manifest, manifest_hash) = artifact.manifest();
+        host.placement_reports(
+            &[(
+                declared.name.as_str(),
+                artifact.shape(),
+                seats as u64,
+                need.positions as u64,
+                manifest,
+                manifest_hash,
+                artifact.metadata(),
+            )],
+            crate::backend::declared_cache_encodings(arguments.backend)?,
+        )
+    };
     // **The host key/value store beside one byte budget** (role 19, the memory plan's step 1 of 2026-11-15): on a discrete
     // card whose backend lists the role, what `--ram` leaves after every other host part at its default is the store a
     // request's oldest blocks stream into, with no one-window cap; the backend registers its pages on demand up to it, answers
@@ -16496,19 +16530,7 @@ fn one_model_plan(
         };
         precision::set_kv_host_store(left);
         memory_ceiling::note_kv_host_store(left, 1);
-        let (manifest, manifest_hash) = artifact.manifest();
-        Some(host.placement_reports(
-            &[(
-                declared.name.as_str(),
-                artifact.shape(),
-                seats as u64,
-                need.positions as u64,
-                manifest,
-                manifest_hash,
-                artifact.metadata(),
-            )],
-            crate::backend::declared_cache_encodings(arguments.backend)?,
-        )?)
+        Some(read_reports()?)
     } else {
         None
     };
@@ -16526,6 +16548,16 @@ fn one_model_plan(
             !(own_budget && need.one_shot && !ram_written(host)),
         ),
     )?;
+    // **`P` is cut beside the working set the load is charged under its plan**: the host key/value store above (role 19)
+    // and the move pool the tiers reserve after the load (role 20), named first as the stores' cut leaves it, since a
+    // backend prices what the host memory it registers costs the card from those entries (NVIDIA's page tables, among the
+    // working set's code)
+    let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
+    let priced = if moves { Some(read_reports()?) } else { reread };
+    let working = priced
+        .as_ref()
+        .and_then(|priced| priced.models.first())
+        .map_or(working, |(_, working)| working);
     // **One byte budget instead of a pool in positions** (ABI 50): the checks above held the plan to the pool the ceiling
     // leaves; the backend is handed that room in bytes, `P`, for blocks, states, records and its arenas' slack together
     let pool = if one_budget {
@@ -22003,6 +22035,9 @@ mod tests {
     /// **Mutation.** Ask for a store without noting it, or drop it from the line: this fails.
     #[test]
     fn every_road_names_its_host_key_value_store_on_the_ram_line() {
+        let _note = KV_HOST_STORE_NOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = include_str!("main.rs");
         let code = source.split_once("\n#[cfg(test)]").expect("the tests").0;
         // the several-model road writes each model's store before its load and notes them once
@@ -22098,7 +22133,7 @@ mod tests {
             "a road loads before it told the backend its move pool"
         );
         let plan = code
-            .split_once("\nfn plan_move_pool(")
+            .split_once("\nfn name_the_move_pool(")
             .expect("the plan")
             .1
             .split_once("\n}\n")
@@ -23867,13 +23902,16 @@ mod tests {
                      as u64, need.positions as u64, manifest, manifest_hash, artifact.metadata(), )], \
                      crate::backend::declared_cache_encodings(arguments.backend)?, )?"
                 )
-                .count()
+                .count(),
+                flat.matches("read_reports()?").count()
             ),
-            (3, 2),
+            (3, 1, 2),
             "one reading per road, the several-model road's reading for its drafters' room and that reading again \
              after an embedding went back to the device, and the one-model road's \
              second once the host key/value store is named (role 19: the backend answers the store as its \
-             host_held_bytes, which the RAM line names)"
+             host_held_bytes, which the RAM line names) and its third once the move pool is named (role 20), the working \
+             set `P` is cut beside (the backend prices the page tables of what both register on the card); the store's \
+             reading stands for it where no move pool is named"
         );
         assert!(
             !body
@@ -26942,6 +26980,9 @@ mod ",
         one_budget: bool,
         /// One drafting seat's ring the planned drafter takes of the one budget.
         seat_ring: std::cell::Cell<u64>,
+        /// The precision roles the scripted backend lists; one that lists the move pool (role 20) moves asynchronously
+        /// (group 44), as every backend that lists it does.
+        roles: &'static [u32],
     }
 
     /// **A model as the plan reads one** ([`plugin_session::PlanModel`]): a shape and its weights' bytes.
@@ -26984,6 +27025,11 @@ mod ",
         fn declares_seat_lifecycle(&self) -> io::Result<bool> {
             Ok(self.one_budget)
         }
+        fn declares_prefix_transfer_async(&self) -> io::Result<bool> {
+            Ok(self
+                .roles
+                .contains(&tenta_serving::plugin::precision_role::MOVE_POOL))
+        }
         fn device_probe(
             &self,
         ) -> io::Result<(
@@ -27000,8 +27046,8 @@ mod ",
         fn holds_a_ceiling(&self) -> bool {
             self.ceiling.is_some()
         }
-        fn lists_precision_role(&self, _role: u32) -> io::Result<bool> {
-            Ok(false)
+        fn lists_precision_role(&self, role: u32) -> io::Result<bool> {
+            Ok(self.roles.contains(&role))
         }
         fn loading_card(&self) -> u64 {
             0
@@ -27660,6 +27706,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -27780,6 +27827,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -27864,6 +27912,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -28061,6 +28110,7 @@ mod ",
                         aside: std::cell::Cell::new(0),
                         one_budget: false,
                         seat_ring: std::cell::Cell::new(0),
+                        roles: &[],
                     };
                     let model = std::rc::Rc::new(ScriptedModel {
                         shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -28195,6 +28245,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -28319,6 +28370,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -28457,6 +28509,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let disk_of = |pass: &OneModelPlan| pass.2.as_ref().map_or(0, |tiers| tiers.disk_bytes);
         // each plan asked streams `with` bytes beside the drafter and `without` without it (`None`: it does not start)
@@ -28696,6 +28749,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let asked = std::cell::Cell::new(0_u32);
         let kept = drafter_or_stream(
@@ -28790,6 +28844,7 @@ mod ",
             aside: std::cell::Cell::new(aside),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let kept = |host: &ScriptedHost| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -29006,6 +29061,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let window = unified_reports_of(40 << 30, 48 << 30, 160_776_192)
             .window()
@@ -29115,6 +29171,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -29340,6 +29397,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape,
@@ -29733,6 +29791,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         let model = std::rc::Rc::new(ScriptedModel {
@@ -29895,6 +29954,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: true,
             seat_ring: std::cell::Cell::new(ring),
+            roles: &[],
         };
         let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         shape.recurrence_present = 0;
@@ -29964,6 +30024,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         shape.recurrence_present = 0;
@@ -30006,6 +30067,141 @@ mod ",
         .expect("without the drafter the server starts");
         assert!(whole(&started), "the weights stand whole on the card");
         assert_eq!(host.seat_ring.get(), 0, "the drafter was left out");
+    }
+
+    /// **Whoever notes or reads the host key/value store the plan noted holds this** (the note is one process-wide figure, and
+    /// a test that plans through role 19 writes it).
+    static KV_HOST_STORE_NOTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// What a scripted backend charges its working set for each store below the card the plan names (the page tables of
+    /// what it registers, as NVIDIA's): a host key/value store (role 19) and a move pool (role 20), whole granules each.
+    const PRICED_PER_STORE: u64 = 32 << 20;
+
+    /// A discrete card's reports whose working set prices the stores the plan has named so far ([`PRICED_PER_STORE`] for
+    /// the host key/value store noted and for a move pool of any bytes told).
+    fn reports_pricing_the_stores(_seats: u64) -> plugin_session::PlacementReports {
+        let named = u64::from(memory_ceiling::kv_host_store_noted().is_some())
+            + u64::from(precision::planned_move_pool().is_some_and(|bytes| bytes > 0));
+        unified_reports_of(
+            (8 << 30) + (2 << 30),
+            24 << 30,
+            160_776_192 + named * PRICED_PER_STORE,
+        )
+    }
+
+    /// The same card's reports from a backend whose working set ignores the stores.
+    fn reports_ignoring_the_stores(_seats: u64) -> plugin_session::PlacementReports {
+        unified_reports_of((8 << 30) + (2 << 30), 24 << 30, 160_776_192)
+    }
+
+    /// **`P` is cut beside the working set read after the stores below the card are named** (the coordinator's ruling of
+    /// 2026-12-03 on the one-model road): a hybrid model on a scripted discrete card under one byte budget and `--ram`, its
+    /// backend listing the host key/value store (role 19) and the move pool (role 20). A backend whose working set prices
+    /// both has `P` cut by both prices; one that lists only the store, by the store's alone (the store's reading reused,
+    /// no third); a backend whose working set ignores them has the `P` of a backend that lists neither.
+    ///
+    /// **Mutation (run).** Cut `P` from the first reading, before the roles are named: the priced `P` equals the ignored
+    /// one. Read the reports once more where no move pool is named, before the store is noted, or skip the store's
+    /// reading where no move pool is named: the store-only `P` misses its price.
+    #[test]
+    fn p_is_cut_beside_the_working_set_read_after_the_stores_are_named() {
+        use tenta_serving::plugin::precision_role::{KV_HOST_STORE, MOVE_POOL};
+        const GIB: u64 = 1 << 30;
+        let _note = KV_HOST_STORE_NOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (available, total) = (24 * GIB, 24 * GIB);
+        let arguments = parsed_arguments(
+            [
+                "serve", "--model", "a.gguf", "--vram", "8GiB", "--ram", "32GiB",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parsed");
+        let ceiling = memory_ceiling::MemoryCeiling::device(arguments.vram);
+        let bytes = ceiling.bytes_on(available, total).expect("a ceiling");
+        let shape = crate::backend::drafter_sizing_tests::qwen38_27b();
+        let need = PlanNeed::serving(&arguments, 4096).expect("a serving need");
+        let p_of = |reports: fn(u64) -> plugin_session::PlacementReports, roles: &'static [u32]| {
+            // nothing named before the plan
+            memory_ceiling::note_kv_host_store(0, 1);
+            precision::set_move_pool(0);
+            let host = ScriptedHost {
+                ceiling: Some((ceiling, bytes, available, total, 0)),
+                reports,
+                unified: false,
+                drafter: std::cell::Cell::new(0),
+                slope: std::cell::Cell::new(None),
+                ram: Some(
+                    memory_ceiling::RamState::new(
+                        memory_ceiling::MemoryCeiling::ram(arguments.ram),
+                        Some(60 * GIB),
+                        Some(64 * GIB),
+                    )
+                    .expect("a RAM ceiling"),
+                ),
+                host_free: Some(60 * GIB),
+                image: std::cell::Cell::new(0),
+                aside: std::cell::Cell::new(0),
+                one_budget: true,
+                seat_ring: std::cell::Cell::new(0),
+                roles,
+            };
+            let model = std::rc::Rc::new(ScriptedModel {
+                shape,
+                weights: 4 * GIB,
+            });
+            let (pool, ..) = one_model_plan(
+                &arguments,
+                &host,
+                &[(&arguments.models[0], true, model)],
+                1,
+                true,
+                &need,
+            )
+            .expect("the hybrid plans");
+            let KvPoolSize::FitBudget(p) = pool else {
+                panic!("a one-budget pool: {pool:?}");
+            };
+            let named = (
+                memory_ceiling::kv_host_store_noted().is_some(),
+                precision::planned_move_pool().is_some_and(|bytes| bytes > 0),
+            );
+            (p, named)
+        };
+        let unlisted = p_of(reports_ignoring_the_stores, &[]);
+        assert_eq!(
+            unlisted.1,
+            (false, false),
+            "a backend that lists neither is told neither"
+        );
+        let store_only = p_of(reports_pricing_the_stores, &[KV_HOST_STORE]);
+        assert_eq!(store_only.1, (true, false), "the store alone is named");
+        let both = p_of(reports_pricing_the_stores, &[KV_HOST_STORE, MOVE_POOL]);
+        assert_eq!(both.1, (true, true), "both are named");
+        let ignored = p_of(reports_ignoring_the_stores, &[KV_HOST_STORE, MOVE_POOL]);
+        assert_eq!(
+            ignored.1,
+            (true, true),
+            "both are named to a backend that ignores them"
+        );
+        memory_ceiling::note_kv_host_store(0, 1);
+        precision::set_move_pool(0);
+        assert_eq!(
+            ignored.0, unlisted.0,
+            "a working set that ignores the stores leaves P as it was"
+        );
+        assert_eq!(
+            unlisted.0 - store_only.0,
+            PRICED_PER_STORE,
+            "P beside the store's reading"
+        );
+        assert_eq!(
+            unlisted.0 - both.0,
+            2 * PRICED_PER_STORE,
+            "P beside the reading after both are named"
+        );
     }
 
     /// **On a device whose memory is the host's own the snapshot store is the device's and the spill tiers are --ram's**
@@ -30061,6 +30257,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             memory_ceiling::clear_store_defaults();
             let model = std::rc::Rc::new(ScriptedModel {
@@ -30181,6 +30378,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -30254,6 +30452,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -30573,6 +30772,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -30638,6 +30838,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let plan = |need: &PlanNeed| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -30708,6 +30909,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let plan = |host: &ScriptedHost, weights: u64| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -30834,6 +31036,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -30920,6 +31123,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -31000,6 +31204,7 @@ mod ",
                 aside: std::cell::Cell::new(0),
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -31193,6 +31398,7 @@ mod ",
             aside: std::cell::Cell::new(0),
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
+            roles: &[],
         };
         let shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         let manifest = [0_u8; 4];
@@ -35217,6 +35423,7 @@ fn one_budget_applies(",
                 aside: std::cell::Cell::new(0),
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
+                roles: &[],
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),

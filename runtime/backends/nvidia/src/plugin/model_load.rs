@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 12] = [
+pub(crate) const PROFILE_NAMES: [&str; 13] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -65,6 +65,7 @@ pub(crate) const PROFILE_NAMES: [&str; 12] = [
     NVIDIA_VISION_PROFILE,
     NVIDIA_VOICE_PROFILE,
     NVIDIA_POST_NORM_PROFILE,
+    NVIDIA_GEMMA4_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -94,6 +95,10 @@ pub(crate) const NVIDIA_POST_NORM_PROFILE: &str = tenta_execution_artifact::POST
 /// by the voice schedule (class 3) through group 34 (`crate::piper`, `plugin::voice`).
 pub(crate) const NVIDIA_VOICE_PROFILE: &str = "piper-vits";
 
+/// The resident profile of Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02, kind 16): `Q4_0` matrices, the `Q6_K`
+/// word and per-layer tables and the `F16` per-layer projection as stored, `F32` constants, run as a program of the dense
+/// engine (`dense::DenseEngine::from_gemma4`) under the mixed schedule's class 1.
+pub(crate) const NVIDIA_GEMMA4_PROFILE: &str = tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
 /// The resident profile of the small hybrid Qwen 3.5 models (ADR-0016 amendment of 2026-10-06): the mixed profile's rows and Q5_K (121).
 pub(crate) const HYBRID_PROFILE_NAME: &str = "qwen35-hybrid";
 
@@ -196,12 +201,14 @@ pub(crate) fn computes(code: u32) -> bool {
 }
 
 /// Whether a kernel of this backend reads `code` as a destination **of the profile named `name`**: the decoders' set, and for
-/// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`).
+/// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`), and
+/// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm` (Gemma 4's program alone reads it).
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
+        || (code == tenta_core_types::encoding_code::Q4_0_SOURCE && name == NVIDIA_GEMMA4_PROFILE)
 }
 
 /// **The destination bits a profile stores**, read off its own fixed body: the F32 constants
@@ -283,12 +290,6 @@ pub(crate) fn computed_profile(
                 "the profile reference names no registered profile".to_owned(),
             )
         })?;
-    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands here
-    if profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
-        return Err(NvidiaRefusal::NotComputed(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
-        ));
-    }
     if !PROFILE_NAMES.contains(&profile.name) {
         return Err(NvidiaRefusal::NotComputed(format!(
             "profile {} is not run by the NVIDIA engine, which runs {} only",
@@ -429,6 +430,7 @@ pub(crate) fn admit_manifest(
         .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
     let recurrence_free = voice
         || profile.name == NVIDIA_DENSE_PROFILE_NAME
+        || profile.name == NVIDIA_GEMMA4_PROFILE
         || profile.name == NVIDIA_WHISPER_PROFILE
         || profile.name == NVIDIA_VISION_PROFILE
         || profile.name == NVIDIA_POST_NORM_PROFILE
@@ -773,6 +775,12 @@ pub(crate) fn activations_of(
 }
 
 impl<A: NvidiaArena> NvidiaModelLoad<A> {
+    /// Whether the load's profile is Gemma 4's text decoder ([`NVIDIA_GEMMA4_PROFILE`]).
+    pub(crate) fn runs_gemma4(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| profile.name == NVIDIA_GEMMA4_PROFILE)
+    }
+
     /// Whether the manifest holds a tensor stored as a K-quant (Q4_K, Q5_K or Q6_K, resident or as ggml's rows).
     pub(crate) fn has_k_quant_weights(&self) -> bool {
         self.manifest.tensors.iter().any(|tensor| {

@@ -561,6 +561,12 @@ struct HostStore {
     spare: PinnedBuffer,
 }
 
+/// **The slots one chunk of a store of `slots` slots of `slot_bytes` holds**: as many as [`STORE_CHUNK_BYTES`] holds, one
+/// at least and the store's at most.
+fn store_chunk_slots(slot_bytes: usize, slots: usize) -> usize {
+    (STORE_CHUNK_BYTES / slot_bytes).clamp(1, slots.max(1))
+}
+
 /// The threads a store's chunks are allocated, touched and registered on at most.
 const RESERVE_THREADS: usize = 8;
 
@@ -569,7 +575,7 @@ impl HostStore {
     /// The spare slot refused, or not one chunk of a store of `slots > 0` registered (named, as [`STORE_REFUSED`]).
     fn new(card: &Arc<Card>, layers: usize, block_bytes: usize, slots: usize) -> R<Self> {
         let slot_bytes = (2 * layers * block_bytes).max(1);
-        let chunk_slots = (STORE_CHUNK_BYTES / slot_bytes).clamp(1, slots.max(1));
+        let chunk_slots = store_chunk_slots(slot_bytes, slots);
         let chunk_bytes = |index: usize| {
             2 * layers * block_bytes * chunk_slots.min(slots.saturating_sub(index * chunk_slots))
         };
@@ -778,6 +784,23 @@ pub(super) const fn host_store_bytes(
     arena_block_bytes: usize,
 ) -> u64 {
     2 * attention_layers as u64 * (streamed_blocks as u64 + 1) * arena_block_bytes as u64
+}
+
+/// **The registrations of a store of [`host_store_bytes`], one entry a piece**: the chunks [`HostStore`] registers its
+/// `streamed_blocks` slots in (whole chunks of [`store_chunk_slots`] slots and the rest) and its spare slot.
+pub(super) fn host_store_pieces(
+    attention_layers: usize,
+    streamed_blocks: usize,
+    arena_block_bytes: usize,
+) -> Vec<u64> {
+    let slot_bytes = 2 * attention_layers as u64 * arena_block_bytes as u64;
+    let chunk_slots = store_chunk_slots((slot_bytes as usize).max(1), streamed_blocks);
+    let whole = streamed_blocks / chunk_slots;
+    let rest = streamed_blocks % chunk_slots;
+    std::iter::repeat_n(chunk_slots as u64 * slot_bytes, whole)
+        .chain((rest > 0).then_some(rest as u64 * slot_bytes))
+        .chain(std::iter::once(slot_bytes))
+        .collect()
 }
 
 /// The shape of a streamed engine's device buffers: the block of one pool side, the ring's slots, the ring table's rows of

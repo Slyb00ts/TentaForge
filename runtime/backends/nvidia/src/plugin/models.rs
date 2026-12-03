@@ -719,6 +719,14 @@ fn plan_workspace(
         if vision {
             return placement::vision_working_bytes(&snapshot.shape);
         }
+        if let Some(bytes) = placement::gemma4_working_bytes(
+            &snapshot.shape,
+            limits,
+            crate::engine::target_of(&device.card).ok(),
+            device.card.info().integrated,
+        ) {
+            return bytes;
+        }
         shape
             .working_bytes_in_mode(
                 limits,
@@ -974,6 +982,14 @@ impl Models {
         } else {
             admit_manifest(manifest_bytes, artifact_hash, snapshot)?
         };
+        // Gemma 4's program is sm_86's alone: another card refuses it by name before anything is allocated or uploaded
+        if admitted
+            .profile
+            .is_some_and(|profile| profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE)
+            && let Some(why) = placement::gemma4_card_refusal(device.card.info().compute_capability)
+        {
+            return Err(NvidiaRefusal::NotComputed(why.to_owned()));
+        }
         let voice = admitted
             .profile
             .is_some_and(|profile| profile.name == crate::plugin::model_load::NVIDIA_VOICE_PROFILE);
@@ -1376,6 +1392,9 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::PostNorm(engine) => {
                 engine.held_on_card_bytes().0
             }
+            crate::plugin::span::NvidiaResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                engine.held_on_card_bytes().0
+            }
             _ => weights,
         };
         let exchange_wire = engine.exchange_wire();
@@ -1548,6 +1567,15 @@ impl Models {
                 "a span after the load's first chunk, or a second span".to_owned(),
             ));
         }
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_gemma4)
+        {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::GEMMA4_ONE_CARD.to_owned(),
+            ));
+        }
         crate::plugin::span::admit_weights(
             record
                 .session
@@ -1614,6 +1642,16 @@ impl Models {
         let record = self.load_record(device, load, context, GroupFunction::SetPrecisionPlan)?;
         if record.chunked || !matches!(record.state, LoadState::Loading) {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
+        }
+        // **Gemma 4's program takes no store below the card, no E4M3 cache** (ADR-0016 amendment of 2026-12-02; the
+        // coordinator's ruling of 2026-12-03 on roles 19 and 21): a plan naming one is refused by name, nothing changed
+        if record
+            .session
+            .as_ref()
+            .is_some_and(NvidiaModelLoad::runs_gemma4)
+            && let Some(why) = placement::gemma4_plan_refusal(plan)
+        {
+            return Ok(Err(why.to_owned()));
         }
         let (state, answers) = match crate::plugin::precision::resolve(
             plan,

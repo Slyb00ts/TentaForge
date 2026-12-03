@@ -445,42 +445,27 @@ fn the_activations_a_plan_can_choose_follow_the_manifests_tensors() {
     );
 }
 
-/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02): `computed_profile`, which both the
-/// capability row and a load's begin ask, answers the one sentence every backend says for profile `gemma4-text`.
+/// **Gemma 4's text decoder is computed** (ADR-0016 amendment of 2026-12-02, slice 6): `computed_profile`, which both the
+/// capability row and a load's begin ask, admits profile `gemma4-text`, its row advertises `Q4_0` as stored (108), which
+/// only that profile computes here, on the mixed schedule's class 1, and the host admits the row.
 ///
-/// **Mutation caught:** the name test dropped (the refusal falls to the generic "not run by the NVIDIA engine").
+/// **Mutation caught:** the profile left out of `PROFILE_NAMES` (refused as not run by the engine), or `Q4_0` admitted for
+/// every profile (the last check fails).
 #[test]
-fn the_gemma4_text_profile_is_refused_by_name() {
+fn the_gemma4_text_profile_is_computed() {
     let reference = reference(tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME);
-    for outcome in [
-        computed_profile(&reference).map(|_| ()),
-        capability_row(&reference).map(|_| ()),
-    ] {
-        match outcome {
-            Err(NvidiaRefusal::NotComputed(reason)) => assert_eq!(
-                reason,
-                tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-}
-
-/// **No placement word answers a Gemma 4 text shape** (ADR-0016 amendment of 2026-12-02, slice 4): `engine_shape`, which
-/// the block and working-set words ask, refuses its wire shape (the widest figures, never a price) by the engine's
-/// sentence.
-///
-/// **Mutation caught:** the closed-shape test dropped (the block word answers 35 layers of 512).
-#[test]
-fn no_placement_word_answers_a_gemma4_text_shape() {
-    for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes") {
-        match crate::plugin::placement::engine_shape(&super::shape_repr(&shape)) {
-            Err(NvidiaRefusal::PlacementUnanswered(why)) => {
-                assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
+    computed_profile(&reference).expect("the Gemma 4 text profile is computed");
+    let row = capability_row(&reference).expect("its row");
+    row.validate(&reference).expect("a row the host admits");
+    assert!(row.advertises(tenta_core_types::encoding_code::Q4_0_SOURCE));
+    assert_eq!(
+        row.supported_schedule_classes,
+        1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
+    );
+    assert!(!super::computes_in(
+        super::NVIDIA_DENSE_PROFILE_NAME,
+        tenta_core_types::encoding_code::Q4_0_SOURCE
+    ));
 }
 
 /// **Every other registered profile is refused by name**, and so is a reference to no profile.
@@ -501,6 +486,7 @@ fn every_other_profile_is_refused() {
             "qwen3vl-vision-tower",
             "piper-vits",
             "post-norm-encoder",
+            "gemma4-text",
         ]
         .contains(&profile.name)
         {

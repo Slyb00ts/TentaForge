@@ -45,9 +45,202 @@ pub fn runtime_overhead_bytes(compute_capability: Option<(u32, u32)>) -> u64 {
         .map_or(0, |(_, _, bytes)| *bytes)
 }
 
+/// **How a card prices the page tables of the host memory a context registers** ([`REGISTRATION_TABLES`]): every
+/// registration takes its bytes rounded up to `unit` and `each` more of the card's map of host memory, the context's own
+/// mappings take `lead`, and the card holds one `page` of tables for every whole `span` of that map.
+#[derive(Clone, Copy, Debug)]
+struct RegistrationRule {
+    page: u64,
+    span: u64,
+    unit: u64,
+    each: u64,
+    lead: u64,
+}
+
+/// **The card's page tables for registered host memory, by architecture**: `(major, minor, rule)`, the rule of every
+/// registration a context makes with the card (`cuMemHostRegister`, portable, by either road: `Card::alloc_pinned`, the
+/// engines' page-locked buffers, the host key/value store's chunks and a streamed cut's sets; `Card::register_host`, the
+/// move pool's chunks).
+///
+/// RTX 3090 (sm_86), Linux, driver 615.78.08, 2026-12-03 (`examples/host_registration.rs`, raw
+/// `evidence/TF-P02-104/raw/nvidia-host-registration-20261203/sizes.txt`, `ladder.txt` and `ladder-pieces.txt`): the card's
+/// free memory fell by whole 2 MiB pages, 0, 0, 0, 1, 2, 4, 8 and 16 of them for 64, 256 and 512 MiB and 1, 2, 4, 8 and 16
+/// GiB registered in a fresh context, the same through `alloc_pinned` in one piece, `register_host` in one piece and in
+/// 256 MiB pieces; 5 pages for a model's 5,519,747,584 bytes in 17 pieces and then 0, 0, 0, 1, 2, 4, 8 and 16 more for the
+/// same sizes on top of it; every page given back with its registration. Ladders to 24 GiB took their k-th page at the
+/// piece that reached k GiB in pieces of 256 MiB and of 1 GiB, at the 4k-th piece in pieces of 255 MiB (k x 1,020 MiB:
+/// each piece maps 256 MiB, its bytes rounded up to 2 MiB), and at the 15th, 31st, ... 79th, 94th, ... 318th, 333rd, ...
+/// 381st piece in pieces of 64 MiB (one page every 16 pieces, 15 twice: each piece maps 257 to 294 KiB past its bytes, that
+/// context 98 to 107 MiB of its own). A served start's context maps more of its own: Bielik 7B served at `--ram 32GiB`
+/// (a 19,820,707,840 B store in 75 pieces, a 4 GiB move pool in 16 and 270,051,840 B of buffers in 7) took 23 pages and at
+/// `--ram 32668MiB` (a store 104,857,600 B smaller) 22, so its own map with the pieces' parts lies between 210 and 312 MiB
+/// (raw `serve-bielik-after.log`, `serve-bielik-ram32668.log`). The rule takes 512 KiB a piece and 224 MiB for the context:
+/// never under any of those figures, past them by at most one page. An architecture not measured answers zero.
+///
+/// **Every card of the process pays for every registration** (a portable registration is mapped into every context): with
+/// two RTX 3090s visible and both contexts open (raw `cross.txt`), 1, 4 and 16 GiB registered on either card, by
+/// `alloc_pinned` and by `register_host`, took 1, 4 and 16 pages on the card registered on and the same 1, 4 and 16 on the
+/// other, and both cards gave them back with the registration. The price is still per card and of its own load's pieces:
+/// it reaches the one-model road and each replica's card (a replica's card prices its own registrations, not its
+/// sibling's). The several-model road, a span by layers and a tensor group are not reached yet (commit 6 of the series):
+/// there each card owes the rule over every registration the process makes (every model's engine buffers, host stores and
+/// sets on every card, and the move pool once), one lead, and so does a replica's card for its siblings' registrations.
+const REGISTRATION_TABLES: &[(u32, u32, RegistrationRule)] = &[(
+    8,
+    6,
+    RegistrationRule {
+        page: 2 * MIB,
+        span: 1024 * MIB,
+        unit: 2 * MIB,
+        each: 512 * 1024,
+        lead: 224 * MIB,
+    },
+)];
+
+/// **The card bytes the page tables of the host memory registered in `pieces` take** ([`REGISTRATION_TABLES`]): the
+/// pieces' map (each rounded up to its unit, and its own part) and the context's, one page every whole span of it. Zero
+/// where the architecture is not measured or no byte is registered.
+pub fn registration_table_bytes(
+    compute_capability: Option<(u32, u32)>,
+    pieces: impl IntoIterator<Item = u64>,
+) -> u64 {
+    let Some(rule) = compute_capability.and_then(|(major, minor)| {
+        REGISTRATION_TABLES
+            .iter()
+            .find(|(m, n, _)| (*m, *n) == (major, minor))
+            .map(|(.., rule)| *rule)
+    }) else {
+        return 0;
+    };
+    let mapped = pieces
+        .into_iter()
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| {
+            bytes
+                .div_ceil(rule.unit)
+                .saturating_mul(rule.unit)
+                .saturating_add(rule.each)
+        })
+        .fold(0_u64, u64::saturating_add);
+    if mapped == 0 {
+        return 0;
+    }
+    mapped.saturating_add(rule.lead) / rule.span * rule.page
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The page tables are priced as the card measured them** (`REGISTRATION_TABLES`' figures): every size of the fresh
+    /// context in one piece and in 256 MiB pieces, the model's 17 pieces and the sizes on top of them, every step of the
+    /// four ladders and the served starts of Bielik 7B and Gemma 4 E2B, never under the measurement and over it by at most
+    /// one page (the served starts exactly); zero on an architecture not measured or with nothing registered.
+    ///
+    /// **Mutation.** Drop the rounding to 2 MiB, a piece's own part or the context's lead: Bielik 7B's 23 pages at `--ram
+    /// 32GiB` are under-priced; price a page a started span: 512 MiB is priced a page the card did not take.
+    #[test]
+    fn the_registration_tables_are_priced_as_the_card_measured_them() {
+        const GIB: u64 = 1024 * MIB;
+        let pages = |pieces: &[u64]| {
+            registration_table_bytes(Some((8, 6)), pieces.iter().copied()) / (2 * MIB)
+        };
+        let held = |pages_priced: u64, taken: u64, what: &str| {
+            assert!(
+                pages_priced >= taken && pages_priced <= taken + 1,
+                "{what}: {pages_priced} pages priced against {taken} taken"
+            );
+        };
+        let model: Vec<u64> = std::iter::once(1_224_780_288)
+            .chain(std::iter::repeat_n(256 * MIB, 16))
+            .collect();
+        held(pages(&model), 5, "the model's");
+        for (bytes, taken) in [
+            (64 * MIB, 0),
+            (256 * MIB, 0),
+            (512 * MIB, 0),
+            (GIB, 1),
+            (2 * GIB, 2),
+            (4 * GIB, 4),
+            (8 * GIB, 8),
+            (16 * GIB, 16),
+        ] {
+            held(pages(&[bytes]), taken, "one piece");
+            let chunks = vec![256 * MIB; usize::try_from(bytes.div_ceil(256 * MIB)).unwrap()];
+            held(pages(&chunks), taken, "256 MiB pieces");
+            let on_top: Vec<u64> = model.iter().copied().chain(chunks).collect();
+            held(pages(&on_top), 5 + taken, "on top of the model's");
+        }
+        // the ladders: (piece MiB, the piece count at which each page was taken)
+        let ladders: [(u64, Vec<u64>); 4] = [
+            (255, (1..=24).map(|k| 4 * k).collect()),
+            (256, (1..=24).map(|k| 4 * k).collect()),
+            (1024, (1..=24).collect()),
+            (
+                64,
+                vec![
+                    15, 31, 47, 63, 79, 94, 110, 126, 142, 158, 174, 190, 206, 222, 238, 254, 270,
+                    286, 302, 318, 333, 349, 365, 381,
+                ],
+            ),
+        ];
+        for (piece, steps) in ladders {
+            let mut taken = 0;
+            for count in 1..=*steps.last().unwrap() {
+                if steps.contains(&count) {
+                    taken += 1;
+                }
+                let pieces = vec![piece * MIB; usize::try_from(count).unwrap()];
+                held(
+                    pages(&pieces),
+                    taken,
+                    &format!("{count} pieces of {piece} MiB"),
+                );
+            }
+        }
+        // served starts, each engine's buffers taken as one piece: (store chunks of 255 MiB, the store's last chunk, its
+        // spare slot, move pool chunks of 256 MiB, buffers) and the pages the card took
+        for (chunks, last, spare, moves, buffers, taken, what) in [
+            (
+                74,
+                34_078_720,
+                2_088_960,
+                16,
+                270_051_840,
+                23,
+                "Bielik 7B at --ram 32GiB",
+            ),
+            (
+                73,
+                196_608_000,
+                2_088_960,
+                16,
+                270_051_840,
+                22,
+                "Bielik 7B at --ram 32668MiB",
+            ),
+            (
+                16,
+                52_428_800,
+                2_088_960,
+                8,
+                270_051_840,
+                6,
+                "Bielik 7B at --ram 12GiB",
+            ),
+            (0, 0, 0, 16, 1_224_780_288, 5, "Gemma 4 E2B at --ram 32GiB"),
+        ] {
+            let pieces: Vec<u64> = std::iter::repeat_n(267_386_880, chunks)
+                .chain([last, spare, buffers])
+                .chain(std::iter::repeat_n(256 * MIB, moves))
+                .collect();
+            assert_eq!(pages(&pieces), taken, "{what}");
+        }
+        assert_eq!(registration_table_bytes(Some((8, 9)), [16 * GIB]), 0);
+        assert_eq!(registration_table_bytes(None, [16 * GIB]), 0);
+        assert_eq!(registration_table_bytes(Some((8, 6)), []), 0);
+        assert_eq!(registration_table_bytes(Some((8, 6)), [0]), 0);
+    }
 
     #[test]
     fn a_measured_architecture_answers_its_figure_and_any_other_zero() {
