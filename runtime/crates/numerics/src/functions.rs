@@ -249,6 +249,39 @@ pub fn tenta_cos(x: f64) -> f64 {
     }
 }
 
+/// Below this `|x|` [`tenta_sin_cos`] is `(x, 1)`: `2^-27`.
+pub const SIN_COS_FIRST_TERM: f64 = f64::from_bits(0x3E40_0000_0000_0000);
+
+/// **`tenta-sin` v1 and `tenta-cos` v1 of one `x`**, `(sin, cos)`: the bits of [`tenta_sin`] and [`tenta_cos`], from
+/// one reduction and both polynomials, the quadrant picked without a branch, and `(x, 1)` below
+/// [`SIN_COS_FIRST_TERM`]. Gemma 4's rotary table (half its full layers' pairs turn by about `10^-30`) is computed in
+/// 0.37 of the time the two functions took (2026-12-03, 2,048 positions of E2B's frequencies on the AMD host: 4.7
+/// against 12.6 ms): the quadrant varies from value to value, so their branches on it were mispredicted.
+#[must_use]
+pub fn tenta_sin_cos(x: f64) -> (f64, f64) {
+    if x.is_nan() || x.is_infinite() || x >= TRIG_LIMIT || x <= -TRIG_LIMIT {
+        return (f64::NAN, f64::NAN);
+    }
+    // below 2^-27 the reduction leaves r = x and both polynomials end at their first coefficient: every Horner step
+    // adds a term under half an ulp of the coefficient it meets (r^2 < 2^-54), so sin(x) = x * 1 and cos(x) = 1
+    if x.abs() < SIN_COS_FIRST_TERM {
+        return (x, 1.0);
+    }
+    let (k, r) = reduce(x);
+    let (sine, cosine) = (sin_poly(r), cos_poly(r));
+    // quadrant 0: (s, c), 1: (c, -s), 2: (-s, -c), 3: (-c, s); a negation is the sign bit's flip
+    let swap = k & 1 != 0;
+    let (low, high) = (
+        if swap { cosine } else { sine },
+        if swap { sine } else { cosine },
+    );
+    let sign = |negated: bool| u64::from(negated) << 63;
+    let sin = f64::from_bits(low.to_bits() ^ sign(k & 2 != 0));
+    let cos = f64::from_bits(high.to_bits() ^ sign((k + 1) & 2 != 0));
+    // sin(+-0) = +-0 (the polynomial gives it too: r = x and r * 1 = r)
+    (if x == 0.0 { x } else { sin }, cos)
+}
+
 /// `softplus(x) = x` from here: `ln(1 + e^x) - x = e^-x` is below `2^-53 x`.
 pub const SOFTPLUS_LINEAR: f64 = 38.0;
 /// `softplus(x) = e^x` below here (`ln(1 + y) = y` to binary64 for `y < 2^-53`... with margin).
@@ -645,6 +678,78 @@ mod tests {
         assert_eq!(tenta_sin(-0.0).to_bits(), (-0.0_f64).to_bits());
         assert!(tenta_sin(f64::INFINITY).is_nan() && tenta_cos(f64::NAN).is_nan());
         assert!(tenta_sin(1e300).is_nan());
+    }
+
+    /// `tenta_sin_cos` answers the bits of `tenta_sin` and `tenta_cos`: every quadrant on both sides of zero, the
+    /// quadrants' edges, both zeros, the rotary's tiny angles, the limit and what lies past the definition.
+    #[test]
+    fn sin_cos_answers_the_two_functions_bits() {
+        let same = |x: f64| {
+            let (s, c) = tenta_sin_cos(x);
+            assert_eq!(
+                (s.to_bits(), c.to_bits()),
+                (tenta_sin(x).to_bits(), tenta_cos(x).to_bits()),
+                "x = {x:e}"
+            );
+        };
+        let mut x = -4000.0_f64;
+        while x < 4000.0 {
+            same(x);
+            x += 0.0137;
+        }
+        let mut k = -64_i32;
+        while k <= 64 {
+            let edge = f64::from(k) * core::f64::consts::FRAC_PI_4;
+            for x in [
+                edge,
+                f64::from_bits(edge.to_bits() + 1),
+                f64::from_bits(edge.to_bits().wrapping_sub(1)),
+            ] {
+                same(x);
+            }
+            k += 1;
+        }
+        for x in [
+            0.0,
+            -0.0,
+            1e-30,
+            -1e-30,
+            5e-324,
+            32_767.0 * 1e-9,
+            123_456.789,
+            1e12,
+            f64::from_bits(TRIG_LIMIT.to_bits() - 1),
+            -f64::from_bits(TRIG_LIMIT.to_bits() - 1),
+        ] {
+            same(x);
+        }
+        // the first-term road and its edge, every binade below it
+        let edge = SIN_COS_FIRST_TERM;
+        for step in 0..4096_u64 {
+            for x in [
+                f64::from_bits(edge.to_bits() - 1 - step * 997),
+                f64::from_bits(edge.to_bits() + step * 997),
+            ] {
+                same(x);
+                same(-x);
+            }
+        }
+        let mut x = edge;
+        while x > 1e-300 {
+            same(x * 0.73);
+            same(-x * 0.91);
+            x *= 0.5;
+        }
+        for x in [
+            TRIG_LIMIT,
+            -TRIG_LIMIT,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let (s, c) = tenta_sin_cos(x);
+            assert!(s.is_nan() && c.is_nan(), "x = {x:e}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub fn half_frequencies(rotary: usize, base: f32) -> Vec<f64> {
 }
 
 /// **The cosines (first half of `angles`) and sines (second half) of every frequency at `position`**: the angle in
-/// `f64`, `tenta-cos` and `tenta-sin` v1, each rounded once.
+/// `f64`, `tenta-cos` and `tenta-sin` v1 (from one reduction, `tenta_sin_cos`), each rounded once.
 ///
 /// # Panics
 ///
@@ -30,9 +30,9 @@ pub fn rotary_angles(frequencies: &[f64], position: usize, angles: &mut [f32]) {
     );
     let (cosines, sines) = angles.split_at_mut(half);
     for ((frequency, cosine), sine) in frequencies.iter().zip(cosines).zip(sines) {
-        let angle = position as f64 * frequency;
-        *cosine = tenta_numerics::tenta_cos(angle) as f32;
-        *sine = tenta_numerics::tenta_sin(angle) as f32;
+        let (sin, cos) = tenta_numerics::tenta_sin_cos(position as f64 * frequency);
+        *cosine = cos as f32;
+        *sine = sin as f32;
     }
 }
 
