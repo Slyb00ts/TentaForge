@@ -1,10 +1,10 @@
 // =============================================================================
 // File: sm86_gemma4_step.rs
 // Description: Gemma 4 E2B stepped by the dense engine on an sm_86 card: its logits against the CPU Gemma 4 oracle
-//              within a stated tolerance and its greedy tokens equal to the oracle's up to the first near-tie, under the
-//              half and the single-precision attention accumulators; a row's bits alone and in a batch of three, a
-//              prompt whole and in chunks of 16, the prefill skip on and off; the architecture's golden digests; and the
-//              word gather's share of a decode step.
+//              within twice the oracle's own drift on the same rows and its greedy tokens the oracle's outside that
+//              drift, under the half and the single-precision attention accumulators; a row's bits alone and in a
+//              batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; the architecture's
+//              golden digests; and the word gather's share of a decode step.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -35,17 +35,20 @@ const MAX_BLOCKS: usize = 40;
 /// The longest prompt the tests feed in one pass: past the sliding window of 512, so the window cuts its rows.
 const LONG_PROMPT: usize = 544;
 
-/// **The end-to-end bound of a row against the oracle's** (the coordinator's decision of 2026-12-02,
-/// `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`, "The bound"): a row's largest absolute difference over that
-/// row's largest oracle magnitude, twice the oracle's own widest spread when one bit of its norms moves (2 · 5.4e-2).
-/// Every product, norm, gather and the head are the oracle's bits on their own inputs; the split attention sums in a
-/// tree of tiles where the oracle sums in lanes, and a difference in its output moves the next product's `Q8` activation
-/// codes across a rounding edge, as a norm's last bit does in the oracle.
-const BOUND: f32 = 1.08e-1;
+/// **The end-to-end bound of a row against the oracle's, as a factor of the oracle's own drift on that row** (the
+/// coordinator's ruling of 2026-12-03, `evidence/TF-P02-104/nvidia-gemma4-oracle-drift-bound-20261203.md`; until then a
+/// fixed 1.08e-1, twice the widest drift on random tokens, `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`): a
+/// row's largest absolute difference over that row's largest oracle magnitude, within twice the same measure of the
+/// oracle against itself with the last bit of every third value its norms answer flipped
+/// (`gemma4_oracle::model_logits_with_norms_flipped`). Every product, norm, gather and the head are the oracle's
+/// bits on their own inputs; the split attention sums in a tree of tiles where the oracle sums in lanes, and a
+/// difference in its output moves the next product's `Q8` activation codes across a rounding edge, as a norm's last bit
+/// does in the oracle, so a row the oracle itself moves far may move the card as far.
+const DRIFT_FACTOR: f32 = 2.0;
 
-/// **A gap between the oracle's two largest logits under which the greedy pick is a near-tie**: 4.0, past twice the
-/// largest absolute difference measured on these prompts (1.16), so the two largest can trade places only within it.
-const NEAR_TIE: f32 = 4.0;
+/// **The real-text prompt of the ruling** (E2B's tokens of a short English sentence, the beginning of text first): the
+/// oracle drifts 1.415e-1 on its prompt row by itself, where every other row checked drifts 1.1e-2 to 7.5e-2.
+const TEXT_PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
 
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes read from the file as stored.
@@ -216,6 +219,18 @@ fn top_gap(row: &[f32]) -> f32 {
     row[best] - second
 }
 
+/// **A row's difference from another**: its largest absolute difference over the largest magnitude of `want`, and that
+/// largest absolute difference.
+fn difference(got: &[f32], want: &[f32]) -> (f32, f32) {
+    let absolute = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let peak = want.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    (absolute / peak, absolute)
+}
+
 /// FNV-1a over a row's bits.
 fn digest(row: &[f32]) -> u64 {
     row.iter()
@@ -256,22 +271,33 @@ fn run(
     (rows, fed)
 }
 
-/// **E2B's logits against the CPU oracle** (ignored: a card and the E2B file): three prompts (7, 40 and 544 tokens, the
-/// last past the window) and twelve decode steps each, under the half accumulators (sm_86's default) and the single
-/// ones: every row's largest absolute difference over its largest oracle magnitude within [`BOUND`]
-/// (`evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`, the bound AMD's step is held to), and the greedy token
-/// of every row that is no near-tie (a gap of the oracle's two largest logits under [`NEAR_TIE`]) the oracle's: the
-/// engine and the oracle step the same tokens, so a row past a near-tie is compared as well. Each case's worst row,
-/// the least gap of a row held to the oracle's pick and every near-tie with its gap and agreement are printed.
+/// **E2B's logits against the CPU oracle** (ignored: a card and the E2B file): three random prompts (7, 40 and 544
+/// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the half accumulators (sm_86's
+/// default) and the single ones. The oracle's own drift is measured on every row of every prompt
+/// (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
+/// largest magnitude; absolute, that largest difference in logits) and printed beside the prompt. By the coordinator's
+/// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within
+/// [`DRIFT_FACTOR`] times the oracle's relative drift on that row, and the greedy token of every row whose oracle's two
+/// largest logits are farther apart than its absolute drift on that row is the oracle's; a near-tie inside the drift is
+/// reported, not failed. The engine and the oracle step the same tokens, so a row past a near-tie is compared as well.
+/// Each case's worst row (the largest ratio to its bound), the oracle's drift there, the ratio, the least gap of a row
+/// held to the oracle's pick and every near-tie with its gap, drift and agreement are printed.
 #[test]
 #[ignore = "a card and the E2B file"]
 fn logits_answer_the_cpu_oracle_within_the_bound() {
     let image = Image::get();
     let card = card();
     let decodes = 12;
-    let prompts = [prompt(11, 7), prompt(12, 40), prompt(13, LONG_PROMPT)];
+    let prompts = [
+        prompt(11, 7),
+        prompt(12, 40),
+        prompt(13, LONG_PROMPT),
+        TEXT_PROMPT.to_vec(),
+    ];
     let mut fed_tokens = Vec::new();
+    // each prompt's oracle rows, and its own drift a row: (relative, absolute)
     let mut oracle_rows = Vec::new();
+    let mut drifts: Vec<Vec<(f32, f32)>> = Vec::new();
     for (accumulate, name) in [
         (None, "half accumulators"),
         (Some(AttentionAccumulate::F32), "single accumulators"),
@@ -279,7 +305,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
         let mut engine = image.engine(&card, accumulate);
         let mut worst = 0.0_f32;
         println!(
-            "{name}: | prompt | decode tokens | card against oracle (worst row) | greedy tokens differing past the near-ties | near-ties (row: gap, agree) |"
+            "{name}: | prompt | decode tokens | worst row | card against oracle | oracle's drift there | ratio | greedy tokens differing outside the drift | near-ties inside the drift (row: gap, drift, agree) |"
         );
         for (index, prompt) in prompts.iter().enumerate() {
             // the single run steps the tokens the half run picked, so both answer the oracle's same rows
@@ -295,37 +321,69 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                     &fed,
                 )
                 .expect("the oracle");
+                let flipped = gemma4_oracle::model_logits_with_norms_flipped(
+                    &image.metadata,
+                    &image.constants,
+                    &image.weights,
+                    MAX_BLOCKS * 16,
+                    prompt,
+                    &fed,
+                )
+                .expect("the oracle with a norm's last bit flipped");
+                let drift: Vec<(f32, f32)> = flipped
+                    .iter()
+                    .zip(&oracle)
+                    .map(|(moved, held)| difference(moved, held))
+                    .collect();
+                assert!(
+                    drift.iter().any(|(relative, _)| *relative > 0.0),
+                    "prompt {index}: the oracle with a norm's last bit flipped answered its own rows, so the fault did not take"
+                );
+                println!(
+                    "oracle's drift: prompt {} ({}), decodes {:?}, relative a row: {}",
+                    prompt.len(),
+                    if index == prompts.len() - 1 {
+                        "text"
+                    } else {
+                        "random"
+                    },
+                    fed,
+                    drift
+                        .iter()
+                        .map(|(relative, _)| format!("{relative:.3e}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
                 fed_tokens.push(fed);
                 oracle_rows.push(oracle);
+                drifts.push(drift);
             }
-            let oracle = &oracle_rows[index];
+            let (oracle, drift) = (&oracle_rows[index], &drifts[index]);
+            // (row, card's relative difference, the oracle's relative drift there, their ratio)
             let (mut case_worst, mut least_gap, mut ties) =
-                ((0, 0.0_f32), f32::INFINITY, Vec::new());
-            for (step, (got, want)) in rows.iter().zip(oracle).enumerate() {
+                ((0, 0.0_f32, 0.0_f32, 0.0_f32), f32::INFINITY, Vec::new());
+            for (step, ((got, want), &(drift, drift_absolute))) in
+                rows.iter().zip(oracle).zip(drift).enumerate()
+            {
                 assert!(
                     got.iter().all(|v| v.is_finite()),
                     "{name}: prompt {index} row {step} is not finite"
                 );
-                let difference = got
-                    .iter()
-                    .zip(want)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f32, f32::max);
-                let peak = want.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-                let relative = difference / peak;
-                if relative > case_worst.1 {
-                    case_worst = (step, relative);
+                let (relative, absolute) = difference(got, want);
+                let ratio = relative / drift;
+                if ratio > case_worst.3 {
+                    case_worst = (step, relative, drift, ratio);
                 }
-                worst = worst.max(relative);
+                worst = worst.max(ratio);
                 assert!(
-                    relative <= BOUND,
-                    "{name}: prompt {index} row {step} differs by {difference} of a largest magnitude {peak}: \
-                     {relative:.3e} past {BOUND:.3e}"
+                    relative <= DRIFT_FACTOR * drift,
+                    "{name}: prompt {index} row {step} differs by {absolute} logits: {relative:.3e} of its largest \
+                     magnitude, past {DRIFT_FACTOR} times the oracle's own drift there, {drift:.3e}"
                 );
                 let gap = top_gap(want);
-                if gap < NEAR_TIE {
+                if gap <= drift_absolute {
                     ties.push(format!(
-                        "{step}: {gap:.3}, {}",
+                        "{step}: {gap:.3}, {drift_absolute:.3}, {}",
                         if argmax(got) == argmax(want) {
                             "yes"
                         } else {
@@ -337,15 +395,23 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                     assert_eq!(
                         argmax(got),
                         argmax(want),
-                        "{name}: prompt {index} row {step}: the greedy token differs from the oracle's (gap {gap})"
+                        "{name}: prompt {index} row {step}: the greedy token differs from the oracle's (gap {gap}, \
+                         the oracle's drift {drift_absolute})"
                     );
                 }
             }
             println!(
-                "{name}: | {} | {decodes} | {:.3e} (row {}) | 0 (least gap {least_gap:.3}) | {} |",
+                "{name}: | {}{} | {decodes} | {} | {:.3e} | {:.3e} | {:.3} | 0 (least gap {least_gap:.3}) | {} |",
                 prompt.len(),
-                case_worst.1,
+                if index == prompts.len() - 1 {
+                    " (text)"
+                } else {
+                    ""
+                },
                 case_worst.0,
+                case_worst.1,
+                case_worst.2,
+                case_worst.3,
                 if ties.is_empty() {
                     "none".to_owned()
                 } else {
@@ -353,7 +419,9 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                 },
             );
         }
-        println!("{name}: the worst row against the oracle {worst:.3e} (bound {BOUND:.3e})");
+        println!(
+            "{name}: the largest ratio of a row to the oracle's own drift there {worst:.3} (bound {DRIFT_FACTOR})"
+        );
     }
 }
 
