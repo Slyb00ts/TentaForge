@@ -786,6 +786,93 @@ fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder
     }
 }
 
+/// Qwen3-Reranker 4B's causal encoder attention (32 query heads, 8 key heads, width 128) at `length` positions:
+/// one warm dispatch and `runs` timed ones, each its own command buffer, with an FNV-1a digest of the output bytes.
+fn timed_long_attention(
+    device: &MetalDevice,
+    kernels: &KernelSet,
+    length: usize,
+    runs: usize,
+) -> (Vec<f64>, u64) {
+    let (query_heads, kv_heads, width) = (32_usize, 8_usize, 128_usize);
+    let blocks = length.div_ceil(16);
+    let q: Vec<f32> = (0..length * query_heads * width)
+        .map(|i| ((i.wrapping_mul(2_654_435_761) >> 7) % 257) as f32 / 256.0 - 0.5)
+        .collect();
+    let paging = KvPaging::new((kv_heads * width) as u32, 16, blocks as u32).unwrap();
+    let cache = |salt: usize| -> Vec<u8> {
+        (0..length * kv_heads * width)
+            .flat_map(|i| {
+                f32_to_fp16(((i.wrapping_mul(40_503) + salt) % 199) as f32 / 128.0 - 0.75)
+                    .to_le_bytes()
+            })
+            .collect()
+    };
+    let query = uploaded(device, &floats(&q)).unwrap();
+    let keys = uploaded(device, &cache(3)).unwrap();
+    let values = uploaded(device, &cache(11)).unwrap();
+    let table_bytes: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
+    let table = uploaded(device, &table_bytes).unwrap();
+    let mut words: Vec<u32> = Vec::new();
+    for first in (0..length).step_by(64) {
+        words.extend([
+            0,
+            length as u32,
+            0,
+            first as u32,
+            (length - first).min(64) as u32,
+        ]);
+    }
+    let tiles = uploaded(
+        device,
+        &words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let shape = EncoderAttentionShape::new(
+        query_heads as u32,
+        kv_heads as u32,
+        width as u32,
+        length as u32,
+        (words.len() / ENCODER_TILE_WORDS) as u32,
+        blocks as u32 * 16,
+        None,
+        1.0 / (width as f32).sqrt(),
+    )
+    .unwrap()
+    .with_causal(true);
+    let mut output = uploaded(device, &floats(&vec![0.0; length * query_heads * width])).unwrap();
+    let mut times = Vec::new();
+    for run in 0..=runs {
+        let started = std::time::Instant::now();
+        device
+            .run(&[kernels
+                .encoder_attention_paged_f16(
+                    shape,
+                    paging,
+                    &query,
+                    &tiles,
+                    &table,
+                    (&keys, &values),
+                    &mut output,
+                )
+                .unwrap()])
+            .unwrap();
+        if run > 0 {
+            times.push(started.elapsed().as_secs_f64());
+        }
+    }
+    let digest = output
+        .as_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+        });
+    (times, digest)
+}
+
 /// **Diagnostic, not a gate: the encoder attention alone at 8,192 and 32,768 causal positions** (Qwen3-Reranker 4B's
 /// geometry: 32 query heads, 8 key heads, width 128), five timed dispatches after one warm, with a digest of the
 /// output bytes so a change of the kernel that claims the same bits is checked against the one before it.
@@ -813,87 +900,12 @@ fn diagnostic_encoder_attention_at_long_inputs() {
     })
     .collect();
     for (label, kernels) in &libraries {
-        let (query_heads, kv_heads, width) = (32_usize, 8_usize, 128_usize);
+        let (query_heads, width) = (32_usize, 128_usize);
         for length in [8_192_usize, 32_768] {
             if label.starts_with("no ") && length > 8_192 {
                 continue;
             }
-            let blocks = length.div_ceil(16);
-            let q: Vec<f32> = (0..length * query_heads * width)
-                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 7) % 257) as f32 / 256.0 - 0.5)
-                .collect();
-            let paging = KvPaging::new((kv_heads * width) as u32, 16, blocks as u32).unwrap();
-            let cache = |salt: usize| -> Vec<u8> {
-                (0..length * kv_heads * width)
-                    .flat_map(|i| {
-                        f32_to_fp16(((i.wrapping_mul(40_503) + salt) % 199) as f32 / 128.0 - 0.75)
-                            .to_le_bytes()
-                    })
-                    .collect()
-            };
-            let query = uploaded(&device, &floats(&q)).unwrap();
-            let keys = uploaded(&device, &cache(3)).unwrap();
-            let values = uploaded(&device, &cache(11)).unwrap();
-            let table_bytes: Vec<u8> = (0..blocks as u32).flat_map(u32::to_le_bytes).collect();
-            let table = uploaded(&device, &table_bytes).unwrap();
-            let mut words: Vec<u32> = Vec::new();
-            for first in (0..length).step_by(64) {
-                words.extend([
-                    0,
-                    length as u32,
-                    0,
-                    first as u32,
-                    (length - first).min(64) as u32,
-                ]);
-            }
-            let tiles = uploaded(
-                &device,
-                &words
-                    .iter()
-                    .flat_map(|w| w.to_le_bytes())
-                    .collect::<Vec<u8>>(),
-            )
-            .unwrap();
-            let shape = EncoderAttentionShape::new(
-                query_heads as u32,
-                kv_heads as u32,
-                width as u32,
-                length as u32,
-                (words.len() / ENCODER_TILE_WORDS) as u32,
-                blocks as u32 * 16,
-                None,
-                1.0 / (width as f32).sqrt(),
-            )
-            .unwrap()
-            .with_causal(true);
-            let mut output =
-                uploaded(&device, &floats(&vec![0.0; length * query_heads * width])).unwrap();
-            let mut times = Vec::new();
-            for run in 0..6 {
-                let started = std::time::Instant::now();
-                device
-                    .run(&[kernels
-                        .encoder_attention_paged_f16(
-                            shape,
-                            paging,
-                            &query,
-                            &tiles,
-                            &table,
-                            (&keys, &values),
-                            &mut output,
-                        )
-                        .unwrap()])
-                    .unwrap();
-                if run > 0 {
-                    times.push(started.elapsed().as_secs_f64());
-                }
-            }
-            let digest = output
-                .as_bytes()
-                .iter()
-                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                    (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-                });
+            let (times, digest) = timed_long_attention(&device, kernels, length, 5);
             let best = times.iter().copied().fold(f64::INFINITY, f64::min);
             // the causal products: QK^T and PV over half the square, per head
             let flops =
@@ -908,5 +920,32 @@ fn diagnostic_encoder_attention_at_long_inputs() {
                 flops / best / 1e12
             );
         }
+    }
+}
+
+/// **Diagnostic, not a gate: the device's clock under sustained attention.** Qwen3-Reranker 4B's attention at 32,768
+/// causal positions, `SUSTAINED_DISPATCHES` back to back, then the same after each rest of `SUSTAINED_RESTS`, each
+/// dispatch's time printed with the phase's offset from the start, so a rise of the times under load (the throttle
+/// the long cells read) is seen where it begins and how far a rest lifts it. Each phase prints its output digest, to
+/// compare with `diagnostic_encoder_attention_at_long_inputs`'s served one.
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
+fn diagnostic_encoder_attention_sustained() {
+    const SUSTAINED_DISPATCHES: usize = 40;
+    const SUSTAINED_RESTS: [u64; 3] = [0, 60, 300];
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile_probing(&device, None).expect("the served source");
+    let start = std::time::Instant::now();
+    for rest in SUSTAINED_RESTS {
+        std::thread::sleep(std::time::Duration::from_secs(rest));
+        let at = start.elapsed().as_secs_f64();
+        let (times, digest) = timed_long_attention(&device, &kernels, 32_768, SUSTAINED_DISPATCHES);
+        eprintln!(
+            "sustained attention (rest_s={rest}) from_s={at:.1} times_ms={:?} digest={digest:016x}",
+            times
+                .iter()
+                .map(|t| (t * 1e5).round() / 100.0)
+                .collect::<Vec<_>>()
+        );
     }
 }
