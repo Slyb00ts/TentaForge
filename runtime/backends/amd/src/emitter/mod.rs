@@ -131,7 +131,6 @@ mod gemma4_gelu_gate;
 mod gemma4_kv_write;
 mod gemma4_norm;
 pub(crate) mod gemma4_program;
-mod gemma4_rotary;
 mod gemma4_scale_add;
 mod graph_add;
 mod graph_batchnorm;
@@ -683,7 +682,6 @@ pub enum Instruction {
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
     Gemma4AttentionTiledFullProgram,
-    Gemma4RotaryProgram,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
     Gemma4KvWriteProgram,
@@ -7564,10 +7562,6 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_tiled_full::program());
                 return Ok(());
             }
-            Instruction::Gemma4RotaryProgram => {
-                output.extend_from_slice(&gemma4_rotary::program());
-                return Ok(());
-            }
             Instruction::Gemma4GatherProgram => {
                 output.extend_from_slice(&gemma4_gather::program());
                 return Ok(());
@@ -9023,11 +9017,6 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFull)
     }
 
-    /// **Gemma 4: the rotary from the host's angle tables, in place.**
-    pub fn emit_gemma4_rotary(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Rotary)
-    }
-
     /// **Gemma 4: the `Q6_K` table rows gathered by token, scaled.**
     pub fn emit_gemma4_gather(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Gather)
@@ -10381,10 +10370,6 @@ fn gemma4_attention_tiled_sliding_program() -> [Instruction; 1] {
 
 fn gemma4_attention_tiled_full_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionTiledFullProgram]
-}
-
-fn gemma4_rotary_program() -> [Instruction; 1] {
-    [Instruction::Gemma4RotaryProgram]
 }
 
 fn gemma4_gather_program() -> [Instruction; 1] {

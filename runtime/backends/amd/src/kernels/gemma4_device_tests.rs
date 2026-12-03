@@ -12,8 +12,8 @@ use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments,
-    PoolPlace, RotaryArguments, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
-    gemma4_walk_rule, tiled_attention_workgroups,
+    PoolPlace, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
+    tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -396,7 +396,8 @@ fn run(
     runner.flush().expect("ran");
 }
 
-/// The rotary of `rows` rows of `heads` heads of `2 · half` values on the card, turned by `angles`.
+/// **The head norm's rotary on the card**: `rows` rows of `heads` heads of `2 · half` values normed (no weight) and
+/// turned by `angles` in one dispatch, and the same norm without the rotary, both read back.
 fn rotary_on_card(
     context: &NativeContext,
     runner: &mut WhisperRunner<Gemma4Kernel>,
@@ -404,35 +405,45 @@ fn rotary_on_card(
     angles: &[f32],
     heads: usize,
     half: usize,
-) -> Vec<f32> {
-    let rows = values.len() / (heads * 2 * half);
+) -> (Vec<f32>, Vec<f32>) {
+    let segments = values.len() / (2 * half);
     let data = buffer(context, &floats(values));
     let table = buffer(context, &floats(angles));
-    let args = RotaryArguments::new(
-        data.va(),
-        table.va(),
-        rows as u64,
-        heads as u64,
-        half as u64,
-    )
-    .expect("the arguments");
-    run(
-        runner,
-        Gemma4Kernel::Rotary,
-        args.workgroups(),
-        &args.kernarg(),
-    );
-    data.read_f32(0, values.len()).expect("read")
+    let mut read = |rotating: bool| {
+        let out = buffer(context, &floats(&vec![f32::NAN; values.len()]));
+        let mut args = NormArguments::new(
+            out.va(),
+            data.va(),
+            None,
+            segments as u64,
+            (2 * half) as u64,
+            1e-6,
+        )
+        .expect("the arguments");
+        if rotating {
+            args = args.rotating(table.va(), heads as u64).expect("the rotary");
+        }
+        run(
+            runner,
+            Gemma4Kernel::Norm,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        out.read_f32(0, values.len()).expect("read")
+    };
+    (read(true), read(false))
 }
 
-/// **The rotary answers the CPU oracle's bits from the host's angle tables**, alone and in a batch: a sliding layer's
-/// eight query heads of 256 (every pair turning at base 10^4) and its one key head, and a full layer's eight query
-/// heads of 512 at base 10^6 with the file's `rope_freqs` factors, at positions from 0 to past 100,000.
+/// **The head norm's rotary answers the CPU oracle's bits from the host's angle tables over the norm's own bits**,
+/// alone and in a batch: a sliding layer's eight query heads of 256 (every pair turning at base 10^4, the pair's
+/// halves in two waves) and its one key head, and a full layer's eight query heads of 512 at base 10^6 with the file's
+/// `rope_freqs` factors (the pair's halves in one lane), at positions from 0 to past 100,000. The want is the norm
+/// without its rotary, turned by `rotate_halves`.
 ///
 /// **Mutation caught.** `b' = b·c − a·s` moves half of every head.
 #[test]
 #[ignore = "opens /dev/kfd"]
-fn the_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
+fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
     use tenta_schedule::rotary::{divided_frequencies, half_frequencies, rotary_angles};
     let file = File::open();
     let context = card();
@@ -461,17 +472,17 @@ fn the_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
         for (position, row) in positions.iter().zip(angles.chunks_exact_mut(2 * half)) {
             rotary_angles(&frequencies, *position, row);
         }
-        let mut want = values.clone();
+        let (batch, mut want) =
+            rotary_on_card(&context, &mut runner, &values, &angles, heads, half);
         for (row, angles) in want
             .chunks_exact_mut(width)
             .zip(angles.chunks_exact(2 * half))
         {
             gemma4_oracle::rotate_halves(row, angles);
         }
-        let batch = rotary_on_card(&context, &mut runner, &values, &angles, heads, half);
         let mut alone_against_batch = 0;
         for row in 0..positions.len() {
-            let alone = rotary_on_card(
+            let (alone, _) = rotary_on_card(
                 &context,
                 &mut runner,
                 &values[row * width..(row + 1) * width],
@@ -491,7 +502,7 @@ fn the_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
             .filter(|(got, want)| got.to_bits() != want.to_bits())
             .count();
         println!(
-            "gemma4_rotary {name} heads={heads} half={half} rows={} differing={differing} \
+            "gemma4_norm_rotary {name} heads={heads} half={half} rows={} differing={differing} \
              alone_against_batch={alone_against_batch}",
             positions.len()
         );
@@ -555,6 +566,214 @@ fn gather_read_from(
 const HIDDEN: usize = 1536;
 const PER_LAYER: usize = 256;
 const LAYERS: usize = 35;
+/// Value `(t, c)`'s half in `PrefillHalf`'s lane-major tile of rows `width` wide: sixteen tokens a group, a 128-column
+/// step 4,096 bytes, sixteen bytes a lane of eight neighbours stored `0, 2, 1, 3, 4, 6, 5, 7`.
+fn tile_half(tile: &[u8], t: usize, c: usize, width: usize) -> u16 {
+    let slot = [0, 2, 1, 3, 4, 6, 5, 7][c % 8];
+    let at = (t / 16) * width * 32
+        + (t % 16) * 16
+        + (c / 128) * 4096
+        + ((c % 128) / 16) * 512
+        + ((c % 16) / 8) * 256
+        + slot * 2;
+    u16::from_le_bytes([tile[at], tile[at + 1]])
+}
+
+/// The halves of `rows` rows of `width` in a tile, row by row.
+fn tile_rows(buffer: &MemoryBuffer, rows: usize, width: usize) -> Vec<u16> {
+    let mut tile = vec![0_u8; rows.next_multiple_of(16) * width * 2];
+    buffer.read(0, &mut tile).expect("read");
+    (0..rows)
+        .flat_map(|t| (0..width).map(move |c| (t, c)))
+        .map(|(t, c)| tile_half(&tile, t, c, width))
+        .collect()
+}
+
+/// **The norm's and the GELU gate's tiles answer `PrefillHalf`'s bits of what they store, and the norm's second norm a
+/// norm of its stored rows** (lever 2 of the Gemma 4 prefill): 37 rows (a partial group of sixteen) of the hidden
+/// width through the sandwich's `h += norm(o) · w`, then `x' = norm(h) · w'` with its tile in the same dispatch,
+/// against the two norms and `PrefillHalf` apart; and the gate over rows of 6,144 and over one layer's rows of 256 of a
+/// wider per-layer input, against the gate and `PrefillHalf` apart. The reference tile is read through
+/// [`tile_half`], which is first held to `f32_to_fp16` of the reference's own values.
+///
+/// **Mutation caught.** A tile lane storing its eight values `0, 1, 2, …` moves half of every row's halves; a
+/// second norm that adds into its output moves every value of `x'`.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, hidden) = (37_usize, 1536_usize);
+    let width = batch_width(rows);
+    let pass = |runner: &mut WhisperRunner<Gemma4Kernel>,
+                kernel: Gemma4Kernel,
+                workgroups,
+                block: &[u8]| {
+        runner.push(kernel, workgroups, block).expect("pushed");
+    };
+    let half_tile = |runner: &mut WhisperRunner<Gemma4Kernel>, tile: u64, values: u64, k: usize| {
+        let dispatch = Dispatch {
+            program: Program::PrefillHalf,
+            workgroups: sliced_workgroups(k, width),
+            barrier: true,
+            arguments: half_arguments(tile, values, k),
+        };
+        let (kernel, block) = dense_entry(&dispatch).expect("an entry of the runner");
+        runner
+            .push(kernel, dispatch.workgroups, &block)
+            .expect("pushed");
+    };
+    // the norms
+    let (o, h) = (activations(rows, hidden, 21), activations(rows, hidden, 22));
+    let (w, w2) = (activations(1, hidden, 23), activations(1, hidden, 24));
+    let padded = |values: &[f32], k: usize| {
+        let mut padded = values.to_vec();
+        padded.resize(width * k, f32::NAN);
+        floats(&padded)
+    };
+    let (ob, wb, w2b) = (
+        buffer(&context, &floats(&o)),
+        buffer(&context, &floats(&w)),
+        buffer(&context, &floats(&w2)),
+    );
+    let (h_fused, h_apart) = (
+        buffer(&context, &padded(&h, hidden)),
+        buffer(&context, &padded(&h, hidden)),
+    );
+    let (x_fused, x_apart) = (
+        buffer(&context, &padded(&[], hidden)),
+        buffer(&context, &padded(&[], hidden)),
+    );
+    let (tile_fused, tile_apart) = (
+        buffer(&context, &vec![0; width * 6144 * 2]),
+        buffer(&context, &vec![0; width * 6144 * 2]),
+    );
+    let norm = |out: u64, x: u64, weight: u64| {
+        NormArguments::new(out, x, Some(weight), rows as u64, hidden as u64, 1e-6)
+            .expect("the arguments")
+    };
+    let fused = norm(h_fused.va(), ob.va(), wb.va())
+        .adding()
+        .then_norm(Some(w2b.va()), x_fused.va())
+        .tiling(tile_fused.va())
+        .expect("the tile");
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        fused.workgroups(),
+        &fused.kernarg(),
+    );
+    let first = norm(h_apart.va(), ob.va(), wb.va()).adding();
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        first.workgroups(),
+        &first.kernarg(),
+    );
+    let second = norm(x_apart.va(), h_apart.va(), w2b.va());
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        second.workgroups(),
+        &second.kernarg(),
+    );
+    half_tile(&mut runner, tile_apart.va(), x_apart.va(), hidden);
+    runner.flush().expect("ran");
+    let bits = |buffer: &MemoryBuffer, n: usize| -> Vec<u32> {
+        buffer
+            .read_f32(0, n)
+            .expect("read")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    };
+    let x_reference = x_apart.read_f32(0, rows * hidden).expect("read");
+    let apart = tile_rows(&tile_apart, rows, hidden);
+    let layout_off = apart
+        .iter()
+        .zip(&x_reference)
+        .filter(|(half, value)| **half != tenta_quant::encode::f32_to_fp16(**value))
+        .count();
+    let differing = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+    let norm_differing = (
+        differing(
+            &bits(&h_fused, rows * hidden),
+            &bits(&h_apart, rows * hidden),
+        ),
+        differing(
+            &bits(&x_fused, rows * hidden),
+            &bits(&x_apart, rows * hidden),
+        ),
+        tile_rows(&tile_fused, rows, hidden)
+            .iter()
+            .zip(&apart)
+            .filter(|(a, b)| a != b)
+            .count(),
+    );
+    // the gates: rows of 6,144 read whole, and one layer's rows of 256 of a per-layer input 8,960 wide
+    let mut gate_differing = Vec::new();
+    for (k, stride) in [(6144_usize, None), (256, Some(8960_usize))] {
+        let gate = activations(rows, k, 31);
+        let other = activations(rows, stride.unwrap_or(k), 32);
+        let (gb, otherb) = (
+            buffer(&context, &floats(&gate)),
+            buffer(&context, &floats(&other)),
+        );
+        let (out_fused, out_apart) = (
+            buffer(&context, &padded(&[], k)),
+            buffer(&context, &padded(&[], k)),
+        );
+        let gelu = |out: u64| {
+            let args = GeluArguments::new(
+                out,
+                gb.va(),
+                otherb.va() + 3 * 256 * 4 * u64::from(stride.is_some()),
+                (rows * k) as u64,
+            )
+            .expect("the arguments");
+            match stride {
+                Some(stride) => args
+                    .with_other_rows(k as u64, stride as u64)
+                    .expect("the rows"),
+                None => args,
+            }
+        };
+        let fused = gelu(out_fused.va())
+            .tiling(tile_fused.va(), k as u64)
+            .expect("the tile");
+        pass(
+            &mut runner,
+            Gemma4Kernel::GeluGate,
+            fused.workgroups(),
+            &fused.kernarg(),
+        );
+        let apart = gelu(out_apart.va());
+        pass(
+            &mut runner,
+            Gemma4Kernel::GeluGate,
+            apart.workgroups(),
+            &apart.kernarg(),
+        );
+        half_tile(&mut runner, tile_apart.va(), out_apart.va(), k);
+        runner.flush().expect("ran");
+        gate_differing.push((
+            differing(&bits(&out_fused, rows * k), &bits(&out_apart, rows * k)),
+            tile_rows(&tile_fused, rows, k)
+                .iter()
+                .zip(&tile_rows(&tile_apart, rows, k))
+                .filter(|(a, b)| a != b)
+                .count(),
+        ));
+    }
+    println!(
+        "gemma4_fused_tiles rows={rows} layout_off={layout_off} norm(h,x,tile)={norm_differing:?} \
+         gates(out,tile)={gate_differing:?}"
+    );
+    assert_eq!(layout_off, 0, "the reference tile's layout");
+    assert_eq!(norm_differing, (0, 0, 0));
+    assert_eq!(gate_differing, vec![(0, 0), (0, 0)]);
+}
+
 const VOCABULARY: usize = 262_144;
 
 /// Tokens from both ends of the vocabulary, one repeated.

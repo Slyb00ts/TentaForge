@@ -36,8 +36,8 @@ use super::schedule::kv_stage::StagedReads;
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
-    KvWriteArguments, NormArguments, PoolPlace, RotaryArguments, ScaleAddArguments,
-    TiledAttentionRecord, gemma4_row_entry, tiled_attention_workgroups,
+    KvWriteArguments, NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord,
+    gemma4_row_entry, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -1187,6 +1187,63 @@ impl Gemma4Engine {
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
 
+    /// **`out = rotary(norm(x) · w)` over `rows · heads` heads of `head`** in one dispatch: the head norm, then
+    /// the CPU oracle's `rotate_halves` bits over the stored head by row `t / heads`'s angles at `angles`.
+    #[allow(clippy::too_many_arguments)]
+    fn head_norm_rotary(
+        &mut self,
+        out: u64,
+        x: u64,
+        weight: Option<u64>,
+        rows: usize,
+        heads: usize,
+        head: usize,
+        angles: u64,
+    ) -> io::Result<()> {
+        let args = NormArguments::new(
+            out,
+            x,
+            weight.map(|offset| self.constants.va() + offset),
+            (rows * heads) as u64,
+            head as u64,
+            self.figures.epsilon,
+        )
+        .and_then(|args| args.rotating(angles, heads as u64))
+        .map_err(argument)?;
+        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+    }
+
+    /// [`Self::norm`] over `rows` rows of the hidden width that also writes the products' tile of what it stores
+    /// (the [`Self::tile`] of `out` in the same dispatch, bit for bit).
+    #[allow(clippy::too_many_arguments)]
+    fn norm_tiled(
+        &mut self,
+        out: u64,
+        x: u64,
+        weight: u64,
+        rows: usize,
+        add: bool,
+        scale: Option<u64>,
+    ) -> io::Result<()> {
+        let mut args = NormArguments::new(
+            out,
+            x,
+            Some(self.constants.va() + weight),
+            rows as u64,
+            self.figures.hidden as u64,
+            self.figures.epsilon,
+        )
+        .and_then(|args| args.tiling(self.scratch.tile.va()))
+        .map_err(argument)?;
+        if add {
+            args = args.adding();
+        }
+        if let Some(offset) = scale {
+            args = args.scaled_by(self.constants.va() + offset);
+        }
+        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+    }
+
     fn scale_add(
         &mut self,
         out: u64,
@@ -1423,38 +1480,19 @@ impl Gemma4Engine {
         let angles = self.angles(half, sliding);
         let heads = figures.query_heads;
         let kv_width = figures.kv_heads * head;
-        // x = rms(h) · w_attn; q (and k, v) from one quantisation
-        self.norm(normed, state, Some(norms.0), rows, hidden, false, None)?;
-        self.tile(normed, rows, hidden)?;
+        let tile = s(&scratch.tile);
+        // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
+        self.norm_tiled(normed, state, norms.0, rows, false, None)?;
         self.product(query, q, rows)?;
         if let Some((key, value, _)) = key_value {
             self.product(key, k, rows)?;
             self.product(value, v, rows)?;
         }
-        self.norm(qn, q, Some(norms.1), rows * heads, head, false, None)?;
-        let args = RotaryArguments::new(qn, angles, rows as u64, heads as u64, (head / 2) as u64)
-            .map_err(argument)?;
-        self.push(Gemma4Kernel::Rotary, args.workgroups(), &args.kernarg())?;
+        // the query's head norm and its rotary in one dispatch
+        self.head_norm_rotary(qn, q, Some(norms.1), rows, heads, head, angles)?;
         let pool_place = pool.place(place)?;
         if let Some((_, _, key_norm)) = key_value {
-            self.norm(
-                kn,
-                k,
-                Some(key_norm),
-                rows * figures.kv_heads,
-                head,
-                false,
-                None,
-            )?;
-            let args = RotaryArguments::new(
-                kn,
-                angles,
-                rows as u64,
-                figures.kv_heads as u64,
-                (head / 2) as u64,
-            )
-            .map_err(argument)?;
-            self.push(Gemma4Kernel::Rotary, args.workgroups(), &args.kernarg())?;
+            self.head_norm_rotary(kn, k, Some(key_norm), rows, figures.kv_heads, head, angles)?;
             self.norm(vn, v, None, rows * figures.kv_heads, head, false, None)?;
             let args =
                 KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
@@ -1501,20 +1539,34 @@ impl Gemma4Engine {
         // h += rms(O · a) · w_post_attn
         self.tile(attended, rows, heads * head)?;
         self.product(output, projected, rows)?;
-        self.norm(state, projected, Some(norms.2), rows, hidden, true, None)?;
+        // (x' = rms(h) · w_ffn and its tile by the same dispatch, from the h it stores)
+        let args = NormArguments::new(
+            state,
+            projected,
+            Some(self.constants.va() + norms.2),
+            rows as u64,
+            hidden as u64,
+            figures.epsilon,
+        )
+        .map(|args| {
+            args.adding()
+                .then_norm(Some(self.constants.va() + norms.3), normed)
+        })
+        .and_then(|args| args.tiling(tile))
+        .map_err(argument)?;
+        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
-        self.norm(normed, state, Some(norms.3), rows, hidden, false, None)?;
-        self.tile(normed, rows, hidden)?;
         self.product(gate, gate_out, rows)?;
         self.product(up, up_out, rows)?;
+        // (the down product's tile written by the same dispatch)
         let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)
+            .and_then(|args| args.tiling(tile, feed_forward as u64))
             .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
-        self.tile(gated, rows, feed_forward)?;
         self.product(down, projected, rows)?;
-        self.norm(state, projected, Some(norms.4), rows, hidden, true, None)?;
+        // (the input gate's tile of h written by the same dispatch)
+        self.norm_tiled(state, projected, norms.4, rows, true, None)?;
         // h = (h + rms(Pr · (gelu(Gi · h) ⊙ P[l])) · w_post) · layer_output_scale
-        self.tile(state, rows, hidden)?;
         self.product(input_gate, small, rows)?;
         let args = GeluArguments::new(
             small_gated,
@@ -1523,9 +1575,9 @@ impl Gemma4Engine {
             (rows * per_layer) as u64,
         )
         .and_then(|args| args.with_other_rows(per_layer as u64, width as u64))
+        .and_then(|args| args.tiling(tile, per_layer as u64))
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
-        self.tile(small_gated, rows, per_layer)?;
         self.product(projection, projected, rows)?;
         self.norm(
             state,

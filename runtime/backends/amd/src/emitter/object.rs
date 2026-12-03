@@ -194,7 +194,7 @@ use super::{
 use super::{
     gemma4_attention_tiled_full_program, gemma4_attention_tiled_sliding_program,
     gemma4_gather_program, gemma4_gelu_gate_program, gemma4_kv_write_program, gemma4_norm_program,
-    gemma4_rotary_program, gemma4_scale_add_program,
+    gemma4_scale_add_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1289,7 +1289,6 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
     match kernel {
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
-        Gemma4Kernel::Rotary => gemma4_rotary_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
         Gemma4Kernel::KvWrite => gemma4_kv_write_spec(),
@@ -1299,25 +1298,25 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
     }
 }
 
-/// The norm: `v0` to `v44`, six granules.
+/// The norm: `v0` to `v51`, seven granules.
 fn gemma4_norm_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-norm-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::Norm.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0005,
+        compute_pgm_rsrc1: 0xe00f_0006,
         source_bytes: Gemma4Kernel::Norm.source_ir(),
         program: gemma4_norm_program().to_vec(),
     }
 }
 
-/// The GELU gate: `v0` to `v21`, three granules.
+/// The GELU gate: `v0` to `v39`, five granules.
 fn gemma4_gelu_gate_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-gelu-gate-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::GeluGate.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0002,
+        compute_pgm_rsrc1: 0xe00f_0004,
         source_bytes: Gemma4Kernel::GeluGate.source_ir(),
         program: gemma4_gelu_gate_program().to_vec(),
     }
@@ -1346,18 +1345,6 @@ fn gemma4_attention_tiled_full_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionTiledFull.source_ir(),
         program: gemma4_attention_tiled_full_program().to_vec(),
-    }
-}
-
-/// The the rotary from the host's angle tables, in place: `v0` to `v17`, three granules.
-fn gemma4_rotary_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-rotary-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::Rotary.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0002,
-        source_bytes: Gemma4Kernel::Rotary.source_ir(),
-        program: gemma4_rotary_program().to_vec(),
     }
 }
 
@@ -6396,7 +6383,6 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-attention-tiled-full-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFull))
         }
-        "gfx1201-gemma4-rotary-v1" => Ok(gemma4_rotary_spec()),
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
         "gfx1201-gemma4-kv-write-v1" => Ok(gemma4_kv_write_spec()),

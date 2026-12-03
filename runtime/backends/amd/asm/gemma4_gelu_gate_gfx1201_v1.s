@@ -9,6 +9,9 @@
         s_load_dwordx4 s[4:7], s[0:1], 0x0
         s_load_dwordx4 s[8:11], s[0:1], 0x10
         s_load_dword s14, s[0:1], 0x20
+        // s[22:23] the tile, s24 the workgroups a row, s25 the reciprocal of them
+        s_load_dwordx2 s[22:23], s[0:1], 0x28
+        s_load_dwordx2 s[24:25], s[0:1], 0x30
         s_wait_kmcnt 0x0
         s_lshl_b32 s12, ttmp9, 8
         v_add_nc_u32 v1, s12, v0
@@ -51,5 +54,58 @@
         v_div_fixup_f32 v10, v11, v9, v3
         v_mul_f32 v3, v10, v4
         global_store_dword v2, v3, s[4:5]
+        // the tile: lane q of the first 32 converts values 8q .. 8q + 7 of the workgroup's
+        s_cmp_eq_u64 s[22:23], 0
+        s_cbranch_scc1 .Lg_end
+        v_lshlrev_b32 v22, 2, v0
+        ds_store_b32 v22, v3
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        v_cmp_gt_u32 vcc_lo, 32, v0
+        s_and_saveexec_b32 s13, vcc_lo
+        s_cbranch_execz .Lg_end
+        v_lshlrev_b32 v22, 5, v0
+        ds_load_b128 v[24:27], v22
+        ds_load_b128 v[28:31], v22 offset:16
+        // row t = wg / n, its step u = wg - t n; t's place (t >> 4) * 8192 n + (t & 15) * 16, the step's 2 u * 4096
+        s_mov_b32 s26, ttmp9
+        s_cmp_eq_u32 s25, 0
+        s_cbranch_scc1 .Lg_row
+        s_mul_hi_u32 s26, ttmp9, s25
+.Lg_row:
+        s_mul_i32 s27, s26, s24
+        s_sub_u32 s27, ttmp9, s27
+        s_lshl_b32 s27, s27, 13
+        s_lshr_b32 s28, s26, 4
+        s_lshl_b32 s29, s24, 13
+        s_mul_i32 s28, s28, s29
+        s_add_u32 s27, s27, s28
+        s_and_b32 s28, s26, 15
+        s_lshl_b32 s28, s28, 4
+        s_add_u32 s27, s27, s28
+        // value 8q's place in the step: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256
+        v_lshrrev_b32 v23, 4, v0
+        v_lshlrev_b32 v23, 12, v23
+        v_bfe_u32 v32, v0, 1, 3
+        v_lshl_add_u32 v23, v32, 9, v23
+        v_and_b32 v32, 1, v0
+        v_lshl_add_u32 v23, v32, 8, v23
+        v_add_nc_u32 v23, s27, v23
+        s_wait_dscnt 0x0
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v32, v24
+        v_cvt_f16_f32 v33, v26
+        v_cvt_f16_f32 v34, v25
+        v_cvt_f16_f32 v35, v27
+        v_cvt_f16_f32 v36, v28
+        v_cvt_f16_f32 v37, v30
+        v_cvt_f16_f32 v38, v29
+        v_cvt_f16_f32 v39, v31
+        v_pack_b32_f16 v24, v32, v33
+        v_pack_b32_f16 v25, v34, v35
+        v_pack_b32_f16 v26, v36, v37
+        v_pack_b32_f16 v27, v38, v39
+        global_store_dwordx4 v23, v[24:27], s[22:23]
 .Lg_end:
         s_endpgm

@@ -535,7 +535,6 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemma4::gelu_gate(),
             "gemma4_gelu_gate_gfx1201_v1.s",
         ),
-        "gemma4-rotary" => (kernels::gemma4::rotary(), "gemma4_rotary_gfx1201_v1.s"),
         // **Gemma 4's attention on matrix instructions** over every seat of a wave: the sliding and
         // the full layers' programs.
         "gemma4-attention-tiled-sliding" => (
@@ -1367,7 +1366,6 @@ const EVERY: &[(&str, &str)] = &[
     ("stream-attention", "stream_attention"),
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
-    ("gemma4-rotary", "gemma4_rotary"),
     (
         "gemma4-attention-tiled-sliding",
         "gemma4_attention_tiled_sliding",

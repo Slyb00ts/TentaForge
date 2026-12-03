@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_program.rs
-// Description: Gemma 4's program list on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the dense engine's products and activation tile it carries, the root-mean-square norm, the GELU-tanh gate, the rotary, the gathers, the key/value write and the tiled attention, each program's workgroup and argument block, and the argument blocks a caller dispatches Gemma's own with.
+// Description: Gemma 4's program list on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the dense engine's products and activation tile it carries, the root-mean-square norm, the GELU-tanh gate (the rotary and the products' tile fused into them), the gathers, the key/value write and the tiled attention, each program's workgroup and argument block, and the argument blocks a caller dispatches Gemma's own with.
 // Example: runner.push(Gemma4Kernel::of_dense(dispatch.program)?, dispatch.workgroups, &kernarg)?;
 // =============================================================================
 
@@ -23,15 +23,14 @@ use super::{Emitter, EmitterError, NativeModule};
 use crate::kernels::program::Program;
 
 /// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
-const NORM_KERNARG_BYTES: u16 = 64;
+const NORM_KERNARG_BYTES: u16 = 96;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2048;
 /// The GELU gate's argument block and workgroup.
-const GELU_KERNARG_BYTES: u16 = 40;
+const GELU_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
-/// The rotary's, the gather's and the scaled sum's workgroup, and their argument blocks.
+/// The gather's, the scaled sum's and the key/value write's workgroup, and their argument blocks.
 pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
-const ROTARY_ARGUMENT_BYTES: u16 = 32;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 /// The tiled attention's argument: the address of its seats' records.
@@ -75,7 +74,6 @@ pub(crate) enum Gemma4Kernel {
     CopyFlat,
     Norm,
     GeluGate,
-    Rotary,
     Gather,
     ScaleAdd,
     KvWrite,
@@ -84,7 +82,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -98,7 +96,6 @@ impl Gemma4Kernel {
         Self::CopyFlat,
         Self::Norm,
         Self::GeluGate,
-        Self::Rotary,
         Self::Gather,
         Self::ScaleAdd,
         Self::KvWrite,
@@ -142,9 +139,7 @@ impl Gemma4Kernel {
         match self {
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
-            Self::Rotary | Self::Gather | Self::ScaleAdd | Self::KvWrite => {
-                GEMMA4_ELEMENT_THREADS as u16
-            }
+            Self::Gather | Self::ScaleAdd | Self::KvWrite => GEMMA4_ELEMENT_THREADS as u16,
             // a wave a head of 256; two split a head of 512, a pair of them each of the walk's pairs
             Self::AttentionTiledSliding => 32,
             Self::AttentionTiledFull => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
@@ -168,7 +163,6 @@ impl Gemma4Kernel {
             Self::CopyFlat => super::CopyFlatKernelIr::V1.kernarg_bytes,
             Self::Norm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
-            Self::Rotary => ROTARY_ARGUMENT_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
             Self::KvWrite => KV_WRITE_KERNARG_BYTES,
@@ -176,14 +170,16 @@ impl Gemma4Kernel {
         }
     }
 
-    /// The norm's eight wave sums and the attention's query head, tile weights and wave folds; no other program of the
-    /// list holds local memory.
+    /// The norm's eight wave sums and the segment it passes to the tile, and the attention's query head, tile weights
+    /// and wave folds; no other program of the list holds local memory.
     pub(crate) const fn group_segment(self) -> u32 {
         if let Some(program) = self.dense() {
             return program.group_segment();
         }
         match self {
-            Self::Norm => 32,
+            Self::Norm => 64 + 4 * GEMMA4_NORM_WIDEST as u32,
+            // a workgroup's values on their way to the tile
+            Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // the walk's exchange of partial scores, then the fold, in the same bytes
             Self::AttentionTiledFull => GEMMA4_FULL_GROUP_SEGMENT,
             _ => 0,
@@ -195,7 +191,6 @@ impl Gemma4Kernel {
         let name: &[u8] = match self {
             Self::Norm => b"tf.gemma4.norm",
             Self::GeluGate => b"tf.gemma4.gelu",
-            Self::Rotary => b"tf.gemma4.rotary",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
             Self::KvWrite => b"tf.gemma4.kv_write",
@@ -221,7 +216,6 @@ impl Gemma4Kernel {
         match self {
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
-            Self::Rotary => emitter.emit_gemma4_rotary(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
             Self::KvWrite => emitter.emit_gemma4_kv_write(),
@@ -267,6 +261,11 @@ pub(crate) struct NormArguments {
     width: u32,
     epsilon_bits: u32,
     add: bool,
+    tile: u64,
+    /// The second norm's weight (or 0) and output, where one is asked.
+    then: Option<(u64, u64)>,
+    /// The rotary's angle rows and `log2` of the segments a row, where one is asked.
+    rotary: Option<(u64, u32)>,
 }
 
 impl NormArguments {
@@ -302,6 +301,9 @@ impl NormArguments {
             width: size(width)?,
             epsilon_bits: epsilon.to_bits(),
             add: false,
+            tile: 0,
+            then: None,
+            rotary: None,
         })
     }
 
@@ -317,6 +319,56 @@ impl NormArguments {
         self
     }
 
+    /// Each stored segment also rounded to half precision at its place in the lane-major tile at `tile` (the
+    /// products' activation, `PrefillHalf`'s layout and bits): segment `t` is the tile's token `t`.
+    ///
+    /// # Errors
+    /// A tile past 32-bit offsets, or beside a rotary.
+    pub(crate) fn tiling(mut self, tile: u64) -> Result<Self, Gemma4ArgumentError> {
+        if self.rotary.is_some() {
+            return Err(Gemma4ArgumentError("a Gemma 4 norm's tile beside a rotary"));
+        }
+        below_offsets(
+            u64::from(self.segments).next_multiple_of(16) * u64::from(self.width) * 2,
+            "a Gemma 4 norm's tile past 32-bit offsets",
+        )?;
+        self.tile = tile;
+        Ok(self)
+    }
+
+    /// The stored segment normed again in the same dispatch, `out2 = norm(out) · w2` (`norm(out)` without a weight),
+    /// with the first norm's bits of a norm that read `out` from memory; a tile is then the second norm's.
+    pub(crate) const fn then_norm(mut self, weight: Option<u64>, out: u64) -> Self {
+        self.then = Some((
+            match weight {
+                Some(weight) => weight,
+                None => 0,
+            },
+            out,
+        ));
+        self
+    }
+
+    /// Each stored segment, a head, rotated in place after its norm by the angle row of its row (the CPU oracle's
+    /// `rotate_halves` bits over the stored head): segment `t` is head `t % heads` of row `t / heads`.
+    ///
+    /// # Errors
+    /// A head count that is not a power of two or does not divide the segments, or a rotary beside a tile or a second
+    /// norm.
+    pub(crate) fn rotating(mut self, angles: u64, heads: u64) -> Result<Self, Gemma4ArgumentError> {
+        if !heads.is_power_of_two()
+            || !u64::from(self.segments).is_multiple_of(heads)
+            || self.tile != 0
+            || self.then.is_some()
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's rotary over heads not a power of two, or beside a tile or a second norm",
+            ));
+        }
+        self.rotary = Some((angles, heads.trailing_zeros()));
+        Ok(self)
+    }
+
     pub(crate) fn kernarg(&self) -> Vec<u8> {
         let mut block = vec![0_u8; usize::from(NORM_KERNARG_BYTES)];
         put_u64(&mut block, 0x00, self.out);
@@ -326,9 +378,24 @@ impl NormArguments {
         put_u32(&mut block, 0x20, self.segments);
         put_u32(&mut block, 0x24, self.width);
         put_u32(&mut block, 0x28, self.epsilon_bits);
-        put_u32(&mut block, 0x2c, u32::from(self.add));
+        put_u32(
+            &mut block,
+            0x2c,
+            u32::from(self.add)
+                | (u32::from(self.then.is_some()) << 1)
+                | (u32::from(self.rotary.is_some()) << 2),
+        );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
+        put_u64(&mut block, 0x38, self.tile);
+        if let Some((weight, out)) = self.then {
+            put_u64(&mut block, 0x40, weight);
+            put_u64(&mut block, 0x48, out);
+        }
+        if let Some((angles, shift)) = self.rotary {
+            put_u64(&mut block, 0x50, angles);
+            put_u32(&mut block, 0x58, shift);
+        }
         block
     }
 
@@ -348,6 +415,9 @@ pub(crate) struct GeluArguments {
     /// `log2` of the other operand's row; 31 reads it whole.
     shift: u32,
     stride: u32,
+    tile: u64,
+    /// Workgroups a row of the output where a tile is written.
+    row_groups: u32,
 }
 
 impl GeluArguments {
@@ -370,6 +440,8 @@ impl GeluArguments {
             count: size(count)?,
             shift: 31,
             stride: 0,
+            tile: 0,
+            row_groups: 0,
         })
     }
 
@@ -399,6 +471,29 @@ impl GeluArguments {
         Ok(self)
     }
 
+    /// Each value also rounded to half precision at its place in the lane-major tile at `tile` (the next product's
+    /// activation, `PrefillHalf`'s layout and bits), the output read as rows of `width` values: row `t` is the
+    /// tile's token `t`.
+    ///
+    /// # Errors
+    /// A width that is not a multiple of 256 or does not divide the count, or a tile past 32-bit offsets.
+    pub(crate) fn tiling(mut self, tile: u64, width: u64) -> Result<Self, Gemma4ArgumentError> {
+        let count = u64::from(self.count);
+        if width == 0 || !width.is_multiple_of(GEMMA4_GELU_THREADS) || !count.is_multiple_of(width)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 GELU gate's tile of rows not whole workgroups",
+            ));
+        }
+        below_offsets(
+            (count / width).next_multiple_of(16) * width * 2,
+            "a Gemma 4 GELU gate's tile past 32-bit offsets",
+        )?;
+        self.tile = tile;
+        self.row_groups = size(width / GEMMA4_GELU_THREADS)?;
+        Ok(self)
+    }
+
     pub(crate) fn kernarg(&self) -> Vec<u8> {
         let mut block = vec![0_u8; usize::from(GELU_KERNARG_BYTES)];
         put_u64(&mut block, 0x00, self.out);
@@ -407,65 +502,20 @@ impl GeluArguments {
         put_u32(&mut block, 0x18, self.count);
         put_u32(&mut block, 0x1c, self.shift);
         put_u32(&mut block, 0x20, self.stride);
+        put_u64(&mut block, 0x28, self.tile);
+        put_u32(&mut block, 0x30, self.row_groups);
+        // ⌈2³² / n⌉: the row of workgroup g is the high word of g times it, exact for every g of a 32-bit count
+        let reciprocal = if self.row_groups > 1 {
+            u32::try_from((1_u64 << 32).div_ceil(u64::from(self.row_groups))).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        put_u32(&mut block, 0x34, reciprocal);
         block
     }
 
     pub(crate) fn workgroups(&self) -> u32 {
         self.count.div_ceil(GEMMA4_GELU_THREADS as u32)
-    }
-}
-
-/// **One rotary's arguments**: `rows` rows of `heads` heads of `2 · half` values turned in place by the rows' angle
-/// tables (a row's `half` cosines, then its `half` sines).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RotaryArguments {
-    rows: u64,
-    angles: u64,
-    pairs: u32,
-    heads_half_shift: u32,
-    half_shift: u32,
-}
-
-impl RotaryArguments {
-    /// # Errors
-    /// No row, head or pair, a head count or a half width that is not a power of two, or extents past 32-bit offsets.
-    pub(crate) fn new(
-        rows: u64,
-        angles: u64,
-        count: u64,
-        heads: u64,
-        half: u64,
-    ) -> Result<Self, Gemma4ArgumentError> {
-        if count == 0 || !heads.is_power_of_two() || !half.is_power_of_two() {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 rotary of no row, or of heads or a half width that is not a power of two",
-            ));
-        }
-        below_offsets(
-            count * heads * half * 2 * 4,
-            "a Gemma 4 rotary's rows past 32-bit offsets",
-        )?;
-        Ok(Self {
-            rows,
-            angles,
-            pairs: size(count * heads * half)?,
-            heads_half_shift: (heads * half).trailing_zeros(),
-            half_shift: half.trailing_zeros(),
-        })
-    }
-
-    pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(ROTARY_ARGUMENT_BYTES)];
-        put_u64(&mut block, 0x00, self.rows);
-        put_u64(&mut block, 0x08, self.angles);
-        put_u32(&mut block, 0x10, self.pairs);
-        put_u32(&mut block, 0x14, self.heads_half_shift);
-        put_u32(&mut block, 0x18, self.half_shift);
-        block
-    }
-
-    pub(crate) fn workgroups(&self) -> u32 {
-        self.pairs.div_ceil(GEMMA4_ELEMENT_THREADS as u32)
     }
 }
 

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4.rs
-// Description: Gemma 4's own programs on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the root-mean-square norm, the GELU-tanh gate, the rotary, the gathers, the scaled sum and the key/value write; its products are the dense engine's (`gemm_q4`'s Q4_0 format, `gemm_q6`, `gemm_bf16`'s F16 encoding).
+// Description: Gemma 4's own programs on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the root-mean-square norm, the GELU-tanh gate (each with the rotary or the half-precision tile they fuse), the gathers, the scaled sum and the key/value write; its products are the dense engine's (`gemm_q4`'s Q4_0 format, `gemm_q6`, `gemm_bf16`'s F16 encoding).
 // Example: kernel-forge gemma4-norm backends/amd/asm/gemma4_norm_gfx1201_v1.s
 // =============================================================================
 
@@ -33,17 +33,35 @@ fn barrier(out: &mut Source) {
 /// where no weight is given). Under the add flag the result is added into the output (`h += norm(x) · w`); where a
 /// scale is given the output is then multiplied by it (`layer_output_scale`). Kernel arguments: the output (`0x00`),
 /// the input (`0x08`), the weight of `W` values or 0 (`0x10`), the scale's address or 0 (`0x18`), the segments
-/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,048), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add) and `W`
-/// as binary32 (`0x30`).
+/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,048), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
+/// a second norm), `W` as binary32 (`0x30`), the half-precision tile's address or 0 (`0x38`), and the second norm's
+/// weight or 0 (`0x40`) and output (`0x48`), the angle rows (`0x50`) and `log2` of the segments a row (`0x58`) of
+/// the rotary (bit 2; never with a tile or a second norm).
+///
+/// **Where a second norm is asked**, the stored segment `h` is normed again in the same workgroup, `h` held in the
+/// lane's registers in the order the first norm loaded `x`: the squares and sums of a norm that read `h` from
+/// memory, bit for bit (the sandwich's `h += norm(o) · w_post`, then `x' = norm(h) · w_ffn`); it is neither added nor
+/// scaled.
+///
+/// **Where a tile is given, the norm also writes the products' activation** (the dense engine's `norm_stage`): each
+/// value it stores last, rounded by `v_cvt_f16_f32` as `PrefillHalf` rounds it, at segment `t`'s place in the lane-major
+/// tile `PrefillHalf` writes (sixteen segments a group, sixteen bytes a lane of eight values ordered
+/// `0, 2, 1, 3, 4, 6, 5, 7`). The stored values pass through the group segment so that one lane writes eight
+/// neighbours: the norm's own reduction order is unchanged.
 pub fn norm() -> String {
     let mut out = Source::new(
         "gemma4_norm_gfx1201_v1.s",
-        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 2048), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; denormals kept.",
+        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 2048), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
     );
-    out.comment("s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32");
+    out.comment("s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
     out.line("s_load_dword s16, s[0:1], 0x30");
+    out.line("s_load_dwordx2 s[22:23], s[0:1], 0x38");
+    out.line("s_load_dwordx4 s[32:35], s[0:1], 0x40");
+    out.comment("s[40:41] the angle rows, s38 log2 of the segments a row");
+    out.line("s_load_dwordx2 s[40:41], s[0:1], 0x50");
+    out.line("s_load_dword s38, s[0:1], 0x58");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_ge_u32 ttmp9, s12");
     out.line("s_cbranch_scc1 .Ln_end");
@@ -52,21 +70,173 @@ pub fn norm() -> String {
     out.line("v_add_nc_u32 v1, s17, v0");
     out.line("v_lshlrev_b32 v2, 2, v1");
     out.line("s_lshr_b32 s18, s13, 8");
-    // v[8:15] the lane's values, v[16:23] its weights; v24 the squares' sum, v25 scratch
-    let (values, weights, sum, scratch) = (8, 16, 24, 25);
-    out.line(&format!("v_mov_b32 v{sum}, 0"));
+    norm_reduce(&mut out, "a", true, 0);
+    out.line("s_cmp_eq_u64 s[10:11], 0");
+    out.line("s_cselect_b32 s20, 0, 1");
+    out.line("s_cmp_eq_u64 s[10:11], 0");
+    out.line("s_cbranch_scc1 .Ln_no_scale");
+    out.line("s_load_dword s21, s[10:11], 0x0");
+    out.line("s_wait_kmcnt 0x0");
+    out.label(".Ln_no_scale");
+    norm_apply(&mut out, "a", "s[8:9]", "s[4:5]", true);
+    out.comment("the second norm of the stored segment, its wave sums in their own words");
+    out.line("s_bitcmp1_b32 s15, 1");
+    out.line("s_cbranch_scc0 .Ln_tile");
+    norm_reduce(&mut out, "b", false, NORM_SECOND_SUMS);
+    norm_apply(&mut out, "b", "s[32:33]", "s[34:35]", false);
+    out.label(".Ln_tile");
+    norm_rotary(&mut out);
+    out.comment(
+        "the tile: lane q of the first W / 8 converts values 8q .. 8q + 7 of the last stored segment",
+    );
+    out.line("s_cmp_eq_u64 s[22:23], 0");
+    out.line("s_cbranch_scc1 .Ln_end");
+    out.line("v_lshlrev_b32 v30, 2, v0");
     for j in 0..(NORM_WIDEST / NORM_THREADS) {
-        let value = values + j;
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
-        out.line(&format!("s_cbranch_scc1 .Ln_loaded{j}"));
+        out.line(&format!("s_cbranch_scc1 .Ln_passed{j}"));
         out.line(&format!(
-            "global_load_dword v{value}, v2, s[6:7] offset:{}",
+            "ds_store_b32 v30, v{} offset:{}",
+            NORM_VALUES + j,
+            NORM_TILE_BYTES + 1024 * j
+        ));
+        out.label(&format!(".Ln_passed{j}"));
+    }
+    barrier(&mut out);
+    out.line("s_lshr_b32 s24, s13, 3");
+    out.line("v_cmp_gt_u32 vcc_lo, s24, v0");
+    out.line("s_and_saveexec_b32 s19, vcc_lo");
+    out.line("s_cbranch_execz .Ln_end");
+    out.line("v_lshlrev_b32 v30, 5, v0");
+    out.line(&format!(
+        "ds_load_b128 v[32:35], v30 offset:{NORM_TILE_BYTES}"
+    ));
+    out.line(&format!(
+        "ds_load_b128 v[36:39], v30 offset:{}",
+        NORM_TILE_BYTES + 16
+    ));
+    out.comment("segment t's place: (t >> 4) * 32 W + (t & 15) * 16; value 8q's: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256");
+    out.line("s_lshr_b32 s25, ttmp9, 4");
+    out.line("s_lshl_b32 s26, s13, 5");
+    out.line("s_mul_i32 s25, s25, s26");
+    out.line("s_and_b32 s26, ttmp9, 15");
+    out.line("s_lshl_b32 s26, s26, 4");
+    out.line("s_add_u32 s25, s25, s26");
+    out.line("v_lshrrev_b32 v31, 4, v0");
+    out.line("v_lshlrev_b32 v31, 12, v31");
+    out.line("v_bfe_u32 v40, v0, 1, 3");
+    out.line("v_lshl_add_u32 v31, v40, 9, v31");
+    out.line("v_and_b32 v40, 1, v0");
+    out.line("v_lshl_add_u32 v31, v40, 8, v31");
+    out.line("v_add_nc_u32 v31, s25, v31");
+    out.line("s_wait_dscnt 0x0");
+    out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
+    for (slot, source) in [32, 34, 33, 35, 36, 38, 37, 39].into_iter().enumerate() {
+        out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 40 + slot));
+    }
+    for pair in 0..4 {
+        out.line(&format!(
+            "v_pack_b32_f16 v{}, v{}, v{}",
+            48 + pair,
+            40 + 2 * pair,
+            41 + 2 * pair
+        ));
+    }
+    out.line("global_store_dwordx4 v31, v[48:51], s[22:23]");
+    out.label(".Ln_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The rotary of a head norm's segment** (flag bit 2), the CPU oracle's `rotate_halves` over the stored head: the
+/// segment's values pass through the group segment, and value `e` of the head is `a·c − b·s` with its partner
+/// `b = e + W/2` where `e < W/2`, else `b·c + a·s` with `a = e − W/2`, each product and the sum rounded once; the
+/// cosine and sine of pair `i` at `i` and `W/2 + i` of the angle row `t >> s38`.
+fn norm_rotary(out: &mut Source) {
+    out.line("s_bitcmp1_b32 s15, 2");
+    out.line("s_cbranch_scc0 .Ln_rotated");
+    out.line("v_lshlrev_b32 v30, 2, v0");
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_r_passed{j}"));
+        out.line(&format!(
+            "ds_store_b32 v30, v{} offset:{}",
+            NORM_VALUES + j,
+            NORM_TILE_BYTES + 1024 * j
+        ));
+        out.label(&format!(".Ln_r_passed{j}"));
+    }
+    barrier(out);
+    out.comment("s36 W/2, s39 its bytes, s37 the angle row's bytes: (t >> s38) * W * 4");
+    out.line("s_lshr_b32 s36, s13, 1");
+    out.line("s_lshl_b32 s39, s36, 2");
+    out.line("s_lshr_b32 s37, ttmp9, s38");
+    out.line("s_mul_i32 s37, s37, s13");
+    out.line("s_lshl_b32 s37, s37, 2");
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        let value = NORM_VALUES + j;
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_r_done{j}"));
+        out.comment("v40 e, v43 its partner, v44 the pair i");
+        out.line(&format!("v_add_nc_u32 v40, {}, v0", 256 * j));
+        out.line("v_add_nc_u32 v41, s36, v40");
+        out.line("v_subrev_nc_u32 v42, s36, v40");
+        out.line("v_cmp_gt_u32 vcc_lo, s36, v40");
+        out.line("v_cndmask_b32 v43, v42, v41, vcc_lo");
+        out.line("v_cndmask_b32 v44, v42, v40, vcc_lo");
+        out.line("v_lshlrev_b32 v43, 2, v43");
+        out.line(&format!("ds_load_b32 v45, v43 offset:{NORM_TILE_BYTES}"));
+        out.line("v_lshlrev_b32 v44, 2, v44");
+        out.line("v_add_nc_u32 v44, s37, v44");
+        out.line("v_add_nc_u32 v31, s39, v44");
+        out.line("global_load_dword v46, v44, s[40:41]");
+        out.line("global_load_dword v47, v31, s[40:41]");
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_wait_loadcnt 0x0");
+        out.comment("own * c, partner * s: a*c - b*s below the half, b*c + a*s above");
+        out.line(&format!("v_mul_f32 v48, v{value}, v46"));
+        out.line("v_mul_f32 v49, v45, v47");
+        out.line("v_sub_f32 v50, v48, v49");
+        out.line("v_add_f32 v51, v48, v49");
+        out.line(&format!("v_cndmask_b32 v{value}, v51, v50, vcc_lo"));
+        out.line(&format!(
+            "global_store_dword v2, v{value}, s[4:5] offset:{}",
             1024 * j
         ));
-        out.line("s_wait_loadcnt 0x0");
+        out.label(&format!(".Ln_r_done{j}"));
+    }
+    out.label(".Ln_rotated");
+}
+
+/// The lane's values of the norm: `v[8:15]`.
+const NORM_VALUES: u32 = 8;
+/// The lane's weights (and the output's values the add reads): `v[16:23]`.
+const NORM_WEIGHTS: u32 = 16;
+/// The group segment's words of the second norm's wave sums, past the first's.
+pub const NORM_SECOND_SUMS: u32 = 32;
+/// Where the stored segment passes to the tile in the group segment, past both norms' wave sums.
+pub const NORM_TILE_BYTES: u32 = 64;
+
+/// **One norm's `r` into `v28`**: the squares of the lane's values (loaded from `x` first where `load`) added in
+/// ascending order, the wave's by the xor butterfly, the eight waves' through the group segment at `sums` by the
+/// fixed tree, then `r = 1 / sqrt(sum / W + eps)`.
+fn norm_reduce(out: &mut Source, stage: &str, load: bool, sums: u32) {
+    let (sum, scratch) = (24, 25);
+    out.line(&format!("v_mov_b32 v{sum}, 0"));
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        let value = NORM_VALUES + j;
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_{stage}_loaded{j}"));
+        if load {
+            out.line(&format!(
+                "global_load_dword v{value}, v2, s[6:7] offset:{}",
+                1024 * j
+            ));
+            out.line("s_wait_loadcnt 0x0");
+        }
         out.line(&format!("v_mul_f32 v{scratch}, v{value}, v{value}"));
         out.line(&format!("v_add_f32 v{sum}, v{sum}, v{scratch}"));
-        out.label(&format!(".Ln_loaded{j}"));
+        out.label(&format!(".Ln_{stage}_loaded{j}"));
     }
     out.comment("the wave's sum by the xor butterfly, every lane the same value");
     for mask in [1, 2, 4, 8, 16] {
@@ -82,15 +252,15 @@ pub fn norm() -> String {
     out.line("v_cmp_eq_u32 vcc_lo, 0, v4");
     out.line("s_and_saveexec_b32 s19, vcc_lo");
     out.line("v_lshlrev_b32 v3, 2, v3");
-    out.line(&format!("ds_store_b32 v3, v{sum}"));
+    out.line(&format!("ds_store_b32 v3, v{sum} offset:{sums}"));
     out.line("s_mov_b32 exec_lo, s19");
-    barrier(&mut out);
+    barrier(out);
     out.line("v_mov_b32 v3, 0");
     for wave in 0..8 {
         out.line(&format!(
             "ds_load_b32 v{}, v3 offset:{}",
             26 + wave,
-            4 * wave
+            sums + 4 * wave
         ));
     }
     out.line("s_wait_dscnt 0x0");
@@ -103,57 +273,53 @@ pub fn norm() -> String {
     out.line(&format!("v_add_f32 v{sum}, v26, v30"));
     out.comment("r = 1 / sqrt(sum / W + eps)");
     out.line("v_mov_b32 v26, s16");
-    divide_f32(&mut out, 27, sum, 26, [40, 41, 42, 43, 44]);
+    divide_f32(out, 27, sum, 26, [40, 41, 42, 43, 44]);
     out.line("v_add_f32 v27, s14, v27");
     out.line("v_sqrt_f32 v27, v27");
     out.line("v_mov_b32 v26, 1.0");
-    // v28: r
-    divide_f32(&mut out, 28, 26, 27, [40, 41, 42, 43, 44]);
-    out.line("s_cmp_eq_u64 s[10:11], 0");
-    out.line("s_cselect_b32 s20, 0, 1");
-    out.line("s_cmp_eq_u64 s[10:11], 0");
-    out.line("s_cbranch_scc1 .Ln_no_scale");
-    out.line("s_load_dword s21, s[10:11], 0x0");
-    out.line("s_wait_kmcnt 0x0");
-    out.label(".Ln_no_scale");
+    divide_f32(out, 28, 26, 27, [40, 41, 42, 43, 44]);
     out.comment("v29: the weight's byte offset (the lane's place in the segment)");
     out.line("v_lshlrev_b32 v29, 2, v0");
+}
+
+/// **One norm's values stored**: each `(x · r) · w` (`x · r` where the weight's address is 0); where `full`, added
+/// into the output under the add flag and multiplied by the scale where one is given.
+fn norm_apply(out: &mut Source, stage: &str, weight_address: &str, output: &str, full: bool) {
     for j in 0..(NORM_WIDEST / NORM_THREADS) {
-        let (value, weight) = (values + j, weights + j);
+        let (value, weight) = (NORM_VALUES + j, NORM_WEIGHTS + j);
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
-        out.line(&format!("s_cbranch_scc1 .Ln_done{j}"));
+        out.line(&format!("s_cbranch_scc1 .Ln_{stage}_done{j}"));
         out.line(&format!("v_mul_f32 v{value}, v{value}, v28"));
-        out.line("s_cmp_eq_u64 s[8:9], 0");
-        out.line(&format!("s_cbranch_scc1 .Ln_unweighted{j}"));
+        out.line(&format!("s_cmp_eq_u64 {weight_address}, 0"));
+        out.line(&format!("s_cbranch_scc1 .Ln_{stage}_unweighted{j}"));
         out.line(&format!(
-            "global_load_dword v{weight}, v29, s[8:9] offset:{}",
+            "global_load_dword v{weight}, v29, {weight_address} offset:{}",
             1024 * j
         ));
         out.line("s_wait_loadcnt 0x0");
         out.line(&format!("v_mul_f32 v{value}, v{value}, v{weight}"));
-        out.label(&format!(".Ln_unweighted{j}"));
-        out.line("s_bitcmp1_b32 s15, 0");
-        out.line(&format!("s_cbranch_scc0 .Ln_written{j}"));
+        out.label(&format!(".Ln_{stage}_unweighted{j}"));
+        if full {
+            out.line("s_bitcmp1_b32 s15, 0");
+            out.line(&format!("s_cbranch_scc0 .Ln_{stage}_written{j}"));
+            out.line(&format!(
+                "global_load_dword v{weight}, v2, {output} offset:{}",
+                1024 * j
+            ));
+            out.line("s_wait_loadcnt 0x0");
+            out.line(&format!("v_add_f32 v{value}, v{weight}, v{value}"));
+            out.label(&format!(".Ln_{stage}_written{j}"));
+            out.line("s_cmp_eq_u32 s20, 0");
+            out.line(&format!("s_cbranch_scc1 .Ln_{stage}_store{j}"));
+            out.line(&format!("v_mul_f32 v{value}, s21, v{value}"));
+            out.label(&format!(".Ln_{stage}_store{j}"));
+        }
         out.line(&format!(
-            "global_load_dword v{weight}, v2, s[4:5] offset:{}",
+            "global_store_dword v2, v{value}, {output} offset:{}",
             1024 * j
         ));
-        out.line("s_wait_loadcnt 0x0");
-        out.line(&format!("v_add_f32 v{value}, v{weight}, v{value}"));
-        out.label(&format!(".Ln_written{j}"));
-        out.line("s_cmp_eq_u32 s20, 0");
-        out.line(&format!("s_cbranch_scc1 .Ln_store{j}"));
-        out.line(&format!("v_mul_f32 v{value}, s21, v{value}"));
-        out.label(&format!(".Ln_store{j}"));
-        out.line(&format!(
-            "global_store_dword v2, v{value}, s[4:5] offset:{}",
-            1024 * j
-        ));
-        out.label(&format!(".Ln_done{j}"));
+        out.label(&format!(".Ln_{stage}_done{j}"));
     }
-    out.label(".Ln_end");
-    out.line("s_endpgm");
-    out.finish()
 }
 
 /// **The GELU-tanh gate**, one lane a value: `out = gelu(g) · u` with `gelu(x) = 0.5 · x · (1 + tanh(y))` computed as
@@ -161,7 +327,13 @@ pub fn norm() -> String {
 /// `v_exp_f32`, the quotient IEEE's: no cancellation on either side of zero. Value `i`'s other operand is element
 /// `(i >> s) · stride + (i & (2^s − 1))`: the per-layer input of one layer, a row's 256 values `stride` apart (a shift
 /// of 31 and a stride of 0 read the operand whole). Kernel arguments: the output (`0x00`), the gate (`0x08`), the
-/// other operand (`0x10`), the count (`0x18`), the shift `s` (`0x1c`) and the stride (`0x20`).
+/// other operand (`0x10`), the count (`0x18`), the shift `s` (`0x1c`), the stride (`0x20`), the half-precision
+/// tile's address or 0 (`0x28`), the workgroups a row `n` (`0x30`) and `⌈2³² / n⌉` or 0 where `n` is one (`0x34`).
+///
+/// **Where a tile is given, the gate also writes the next product's activation**, as the norm does: the output's rows
+/// are `256 · n` wide, a workgroup's values one row's, each value rounded by `v_cvt_f16_f32` at its place in
+/// `PrefillHalf`'s tile (row `t` the tile's token `t`), passed through the group segment so that one lane writes
+/// eight neighbours.
 pub fn gelu_gate() -> String {
     let mut out = Source::new(
         "gemma4_gelu_gate_gfx1201_v1.s",
@@ -173,6 +345,9 @@ pub fn gelu_gate() -> String {
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
     out.line("s_load_dword s14, s[0:1], 0x20");
+    out.comment("s[22:23] the tile, s24 the workgroups a row, s25 the reciprocal of them");
+    out.line("s_load_dwordx2 s[22:23], s[0:1], 0x28");
+    out.line("s_load_dwordx2 s[24:25], s[0:1], 0x30");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_lshl_b32 s12, ttmp9, 8");
     out.line("v_add_nc_u32 v1, s12, v0");
@@ -204,77 +379,66 @@ pub fn gelu_gate() -> String {
     divide_f32(&mut out, 10, 3, 9, [11, 12, 13, 14, 15]);
     out.line("v_mul_f32 v3, v10, v4");
     out.line("global_store_dword v2, v3, s[4:5]");
+    out.comment("the tile: lane q of the first 32 converts values 8q .. 8q + 7 of the workgroup's");
+    out.line("s_cmp_eq_u64 s[22:23], 0");
+    out.line("s_cbranch_scc1 .Lg_end");
+    out.line("v_lshlrev_b32 v22, 2, v0");
+    out.line("ds_store_b32 v22, v3");
+    barrier(&mut out);
+    out.line("v_cmp_gt_u32 vcc_lo, 32, v0");
+    out.line("s_and_saveexec_b32 s13, vcc_lo");
+    out.line("s_cbranch_execz .Lg_end");
+    out.line("v_lshlrev_b32 v22, 5, v0");
+    out.line("ds_load_b128 v[24:27], v22");
+    out.line("ds_load_b128 v[28:31], v22 offset:16");
+    out.comment("row t = wg / n, its step u = wg - t n; t's place (t >> 4) * 8192 n + (t & 15) * 16, the step's 2 u * 4096");
+    out.line("s_mov_b32 s26, ttmp9");
+    out.line("s_cmp_eq_u32 s25, 0");
+    out.line("s_cbranch_scc1 .Lg_row");
+    out.line("s_mul_hi_u32 s26, ttmp9, s25");
+    out.label(".Lg_row");
+    out.line("s_mul_i32 s27, s26, s24");
+    out.line("s_sub_u32 s27, ttmp9, s27");
+    out.line("s_lshl_b32 s27, s27, 13");
+    out.line("s_lshr_b32 s28, s26, 4");
+    out.line("s_lshl_b32 s29, s24, 13");
+    out.line("s_mul_i32 s28, s28, s29");
+    out.line("s_add_u32 s27, s27, s28");
+    out.line("s_and_b32 s28, s26, 15");
+    out.line("s_lshl_b32 s28, s28, 4");
+    out.line("s_add_u32 s27, s27, s28");
+    out.comment(
+        "value 8q's place in the step: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256",
+    );
+    out.line("v_lshrrev_b32 v23, 4, v0");
+    out.line("v_lshlrev_b32 v23, 12, v23");
+    out.line("v_bfe_u32 v32, v0, 1, 3");
+    out.line("v_lshl_add_u32 v23, v32, 9, v23");
+    out.line("v_and_b32 v32, 1, v0");
+    out.line("v_lshl_add_u32 v23, v32, 8, v23");
+    out.line("v_add_nc_u32 v23, s27, v23");
+    out.line("s_wait_dscnt 0x0");
+    out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
+    for (slot, source) in [24, 26, 25, 27, 28, 30, 29, 31].into_iter().enumerate() {
+        out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 32 + slot));
+    }
+    for pair in 0..4 {
+        out.line(&format!(
+            "v_pack_b32_f16 v{}, v{}, v{}",
+            24 + pair,
+            32 + 2 * pair,
+            33 + 2 * pair
+        ));
+    }
+    out.line("global_store_dwordx4 v23, v[24:27], s[22:23]");
     out.label(".Lg_end");
     out.line("s_endpgm");
     out.finish()
 }
 
-/// Threads of the rotary's, the gather's and the scaled sum's workgroups: the rotary and the sum one lane a value, the
-/// gather one lane an element of a 256-value step.
+/// Threads of the gather's and the scaled sum's workgroups: the sum one lane a value, the gather one lane an element of
+/// a 256-value step.
 pub const ELEMENT_THREADS: u32 = 256;
-
-/// **The rotary from the host's angle tables** (`gemma4-rotary`), in place: one lane a pair `(i, i + half)` of a head,
-/// `a' = a·c − b·s` and `b' = b·c + a·s` in binary32, each product and the sum rounded once (the CPU oracle's
-/// `rotate_halves`). Kernel arguments: the rows (`0x00`, rows of `heads · 2 · half` values), the angle rows (`0x08`, a
-/// row's `half` cosines then its `half` sines), the pairs (`0x10`, rows · heads · half), `log2(heads · half)` (`0x14`)
-/// and `log2(half)` (`0x18`).
-pub fn rotary() -> String {
-    let mut out = Source::new(
-        "gemma4_rotary_gfx1201_v1.s",
-        "Project-owned gfx1201 rotary of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): in place, one lane a pair (i, i + half) of a head, a' = a*c - b*s and b' = b*c + a*s in binary32 with every product and sum rounded once, the cosines and sines read from the host's angle table of the row (tenta_schedule::rotary); the CPU oracle's rotate_halves bit for bit, denormals kept.",
-    );
-    out.comment("s[4:5] rows, s[6:7] angles, s8 pairs, s9 log2(heads * half), s10 log2(half)");
-    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
-    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
-    out.line("s_wait_kmcnt 0x0");
-    out.line("s_lshl_b32 s12, ttmp9, 8");
-    out.line("v_add_nc_u32 v1, s12, v0");
-    out.line("v_cmp_gt_u32 vcc_lo, s8, v1");
-    out.line("s_and_saveexec_b32 s13, vcc_lo");
-    out.line("s_cbranch_execz .Lr_end");
-    out.comment("v2 row, v3 the pair's place in its row, v4 head, v5 pair");
-    out.line("v_lshrrev_b32 v2, s9, v1");
-    out.line("s_lshl_b32 s14, 1, s9");
-    out.line("s_sub_u32 s14, s14, 1");
-    out.line("v_and_b32 v3, s14, v1");
-    out.line("v_lshrrev_b32 v4, s10, v3");
-    out.line("s_lshl_b32 s15, 1, s10");
-    out.line("s_sub_u32 s16, s15, 1");
-    out.line("v_and_b32 v5, s16, v3");
-    out.comment("v6: element a = (row << (log2(heads*half) + 1)) + (head << (log2(half) + 1)) + pair, in bytes");
-    out.line("s_add_u32 s17, s9, 1");
-    out.line("s_add_u32 s18, s10, 1");
-    out.line("v_lshlrev_b32 v6, s17, v2");
-    out.line("v_lshlrev_b32 v7, s18, v4");
-    out.line("v_add3_u32 v6, v6, v7, v5");
-    out.line("v_lshlrev_b32 v6, 2, v6");
-    out.line("s_lshl_b32 s19, s15, 2");
-    out.line("v_add_nc_u32 v7, s19, v6");
-    out.comment(
-        "v8: the cosine = (row << (log2(half) + 1)) + pair, in bytes; the sine half a row further",
-    );
-    out.line("v_lshlrev_b32 v8, s18, v2");
-    out.line("v_add_nc_u32 v8, v8, v5");
-    out.line("v_lshlrev_b32 v8, 2, v8");
-    out.line("v_add_nc_u32 v9, s19, v8");
-    out.line("global_load_dword v10, v6, s[4:5]");
-    out.line("global_load_dword v11, v7, s[4:5]");
-    out.line("global_load_dword v12, v8, s[6:7]");
-    out.line("global_load_dword v13, v9, s[6:7]");
-    out.line("s_wait_loadcnt 0x0");
-    out.comment("a' = a*c - b*s; b' = b*c + a*s");
-    out.line("v_mul_f32 v14, v10, v12");
-    out.line("v_mul_f32 v15, v11, v13");
-    out.line("v_sub_f32 v14, v14, v15");
-    out.line("v_mul_f32 v16, v11, v12");
-    out.line("v_mul_f32 v17, v10, v13");
-    out.line("v_add_f32 v16, v16, v17");
-    out.line("global_store_dword v6, v14, s[4:5]");
-    out.line("global_store_dword v7, v16, s[4:5]");
-    out.label(".Lr_end");
-    out.line("s_endpgm");
-    out.finish()
-}
 
 /// **A `Q6_K` table's rows gathered by token** (`gemma4-gather`): one workgroup a row, one lane an element of each
 /// 256-value step, `((d · f32(sc)) · f32(q − 32)) · scale` in binary32 (the CPU's `dequantize_q6k` and the engine's scale
