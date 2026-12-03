@@ -15,8 +15,12 @@
 //! shifted scores rounded to `f16` as they enter `P V` (`f32` accumulation), the output divided by the sum at the end.
 //! **Invariances.** A row's bits are a function of its own query, its seat's keys and values up to its length, and
 //! the head, nothing else: the tiles it meets are the same absolute tiles whatever chunk it sits in or rows sit beside
-//! it; a tile or lane past the row's length contributes an exact zero (its score is `-inf`, its probability `0`, and
-//! a key or value outside the row's tile range is zero-filled, never read), and the matrix unit mixes no two rows.
+//! it; a tile or lane past the row's length contributes an exact zero while its sequence's values there are finite (its
+//! score is `-inf` by a select, its probability `0`), and the matrix unit mixes no two rows. A key or value at or past
+//! the length of the block's last row (at most the seat's: the engines refuse a chunk that is not one seat's consecutive
+//! positions, and the host promises a chunk begins no later than what its seat holds) is never read:
+//! its copy is zero-filled, a select, so what an earlier request left in a recycled block reaches no row. A non-finite
+//! value of the sequence between a row's length and the block's last row's reaches the row through its zero weight.
 //!
 //! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`, a seat's table row `table[seat_row *
 //! max_blocks ..]` (the row of the seat's first pass row); row `r` attends to positions `0 .. lens[r]`. Rows are grouped

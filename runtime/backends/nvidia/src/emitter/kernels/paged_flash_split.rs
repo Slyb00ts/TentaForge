@@ -336,7 +336,11 @@ pub(super) fn emit_effective_split(
 /// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows). Under
 /// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
 /// saturate an infinite score (`emit_half_to_f32`), but at heads of 512 (eight warps, two a 16 rows,
-/// [`paged_flash_split_threads`]) they widen exactly and take the rule as well.
+/// [`paged_flash_split_threads`]) they widen exactly and take the rule as well. A key or value at or past the length of
+/// the block's last row is never read: its copy is zero-filled (a select, never a product with a zero weight), and a
+/// chunk is one seat's consecutive positions, so that length is at most the seat's and an earlier request's NaN or
+/// infinity left in a recycled block reaches no row. A non-finite value of the sequence between a row's length and the
+/// block's last row's meets that row's zero weights and reaches it (the sequence holds it).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width [`paged_flash_split_supports`] refuses, or a builder error.
@@ -358,9 +362,11 @@ pub fn paged_flash_prompt_split_f16(
 /// that row's is the least), and a block whose split lies wholly below it returns at once. A visible score that is not
 /// finite makes the head's outputs NaN, as in the decode kernel. A tile wholly below a row's
 /// window leaves its state as it was, so a row's bits are those of [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]
-/// at its length, whatever rows share its block, while the values its tiles hold are finite: a tile's weights of zero
-/// still multiply the values of positions the row does not see (from the block's first row's window to its own, and
-/// past its length, as in the kernels without a window), so a non-finite value there reaches the row.
+/// at its length, whatever rows share its block, while its sequence's values its tiles hold are finite: a tile's weights
+/// of zero still multiply the values of the sequence's positions the row does not see (from the block's first row's
+/// window to its own, and from its length to the block's last row's, as in the kernels without a window), so a
+/// non-finite value of the sequence there reaches the row. A position at or past the block's last row's length is never
+/// read, as in [`paged_flash_prompt_split_f16`].
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
@@ -2977,6 +2983,10 @@ mod flash_order {
         InfiniteKey,
         /// Every value of the third seat's blocks NaN.
         ThirdSeatValues,
+        /// Every key and value of a seat's blocks at or past its last row's length, as an earlier request leaves them in
+        /// a block the pool hands on: half keys `+inf` and NaN by turns and half values NaN; in an E4M3 pool the values'
+        /// codes and scales NaN, the keys' scales `+inf` and every other position's codes NaN.
+        PastTheSeats,
     }
 
     /// The half's value.
@@ -2994,7 +3004,8 @@ mod flash_order {
     /// batches and every row alone, and the prompt pass as the engine cuts it. `window` `None` runs the kernels without a
     /// window; `Some(w)` the windowed kernels at `w`, the pool blocks wholly below each seat's first row's first visible
     /// position filled with NaN keys and values (a read of one would reach an output); `poison` adds its non-finite
-    /// halves.
+    /// halves. `e4m3` runs the E4M3 pool's kernels (no window) over a pool of random codes, poisoned only by
+    /// [`Poison::PastTheSeats`].
     #[allow(clippy::too_many_lines)]
     fn windowed(
         head_dim: u32,
@@ -3002,8 +3013,13 @@ mod flash_order {
         kv_heads: u32,
         window: Option<u32>,
         accumulate: Option<AttentionAccumulate>,
+        e4m3: bool,
         poison: Poison,
     ) -> Windowed {
+        assert!(
+            !e4m3 || (window.is_none() && matches!(poison, Poison::Clean | Poison::PastTheSeats)),
+            "an E4M3 pool is run without a window, clean or past the seats"
+        );
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let bp = CUDA_POOL_BLOCK_POSITIONS;
@@ -3041,6 +3057,12 @@ mod flash_order {
                 )),
                 load(paged_flash_combine_windowed_f32(t, head_dim)),
             )
+        } else if e4m3 {
+            (
+                load(paged_flash_decode_split_e4m3(t, head_dim, plan.accumulate)),
+                load(paged_flash_prompt_split_e4m3(t, head_dim, plan.accumulate)),
+                load(paged_flash_combine_f32(t, head_dim)),
+            )
         } else {
             (
                 load(paged_flash_decode_split_f16(t, head_dim, plan.accumulate)),
@@ -3053,6 +3075,8 @@ mod flash_order {
             b.write(bytes).expect("write");
             b
         };
+        // whether a seat's position lies at or past its last row's length
+        let past = |seat: usize, position: usize| position >= (firsts[seat] + per_seat) as usize;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(head_dim) << 8 ^ u64::from(kv_heads));
         let block_elems = (kv_heads * bp * head_dim) as usize;
         let pool_elems = seats as usize * max_blocks * block_elems;
@@ -3089,9 +3113,64 @@ mod flash_order {
                     + element] = 0x7c00;
             }
         }
+        if poison == Poison::PastTheSeats {
+            let (d, heads) = (head_dim as usize, kv_heads as usize);
+            for block in 0..seats as usize * max_blocks {
+                let (seat, from) = (block / max_blocks, block % max_blocks * bp as usize);
+                for slot in (0..bp as usize).filter(|&slot| past(seat, from + slot)) {
+                    for head in 0..heads {
+                        let at = ((block * heads + head) * bp as usize + slot) * d;
+                        for i in 0..d {
+                            keys[at + i] = if i % 2 == 0 { 0x7c00 } else { 0x7e00 };
+                            values[at + i] = 0x7e00;
+                        }
+                    }
+                }
+            }
+        }
         let bytes =
             |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
-        let (k_pool, v_pool) = (up(&bytes(&keys)), up(&bytes(&values)));
+        // an E4M3 pool row: `head_dim` codes (never the NaN code) then an `f32` scale, as the order fixture's; a row past
+        // its seat's length as `PastTheSeats` names it (the same draws either way, so the other rows are the clean pool's)
+        let e4m3_pool = |rng: &mut Rng, scale: f32, values: bool| -> Vec<u8> {
+            let (d, heads) = (head_dim as usize, kv_heads as usize);
+            let mut pool = Vec::with_capacity(pool_elems / d * (d + 4));
+            for block in 0..seats as usize * max_blocks {
+                let (seat, from) = (block / max_blocks, block % max_blocks * bp as usize);
+                for _ in 0..heads {
+                    for slot in 0..bp as usize {
+                        let left = poison == Poison::PastTheSeats && past(seat, from + slot);
+                        let nan_codes = left && (values || slot % 2 == 1);
+                        for _ in 0..d {
+                            let code = ((rng.unit() * 127.0) as i32 & 0xff) as u8;
+                            pool.push(if nan_codes {
+                                0x7f
+                            } else if code & 0x7f == 0x7f {
+                                0x3f
+                            } else {
+                                code
+                            });
+                        }
+                        let row_scale = scale * (1.0 + rng.unit().abs());
+                        let row_scale = match (left, values) {
+                            (false, _) => row_scale,
+                            (true, true) => f32::NAN,
+                            (true, false) => f32::INFINITY,
+                        };
+                        pool.extend_from_slice(&row_scale.to_le_bytes());
+                    }
+                }
+            }
+            pool
+        };
+        let (k_pool, v_pool) = if e4m3 {
+            (
+                up(&e4m3_pool(&mut rng, 0.004, false)),
+                up(&e4m3_pool(&mut rng, 0.002, true)),
+            )
+        } else {
+            (up(&bytes(&keys)), up(&bytes(&values)))
+        };
         // The windowed kernels read a position-major pool (`tenta_pool_runtime::KvRows`): a position's row of `pitch`
         // elements, the layer's key heads side by side from element `LAYER_OFFSET`, an infinity in every other element
         // (a read outside the layer's place makes its head NaN). The host passes the pool's base at the layer's offset.
@@ -3302,8 +3381,11 @@ mod flash_order {
                 .collect::<Vec<f32>>()
         };
         if window.is_none() && head_dim != PAGED_FLASH_WIDE_HEAD {
-            let whole =
-                load(crate::emitter::kernels::paged_flash::paged_flash_prompt_f16(t, head_dim));
+            let whole = load(if e4m3 {
+                crate::emitter::kernels::paged_flash::paged_flash_prompt_e4m3(t, head_dim)
+            } else {
+                crate::emitter::kernels::paged_flash::paged_flash_prompt_f16(t, head_dim)
+            });
             let fc = crate::emitter::kernels::paged_flash::paged_flash_launch_config(
                 m, per_seat, q_heads,
             )
@@ -3371,6 +3453,7 @@ mod flash_order {
             kv_heads,
             window,
             accumulate,
+            false,
             Poison::InfiniteKey,
         );
         assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
@@ -3498,7 +3581,15 @@ mod flash_order {
     #[ignore = "opens card 0"]
     fn a_window_past_every_row_answers_the_kernels_without_one() {
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
-            let plain = windowed(head_dim, q_heads, kv_heads, None, None, Poison::Clean);
+            let plain = windowed(
+                head_dim,
+                q_heads,
+                kv_heads,
+                None,
+                None,
+                false,
+                Poison::Clean,
+            );
             for window in [0, 1 << 20] {
                 let run = windowed(
                     head_dim,
@@ -3506,6 +3597,7 @@ mod flash_order {
                     kv_heads,
                     Some(window),
                     None,
+                    false,
                     Poison::Clean,
                 );
                 let what = format!("d{head_dim} kv{kv_heads} window {window}");
@@ -3525,13 +3617,22 @@ mod flash_order {
     fn a_tile_never_holds_another_sequences_values() {
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [None, Some(100), Some(512)] {
-                let clean = windowed(head_dim, q_heads, kv_heads, window, None, Poison::Clean);
+                let clean = windowed(
+                    head_dim,
+                    q_heads,
+                    kv_heads,
+                    window,
+                    None,
+                    false,
+                    Poison::Clean,
+                );
                 let run = windowed(
                     head_dim,
                     q_heads,
                     kv_heads,
                     window,
                     None,
+                    false,
                     Poison::ThirdSeatValues,
                 );
                 let what = format!("d{head_dim} kv{kv_heads} window {window:?}");
@@ -3578,6 +3679,103 @@ mod flash_order {
         }
     }
 
+    /// **A recycled block's keys and values past a seat's last token change none of its bits** (ignored: a card): the
+    /// fixture's seats end at positions 128, 428 and 2,128, and every position of a seat's blocks at or past its length
+    /// holds an earlier request's leftovers ([`Poison::PastTheSeats`]: `+inf` and NaN keys, NaN values), in the block
+    /// of its last token (428 to 431) and the blocks after it. Every row answers the clean pool's bits, decode in a batch
+    /// and alone, the engine's prompt pass (tiles and decode rows) and the one-kernel prompt attention: every head width
+    /// the family builds (64 to 256, and 512 without a window), without a window and at windows 100 and 512, over a half
+    /// pool and an E4M3 pool (no window), under half and single-precision accumulators. The builds whose bits moved are
+    /// named together.
+    ///
+    /// **Mutation caught.** A copy bounded by the end of the tile (or of the pool block) rather than by the block's last
+    /// row's length reads 428 to 447, and a zero weight times a NaN value makes the rows of the seat's last tile NaN.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_recycled_blocks_keys_and_values_past_a_seats_last_token_change_none_of_its_bits() {
+        let differing = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count()
+        };
+        let mut failed = Vec::new();
+        for head_dim in [
+            64,
+            80,
+            96,
+            112,
+            128,
+            144,
+            160,
+            192,
+            224,
+            256,
+            PAGED_FLASH_WIDE_HEAD,
+        ] {
+            let wide = head_dim == PAGED_FLASH_WIDE_HEAD;
+            let (q_heads, kv_heads) = if wide { (8, 1) } else { (16, 2) };
+            for (window, e4m3) in [
+                (None, false),
+                (Some(100), false),
+                (Some(512), false),
+                (None, true),
+            ] {
+                if wide && (window.is_some() || e4m3) {
+                    continue;
+                }
+                for accumulate in [AttentionAccumulate::F16, AttentionAccumulate::F32] {
+                    let what = format!("d{head_dim} window {window:?} e4m3 {e4m3} {accumulate:?}");
+                    let pass = |poison| {
+                        windowed(
+                            head_dim,
+                            q_heads,
+                            kv_heads,
+                            window,
+                            Some(accumulate),
+                            e4m3,
+                            poison,
+                        )
+                    };
+                    let (clean, run) = (pass(Poison::Clean), pass(Poison::PastTheSeats));
+                    assert!(run.tiled > 0, "{what}: no row ran through the prompt tiles");
+                    assert!(
+                        clean
+                            .batch
+                            .iter()
+                            .chain(&clean.solo)
+                            .chain(&clean.tile)
+                            .chain(&clean.whole)
+                            .all(|v| v.is_finite()),
+                        "{what}: the clean pool answers a value that is not finite"
+                    );
+                    let moved = [
+                        differing(&run.batch, &clean.batch),
+                        differing(&run.solo, &clean.solo),
+                        differing(&run.tile, &clean.tile),
+                        differing(&run.whole, &clean.whole),
+                    ];
+                    eprintln!(
+                        "RECYCLED {what}: values differing from the clean pool: decode {} alone {} prompt pass {} one-kernel prompt {} (of {} each; {} rows tiled)",
+                        moved[0],
+                        moved[1],
+                        moved[2],
+                        moved[3],
+                        run.batch.len(),
+                        run.tiled
+                    );
+                    if moved.iter().any(|&n| n != 0) {
+                        failed.push(what);
+                    }
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "builds whose bits a recycled block moved: {failed:?}"
+        );
+    }
+
     /// **Under single-precision accumulators an infinite key makes every head that sees it NaN, without a window too**
     /// (ignored: a card): an infinity in element 3 of key head 0 at the third seat's position 2,010, under queries of
     /// both signs (a `+inf` score and a `-inf` one); every head that does not see it keeps the clean pool's bits, and a
@@ -3594,9 +3792,18 @@ mod flash_order {
                 kv_heads,
                 None,
                 accumulate,
+                false,
                 Poison::InfiniteKey,
             );
-            let clean = windowed(head_dim, q_heads, kv_heads, None, accumulate, Poison::Clean);
+            let clean = windowed(
+                head_dim,
+                q_heads,
+                kv_heads,
+                None,
+                accumulate,
+                false,
+                Poison::Clean,
+            );
             assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
             same_bits(&run.batch, &run.solo, &format!("{what}: alone"));
             same_bits(&run.tile, &run.batch, &format!("{what}: prompt"));

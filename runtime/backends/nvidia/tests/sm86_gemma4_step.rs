@@ -207,16 +207,29 @@ fn argmax(row: &[f32]) -> usize {
     best
 }
 
+/// The indices of the two largest values.
+fn top_two(row: &[f32]) -> (usize, usize) {
+    let best = argmax(row);
+    let mut second = if best == 0 { 1 } else { 0 };
+    for (index, &value) in row.iter().enumerate() {
+        if index != best && !value.is_nan() && (row[second].is_nan() || value > row[second]) {
+            second = index;
+        }
+    }
+    (best, second)
+}
+
 /// The gap between the two largest values.
 fn top_gap(row: &[f32]) -> f32 {
-    let best = argmax(row);
-    let second = row
-        .iter()
-        .enumerate()
-        .filter(|(index, value)| *index != best && !value.is_nan())
-        .map(|(_, value)| *value)
-        .fold(f32::NEG_INFINITY, f32::max);
-    row[best] - second
+    let (best, second) = top_two(row);
+    row[best] - row[second]
+}
+
+/// **How far the oracle's own top-two gap moves**: the gap between the oracle's two largest logits of `held`, against
+/// the gap between the same two tokens in `moved`.
+fn gap_change(moved: &[f32], held: &[f32]) -> f32 {
+    let (best, second) = top_two(held);
+    ((moved[best] - moved[second]) - (held[best] - held[second])).abs()
 }
 
 /// **A row's difference from another**: its largest absolute difference over the largest magnitude of `want`, and that
@@ -275,13 +288,20 @@ fn run(
 /// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the half accumulators (sm_86's
 /// default) and the single ones. The oracle's own drift is measured on every row of every prompt
 /// (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
-/// largest magnitude; absolute, that largest difference in logits) and printed beside the prompt. By the coordinator's
+/// largest magnitude; and the change of its top-two gap, the same two tokens' gap in the flipped run) and printed
+/// beside the prompt. By the coordinator's
 /// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within
-/// [`DRIFT_FACTOR`] times the oracle's relative drift on that row, and the greedy token of every row whose oracle's two
-/// largest logits are farther apart than its absolute drift on that row is the oracle's; a near-tie inside the drift is
-/// reported, not failed. The engine and the oracle step the same tokens, so a row past a near-tie is compared as well.
+/// [`DRIFT_FACTOR`] times the oracle's relative drift on that row; a row is a near-tie, reported and not failed, only
+/// where the oracle's top-two gap is less than [`DRIFT_FACTOR`] times the oracle's own change of that gap (the same two
+/// tokens' gap in the flipped run), and every other row's greedy token is the oracle's (the coordinator's rulings of
+/// 2026-12-03, the tighter reading). Under single accumulators that greedy rule binds; under sm_86's half
+/// accumulators, the owner's documented lossy exception (`--attention-accumulate f32` opts out), a differing pick past
+/// a near-tie is reported with the oracle's gap, its own change and the card's gap, never failed, and the relative
+/// bound binds under both. The engine and the oracle step the same tokens, so a row past a near-tie is compared as well.
 /// Each case's worst row (the largest ratio to its bound), the oracle's drift there, the ratio, the least gap of a row
-/// held to the oracle's pick and every near-tie with its gap, drift and agreement are printed.
+/// held to the oracle's pick, every pick reported under the half exception (with the card's gap between the oracle's two
+/// tokens) and every near-tie with its gap, the gap's own change and agreement are printed. A row whose oracle top two
+/// are equal and do not move under the flipped bit is held strictly.
 #[test]
 #[ignore = "a card and the E2B file"]
 fn logits_answer_the_cpu_oracle_within_the_bound() {
@@ -295,7 +315,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
         TEXT_PROMPT.to_vec(),
     ];
     let mut fed_tokens = Vec::new();
-    // each prompt's oracle rows, and its own drift a row: (relative, absolute)
+    // each prompt's oracle rows, and its own drift a row: (relative, the change of its top-two gap)
     let mut oracle_rows = Vec::new();
     let mut drifts: Vec<Vec<(f32, f32)>> = Vec::new();
     for (accumulate, name) in [
@@ -305,7 +325,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
         let mut engine = image.engine(&card, accumulate);
         let mut worst = 0.0_f32;
         println!(
-            "{name}: | prompt | decode tokens | worst row | card against oracle | oracle's drift there | ratio | greedy tokens differing outside the drift | near-ties inside the drift (row: gap, drift, agree) |"
+            "{name}: | prompt | decode tokens | worst row | card against oracle | oracle's drift there | ratio | greedy tokens differing outside the drift | near-ties inside the drift (row: gap, the gap's own change, agree) |"
         );
         for (index, prompt) in prompts.iter().enumerate() {
             // the single run steps the tokens the half run picked, so both answer the oracle's same rows
@@ -333,7 +353,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                 let drift: Vec<(f32, f32)> = flipped
                     .iter()
                     .zip(&oracle)
-                    .map(|(moved, held)| difference(moved, held))
+                    .map(|(moved, held)| (difference(moved, held).0, gap_change(moved, held)))
                     .collect();
                 assert!(
                     drift.iter().any(|(relative, _)| *relative > 0.0),
@@ -360,9 +380,13 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
             }
             let (oracle, drift) = (&oracle_rows[index], &drifts[index]);
             // (row, card's relative difference, the oracle's relative drift there, their ratio)
-            let (mut case_worst, mut least_gap, mut ties) =
-                ((0, 0.0_f32, 0.0_f32, 0.0_f32), f32::INFINITY, Vec::new());
-            for (step, ((got, want), &(drift, drift_absolute))) in
+            let (mut case_worst, mut least_gap, mut ties, mut differing) = (
+                (0, 0.0_f32, 0.0_f32, 0.0_f32),
+                f32::INFINITY,
+                Vec::new(),
+                Vec::<String>::new(),
+            );
+            for (step, ((got, want), &(drift, gap_drift))) in
                 rows.iter().zip(oracle).zip(drift).enumerate()
             {
                 assert!(
@@ -381,9 +405,9 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                      magnitude, past {DRIFT_FACTOR} times the oracle's own drift there, {drift:.3e}"
                 );
                 let gap = top_gap(want);
-                if gap <= drift_absolute {
+                if gap < DRIFT_FACTOR * gap_drift {
                     ties.push(format!(
-                        "{step}: {gap:.3}, {drift_absolute:.3}, {}",
+                        "{step}: {gap:.3}, {gap_drift:.3}, {}",
                         if argmax(got) == argmax(want) {
                             "yes"
                         } else {
@@ -391,17 +415,28 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                         }
                     ));
                 } else {
-                    least_gap = least_gap.min(gap);
-                    assert_eq!(
-                        argmax(got),
-                        argmax(want),
-                        "{name}: prompt {index} row {step}: the greedy token differs from the oracle's (gap {gap}, \
-                         the oracle's drift {drift_absolute})"
-                    );
+                    let (oracle_best, oracle_second) = top_two(want);
+                    if accumulate.is_none() && argmax(got) != oracle_best {
+                        // sm_86's half accumulators are the owner's documented lossy exception: reported, not failed
+                        differing.push(format!(
+                            "{step}: oracle {oracle_best} by {gap:.3}, the gap's own change {gap_drift:.3}, the card {} \
+                             (its gap {:.3})",
+                            argmax(got),
+                            got[oracle_best] - got[oracle_second]
+                        ));
+                    } else {
+                        least_gap = least_gap.min(gap);
+                        assert_eq!(
+                            argmax(got),
+                            oracle_best,
+                            "{name}: prompt {index} row {step}: the greedy token differs from the oracle's (gap {gap}, \
+                             the oracle's own change of that gap {gap_drift})"
+                        );
+                    }
                 }
             }
             println!(
-                "{name}: | {}{} | {decodes} | {} | {:.3e} | {:.3e} | {:.3} | 0 (least gap {least_gap:.3}) | {} |",
+                "{name}: | {}{} | {decodes} | {} | {:.3e} | {:.3e} | {:.3} | {} (least gap {least_gap:.3}) | {} |",
                 prompt.len(),
                 if index == prompts.len() - 1 {
                     " (text)"
@@ -412,6 +447,15 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                 case_worst.1,
                 case_worst.2,
                 case_worst.3,
+                if differing.is_empty() {
+                    "0".to_owned()
+                } else {
+                    format!(
+                        "{} reported under the half exception ({})",
+                        differing.len(),
+                        differing.join("; ")
+                    )
+                },
                 if ties.is_empty() {
                     "none".to_owned()
                 } else {

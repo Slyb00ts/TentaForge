@@ -17,9 +17,10 @@
 //! head width, scale and log2(e) multiplied in, online softmax in the base-2 domain over key tiles of 32 (64 below
 //! heads of 256) absolute positions, `ex2.approx` probabilities rounded to `f16` for `P V` with `f32` accumulation,
 //! a split's `[max, sum, output]` record). A row's bits are a function of its own query, its sequence's keys and
-//! values up to its length and the head, nothing else: the splits and tiles are absolute, and the matrix unit mixes
-//! no two rows. A row too long for `splits` splits of `split` positions doubles the split until it fits, so a row's
-//! split is a function of its own length, never of the window the launch was sized for.
+//! values up to its length and the head, nothing else: the splits and tiles are absolute, a key or value at or past
+//! the row's length is never read (its copy is zero-filled, a select, never a product with a zero weight), and the
+//! matrix unit mixes no two rows. A row too long for `splits` splits of `split` positions doubles the split until it
+//! fits, so a row's split is a function of its own length, never of the window the launch was sized for.
 //! The same bits as the key-split kernel's row of one run at the same (effective) split.
 //!
 //! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`; the table row of row `r` is
