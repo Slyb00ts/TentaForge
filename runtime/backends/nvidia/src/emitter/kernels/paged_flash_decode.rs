@@ -272,7 +272,11 @@ pub fn paged_flash_decode_split_e4m3(
 /// and the pitch and the offset multiples of 8 elements, and bounds the pool's blocks by `pitch`, not by the layer's
 /// width. The tiles and splits stay absolute: a position below the row's first visible one
 /// scores `-inf` and is never read (its copy is zero-filled), and a split wholly below it returns at once, its record
-/// unwritten ([`super::paged_flash_split::paged_flash_combine_windowed_f32`] starts past it). A visible score that is not
+/// unwritten ([`super::paged_flash_split::paged_flash_combine_windowed_f32`] starts past it). **The walk covers the
+/// window**: a block walks its split's key tiles from the one holding the row's first visible position (rounded down to
+/// the key tile) to the row's length, so a row far past the window walks its window's positions alone; the launch keeps
+/// the fixed grid from split 0 (a recorded decode graph replays it at any length, and its records are every split's,
+/// combined with `first_split` 0), the blocks below the window returning before any load of a key. A visible score that is not
 /// finite makes the head's outputs NaN, as the CPU oracle's Gemma 4 attention does: a visible `-inf` is NaN before the
 /// mask, and the scores and outputs of half accumulators are widened exactly, never saturated (so a half score past the
 /// half range is NaN as well). A window that reaches the row's start answers the bits of the kernel without one while

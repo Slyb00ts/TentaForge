@@ -61,8 +61,10 @@ pub(crate) struct PassAttention<'a> {
 /// **A layer's place in a position-major pool and the window its rows see** (`tenta_pool_runtime::KvRows`, Gemma 4's
 /// sliding layers): the attention reads the pools from their bases at `offset` elements, `pitch` elements a position,
 /// through the windowed builds (`paged_flash_decode_split_windowed_f16`, `paged_flash_prompt_split_windowed_f16` and
-/// `paged_flash_combine_windowed_f32`), and a row of `len` positions sees `max(0, len - window) .. len`. No streamed
-/// pass reads one.
+/// `paged_flash_combine_windowed_f32`), and a row of `len` positions sees `max(0, len - window) .. len`. A prompt pass's
+/// tile run is launched from the split holding its rows' least first visible position and keeps the records of its
+/// splits from there (`PromptAttentionRun::Tiles::first_split`), so a chunk far past the window launches its window's
+/// splits alone; the one-row kernel keeps its fixed grid from split 0. No streamed pass reads one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowedPlace {
     pub(crate) offset: u32,
@@ -100,15 +102,18 @@ impl PassAttention<'_> {
         Ok(Some([view(k_pool)?, view(v_pool)?]))
     }
 
-    /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`), or after a combine's
-    /// (`window`); none without a place.
-    fn place_tail(&self, attention: bool) -> Vec<Arg<'static>> {
+    /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`); none without a place.
+    fn attention_tail(&self) -> Vec<Arg<'static>> {
         self.place.map_or_else(Vec::new, |place| {
-            if attention {
-                vec![Arg::U32(place.window), Arg::U32(place.pitch)]
-            } else {
-                vec![Arg::U32(place.window)]
-            }
+            vec![Arg::U32(place.window), Arg::U32(place.pitch)]
+        })
+    }
+
+    /// The arguments a windowed place adds after a combine's own: `window` and `first_split`, the first split its
+    /// records hold (0 for the one-row kernel's, a tile run's own for the tiles'); none without a place.
+    fn combine_tail(&self, first_split: u32) -> Vec<Arg<'static>> {
+        self.place.map_or_else(Vec::new, |place| {
+            vec![Arg::U32(place.window), Arg::U32(first_split)]
         })
     }
 }
@@ -236,7 +241,7 @@ impl PassAttention<'_> {
                     Arg::U64(tier_v),
                     Arg::U32(tier_from),
                 ];
-                args.extend(self.place_tail(true));
+                args.extend(self.attention_tail());
                 fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?;
                 Ok(())
             };
@@ -410,7 +415,7 @@ impl PassAttention<'_> {
                     Arg::U32(0),
                     Arg::U32(q_heads),
                 ];
-                args.extend(self.place_tail(false));
+                args.extend(self.combine_tail(0));
                 fd.combine
                     .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
             }
@@ -476,6 +481,7 @@ impl PassAttention<'_> {
             pass_firsts,
             kv_heads,
             head_dim,
+            self.place.map_or(0, |place| place.window),
             flash_work.len() / 4,
         ) {
             match run {
@@ -492,6 +498,7 @@ impl PassAttention<'_> {
                     rows,
                     splits,
                     split,
+                    first_split,
                 } => {
                     // the run's rows and tiles within `[lo, hi)` (a round holds whole seats, so whole tiles)
                     let (from, to) = (first_row.max(lo), (first_row + rows).min(hi));
@@ -659,9 +666,12 @@ impl PassAttention<'_> {
                         }
                         continue;
                     }
+                    // a windowed run launches and keeps its splits from `first_split` (0 without a window, and so on
+                    // every streamed step)
+                    let held = splits - first_split;
                     let group = paged_flash_split::prompt_head_group(
                         rows,
-                        splits,
+                        held,
                         q_heads,
                         head_dim,
                         flash_work.len() / 4,
@@ -736,7 +746,7 @@ impl PassAttention<'_> {
                                 Arg::U32(heads),
                                 Arg::U32(first_split),
                             ];
-                            args.extend(self.place_tail(true));
+                            args.extend(self.attention_tail());
                             tiles.launch(
                                 grid,
                                 fc.block,
@@ -748,8 +758,14 @@ impl PassAttention<'_> {
                         };
                         for &(tile_first, tiles_count, zr, tail) in &tile_runs {
                             let part = (tile_first, tiles_count);
-                            if zr > 0 {
-                                span(pools(), (&table_d, max_blocks), part, 0, zr)?;
+                            if zr > first_split {
+                                span(
+                                    pools(),
+                                    (&table_d, max_blocks),
+                                    part,
+                                    first_split,
+                                    zr - first_split,
+                                )?;
                             }
                             if let Some(ring) = ring.filter(|_| tail > zr) {
                                 span(
@@ -769,7 +785,7 @@ impl PassAttention<'_> {
                         let (first, count_rows) = (from as usize, (to - from) as usize);
                         let records = rows_of(
                             &flash_work,
-                            (heads * splits * paged_flash_split::split_record_floats(head_dim))
+                            (heads * held * paged_flash_split::split_record_floats(head_dim))
                                 as usize,
                             (from - first_row) as usize,
                             count_rows,
@@ -819,7 +835,7 @@ impl PassAttention<'_> {
                                 Arg::U32(head_first),
                                 Arg::U32(heads),
                             ];
-                            args.extend(self.place_tail(false));
+                            args.extend(self.combine_tail(first_split));
                             fd.combine
                                 .launch(cc.grid, cc.block, 0, &args, Some(stream))?;
                         }

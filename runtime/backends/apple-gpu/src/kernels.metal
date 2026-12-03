@@ -219,6 +219,34 @@ kernel void encoder_elementwise_f32(device const float *left [[buffer(0)]],
     }
 }
 
+// gemma4_gelu_gate_f32: `out[i] = gelu(gate[i]) * other[j]` over `count` values, `j = i` or, where `width` is not
+// zero, element `i % width` of row `i / width` of an operand whose rows are `stride` apart (one layer's rows of Gemma
+// 4's per-layer input inside its rows of every layer).
+struct Gemma4GeluParams {
+    uint count;
+    uint width;
+    uint stride;
+};
+
+kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
+                                 device const float *other [[buffer(1)]],
+                                 device float *output [[buffer(2)]],
+                                 constant Gemma4GeluParams &params [[buffer(3)]],
+                                 uint index [[thread_position_in_grid]]) {
+    if (index >= params.count) {
+        return;
+    }
+    const ulong at = params.width == 0
+        ? ulong(index)
+        : ulong(index / params.width) * params.stride + index % params.width;
+    // Gemma 4's GELU-tanh as `x / (1 + e^(-2u))`, the same function as `0.5 x (1 + tanh u)`: no `1 + tanh` cancels
+    // for a negative `x`, so every value is within a few roundings of its own magnitude (`gemma4_oracle::gelu_tanh`
+    // computes it in `f64`), where the encoder's form loses up to 2^-18 of a large one.
+    const float x = gate[index];
+    const float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    output[index] = x / (1.0f + exp(-2.0f * u)) * other[at];
+}
+
 struct EncoderMeanParams {
     uint rows;
     uint columns;
@@ -871,6 +899,32 @@ kernel void rotary_f32(device float *values [[buffer(0)]],
     float high = base[high_index];
     base[low_index] = low * cosine - high * sine;
     base[high_index] = low * sine + high * cosine;
+}
+
+// gemma4_rotary_f32: every head of every row turned by the host's angle table (`tenta_schedule::rotary`, two words a
+// pair: cosine, sine), pair `p` the elements `p` and `p + pairs`, each product rounded before the sum as the CPU
+// oracle's `rotate_halves` rounds it: no contraction into a fused multiply-add (`rotary_f32` keeps the dense models'
+// own bits). A subnormal operand or result may be flushed to zero (the device's class, exact-or-flush).
+kernel void gemma4_rotary_f32(device float *values [[buffer(0)]],
+                              device const float *table [[buffer(1)]],
+                              constant RotaryParams &params [[buffer(2)]],
+                              uint index [[thread_position_in_grid]]) {
+#pragma METAL fp contract(off)
+    uint per_row = params.heads * params.pairs;
+    if (index >= params.rows * per_row) {
+        return;
+    }
+    uint row = index / per_row;
+    uint head = (index % per_row) / params.pairs;
+    uint pair = index % params.pairs;
+    ulong entry = (ulong(row) * params.pairs + pair) * 2;
+    float cosine = table[entry];
+    float sine = table[entry + 1];
+    device float *base = values + (ulong(row) * params.heads + head) * params.head_width;
+    float low = base[pair];
+    float high = base[pair + params.pairs];
+    base[pair] = low * cosine - high * sine;
+    base[pair + params.pairs] = high * cosine + low * sine;
 }
 
 // ---------------------------------------------------------------------------------------------

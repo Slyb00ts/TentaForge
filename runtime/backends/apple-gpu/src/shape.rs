@@ -459,6 +459,32 @@ impl RotaryShape {
         Ok(table)
     }
 
+    /// **The `(cos, sin)` table of the host's angles** (`tenta_schedule::rotary`, the one definition every engine
+    /// reads, Gemma 4's slice 5): `frequencies` one a pair, each row's angles at its position by `rotary_angles`, laid
+    /// out as [`Self::table`] lays its own.
+    pub fn table_of(self, frequencies: &[f64], positions: &[u32]) -> Result<Vec<f32>, MetalError> {
+        let refuse = invalid("rotary_f32");
+        if positions.len() != self.rows as usize || frequencies.len() != self.pairs() as usize {
+            return Err(refuse(format!(
+                "{} positions and {} frequencies for {} rows of {} pairs",
+                positions.len(),
+                frequencies.len(),
+                self.rows,
+                self.pairs()
+            )));
+        }
+        let mut angles = vec![0.0_f32; 2 * frequencies.len()];
+        let mut table = Vec::with_capacity(self.table_bytes() / ELEMENT_BYTES);
+        for position in positions {
+            tenta_schedule::rotary::rotary_angles(frequencies, *position as usize, &mut angles);
+            let (cosines, sines) = angles.split_at(frequencies.len());
+            for (cos, sin) in cosines.iter().zip(sines) {
+                table.extend([*cos, *sin]);
+            }
+        }
+        Ok(table)
+    }
+
     /// The `(cos, sin)` table for three position ids a row (`[t, row, col]`, the IMROPE layout of
     /// the Qwen 3.8 language model): pair `p` turns by the id of the stream
     /// [`tenta_schedule::imrope::imrope_stream`] names for it, at the frequency `p` has in

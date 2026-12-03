@@ -125,6 +125,10 @@ pub(crate) enum PromptAttentionRun {
         splits: u32,
         /// The positions a split covers in every row of the run: the decode attention's effective split.
         split: u32,
+        /// The split holding the least first visible position of the run's rows under a sliding window (0 without
+        /// one): the splits below it hold no position a row of the run sees, so the windowed kernels are launched from
+        /// it and keep the records of the splits `first_split..splits` alone.
+        first_split: u32,
     },
     /// The one-row decode attention over rows `first_row..first_row + rows`: tiles whose longest row is cut by the
     /// decode attention into splits larger than the base split.
@@ -202,10 +206,40 @@ pub(crate) fn prompt_head_group(
         .clamp(1, q_heads)
 }
 
+/// The first position a row of `len` positions sees through a sliding window of `window` positions (every position
+/// at `window` 0): `max(0, len - window)`, the windowed kernels' rule.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const fn window_low(len: u32, window: u32) -> u32 {
+    if window != 0 && len > window {
+        len - window
+    } else {
+        0
+    }
+}
+
+/// A tile run [`prompt_runs`] is still growing.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[derive(Clone, Copy)]
+struct OpenRun {
+    /// The run's split, or 0 for a run of decode rows.
+    split: u32,
+    first_tile: u32,
+    tiles: u32,
+    first_row: u32,
+    rows: u32,
+    /// The longest key range of the run's rows.
+    longest: u32,
+    /// The split holding the least first visible position of the run's rows.
+    first_split: u32,
+}
+
 /// The launches of a prompt pass of seats whose chunks start at positions `firsts` (`per_seat` rows each), so that every
 /// row gets the bits of the one-row decode attention of its own length over `kv_heads` key heads: a tile whose longest row keeps the
 /// effective split ([`paged_flash_decode_effective_split`]) runs the tile kernel, in groups of tiles whose records of one head fit
 /// `workspace_floats` (and the in-flight budget); a tile across a doubling of the split runs the decode attention row by row.
+/// Under a sliding window of `window` positions (0: none) a tile run starts at the split holding the least first visible
+/// position of its rows (`first_split`) and its records are those of its splits from there, so a row far past the window
+/// launches and keeps the splits of its window alone, whatever its length.
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn prompt_runs(
@@ -214,33 +248,36 @@ pub(crate) fn prompt_runs(
     firsts: &[u32],
     kv_heads: u32,
     head_dim: u32,
+    window: u32,
     workspace_floats: usize,
 ) -> Vec<PromptAttentionRun> {
     let tps = per_seat.div_ceil(PAGED_FLASH_ROWS);
     let mut runs: Vec<PromptAttentionRun> = Vec::new();
-    // (the run's split, or 0 for a run of decode rows, first tile, tiles, first row, rows, longest key range)
-    let mut open: Option<(u32, u32, u32, u32, u32, u32)> = None;
-    let close = |runs: &mut Vec<PromptAttentionRun>, run: (u32, u32, u32, u32, u32, u32)| {
-        let (split, first_tile, tiles, first_row, rows, longest) = run;
-        runs.push(if split != 0 {
+    let mut open: Option<OpenRun> = None;
+    let close = |runs: &mut Vec<PromptAttentionRun>, run: OpenRun| {
+        runs.push(if run.split != 0 {
             PromptAttentionRun::Tiles {
-                first_tile,
-                tiles,
-                first_row,
-                rows,
-                splits: longest.div_ceil(split),
-                split,
+                first_tile: run.first_tile,
+                tiles: run.tiles,
+                first_row: run.first_row,
+                rows: run.rows,
+                splits: run.longest.div_ceil(run.split),
+                split: run.split,
+                first_split: run.first_split,
             }
         } else {
-            PromptAttentionRun::Rows { first_row, rows }
+            PromptAttentionRun::Rows {
+                first_row: run.first_row,
+                rows: run.rows,
+            }
         });
     };
-    let fits = |tiles: u32, split: u32, longest: u32| {
+    let fits = |tiles: u32, split: u32, longest: u32, first_split: u32| {
         split_workspace_floats(
             (tiles * PAGED_FLASH_ROWS) as usize,
             1,
             head_dim,
-            longest.div_ceil(split),
+            longest.div_ceil(split) - first_split,
         ) <= prompt_launch_floats(workspace_floats)
     };
     for (seat, &first) in firsts.iter().enumerate() {
@@ -258,19 +295,41 @@ pub(crate) fn prompt_runs(
             } else {
                 0
             };
+            // the tile's shortest row sees the least first position of its rows
+            let first_split = window_low(shortest, window).checked_div(split).unwrap_or(0);
             let tile = seat * tps + t;
             open = match open {
-                Some((kind, ft, tiles, fr, rows, long))
-                    if kind == split
-                        && (split == 0 || fits(tiles + 1, split, long.max(longest))) =>
+                Some(run)
+                    if run.split == split
+                        && (split == 0
+                            || fits(
+                                run.tiles + 1,
+                                split,
+                                run.longest.max(longest),
+                                run.first_split.min(first_split),
+                            )) =>
                 {
-                    Some((kind, ft, tiles + 1, fr, rows + valid, long.max(longest)))
+                    Some(OpenRun {
+                        tiles: run.tiles + 1,
+                        rows: run.rows + valid,
+                        longest: run.longest.max(longest),
+                        first_split: run.first_split.min(first_split),
+                        ..run
+                    })
                 }
                 other => {
                     if let Some(run) = other {
                         close(&mut runs, run);
                     }
-                    Some((split, tile, 1, row, valid, longest))
+                    Some(OpenRun {
+                        split,
+                        first_tile: tile,
+                        tiles: 1,
+                        first_row: row,
+                        rows: valid,
+                        longest,
+                        first_split,
+                    })
                 }
             };
         }
@@ -359,7 +418,15 @@ pub fn paged_flash_prompt_split_f16(
 /// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and bound it shares).
 /// The tiles and splits stay absolute: a position below a row's first visible one scores `-inf`, a position
 /// below the block's first row's is never read (its copy is zero-filled; a seat's rows hold consecutive positions, so
-/// that row's is the least), and a block whose split lies wholly below it returns at once. A visible score that is not
+/// that row's is the least), and a block whose split lies wholly below it returns at once. **The walk covers the
+/// window**: a block walks its split's key tiles from the one holding its first row's first visible position (that
+/// position rounded down to the key tile, 32 positions at heads of 256) to its last row's length, and the host
+/// launches a run's splits from `first_split`, the split holding the least first visible position of the run's rows
+/// ([`PromptAttentionRun::Tiles`]), so a row far past the window launches, walks and keeps the splits of its window
+/// alone. Its records are the launch's splits only: a (row, head) holds `splits - first_split` of them, split `z` in
+/// slot `z - first_split` ([`paged_flash_combine_windowed_f32`] reads them so). A split below `first_split` holds no
+/// position a row of the launch sees, so its block would have returned at once and its record is never read: the
+/// launch's grid, not a row's bits, is what the bound changes. A visible score that is not
 /// finite makes the head's outputs NaN, as in the decode kernel. A tile wholly below a row's
 /// window leaves its state as it was, so a row's bits are those of [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]
 /// at its length, whatever rows share its block, while its sequence's values its tiles hold are finite: a tile's weights
@@ -1235,12 +1302,22 @@ fn paged_flash_split(
                 "setp.eq.and.u32 {first_lane}, {h}, 0, {first_lane};"
             ));
         }
+        // under a window a (row, head) holds the records of the splits `first_split..splits` alone: `splits -
+        // first_split` of them, split `z` in slot `z - first_split`
+        let (held, slot) = if windowed {
+            let (held, slot) = (r(&mut k), r(&mut k));
+            k.line(format!("sub.u32 {held}, {splits}, {first_split};"));
+            k.line(format!("sub.u32 {slot}, {z}, {first_split};"));
+            (held, slot)
+        } else {
+            (splits, z)
+        };
         k.line(format!("mad.lo.u32 {tmp2}, {t}, 8, 16;"));
         for (gr, a, oa) in [(gr0, a0, o0), (gr1, a1, o1)] {
             k.line(format!("add.u32 {tmp}, {gr}, {row_base};"));
             k.line(format!("mad.lo.u32 {tmp}, {tmp}, {heads}, {head};"));
             k.line(format!("sub.u32 {tmp}, {tmp}, {head_first};"));
-            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {splits}, {z};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {held}, {slot};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
             k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {partial};"));
             k.line(format!("mad.wide.u32 {oa}, {tmp2}, 1, {a};"));
@@ -1281,9 +1358,11 @@ pub fn paged_flash_combine_f32(target: Target, head_dim: u32) -> Result<PtxKerne
 
 /// Builds `paged_flash_combine_f32_d{head_dim}_win`: [`paged_flash_combine_f32`] of the records a windowed split kernel
 /// writes ([`paged_flash_prompt_split_windowed_f16`],
-/// [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]). Its parameters are that kernel's and a last
-/// `window` (`u32`): a row folds its records from the split holding its first visible position (`max(0, len - window)`,
-/// 0 at `window` 0), in ascending order.
+/// [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]). Its parameters are that kernel's, then
+/// `window` and `first_split` (`u32`): a (row, head) holds the records of the splits `first_split..splits`, split `z`
+/// in slot `z - first_split` (the prompt tiles' records from their run's first split, the one-row kernel's from split
+/// 0), and a row folds them from the split holding its first visible position (`max(0, len - window)`, 0 at `window`
+/// 0), never below `first_split`, in ascending order.
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the flash attention does not serve, or a builder error.
@@ -1390,6 +1469,7 @@ fn combine_kernel(
     }
     if windowed {
         k.param("window", ArgKind::U32)?;
+        k.param("first_split", ArgKind::U32)?;
     }
     let (partial, lens) = (k.ld_param("partial")?, k.ld_param("lens")?);
     let out = if quantised {
@@ -1451,9 +1531,11 @@ fn combine_kernel(
     k.line(format!("sub.u32 {n}, {n}, 1;"));
     k.line(format!("div.u32 {n}, {n}, {split};"));
     k.line(format!("min.u32 {n}, {n}, {splits};"));
-    // under a window, the split holding the row's first visible position: the splits below it wrote no record
-    let first = if windowed {
+    // under a window, the split holding the row's first visible position (the splits below it wrote no record), never
+    // below the first split the records hold (`first_split`): a (row, head) holds `splits - first_split` records
+    let (first, held_from) = if windowed {
         let (window, first, short) = (k.ld_param("window")?, r(&mut k), p(&mut k));
+        let held_from = k.ld_param("first_split")?;
         k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
         k.line(format!(
             "setp.gt.and.u32 {short}, {len}, {window}, {short};"
@@ -1461,9 +1543,12 @@ fn combine_kernel(
         k.line(format!("sub.u32 {first}, {len}, {window};"));
         k.line(format!("selp.b32 {first}, {first}, 0, {short};"));
         k.line(format!("div.u32 {first}, {first}, {split};"));
-        Some(first)
+        // (at most `n`: a row whose records all lie below `first_split` folds none)
+        k.line(format!("max.u32 {first}, {first}, {held_from};"));
+        k.line(format!("min.u32 {first}, {first}, {n};"));
+        (Some(first), Some(held_from))
     } else {
-        None
+        (None, None)
     };
     // the first split folded and the end of its whole groups of four
     let start_of = |k: &mut KernelBuilder, z: Reg, whole: Reg| match first {
@@ -1480,7 +1565,18 @@ fn combine_kernel(
     };
     k.line(format!("add.u32 {base}, {row}, {row_base};"));
     k.line(format!("mad.lo.u32 {base}, {base}, {heads}, {head};"));
-    k.line(format!("mul.lo.u32 {base}, {base}, {splits};"));
+    match held_from {
+        // the record of split `z` is `base + z` with the base taken back by `first_split` (wrapping: `z` is never
+        // below it)
+        Some(held_from) => {
+            k.line(format!("sub.u32 {tmp}, {splits}, {held_from};"));
+            k.line(format!("mul.lo.u32 {base}, {base}, {tmp};"));
+            k.line(format!("sub.u32 {base}, {base}, {held_from};"));
+        }
+        None => {
+            k.line(format!("mul.lo.u32 {base}, {base}, {splits};"));
+        }
+    }
     k.line(format!("add.u32 {head}, {head}, {head_first};"));
     // the largest maximum
     k.line(format!("mov.b32 {big}, 0fFF800000;"));
@@ -1602,20 +1698,21 @@ mod tests {
         let room = prompt_workspace_floats(head_dim, 512);
         // one seat of 300 rows from position 0: five tiles in one group while their records fit
         assert_eq!(
-            prompt_runs(Target::Sm86, 300, &[0], 8, head_dim, room),
+            prompt_runs(Target::Sm86, 300, &[0], 8, head_dim, 0, room),
             vec![PromptAttentionRun::Tiles {
                 first_tile: 0,
                 tiles: 5,
                 first_row: 0,
                 rows: 300,
                 splits: 2,
-                split: 256
+                split: 256,
+                first_split: 0
             }]
         );
         // two seats, the second far into the window: its tiles take the tile kernel at the split the 24-split cap of eight key
         // heads gives a row of 70,000 positions
         assert_eq!(
-            prompt_runs(Target::Sm86, 64, &[600, 70_000], 8, head_dim, room),
+            prompt_runs(Target::Sm86, 64, &[600, 70_000], 8, head_dim, 0, room),
             vec![
                 PromptAttentionRun::Tiles {
                     first_tile: 0,
@@ -1623,7 +1720,8 @@ mod tests {
                     first_row: 0,
                     rows: 64,
                     splits: 3,
-                    split: 256
+                    split: 256,
+                    first_split: 0
                 },
                 PromptAttentionRun::Tiles {
                     first_tile: 1,
@@ -1631,13 +1729,14 @@ mod tests {
                     first_row: 64,
                     rows: 64,
                     splits: 18,
-                    split: 4096
+                    split: 4096,
+                    first_split: 0
                 },
             ]
         );
         // a tile across a doubling of the split (98,304 positions on eight key heads) runs the decode attention row by row
         assert_eq!(
-            prompt_runs(Target::Sm86, 64, &[98_290], 8, head_dim, room),
+            prompt_runs(Target::Sm86, 64, &[98_290], 8, head_dim, 0, room),
             vec![PromptAttentionRun::Rows {
                 first_row: 0,
                 rows: 64
@@ -1645,18 +1744,19 @@ mod tests {
         );
         // two key heads: a row past 4,096 positions has a doubled split, a tile keeps it unless it crosses a doubling
         assert_eq!(
-            prompt_runs(Target::Sm86, 64, &[8_000], 2, head_dim, room),
+            prompt_runs(Target::Sm86, 64, &[8_000], 2, head_dim, 0, room),
             vec![PromptAttentionRun::Tiles {
                 first_tile: 0,
                 tiles: 1,
                 first_row: 0,
                 rows: 64,
                 splits: 63,
-                split: 128
+                split: 128,
+                first_split: 0
             }]
         );
         assert_eq!(
-            prompt_runs(Target::Sm86, 64, &[8_170], 2, head_dim, room),
+            prompt_runs(Target::Sm86, 64, &[8_170], 2, head_dim, 0, room),
             vec![PromptAttentionRun::Rows {
                 first_row: 0,
                 rows: 64
@@ -1668,12 +1768,12 @@ mod tests {
         // a workspace of one tile at a time
         let one = split_workspace_floats(64, 1, head_dim, 1);
         assert_eq!(
-            prompt_runs(Target::Sm86, 128, &[0], 8, head_dim, one).len(),
+            prompt_runs(Target::Sm86, 128, &[0], 8, head_dim, 0, one).len(),
             2
         );
         // every row is in exactly one launch, in order
         let mut next = 0;
-        for run in prompt_runs(Target::Sm86, 150, &[0, 5, 70_000, 9], 2, head_dim, room) {
+        for run in prompt_runs(Target::Sm86, 150, &[0, 5, 70_000, 9], 2, head_dim, 0, room) {
             let (first, rows) = match run {
                 PromptAttentionRun::Tiles {
                     first_row, rows, ..
@@ -1684,6 +1784,86 @@ mod tests {
             next += rows;
         }
         assert_eq!(next, 4 * 150);
+    }
+
+    /// **A windowed run launches and keeps its window's splits alone** (Gemma 4's sliding layers: heads of 256 over one
+    /// key head, a window of 512, chunks of 256 rows): its first split is the one holding its shortest row's first
+    /// visible position, so a chunk far past the window is one run whose records hold two or three splits and whose
+    /// launch takes every head at once, where the whole row's 64 splits had cut it into two runs of one head a launch.
+    #[test]
+    fn a_windowed_run_starts_at_the_split_of_its_first_visible_position() {
+        let (q_heads, head_dim, window) = (8, 256, 512);
+        let room = split_workspace_floats(256, q_heads, head_dim, 64);
+        let run = |first: u32, window: u32| {
+            prompt_runs(Target::Sm86, 256, &[first], 1, head_dim, window, room)
+        };
+        // the first chunk sees every position: nothing below its window
+        assert_eq!(
+            run(0, window),
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 4,
+                first_row: 0,
+                rows: 256,
+                splits: 4,
+                split: 64,
+                first_split: 0
+            }]
+        );
+        // a chunk from 2,048: splits of 64, its shortest row (length 2,049) sees from 1,537, split 24
+        assert_eq!(
+            run(2_048, window),
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 4,
+                first_row: 0,
+                rows: 256,
+                splits: 36,
+                split: 64,
+                first_split: 24
+            }]
+        );
+        // the last chunk of 32,768: splits of 512, its shortest row (length 32,513) sees from 32,001, split 62
+        let last = run(32_512, window);
+        assert_eq!(
+            last,
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 4,
+                first_row: 0,
+                rows: 256,
+                splits: 64,
+                split: 512,
+                first_split: 62
+            }]
+        );
+        assert_eq!(
+            prompt_head_group(256, 64 - 62, q_heads, head_dim, room),
+            q_heads
+        );
+        // without the window the same chunk keeps every split: two runs, one head a launch
+        let whole = run(32_512, 0);
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().all(|run| matches!(
+            run,
+            PromptAttentionRun::Tiles {
+                tiles: 2,
+                splits: 64,
+                first_split: 0,
+                ..
+            }
+        )));
+        assert_eq!(prompt_head_group(128, 64, q_heads, head_dim, room), 1);
+        // two seats in one run take the lesser first split
+        let both = prompt_runs(Target::Sm86, 64, &[2_048, 2_300], 1, head_dim, window, room);
+        assert!(matches!(
+            both.as_slice(),
+            [PromptAttentionRun::Tiles {
+                tiles: 2,
+                first_split: 24,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -2699,7 +2879,7 @@ mod flash_order {
         decode_rows(&out_solo, 0, m, 1);
         // the engine's prompt pass: tiles where the planner cuts them, rows where it does not
         let mut tiled = 0;
-        for run in prompt_runs(t, per_seat, &firsts, kv_heads, head_dim, work_floats) {
+        for run in prompt_runs(t, per_seat, &firsts, kv_heads, head_dim, 0, work_floats) {
             match run {
                 PromptAttentionRun::Rows { first_row, rows } => {
                     decode_rows(&out_tile, first_row, first_row + rows, plan.rows);
@@ -2711,6 +2891,7 @@ mod flash_order {
                     rows,
                     splits,
                     split,
+                    ..
                 } => {
                     tiled += rows;
                     let mut fc =
@@ -2959,11 +3140,40 @@ mod flash_order {
         every_width(4, true, Some(AttentionAccumulate::F16));
     }
 
+    /// How the windowed fixture launches its prompt pass's tile runs.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Walk {
+        /// As the engine: each run from its `first_split` ([`prompt_runs`] under the window), its records from there.
+        Bounded,
+        /// Every run from split 0 with every split's records, cut as without a window: the launch before the bound.
+        Whole,
+        /// The mutation: each run one split past its `first_split` (at most its last split), its records from there.
+        Late,
+    }
+
+    /// The windowed fixture's seats (their prompt chunks' first positions, `per_seat` rows each) and walk.
+    #[derive(Clone, Copy)]
+    struct Layout {
+        firsts: &'static [u32],
+        per_seat: u32,
+        walk: Walk,
+    }
+
+    /// Three seats of 128 prompt rows from positions 0, 300 and 2,000, the engine's walk.
+    const THREE_SEATS: Layout = Layout {
+        firsts: &[0, 300, 2000],
+        per_seat: 128,
+        walk: Walk::Bounded,
+    };
+
     /// The outputs of the windowed fixture and what the reference needs of it.
     struct Windowed {
         batch: Vec<f32>,
         solo: Vec<f32>,
         tile: Vec<f32>,
+        /// The first split of each tile run as launched, and the blocks the tile launches held.
+        first_splits: Vec<u32>,
+        tile_blocks: u64,
         /// The one-kernel prompt attention's rows (`paged_flash_prompt_f16`), run only without a window.
         whole: Vec<f32>,
         /// Rows of the prompt pass that ran through the tile kernel.
@@ -3000,13 +3210,14 @@ mod flash_order {
         if sign == 1 { -magnitude } else { magnitude }
     }
 
-    /// Three seats of 128 prompt rows (positions from 0, 300 and 2,000) through the split attention: the decode kernel in
-    /// batches and every row alone, and the prompt pass as the engine cuts it. `window` `None` runs the kernels without a
+    /// The seats of `layout` (three seats of 128 prompt rows from positions 0, 300 and 2,000 in [`THREE_SEATS`]) through
+    /// the split attention: the decode kernel in batches and every row alone, and the prompt pass as the engine cuts it
+    /// (or as `layout.walk` names). `window` `None` runs the kernels without a
     /// window; `Some(w)` the windowed kernels at `w`, the pool blocks wholly below each seat's first row's first visible
     /// position filled with NaN keys and values (a read of one would reach an output); `poison` adds its non-finite
     /// halves. `e4m3` runs the E4M3 pool's kernels (no window) over a pool of random codes, poisoned only by
     /// [`Poison::PastTheSeats`].
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn windowed(
         head_dim: u32,
         q_heads: u32,
@@ -3015,6 +3226,7 @@ mod flash_order {
         accumulate: Option<AttentionAccumulate>,
         e4m3: bool,
         poison: Poison,
+        layout: Layout,
     ) -> Windowed {
         assert!(
             !e4m3 || (window.is_none() && matches!(poison, Poison::Clean | Poison::PastTheSeats)),
@@ -3023,11 +3235,14 @@ mod flash_order {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
         let bp = CUDA_POOL_BLOCK_POSITIONS;
-        let per_seat = 128u32;
-        let firsts = [0u32, 300, 2000];
+        let (firsts, per_seat) = (layout.firsts, layout.per_seat);
+        assert!(
+            poison == Poison::Clean || firsts == THREE_SEATS.firsts,
+            "a poisoned pool names the three seats' positions"
+        );
         let seats = firsts.len() as u32;
         let m = seats * per_seat;
-        let longest = firsts[2] + per_seat;
+        let longest = firsts.iter().max().copied().unwrap_or(0) + per_seat;
         let max_blocks = longest.div_ceil(bp) as usize;
         let limits = EngineLimits {
             seats: seats as usize,
@@ -3240,8 +3455,14 @@ mod flash_order {
             .map(|_| card.alloc(m as usize * width * 4).expect("out"))
             .collect();
         let scale = 1.0 / (head_dim as f32).sqrt();
-        // the window argument a windowed kernel takes last (the attention kernels, the pitch after it)
-        let tail: Vec<Arg<'_>> = window.map(Arg::U32).into_iter().collect();
+        // the arguments a windowed combine takes last: the window and the first split its records hold
+        let tail = |first_split: u32| -> Vec<Arg<'static>> {
+            window
+                .map(|w| [Arg::U32(w), Arg::U32(first_split)])
+                .into_iter()
+                .flatten()
+                .collect()
+        };
         let pool_tail: Vec<Arg<'_>> = window
             .map(|w| [Arg::U32(w), Arg::U32(pitch as u32)])
             .into_iter()
@@ -3290,7 +3511,7 @@ mod flash_order {
                     Arg::U32(0),
                     Arg::U32(q_heads),
                 ];
-                args.extend(tail.iter().cloned());
+                args.extend(tail(0));
                 combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
                 card.synchronize().unwrap();
                 first += count;
@@ -3298,8 +3519,12 @@ mod flash_order {
         };
         decode_rows(&outs[0], 0, m, plan.rows);
         decode_rows(&outs[1], 0, m, 1);
-        let mut tiled = 0;
-        for run in prompt_runs(t, per_seat, &firsts, kv_heads, head_dim, work_floats) {
+        let (mut tiled, mut first_splits, mut tile_blocks) = (0, Vec::new(), 0u64);
+        let cut_by = match layout.walk {
+            Walk::Whole => 0,
+            Walk::Bounded | Walk::Late => window.unwrap_or(0),
+        };
+        for run in prompt_runs(t, per_seat, firsts, kv_heads, head_dim, cut_by, work_floats) {
             match run {
                 PromptAttentionRun::Rows { first_row, rows } => {
                     decode_rows(&outs[2], first_row, first_row + rows, plan.rows);
@@ -3311,16 +3536,24 @@ mod flash_order {
                     rows,
                     splits,
                     split,
+                    first_split,
                 } => {
                     tiled += rows;
+                    let first_split = match layout.walk {
+                        Walk::Bounded | Walk::Whole => first_split,
+                        Walk::Late => (first_split + 1).min(splits - 1),
+                    };
+                    first_splits.push(first_split);
+                    let held = splits - first_split;
                     let mut fc =
-                        paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, splits)
+                        paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, held)
                             .unwrap();
                     fc.grid[1] = count;
-                    let group = prompt_head_group(rows, splits, q_heads, head_dim, work_floats);
+                    let group = prompt_head_group(rows, held, q_heads, head_dim, work_floats);
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
                         fc.grid[0] = heads;
+                        tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
                         let mut args = vec![
                             Arg::Ptr(&q_buffer),
                             Arg::View(&k_layer),
@@ -3339,7 +3572,7 @@ mod flash_order {
                             Arg::U32(first_tile),
                             Arg::U32(head_first),
                             Arg::U32(heads),
-                            Arg::U32(0),
+                            Arg::U32(first_split),
                         ];
                         args.extend(pool_tail.iter().cloned());
                         tiles
@@ -3363,7 +3596,7 @@ mod flash_order {
                             Arg::U32(head_first),
                             Arg::U32(heads),
                         ];
-                        args.extend(tail.iter().cloned());
+                        args.extend(tail(first_split));
                         combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
                     }
                     card.synchronize().unwrap();
@@ -3416,6 +3649,8 @@ mod flash_order {
                 Vec::new()
             },
             tiled,
+            first_splits,
+            tile_blocks,
             lens,
             q,
             keys,
@@ -3455,6 +3690,7 @@ mod flash_order {
             accumulate,
             false,
             Poison::InfiniteKey,
+            THREE_SEATS,
         );
         assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
         same_bits(
@@ -3589,6 +3825,7 @@ mod flash_order {
                 None,
                 false,
                 Poison::Clean,
+                THREE_SEATS,
             );
             for window in [0, 1 << 20] {
                 let run = windowed(
@@ -3599,10 +3836,92 @@ mod flash_order {
                     None,
                     false,
                     Poison::Clean,
+                    THREE_SEATS,
                 );
                 let what = format!("d{head_dim} kv{kv_heads} window {window}");
                 same_bits(&run.batch, &plain.batch, &format!("{what}: decode"));
                 same_bits(&run.tile, &plain.tile, &format!("{what}: prompt"));
+            }
+        }
+    }
+
+    /// **A prompt chunk far past its window launches and walks its window alone, bit for bit** (ignored: a card): seats
+    /// whose chunks of 256 rows (Gemma 4's served chunk) start at 0, 2,048 and 20,000, so that most of a seat's blocks lie
+    /// below its window (and hold NaN keys and values there), at Gemma 4's sliding width and one other, windows of 100 and
+    /// 512. The engine's walk ([`Walk::Bounded`]: each tile run from the split of its rows' least first visible position)
+    /// answers the bits of the whole walk ([`Walk::Whole`]: every split from 0, cut as without a window) and of the decode
+    /// attention alone and in a batch, every output finite, in fewer blocks; one split late ([`Walk::Late`]) changes rows.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_chunk_far_past_its_window_walks_its_window_alone_bit_for_bit() {
+        const FAR: Layout = Layout {
+            firsts: &[0, 2_048, 20_000],
+            per_seat: 256,
+            walk: Walk::Bounded,
+        };
+        for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
+            for window in [100, 512] {
+                let what = format!("d{head_dim} q{q_heads} kv{kv_heads} window {window}");
+                let run = |walk| {
+                    windowed(
+                        head_dim,
+                        q_heads,
+                        kv_heads,
+                        Some(window),
+                        None,
+                        false,
+                        Poison::Clean,
+                        Layout { walk, ..FAR },
+                    )
+                };
+                let (bounded, whole, late) =
+                    (run(Walk::Bounded), run(Walk::Whole), run(Walk::Late));
+                assert!(
+                    bounded.tiled > 0,
+                    "{what}: no row ran through the tile kernel"
+                );
+                assert!(
+                    bounded.first_splits.iter().any(|&split| split > 0)
+                        && whole.first_splits.iter().all(|&split| split == 0),
+                    "{what}: the bound was not exercised ({:?})",
+                    bounded.first_splits
+                );
+                assert!(
+                    bounded.tile_blocks < whole.tile_blocks,
+                    "{what}: {} blocks bounded against {} whole",
+                    bounded.tile_blocks,
+                    whole.tile_blocks
+                );
+                same_bits(
+                    &bounded.tile,
+                    &whole.tile,
+                    &format!("{what}: the bounded walk against the whole walk"),
+                );
+                same_bits(
+                    &bounded.tile,
+                    &bounded.batch,
+                    &format!("{what}: a prompt-tile row against the decode row"),
+                );
+                same_bits(
+                    &bounded.batch,
+                    &bounded.solo,
+                    &format!("{what}: a decode row against itself alone"),
+                );
+                assert!(
+                    bounded.tile.iter().all(|v| v.is_finite()),
+                    "{what}: a block below the window reached an output"
+                );
+                let moved = late
+                    .tile
+                    .iter()
+                    .zip(&bounded.tile)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert!(moved > 0, "{what}: a walk one split late changed no output");
+                eprintln!(
+                    "FAR {what}: first splits {:?}, {} tile blocks bounded against {} whole, {moved} outputs moved one split late",
+                    bounded.first_splits, bounded.tile_blocks, whole.tile_blocks
+                );
             }
         }
     }
@@ -3625,6 +3944,7 @@ mod flash_order {
                     None,
                     false,
                     Poison::Clean,
+                    THREE_SEATS,
                 );
                 let run = windowed(
                     head_dim,
@@ -3634,6 +3954,7 @@ mod flash_order {
                     None,
                     false,
                     Poison::ThirdSeatValues,
+                    THREE_SEATS,
                 );
                 let what = format!("d{head_dim} kv{kv_heads} window {window:?}");
                 let others = 2 * 128 * (q_heads * head_dim) as usize;
@@ -3735,6 +4056,7 @@ mod flash_order {
                             Some(accumulate),
                             e4m3,
                             poison,
+                            THREE_SEATS,
                         )
                     };
                     let (clean, run) = (pass(Poison::Clean), pass(Poison::PastTheSeats));
@@ -3794,6 +4116,7 @@ mod flash_order {
                 accumulate,
                 false,
                 Poison::InfiniteKey,
+                THREE_SEATS,
             );
             let clean = windowed(
                 head_dim,
@@ -3803,6 +4126,7 @@ mod flash_order {
                 accumulate,
                 false,
                 Poison::Clean,
+                THREE_SEATS,
             );
             assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
             same_bits(&run.batch, &run.solo, &format!("{what}: alone"));

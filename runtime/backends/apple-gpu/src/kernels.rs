@@ -522,6 +522,8 @@ pub struct KernelSet {
     encoder_rotary_f32: MetalPipeline,
     kv_append_rows_f16: MetalPipeline,
     encoder_elementwise_f32: MetalPipeline,
+    gemma4_gelu_gate_f32: MetalPipeline,
+    gemma4_rotary_f32: MetalPipeline,
     encoder_mean_f32: MetalPipeline,
     affine_rows_f32: MetalPipeline,
     scale_in_place_f32: MetalPipeline,
@@ -990,6 +992,8 @@ impl KernelSet {
             encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
             kv_append_rows_f16: pipeline("kv_append_rows_f16")?,
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
+            gemma4_gelu_gate_f32: pipeline("gemma4_gelu_gate_f32")?,
+            gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
             encoder_mean_f32: pipeline("encoder_mean_f32")?,
             affine_rows_f32: pipeline("affine_rows_f32")?,
             scale_in_place_f32: pipeline("scale_in_place_f32")?,
@@ -1226,6 +1230,53 @@ impl KernelSet {
                 right.bind(),
                 output.bind(),
                 MetalBinding::Inline(words(&[shape.count(), mode, scale.to_bits()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Gemma 4's GELU-tanh gate**: `output[i] = gelu_tanh(gate[i]) · other[j]` over `shape`'s values, `j = i`, or
+    /// with `other_rows` `(width, stride)` element `i % width` of row `i / width` of an operand whose rows are `stride`
+    /// values apart (one layer's rows of the per-layer input). Every value is its own, so a value's bits are the same
+    /// in any count.
+    pub fn gemma4_gelu_gate_f32<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        other_rows: Option<(u32, u32)>,
+        gate: impl KernelInput<'a>,
+        other: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (width, stride) = other_rows.unwrap_or((0, 0));
+        let other_bytes = match other_rows {
+            None => shape.bytes(),
+            Some((width, stride)) => {
+                if width == 0 || stride < width || !shape.count().is_multiple_of(width) {
+                    return Err(MetalError::InvalidShape {
+                        kernel: "gemma4_gelu_gate_f32",
+                        reason: format!(
+                            "{} values in rows of {width} read {stride} apart",
+                            shape.count()
+                        ),
+                    });
+                }
+                let rows = (shape.count() / width) as usize;
+                ((rows - 1) * stride as usize + width as usize) * 4
+            }
+        };
+        at_least("gate", gate.byte_len(), shape.bytes())?;
+        at_least("other", other.byte_len(), other_bytes)?;
+        at_least("output", output.byte_len(), shape.bytes())?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.gemma4_gelu_gate_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.gemma4_gelu_gate_f32,
+            vec![
+                gate.bind(),
+                other.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.count(), width, stride])),
             ],
             [(shape.count() as usize).div_ceil(threads), 1, 1],
             [threads, 1, 1],
@@ -2609,6 +2660,43 @@ impl KernelSet {
                 MetalBinding::Inline(words(&[shape.count()])),
             ],
             [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Gemma 4's rotary**: `values` turned in place by the host's angle table ([`RotaryShape::table_of`]), the
+    /// pairs split (`p` with `p + pairs`), each product rounded before the sum as the CPU oracle's `rotate_halves`
+    /// rounds it (no fused multiply-add). A subnormal may be flushed (the device's class, exact-or-flush).
+    pub fn gemma4_rotary_f32<'a>(
+        &'a self,
+        shape: RotaryShape,
+        values: impl KernelOutput<'a>,
+        table: impl KernelInput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.pairing() != RotaryPairing::Split {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_rotary_f32",
+                reason: "Gemma 4's rotary pairs a head's halves".to_owned(),
+            });
+        }
+        at_least("values", values.byte_len(), shape.values_bytes())?;
+        at_least("table", table.byte_len(), shape.table_bytes())?;
+        let threads_total = shape.rows() as usize * shape.heads() as usize * shape.pairs() as usize;
+        let threads = ELEMENTWISE_THREADS.min(self.gemma4_rotary_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.gemma4_rotary_f32,
+            vec![
+                values.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.heads(),
+                    shape.head_width(),
+                    shape.pairs(),
+                    0,
+                ])),
+            ],
+            [threads_total.div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))
     }
