@@ -1119,9 +1119,12 @@ impl KernelSet {
         if rows == 0 || !matches!(paging.format(), KvCacheFormat::Half) {
             return Err(refuse("no rows, or a cache that is not fp16"));
         }
+        // The bound the decoders' append keeps (`PagedAppendShape`): a padded thread's first element, at most 2,047 past
+        // the count with eight a thread, stays below the wrap.
         let count = rows
             .checked_mul(paging.row_elements())
-            .ok_or_else(|| refuse("element count overflows"))?;
+            .filter(|count| *count <= crate::shape::MAX_INDEXED_ELEMENTS)
+            .ok_or_else(|| refuse("element count past the indexed bound"))?;
         paging.admit_table(table.host_bytes(), reach)?;
         at_least("source", source.byte_len(), count as usize * 4)?;
         at_least("positions", positions.byte_len(), rows as usize * 4)?;
@@ -1149,7 +1152,7 @@ impl KernelSet {
                     paging.block_positions(),
                 ])),
             ],
-            [(count as usize).div_ceil(threads), 1, 1],
+            [(count as usize).div_ceil(8).div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))
     }
@@ -3257,7 +3260,7 @@ impl KernelSet {
                 KvPlane::Value => paging.value_cache_bytes(),
             },
         )?;
-        // One SIMD group a (position, scale group), or one thread an element.
+        // One SIMD group a (position, scale group), or one thread eight elements.
         enum Launch<'p> {
             Grouped(&'p MetalPipeline, u32, u32),
             Elementwise(&'p MetalPipeline),
@@ -3303,7 +3306,7 @@ impl KernelSet {
                             paging.block_positions(),
                         ])),
                     ],
-                    [(shape.count() as usize).div_ceil(threads), 1, 1],
+                    [(shape.count() as usize).div_ceil(8).div_ceil(threads), 1, 1],
                     [threads, 1, 1],
                 )
             }

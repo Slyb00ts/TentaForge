@@ -2285,7 +2285,7 @@ kernel void kv_append_f32(device const float *source [[buffer(0)]],
 // ---------------------------------------------------------------------------------------------
 // kv_append_paged_f16: `tokens` rows of `row_elements` from `source`, rounded to half (nearest,
 // ties to even), into a paged cache at positions first_position ..: position p lives in block
-// table[p / block_positions] at its offset within the block. One thread per element.
+// table[p / block_positions] at its offset within the block. Eight elements a thread.
 // ---------------------------------------------------------------------------------------------
 
 struct PagedAppendParams {
@@ -2299,11 +2299,26 @@ kernel void kv_append_paged_f16(device const float *source [[buffer(0)]],
                                 device const uint *table [[buffer(1)]],
                                 device half *cache [[buffer(2)]],
                                 constant PagedAppendParams &params [[buffer(3)]],
-                                uint index [[thread_position_in_grid]]) {
-    if (index < params.count) {
+                                uint thread_index [[thread_position_in_grid]]) {
+    // Eight elements a thread: where a row's elements are a multiple of eight, the eight lie in one row, so its block
+    // is read from the table once for them.
+    const uint first = thread_index * 8;
+    if (first >= params.count) {
+        return;
+    }
+    PagedCache paged = {table, params.block_positions};
+    if (params.row_elements % 8 == 0) {
+        const uint position = params.first_position + first / params.row_elements;
+        device half *row = cache + paged.row(position) * params.row_elements + first % params.row_elements;
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            row[i] = half(source[first + i]);
+        }
+        return;
+    }
+    for (uint index = first; index < min(first + 8, params.count); ++index) {
         uint position = params.first_position + index / params.row_elements;
         uint element = index % params.row_elements;
-        PagedCache paged = {table, params.block_positions};
         cache[paged.row(position) * params.row_elements + element] = half(source[index]);
     }
 }
@@ -2311,7 +2326,7 @@ kernel void kv_append_paged_f16(device const float *source [[buffer(0)]],
 // ---------------------------------------------------------------------------------------------
 // kv_append_rows_f16: row `r` of `source` (`row_elements` floats), rounded to half, into the paged
 // cache at position `positions[r]` of the table: the rows of every input of an encoder pass in one
-// dispatch, each at the position its input's blocks start at plus its own. One thread per element.
+// dispatch, each at the position its input's blocks start at plus its own. Eight elements a thread.
 // ---------------------------------------------------------------------------------------------
 
 kernel void kv_append_rows_f16(device const float *source [[buffer(0)]],
@@ -2319,11 +2334,26 @@ kernel void kv_append_rows_f16(device const float *source [[buffer(0)]],
                                device half *cache [[buffer(2)]],
                                device const uint *positions [[buffer(3)]],
                                constant PagedAppendParams &params [[buffer(4)]],
-                               uint index [[thread_position_in_grid]]) {
-    if (index < params.count) {
+                               uint thread_index [[thread_position_in_grid]]) {
+    // Eight elements a thread: where a row's elements are a multiple of eight, the eight lie in one row, so the row's
+    // position and table entry are read once for them.
+    const uint first = thread_index * 8;
+    if (first >= params.count) {
+        return;
+    }
+    PagedCache paged = {table, params.block_positions};
+    if (params.row_elements % 8 == 0) {
+        const uint element = first % params.row_elements;
+        device half *row = cache + paged.row(positions[first / params.row_elements]) * params.row_elements + element;
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            row[i] = half(source[first + i]);
+        }
+        return;
+    }
+    for (uint index = first; index < min(first + 8, params.count); ++index) {
         uint position = positions[index / params.row_elements];
         uint element = index % params.row_elements;
-        PagedCache paged = {table, params.block_positions};
         cache[paged.row(position) * params.row_elements + element] = half(source[index]);
     }
 }

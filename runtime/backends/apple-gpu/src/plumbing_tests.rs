@@ -183,9 +183,18 @@ fn the_paged_append_writes_nearest_halves_where_the_table_says() {
         device, kernels, ..
     } = &open!();
     let mut numbers = Numbers(0x5eed_00b1);
-    let (row_elements, block_positions, blocks) = (8 * 128u32, 16u32, 9u32);
-    let paging = KvPaging::new(row_elements, block_positions, blocks).expect("a paging");
-    for (first, tokens) in [(0u32, 1u32), (0, 40), (17, 1), (30, 18), (47, 1)] {
+    // A row of eight heads of 128 (eight elements a thread, one row each) and a row of 60 (a thread's eight cross rows).
+    for (first, tokens, row_elements) in [
+        (0u32, 1u32, 8 * 128u32),
+        (0, 40, 8 * 128),
+        (17, 1, 8 * 128),
+        (30, 18, 8 * 128),
+        (47, 1, 8 * 128),
+        (0, 3, 60),
+        (13, 21, 60),
+    ] {
+        let (block_positions, blocks) = (16u32, 9u32);
+        let paging = KvPaging::new(row_elements, block_positions, blocks).expect("a paging");
         let positions = first + tokens;
         let table = scrambled_table(&mut numbers, paging.table_entries(positions), blocks);
         let table_buffer = filled(device, &u32_bytes(&table));
@@ -223,10 +232,74 @@ fn the_paged_append_writes_nearest_halves_where_the_table_says() {
                 expected[at..at + 2].copy_from_slice(&half.to_le_bytes());
             }
         }
-        assert!(written == expected.as_slice(), "{first} + {tokens}");
+        assert!(
+            written == expected.as_slice(),
+            "{first} + {tokens} rows of {row_elements}"
+        );
     }
     assert_eq!(f16_bits(1.0 + 1.0 / 2048.0), 0x3c00, "a tie rounds to even");
     assert_eq!(f16_bits(1.0 + 3.0 / 2048.0), 0x3c02, "a tie rounds to even");
+}
+
+/// **The encoder's append writes each row as its nearest halves, at the position its row names, through the table, and
+/// nothing else**: rows of several inputs at scattered positions, read back bit for bit against an independent
+/// conversion, every element no row names keeping its sentinel; a row of eight heads of 128 and one of 60, whose threads'
+/// eight elements cross rows.
+///
+/// **Mutation.** Read one position for all of a thread's eight elements where they cross rows, or ignore the table:
+/// this fails.
+#[test]
+fn the_encoder_append_writes_each_row_where_its_position_says() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_00b2);
+    let (block_positions, blocks) = (16u32, 9u32);
+    for row_elements in [8 * 128u32, 60] {
+        let paging = KvPaging::new(row_elements, block_positions, blocks).expect("a paging");
+        let reach = block_positions * blocks;
+        let table = scrambled_table(&mut numbers, blocks, blocks);
+        let table_buffer = filled(device, &u32_bytes(&table));
+        // Two inputs' rows, the second's starting in another block, not in order of position.
+        let positions: Vec<u32> = [0u32, 1, 2, 15, 16, 17, 40, 41, 42, 43, 100, 143, 5]
+            .into_iter()
+            .collect();
+        let rows = positions.len() as u32;
+        let source: Vec<f32> = (0..rows * row_elements)
+            .map(|_| numbers.signed_unit() * 3.0)
+            .collect();
+        let source_buffer = filled(device, &f32_bytes(&source));
+        let positions_buffer = filled(device, &u32_bytes(&positions));
+        let mut cache = filled(device, &vec![0xee; paging.key_cache_bytes()]);
+        device
+            .run(&[kernels
+                .kv_append_rows_f16(
+                    paging,
+                    rows,
+                    reach,
+                    KvPlane::Key,
+                    &source_buffer,
+                    &positions_buffer,
+                    &table_buffer,
+                    &mut cache,
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+        let mut expected = vec![0xee_u8; paging.key_cache_bytes()];
+        for (row, &position) in positions.iter().enumerate() {
+            let block = table[(position / block_positions) as usize];
+            let at_row = (block * block_positions + position % block_positions) as usize;
+            for element in 0..row_elements as usize {
+                let half = f16_bits(source[row * row_elements as usize + element]);
+                let at = (at_row * row_elements as usize + element) * 2;
+                expected[at..at + 2].copy_from_slice(&half.to_le_bytes());
+            }
+        }
+        assert!(
+            cache.as_bytes() == expected.as_slice(),
+            "rows of {row_elements}"
+        );
+    }
 }
 
 /// **The table a part of a span binds**: `table`'s entries for the blocks of positions `[begin, end)`, every other
