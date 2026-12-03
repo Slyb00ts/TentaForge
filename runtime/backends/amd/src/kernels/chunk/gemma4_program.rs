@@ -294,6 +294,57 @@ impl NativePrefillEngine {
         runs: &[(Seat, &[u32], usize, RowsRead)],
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
+        let stepped = self.gemma4_prepare(runs)?;
+        let view = self.gemma4_view();
+        // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
+        let mut staged = match self
+            .kv_stage
+            .as_mut()
+            .and_then(crate::kernels::schedule::kv_stage::KvStage::take_pass)
+        {
+            Some(tier) => {
+                let reads = self.transfer.stage_reads(self.key_cache.len())?;
+                let stage = self
+                    .kv_stage
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("a staged pass with no stage"))?;
+                Some(crate::kernels::schedule::kv_stage::StagedReads {
+                    stage,
+                    reads,
+                    runs: tier,
+                })
+            }
+            None => None,
+        };
+        let ProgramPart::Gemma4(part) = &mut self.program else {
+            return Err(io::Error::other("the Gemma 4 program left this engine"));
+        };
+        let engine = part
+            .engine
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
+        let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws)?;
+        // the pass ran: a rise of its seats is owed no more step
+        let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
+        self.pool.note_stepped(&seats);
+        Ok(answered)
+    }
+
+    /// **The pool as Gemma 4's program reads it**: the engine's arenas, a row a position.
+    fn gemma4_view(&self) -> Gemma4PoolView {
+        Gemma4PoolView {
+            keys: self.key_cache.iter().map(CacheArena::va).collect(),
+            values: self.value_cache.iter().map(CacheArena::va).collect(),
+            row_bytes: (self.geometry.row_elements() * 2) as u64,
+        }
+    }
+
+    /// **[`Self::gemma4_step_drawn`]'s preparation of `runs`**: each seat's blocks before this step maps anything,
+    /// the pass's room made and every row mapped through its reach, then each run as the program reads it.
+    fn gemma4_prepare<'t>(
+        &mut self,
+        runs: &[(Seat, &'t [u32], usize, RowsRead)],
+    ) -> io::Result<Vec<Gemma4Run<'t>>> {
         if !matches!(&self.program, ProgramPart::Gemma4(part) if part.engine.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -340,43 +391,138 @@ impl NativePrefillEngine {
                 logits,
             });
         }
-        // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
-        let mut staged = match self
+        Ok(stepped)
+    }
+
+    /// **Queues a greedy decode step of Gemma 4's program behind the chained passes on the card** (ABI 44 group 41):
+    /// `tokens[i]` on `streams[i]`, whose `sources[i]` is the row of the pass before it whose pick the row reads, or
+    /// `CHAIN_SOURCE_NONE` for its own token; the admission and the preparation of [`Self::gemma4_decode_drawn`] with
+    /// every row a greedy pick, then the program's pass left on the card ([`Gemma4Engine::chained_submit`]). A pass that
+    /// makes room on the card (a block filled back or spilled), or reads the staged seat's tier, is not chained: it
+    /// waits for an ordinary step.
+    ///
+    /// # Errors
+    /// [`ChainRefused::Refused`] with nothing on the card (an ordinary `BUSY` among them), or
+    /// [`ChainRefused::Failed`] when the submission failed.
+    pub(crate) fn gemma4_chained_submit(
+        &mut self,
+        tokens: &[u32],
+        streams: &[BatchStream],
+        sources: &[u32],
+    ) -> Result<(), crate::kernels::schedule::ChainRefused> {
+        use crate::kernels::schedule::ChainRefused;
+        let busy = |reason: &str| {
+            ChainRefused::Refused(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                reason.to_owned(),
+            ))
+        };
+        if tokens.len() != streams.len() || sources.len() != streams.len() || tokens.is_empty() {
+            return Err(ChainRefused::Refused(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a chained step carries one token, one stream and one source a row",
+            )));
+        }
+        if let Some(staged) = self.pool.table.staged_region()
+            && streams
+                .iter()
+                .any(|stream| stream.region as usize == staged)
+        {
+            return Err(busy("a staged seat's step reads the disk tier"));
+        }
+        let rows: Vec<(usize, usize, usize)> = streams
+            .iter()
+            .map(|stream| {
+                let position = stream.position as usize;
+                (stream.region as usize, position, position + 1)
+            })
+            .collect();
+        if self.pass_takes_room(&rows) {
+            return Err(busy("a step that makes its room on the card"));
+        }
+        for stream in streams {
+            self.admit_unfrozen(stream.region as usize, stream.position as usize)
+                .map_err(ChainRefused::Refused)?;
+        }
+        let runs: Vec<(Seat, &[u32], usize, RowsRead)> = tokens
+            .iter()
+            .zip(streams)
+            .map(|(token, stream)| {
+                (
+                    Seat::admitted(stream.region as usize),
+                    std::slice::from_ref(token),
+                    stream.position as usize,
+                    RowsRead::Last,
+                )
+            })
+            .collect();
+        let stepped = self.gemma4_prepare(&runs).map_err(ChainRefused::Refused)?;
+        if self
             .kv_stage
             .as_mut()
             .and_then(crate::kernels::schedule::kv_stage::KvStage::take_pass)
+            .is_some()
         {
-            Some(tier) => {
-                let reads = self.transfer.stage_reads(self.key_cache.len())?;
-                let stage = self
-                    .kv_stage
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("a staged pass with no stage"))?;
-                Some(crate::kernels::schedule::kv_stage::StagedReads {
-                    stage,
-                    reads,
-                    runs: tier,
-                })
-            }
-            None => None,
-        };
-        let view = Gemma4PoolView {
-            keys: self.key_cache.iter().map(CacheArena::va).collect(),
-            values: self.value_cache.iter().map(CacheArena::va).collect(),
-            row_bytes: (self.geometry.row_elements() * 2) as u64,
-        };
-        let ProgramPart::Gemma4(part) = &mut self.program else {
-            return Err(io::Error::other("the Gemma 4 program left this engine"));
-        };
-        let engine = part
-            .engine
-            .as_mut()
-            .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
-        let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws)?;
-        // the pass ran: a rise of its seats is owed no more step
-        let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
+            return Err(busy("a staged seat's step reads the disk tier"));
+        }
+        let view = self.gemma4_view();
+        let engine = self.gemma4_engine().map_err(ChainRefused::Refused)?;
+        engine.chained_submit(&view, &stepped, sources)?;
+        let seats: Vec<usize> = streams
+            .iter()
+            .map(|stream| stream.region as usize)
+            .collect();
         self.pool.note_stepped(&seats);
-        Ok(answered)
+        Ok(())
+    }
+
+    /// **Waits for the oldest chained pass of Gemma 4's program and reads its picks** ([`Gemma4Engine::complete_chained`]).
+    ///
+    /// # Errors
+    /// No program, no pass on the card, a wait that fails, or a pick that does not name its word.
+    pub(crate) fn gemma4_complete_chained(
+        &mut self,
+    ) -> io::Result<(Vec<tenta_device::plugin::repr::GreedyPickRepr>, Duration)> {
+        self.gemma4_engine()?.complete_chained()
+    }
+
+    /// **The chained passes of Gemma 4's program on the card**: none for an engine that runs another program.
+    pub(crate) fn gemma4_chained_in_flight(&self) -> usize {
+        match &self.program {
+            ProgramPart::Gemma4(part) => part
+                .engine
+                .as_ref()
+                .map_or(0, Gemma4Engine::chained_in_flight),
+            _ => 0,
+        }
+    }
+
+    /// **Whether the chained pass at `at` of Gemma 4's program has completed** ([`Gemma4Engine::chained_done`]).
+    ///
+    /// # Errors
+    /// A signal that cannot be read.
+    pub(crate) fn gemma4_chained_done(&self, at: usize) -> io::Result<bool> {
+        match &self.program {
+            ProgramPart::Gemma4(part) => part
+                .engine
+                .as_ref()
+                .map_or(Ok(true), |engine| engine.chained_done(at)),
+            _ => Ok(true),
+        }
+    }
+
+    /// The resident Gemma 4 program of this engine.
+    fn gemma4_engine(&mut self) -> io::Result<&mut Gemma4Engine> {
+        match &mut self.program {
+            ProgramPart::Gemma4(part) => part
+                .engine
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this dense engine runs no resident Gemma 4 program",
+            )),
+        }
     }
 
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.
@@ -610,19 +756,26 @@ mod tests {
     #[test]
     fn a_gemma4_step_over_the_staged_seat_reads_the_tier_after_its_rows_are_mapped() {
         let source = include_str!("gemma4_program.rs");
-        let step = source
-            .split_once("fn gemma4_step_drawn(")
-            .expect("the step")
-            .1
-            .split_once("\n    }\n")
-            .expect("the step's end")
-            .0;
+        let body = |name: &str| {
+            source
+                .split_once(name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .1
+                .split_once("\n    }\n")
+                .expect("the function's end")
+                .0
+        };
+        // the rows are made ready and mapped by the preparation, which the step asks before it takes the tier's runs
+        let prepare = body("fn gemma4_prepare<'t>(");
+        let ready = prepare.find("self.ready_rows(&ready)?").expect("the room");
+        let mapped = prepare.find("self.row_for(seat,").expect("the rows");
+        assert!(ready < mapped);
+        let step = body("fn gemma4_step_drawn(");
         let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        let ready = at("self.ready_rows(&ready)?");
-        let mapped = at("self.row_for(seat,");
+        let prepared = at("self.gemma4_prepare(runs)?");
         let taken = at("KvStage::take_pass");
         let dispatched = at("engine.step_drawn(&view, &stepped, staged.as_mut(), draws)");
-        assert!(ready < mapped && mapped < taken && taken < dispatched);
+        assert!(prepared < taken && taken < dispatched);
         let program = include_str!("../gemma4.rs");
         // (the program's own tests are no dispatch of a step)
         let program = program

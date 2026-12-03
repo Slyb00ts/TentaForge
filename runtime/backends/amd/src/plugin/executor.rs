@@ -7087,10 +7087,15 @@ pub(crate) fn collect_step_async(
 
 // ---- ABI 44 group 41: chained greedy rounds ------------------------------------------------------
 
-/// **The hybrid text profiles whose models chain greedy rounds** (ABI 44 group 41): the mixed
-/// engine's recurrent models. Every other profile (dense, encoders, Whisper, vision, voice, routed)
-/// steps one round at a time.
-const CHAINED_PROFILES: [&str; 3] = ["amd-qwen38-mixed", "amd-qwen36-nvfp4", "amd-qwen38-mxfp4"];
+/// **The text profiles whose models chain greedy rounds** (ABI 44 group 41): the mixed engine's
+/// recurrent models and Gemma 4's program on the dense engine. Every other profile (the other dense
+/// models, encoders, Whisper, vision, voice, routed) steps one round at a time.
+const CHAINED_PROFILES: [&str; 4] = [
+    "amd-qwen38-mixed",
+    "amd-qwen36-nvfp4",
+    "amd-qwen38-mxfp4",
+    tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+];
 
 /// **How many chained rounds a model of `profile` may hold in flight**, a seat's included: two on a
 /// hybrid text profile, one on every other.

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: whisper_runner.rs
-// Description: The Whisper engine's dispatch road on one card (TF-P02-129): its own code buffer of one program list (the Whisper programs, or the tensor-graph programs the post-norm encoder chains), its own queue and completion signal, a host-memory argument arena, and the typed argument blocks of every Whisper program with the geometry each is dispatched with.
+// Description: The Whisper engine's dispatch road on one card (TF-P02-129): its own code buffer of one program list (the Whisper programs, or the tensor-graph programs the post-norm encoder chains), its own queue and completion signal, an argument arena in the card's memory, and the typed argument blocks of every Whisper program with the geometry each is dispatched with.
 // Example: let mut runner = WhisperRunner::open(&context)?; runner.push(WhisperKernel::LayerNorm, rows, &args.bytes())?; runner.flush()?;
 // =============================================================================
 
@@ -41,6 +41,14 @@ use super::program::Program;
 
 /// Dispatches the arena holds before a chain is flushed in parts.
 const KERNARG_SLOTS: usize = 4096;
+
+/// **The chained lanes** (ABI 44 group 41, [`WhisperRunner::open_lane`]): a pass queued behind the one on the card,
+/// each its own half of the argument arena and its own completion signal, so the host builds and publishes the next
+/// pass while the card runs the one before it.
+pub(crate) const CHAIN_LANES: usize = 2;
+
+/// The argument slots of one chained lane: its half of the arena. A lane's pass is published whole or refused.
+const LANE_SLOTS: usize = KERNARG_SLOTS / CHAIN_LANES;
 /// How long one submission may run before it is reported lost.
 const DEADLINE: Duration = Duration::from_secs(120);
 /// The exclusive bound of every byte offset a program forms.
@@ -199,6 +207,17 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     /// The checks' split of a flush: seconds publishing the packets, seconds waiting for the card.
     #[cfg(test)]
     pub(crate) split: (f64, f64),
+    /// **The chained lanes** ([`CHAIN_LANES`], opened at their first use): each one's completion signal and the
+    /// submission on the card, if any, with its dispatches.
+    lanes: Vec<Lane>,
+    /// **The lane the queued dispatches are for** ([`Self::open_lane`]), or none for an ordinary flush.
+    lane: Option<usize>,
+}
+
+/// **One chained lane**: its completion signal, and its pass on the card (the queue's index and the dispatches).
+struct Lane {
+    signal: CompletionSignal,
+    submitted: Option<(u64, u64)>,
 }
 
 /// **A runner's diagnostic profile** (`--diagnostics gpu-stamps`): the stamp program's own code, the device's stamps,
@@ -274,7 +293,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let mut kernargs = MemoryBuffer::allocate(
             context,
             (K::KERNARG_SLOT * KERNARG_SLOTS) as u64,
-            MemoryKind::HostData,
+            // the card's own memory, as the dense runner's (`Self::card_bytes`)
+            MemoryKind::DeviceData,
         )?;
         kernargs.zero()?;
         let queue = NativeQueue::create(context)?;
@@ -297,12 +317,16 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             profile: None,
             #[cfg(test)]
             split: (0.0, 0.0),
+            lanes: Vec::new(),
+            lane: None,
         })
     }
 
-    /// The bytes this runner holds on the card and in host memory: code and arguments.
-    pub(crate) const fn bytes() -> (u64, u64) {
-        (K::CODE_BYTES, (K::KERNARG_SLOT * KERNARG_SLOTS) as u64)
+    /// **The bytes this runner holds on the card**: its code, then its argument arena. Both lie in the card's own
+    /// memory: an arena in uncached host memory had the packet processor and every workgroup read its arguments
+    /// across the bus before it could start (2026-12-03, Gemma 4 E2B's one-seat decode step 4 % slower).
+    pub(crate) const fn card_bytes() -> [u64; 2] {
+        [K::CODE_BYTES, (K::KERNARG_SLOT * KERNARG_SLOTS) as u64]
     }
 
     /// Queues one dispatch of `workgroups` workgroups reading `args`.
@@ -375,7 +399,18 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             return Err(invalid("a Whisper dispatch past the grid's width"));
         }
         // A full arena flushes first, which also orders a dispatch beside its predecessor; a
-        // staged pass is published whole or not at all
+        // staged pass and a lane's pass are published whole or not at all
+        if let Some(lane) = self.lane {
+            if self.pending.len() == LANE_SLOTS {
+                return Err(invalid(
+                    "a chained pass past the dispatches one lane's arguments hold",
+                ));
+            }
+            let slot = lane * LANE_SLOTS + self.pending.len();
+            self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
+            self.pending.push((kernel, workgroups, slot, barrier, load));
+            return Ok(());
+        }
         if self.pending.len() == KERNARG_SLOTS {
             if self.staging {
                 return Err(invalid(
@@ -415,6 +450,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// nothing for the next word's flush to run.
     pub(crate) fn discard(&mut self) {
         self.pending.clear();
+        self.lane = None;
         if let Some(stamps) = self.stamps.as_mut() {
             stamps.labels.clear();
             stamps.named = None;
@@ -468,6 +504,14 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     ) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
+        }
+        // an ordinary flush reuses the arena from its first slot and the runner's own signal: nothing chained may
+        // still be on the card, nor a lane's pass queued
+        if self.lane.is_some() || self.lanes_in_flight() > 0 {
+            self.discard();
+            return Err(invalid(
+                "an ordinary pass while a chained lane is open or on the card",
+            ));
         }
         let pending = std::mem::take(&mut self.pending);
         let began = std::time::Instant::now();
@@ -570,6 +614,148 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             stamps.since = Some(std::time::Instant::now());
         }
         Ok(())
+    }
+
+    /// **Opens chained lane `lane` for the dispatches queued from now** (ABI 44 group 41): they take that lane's
+    /// half of the argument arena and are published by [`Self::submit_lane`] behind whatever is on the card, whose
+    /// signal the host need not have waited. Refused with dispatches queued, with the lane's pass still on the card,
+    /// or under the device stamps (a diagnostic that waits every chain).
+    ///
+    /// # Errors
+    /// A lane past [`CHAIN_LANES`], dispatches already queued, the lane on the card, the stamps, or a signal the
+    /// queue cannot create.
+    pub(crate) fn open_lane(&mut self, lane: usize) -> io::Result<()> {
+        if lane >= CHAIN_LANES || !self.pending.is_empty() || self.lane.is_some() {
+            return Err(invalid(
+                "a chained lane past the runner's, or opened over queued dispatches",
+            ));
+        }
+        if self.stamps.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "the device stamps wait every chain",
+            ));
+        }
+        while self.lanes.len() < CHAIN_LANES {
+            self.lanes.push(Lane {
+                signal: self.queue.create_signal()?,
+                submitted: None,
+            });
+        }
+        if self.lanes[lane].submitted.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a chained lane whose pass is still on the card",
+            ));
+        }
+        self.lane = Some(lane);
+        Ok(())
+    }
+
+    /// **Publishes the open lane's dispatches behind what is on the card, and returns without waiting**: every
+    /// packet as [`Self::flush`] publishes it (the first acquires at system scope and keeps its barrier, so it starts
+    /// when the pass before it ended), the last signalling the lane's own signal.
+    ///
+    /// # Errors
+    /// No lane open, nothing queued, or a packet the queue refuses (the queued dispatches are dropped).
+    pub(crate) fn submit_lane(&mut self) -> io::Result<()> {
+        let Some(lane) = self.lane.take() else {
+            return Err(invalid("a chained submission with no lane open"));
+        };
+        if self.pending.is_empty() {
+            return Err(invalid("a chained submission of no dispatch"));
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let published = self.publish(&pending, lane);
+        let submitted = published?;
+        self.lanes[lane].submitted = Some((submitted, pending.len() as u64));
+        Ok(())
+    }
+
+    /// **Publishes `pending` on lane `lane`'s signal**: [`Self::flush_marked`]'s packets without gates, handoffs or
+    /// stamps, committed and not waited; the queue's index of the last packet.
+    fn publish(
+        &mut self,
+        pending: &[(K, u32, usize, bool, Option<usize>)],
+        lane: usize,
+    ) -> io::Result<u64> {
+        self.lanes[lane].signal.arm()?;
+        let signal = self.lanes[lane].signal.va();
+        let last = pending.len() - 1;
+        let mut submitted = 0;
+        for (position, (kernel, workgroups, slot, barrier, _)) in
+            pending.iter().copied().enumerate()
+        {
+            let ends = position == last;
+            let threads = kernel.threads();
+            let packet = KernelDispatchPacket::new(
+                [threads, 1, 1],
+                [workgroups * u32::from(threads), 1, 1],
+                self.descriptors[kernel.index()],
+                self.kernargs.va() + (slot * K::KERNARG_SLOT) as u64,
+                if ends { signal } else { 0 },
+            )
+            .map_err(|error| io::Error::other(format!("a chained packet: {error:?}")))?;
+            let acquire = if position == 0 {
+                FenceScope::System
+            } else {
+                FenceScope::Agent
+            };
+            let release = if ends {
+                FenceScope::System
+            } else {
+                FenceScope::Agent
+            };
+            let mut packet = packet.with_fence_scopes(acquire, release);
+            // the first packet waits for the pass before it, the last for every one before it
+            if !barrier && position != 0 && !ends {
+                packet = packet.without_barrier();
+            }
+            packet.group_segment_size = kernel.group_segment();
+            submitted = self.queue.publish_deferred(packet)?;
+        }
+        self.queue.commit_deferred(submitted)?;
+        Ok(submitted)
+    }
+
+    /// **Whether lane `lane`'s pass has completed**, without waiting; `true` with none on the card.
+    ///
+    /// # Errors
+    /// A signal that cannot be read.
+    pub(crate) fn lane_done(&self, lane: usize) -> io::Result<bool> {
+        match self.lanes.get(lane) {
+            Some(Lane {
+                signal,
+                submitted: Some(_),
+            }) => Ok(signal.value()? == 0),
+            _ => Ok(true),
+        }
+    }
+
+    /// **Waits for lane `lane`'s pass** (the lanes are waited in the order they were submitted).
+    ///
+    /// # Errors
+    /// No pass on the lane, or a pass that faults or outlives the deadline (the lane is free again either way).
+    pub(crate) fn wait_lane(&mut self, lane: usize) -> io::Result<()> {
+        let Some((submitted, dispatches)) = self
+            .lanes
+            .get_mut(lane)
+            .and_then(|lane| lane.submitted.take())
+        else {
+            return Err(invalid("a wait on a chained lane with no pass on the card"));
+        };
+        self.queue
+            .wait_completion(&self.lanes[lane].signal, submitted, DEADLINE)?;
+        self.dispatched += dispatches;
+        Ok(())
+    }
+
+    /// **The chained lanes whose pass is on the card.**
+    pub(crate) fn lanes_in_flight(&self) -> usize {
+        self.lanes
+            .iter()
+            .filter(|lane| lane.submitted.is_some())
+            .count()
     }
 
     /// Publishes one stamp (`--diagnostics gpu-stamps`), signalling `completion` when not zero.

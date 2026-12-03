@@ -185,14 +185,13 @@ pub(crate) fn post_norm_working_set(
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let shape = shape_of(metadata)?;
     let window = admit_window(&shape, window)?;
-    let (code, arguments) = WhisperRunner::<PostNormKernel>::bytes();
-    let mut runner = vec![code];
+    let mut runner = WhisperRunner::<PostNormKernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     let scratch: Vec<u64> = scratch_bytes(&shape, window)
         .iter()
         .map(|bytes| allocated(*bytes))
         .collect();
-    super::whisper::runner_working_set(&runner, &scratch, arguments.next_multiple_of(4096))
+    super::whisper::runner_working_set(&runner, &scratch, 0)
         .map_err(|past| invalid(past.to_string()))
 }
 
@@ -461,11 +460,15 @@ impl AmdPostNormEngine {
             geometry: device(&context, sizes[5])?,
         };
         let runner = WhisperRunner::<PostNormKernel>::open(&context)?;
-        let (code, arguments) = WhisperRunner::<PostNormKernel>::bytes();
+        let runner_bytes = WhisperRunner::<PostNormKernel>::card_bytes();
         let bytes = PostNormBytes {
             weights: arena.size() as u64 + constants_buffer.size() as u64,
-            working: allocated(code) + sizes.iter().map(|bytes| allocated(*bytes)).sum::<u64>(),
-            host: arguments.next_multiple_of(4096),
+            working: runner_bytes
+                .iter()
+                .map(|bytes| allocated(*bytes))
+                .sum::<u64>()
+                + sizes.iter().map(|bytes| allocated(*bytes)).sum::<u64>(),
+            host: 0,
         };
         Ok(Self {
             opened_with: context.opened_with(),

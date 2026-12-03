@@ -33,10 +33,11 @@ use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, kernel_block_bytes};
 use super::schedule::kv_stage::StagedReads;
+use super::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE, ChainRefused, chain_ids_dispatch};
 use super::selection::{
     PICK_RECORDS, SELECTION_PAGE_BYTES, SELECTION_PAGES, ScannedRow, SelectionBuffer,
 };
-use super::whisper_runner::WhisperRunner;
+use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
     NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
@@ -200,7 +201,8 @@ impl Gemma4PoolView {
 /// **The wave's buffers on the card**, each sized for [`GEMMA4_WAVE_ROWS`] rows.
 struct Scratch {
     tokens: MemoryBuffer,
-    /// The rows' (first table entry, position) pairs: the wave's, then the rows read's.
+    /// The rows' (first table entry, position) pairs: the wave's, then the rows read's, one pair of halves a chained
+    /// lane ([`CHAIN_LANES`]; an ordinary step takes lane zero's).
     row_table: MemoryBuffer,
     state: MemoryBuffer,
     kept: MemoryBuffer,
@@ -226,6 +228,21 @@ struct Scratch {
     /// The head's rows read ([`GEMMA4_HEAD_ROWS`] at most), on the card.
     head: MemoryBuffer,
     logits: MemoryBuffer,
+    /// **A chained pass's token ids and their sources** (ABI 44 group 41), one area a lane: [`CHAIN_ROWS`] ids, then
+    /// as many sources (`ChainIds` writes a row's id from the previous pass's pick, [`chain_ids_dispatch`]).
+    chain_ids: MemoryBuffer,
+}
+
+/// Bytes of one lane's area of [`Scratch::chain_ids`]: its ids, then its sources.
+const CHAIN_IDS_LANE_BYTES: usize = 2 * CHAIN_ROWS * 4;
+
+/// **A chained greedy pass on the card** (ABI 44 group 41): its lane (and selection page), its rows, and when it was
+/// submitted.
+#[derive(Debug)]
+struct ChainedPass {
+    lane: usize,
+    rows: usize,
+    started: std::time::Instant,
 }
 
 /// **How a row a step reads is answered** (ADR-0063, ABI 45 group 42): whole, its logits copied to the host, or
@@ -357,12 +374,12 @@ const LOGITS_AT: usize = 22;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
 /// `width`: a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 23] {
+fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 24] {
     let rows = GEMMA4_WAVE_ROWS;
     let f32s = |count: usize| rows * count * 4;
     [
         rows * 4,
-        2 * rows * GEMMA4_ROW_ENTRY_BYTES,
+        CHAIN_LANES * 2 * rows * GEMMA4_ROW_ENTRY_BYTES,
         f32s(figures.hidden),
         f32s(figures.hidden),
         f32s(figures.hidden),
@@ -385,6 +402,7 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 23] {
         f32s(figures.per_layer),
         GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
         GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
+        CHAIN_LANES * CHAIN_IDS_LANE_BYTES,
     ]
 }
 
@@ -461,8 +479,7 @@ pub(crate) fn gemma4_working_set(
         .max()
         .unwrap_or(0);
     let allocated = |bytes: u64| bytes.max(4).next_multiple_of(4096);
-    let (code, arguments) = WhisperRunner::<Gemma4Kernel>::bytes();
-    let mut runner = vec![code];
+    let mut runner = WhisperRunner::<Gemma4Kernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     // **the dense engine's own runner** the program is a part of (its code, argument arena and queues, as the Bielik
     // program's road prices it): the pool's moves and the transfer images dispatch on it
@@ -482,10 +499,9 @@ pub(crate) fn gemma4_working_set(
     scratch.push(allocated(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
-    // the program's argument arena, its logits and the dense engine's transfer banks (a model whose seats rewind
-    // moves prefix and seat images, ABI 28 group 30 and group 43) in host memory
-    let host = arguments.next_multiple_of(4096)
-        + allocated(bytes[LOGITS_AT] as u64)
+    // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
+    // images, ABI 28 group 30 and group 43) in host memory
+    let host = allocated(bytes[LOGITS_AT] as u64)
         + allocated(records_bytes(block.layers.len()))
         + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
         + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
@@ -553,6 +569,11 @@ pub(crate) struct Gemma4Engine {
     /// **Whether the next dispatch runs beside the one before it** ([`Self::beside`]): it reads nothing that one writes
     /// and writes nothing it reads, so its packet carries no barrier.
     next_beside: bool,
+    /// **The lane the wave being queued writes its row table, its records and its picks in** (ABI 44 group 41): zero
+    /// for an ordinary step, a chained pass's own lane while it is queued.
+    lane: usize,
+    /// **The chained greedy passes on the card**, oldest first (at most [`CHAIN_LANES`]).
+    chained: std::collections::VecDeque<ChainedPass>,
     /// **Whether a wave carries only the rows read past the last owning layer** (decision 7). Always on; a test turns
     /// it off to hold the rows read to the bits of a wave that carries every row.
     pub(crate) skip: bool,
@@ -673,9 +694,14 @@ pub(crate) fn segments_of(places: &[(u64, usize)]) -> Vec<TiledRows> {
     segments
 }
 
-/// Bytes of the tiled attention's records for `layers` layers: a wave's rows' records a layer and a half.
+/// Bytes of one lane's tiled attention records for `layers` layers: a wave's rows' records a layer and a half.
+const fn lane_records_bytes(layers: usize) -> usize {
+    2 * layers * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES
+}
+
+/// Bytes of the tiled attention's records for `layers` layers: one lane's a chained lane ([`CHAIN_LANES`]).
 fn records_bytes(layers: usize) -> u64 {
-    (2 * layers * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES) as u64
+    (CHAIN_LANES * lane_records_bytes(layers)) as u64
 }
 
 impl Gemma4Engine {
@@ -927,6 +953,8 @@ impl Gemma4Engine {
             segments: [Vec::new(), Vec::new()],
             selection,
             next_beside: false,
+            lane: 0,
+            chained: std::collections::VecDeque::new(),
             skip: true,
             #[cfg(test)]
             fail_after_waves: None,
@@ -958,6 +986,7 @@ impl Gemma4Engine {
             small_gated,
             head,
             logits,
+            chain_ids,
         ] = {
             let mut at = 0;
             scratch_bytes(figures, width).map(|bytes| {
@@ -997,6 +1026,7 @@ impl Gemma4Engine {
             small_gated: small_gated?,
             head: head?,
             logits: logits?,
+            chain_ids: chain_ids?,
         })
     }
 
@@ -1106,11 +1136,181 @@ impl Gemma4Engine {
         if !draws.is_empty() && draws.len() != read {
             return Err(refused("a Gemma 4 step's draws are not one a row it reads"));
         }
+        if !self.chained.is_empty() {
+            return Err(refused(
+                "a Gemma 4 step while a chained pass is on the card: its collect comes first",
+            ));
+        }
         self.admit(pool, runs)?;
         self.runner.stage(staged.is_some());
         let answered = self.waves(pool, runs, staged, draws);
         self.runner.stage(false);
         answered
+    }
+
+    /// **Queues a greedy decode pass behind the chained passes on the card, and returns without waiting** (ABI 44
+    /// group 41): `runs` are one token each, every row read and picked greedily, as [`Self::step_drawn`] steps them,
+    /// with `sources[i]` the row of the pass before it whose pick is run `i`'s token (`ChainIds` writes it on the card)
+    /// or [`CHAIN_SOURCE_NONE`] for a run's own token. The same admission, the same wave and the same programs as the
+    /// unchained step, so its picks are its bits; they are read by [`Self::complete_chained`].
+    ///
+    /// # Errors
+    /// [`ChainRefused::Refused`] before anything reached the card (a lane still on the card is an ordinary wait, the
+    /// admission's refusal, a source past the pass before it, a pass past one wave or a lane's records, an instrument
+    /// that reads the rows), or [`ChainRefused::Failed`] when the submission failed.
+    pub(crate) fn chained_submit(
+        &mut self,
+        pool: &Gemma4PoolView,
+        runs: &[Gemma4Run<'_>],
+        sources: &[u32],
+    ) -> Result<(), ChainRefused> {
+        let refuse = |kind: io::ErrorKind, reason: &str| {
+            ChainRefused::Refused(io::Error::new(kind, reason.to_owned()))
+        };
+        if self.chained.len() == CHAIN_LANES {
+            return Err(refuse(
+                io::ErrorKind::ResourceBusy,
+                "every chained lane holds a pass on the card",
+            ));
+        }
+        if crate::diagnostics::on(crate::diagnostics::Instrument::LogitMargin) {
+            return Err(refuse(
+                io::ErrorKind::ResourceBusy,
+                "the margin instrument reads every row a pass picks",
+            ));
+        }
+        if runs.is_empty()
+            || runs.len() > CHAIN_ROWS.min(PICK_RECORDS).min(GEMMA4_HEAD_ROWS)
+            || sources.len() != runs.len()
+            || runs
+                .iter()
+                .any(|run| run.tokens.len() != 1 || run.logits != RowsRead::Last)
+        {
+            return Err(refuse(
+                io::ErrorKind::InvalidInput,
+                "a chained Gemma 4 pass of one token a run, every row picked, at most a selection page's rows",
+            ));
+        }
+        let previous = self.chained.back().map_or(0, |pass| pass.rows);
+        if sources
+            .iter()
+            .any(|source| *source != CHAIN_SOURCE_NONE && *source as usize >= previous)
+        {
+            return Err(refuse(
+                io::ErrorKind::InvalidInput,
+                "a chained row reads a row the pass before it does not have",
+            ));
+        }
+        self.admit(pool, runs).map_err(ChainRefused::Refused)?;
+        // the lane after the newest pass on the card, lane zero behind none
+        let lane = self
+            .chained
+            .back()
+            .map_or(0, |pass| (pass.lane + 1) % CHAIN_LANES);
+        self.runner.open_lane(lane).map_err(ChainRefused::Refused)?;
+        self.lane = lane;
+        let paged = self.selection.set_page(lane);
+        let rows: Vec<(usize, usize, u32)> = runs
+            .iter()
+            .enumerate()
+            .map(|(index, run)| (index, run.first, run.tokens[0]))
+            .collect();
+        let deciding: Vec<(usize, usize)> = (0..rows.len()).map(|row| (row, row)).collect();
+        let draws = vec![RowDraw::Greedy; rows.len()];
+        let mut picked = Vec::new();
+        let queued = paged.and_then(|()| {
+            self.wave(
+                pool,
+                runs,
+                &rows,
+                &deciding,
+                &draws,
+                &mut picked,
+                None,
+                Some(sources),
+            )
+        });
+        self.lane = 0;
+        let _ = self.selection.set_page(0);
+        if let Err(error) = queued {
+            // what was queued and never published is dropped: nothing of the pass reached the card
+            self.runner.discard();
+            return Err(ChainRefused::Refused(error));
+        }
+        // a submission that fails may have reached the card: the ticket's failure
+        self.runner.submit_lane().map_err(|error| {
+            self.runner.discard();
+            ChainRefused::Failed(error)
+        })?;
+        self.chained.push_back(ChainedPass {
+            lane,
+            rows: rows.len(),
+            started: std::time::Instant::now(),
+        });
+        Ok(())
+    }
+
+    /// **The chained passes on the card** (ABI 44 group 41).
+    pub(crate) fn chained_in_flight(&self) -> usize {
+        self.chained.len()
+    }
+
+    /// **Whether the chained pass at `at` (zero the oldest) has completed**, without waiting; `true` where there is
+    /// none.
+    ///
+    /// # Errors
+    /// A signal that cannot be read.
+    pub(crate) fn chained_done(&self, at: usize) -> io::Result<bool> {
+        match self.chained.get(at) {
+            Some(pass) => self.runner.lane_done(pass.lane),
+            None => Ok(true),
+        }
+    }
+
+    /// **Waits for the oldest chained pass and reads its picks** (ABI 44 group 41): one greedy record a row, in its
+    /// runs' order, each held to its selection word as the unchained step holds it; and the time from its submission.
+    /// A pass that failed fails every pass behind it (each is waited for, its picks dropped).
+    ///
+    /// # Errors
+    /// No pass on the card, a wait that fails, or a record that does not name its word.
+    pub(crate) fn complete_chained(
+        &mut self,
+    ) -> io::Result<(Vec<GreedyPickRepr>, std::time::Duration)> {
+        let pass = self
+            .chained
+            .pop_front()
+            .ok_or_else(|| io::Error::other("no chained Gemma 4 pass is on the card"))?;
+        if let Err(error) = self.runner.wait_lane(pass.lane) {
+            while let Some(behind) = self.chained.pop_front() {
+                let _ = self.runner.wait_lane(behind.lane);
+            }
+            return Err(error);
+        }
+        let read = self.read_chained(&pass);
+        let _ = self.selection.set_page(0);
+        read.map(|records| (records, pass.started.elapsed()))
+    }
+
+    /// The records of a completed chained `pass`, read from its lane's page.
+    fn read_chained(&mut self, pass: &ChainedPass) -> io::Result<Vec<GreedyPickRepr>> {
+        self.selection.set_page(pass.lane)?;
+        let vocabulary = self.figures.vocabulary;
+        let vocabulary_word = u32::try_from(vocabulary)
+            .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
+        let mut records = Vec::with_capacity(pass.rows);
+        for row in 0..pass.rows {
+            let scanned = ScannedRow::new(&self.scratch.logits, row * vocabulary * 4, vocabulary);
+            let token = self.selection.token(row, scanned)?;
+            let record = self.selection.pick(row)?;
+            if record.admit(vocabulary_word).is_err() || record.token != token {
+                return Err(super::chunk::SelectionUnconfirmed::error(format!(
+                    "chained row {row}'s pick record {record:?} does not admit or does not name the selection \
+                     {token}, so the pass that produced it is not usable"
+                )));
+            }
+            records.push(record);
+        }
+        Ok(records)
     }
 
     /// [`Self::step`]'s waves, each published as a staged pass where `staged` names the tier's reads (every row of the
@@ -1185,6 +1385,7 @@ impl Gemma4Engine {
                 &wave_draws,
                 &mut picked,
                 staged.as_deref_mut(),
+                None,
             ) {
                 Ok(logits) => logits,
                 Err(error) => {
@@ -1211,7 +1412,12 @@ impl Gemma4Engine {
             .collect();
         self.scratch
             .row_table
-            .write(half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES, &entries)
+            .write(self.row_table_at(half), &entries)
+    }
+
+    /// **The byte offset of the `half`'th half of the row table** of the lane being queued.
+    const fn row_table_at(&self, half: usize) -> usize {
+        (self.lane * 2 + half) * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES
     }
 
     /// The resident angle table of a sliding or a full layer.
@@ -1413,6 +1619,7 @@ impl Gemma4Engine {
     /// the wave), in that order, each as `draws` says: its logits, or `None` where it was picked on the card (the pick
     /// pushed to `picked`).
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn wave(
         &mut self,
         pool: &Gemma4PoolView,
@@ -1422,15 +1629,44 @@ impl Gemma4Engine {
         draws: &[RowDraw],
         picked: &mut Vec<Picked>,
         staged: Option<&mut StagedReads<'_>>,
+        chain: Option<&[u32]>,
     ) -> io::Result<Vec<Option<Vec<f32>>>> {
         let count = wave.len();
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
         let width = self.layers.len() * per_layer;
         let tokens: Vec<u32> = wave.iter().map(|(.., token)| *token).collect();
-        self.scratch
-            .tokens
-            .write(0, &words(&tokens, u32::to_le_bytes))?;
+        // **a chained pass's ids are its lane's** (ABI 44 group 41): the host's given ids and every row's source,
+        // and `ChainIds` in front of the pass writes the rows that read the pass before it, from that pass's page, and
+        // arms this pass's page on the card (the host never arms a page a pass on the card may still read)
+        let token_ids = match chain {
+            Some(sources) => {
+                let at = self.lane * CHAIN_IDS_LANE_BYTES;
+                let mut area = words(&tokens, u32::to_le_bytes);
+                area.resize(CHAIN_ROWS * 4, 0);
+                area.extend(words(sources, u32::to_le_bytes));
+                self.scratch.chain_ids.write(at, &area)?;
+                let ids = self.scratch.chain_ids.va() + at as u64;
+                let lanes = |lane: usize| self.selection.page_va(lane);
+                let dispatch = chain_ids_dispatch(
+                    ids,
+                    ids + (CHAIN_ROWS * 4) as u64,
+                    lanes((self.lane + 1) % CHAIN_LANES),
+                    lanes(self.lane),
+                    count,
+                    count,
+                    figures.vocabulary,
+                );
+                self.dense(&dispatch)?;
+                ids
+            }
+            None => {
+                self.scratch
+                    .tokens
+                    .write(0, &words(&tokens, u32::to_le_bytes))?;
+                self.scratch.tokens.va()
+            }
+        };
         let places: Vec<(u64, usize)> = wave
             .iter()
             .map(|(run, position, _)| (runs[*run].table, *position))
@@ -1447,7 +1683,7 @@ impl Gemma4Engine {
         let args = GatherArguments::new(
             state,
             self.weights.card + self.embedding.offset,
-            s(&self.scratch.tokens),
+            token_ids,
             &tokens,
             figures.vocabulary as u64,
             hidden as u64,
@@ -1478,7 +1714,7 @@ impl Gemma4Engine {
         let args = GatherArguments::new(
             second,
             self.table_at,
-            s(&self.scratch.tokens),
+            token_ids,
             &tokens,
             figures.vocabulary as u64,
             width as u64,
@@ -1555,7 +1791,7 @@ impl Gemma4Engine {
                 "a Gemma 4 wave picks more rows than a selection page holds",
             ));
         }
-        if picks > 0 {
+        if picks > 0 && chain.is_none() {
             self.selection.arm_records(read)?;
         }
         let row_bytes = (vocabulary * 4) as u64;
@@ -1564,7 +1800,9 @@ impl Gemma4Engine {
             if *draw == RowDraw::Row {
                 continue;
             }
-            self.selection.arm(row)?;
+            if chain.is_none() {
+                self.selection.arm(row)?;
+            }
             let (word, source) = (
                 self.selection.va() + (row * 4) as u64,
                 head + row as u64 * row_bytes,
@@ -1602,6 +1840,11 @@ impl Gemma4Engine {
         // the bus
         let copied = picks < read
             || (picks > 0 && crate::diagnostics::on(crate::diagnostics::Instrument::LogitMargin));
+        if chain.is_some() {
+            // a chained pass is submitted by its caller, and its picks are read at its collect
+            // ([`Self::complete_chained`])
+            return Ok(Vec::new());
+        }
         if copied {
             let bytes = read * vocabulary * 4;
             let quads = bytes / COPY_QUAD_BYTES;
@@ -1712,8 +1955,7 @@ impl Gemma4Engine {
             s(&scratch.small),
             s(&scratch.small_gated),
         );
-        let row_table =
-            s(&scratch.row_table) + (half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES) as u64;
+        let row_table = s(&scratch.row_table) + self.row_table_at(half) as u64;
         let angles = self.angles(sliding);
         let heads = figures.query_heads;
         let tile = s(&scratch.tile);
@@ -1786,7 +2028,8 @@ impl Gemma4Engine {
         )?;
         // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
         let row_bytes = (heads * head * 4) as u64;
-        let slot = (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
+        let slot = self.lane * lane_records_bytes(self.layers.len())
+            + (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
         let mut block = Vec::with_capacity(self.segments[half].len() * GEMMA4_SEAT_RECORD_BYTES);
         for segment in &self.segments[half] {
             let at = segment.row as u64 * row_bytes;

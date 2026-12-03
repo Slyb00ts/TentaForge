@@ -354,6 +354,56 @@ impl Rig {
         }
         Ok(answers)
     }
+
+    /// [`Self::step`]'s blocks mapped, then a greedy pass of one token an ask left on the card behind the chained
+    /// passes before it (`Gemma4Engine::chained_submit`), `sources[i]` the row of the pass before it whose pick is ask
+    /// `i`'s token (or `CHAIN_SOURCE_NONE`); the seats hold the positions written at once.
+    fn chained(&mut self, asks: &[Ask<'_>], sources: &[u32]) -> std::io::Result<()> {
+        let entries = self.pool.entries;
+        for ask in asks {
+            let end = ask.first + ask.tokens.len();
+            let Some(Some((blocks, _))) = self.pool.seats.get_mut(ask.seat) else {
+                return Err(std::io::Error::other("a seat that is not open"));
+            };
+            while blocks.len() < end.div_ceil(16).min(entries) {
+                let Some(block) = self.pool.free.pop() else {
+                    return Err(std::io::Error::other("the test pool is short of blocks"));
+                };
+                let entry = ask.seat * entries + blocks.len();
+                self.pool
+                    .table
+                    .write(entry * 4, &block.to_le_bytes())
+                    .expect("the table");
+                blocks.push(block);
+            }
+        }
+        let runs: Vec<Gemma4Run<'_>> = asks
+            .iter()
+            .map(|ask| {
+                let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
+                Gemma4Run {
+                    table: self.pool.table.va() + (ask.seat * entries * 4) as u64,
+                    held: *held,
+                    mapped: blocks.len() * 16,
+                    tokens: ask.tokens,
+                    first: ask.first,
+                    logits: RowsRead::Last,
+                }
+            })
+            .collect();
+        self.engine
+            .chained_submit(&self.pool.view(), &runs, sources)
+            .map_err(|refused| match refused {
+                crate::kernels::schedule::ChainRefused::Refused(error)
+                | crate::kernels::schedule::ChainRefused::Failed(error) => error,
+            })?;
+        for ask in asks {
+            if let Some(Some((_, held))) = self.pool.seats.get_mut(ask.seat) {
+                *held = ask.first + ask.tokens.len();
+            }
+        }
+        Ok(())
+    }
 }
 
 fn card() -> NativeContext {
@@ -1421,4 +1471,138 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
         bits(answered[2].as_ref().expect("the third row")),
         bits(&rows[2])
     );
+}
+
+/// **A chained greedy pass is the unchained greedy step, bit for bit** (ABI 44 group 41): three seats past their
+/// prompts decode eight steps as ordinary greedy steps, each fed the pick before it; then the same seats again, from
+/// the same prompts, as chained passes, each queued behind the one on the card and reading its picks there (`ChainIds`
+/// from the pass before's page), the rows in another order every pass so a row reads its seat's pick by its source,
+/// never by its place. Every record (the token, the candidates, the value's bits) is the unchained step's. Then one
+/// seat alone, the one-row pass the served one-client decode runs, against its own unchained steps.
+///
+/// **Mutation caught.** A pass's ids read from its own page (no previous pick: token zero, then the armed word), the
+/// gather pointed at the host's ids (the previous pick never read), a source taken as the row's own place, or the
+/// lanes' row tables, records or pages shared (the pass behind overwrites the pass on the card).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+fn a_chained_pass_is_the_unchained_greedy_step_bit_for_bit() {
+    use crate::kernels::schedule::CHAIN_SOURCE_NONE;
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    let image = Image::read();
+    let context = card();
+    let mut rig = image.engine(
+        &context,
+        PoolSize {
+            blocks: 64,
+            seats: 4,
+            positions: 2048,
+        },
+    );
+    let prompts = [tokens(37, 101), tokens(80, 103), tokens(19, 107)];
+    let first = [tokens(1, 109)[0], tokens(1, 113)[0], tokens(1, 127)[0]];
+    let steps = 8;
+    let open = |rig: &mut Rig, count: usize| -> Vec<usize> {
+        let seats: Vec<usize> = (0..count)
+            .map(|_| rig.open_seat().expect("a seat"))
+            .collect();
+        for (seat, prompt) in seats.iter().zip(&prompts) {
+            rig.step(&[Ask {
+                seat: *seat,
+                tokens: prompt,
+                first: 0,
+                logits: false,
+            }])
+            .expect("a prompt");
+        }
+        seats
+    };
+    let key = |record: &GreedyPickRepr| (record.token, record.candidates, record.value);
+    for count in [3_usize, 1] {
+        // the unchained road: one greedy step a round, every seat fed its own pick
+        let seats = open(&mut rig, count);
+        let mut fed: Vec<u32> = first[..count].to_vec();
+        let mut want: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); count];
+        for step in 0..steps {
+            let held: Vec<[u32; 1]> = fed.iter().map(|token| [*token]).collect();
+            let asks: Vec<Ask<'_>> = seats
+                .iter()
+                .enumerate()
+                .map(|(index, seat)| Ask {
+                    seat: *seat,
+                    tokens: &held[index],
+                    first: prompts[index].len() + step,
+                    logits: true,
+                })
+                .collect();
+            let (_, picked) = rig
+                .step_drawn(&asks, &vec![RowDraw::Greedy; count])
+                .expect("an unchained step");
+            for (index, pick) in picked.iter().enumerate() {
+                let Picked::Greedy(record) = pick else {
+                    panic!("a greedy pick answered {pick:?}");
+                };
+                want[index].push(key(record));
+                fed[index] = record.token;
+            }
+        }
+        for seat in &seats {
+            rig.close_seat(*seat);
+        }
+        // the chained road: every pass queued behind the one on the card, its rows in a turning order
+        let seats = open(&mut rig, count);
+        let mut got: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); count];
+        // the order of the pass on the card: its row r is seat index order[r]
+        let mut on_card: Option<Vec<usize>> = None;
+        for step in 0..=steps {
+            if step < steps {
+                let order: Vec<usize> = (0..count).map(|row| (row + step) % count).collect();
+                let held: Vec<[u32; 1]> = order
+                    .iter()
+                    .map(|index| [if step == 0 { first[*index] } else { 0 }])
+                    .collect();
+                let asks: Vec<Ask<'_>> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(row, index)| Ask {
+                        seat: seats[*index],
+                        tokens: &held[row],
+                        first: prompts[*index].len() + step,
+                        logits: true,
+                    })
+                    .collect();
+                let sources: Vec<u32> = order
+                    .iter()
+                    .map(|index| match &on_card {
+                        Some(before) => before
+                            .iter()
+                            .position(|seat| seat == index)
+                            .expect("the seat in the pass before")
+                            as u32,
+                        None => CHAIN_SOURCE_NONE,
+                    })
+                    .collect();
+                rig.chained(&asks, &sources).expect("a chained pass");
+                // the pass before is collected once this one is queued behind it
+                if let Some(before) = on_card.replace(order) {
+                    let (records, _) = rig.engine.complete_chained().expect("its picks");
+                    for (row, index) in before.iter().enumerate() {
+                        got[*index].push(key(&records[row]));
+                    }
+                }
+            } else if let Some(before) = on_card.take() {
+                let (records, _) = rig.engine.complete_chained().expect("the last picks");
+                for (row, index) in before.iter().enumerate() {
+                    got[*index].push(key(&records[row]));
+                }
+            }
+        }
+        println!("gemma4_chained seats={count} picks={got:?}");
+        assert_eq!(
+            got, want,
+            "{count} seats: the chained picks against the unchained"
+        );
+        for seat in &seats {
+            rig.close_seat(*seat);
+        }
+    }
 }

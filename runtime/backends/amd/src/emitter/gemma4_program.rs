@@ -72,6 +72,8 @@ pub(crate) enum Gemma4Kernel {
     /// drawn on the card, only its word and its sixteen-byte record crossing to the host.
     ArgmaxPick,
     SampledPick,
+    /// The dense engine's chained greedy prologue (ABI 44 group 41): a chained pass's ids from the pass before it.
+    ChainIds,
     Norm,
     GeluGate,
     Gather,
@@ -81,7 +83,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -95,6 +97,7 @@ impl Gemma4Kernel {
         Self::CopyFlat,
         Self::ArgmaxPick,
         Self::SampledPick,
+        Self::ChainIds,
         Self::Norm,
         Self::GeluGate,
         Self::Gather,
@@ -123,6 +126,7 @@ impl Gemma4Kernel {
             Self::CopyFlat => Program::CopyFlat,
             Self::ArgmaxPick => Program::F32ArgmaxPick,
             Self::SampledPick => Program::F32SampledPick,
+            Self::ChainIds => Program::ChainIds,
             _ => return None,
         })
     }
@@ -168,6 +172,7 @@ impl Gemma4Kernel {
             Self::CopyFlat => super::CopyFlatKernelIr::V1.kernarg_bytes,
             Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
             Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
+            Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
             Self::Norm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,

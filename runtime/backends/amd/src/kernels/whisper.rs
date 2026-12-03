@@ -699,8 +699,7 @@ pub(crate) fn whisper_working_set(
     let shape = AmdWhisperShape::of(speech)?;
     admit_seats(&shape, seats)?;
     let sizes = WhisperScratchBytes::of(&shape, seats);
-    let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
-    let mut runner = vec![code];
+    let mut runner = WhisperRunner::<WhisperKernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     let scratch: Vec<u64> = sizes
         .encoder
@@ -708,7 +707,7 @@ pub(crate) fn whisper_working_set(
         .chain(&sizes.decoder)
         .map(|bytes| allocated(*bytes))
         .collect();
-    let host = allocated(sizes.inputs) + allocated(sizes.logits) + arguments.next_multiple_of(4096);
+    let host = allocated(sizes.inputs) + allocated(sizes.logits);
     runner_working_set(&runner, &scratch, host).map_err(|past| invalid(past.to_string()))
 }
 
@@ -897,12 +896,12 @@ impl AmdWhisperEngine {
         .iter()
         .map(|buffer| buffer.size() as u64)
         .sum::<u64>();
-        let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
+        let [code, arguments] = WhisperRunner::<WhisperKernel>::card_bytes();
         let bytes = WhisperBytes {
             weights: arena.size() as u64 + constants_buffer.size() as u64 + convs.size() as u64,
             cache: self_cache.size() as u64 + cross.size() as u64,
-            working: scratch_bytes + code,
-            host: decoder.inputs.size() as u64 + decoder.logits.size() as u64 + arguments,
+            working: scratch_bytes + code + arguments,
+            host: decoder.inputs.size() as u64 + decoder.logits.size() as u64,
         };
         Ok(Self {
             opened_with: context.opened_with(),

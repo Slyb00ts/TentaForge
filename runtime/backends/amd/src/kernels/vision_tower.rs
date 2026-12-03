@@ -1075,16 +1075,14 @@ pub(crate) fn tower_working_set(
 ) -> Result<tenta_device::plugin::repr::WorkingSetRepr, tenta_pool_runtime::PricedPastSixtyFourBits>
 {
     let sizes = VisionScratchBytes::of(shape, max_patches);
-    let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
-    let mut runner = vec![code];
+    let mut runner = WhisperRunner::<WhisperKernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
     let scratch: Vec<u64> = sizes.device.iter().map(|bytes| allocated(*bytes)).collect();
     let host = sizes
         .host
         .iter()
         .map(|bytes| allocated(*bytes))
-        .sum::<u64>()
-        + arguments.next_multiple_of(4096);
+        .sum::<u64>();
     super::whisper::runner_working_set(&runner, &scratch, host)
 }
 
@@ -1251,7 +1249,7 @@ impl AmdVisionTowerEngine {
         // every window the engine takes must form its chain: refused here, not at the first call
         chain(&shape, &planes, &scratch.addresses(), tokens)?;
         let runner = WhisperRunner::open(context)?;
-        let (code, arguments) = WhisperRunner::<WhisperKernel>::bytes();
+        let [code, arguments] = WhisperRunner::<WhisperKernel>::card_bytes();
         let size = |buffer: &MemoryBuffer| buffer.size() as u64;
         let sc = &scratch;
         let bytes = VisionTowerBytes {
@@ -1270,8 +1268,9 @@ impl AmdVisionTowerEngine {
             .iter()
             .map(|buffer| size(buffer))
             .sum::<u64>()
-                + code,
-            host: size(&sc.patches) + size(&sc.out) + arguments,
+                + code
+                + arguments,
+            host: size(&sc.patches) + size(&sc.out),
         };
         Ok(Self {
             runner,

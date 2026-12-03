@@ -1683,7 +1683,7 @@ mod tests {
             let (working, weights) =
                 encoder_decoder_pricing(&speech.metadata, 4, R9700_CWSR_SIZE).expect("priced");
             println!("whisper priced: {working:?} weights={weights}");
-            assert_eq!((working.bytes, weights), (59_564_032, 149_254_144));
+            assert_eq!((working.bytes, weights), (60_088_320, 149_254_144));
             assert_eq!(working.attributed_bytes(), working.budgeted);
             assert_eq!(working.admit(), Ok(()));
             // the seal's limit: base's cross region is 18,432,000 bytes a seat, so 233 seats are
@@ -1716,7 +1716,7 @@ mod tests {
             let (working, weights) =
                 encoder_decoder_pricing(&tower.metadata, 4, R9700_CWSR_SIZE).expect("priced");
             println!("tower priced: {working:?} weights={weights}");
-            assert_eq!((working.bytes, weights), (533_405_696, 947_101_696));
+            assert_eq!((working.bytes, weights), (533_929_984, 947_101_696));
             assert_eq!(working.attributed_bytes(), working.budgeted);
             // one seat or four: the tower's window buffers are the block's largest image's
             assert_eq!(

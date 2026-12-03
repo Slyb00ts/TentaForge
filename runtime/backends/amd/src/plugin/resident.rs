@@ -1298,6 +1298,7 @@ fn complete_chained_on(
         ResidentEngine::Mixed(engine) => engine
             .complete_chained()
             .map(|answer| (answer.records, answer.elapsed)),
+        ResidentEngine::Dense(engine) => engine.gemma4_complete_chained(),
         _ => Err(io::Error::other(
             "a chained round on an engine that chains none",
         )),
@@ -1331,10 +1332,19 @@ fn chained_refusal(error: &io::Error) -> AmdPluginRefusal {
 
 impl LoadedModel {
     /// **Whether this model's greedy steps can chain at all** (ABI 44 group 41): a whole model on
-    /// one card on the mixed engine ([`Self::defers_steps`]) with no tower attached. Whether a
+    /// one card on the mixed engine ([`Self::defers_steps`]) or Gemma 4's program
+    /// ([`Self::chains_gemma4`]), with no tower attached. Whether a
     /// round can chain now is the engine's to answer at its enqueue (`chain_refusal`).
     pub(crate) fn chains_steps(&self) -> bool {
-        (self.defers_steps() || self.chains_on_the_group()) && self.images.is_none()
+        (self.defers_steps() || self.chains_on_the_group() || self.chains_gemma4())
+            && self.images.is_none()
+    }
+
+    /// **Whether this model is Gemma 4's program whole on one card** (ABI 44 group 41): the dense engine's Gemma 4
+    /// program chains its greedy steps as the mixed engine does, its pass left on the card behind the one before it.
+    fn chains_gemma4(&self) -> bool {
+        self.steps_unlocked()
+            && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4())
     }
 
     /// **Whether this model is a tensor group of the mixed engine in one process** (ABI 44 group
@@ -1454,12 +1464,20 @@ impl LoadedModel {
             self.chained.start(key, planned, Ok(()));
             return Ok(());
         }
-        let ResidentEngine::Mixed(engine) = &mut self.engine else {
-            return Err(AmdPluginRefusal::StepInFlight(
-                "this model's engine chains no greedy step",
-            ));
+        let submitted = match &mut self.engine {
+            ResidentEngine::Mixed(engine) => {
+                engine.decode_chained_submit(&tokens, &streams, &sources)
+            }
+            ResidentEngine::Dense(engine) => {
+                engine.gemma4_chained_submit(&tokens, &streams, &sources)
+            }
+            _ => {
+                return Err(AmdPluginRefusal::StepInFlight(
+                    "this model's engine chains no greedy step",
+                ));
+            }
         };
-        match engine.decode_chained_submit(&tokens, &streams, &sources) {
+        match submitted {
             Ok(()) => self.chained.start(key, planned, Ok(())),
             Err(ChainRefused::Refused(error)) => return Err(chained_refusal(&error)),
             Err(ChainRefused::Failed(error)) => {
@@ -1499,10 +1517,18 @@ impl LoadedModel {
             return;
         }
         for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
-            if let ResidentEngine::Mixed(card) = card {
-                while card.chained_in_flight() > 0 {
-                    let _ = card.complete_chained();
+            match card {
+                ResidentEngine::Mixed(card) => {
+                    while card.chained_in_flight() > 0 {
+                        let _ = card.complete_chained();
+                    }
                 }
+                ResidentEngine::Dense(card) => {
+                    while card.gemma4_chained_in_flight() > 0 {
+                        let _ = card.gemma4_complete_chained();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1518,8 +1544,10 @@ impl LoadedModel {
             |at| {
                 let mut done = true;
                 for card in cards {
-                    if let ResidentEngine::Mixed(card) = card {
-                        done &= card.chained_done(at)?;
+                    match card {
+                        ResidentEngine::Mixed(card) => done &= card.chained_done(at)?,
+                        ResidentEngine::Dense(card) => done &= card.gemma4_chained_done(at)?,
+                        _ => {}
                     }
                 }
                 Ok(done)
