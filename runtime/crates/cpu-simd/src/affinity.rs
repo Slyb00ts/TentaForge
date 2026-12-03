@@ -360,8 +360,8 @@ mod tests {
         assert!(!refused, "Windows accepted a processor that does not exist");
     }
 
-    /// The GB10's fast cores, as its kernel's capacities split them.
-    const GB10_FAST: [usize; 10] = [6, 7, 8, 9, 10, 15, 16, 17, 18, 19];
+    /// The GB10's fast cores, as its kernel's capacities split them (`cpu_capacity` 997 to 1024 on cores 5 to 9 and 15 to 19, 718 to 731 on the others).
+    const GB10_FAST: [usize; 10] = [5, 6, 7, 8, 9, 15, 16, 17, 18, 19];
 
     /// **The classes are the operator's set and the fast cores inside it, never more**: a whole machine; a `taskset` of one slow and two fast
     /// cores keeps its fast pair; a set of slow cores only, a set of fast cores only, and an empty overlap give nothing to choose. **Mutation
@@ -468,7 +468,7 @@ mod tests {
     fn a_rebuild_sees_a_narrower_process_set() {
         let kept = classes_of(&GB10_FAST, (0..20).collect()).expect("two classes");
         let narrower = classes_of(&GB10_FAST, (0..10).collect()).expect("two classes");
-        assert_eq!(narrower.fast, vec![6, 7, 8, 9]);
+        assert_eq!(narrower.fast, vec![5, 6, 7, 8, 9]);
         assert_eq!(narrower.whole, (0..10).collect::<Vec<_>>());
         assert_ne!(narrower, kept);
         assert_eq!(turn_cpus(3, &narrower), (false, &narrower.whole[..]));
