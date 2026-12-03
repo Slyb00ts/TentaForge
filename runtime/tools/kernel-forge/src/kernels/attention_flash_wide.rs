@@ -66,9 +66,18 @@ struct Geometry {
     /// the causal bound and the walk's end read. Nothing is normalized: the record of every query
     /// and head is its accumulator, maximum and total, for the merge across the slices.
     grid: bool,
+    /// **Query tiles one seat's slot of an all-seats dispatch holds** (Gemma 4's waves, ADR-0016
+    /// amendment of 2026-12-02): a seat's rows are up to this many tiles of sixteen, and a workgroup
+    /// whose tile starts past its seat's tokens ends at once. One for a draft block.
+    seat_tiles: usize,
 }
 
 impl Geometry {
+    /// Workgroups one seat of an all-seats dispatch takes, as a shift: its tiles, heads and splits.
+    const fn seat_shift(self) -> u32 {
+        (self.seat_tiles * self.heads * self.key_splits).trailing_zeros()
+    }
+
     const fn dim_tiles(self) -> usize {
         self.head_dim / if self.split_head { 2 * TILE } else { TILE }
     }
@@ -99,6 +108,7 @@ const QWEN35: Geometry = Geometry {
     grouped: true,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **One card's share of `qwen35`'s heads on a tensor-parallel group** (TF-P02-095 S13 for the
@@ -121,6 +131,7 @@ const fn qwen35_share(key_heads: usize) -> Geometry {
         grouped: true,
         key_splits: 1,
         grid: false,
+        seat_tiles: 1,
     }
 }
 
@@ -142,6 +153,7 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
         grouped: true,
         key_splits: 1,
         grid: false,
+        seat_tiles: 1,
     }
 }
 
@@ -152,6 +164,7 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
 const fn qwen35_grid(key_heads: usize) -> Geometry {
     Geometry {
         grid: true,
+        seat_tiles: 1,
         ..qwen35_share(key_heads)
     }
 }
@@ -172,6 +185,7 @@ const QWEN3: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **The routed engine's layers** (OLMoE-1B-7B, ADR-0066 amendment of 2026-11-05): sixteen heads of
@@ -191,6 +205,7 @@ const MHA128: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
@@ -208,6 +223,7 @@ const QWEN3_32: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
@@ -226,6 +242,7 @@ const LLAMA_BIDIRECTIONAL: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **The DFlash drafter's attention** (TF-P02-021): thirty-two heads of one hundred and
@@ -246,6 +263,7 @@ const DFLASH: Geometry = Geometry {
     grouped: false,
     key_splits: DFLASH_KEY_SPLITS,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **Workgroups the DSpine drafter's attention cuts each head's key walk into** (TF-P02-104 S3): its
@@ -278,6 +296,7 @@ const DSPINE: Geometry = Geometry {
     grouped: false,
     key_splits: DSPINE_KEY_SPLITS,
     grid: false,
+    seat_tiles: 1,
 };
 
 /// **One rank's share of the DSpine drafter's heads over a tensor pair** (TF-P02-104 S4, the drafter
@@ -319,6 +338,7 @@ const GEMMA_SLIDING: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 const GEMMA_FULL: Geometry = Geometry {
@@ -334,10 +354,59 @@ const GEMMA_FULL: Geometry = Geometry {
     grouped: false,
     key_splits: 1,
     grid: false,
+    seat_tiles: 1,
 };
 
 pub fn write_gemma_sliding() -> String {
     emit(GEMMA_SLIDING, false)
+}
+
+/// **Query tiles of sixteen one seat's slot of Gemma 4's attention holds**: a wave of the engine is
+/// 128 rows (`GEMMA4_WAVE_ROWS`), so a seat's rows of it are at most eight tiles.
+pub const GEMMA4_SEAT_TILES: usize = 8;
+
+/// **Gemma 4's sliding layers** (ADR-0016 amendment of 2026-12-02): eight heads of 256 over one key
+/// head, causal, a key at most 511 positions behind its query (the window of 512,
+/// `max(0, p + 1 - 512) ..= p`), unscaled scores, a pool row of 512 elements whose layer's head lies at
+/// the record's element offset.
+const GEMMA4_SLIDING: Geometry = Geometry {
+    head_dim: 256,
+    query_stride: 2048,
+    group: 8,
+    heads: 8,
+    kv_stride: 512,
+    causal: true,
+    radius: Some(511),
+    split_head: false,
+    unit_scale: true,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+    seat_tiles: GEMMA4_SEAT_TILES,
+};
+
+/// **Gemma 4's full layers**: eight heads of 512 over one key head, causal, two waves splitting a
+/// head; everything else [`GEMMA4_SLIDING`]'s.
+const GEMMA4_FULL: Geometry = Geometry {
+    head_dim: 512,
+    query_stride: 4096,
+    radius: None,
+    split_head: true,
+    ..GEMMA4_SLIDING
+};
+
+/// **Gemma 4's prompt and decode attention over every seat of a wave in one dispatch**: a record a
+/// seat (a dispatch's argument block, [`SEAT_RECORD_BYTES`]) and a slot of
+/// [`GEMMA4_SEAT_TILES`] tiles times eight heads a seat. A seat's rows are the bits a dispatch of it
+/// alone computes, and its key walk is cut on the absolute grid of sixteen positions whatever rows
+/// stand beside it.
+pub fn write_gemma4_sliding() -> String {
+    emit_with(GEMMA4_SLIDING, false, true)
+}
+
+/// [`write_gemma4_sliding`] at Gemma 4's full layers ([`GEMMA4_FULL`]).
+pub fn write_gemma4_full() -> String {
+    emit_with(GEMMA4_FULL, false, true)
 }
 
 /// The DFlash drafter's block attention: [`DFLASH`].
@@ -498,7 +567,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         grouped,
         key_splits: _,
         grid,
+        seat_tiles,
     } = geometry;
+    assert!(
+        seat_tiles.is_power_of_two() && (seat_tiles == 1 || (seats && unit_scale && !grouped)),
+        "a seat's slot of several tiles is an all-seats program's, its tile and head cut by a shift"
+    );
     assert!(
         !grid || (CAUSAL && radius.is_none() && !split_head && !narrow && geometry.key_splits == 1),
         "a grid slice's walk is the causal half-precision walk's"
@@ -575,7 +649,22 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         .to_bits()
     );
 
-    let mut out = if grid {
+    let mut out = if seat_tiles > 1 {
+        Source::new(
+            if split_head {
+                "gemma4_attention_tiled_full_gfx1201_v1.s"
+            } else {
+                "gemma4_attention_tiled_sliding_gfx1201_v1.s"
+            },
+            &format!(
+                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over one key head, {}, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is {seat_tiles} tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.",
+                radius.map_or(
+                    "every position up to the query's".to_owned(),
+                    |radius| format!("a key at most {radius} positions behind its query")
+                )
+            ),
+        )
+    } else if grid {
         Source::new(
             qwen35_grid_file(HEADS / GROUP),
             &format!(
@@ -678,10 +767,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         );
         out.line("s_load_dwordx2 s[12:13], s[0:1], 0x0");
         out.line("s_waitcnt lgkmcnt(0)");
-        out.line(&format!(
-            "s_lshr_b32 s14, ttmp9, {}",
-            dspine_seat_shift(HEADS)
-        ));
+        out.line(&format!("s_lshr_b32 s14, ttmp9, {}", geometry.seat_shift()));
         out.line(&format!(
             "s_lshl_b32 s14, s14, {}",
             SEAT_RECORD_BYTES.trailing_zeros()
@@ -716,7 +802,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.comment("the workgroup within its seat");
         out.line(&format!(
             "s_and_b32 s19, ttmp9, {}",
-            (1u32 << dspine_seat_shift(HEADS)) - 1
+            (1u32 << geometry.seat_shift()) - 1
         ));
     } else {
         out.line("s_mov_b32 s19, ttmp9");
@@ -750,6 +836,13 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     }
     if !grouped {
         out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
+        if seat_tiles > 1 {
+            out.comment("a tile of the seat's slot past its tokens has no row to answer");
+            out.line("s_cmp_lt_u32 s21, s16");
+            out.line("s_cbranch_scc1 .Lseat_tile");
+            out.line("s_endpgm");
+            out.label(".Lseat_tile");
+        }
         out.comment("the key head these query heads share");
         if unit_scale {
             out.line(&format!("s_lshr_b32 s31, s20, {}", GROUP.ilog2()));
@@ -949,6 +1042,15 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         );
         out.line("s_add_u32 s24, s14, s21");
         out.line(&format!("s_add_u32 s25, s24, {}", TILE - 1));
+        if seat_tiles > 1 {
+            out.comment(
+                "a seat's last query is its last token's: its blocks are mapped that far and no",
+            );
+            out.comment("further, and the tiles past it are past every row of this tile");
+            out.line("s_add_u32 s46, s14, s16");
+            out.line("s_sub_u32 s46, s46, 1");
+            out.line("s_min_u32 s25, s25, s46");
+        }
         out.line(&format!("s_lshr_b32 s25, s25, {tile_shift}"));
         out.line("s_add_u32 s25, s25, 1");
     } else {
@@ -1272,17 +1374,44 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         );
     }
     out.line(&format!("v_add_u32 v{tmp}, s26, v{keyidx}"));
+    // **A key no row may see weighs exactly zero from its own tile on.** Gemma 4's programs mask
+    // a score to `-inf` by the select, so its weight is `exp(-inf - max) = 0` whatever the running
+    // maximum holds, with the maximum starting at the finite `negbig`; a row's tile wholly past its
+    // window (the first tile of a sliding walk, for a wave's later rows) then adds nothing rather
+    // than a weight of one a later factor of zero takes back.
+    let hidden = if seat_tiles > 1 {
+        "0xff800000".to_string()
+    } else {
+        format!("v{negbig}")
+    };
+    let hide = |out: &mut Source, register: usize| {
+        if seat_tiles > 1 {
+            out.line(&format!(
+                "v_cndmask_b32_e64 v{register}, {hidden}, v{register}, vcc_lo"
+            ));
+        } else {
+            out.line(&format!(
+                "v_cndmask_b32_e32 v{register}, {hidden}, v{register}, vcc_lo"
+            ));
+        }
+    };
     for index in 0..8 {
+        if seat_tiles > 1 {
+            // Gemma 4's contract (its CPU oracle's): a visible `-inf` score (an infinite key or query) is
+            // NaN, never a weight of zero; the mask below replaces it where the key is not visible
+            out.line(&format!("v_cmp_class_f32_e64 vcc_lo, v{}, 0x4", s + index));
+            out.line(&format!(
+                "v_cndmask_b32_e64 v{0}, v{0}, 0x7fc00000, vcc_lo",
+                s + index
+            ));
+        }
         out.line(&format!("v_add_u32 v{}, {index}, v{tmp}", tmp + 1));
         if CAUSAL {
             out.line(&format!("v_cmp_le_u32_e32 vcc_lo, v{}, v{qidx}", tmp + 1));
         } else {
             out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s46, v{}", tmp + 1));
         }
-        out.line(&format!(
-            "v_cndmask_b32_e32 v{0}, v{negbig}, v{0}, vcc_lo",
-            s + index
-        ));
+        hide(&mut out, s + index);
         if let Some(radius) = radius {
             out.line(&format!("v_sub_u32 v{}, v{}, v{qidx}", tmp + 2, tmp + 1));
             out.line(&format!("v_sub_u32 v{}, v{qidx}, v{}", tmp + 3, tmp + 1));
@@ -1293,10 +1422,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                 tmp + 3
             ));
             out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, {radius}, v{}", tmp + 2));
-            out.line(&format!(
-                "v_cndmask_b32_e32 v{0}, v{negbig}, v{0}, vcc_lo",
-                s + index
-            ));
+            hide(&mut out, s + index);
         }
     }
     out.comment("row maximum: eight registers of this lane, then the other half of the wave");
@@ -1405,6 +1531,42 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     if grouped {
         out.label(".Lunscaled");
     }
+    // **A value past the seat's last token never meets a weight.** Its weight is zero, but a block
+    // the pool hands on keeps an earlier request's rows, and zero times a stale NaN or infinity is
+    // NaN in every row of the tile. The tile that reaches past the seat's length (its last, and only
+    // that one: s47) clears those positions' halves by a mask, a select of bits: register r of a
+    // lane holds positions 2r and 2r + 1 past the lane's first key (`keyidx`), its low half and its
+    // high half. A key needs no such mask, since the select on its score replaces a NaN as well.
+    let value_masks = tmp;
+    if seat_tiles > 1 {
+        out.line(&format!("s_add_u32 s47, s26, {}", TILE - 1));
+        out.line("s_cmp_gt_u32 s47, s46");
+        out.line("s_cselect_b32 s47, 1, 0");
+        out.line("s_cbranch_scc0 .Lvalues_whole");
+        out.line(&format!("v_add_u32 v{}, s26, v{keyidx}", tmp + 4));
+        for register in 0..4 {
+            for (half, bits) in [(0usize, "0xffff"), (1, "0xffff0000")] {
+                let target = if half == 0 {
+                    value_masks + register
+                } else {
+                    tmp + 5
+                };
+                out.line(&format!(
+                    "v_add_u32 v{target}, {}, v{}",
+                    2 * register + half,
+                    tmp + 4
+                ));
+                out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, s46, v{target}"));
+                out.line(&format!("v_cndmask_b32_e64 v{target}, 0, {bits}, vcc_lo"));
+            }
+            out.line(&format!(
+                "v_or_b32 v{0}, v{0}, v{1}",
+                value_masks + register,
+                tmp + 5
+            ));
+        }
+        out.label(".Lvalues_whole");
+    }
     for group in 0..stages {
         if narrow {
             out.comment(
@@ -1476,6 +1638,20 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                 out.line("s_wait_dscnt 0x0");
             } else {
                 out.line("s_waitcnt vmcnt(0)");
+            }
+            if seat_tiles > 1 {
+                out.line("s_cmp_eq_u32 s47, 0");
+                out.line(&format!("s_cbranch_scc1 .Lstage_whole{group}"));
+                for slot in 0..stage {
+                    for register in 0..4 {
+                        out.line(&format!(
+                            "v_and_b32 v{0}, v{1}, v{0}",
+                            kv + 4 * slot + register,
+                            value_masks + register
+                        ));
+                    }
+                }
+                out.label(&format!(".Lstage_whole{group}"));
             }
             for slot in 0..stage {
                 let dimension = group * stage + slot;
@@ -1821,6 +1997,49 @@ mod tests {
     ///
     /// **Mutation caught:** a seat shift other than the workgroups a seat takes, a record stride
     /// other than the host's, the identifier read whole, or any instruction of the body changed.
+    /// **Gemma 4's programs walk a seat's own rows and no further** (ADR-0016 amendment of 2026-12-02): a seat's slot
+    /// is eight tiles of eight heads, a tile past its tokens ends, the causal walk stops at the seat's last token (its
+    /// blocks are mapped that far), a visible `-inf` score is NaN, and the sliding window is 511 positions behind.
+    ///
+    /// **Mutation caught:** the slot's shift, the tile's exit, the walk's clamp, the NaN rule or the radius changed.
+    #[test]
+    fn gemma4s_attention_walks_its_seats_rows_and_no_further() {
+        for (text, radius) in [
+            (super::write_gemma4_sliding(), Some(511)),
+            (super::write_gemma4_full(), None),
+        ] {
+            let lines = instructions(&text);
+            let has = |line: &str| lines.iter().any(|held| held == line);
+            assert!(
+                has("s_and_b32 s19, ttmp9, 63"),
+                "a slot of eight tiles of eight heads"
+            );
+            assert!(has("s_lshr_b32 s14, ttmp9, 6"));
+            let exit = lines.windows(3).any(|w| {
+                w[0] == "s_cmp_lt_u32 s21, s16"
+                    && w[1] == "s_cbranch_scc1 .Lseat_tile"
+                    && w[2] == "s_endpgm"
+            });
+            assert!(exit, "a tile past the seat's tokens ends");
+            let clamp = lines.windows(3).any(|w| {
+                w[0] == "s_add_u32 s46, s14, s16"
+                    && w[1] == "s_sub_u32 s46, s46, 1"
+                    && w[2] == "s_min_u32 s25, s25, s46"
+            });
+            assert!(clamp, "the walk stops at the seat's last token");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("v_cmp_class_f32_e64 vcc_lo, ")
+                        && line.ends_with(", 0x4"))
+                    .count(),
+                8
+            );
+            assert_eq!(has("s_sub_u32 s26, s24, 511"), radius == Some(511));
+        }
+        assert_eq!(super::GEMMA4_SEAT_TILES, 8);
+    }
+
     #[test]
     fn the_seats_attention_is_the_one_seat_attention_behind_its_prologue() {
         for (heads, seats_text) in [

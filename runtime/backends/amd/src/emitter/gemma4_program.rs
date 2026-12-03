@@ -13,15 +13,13 @@
 //! order and roots by `v_sqrt_f32`, the GELU-tanh is binary32 over `v_exp_f32`; a step is held to the CPU's logits
 //! within a stated tolerance, and solo to batch bit for bit (every program's row reads its own values alone).
 //!
-//! **Who dispatches them.** The card checks today (`kernels::gemma4_device_tests`); the engine that serves kind 16 is
-//! the next step of slice 5, so outside the tests the argument builders have no caller yet.
+//! **Who dispatches them.** The engine that serves kind 16 (`kernels::gemma4`) and the card checks
+//! (`kernels::gemma4_device_tests`).
 //!
 //! **Bounds.** Every program forms its byte offsets in 32 bits from a 64-bit base; the builders refuse an extent past
 //! them before anything is dispatched. No product reads past its plane's last row, so a plane needs no guard bytes:
 //! the `Q6_K` product reads a step from the dword below it and its last four bytes as two halves at the step's own
 //! address.
-
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::{Emitter, EmitterError, NativeModule};
 
@@ -47,10 +45,8 @@ pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const ROTARY_ARGUMENT_BYTES: u16 = 32;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
-/// The attention's workgroup, group segment and argument block.
-pub(crate) const GEMMA4_ATTENTION_THREADS: u64 = 256;
-pub(crate) const GEMMA4_ATTENTION_GROUP_BYTES: u64 = 3_136;
-const ATTENTION_KERNARG_BYTES: u16 = 72;
+/// The tiled attention's argument: the address of its seats' records.
+const TILED_KERNARG_BYTES: u16 = 8;
 /// **One row's entry of the row table** the attention and the key/value write read: the address of its seat's own
 /// table row (`u32` block numbers from the seat's first block; a staged seat's is its stage's), its position, and a
 /// word not read.
@@ -80,12 +76,13 @@ pub(crate) enum Gemma4Kernel {
     Rotary,
     Gather,
     ScaleAdd,
-    Attention,
     KvWrite,
+    AttentionTiledSliding,
+    AttentionTiledFull,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Quantize,
         Self::ProductQ4_0,
         Self::ProductQ6K,
@@ -95,8 +92,9 @@ impl Gemma4Kernel {
         Self::Rotary,
         Self::Gather,
         Self::ScaleAdd,
-        Self::Attention,
         Self::KvWrite,
+        Self::AttentionTiledSliding,
+        Self::AttentionTiledFull,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -114,7 +112,9 @@ impl Gemma4Kernel {
             Self::Rotary | Self::Gather | Self::ScaleAdd | Self::KvWrite => {
                 GEMMA4_ELEMENT_THREADS as u16
             }
-            Self::Attention => GEMMA4_ATTENTION_THREADS as u16,
+            // a wave a head of 256; two split a head of 512
+            Self::AttentionTiledSliding => 32,
+            Self::AttentionTiledFull => 64,
         }
     }
 
@@ -127,8 +127,8 @@ impl Gemma4Kernel {
             Self::Rotary => ROTARY_ARGUMENT_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
-            Self::Attention => ATTENTION_KERNARG_BYTES,
             Self::KvWrite => KV_WRITE_KERNARG_BYTES,
+            Self::AttentionTiledSliding | Self::AttentionTiledFull => TILED_KERNARG_BYTES,
         }
     }
 
@@ -137,7 +137,8 @@ impl Gemma4Kernel {
     pub(crate) const fn group_segment(self) -> u32 {
         match self {
             Self::Norm => 32,
-            Self::Attention => GEMMA4_ATTENTION_GROUP_BYTES as u32,
+            // the two waves' partial scores
+            Self::AttentionTiledFull => 2048,
             _ => 0,
         }
     }
@@ -154,8 +155,9 @@ impl Gemma4Kernel {
             Self::Rotary => b"tf.gemma4.rotary",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
-            Self::Attention => b"tf.gemma4.attention",
             Self::KvWrite => b"tf.gemma4.kv_write",
+            Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
+            Self::AttentionTiledFull => b"tf.gemma4.att_full",
         };
         let mut bytes = [0_u8; 24];
         bytes[..name.len()].copy_from_slice(name);
@@ -179,8 +181,9 @@ impl Gemma4Kernel {
             Self::Rotary => emitter.emit_gemma4_rotary(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
-            Self::Attention => emitter.emit_gemma4_attention(),
             Self::KvWrite => emitter.emit_gemma4_kv_write(),
+            Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
+            Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
         }
     }
 }
@@ -319,6 +322,7 @@ impl PlaneEncoding {
     }
 
     /// The activation blocks it reads, `None` for the exact product.
+    #[cfg(test)]
     pub(crate) const fn activations(self) -> Option<ActivationBlock> {
         match self {
             Self::Q4_0 => Some(ActivationBlock::Of32),
@@ -401,6 +405,7 @@ impl ProductArguments {
     ///
     /// # Errors
     /// A stride below the outputs or past 32-bit offsets.
+    #[cfg(test)]
     pub(crate) fn with_stride(mut self, ldo: u64) -> Result<Self, Gemma4ArgumentError> {
         if ldo < u64::from(self.o) {
             return Err(Gemma4ArgumentError(
@@ -857,9 +862,9 @@ impl KvWriteArguments {
     }
 }
 
-/// **Where a layer's keys and values lie in the pool** for the attention and the key/value write: the key and value arenas of its producer's
-/// pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row `row_bytes` apart, the layer's
-/// key heads from element `offset`, one head width apart.
+/// **Where a layer's keys and values lie in the pool** for the attention and the key/value write: the key and value
+/// arenas of its producer's pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row
+/// `row_bytes` apart, the layer's key heads from element `offset`, one head width apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolPlace {
     pub(crate) keys: u64,
@@ -868,98 +873,81 @@ pub(crate) struct PoolPlace {
     pub(crate) offset: u64,
 }
 
-/// **One attention's arguments**: `rows` query rows of `heads` heads of `head` values, each over its seat's positions
-/// up to its own (`row_table`: [`GEMMA4_ROW_ENTRY_BYTES`] a row, the address of its seat's own table row and its
-/// position) under the sliding
-/// `window` (`None` for a full layer).
+/// **Query tiles of sixteen rows one seat's slot of the tiled attention holds** (kernel-forge's
+/// `GEMMA4_TILED_SLOT_TILES`): a wave's rows of one seat.
+pub(crate) const GEMMA4_TILED_SLOT_TILES: u32 = 8;
+/// Bytes of one seat's record of the tiled attention (kernel-forge's `SEAT_RECORD_BYTES`).
+pub(crate) const GEMMA4_SEAT_RECORD_BYTES: usize = 64;
+
+/// **One seat's record of the tiled attention** (`gemma4_attention_tiled_*`): the argument block a dispatch of that
+/// seat's rows alone carries. `rows` consecutive query rows of one seat from position `first`, its table row of `u32`
+/// blocks, the layer's keys and values at `place`, the queries and the answers at their first row.
 ///
-/// **The program trusts the row table**: a row whose position lies past its seat's mapped blocks reads past them, and
-/// these arguments cannot see the table. The engine promises every row's position within its seat's blocks by a host
-/// check before the dispatch, in its admission, held by a test of the engine.
+/// **The program trusts the record as the key/value write trusts its row table**: the engine promises every row's
+/// position within its seat's mapped blocks before the dispatch, in its admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AttentionArguments {
+pub(crate) struct TiledAttentionRecord {
     out: u64,
     queries: u64,
     place: PoolPlace,
-    row_table: u64,
+    table: u64,
+    first: u32,
     rows: u32,
-    head: u32,
-    window: u32,
-    heads_shift: u32,
-    group_shift: u32,
 }
 
-impl AttentionArguments {
+impl TiledAttentionRecord {
     /// # Errors
-    /// No row; a head other than 256 or 512; heads or key heads that are not powers of two, or more key heads than
-    /// heads; a window of zero; a place whose heads pass its row; or rows past 32-bit offsets.
-    #[allow(clippy::too_many_arguments)]
+    /// No row, more rows than a seat's slot, a pool row other than the program's 512 halves, or a first position past
+    /// 32 bits.
     pub(crate) fn new(
         out: u64,
         queries: u64,
         place: PoolPlace,
-        row_table: u64,
-        rows: u64,
-        heads: u64,
-        kv_heads: u64,
-        head: u64,
-        window: Option<u64>,
+        table: u64,
+        first: usize,
+        rows: usize,
     ) -> Result<Self, Gemma4ArgumentError> {
-        if rows == 0
-            || !(head == 256 || head == 512)
-            || !heads.is_power_of_two()
-            || !kv_heads.is_power_of_two()
-            || kv_heads > heads
-            || window == Some(0)
-        {
+        if rows == 0 || rows > (GEMMA4_TILED_SLOT_TILES * 16) as usize {
             return Err(Gemma4ArgumentError(
-                "a Gemma 4 attention of no row, of a head other than 256 or 512, of heads that are not powers of two, or of an empty window",
+                "a tiled attention record of one to a slot's rows",
             ));
         }
-        if (place.offset + kv_heads * head) * 2 > place.row_bytes {
+        if place.row_bytes != 1024 {
             return Err(Gemma4ArgumentError(
-                "a Gemma 4 attention's heads pass their pool row",
+                "a tiled attention over a pool row of 512 halves",
             ));
         }
-        below_offsets(
-            rows * heads * head * 4,
-            "a Gemma 4 attention's rows past 32-bit offsets",
-        )?;
-        // the pool row's bytes and the place's offset are 32-bit words of the arguments
-        size(place.row_bytes)?;
-        size(place.offset)?;
+        let first = u32::try_from(first)
+            .map_err(|_| Gemma4ArgumentError("a first position past 32 bits"))?;
         Ok(Self {
             out,
             queries,
             place,
-            row_table,
-            rows: size(rows)?,
-            head: size(head)?,
-            window: size(window.unwrap_or(0))?,
-            heads_shift: heads.trailing_zeros(),
-            group_shift: (heads / kv_heads).trailing_zeros(),
+            table,
+            first,
+            rows: rows as u32,
         })
     }
 
-    pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(ATTENTION_KERNARG_BYTES)];
+    /// The record's bytes: out `0x00`, queries `0x08`, keys `0x10`, values `0x18`, the table row `0x20`, the first
+    /// position `0x30`, the layer's first element `0x34`, the rows `0x38`.
+    pub(crate) fn bytes(&self) -> [u8; GEMMA4_SEAT_RECORD_BYTES] {
+        let mut block = [0_u8; GEMMA4_SEAT_RECORD_BYTES];
         put_u64(&mut block, 0x00, self.out);
         put_u64(&mut block, 0x08, self.queries);
         put_u64(&mut block, 0x10, self.place.keys);
         put_u64(&mut block, 0x18, self.place.values);
-        put_u64(&mut block, 0x28, self.row_table);
-        put_u32(&mut block, 0x30, self.place.row_bytes as u32);
+        put_u64(&mut block, 0x20, self.table);
+        put_u32(&mut block, 0x30, self.first);
         put_u32(&mut block, 0x34, self.place.offset as u32);
-        put_u32(&mut block, 0x38, self.head);
-        put_u32(&mut block, 0x3c, self.window);
-        put_u32(&mut block, 0x40, self.heads_shift);
-        put_u32(&mut block, 0x44, self.group_shift);
+        put_u32(&mut block, 0x38, self.rows);
         block
     }
+}
 
-    pub(crate) const fn workgroups(&self) -> u32 {
-        self.rows << self.heads_shift
-    }
+/// The tiled attention's workgroups over `seats` records: a slot of tiles times eight heads a seat.
+pub(crate) const fn tiled_attention_workgroups(seats: u32) -> u32 {
+    seats * GEMMA4_TILED_SLOT_TILES * 8
 }
 
 #[cfg(test)]
@@ -1028,10 +1016,48 @@ mod tests {
         );
     }
 
+    /// **A seat's record of the tiled attention is the argument block kernel-forge's all-seats program reads**, and a
+    /// record the program cannot take is refused before anything runs.
+    ///
+    /// **Mutation caught:** a field at another offset, the slot's rows bound by anything but its eight tiles, or the
+    /// grid other than eight tiles of eight heads a seat.
+    #[test]
+    fn a_tiled_attention_record_is_the_programs_argument_block() {
+        let place = PoolPlace {
+            keys: 0x1000,
+            values: 0x2000,
+            row_bytes: 1024,
+            offset: 256,
+        };
+        let record =
+            TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 700, 128).expect("a record");
+        let bytes = record.bytes();
+        let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"));
+        assert_eq!(
+            [long(0x00), long(0x08), long(0x10), long(0x18), long(0x20)],
+            [0x10, 0x20, 0x1000, 0x2000, 0x30]
+        );
+        assert_eq!(long(0x28), 0);
+        assert_eq!(
+            [word(&bytes, 0x30), word(&bytes, 0x34), word(&bytes, 0x38)],
+            [700, 256, 128]
+        );
+        assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 0).is_err());
+        assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 129).is_err());
+        let wide = PoolPlace {
+            row_bytes: 2048,
+            ..place
+        };
+        assert!(TiledAttentionRecord::new(0x10, 0x20, wide, 0x30, 0, 1).is_err());
+        assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
+        assert_eq!(tiled_attention_workgroups(3), 3 * 64);
+    }
+
     #[test]
     fn every_program_states_its_block_and_workgroup() {
         for kernel in Gemma4Kernel::ALL {
-            assert!(kernel.kernarg_bytes() >= 32 && kernel.kernarg_bytes() <= 128);
+            // (the tiled attention's block is the address of its seats' records)
+            assert!(kernel.kernarg_bytes() >= 8 && kernel.kernarg_bytes() <= 128);
             assert!(kernel.threads() > 0);
             assert_eq!(Gemma4Kernel::ALL[kernel.index()], kernel);
         }

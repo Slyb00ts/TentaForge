@@ -429,9 +429,10 @@ fn argmax(row: &[f32]) -> usize {
 /// prompts of 1, 2, 8 and 64 tokens, and one of 530 (past the sliding window of 512 and two tiles of 256) with four
 /// decode tokens, on E2B's own image. Every product is the oracle's bits for the same activations, and the norms, the
 /// gates and the attention are the card's own reductions; a difference in their last bits moves a `Q8` activation code
-/// and the rows drift apart through the 35 layers. Measured (2026-12-02, card 1): 1.7·10^-2 for a prompt of one token
-/// (the attention trivial there), 3.7·10^-2 at most on the short prompts and 6.3·10^-2 over the long prompt and its
-/// decode tokens, every greedy token equal. The drift's source, measured junction by junction: the embedding is the
+/// and the rows drift apart through the 35 layers. Measured (2026-12-03, card 1, the tiled attention, whose weights are
+/// half precision): 1.7·10^-2 for a prompt of one token (the attention trivial there), 5.5·10^-2 at most on the short
+/// prompts and 6.7·10^-2 over the long prompt and its decode tokens, every greedy token equal (3.7·10^-2 and 6.3·10^-2
+/// on 2026-12-02 under the scalar attention). The drift's source, measured junction by junction: the embedding is the
 /// oracle's bits, the per-layer inputs and the first norm within 9·10^-7; the first jump is the first product (the
 /// query, 4.7·10^-4), where the norm's last bits move `Q8` codes across a rounding edge. The oracle against itself
 /// with the last bit of every third value its norms answer flipped drifts as far (2.0·10^-2, 3.4·10^-2 and 5.4·10^-2 on
@@ -593,6 +594,46 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
         ),
         (0, 0, 0, 0)
     );
+}
+
+/// **A prompt past the sliding window answers the same bits whatever its chunks**: a prompt of 600 tokens in one step
+/// (five waves, each a record whose rows start where the wave before stopped), in chunks of 100 and in chunks of 77
+/// (neither a multiple of a tile of sixteen, so a chunk's rows start at every offset of the key grid and a tile of
+/// queries holds rows of two chunks' grids), then two decode tokens; every logits row of each is the one-step prompt's
+/// bits.
+///
+/// **Mutation caught.** The walk's end counted from a tile's first query rather than its last stops a chunk's later
+/// rows one key tile short where the chunk starts off the grid.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
+    let image = Image::read();
+    let context = card();
+    let mut engine = image.engine(&context, POOL);
+    let prompt = tokens(600, 31);
+    let decodes = tokens(2, 37);
+    let rows_of = |engine: &mut Rig, chunk: usize| -> Vec<Vec<u32>> {
+        seat_rows(engine, &prompt, chunk, &decodes)
+            .iter()
+            .map(|row| bits(row))
+            .collect()
+    };
+    let whole = rows_of(&mut engine, prompt.len());
+    for chunk in [100_usize, 77] {
+        let got = rows_of(&mut engine, chunk);
+        let differing: usize = whole
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| a.iter().zip(b).filter(|(a, b)| a != b).count())
+            .sum();
+        println!(
+            "gemma4_engine_chunks prompt={} chunk={chunk} rows={} differing={differing}",
+            prompt.len(),
+            got.len()
+        );
+        assert_eq!(got.len(), whole.len());
+        assert_eq!(differing, 0, "chunks of {chunk}");
+    }
 }
 
 /// **The position promise refuses a run before any effect**: a run starting past what its seat holds, a run past the

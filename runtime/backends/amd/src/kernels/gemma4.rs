@@ -15,7 +15,7 @@
 //! ([`Gemma4PoolView`]). Its road through the Plugin ABI is `NativePrefillEngine`'s, the next step of the slice.
 //!
 //! **The position promise.** The attention and the key/value write trust the row table (`emitter::gemma4_program`'s
-//! `AttentionArguments` and `KvWriteArguments`): a row's position past its seat's mapped blocks would read or write
+//! `TiledAttentionRecord` and `KvWriteArguments`): a row's position past its seat's mapped blocks would read or write
 //! past them. [`Gemma4Engine::step`] admits every run before any effect: its first position at most what its seat
 //! holds and its last inside the positions the caller mapped for it, the pool laid out by the model's rows. A run that
 //! cannot be promised is refused by name and nothing runs; mapping the blocks is the caller's (its room for the pass).
@@ -30,9 +30,10 @@
 use super::schedule::kv_stage::StagedReads;
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, AttentionArguments, GEMMA4_ROW_ENTRY_BYTES, GatherArguments, GeluArguments,
-    Gemma4Kernel, KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments,
-    QuantizeArguments, RotaryArguments, ScaleAddArguments, gemma4_row_entry,
+    ActivationBlock, GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments,
+    GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace,
+    ProductArguments, QuantizeArguments, RotaryArguments, ScaleAddArguments, TiledAttentionRecord,
+    gemma4_row_entry, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -362,6 +363,7 @@ pub(crate) fn gemma4_working_set(
     // moves prefix and seat images, ABI 28 group 30 and group 43) in host memory
     let host = arguments.next_multiple_of(4096)
         + allocated(bytes[LOGITS_AT] as u64)
+        + allocated(records_bytes(block.layers.len()))
         + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
@@ -385,6 +387,12 @@ pub(crate) struct Gemma4Engine {
     skip_from: Option<usize>,
     rows: KvRows,
     scratch: Scratch,
+    /// **The tiled attention's seat records** (host memory the program reads): a slot of a wave's rows' records for
+    /// each layer and each half of the row table, written while the wave is queued.
+    records: MemoryBuffer,
+    /// The current wave's segments of each half (the wave's rows, the rows read past the skip): consecutive rows of
+    /// one seat at consecutive positions.
+    segments: [Vec<TiledRows>; 2],
     /// **Whether a wave carries only the rows read past the last owning layer** (decision 7). Always on; a test turns
     /// it off to hold the rows read to the bits of a wave that carries every row.
     pub(crate) skip: bool,
@@ -470,6 +478,44 @@ fn device(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
 /// The little-endian bytes of `values`.
 fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
     values.iter().flat_map(|value| bytes(*value)).collect()
+}
+
+/// The refusal of a Gemma 4 shape the tiled attention's programs do not hold: they are emitted for eight query heads
+/// over one key head, sliding heads of 256 under a window of 512 and full heads of 512 (E2B).
+pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 shape other than eight query heads over one key head of 256 and 512 and a window of 512";
+
+/// **Consecutive rows of one seat at consecutive positions** of a half of the row table: the tiled attention's seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TiledRows {
+    /// The segment's first row in the half.
+    pub(crate) row: usize,
+    pub(crate) table: u64,
+    pub(crate) first: usize,
+    pub(crate) rows: usize,
+}
+
+/// The segments of `places` (each row's seat table and position, in the half's order).
+pub(crate) fn segments_of(places: &[(u64, usize)]) -> Vec<TiledRows> {
+    let mut segments: Vec<TiledRows> = Vec::new();
+    for (row, (table, position)) in places.iter().copied().enumerate() {
+        match segments.last_mut() {
+            Some(held) if held.table == table && held.first + held.rows == position => {
+                held.rows += 1
+            }
+            _ => segments.push(TiledRows {
+                row,
+                table,
+                first: position,
+                rows: 1,
+            }),
+        }
+    }
+    segments
+}
+
+/// Bytes of the tiled attention's records for `layers` layers: a wave's rows' records a layer and a half.
+fn records_bytes(layers: usize) -> u64 {
+    (2 * layers * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES) as u64
 }
 
 impl Gemma4Engine {
@@ -663,7 +709,23 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
+        if (
+            figures.query_heads,
+            figures.kv_heads,
+            figures.sliding_half,
+            figures.full_half,
+            figures.window,
+        ) != (8, 1, 128, 256, 512)
+        {
+            return Err(refused(TILED_SHAPE_REFUSED));
+        }
         let scratch = Self::scratch(context, &figures, all * per_layer)?;
+        let mut records = MemoryBuffer::allocate(
+            context,
+            records_bytes(layers.len()).next_multiple_of(4096),
+            MemoryKind::HostData,
+        )?;
+        records.zero()?;
         Ok(Self {
             runner: WhisperRunner::open(context)?,
             weights,
@@ -680,6 +742,8 @@ impl Gemma4Engine {
             skip_from: skip_from(&metadata.shape),
             rows,
             scratch,
+            records,
+            segments: [Vec::new(), Vec::new()],
             skip: true,
             #[cfg(test)]
             fail_after_waves: None,
@@ -767,13 +831,13 @@ impl Gemma4Engine {
         self.runner.dispatched()
     }
 
-    /// **The rows of the pool this model reads**: the caller lays out one key and one value arena a row.
     /// **Prints the device stamps and the host's split of the flushes since the last report** (`--diagnostics
     /// gpu-stamps`), headed by `phase`: one phase's profile.
     pub(crate) fn report_profile(&mut self, phase: &str) {
         self.runner.report_stamps(phase);
     }
 
+    /// **The rows of the pool this model reads**: the caller lays out one key and one value arena a row.
     pub(crate) const fn rows(&self) -> &KvRows {
         &self.rows
     }
@@ -1110,6 +1174,7 @@ impl Gemma4Engine {
         if !kept_places.is_empty() {
             self.write_rows(&kept_places, 1)?;
         }
+        self.segments = [segments_of(&places), segments_of(&kept_places)];
         let s = |buffer: &MemoryBuffer| buffer.va();
         let (state, normed) = (s(&self.scratch.state), s(&self.scratch.normed));
         // the word table times the embedding scale
@@ -1320,22 +1385,35 @@ impl Gemma4Engine {
                 place.row,
             )?;
         }
-        let args = AttentionArguments::new(
-            attended,
-            qn,
-            pool_place,
-            row_table,
-            rows as u64,
-            heads as u64,
-            figures.kv_heads as u64,
-            head as u64,
-            sliding.then_some(figures.window as u64),
-        )
-        .map_err(argument)?;
+        // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
+        let row_bytes = (heads * head * 4) as u64;
+        let slot = (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
+        let mut block = Vec::with_capacity(self.segments[half].len() * GEMMA4_SEAT_RECORD_BYTES);
+        for segment in &self.segments[half] {
+            let at = segment.row as u64 * row_bytes;
+            let record = TiledAttentionRecord::new(
+                attended + at,
+                qn + at,
+                pool_place,
+                segment.table,
+                segment.first,
+                segment.rows,
+            )
+            .map_err(argument)?;
+            block.extend_from_slice(&record.bytes());
+        }
+        self.records.write(slot, &block)?;
+        let seats = self.segments[half].len() as u32;
+        let records = self.records.va() + slot as u64;
+        let attention = if sliding {
+            Gemma4Kernel::AttentionTiledSliding
+        } else {
+            Gemma4Kernel::AttentionTiledFull
+        };
         self.runner.push_reading(
-            Gemma4Kernel::Attention,
-            args.workgroups(),
-            &args.kernarg(),
+            attention,
+            tiled_attention_workgroups(seats),
+            &records.to_le_bytes(),
             place.row,
         )?;
         // h += rms(O · a) · w_post_attn

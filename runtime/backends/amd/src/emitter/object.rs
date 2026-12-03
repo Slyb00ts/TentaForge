@@ -188,10 +188,10 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
-    gemma4_attention_program, gemma4_gather_program, gemma4_gelu_gate_program,
-    gemma4_kv_write_program, gemma4_norm_program, gemma4_product_f16_program,
-    gemma4_product_q4_0_program, gemma4_product_q6_k_program, gemma4_quantize_program,
-    gemma4_rotary_program, gemma4_scale_add_program,
+    gemma4_attention_tiled_full_program, gemma4_attention_tiled_sliding_program,
+    gemma4_gather_program, gemma4_gelu_gate_program, gemma4_kv_write_program, gemma4_norm_program,
+    gemma4_product_f16_program, gemma4_product_q4_0_program, gemma4_product_q6_k_program,
+    gemma4_quantize_program, gemma4_rotary_program, gemma4_scale_add_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1274,11 +1274,12 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::ProductF16 => gemma4_product_f16_spec(),
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
-        Gemma4Kernel::Attention => gemma4_attention_spec(),
         Gemma4Kernel::Rotary => gemma4_rotary_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
         Gemma4Kernel::KvWrite => gemma4_kv_write_spec(),
+        Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
+        Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
     }
 }
 
@@ -1354,15 +1355,29 @@ fn gemma4_gelu_gate_spec() -> ModuleSpec {
     }
 }
 
-/// The attention: `v0` to `v61`, eight granules.
-fn gemma4_attention_spec() -> ModuleSpec {
+/// The sliding layers' tiled attention on matrix instructions: every register of the file, thirty-two granules,
+/// denormals kept.
+fn gemma4_attention_tiled_sliding_spec() -> ModuleSpec {
     ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-attention-v1",
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-sliding-v1",
         kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::Attention.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0007,
-        source_bytes: Gemma4Kernel::Attention.source_ir(),
-        program: gemma4_attention_program().to_vec(),
+        kernarg_bytes: Gemma4Kernel::AttentionTiledSliding.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledSliding.source_ir(),
+        program: gemma4_attention_tiled_sliding_program().to_vec(),
+    }
+}
+
+/// The full layers' tiled attention on matrix instructions: every register of the file, thirty-two granules,
+/// denormals kept.
+fn gemma4_attention_tiled_full_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFull.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFull.source_ir(),
+        program: gemma4_attention_tiled_full_program().to_vec(),
     }
 }
 
@@ -6329,7 +6344,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-product-f16-v1" => Ok(gemma4_product_f16_spec()),
         "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
         "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
-        "gfx1201-gemma4-attention-v1" => Ok(gemma4_attention_spec()),
+        "gfx1201-gemma4-attention-tiled-sliding-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSliding))
+        }
+        "gfx1201-gemma4-attention-tiled-full-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFull))
+        }
         "gfx1201-gemma4-rotary-v1" => Ok(gemma4_rotary_spec()),
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),

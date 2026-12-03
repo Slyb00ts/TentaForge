@@ -549,9 +549,15 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "gemma4_gelu_gate_gfx1201_v1.s",
         ),
         "gemma4-rotary" => (kernels::gemma4::rotary(), "gemma4_rotary_gfx1201_v1.s"),
-        "gemma4-attention" => (
-            kernels::gemma4::attention(),
-            "gemma4_attention_gfx1201_v1.s",
+        // **Gemma 4's attention on matrix instructions** over every seat of a wave: the sliding and
+        // the full layers' programs.
+        "gemma4-attention-tiled-sliding" => (
+            kernels::attention_flash_wide::write_gemma4_sliding(),
+            "gemma4_attention_tiled_sliding_gfx1201_v1.s",
+        ),
+        "gemma4-attention-tiled-full" => (
+            kernels::attention_flash_wide::write_gemma4_full(),
+            "gemma4_attention_tiled_full_gfx1201_v1.s",
         ),
         "gemma4-gather" => (kernels::gemma4::gather(), "gemma4_gather_gfx1201_v1.s"),
         "gemma4-scale-add" => (
@@ -1344,7 +1350,11 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     ("gemma4-rotary", "gemma4_rotary"),
-    ("gemma4-attention", "gemma4_attention"),
+    (
+        "gemma4-attention-tiled-sliding",
+        "gemma4_attention_tiled_sliding",
+    ),
+    ("gemma4-attention-tiled-full", "gemma4_attention_tiled_full"),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
     ("gemma4-kv-write", "gemma4_kv_write"),
@@ -2788,15 +2798,16 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_ELEMENT_THREADS",
         },
+        // **Gemma 4's tiled attention** (lever 1 of the 2026-12-03 profile): a seat's slot of tiles and its record.
         HostConstant {
-            generated: u64::from(kernels::gemma4::ATTENTION_WORKGROUP),
+            generated: kernels::attention_flash_wide::GEMMA4_SEAT_TILES as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_ATTENTION_THREADS",
+            constant: "GEMMA4_TILED_SLOT_TILES",
         },
         HostConstant {
-            generated: u64::from(kernels::gemma4::ATTENTION_GROUP_BYTES),
+            generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_ATTENTION_GROUP_BYTES",
+            constant: "GEMMA4_SEAT_RECORD_BYTES",
         },
         HostConstant {
             generated: u64::from(kernels::gemma4::KV_WRITE_WIDEST),

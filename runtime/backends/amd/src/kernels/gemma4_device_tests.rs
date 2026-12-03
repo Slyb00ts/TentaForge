@@ -6,9 +6,9 @@
 
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, AttentionArguments, GatherArguments, GeluArguments, Gemma4Kernel,
-    KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments,
-    RotaryArguments, ScaleAddArguments, gemma4_row_entry,
+    ActivationBlock, GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments,
+    PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments, RotaryArguments,
+    ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -1330,7 +1330,11 @@ fn attention_reference(
     for (row, (seat, position)) in rows.iter().enumerate() {
         let low = window.map_or(0, |window| (position + 1).saturating_sub(window));
         for index in 0..heads {
-            let q = &queries[(row * heads + index) * head..][..head];
+            // the query as the program takes it: rounded to half precision
+            let q: Vec<f32> = queries[(row * heads + index) * head..][..head]
+                .iter()
+                .map(|value| tenta_quant::fp16_to_f32(super::whisper_runner::half_bits(*value)))
+                .collect();
             let first = place.offset + (index / group) * head;
             let scores: Vec<f64> = (low..=*position)
                 .map(|at| {
@@ -1357,7 +1361,8 @@ fn attention_reference(
     out
 }
 
-/// The attention of `rows` on the card, the layer's arena found by its place's row.
+/// **The attention of `rows` on the card** (the tiled program of the reading's head), the layer's arena found by its
+/// place's row: one record a segment of consecutive rows of one seat, as the engine cuts a wave.
 fn attention_on_card(
     context: &NativeContext,
     runner: &mut WhisperRunner<Gemma4Kernel>,
@@ -1366,41 +1371,53 @@ fn attention_on_card(
     rows: &[(usize, usize)],
     reading: Reading,
 ) -> Vec<f32> {
-    let row_table: Vec<u8> = rows
-        .iter()
-        .flat_map(|(seat, position)| {
-            gemma4_row_entry(
-                cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
-                *position as u32,
-            )
-        })
-        .collect();
-    let row_table = buffer(context, &row_table);
     let q = buffer(context, &floats(queries));
     let out = buffer(context, &floats(&vec![0.5_f32; queries.len()]));
     let arena = reading.place.row as u64 * pool.arena_bytes();
-    let args = AttentionArguments::new(
-        out.va(),
-        q.va(),
-        PoolPlace {
-            keys: cards.keys.va() + arena,
-            values: cards.values.va() + arena,
-            row_bytes: (pool.row * 2) as u64,
-            offset: reading.place.offset as u64,
-        },
-        row_table.va(),
-        rows.len() as u64,
-        reading.heads as u64,
-        reading.key_heads as u64,
-        reading.head as u64,
-        reading.window.map(|window| window as u64),
-    )
-    .expect("the arguments");
+    let place = PoolPlace {
+        keys: cards.keys.va() + arena,
+        values: cards.values.va() + arena,
+        row_bytes: (pool.row * 2) as u64,
+        offset: reading.place.offset as u64,
+    };
+    let places: Vec<(u64, usize)> = rows
+        .iter()
+        .map(|(seat, position)| {
+            (
+                cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
+                *position,
+            )
+        })
+        .collect();
+    let row_bytes = (reading.heads * reading.head * 4) as u64;
+    let segments = super::gemma4::segments_of(&places);
+    let records: Vec<u8> = segments
+        .iter()
+        .flat_map(|segment| {
+            let at = segment.row as u64 * row_bytes;
+            TiledAttentionRecord::new(
+                out.va() + at,
+                q.va() + at,
+                place,
+                segment.table,
+                segment.first,
+                segment.rows,
+            )
+            .expect("a record")
+            .bytes()
+        })
+        .collect();
+    let records = buffer(context, &records);
+    let kernel = match (reading.head, reading.window) {
+        (256, Some(512)) => Gemma4Kernel::AttentionTiledSliding,
+        (512, None) => Gemma4Kernel::AttentionTiledFull,
+        other => panic!("no tiled program reads {other:?}"),
+    };
     run(
         runner,
-        Gemma4Kernel::Attention,
-        args.workgroups(),
-        &args.kernarg(),
+        kernel,
+        tiled_attention_workgroups(segments.len() as u32),
+        &records.va().to_le_bytes(),
     );
     out.read_f32(0, queries.len()).expect("read")
 }
@@ -1457,33 +1474,30 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-/// **The attention over the paged pool answers the reference within 2^-16 of the values' largest magnitude** (the
-/// reference scores a position as the card does, binary32 fused products in ascending order, and weighs and sums in
-/// `f64`), alone equal to batch, every layer read at the place `tenta_pool_runtime::KvRows` gives it: E2B's layout
-/// (35 layers, 15 owning, one key head: 9 rows of 512, two sliding layers a row at elements 0 and 256, a full layer a
-/// row) and a layout of two key heads (10 layers, 6 owning: rows of 1,024, two sliding layers a row at 0 and 512);
-/// owning layers of both kinds and shared layers at their producer's place; a sliding layer's window of 512 and one of
-/// 100, shorter than a tile. Eight query heads, rows of three seats whose blocks lie shuffled through the block table.
+/// **The tiled attention over the paged pool answers the reference within 2^-7 of the values' largest magnitude**
+/// (the reference takes the query rounded to half precision as the program does, scores a position in binary32 fused
+/// products in ascending order, and weighs and sums in `f64`; what is left is the program's weights in half precision,
+/// measured at 3.2·10^-3 at most on 2026-12-03, the bound about twice that), alone equal to batch, every layer read at the place
+/// `tenta_pool_runtime::KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head: 9 rows of 512, two
+/// sliding layers a row at elements 0 and 256, a full layer a row): owning layers of both kinds and shared layers at
+/// their producer's place, the sliding window of 512. Eight query heads, rows of three seats whose blocks lie shuffled
+/// through the block table; consecutive rows of a seat are one record, as the engine cuts a wave.
 ///
-/// **Mutation caught.** A window one position longer (`p − window` its first position) moves the rows past the window;
-/// the key head of the query head's group taken as head 0 moves the two-key-head layout's.
+/// **Mutation caught.** A window one position longer (`p − window` its first position) moves the rows past the window.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_attention_answers_the_reference_alone_and_in_a_batch() {
-    const TOLERANCE: f64 = 1.0 / (1 << 16) as f64;
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let heads = 8;
-    for (name, layers, owning, key_heads, read) in [
-        (
-            "e2b",
-            35_usize,
-            15_usize,
-            1_usize,
-            &[0_usize, 1, 4, 13, 14, 15, 19][..],
-        ),
-        ("two-key-heads", 10, 6, 2, &[0, 1, 4, 5, 6, 9][..]),
-    ] {
+    for (name, layers, owning, key_heads, read) in [(
+        "e2b",
+        35_usize,
+        15_usize,
+        1_usize,
+        &[0_usize, 1, 4, 13, 14, 15, 19][..],
+    )] {
         let (shape, rows) = layout(layers, owning, key_heads);
         if name == "e2b" {
             assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
@@ -1497,9 +1511,6 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
             assert_eq!(rows.place(kv.producer), Some(place), "{name} layer {layer}");
             readings.push((layer, kv.owns(layer), kv.widths.window, place, kv.widths));
         }
-        // the window shorter than a tile, on the second sliding layer
-        let (layer, owns, _, place, widths) = readings[1];
-        readings.push((layer, owns, Some(100), place, widths));
         for (layer, owns, window, place, widths) in readings {
             let reading = Reading {
                 place,
@@ -1553,13 +1564,14 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
 /// **A NaN or an infinity in a visible key or in a query answers a NaN head; the other heads and rows keep their
 /// numbers**: on E2B's first sliding layer, a key of `+∞` meeting a negative query value (a `−∞` score), a NaN key, a
 /// query head with an infinity and one with a NaN, beside clean rows, one of which ends before the NaN key's position;
-/// the clean values within 2^-16 of the reference, alone equal to batch.
+/// the clean values within 2^-7 of the reference (the tiled program's weights are half precision), alone equal to
+/// batch.
 ///
 /// **Mutation caught.** The `−∞` score left to weigh zero answers the first row's numbers.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
-    const TOLERANCE: f64 = 1.0 / (1 << 16) as f64;
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     const POSITIVE_INFINITY: u16 = 0x7c00;
     const HALF_NAN: u16 = 0x7e00;
     let context = card();
@@ -1649,6 +1661,159 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     assert_eq!(nan_heads, 2 * reading.heads + 2);
     assert!(worst <= TOLERANCE, "worst {worst:e}");
     assert_eq!(differing, 0);
+}
+
+/// E2B's first sliding layer and its first full layer, read as the engine reads them.
+fn e2b_readings() -> (KvRows, [Reading; 2]) {
+    let (shape, rows) = layout(35, 15, 1);
+    let reading = |layer: usize| {
+        let kv = shape.layer_kv(layer).expect("an attention layer");
+        Reading {
+            place: rows.place(layer).expect("a place"),
+            heads: 8,
+            key_heads: 1,
+            head: kv.widths.head_dim,
+            window: kv.widths.window,
+        }
+    };
+    let readings = [reading(0), reading(4)];
+    (rows, readings)
+}
+
+/// Every position from `first` through `last` of `seat`, one row each.
+fn run_of(seat: usize, first: usize, last: usize) -> Vec<(usize, usize)> {
+    (first..=last).map(|position| (seat, position)).collect()
+}
+
+/// **Consecutive rows of a seat in full and partial tiles of sixteen answer the reference, alone equal to batch**: on
+/// E2B's first sliding and first full layer, a run of 51 positions starting off the tile grid (590 to 640: three full
+/// tiles of the slot and one of three rows, whose windows start in four different key tiles), a run of 41 from
+/// position 0 (two full tiles and one of nine) and a single row, three records of one dispatch; each row then alone
+/// in a record of one row.
+///
+/// **Mutation caught.** The walk's end counted from the tile's first query rather than its last stops a run's later
+/// rows one tile short.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_a_batch() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, readings) = e2b_readings();
+    let pool = Pool::new(&rows);
+    let cards = PoolCards::new(&context, &pool);
+    let sites: Vec<(usize, usize)> =
+        [run_of(2, 590, 640), run_of(0, 0, 40), vec![(1, 700)]].concat();
+    for reading in readings {
+        let queries = attention_queries(sites.len(), reading.heads * reading.head, 91);
+        let want = attention_reference(&pool, &queries, &sites, reading);
+        let batch = attention_on_card(
+            &context,
+            &mut runner,
+            (&pool, &cards),
+            &queries,
+            &sites,
+            reading,
+        );
+        let worst = batch
+            .iter()
+            .zip(&want)
+            .map(|(got, want)| (f64::from(*got) - want).abs())
+            .fold(0.0_f64, f64::max)
+            / 0.8;
+        let differing = alone_against_batch(
+            &context,
+            &mut runner,
+            (&pool, &cards),
+            &queries,
+            &sites,
+            reading,
+            &batch,
+        );
+        println!(
+            "gemma4_attention_runs head={} window={:?} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
+            reading.head,
+            reading.window,
+            sites.len()
+        );
+        assert!(worst <= TOLERANCE, "head {}: worst {worst:e}", reading.head);
+        assert_eq!(differing, 0, "head {}", reading.head);
+    }
+}
+
+/// **A block the pool hands on keeps an earlier request's rows, and a clean seat reading it answers its own finite
+/// bits**: a seat whose last token is position 340 of a block that runs to 351, the positions 341 to 351 of its layer's
+/// keys and values NaN and infinities (an earlier request's leftovers), on E2B's first sliding and first full layer; the
+/// seat's 41 rows (300 to 340, the last tile of nine rows) and a decode row of another seat answer the bits of the same
+/// pool with those positions clean, every value finite.
+///
+/// **Mutation caught.** The value tile past the seat's length left unmasked answers NaN in every row of the run's last
+/// tile (zero weight times a NaN value).
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
+    const HALF_NAN: u16 = 0x7e00;
+    const NEGATIVE_INFINITY: u16 = 0xfc00;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, readings) = e2b_readings();
+    let clean = Pool::new(&rows);
+    let clean_cards = PoolCards::new(&context, &clean);
+    let sites: Vec<(usize, usize)> = [run_of(1, 300, 340), vec![(2, 77)]].concat();
+    let mut stale = Pool::new(&rows);
+    for reading in readings {
+        for position in 341..352 {
+            for element in 0..reading.head {
+                let at = stale.index(
+                    reading.place.row,
+                    1,
+                    position,
+                    reading.place.offset + element,
+                );
+                let leftover = if element % 3 == 0 {
+                    NEGATIVE_INFINITY
+                } else {
+                    HALF_NAN
+                };
+                stale.keys[at] = leftover;
+                stale.values[at] = leftover;
+            }
+        }
+    }
+    let stale_cards = PoolCards::new(&context, &stale);
+    for reading in readings {
+        let queries = attention_queries(sites.len(), reading.heads * reading.head, 93);
+        let want = attention_on_card(
+            &context,
+            &mut runner,
+            (&clean, &clean_cards),
+            &queries,
+            &sites,
+            reading,
+        );
+        let got = attention_on_card(
+            &context,
+            &mut runner,
+            (&stale, &stale_cards),
+            &queries,
+            &sites,
+            reading,
+        );
+        let differing = got
+            .iter()
+            .zip(&want)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        let finite = got.iter().all(|value| value.is_finite());
+        println!(
+            "gemma4_attention_recycled head={} window={:?} rows={} differing={differing} finite={finite}",
+            reading.head,
+            reading.window,
+            sites.len()
+        );
+        assert!(finite, "head {}", reading.head);
+        assert_eq!(differing, 0, "head {}", reading.head);
+    }
 }
 
 /// **The key/value write stores each row's keys and values at its seat's position in half precision, the bits of

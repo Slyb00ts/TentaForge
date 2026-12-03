@@ -629,7 +629,15 @@ mod tests {
             "the key/value write and the attention read the pool"
         );
         // the pool-reading kernels are pushed by the reading push alone, every time
-        for kernel in ["Gemma4Kernel::KvWrite", "Gemma4Kernel::Attention"] {
+        // (the attention's program is the layer's kind's, bound once and pushed by the reading push)
+        let flat = program.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(flat.matches("Gemma4Kernel::AttentionTiled").count(), 2);
+        assert!(flat.contains(
+            "let attention = if sliding { Gemma4Kernel::AttentionTiledSliding } else { Gemma4Kernel::AttentionTiledFull };"
+        ));
+        assert_eq!(flat.matches(" attention,").count(), 1);
+        assert!(flat.contains("self.runner.push_reading( attention,"));
+        for kernel in ["Gemma4Kernel::KvWrite"] {
             let mut seen = 0;
             for (at, _) in program.match_indices(&format!("{kernel},")) {
                 let before = program[..at].trim_end();
