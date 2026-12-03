@@ -15,7 +15,7 @@
 use super::gemm::half_bits;
 use super::product::{Product, batch_width, matrix_product};
 use super::program::{Dispatch, Program};
-use super::qwen::{DispatchRunner, half_arguments, sliced_workgroups};
+use super::qwen::{DispatchRunner, gemm_arguments, half_arguments, sliced_workgroups};
 use super::resident::{Kind, Plane, kernel_block_bytes};
 use crate::memory::MemoryBuffer;
 
@@ -23,9 +23,10 @@ use crate::memory::MemoryBuffer;
 const WIDEST: usize = 128;
 
 /// Gemma 4 E2B's `Q4_0` and `F16` products: (name, encoding, output rows, input columns).
-const SHAPES: [(&str, Kind, usize, usize); 8] = [
+const SHAPES: [(&str, Kind, usize, usize); 9] = [
     ("sliding query", Kind::Q40, 2_048, 1_536),
     ("key", Kind::Q40, 256, 1_536),
+    ("per-layer input gate", Kind::Q40, 512, 1_536),
     ("full attention output", Kind::Q40, 1_536, 4_096),
     ("gate", Kind::Q40, 6_144, 1_536),
     ("down", Kind::Q40, 1_536, 6_144),
@@ -131,12 +132,59 @@ fn dispatch(
     .expect("a whole tile")
 }
 
+/// A plane's three tiles: (program, tokens a tile, rows a workgroup).
+fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
+    use super::qwen::{
+        GEMM_BF16_ROWS_PER_GROUP, GEMM_BF16_TOKENS_PER_TILE, GEMM_MICRO_TOKENS_PER_TILE,
+        GEMM_NARROW_TOKENS_PER_TILE, GEMM_Q4_NARROW_ROWS_PER_GROUP, GEMM_Q4_ROWS_PER_GROUP,
+        GEMM_Q4_TOKENS_PER_TILE,
+    };
+    if kind == Kind::F16 {
+        return [
+            (
+                Program::F16GemmF16T16,
+                GEMM_MICRO_TOKENS_PER_TILE,
+                GEMM_BF16_ROWS_PER_GROUP,
+            ),
+            (
+                Program::F16GemmF16T32,
+                GEMM_NARROW_TOKENS_PER_TILE,
+                GEMM_BF16_ROWS_PER_GROUP,
+            ),
+            (
+                Program::F16GemmF16,
+                GEMM_BF16_TOKENS_PER_TILE,
+                GEMM_BF16_ROWS_PER_GROUP,
+            ),
+        ];
+    }
+    [
+        (
+            Program::Q40GemmF16T16,
+            GEMM_MICRO_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        (
+            Program::Q40GemmF16T32,
+            GEMM_NARROW_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        (
+            Program::Q40GemmF16,
+            GEMM_Q4_TOKENS_PER_TILE,
+            GEMM_Q4_ROWS_PER_GROUP,
+        ),
+    ]
+}
+
 /// **Every tile answers a row's bits, alone and in every wider pass, within 2^-16 of the sum of the
 /// terms' magnitudes of the exact reference** (the weights and activations the operand holds, summed
-/// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's seven `Q4_0` shapes and
-/// its `F16` one at
-/// one token and 16 (`T16`), 32 (`T32`), 64 and 128 (the wide tile at one and two token tiles), each
-/// pass's rows the bits of the 128-token pass's.
+/// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's eight `Q4_0` shapes and
+/// its `F16` one at one token and 16, 32, 64 and 128 through the product table, each pass's rows the
+/// bits of a pass of the engine's wave (256 tokens). **And the three tiles answer one another's bits
+/// at the wave's width**: `T16`, `T32` and the wide tile, each forced over the 256 tokens, answer the
+/// table's pass — which is what lets the table choose a `Q4_0` plane's tile by its shape
+/// (`product::Q40_WIDE_TILE_ROWS`).
 ///
 /// **Mutation caught.** Block `j`'s scale read from the other half of its dword (an odd block's `d`
 /// taken as an even one's) moves every product past the bound; an `F16` lane's dword pair permuted
@@ -145,36 +193,37 @@ fn dispatch(
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
     const BOUND: f64 = 1.0 / (1 << 16) as f64;
+    const WAVE: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     for (shape, (name, kind, rows, columns)) in SHAPES.into_iter().enumerate() {
         let seed = 0x40_0000 + shape as u64;
         let bytes = plane_bytes(kind, rows, columns, seed);
         let weights = upload(&runner, &bytes);
         let plane = Plane::row_major(0, rows, columns, kind, kernel_block_bytes(kind));
-        let input: Vec<f32> = (0..WIDEST * columns)
+        let input: Vec<f32> = (0..WAVE * columns)
             .map(|index| pseudo_random(seed ^ 0x33, index))
             .collect();
         let source = upload(&runner, &floats(&input));
         let tile = runner
-            .allocate_device((WIDEST * columns * 2) as u64)
+            .allocate_device((WAVE * columns * 2) as u64)
             .expect("a buffer");
         runner
             .submit(&[Dispatch {
                 program: Program::PrefillHalf,
                 barrier: true,
-                workgroups: sliced_workgroups(columns, WIDEST),
+                workgroups: sliced_workgroups(columns, WAVE),
                 arguments: half_arguments(tile.va(), source.va(), columns),
             }])
             .expect("the activation tile is written");
         let widest = runner
-            .allocate_device((WIDEST * rows * 4) as u64)
+            .allocate_device((WAVE * rows * 4) as u64)
             .expect("a buffer");
         // sixteen passes in one submission, so the figure is the products' and not the submission's
-        let passes = vec![dispatch(plane, &weights, &tile, &widest, WIDEST); 16];
+        let passes = vec![dispatch(plane, &weights, &tile, &widest, WAVE); 16];
         let took = runner.submit(&passes).expect("the widest pass runs") / 16;
-        let widest = widest.read_f32(0, WIDEST * rows).expect("read");
+        let widest = widest.read_f32(0, WAVE * rows).expect("read");
         let mut worst = 0.0_f64;
-        for token in (0..WIDEST).step_by(7) {
+        for token in (0..WAVE).step_by(7) {
             for row in (0..rows).step_by(13) {
                 let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
                 for column in 0..columns {
@@ -190,9 +239,9 @@ fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
             }
         }
         let mut differing = 0_usize;
-        for tokens in [1_usize, 16, 32, 64] {
+        for tokens in [1_usize, 16, 32, 64, 128] {
             let output = runner
-                .allocate_device((WIDEST * rows * 4) as u64)
+                .allocate_device((WAVE * rows * 4) as u64)
                 .expect("a buffer");
             let pass = dispatch(plane, &weights, &tile, &output, tokens);
             runner.submit(&[pass]).expect("the pass runs");
@@ -203,13 +252,42 @@ fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
                 .filter(|(a, b)| a.to_bits() != b.to_bits())
                 .count();
         }
+        let mut tiles_differing = 0_usize;
+        for (program, tokens_per_tile, rows_per_group) in tiles_of(kind) {
+            let output = runner
+                .allocate_device((WAVE * rows * 4) as u64)
+                .expect("a buffer");
+            let mut pass = dispatch(plane, &weights, &tile, &output, WAVE);
+            let token_tiles = WAVE / tokens_per_tile;
+            pass.program = program;
+            pass.workgroups = (rows / rows_per_group * token_tiles) as u32;
+            pass.arguments = gemm_arguments(
+                output.va(),
+                weights.va(),
+                tile.va(),
+                rows,
+                columns,
+                token_tiles,
+                0,
+                false,
+                0,
+            );
+            runner.submit(&[pass]).expect("the pass runs");
+            let got = output.read_f32(0, WAVE * rows).expect("read");
+            tiles_differing += got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
         println!(
             "q4_0_product shape=\"{name}\" kind={kind:?} rows={rows} columns={columns} worst_relative={worst:.3e} \
-             alone_against_batch={differing} widest_us={:.1}",
+             alone_against_batch={differing} tiles_against_the_table={tiles_differing} widest_us={:.1}",
             took.as_secs_f64() * 1e6
         );
         assert!(worst <= BOUND, "{name}: worst {worst:e}");
         assert_eq!(differing, 0, "{name}");
+        assert_eq!(tiles_differing, 0, "{name}: a forced tile");
     }
 }
 

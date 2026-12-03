@@ -177,6 +177,12 @@ fn streamed_tile(plane: Plane) -> bool {
 /// The fewest rows a plane streams its 33-to-64-token product over ([`streamed_tile`]).
 pub const STREAMED_MIN_ROWS: usize = 2_048;
 
+/// **The fewest output rows a `Q4_0` plane takes the wide tile at** (gfx1201, measured on the R9700 at
+/// 64, 128 and 256 tokens over Gemma 4 E2B's shapes, `evidence/TF-P02-104/gemma4-amd-q4-0-tiles-20261203.md`).
+pub const Q40_WIDE_TILE_ROWS: usize = 1_024;
+/// **The most output rows a `Q4_0` plane takes the sixteen-token tile at, at every width.**
+pub const GEMM_Q40_MICRO_TILE_ROWS: usize = 256;
+
 fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, usize, u32) {
     // **A `Q4_0` or `F16` plane has no single-token form** (Gemma 4): a single token is column zero
     // of the sixteen-token tile its engine always writes, so a row alone answers the bits every wider
@@ -355,6 +361,23 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
             GEMM_Q4_NARROW_ROWS_PER_GROUP,
         ),
         (Kind::Q40, false, true) => (
+            Program::Q40GemmF16T32,
+            GEMM_NARROW_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        // **A `Q4_0` plane under [`Q40_WIDE_TILE_ROWS`] rows keeps a narrow tile at every width**:
+        // the wide tile's 128-row groups leave such a plane at most a few dozen workgroups on
+        // gfx1201's 64 units, and every tile answers a row the same bits
+        // (`q4_0_product_device_tests`), so the choice is the plane's shape alone. Gemma 4 E2B's
+        // key, value and input-gate planes (256 rows) take the sixteen-token tile, its per-layer
+        // input planes (512 rows) the thirty-two. Its 1,536-row planes stay wide: the thirty-two
+        // ran faster alone and slower inside the engine's passes (the down product 9 % slower).
+        (Kind::Q40, false, false) if plane.rows <= GEMM_Q40_MICRO_TILE_ROWS => (
+            Program::Q40GemmF16T16,
+            GEMM_MICRO_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        (Kind::Q40, false, false) if plane.rows < Q40_WIDE_TILE_ROWS => (
             Program::Q40GemmF16T32,
             GEMM_NARROW_TOKENS_PER_TILE,
             GEMM_Q4_NARROW_ROWS_PER_GROUP,
@@ -1725,6 +1748,31 @@ mod tests {
             assert_eq!(
                 program, expected,
                 "{kind:?} at shift {shift} over {tokens} tokens"
+            );
+        }
+    }
+
+    /// **A `Q4_0` plane's tile is its shape's at every width past thirty-two** (`Q40_WIDE_TILE_ROWS`):
+    /// Gemma 4 E2B's 256-row planes keep the sixteen-token tile, its 512-row planes the thirty-two,
+    /// and its 1,536-row planes and wider take the wide tile. The token tiles stay a power of two.
+    #[test]
+    fn a_q4_0_planes_tile_is_its_shapes() {
+        for (rows, tokens, expected, tiles) in [
+            (256, 64, Program::Q40GemmF16T16, 4),
+            (256, 256, Program::Q40GemmF16T16, 16),
+            (512, 64, Program::Q40GemmF16T32, 2),
+            (512, 256, Program::Q40GemmF16T32, 8),
+            (1_536, 256, Program::Q40GemmF16, 4),
+            (2_048, 256, Program::Q40GemmF16, 4),
+            (6_144, 64, Program::Q40GemmF16, 1),
+        ] {
+            let (program, tokens_per_tile, _) =
+                matrix_program(plane(Kind::Q40, 0, rows), tokens, false);
+            assert_eq!(program, expected, "{rows} rows over {tokens} tokens");
+            assert_eq!(
+                super::token_tiles(tokens, tokens_per_tile).expect("whole tiles"),
+                tiles,
+                "{rows} rows over {tokens} tokens"
             );
         }
     }
