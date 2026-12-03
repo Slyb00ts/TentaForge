@@ -1381,6 +1381,7 @@ impl Gemma4Engine {
         let (mut state, mut inputs, mut rows, mut half) = (state, inputs, count, 0_usize);
         let mut stopped = false;
         let mut cut = false;
+        let mut chained_in = false;
         for ordinal in 0..self.layers.len() {
             if Some(ordinal) == self.skip_from && self.skip {
                 if deciding.is_empty() {
@@ -1394,7 +1395,13 @@ impl Gemma4Engine {
                 }
                 (state, inputs, rows, half, cut) = (kept, kept_inputs, deciding.len(), 1, true);
             }
-            self.layer(pool, ordinal, state, inputs, rows, half)?;
+            // the next layer's attention norm chained into this layer's end, where the next layer runs on the
+            // same rows (not across the skip's cut)
+            let next = ordinal + 1;
+            let chained = next < self.layers.len() && !(Some(next) == self.skip_from && self.skip);
+            let chain = chained.then(|| self.layers[next].attention_norm);
+            self.layer(pool, ordinal, state, inputs, rows, half, chained_in, chain)?;
+            chained_in = chained;
         }
         #[cfg(test)]
         match self.fail_after_waves {
@@ -1448,8 +1455,10 @@ impl Gemma4Engine {
     }
 
     /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table of the `half`'th
-    /// rows (the wave's, or the rows read past the skip).
-    #[allow(clippy::too_many_lines)]
+    /// rows (the wave's, or the rows read past the skip). Where `normed_in`, the layer before already wrote this
+    /// layer's attention norm and its tile; where `chain` names the next layer's attention norm weight, this layer's
+    /// last norm writes that norm and its tile in the same dispatch (the same bits as a norm that read the state).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn layer(
         &mut self,
         pool: &Gemma4PoolView,
@@ -1458,6 +1467,8 @@ impl Gemma4Engine {
         inputs: u64,
         rows: usize,
         half: usize,
+        normed_in: bool,
+        chain: Option<u64>,
     ) -> io::Result<()> {
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
@@ -1509,7 +1520,9 @@ impl Gemma4Engine {
         let kv_width = figures.kv_heads * head;
         let tile = s(&scratch.tile);
         // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
-        self.norm_tiled(normed, state, norms.0, rows, false, None)?;
+        if !normed_in {
+            self.norm_tiled(normed, state, norms.0, rows, false, None)?;
+        }
         self.product(query, q, rows)?;
         if let Some((key, value, _)) = key_value {
             self.product(key, k, rows)?;
@@ -1615,15 +1628,34 @@ impl Gemma4Engine {
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.product(projection, projected, rows)?;
-        self.norm(
+        let Some(next) = chain else {
+            return self.norm(
+                state,
+                projected,
+                Some(norms.5),
+                rows,
+                hidden,
+                true,
+                Some(norms.6),
+            );
+        };
+        // (and the next layer's x = rms(h) · w_attn with its tile, from the h it stores)
+        let args = NormArguments::new(
             state,
             projected,
-            Some(norms.5),
-            rows,
-            hidden,
-            true,
-            Some(norms.6),
+            Some(self.constants.va() + norms.5),
+            rows as u64,
+            hidden as u64,
+            figures.epsilon,
         )
+        .and_then(|args| {
+            args.adding()
+                .scaled_by(self.constants.va() + norms.6)
+                .then_norm(Some(self.constants.va() + next), normed)
+        })
+        .and_then(|args| args.tiling(tile))
+        .map_err(argument)?;
+        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
 }
 

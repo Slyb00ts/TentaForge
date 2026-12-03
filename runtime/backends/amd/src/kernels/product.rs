@@ -369,8 +369,8 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
         // the wide tile's 128-row groups leave such a plane at most a few dozen workgroups on
         // gfx1201's 64 units, and every tile answers a row the same bits
         // (`q4_0_product_device_tests`), so the choice is the plane's shape alone. Gemma 4 E2B's
-        // key, value and input-gate planes (256 rows) take the sixteen-token tile, its per-layer
-        // input planes (512 rows) the thirty-two. Its 1,536-row planes stay wide: the thirty-two
+        // sliding key and value planes and its input gate (256 rows) take the sixteen-token tile,
+        // its full-attention key and value planes (512 rows) the thirty-two. Its 1,536-row planes stay wide: the thirty-two
         // ran faster alone and slower inside the engine's passes (the down product 9 % slower).
         (Kind::Q40, false, false) if plane.rows <= GEMM_Q40_MICRO_TILE_ROWS => (
             Program::Q40GemmF16T16,

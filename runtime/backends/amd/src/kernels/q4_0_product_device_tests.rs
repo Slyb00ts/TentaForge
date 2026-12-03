@@ -26,7 +26,7 @@ const WIDEST: usize = 128;
 const SHAPES: [(&str, Kind, usize, usize); 9] = [
     ("sliding query", Kind::Q40, 2_048, 1_536),
     ("key", Kind::Q40, 256, 1_536),
-    ("per-layer input gate", Kind::Q40, 512, 1_536),
+    ("full attention key", Kind::Q40, 512, 1_536),
     ("full attention output", Kind::Q40, 1_536, 4_096),
     ("gate", Kind::Q40, 6_144, 1_536),
     ("down", Kind::Q40, 1_536, 6_144),
