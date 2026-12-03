@@ -53,7 +53,8 @@ use tenta_schedule::rotary::{
 };
 use tenta_schedule::shared_kv::{RowsRead, rows_read, skip_from};
 
-/// Rows one wave carries: the pass ceiling, the dense engine's prompt pass (a served chunk of 256 tokens is one wave).
+/// Rows one prompt wave carries, as the dense engine's `CHUNK_TOKENS` (a served chunk of 256 tokens is one wave); the
+/// host's pass ceiling of 128 rows bounds a step's seats, not this.
 pub(crate) const GEMMA4_WAVE_ROWS: usize = 256;
 
 /// Rows of logits one wave reads at most: the head's rows on the card and across the bus. A wave is cut where its

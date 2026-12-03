@@ -100,6 +100,8 @@ mod fp8_prompt_card_tests;
 #[cfg(test)]
 mod greedy_card_tests;
 #[cfg(test)]
+mod head_skip_card_tests;
+#[cfg(test)]
 mod host_tier_card_tests;
 #[cfg(test)]
 mod kv_budget_card_tests;

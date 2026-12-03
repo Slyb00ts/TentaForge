@@ -686,7 +686,7 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
 }
 
 /// **A prompt past the sliding window answers the same bits whatever its chunks**: a prompt of 600 tokens in one step
-/// (five waves, each a record whose rows start where the wave before stopped), in chunks of 100 and in chunks of 77
+/// (three waves, each a record whose rows start where the wave before stopped), in chunks of 100 and in chunks of 77
 /// (neither a multiple of a tile of sixteen, so a chunk's rows start at every offset of the key grid and a tile of
 /// queries holds rows of two chunks' grids), then two decode tokens; every logits row of each is the one-step prompt's
 /// bits.

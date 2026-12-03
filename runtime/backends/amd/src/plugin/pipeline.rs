@@ -217,7 +217,7 @@ impl LoadedModel {
         &mut self,
         seat: usize,
         request: &StepRequest,
-        into: &mut [f32],
+        into: Option<&mut [f32]>,
     ) -> AmdPluginResult<Duration> {
         let first = usize::try_from(request.first_position)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position past the host"))?;
@@ -229,7 +229,7 @@ impl LoadedModel {
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
             })?;
-            let mut row = Some(into);
+            let mut row = Some(super::resident::decode_row(into)?);
             let words: Vec<StageWord<'_, ResidentEngine, ()>> = (0..count)
                 .map(|stage| {
                     let mut target = if stage + 1 == count { row.take() } else { None };
@@ -263,11 +263,12 @@ impl LoadedModel {
         }
         let chunk = self.precision.pass;
         let tokens = request.tokens.as_slice();
+        let decides = into.is_some();
         let pieces: Vec<(usize, usize, bool)> = (0..tokens.len())
             .step_by(chunk)
             .map(|offset| {
                 let width = chunk.min(tokens.len() - offset);
-                (offset, width, offset + width == tokens.len())
+                (offset, width, decides && offset + width == tokens.len())
             })
             .collect();
         let pieces = &pieces;
@@ -302,16 +303,8 @@ impl LoadedModel {
         let row = answers
             .into_iter()
             .last()
-            .and_then(|last| last.into_iter().flatten().last())
-            .ok_or(AmdPluginRefusal::NoResidentModel(
-                "a step that decides a token answers a logits row",
-            ))?;
-        if row.len() != into.len() {
-            return Err(AmdPluginRefusal::NoResidentModel(
-                "the engine answered a row that is not this model's vocabulary",
-            ));
-        }
-        into.copy_from_slice(&row);
+            .and_then(|last| last.into_iter().flatten().last());
+        super::resident::answer_row(into, row)?;
         Ok(started.elapsed())
     }
 

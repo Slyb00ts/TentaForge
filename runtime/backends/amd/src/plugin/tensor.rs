@@ -1597,7 +1597,7 @@ impl LoadedModel {
         &mut self,
         seat: usize,
         request: &StepRequest,
-        into: &mut [f32],
+        into: Option<&mut [f32]>,
     ) -> AmdPluginResult<Duration> {
         let first = usize::try_from(request.first_position)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position past the host"))?;
@@ -1607,6 +1607,7 @@ impl LoadedModel {
         // stream at a rate the sixteen-row tile of a batched step does not reach (`Mxfp4GemmF16T1`
         // against `T16`), and which answer the same row bit for bit (the row-exact rule).
         if let ([token], ResidentEngine::Mixed(_)) = (request.tokens.as_slice(), &self.engine) {
+            let into = super::resident::decode_row(into)?;
             self.admit_unfenced()?;
             let vocabulary = self.vocabulary;
             scratch(&mut self.tensor_rows, self.stages.len(), vocabulary);
@@ -1662,6 +1663,7 @@ impl LoadedModel {
             return Ok(elapsed);
         }
         if let [token] = request.tokens.as_slice() {
+            let into = super::resident::decode_row(into)?;
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
             })?;
@@ -1706,7 +1708,7 @@ impl LoadedModel {
         while offset < request.tokens.len() {
             let width = chunk.min(request.tokens.len() - offset);
             let piece = &request.tokens[offset..offset + width];
-            let decide = offset + width == request.tokens.len();
+            let decide = into.is_some() && offset + width == request.tokens.len();
             let base = first + offset;
             let word = |engine: &mut ResidentEngine| {
                 engine.select(chosen)?;
@@ -1761,15 +1763,7 @@ impl LoadedModel {
             }
             offset += width;
         }
-        let row = row.ok_or(AmdPluginRefusal::NoResidentModel(
-            "a step that decides a token answers a logits row",
-        ))?;
-        if row.len() != into.len() {
-            return Err(AmdPluginRefusal::NoResidentModel(
-                "the engine answered a row that is not this model's vocabulary",
-            ));
-        }
-        into.copy_from_slice(&row);
+        super::resident::answer_row(into, row)?;
         Ok(elapsed)
     }
 

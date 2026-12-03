@@ -1717,6 +1717,38 @@ impl LoadedModel {
         request: &StepRequest,
         into: &mut [f32],
     ) -> io::Result<()> {
+        self.step_chunk(seat, request, Some(into))
+    }
+
+    /// **[`Self::step_into`] where `into` may be absent**: a prompt chunk that decides no token
+    /// (`SeatPrefillChunk::decides` false) asks its engine for no head, on every road, so no pass
+    /// runs the rows past the last key/value write or the vocabulary product for a row nothing
+    /// reads. Its writes are the deciding chunk's, bit for bit. A decode token, and a Whisper
+    /// window, answer their row whatever is asked (their words have no road without one): a
+    /// scratch row nothing reads.
+    fn step_chunk(
+        &mut self,
+        seat: usize,
+        request: &StepRequest,
+        into: Option<&mut [f32]>,
+    ) -> io::Result<()> {
+        let answers_a_row =
+            request.tokens.len() == 1 || matches!(self.engine, ResidentEngine::Whisper(_));
+        match into {
+            None if answers_a_row => {
+                let mut scratch = vec![0.0_f32; self.vocabulary];
+                self.step_answering(seat, request, Some(&mut scratch))
+            }
+            into => self.step_answering(seat, request, into),
+        }
+    }
+
+    fn step_answering(
+        &mut self,
+        seat: usize,
+        request: &StepRequest,
+        mut into: Option<&mut [f32]>,
+    ) -> io::Result<()> {
         self.admit_vocabulary_head().map_err(io::Error::other)?;
         if self.pending.get(seat).is_some_and(Option::is_some) {
             return Err(io::Error::new(
@@ -1767,7 +1799,7 @@ impl LoadedModel {
                         tokens: request.tokens.clone(),
                     }])
                     .map_err(crate::kernels::whisper::AmdWhisperRefusal::into_io)?;
-                engine.logits_into(0, into)?;
+                engine.logits_into(0, answered(&mut into)?)?;
                 (None, began.elapsed())
             }
             ResidentEngine::Dense(engine) => {
@@ -1776,23 +1808,27 @@ impl LoadedModel {
                     let at = u32::try_from(first).map_err(|_| {
                         io::Error::other("a position exceeds what the device can name")
                     })?;
-                    (None, engine.decode_step_logits_into(*token, at, into)?)
+                    let row = answered(&mut into)?;
+                    (None, engine.decode_step_logits_into(*token, at, row)?)
                 } else {
-                    let (row, elapsed) = engine.prefill_span(&request.tokens, first, true)?;
-                    (Some(row), elapsed)
+                    let (row, elapsed) =
+                        engine.prefill_span(&request.tokens, first, into.is_some())?;
+                    (into.is_some().then_some(row), elapsed)
                 }
             }
             ResidentEngine::Mixed(engine) => {
                 engine.select_seat(seat)?;
                 if let [token] = request.tokens.as_slice() {
-                    (None, engine.decode_logits_into(*token, first, into)?)
+                    let row = answered(&mut into)?;
+                    (None, engine.decode_logits_into(*token, first, row)?)
                 } else {
-                    let (row, elapsed) = engine.prefill_span(&request.tokens, first, true)?;
-                    (Some(row), elapsed)
+                    let (row, elapsed) =
+                        engine.prefill_span(&request.tokens, first, into.is_some())?;
+                    (into.is_some().then_some(row), elapsed)
                 }
             }
         };
-        if let Some(row) = row {
+        if let (Some(row), Some(into)) = (row, into) {
             let row = row.ok_or_else(|| {
                 io::Error::other("a step that decides a token answers a logits row")
             })?;
@@ -6576,7 +6612,7 @@ impl LoadedModel {
                 seat: Some(chunk.slot),
             };
             let mut pick = None;
-            let into: &mut [f32] = if chunk.decides {
+            let into: Option<&mut [f32]> = if chunk.decides {
                 let answer = rows
                     .get_mut(next)
                     .ok_or(AmdPluginRefusal::PrefillRowsPartial(
@@ -6584,12 +6620,12 @@ impl LoadedModel {
                     ))?;
                 next += 1;
                 match answer {
-                    RowAnswer::Row(row) => row,
+                    RowAnswer::Row(row) => Some(&mut **row),
                     // a lone chunk's pick is the scan of its row, answered into scratch
                     RowAnswer::Pick(record) => {
                         pick = Some(record);
                         scratch.resize(self.vocabulary, 0.0);
-                        scratch.as_mut_slice()
+                        Some(scratch.as_mut_slice())
                     }
                     RowAnswer::Sampled(..) | RowAnswer::Speculative(..) => {
                         return Err(AmdPluginRefusal::MalformedStepPayload(
@@ -6598,11 +6634,11 @@ impl LoadedModel {
                     }
                 }
             } else {
-                scratch.resize(self.vocabulary, 0.0);
-                scratch.as_mut_slice()
+                // a chunk that decides nothing asks its engine for no head (no row is read)
+                None
             };
-            // `step_into` leaves the seat's occupancy unknown whatever it answers, as a lone step
-            if let Err(error) = self.step_into(*seat, &request, into) {
+            // `step_chunk` leaves the seat's occupancy unknown whatever it answers, as a lone step
+            if let Err(error) = self.step_chunk(*seat, &request, into) {
                 return Err(partial(ran, device_refusal(&error)));
             }
             ran = true;
@@ -7443,7 +7479,7 @@ impl LoadedModel {
         &mut self,
         seat: usize,
         request: &StepRequest,
-        into: &mut [f32],
+        into: Option<&mut [f32]>,
     ) -> AmdPluginResult<std::time::Duration> {
         if self.tensor {
             return self.tensor_step(seat, request, into);
@@ -7455,6 +7491,7 @@ impl LoadedModel {
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position past the host"))?;
         let chosen = crate::kernels::chunk::Seat::admitted(seat);
         if let [token] = request.tokens.as_slice() {
+            let into = decode_row(into)?;
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
             })?;
@@ -7479,7 +7516,7 @@ impl LoadedModel {
         while offset < request.tokens.len() {
             let width = chunk.min(request.tokens.len() - offset);
             let piece = &request.tokens[offset..offset + width];
-            let decide = offset + width == request.tokens.len();
+            let decide = into.is_some() && offset + width == request.tokens.len();
             let base = first + offset;
             let answers = self.through_stages(device_refusal, |engine| {
                 engine.select(chosen)?;
@@ -7499,15 +7536,7 @@ impl LoadedModel {
             }
             offset += width;
         }
-        let row = row.ok_or(AmdPluginRefusal::NoResidentModel(
-            "a step that decides a token answers a logits row",
-        ))?;
-        if row.len() != into.len() {
-            return Err(AmdPluginRefusal::NoResidentModel(
-                "the engine answered a row that is not this model's vocabulary",
-            ));
-        }
-        into.copy_from_slice(&row);
+        answer_row(into, row)?;
         Ok(elapsed)
     }
 
@@ -14703,4 +14732,37 @@ mod seat_short_tests {
         );
         assert_eq!(no_slot.acquire_record().status(), Status::BUSY);
     }
+}
+
+/// The row a word that always answers one writes into: a decode token's, a Whisper window's
+/// (`step_chunk` gives them a scratch row where none is asked).
+fn answered<'a>(into: &'a mut Option<&mut [f32]>) -> io::Result<&'a mut [f32]> {
+    into.as_deref_mut()
+        .ok_or_else(|| io::Error::other("a decode token or a Whisper window answers its row"))
+}
+
+/// The row a spanned decode token writes into (`step_chunk` gives it a scratch row where none is
+/// asked).
+pub(super) fn decode_row(into: Option<&mut [f32]>) -> AmdPluginResult<&mut [f32]> {
+    into.ok_or(AmdPluginRefusal::MalformedStepPayload(
+        "a decode token answers its row",
+    ))
+}
+
+/// **A spanned prompt's row into `into`**, where its word asks for one: the last piece's row, of
+/// the model's vocabulary; a prompt that asks for none ran no head and answers nothing.
+pub(super) fn answer_row(into: Option<&mut [f32]>, row: Option<Vec<f32>>) -> AmdPluginResult<()> {
+    let Some(into) = into else {
+        return Ok(());
+    };
+    let row = row.ok_or(AmdPluginRefusal::NoResidentModel(
+        "a step that decides a token answers a logits row",
+    ))?;
+    if row.len() != into.len() {
+        return Err(AmdPluginRefusal::NoResidentModel(
+            "the engine answered a row that is not this model's vocabulary",
+        ));
+    }
+    into.copy_from_slice(&row);
+    Ok(())
 }
