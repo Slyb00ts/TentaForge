@@ -11,8 +11,8 @@ use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments,
-    PoolPlace, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
+    GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, NormArguments, PoolPlace,
+    ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
     tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -1419,6 +1419,11 @@ fn attention_on_card(
 ) -> Vec<f32> {
     let q = buffer(context, &floats(queries));
     let out = buffer(context, &floats(&vec![0.5_f32; queries.len()]));
+    let width = reading.heads * reading.head;
+    let tile = buffer(
+        context,
+        &vec![0_u8; rows.len().next_multiple_of(16) * width * 2],
+    );
     let arena = reading.place.row as u64 * pool.arena_bytes();
     let place = PoolPlace {
         keys: cards.keys.va() + arena,
@@ -1449,6 +1454,7 @@ fn attention_on_card(
                 segment.first,
                 segment.rows,
             )
+            .and_then(|record| record.tiling(tile.va(), segment.row))
             .expect("a record")
             .bytes()
         })
@@ -1465,7 +1471,22 @@ fn attention_on_card(
         tiled_attention_workgroups(segments.len() as u32),
         &records.va().to_le_bytes(),
     );
-    out.read_f32(0, queries.len()).expect("read")
+    let answered = out.read_f32(0, queries.len()).expect("read");
+    // **the products' tile of the stored rows is `PrefillHalf`'s bits of them** (a NaN any NaN)
+    let halves = tile_rows(&tile, rows.len(), width);
+    let off = halves
+        .iter()
+        .zip(&answered)
+        .filter(|(half, value)| {
+            let want = tenta_quant::encode::f32_to_fp16(**value);
+            **half != want && !(value.is_nan() && **half & 0x7c00 == 0x7c00 && **half & 0x3ff != 0)
+        })
+        .count();
+    assert_eq!(
+        off, 0,
+        "the attention's tile against PrefillHalf's bits of its rows"
+    );
+    answered
 }
 
 /// Each row of `rows` alone on the card against its bits in `batch`: the values that differ.
@@ -1938,16 +1959,19 @@ fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
     }
 }
 
-/// **The key/value write stores each row's keys and values at its seat's position in half precision, the bits of
-/// `tenta_quant`'s `f32_to_fp16` for every finite value and a NaN for a NaN, and nothing else**: E2B's second sliding
-/// layer (elements 256 to 511 of rows of 512) and the two-key-head layout's full layer (rows of 1,024 whole), rows of
-/// three seats whose blocks lie shuffled, the values spread over every binade a half holds, its subnormals, its overflow
-/// to infinity, both zeros and NaN; every other element of the pool keeps its bits.
+/// **A norm's pool write stores each row's normed heads at its seat's position in half precision, the bits of
+/// `tenta_quant`'s `f32_to_fp16` of the values it stores for every finite value and a NaN for a NaN, and nothing
+/// else**: E2B's second sliding layer (elements 256 to 511 of rows of 512, one head of 256) and the two-key-head
+/// layout's full layer (rows of 1,024 whole, two heads of 512), rows of three seats whose blocks lie shuffled, the
+/// inputs spread over many binades with both zeros, and a NaN that makes its head's every value a NaN; every other
+/// element of the pool keeps its bits. The keys' norm (with its weight) into the key pool, the values' (none) into the
+/// value pool.
 ///
-/// **Mutation caught.** The value pool's row taken from the key pool's base moves every value.
+/// **Mutation caught.** The head's elements taken at the place's offset alone (no `head · W`) moves every second head
+/// of the two-key-head layout.
 #[test]
 #[ignore = "opens /dev/kfd"]
-fn the_kv_write_stores_half_rows_at_their_seats_positions() {
+fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let sites = [
@@ -1971,13 +1995,14 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
             let mut values = activations(sites.len(), width, seed);
             for (index, value) in values.iter_mut().enumerate() {
                 *value = match index % 11 {
+                    // one NaN, in the second row's first head
+                    _ if index == width + 6 => f32::NAN,
                     0 => *value * 70_000.0,
                     1 => *value * 1e-6,
                     2 => *value * 1e-9,
                     3 => -0.0,
                     4 => 65_519.0,
                     5 => 65_520.0,
-                    6 if index % 77 == 6 => f32::NAN,
                     _ => *value * (1 << (index % 13)) as f32,
                 };
             }
@@ -1998,26 +2023,44 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
             buffer(&context, &floats(&keys)),
             buffer(&context, &floats(&values)),
         );
+        let (kn, vn) = (
+            buffer(&context, &floats(&vec![0.0; keys.len()])),
+            buffer(&context, &floats(&vec![0.0; values.len()])),
+        );
+        let weight = buffer(&context, &floats(&activations(1, width / key_heads, 85)));
         let arena = place.row as u64 * pool.arena_bytes();
-        let args = KvWriteArguments::new(
-            kb.va(),
-            vb.va(),
-            PoolPlace {
-                keys: cards.keys.va() + arena,
-                values: cards.values.va() + arena,
-                row_bytes: (pool.row * 2) as u64,
-                offset: place.offset as u64,
-            },
-            row_table.va(),
-            sites.len() as u64,
-            width as u64,
-        )
-        .expect("the arguments");
-        run(
-            &mut runner,
-            Gemma4Kernel::KvWrite,
-            args.workgroups(),
-            &args.kernarg(),
+        let pool_place = PoolPlace {
+            keys: cards.keys.va() + arena,
+            values: cards.values.va() + arena,
+            row_bytes: (pool.row * 2) as u64,
+            offset: place.offset as u64,
+        };
+        for (out, x, weight, values_side) in [
+            (kn.va(), kb.va(), Some(weight.va()), false),
+            (vn.va(), vb.va(), None, true),
+        ] {
+            let args = NormArguments::new(
+                out,
+                x,
+                weight,
+                (sites.len() * key_heads) as u64,
+                (width / key_heads) as u64,
+                1e-6,
+            )
+            .and_then(|args| {
+                args.pooling(pool_place, values_side, row_table.va(), key_heads as u64)
+            })
+            .expect("the arguments");
+            run(
+                &mut runner,
+                Gemma4Kernel::Norm,
+                args.workgroups(),
+                &args.kernarg(),
+            );
+        }
+        let (keys, values) = (
+            kn.read_f32(0, keys.len()).expect("read"),
+            vn.read_f32(0, values.len()).expect("read"),
         );
         let read = |side: &MemoryBuffer, count: usize| -> Vec<u16> {
             let mut bytes = vec![0_u8; count * 2];
@@ -2054,7 +2097,7 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
             }
         }
         println!(
-            "gemma4_kv_write {name} place={}+{} width={width} rows={} nans={nans} differing={differing}",
+            "gemma4_norm_pool {name} place={}+{} width={width} rows={} nans={nans} differing={differing}",
             place.row,
             place.offset,
             sites.len()

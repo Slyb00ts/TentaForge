@@ -73,6 +73,12 @@ struct Geometry {
     /// **Pairs of waves a workgroup's key walk is shared by, over fixed ranges of the absolute key
     /// grid** (Gemma 4's full layers, 2026-12-03): see [`Walk`]. `None` walks one pair over every tile.
     walk: Option<Walk>,
+    /// **The output also stored as the products' half-precision tile** (Gemma 4's waves, 2026-12-03):
+    /// each stored row rounded by `v_cvt_f16_f32` at its place in `PrefillHalf`'s lane-major tile of
+    /// the rows' width (`heads · head_dim`), the tile's address at the seat record's `0x28` and the
+    /// seat's first row's token of the tile at `0x3c`; a null tile stores none. The output projection
+    /// then reads the tile without a `PrefillHalf` pass of its own, bit for bit.
+    tile_out: bool,
 }
 
 /// **A key walk shared by pairs of waves over fixed absolute ranges** (Gemma 4's full layers; the
@@ -129,6 +135,7 @@ const QWEN35: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **One card's share of `qwen35`'s heads on a tensor-parallel group** (TF-P02-095 S13 for the
@@ -153,6 +160,7 @@ const fn qwen35_share(key_heads: usize) -> Geometry {
         grid: false,
         seat_tiles: 1,
         walk: None,
+        tile_out: false,
     }
 }
 
@@ -176,6 +184,7 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
         grid: false,
         seat_tiles: 1,
         walk: None,
+        tile_out: false,
     }
 }
 
@@ -188,6 +197,7 @@ const fn qwen35_grid(key_heads: usize) -> Geometry {
         grid: true,
         seat_tiles: 1,
         walk: None,
+        tile_out: false,
         ..qwen35_share(key_heads)
     }
 }
@@ -210,6 +220,7 @@ const QWEN3: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **The routed engine's layers** (OLMoE-1B-7B, ADR-0066 amendment of 2026-11-05): sixteen heads of
@@ -231,6 +242,7 @@ const MHA128: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
@@ -250,6 +262,7 @@ const QWEN3_32: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
@@ -270,6 +283,7 @@ const LLAMA_BIDIRECTIONAL: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **The DFlash drafter's attention** (TF-P02-021): thirty-two heads of one hundred and
@@ -292,6 +306,7 @@ const DFLASH: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **Workgroups the DSpine drafter's attention cuts each head's key walk into** (TF-P02-104 S3): its
@@ -326,6 +341,7 @@ const DSPINE: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 /// **One rank's share of the DSpine drafter's heads over a tensor pair** (TF-P02-104 S4, the drafter
@@ -369,6 +385,7 @@ const GEMMA_SLIDING: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 const GEMMA_FULL: Geometry = Geometry {
@@ -386,6 +403,7 @@ const GEMMA_FULL: Geometry = Geometry {
     grid: false,
     seat_tiles: 1,
     walk: None,
+    tile_out: false,
 };
 
 pub fn write_gemma_sliding() -> String {
@@ -419,6 +437,7 @@ const GEMMA4_SLIDING: Geometry = Geometry {
         pairs: GEMMA4_SLIDING_WALK_WAVES,
         range_tiles: GEMMA4_SLIDING_RANGE_POSITIONS / TILE,
     }),
+    tile_out: true,
 };
 
 /// **Waves Gemma 4's sliding layers' key walk is shared by** (gfx1201's row of the AMD backend's
@@ -632,7 +651,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         grid,
         seat_tiles,
         walk,
+        tile_out,
     } = geometry;
+    assert!(
+        !tile_out || (seats && !narrow && !grid && geometry.key_splits == 1),
+        "a tile of the output is an all-seats program's half-precision store"
+    );
     assert!(
         walk.is_none_or(|walk| seats
             && CAUSAL
@@ -1915,6 +1939,68 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                 o + 8 * dimension + 7,
                 64 * dimension + 16
             ));
+        }
+        if tile_out {
+            let (place, halves) = (s, kv);
+            assert!(
+                4 * geometry.stage() >= 16,
+                "the staging registers hold the halves and two packings"
+            );
+            let width = HEADS * HEAD_DIM;
+            out.comment("the products' tile of the stored rows, where the seat's record names one");
+            out.line("s_load_dwordx2 s[64:65], s[0:1], 0x28");
+            out.line("s_load_dword s66, s[0:1], 0x3c");
+            out.line("s_waitcnt lgkmcnt(0)");
+            out.line("s_cmp_eq_u64 s[64:65], 0");
+            out.line("s_cbranch_scc1 .Ltiled");
+            out.comment(
+                "row t's place: (t >> 4) · 32 W + (t & 15) · 16; this lane's eight columns c (a multiple of",
+            );
+            out.comment("eight): (c >> 7) · 4096 + ((c >> 4) & 7) · 512 + ((c >> 3) & 1) · 256");
+            out.line(&format!("v_add_u32 v{place}, s21, v2"));
+            out.line(&format!("v_add_u32 v{place}, s66, v{place}"));
+            out.line(&format!("v_lshrrev_b32 v{}, 4, v{place}", place + 1));
+            out.line(&format!(
+                "v_mul_u32_u24 v{0}, {1}, v{0}",
+                place + 1,
+                32 * width
+            ));
+            out.line(&format!("v_and_b32 v{place}, 15, v{place}"));
+            out.line(&format!(
+                "v_lshl_add_u32 v{place}, v{place}, 4, v{}",
+                place + 1
+            ));
+            out.line(&format!("v_lshl_add_u32 v{place}, v3, 8, v{place}"));
+            out.comment("the head's first column s23, a multiple of 128: 32 bytes a column");
+            out.line("s_lshl_b32 s67, s23, 5");
+            out.line(&format!("v_add_u32 v{place}, s67, v{place}"));
+            for dimension in 0..DIM_TILES {
+                out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
+                for (slot, value) in [0, 2, 1, 3, 4, 6, 5, 7].into_iter().enumerate() {
+                    out.line(&format!(
+                        "v_cvt_f16_f32 v{}, v{}",
+                        halves + slot,
+                        o + 8 * dimension + value
+                    ));
+                }
+                // (two packings in turn, so a store's data is never the next one's)
+                let packed = kv + 8 + 4 * (dimension % 2);
+                for pair in 0..4 {
+                    out.line(&format!(
+                        "v_pack_b32_f16 v{}, v{}, v{}",
+                        packed + pair,
+                        halves + 2 * pair,
+                        halves + 2 * pair + 1
+                    ));
+                }
+                out.line(&format!(
+                    "global_store_dwordx4 v{place}, v[{}:{}], s[64:65] offset:{}",
+                    packed,
+                    packed + 3,
+                    512 * dimension
+                ));
+            }
+            out.label(".Ltiled");
         }
     }
     out.line("s_waitcnt vmcnt(0)");

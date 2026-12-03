@@ -193,8 +193,7 @@ use super::{
 };
 use super::{
     gemma4_attention_tiled_full_program, gemma4_attention_tiled_sliding_program,
-    gemma4_gather_program, gemma4_gelu_gate_program, gemma4_kv_write_program, gemma4_norm_program,
-    gemma4_scale_add_program,
+    gemma4_gather_program, gemma4_gelu_gate_program, gemma4_norm_program, gemma4_scale_add_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1291,7 +1290,6 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
-        Gemma4Kernel::KvWrite => gemma4_kv_write_spec(),
         Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
         Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
         _ => unreachable!("a dense program is built by its own module"),
@@ -1369,18 +1367,6 @@ fn gemma4_scale_add_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0000,
         source_bytes: Gemma4Kernel::ScaleAdd.source_ir(),
         program: gemma4_scale_add_program().to_vec(),
-    }
-}
-
-/// The key/value write: `v0` to `v5`, one granule.
-fn gemma4_kv_write_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-kv-write-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::KvWrite.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0000,
-        source_bytes: Gemma4Kernel::KvWrite.source_ir(),
-        program: gemma4_kv_write_program().to_vec(),
     }
 }
 
@@ -6385,7 +6371,6 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
-        "gfx1201-gemma4-kv-write-v1" => Ok(gemma4_kv_write_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),

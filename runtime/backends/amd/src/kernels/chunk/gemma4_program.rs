@@ -631,6 +631,7 @@ mod tests {
             .expect("the program");
         let pushes = [
             "self.runner.push_reading(",
+            "self.runner.push_reading_beside(",
             "self.runner.push(",
             "self.push(",
         ];
@@ -659,9 +660,8 @@ mod tests {
             let after = bound + program[bound..].find(';').expect("the binding's end");
             for (at, _) in program[after..].match_indices(name) {
                 let (push_at, push) = next_push(after + at);
-                assert_eq!(
-                    push,
-                    "self.runner.push_reading(",
+                assert!(
+                    push.starts_with("self.runner.push_reading"),
                     "the use at byte {}",
                     after + at
                 );
@@ -674,7 +674,7 @@ mod tests {
         }
         assert!(
             uses >= 2,
-            "the key/value write and the attention read the pool"
+            "the key and value norms and the attention reach the pool"
         );
         // the pool-reading kernels are pushed by the reading push alone, every time
         // (the attention's program is the layer's kind's, bound once and pushed by the reading push)
@@ -685,18 +685,13 @@ mod tests {
         ));
         assert_eq!(flat.matches(" attention,").count(), 1);
         assert!(flat.contains("self.runner.push_reading( attention,"));
-        for kernel in ["Gemma4Kernel::KvWrite"] {
-            let mut seen = 0;
-            for (at, _) in program.match_indices(&format!("{kernel},")) {
-                let before = program[..at].trim_end();
-                assert!(
-                    before.ends_with("self.runner.push_reading("),
-                    "{kernel} at byte {at} is pushed by the reading push"
-                );
-                seen += 1;
-            }
-            assert!(seen >= 1, "{kernel} is pushed");
-        }
+        // (the norms that write the pool: the key's gated on the load, the value's beside it)
+        assert!(flat.contains("self.runner.push_reading( Gemma4Kernel::Norm, keys.workgroups(),"));
+        assert!(
+            flat.contains(
+                "self.runner.push_reading_beside( Gemma4Kernel::Norm, values.workgroups(),"
+            )
+        );
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);
     }

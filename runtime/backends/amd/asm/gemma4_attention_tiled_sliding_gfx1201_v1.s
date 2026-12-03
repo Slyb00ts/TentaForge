@@ -1981,6 +1981,250 @@
         global_store_dwordx4 v244, v[188:191], s[4:5] offset:912
         global_store_dwordx4 v244, v[192:195], s[4:5] offset:960
         global_store_dwordx4 v244, v[196:199], s[4:5] offset:976
+        // the products' tile of the stored rows, where the seat's record names one
+        s_load_dwordx2 s[64:65], s[0:1], 0x28
+        s_load_dword s66, s[0:1], 0x3c
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u64 s[64:65], 0
+        s_cbranch_scc1 .Ltiled
+        // row t's place: (t >> 4) · 32 W + (t & 15) · 16; this lane's eight columns c (a multiple of
+        // eight): (c >> 7) · 4096 + ((c >> 4) & 7) · 512 + ((c >> 3) & 1) · 256
+        v_add_u32 v200, s21, v2
+        v_add_u32 v200, s66, v200
+        v_lshrrev_b32 v201, 4, v200
+        v_mul_u32_u24 v201, 65536, v201
+        v_and_b32 v200, 15, v200
+        v_lshl_add_u32 v200, v200, 4, v201
+        v_lshl_add_u32 v200, v3, 8, v200
+        // the head's first column s23, a multiple of 128: 32 bytes a column
+        s_lshl_b32 s67, s23, 5
+        v_add_u32 v200, s67, v200
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v72
+        v_cvt_f16_f32 v209, v74
+        v_cvt_f16_f32 v210, v73
+        v_cvt_f16_f32 v211, v75
+        v_cvt_f16_f32 v212, v76
+        v_cvt_f16_f32 v213, v78
+        v_cvt_f16_f32 v214, v77
+        v_cvt_f16_f32 v215, v79
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:0
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v80
+        v_cvt_f16_f32 v209, v82
+        v_cvt_f16_f32 v210, v81
+        v_cvt_f16_f32 v211, v83
+        v_cvt_f16_f32 v212, v84
+        v_cvt_f16_f32 v213, v86
+        v_cvt_f16_f32 v214, v85
+        v_cvt_f16_f32 v215, v87
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:512
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v88
+        v_cvt_f16_f32 v209, v90
+        v_cvt_f16_f32 v210, v89
+        v_cvt_f16_f32 v211, v91
+        v_cvt_f16_f32 v212, v92
+        v_cvt_f16_f32 v213, v94
+        v_cvt_f16_f32 v214, v93
+        v_cvt_f16_f32 v215, v95
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:1024
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v96
+        v_cvt_f16_f32 v209, v98
+        v_cvt_f16_f32 v210, v97
+        v_cvt_f16_f32 v211, v99
+        v_cvt_f16_f32 v212, v100
+        v_cvt_f16_f32 v213, v102
+        v_cvt_f16_f32 v214, v101
+        v_cvt_f16_f32 v215, v103
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:1536
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v104
+        v_cvt_f16_f32 v209, v106
+        v_cvt_f16_f32 v210, v105
+        v_cvt_f16_f32 v211, v107
+        v_cvt_f16_f32 v212, v108
+        v_cvt_f16_f32 v213, v110
+        v_cvt_f16_f32 v214, v109
+        v_cvt_f16_f32 v215, v111
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:2048
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v112
+        v_cvt_f16_f32 v209, v114
+        v_cvt_f16_f32 v210, v113
+        v_cvt_f16_f32 v211, v115
+        v_cvt_f16_f32 v212, v116
+        v_cvt_f16_f32 v213, v118
+        v_cvt_f16_f32 v214, v117
+        v_cvt_f16_f32 v215, v119
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:2560
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v120
+        v_cvt_f16_f32 v209, v122
+        v_cvt_f16_f32 v210, v121
+        v_cvt_f16_f32 v211, v123
+        v_cvt_f16_f32 v212, v124
+        v_cvt_f16_f32 v213, v126
+        v_cvt_f16_f32 v214, v125
+        v_cvt_f16_f32 v215, v127
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:3072
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v128
+        v_cvt_f16_f32 v209, v130
+        v_cvt_f16_f32 v210, v129
+        v_cvt_f16_f32 v211, v131
+        v_cvt_f16_f32 v212, v132
+        v_cvt_f16_f32 v213, v134
+        v_cvt_f16_f32 v214, v133
+        v_cvt_f16_f32 v215, v135
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:3584
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v136
+        v_cvt_f16_f32 v209, v138
+        v_cvt_f16_f32 v210, v137
+        v_cvt_f16_f32 v211, v139
+        v_cvt_f16_f32 v212, v140
+        v_cvt_f16_f32 v213, v142
+        v_cvt_f16_f32 v214, v141
+        v_cvt_f16_f32 v215, v143
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:4096
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v144
+        v_cvt_f16_f32 v209, v146
+        v_cvt_f16_f32 v210, v145
+        v_cvt_f16_f32 v211, v147
+        v_cvt_f16_f32 v212, v148
+        v_cvt_f16_f32 v213, v150
+        v_cvt_f16_f32 v214, v149
+        v_cvt_f16_f32 v215, v151
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:4608
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v152
+        v_cvt_f16_f32 v209, v154
+        v_cvt_f16_f32 v210, v153
+        v_cvt_f16_f32 v211, v155
+        v_cvt_f16_f32 v212, v156
+        v_cvt_f16_f32 v213, v158
+        v_cvt_f16_f32 v214, v157
+        v_cvt_f16_f32 v215, v159
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:5120
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v160
+        v_cvt_f16_f32 v209, v162
+        v_cvt_f16_f32 v210, v161
+        v_cvt_f16_f32 v211, v163
+        v_cvt_f16_f32 v212, v164
+        v_cvt_f16_f32 v213, v166
+        v_cvt_f16_f32 v214, v165
+        v_cvt_f16_f32 v215, v167
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:5632
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v168
+        v_cvt_f16_f32 v209, v170
+        v_cvt_f16_f32 v210, v169
+        v_cvt_f16_f32 v211, v171
+        v_cvt_f16_f32 v212, v172
+        v_cvt_f16_f32 v213, v174
+        v_cvt_f16_f32 v214, v173
+        v_cvt_f16_f32 v215, v175
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:6144
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v176
+        v_cvt_f16_f32 v209, v178
+        v_cvt_f16_f32 v210, v177
+        v_cvt_f16_f32 v211, v179
+        v_cvt_f16_f32 v212, v180
+        v_cvt_f16_f32 v213, v182
+        v_cvt_f16_f32 v214, v181
+        v_cvt_f16_f32 v215, v183
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:6656
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v184
+        v_cvt_f16_f32 v209, v186
+        v_cvt_f16_f32 v210, v185
+        v_cvt_f16_f32 v211, v187
+        v_cvt_f16_f32 v212, v188
+        v_cvt_f16_f32 v213, v190
+        v_cvt_f16_f32 v214, v189
+        v_cvt_f16_f32 v215, v191
+        v_pack_b32_f16 v216, v208, v209
+        v_pack_b32_f16 v217, v210, v211
+        v_pack_b32_f16 v218, v212, v213
+        v_pack_b32_f16 v219, v214, v215
+        global_store_dwordx4 v200, v[216:219], s[64:65] offset:7168
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v208, v192
+        v_cvt_f16_f32 v209, v194
+        v_cvt_f16_f32 v210, v193
+        v_cvt_f16_f32 v211, v195
+        v_cvt_f16_f32 v212, v196
+        v_cvt_f16_f32 v213, v198
+        v_cvt_f16_f32 v214, v197
+        v_cvt_f16_f32 v215, v199
+        v_pack_b32_f16 v220, v208, v209
+        v_pack_b32_f16 v221, v210, v211
+        v_pack_b32_f16 v222, v212, v213
+        v_pack_b32_f16 v223, v214, v215
+        global_store_dwordx4 v200, v[220:223], s[64:65] offset:7680
+.Ltiled:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
 .Ldone:

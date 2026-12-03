@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4.rs
-// Description: Gemma 4's own programs on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the root-mean-square norm, the GELU-tanh gate (each with the rotary or the half-precision tile they fuse), the gathers, the scaled sum and the key/value write; its products are the dense engine's (`gemm_q4`'s Q4_0 format, `gemm_q6`, `gemm_bf16`'s F16 encoding).
+// Description: Gemma 4's own programs on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the root-mean-square norm, the GELU-tanh gate (each with the rotary or the half-precision tile they fuse), the gathers and the scaled sum; the norm also writes an owning layer's keys and values into the paged pool; its products are the dense engine's (`gemm_q4`'s Q4_0 format, `gemm_q6`, `gemm_bf16`'s F16 encoding).
 // Example: kernel-forge gemma4-norm backends/amd/asm/gemma4_norm_gfx1201_v1.s
 // =============================================================================
 
@@ -39,6 +39,18 @@ fn barrier(out: &mut Source) {
 /// resident angle table (`0x50`, a row a position), `log2` of the segments a row (`0x58`) and the row table
 /// (`0x60`, sixteen bytes a row, the row's position at byte 8).
 ///
+/// **Where the pool flag is set** (bit 3; never with a tile or a second norm), each stored segment is also written into
+/// the paged pool, rounded by `v_cvt_f16_f32` (to nearest, ties to even): an owning layer's keys and values.
+/// Segment `t` is head `t & (2^s − 1)` of row `t >> s` (`s` at `0x58`, the row table at `0x60` as the rotary reads them), the row's seat's position `p` in
+/// block `table[p / 16]` of its seat's own table row, pool row `16 · block + p % 16`, the head's `W` elements at the
+/// place's element offset plus `head · W`; the pool's address (`0x68`), the pool row's bytes (`0x70`) and the place's
+/// element offset (`0x74`). **The program trusts the row table** as the attention does: the engine promises every
+/// row's position within its seat's mapped blocks before the dispatch.
+///
+/// **Where the input's segments a row are given** (`0x78`, non-zero only beside a rotary or a pool, whose `s` it
+/// reads), segment `t` reads segment `(t >> s) · n + (t & (2^s − 1))` of the input, and is stored as segment `t`: one
+/// head kind of rows that carry several (a layer's query, key and value heads of one product), read where they lie.
+///
 /// **Where a second norm is asked**, the stored segment `h` is normed again in the same workgroup, `h` held in the
 /// lane's registers in the order the first norm loaded `x`: the squares and sums of a norm that read `h` from
 /// memory, bit for bit (the sandwich's `h += norm(o) · w_post`, then `x' = norm(h) · w_ffn`); it is neither added nor
@@ -64,6 +76,10 @@ pub fn norm() -> String {
     out.line("s_load_dwordx2 s[40:41], s[0:1], 0x50");
     out.line("s_load_dword s38, s[0:1], 0x58");
     out.line("s_load_dwordx2 s[42:43], s[0:1], 0x60");
+    out.comment("s[44:45] the pool, s46 its row's bytes, s47 the place's element offset");
+    out.line("s_load_dwordx4 s[44:47], s[0:1], 0x68");
+    out.comment("s58 the input's segments a row, or 0 where the input's segments lie back to back");
+    out.line("s_load_dword s58, s[0:1], 0x78");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_ge_u32 ttmp9, s12");
     out.line("s_cbranch_scc1 .Ln_end");
@@ -71,6 +87,21 @@ pub fn norm() -> String {
     out.line("s_mul_i32 s17, ttmp9, s13");
     out.line("v_add_nc_u32 v1, s17, v0");
     out.line("v_lshlrev_b32 v2, 2, v1");
+    out.comment("v7 the lane's input byte offset: the segment's own, or where s58 names the input's segments a row,");
+    out.comment("segment (t >> s38) · s58 + (t & (2^s38 - 1)) of the input");
+    out.line("v_mov_b32 v7, v2");
+    out.line("s_cmp_eq_u32 s58, 0");
+    out.line("s_cbranch_scc1 .Ln_input_placed");
+    out.line("s_lshr_b32 s59, ttmp9, s38");
+    out.line("s_mul_i32 s59, s59, s58");
+    out.line("s_lshl_b32 s60, 1, s38");
+    out.line("s_sub_u32 s60, s60, 1");
+    out.line("s_and_b32 s60, ttmp9, s60");
+    out.line("s_add_u32 s59, s59, s60");
+    out.line("s_mul_i32 s59, s59, s13");
+    out.line("v_add_nc_u32 v7, s59, v0");
+    out.line("v_lshlrev_b32 v7, 2, v7");
+    out.label(".Ln_input_placed");
     out.line("s_lshr_b32 s18, s13, 8");
     norm_reduce(&mut out, "a", true, 0);
     out.line("s_cmp_eq_u64 s[10:11], 0");
@@ -88,6 +119,7 @@ pub fn norm() -> String {
     norm_apply(&mut out, "b", "s[32:33]", "s[34:35]", false);
     out.label(".Ln_tile");
     norm_rotary(&mut out);
+    norm_pool(&mut out);
     out.comment(
         "the tile: lane q of the first W / 8 converts values 8q .. 8q + 7 of the last stored segment",
     );
@@ -216,6 +248,54 @@ fn norm_rotary(out: &mut Source) {
     out.label(".Ln_rotated");
 }
 
+/// **The stored segment into the paged pool** (flag bit 3): the address of the segment's row and head in the pool,
+/// each lane's values rounded by `v_cvt_f16_f32` (to nearest, ties to even: `tenta_quant`'s `f32_to_fp16` for every
+/// finite value) and stored as halves.
+fn norm_pool(out: &mut Source) {
+    out.line("s_bitcmp1_b32 s15, 3");
+    out.line("s_cbranch_scc0 .Ln_pooled");
+    out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54");
+    out.line("s_lshr_b32 s48, ttmp9, s38");
+    out.line("s_lshl_b32 s49, 1, s38");
+    out.line("s_sub_u32 s49, s49, 1");
+    out.line("s_and_b32 s49, ttmp9, s49");
+    out.line("s_load_dwordx2 s[42:43], s[0:1], 0x60");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshl_b32 s48, s48, 4");
+    out.line("s_load_dwordx4 s[52:55], s[42:43], s48");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshr_b32 s50, s54, 4");
+    out.line("s_lshl_b32 s50, s50, 2");
+    out.line("s_load_dword s51, s[52:53], s50");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, two bytes each");
+    out.line("s_and_b32 s50, s54, 15");
+    out.line("s_lshl_b32 s51, s51, 4");
+    out.line("s_or_b32 s51, s51, s50");
+    out.line("s_mul_i32 s56, s51, s46");
+    out.line("s_mul_hi_u32 s57, s51, s46");
+    out.line("s_mul_i32 s50, s49, s13");
+    out.line("s_add_u32 s50, s50, s47");
+    out.line("s_lshl_b32 s50, s50, 1");
+    out.line("s_add_u32 s56, s56, s50");
+    out.line("s_addc_u32 s57, s57, 0");
+    out.line("s_add_u32 s56, s44, s56");
+    out.line("s_addc_u32 s57, s45, s57");
+    out.line("v_lshlrev_b32 v30, 1, v0");
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_p_done{j}"));
+        out.line(&format!("v_cvt_f16_f32 v{}, v{}", 40 + j, NORM_VALUES + j));
+        out.line(&format!(
+            "global_store_short v30, v{}, s[56:57] offset:{}",
+            40 + j,
+            512 * j
+        ));
+        out.label(&format!(".Ln_p_done{j}"));
+    }
+    out.label(".Ln_pooled");
+}
+
 /// The lane's values of the norm: `v[8:15]`.
 const NORM_VALUES: u32 = 8;
 /// The lane's weights (and the output's values the add reads): `v[16:23]`.
@@ -237,7 +317,7 @@ fn norm_reduce(out: &mut Source, stage: &str, load: bool, sums: u32) {
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_loaded{j}"));
         if load {
             out.line(&format!(
-                "global_load_dword v{value}, v2, s[6:7] offset:{}",
+                "global_load_dword v{value}, v7, s[6:7] offset:{}",
                 1024 * j
             ));
             out.line("s_wait_loadcnt 0x0");
@@ -576,81 +656,6 @@ pub fn scale_add() -> String {
     out.line("v_mul_f32 v3, s11, v3");
     out.line("global_store_dword v2, v3, s[4:5]");
     out.label(".Ls_end");
-    out.line("s_endpgm");
-    out.finish()
-}
-
-/// Elements of a row the key/value write takes: four of the workgroup's lanes' worth (two key heads of 512).
-pub const KV_WRITE_WIDEST: u32 = 4 * ELEMENT_THREADS;
-
-/// **The key/value write** (`gemma4-kv-write`): one workgroup a row, the row's keys and values (`width` binary32 each,
-/// an owning layer's after their norms and rotary) rounded to half precision by `v_cvt_f16_f32` (to nearest, ties to
-/// even: `tenta_quant`'s `f32_to_fp16` for every finite value) and stored at the layer's place in the paged pool: the
-/// row's seat's position `p` in block `table[p / 16]` of its seat's own table row, pool row `16 · block + p % 16`,
-/// `row_bytes` apart, elements `offset ..` of it. **The program trusts the row table** as the attention does: the
-/// engine promises every row's position within its seat's mapped blocks before the dispatch. Kernel arguments: the
-/// keys (`0x00`), the values (`0x08`), the key pool (`0x10`), the value pool (`0x18`), `0x20` not read, the rows
-/// (`0x28`, sixteen bytes a row: the address of its seat's table row of `u32` blocks, its position, and a word not
-/// read), the pool row's bytes (`0x30`), the place's element offset (`0x34`) and the width (`0x38`, at most
-/// [`KV_WRITE_WIDEST`]).
-pub fn kv_write() -> String {
-    let mut out = Source::new(
-        "gemma4_kv_write_gfx1201_v1.s",
-        "Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the row's seat's own table row, its address and position from the row table); denormals kept.",
-    );
-    out.comment("s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[14:15] rows");
-    out.comment("s16 row bytes, s17 place offset, s18 width");
-    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
-    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
-    out.line("s_load_dwordx4 s[16:19], s[0:1], 0x30");
-    out.line("s_wait_kmcnt 0x0");
-    out.comment("s[12:13] the row's seat's table row, s22 its first entry (0), s23 the position");
-    out.line("s_lshl_b32 s21, ttmp9, 4");
-    out.line("s_load_dwordx4 s[36:39], s[14:15], s21");
-    out.line("s_wait_kmcnt 0x0");
-    out.line("s_mov_b32 s12, s36");
-    out.line("s_mov_b32 s13, s37");
-    out.line("s_mov_b32 s22, 0");
-    out.line("s_mov_b32 s23, s38");
-    out.line("s_lshr_b32 s24, s23, 4");
-    out.line("s_add_u32 s24, s24, s22");
-    out.line("s_lshl_b32 s24, s24, 2");
-    out.line("s_load_dword s25, s[12:13], s24");
-    out.line("s_wait_kmcnt 0x0");
-    out.comment("s25 the pool row; s[26:27] its bytes plus the place's");
-    out.line("s_and_b32 s24, s23, 15");
-    out.line("s_lshl_b32 s25, s25, 4");
-    out.line("s_or_b32 s25, s25, s24");
-    out.line("s_mul_i32 s26, s25, s16");
-    out.line("s_mul_hi_u32 s27, s25, s16");
-    out.line("s_lshl_b32 s24, s17, 1");
-    out.line("s_add_u32 s26, s26, s24");
-    out.line("s_addc_u32 s27, s27, 0");
-    out.line("s_add_u32 s28, s8, s26");
-    out.line("s_addc_u32 s29, s9, s27");
-    out.line("s_add_u32 s30, s10, s26");
-    out.line("s_addc_u32 s31, s11, s27");
-    out.comment("s32 the row's first input byte");
-    out.line("s_mul_i32 s32, ttmp9, s18");
-    out.line("s_lshl_b32 s32, s32, 2");
-    for part in 0..4 {
-        out.line(&format!("v_add_nc_u32 v1, {}, v0", part * ELEMENT_THREADS));
-        out.line("v_cmp_gt_u32 vcc_lo, s18, v1");
-        out.line("s_and_saveexec_b32 s33, vcc_lo");
-        out.line(&format!("s_cbranch_execz .Lw_done{part}"));
-        out.line("v_lshlrev_b32 v2, 2, v1");
-        out.line("v_add_nc_u32 v2, s32, v2");
-        out.line("global_load_dword v3, v2, s[4:5]");
-        out.line("global_load_dword v4, v2, s[6:7]");
-        out.line("s_wait_loadcnt 0x0");
-        out.line("v_cvt_f16_f32 v3, v3");
-        out.line("v_cvt_f16_f32 v4, v4");
-        out.line("v_lshlrev_b32 v5, 1, v1");
-        out.line("global_store_short v5, v3, s[28:29]");
-        out.line("global_store_short v5, v4, s[30:31]");
-        out.label(&format!(".Lw_done{part}"));
-        out.line("s_mov_b32 exec_lo, s33");
-    }
     out.line("s_endpgm");
     out.finish()
 }

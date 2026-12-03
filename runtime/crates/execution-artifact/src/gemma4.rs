@@ -737,23 +737,51 @@ pub fn gemma4_destination(
     }
 }
 
-/// **The constructor layout of `sources` in name order**: every matrix but the per-layer token table at the weights
-/// cursor, each rounded up to 256 bytes after; then the table on the next 4 KiB page, the weights span's last tensor;
-/// every constant at the constants cursor, back to back. Answers each source's expected destination offset and the
-/// layout.
+/// **Where a source stands in the constructor order**: a layer's query, key and value matrices first and in that
+/// order, so the three lie back to back in the weights span as one plane of their rows (a backend may read them as
+/// one product), then the layer's other tensors in name order; the layers and the model's own tensors in name order.
+fn constructor_key(name: &str) -> (&str, u8, &str) {
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return (name, 3, name);
+    };
+    let Some(dot) = rest.find('.') else {
+        return (name, 3, name);
+    };
+    let (prefix, suffix) = name.split_at("blk.".len() + dot + 1);
+    let rank = match suffix {
+        "attn_q.weight" => 0,
+        "attn_k.weight" => 1,
+        "attn_v.weight" => 2,
+        _ => 3,
+    };
+    (prefix, rank, name)
+}
+
+/// **The constructor layout of `sources`** (held in name order) **in the constructor order** ([`constructor_key`]):
+/// every matrix but the per-layer token table at the weights cursor, each rounded up to 256 bytes after; then the
+/// table on the next 4 KiB page, the weights span's last tensor; every constant at the constants cursor, back to back.
+/// Answers each source's expected destination offset, in the sources' own order, and the layout.
 fn constructor_offsets(
     sources: &[ResidentMetadataSource],
 ) -> ExecutionArtifactResult<(Vec<u64>, ConstructorLayout)> {
     let mut offsets = vec![0_u64; sources.len()];
     let (mut weights, mut constants) = (0_u64, 0_u64);
     let mut table = None;
-    for (source, offset) in sources.iter().zip(&mut offsets) {
+    let mut order: Vec<(usize, &ResidentMetadataSource)> = sources.iter().enumerate().collect();
+    order.sort_by(|left, right| constructor_key(&left.1.name).cmp(&constructor_key(&right.1.name)));
+    let mut place = |index: usize, offset: u64| -> ExecutionArtifactResult<()> {
+        *offsets
+            .get_mut(index)
+            .ok_or_else(|| refusal("a source past its list"))? = offset;
+        Ok(())
+    };
+    for (index, source) in order {
         if source.destination_span == WEIGHTS_SPAN_KIND {
             if source.name == GEMMA4_TABLE_SOURCE {
-                table = Some((offset, source.destination_length));
+                table = Some((index, source.destination_length));
                 continue;
             }
-            *offset = weights;
+            place(index, weights)?;
             weights = align_up(
                 weights
                     .checked_add(source.destination_length)
@@ -761,17 +789,17 @@ fn constructor_offsets(
                 WEIGHT_ALIGNMENT,
             )?;
         } else {
-            *offset = constants;
+            place(index, constants)?;
             constants = constants
                 .checked_add(source.destination_length)
                 .ok_or_else(|| refusal("constants offset overflow"))?;
         }
     }
-    if let Some((offset, length)) = table {
-        *offset = align_up(weights, TABLE_ALIGNMENT)?;
+    if let Some((index, length)) = table {
+        let at = align_up(weights, TABLE_ALIGNMENT)?;
+        place(index, at)?;
         weights = align_up(
-            offset
-                .checked_add(length)
+            at.checked_add(length)
                 .ok_or_else(|| refusal("weight cursor overflow"))?,
             WEIGHT_ALIGNMENT,
         )?;

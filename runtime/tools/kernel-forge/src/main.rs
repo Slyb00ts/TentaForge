@@ -550,7 +550,6 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemma4::scale_add(),
             "gemma4_scale_add_gfx1201_v1.s",
         ),
-        "gemma4-kv-write" => (kernels::gemma4::kv_write(), "gemma4_kv_write_gfx1201_v1.s"),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),
         "w4a8-down" => (kernels::w4a8::down(), "w4a8_down_gfx1201_v1.s"),
@@ -1373,7 +1372,6 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-attention-tiled-full", "gemma4_attention_tiled_full"),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
-    ("gemma4-kv-write", "gemma4_kv_write"),
     ("w4a8-quantize", "w4a8_quantize"),
     ("w4a8-gate-up", "w4a8_gate_up"),
     ("w4a8-down", "w4a8_down"),
@@ -2969,11 +2967,6 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SEAT_RECORD_BYTES",
-        },
-        HostConstant {
-            generated: u64::from(kernels::gemma4::KV_WRITE_WIDEST),
-            host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_KV_WRITE_WIDEST",
         },
         // **The FP8 W8A8 programs' geometry** (TF-P02-139): what the backend's `kernels::fp8_channel`
         // declares its dispatches and group segments by.

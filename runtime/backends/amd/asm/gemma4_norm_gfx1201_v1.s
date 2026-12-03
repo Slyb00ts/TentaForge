@@ -15,6 +15,10 @@
         s_load_dwordx2 s[40:41], s[0:1], 0x50
         s_load_dword s38, s[0:1], 0x58
         s_load_dwordx2 s[42:43], s[0:1], 0x60
+        // s[44:45] the pool, s46 its row's bytes, s47 the place's element offset
+        s_load_dwordx4 s[44:47], s[0:1], 0x68
+        // s58 the input's segments a row, or 0 where the input's segments lie back to back
+        s_load_dword s58, s[0:1], 0x78
         s_wait_kmcnt 0x0
         s_cmp_ge_u32 ttmp9, s12
         s_cbranch_scc1 .Ln_end
@@ -22,60 +26,75 @@
         s_mul_i32 s17, ttmp9, s13
         v_add_nc_u32 v1, s17, v0
         v_lshlrev_b32 v2, 2, v1
+        // v7 the lane's input byte offset: the segment's own, or where s58 names the input's segments a row,
+        // segment (t >> s38) · s58 + (t & (2^s38 - 1)) of the input
+        v_mov_b32 v7, v2
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Ln_input_placed
+        s_lshr_b32 s59, ttmp9, s38
+        s_mul_i32 s59, s59, s58
+        s_lshl_b32 s60, 1, s38
+        s_sub_u32 s60, s60, 1
+        s_and_b32 s60, ttmp9, s60
+        s_add_u32 s59, s59, s60
+        s_mul_i32 s59, s59, s13
+        v_add_nc_u32 v7, s59, v0
+        v_lshlrev_b32 v7, 2, v7
+.Ln_input_placed:
         s_lshr_b32 s18, s13, 8
         v_mov_b32 v24, 0
         s_cmp_ge_u32 0, s18
         s_cbranch_scc1 .Ln_a_loaded0
-        global_load_dword v8, v2, s[6:7] offset:0
+        global_load_dword v8, v7, s[6:7] offset:0
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v8, v8
         v_add_f32 v24, v24, v25
 .Ln_a_loaded0:
         s_cmp_ge_u32 1, s18
         s_cbranch_scc1 .Ln_a_loaded1
-        global_load_dword v9, v2, s[6:7] offset:1024
+        global_load_dword v9, v7, s[6:7] offset:1024
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v9, v9
         v_add_f32 v24, v24, v25
 .Ln_a_loaded1:
         s_cmp_ge_u32 2, s18
         s_cbranch_scc1 .Ln_a_loaded2
-        global_load_dword v10, v2, s[6:7] offset:2048
+        global_load_dword v10, v7, s[6:7] offset:2048
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v10, v10
         v_add_f32 v24, v24, v25
 .Ln_a_loaded2:
         s_cmp_ge_u32 3, s18
         s_cbranch_scc1 .Ln_a_loaded3
-        global_load_dword v11, v2, s[6:7] offset:3072
+        global_load_dword v11, v7, s[6:7] offset:3072
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v11, v11
         v_add_f32 v24, v24, v25
 .Ln_a_loaded3:
         s_cmp_ge_u32 4, s18
         s_cbranch_scc1 .Ln_a_loaded4
-        global_load_dword v12, v2, s[6:7] offset:4096
+        global_load_dword v12, v7, s[6:7] offset:4096
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v12, v12
         v_add_f32 v24, v24, v25
 .Ln_a_loaded4:
         s_cmp_ge_u32 5, s18
         s_cbranch_scc1 .Ln_a_loaded5
-        global_load_dword v13, v2, s[6:7] offset:5120
+        global_load_dword v13, v7, s[6:7] offset:5120
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v13, v13
         v_add_f32 v24, v24, v25
 .Ln_a_loaded5:
         s_cmp_ge_u32 6, s18
         s_cbranch_scc1 .Ln_a_loaded6
-        global_load_dword v14, v2, s[6:7] offset:6144
+        global_load_dword v14, v7, s[6:7] offset:6144
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v14, v14
         v_add_f32 v24, v24, v25
 .Ln_a_loaded6:
         s_cmp_ge_u32 7, s18
         s_cbranch_scc1 .Ln_a_loaded7
-        global_load_dword v15, v2, s[6:7] offset:7168
+        global_load_dword v15, v7, s[6:7] offset:7168
         s_wait_loadcnt 0x0
         v_mul_f32 v25, v15, v15
         v_add_f32 v24, v24, v25
@@ -796,6 +815,77 @@
         global_store_dword v2, v15, s[4:5] offset:7168
 .Ln_r_done7:
 .Ln_rotated:
+        s_bitcmp1_b32 s15, 3
+        s_cbranch_scc0 .Ln_pooled
+        // s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54
+        s_lshr_b32 s48, ttmp9, s38
+        s_lshl_b32 s49, 1, s38
+        s_sub_u32 s49, s49, 1
+        s_and_b32 s49, ttmp9, s49
+        s_load_dwordx2 s[42:43], s[0:1], 0x60
+        s_wait_kmcnt 0x0
+        s_lshl_b32 s48, s48, 4
+        s_load_dwordx4 s[52:55], s[42:43], s48
+        s_wait_kmcnt 0x0
+        s_lshr_b32 s50, s54, 4
+        s_lshl_b32 s50, s50, 2
+        s_load_dword s51, s[52:53], s50
+        s_wait_kmcnt 0x0
+        // pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, two bytes each
+        s_and_b32 s50, s54, 15
+        s_lshl_b32 s51, s51, 4
+        s_or_b32 s51, s51, s50
+        s_mul_i32 s56, s51, s46
+        s_mul_hi_u32 s57, s51, s46
+        s_mul_i32 s50, s49, s13
+        s_add_u32 s50, s50, s47
+        s_lshl_b32 s50, s50, 1
+        s_add_u32 s56, s56, s50
+        s_addc_u32 s57, s57, 0
+        s_add_u32 s56, s44, s56
+        s_addc_u32 s57, s45, s57
+        v_lshlrev_b32 v30, 1, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_p_done0
+        v_cvt_f16_f32 v40, v8
+        global_store_short v30, v40, s[56:57] offset:0
+.Ln_p_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_p_done1
+        v_cvt_f16_f32 v41, v9
+        global_store_short v30, v41, s[56:57] offset:512
+.Ln_p_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_p_done2
+        v_cvt_f16_f32 v42, v10
+        global_store_short v30, v42, s[56:57] offset:1024
+.Ln_p_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_p_done3
+        v_cvt_f16_f32 v43, v11
+        global_store_short v30, v43, s[56:57] offset:1536
+.Ln_p_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_p_done4
+        v_cvt_f16_f32 v44, v12
+        global_store_short v30, v44, s[56:57] offset:2048
+.Ln_p_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_p_done5
+        v_cvt_f16_f32 v45, v13
+        global_store_short v30, v45, s[56:57] offset:2560
+.Ln_p_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_p_done6
+        v_cvt_f16_f32 v46, v14
+        global_store_short v30, v46, s[56:57] offset:3072
+.Ln_p_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_p_done7
+        v_cvt_f16_f32 v47, v15
+        global_store_short v30, v47, s[56:57] offset:3584
+.Ln_p_done7:
+.Ln_pooled:
         // the tile: lane q of the first W / 8 converts values 8q .. 8q + 7 of the last stored segment
         s_cmp_eq_u64 s[22:23], 0
         s_cbranch_scc1 .Ln_end

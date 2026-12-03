@@ -623,3 +623,45 @@ fn a_gemma4_block_is_refused_under_another_profile() {
             .is_err()
     );
 }
+
+/// **An owning layer's query, key and value lie back to back in the weights span**, in that order, and a shared
+/// layer's query among its other tensors; the sources stay in name order. A backend reads an owning layer's three as
+/// one plane of their rows (one product a pass).
+///
+/// **Mutation caught.** The constructor order taken as the name order (the key before the output, the query, the value)
+/// leaves the key's offset before the query's.
+#[test]
+fn an_owning_layers_query_key_and_value_lie_back_to_back() {
+    let fixture = fixture(small_decoder());
+    let sources = &fixture.metadata.sources;
+    assert!(
+        sources
+            .windows(2)
+            .all(|pair| pair[0].name.as_bytes() < pair[1].name.as_bytes())
+    );
+    let source = |name: String| {
+        sources
+            .iter()
+            .find(|source| source.name == name)
+            .expect("a source")
+    };
+    let owning = small_decoder().owning_layers();
+    assert!(owning > 1);
+    for layer in 0..owning {
+        let (q, k, v) = (
+            source(format!("blk.{layer}.attn_q.weight")),
+            source(format!("blk.{layer}.attn_k.weight")),
+            source(format!("blk.{layer}.attn_v.weight")),
+        );
+        assert_eq!(
+            k.destination_offset,
+            q.destination_offset + q.destination_length
+        );
+        assert_eq!(
+            v.destination_offset,
+            k.destination_offset + k.destination_length
+        );
+    }
+    // and the image still passes every rule of its structure
+    fixture.round_trip(&fixture.metadata).expect("round trip");
+}

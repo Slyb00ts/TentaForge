@@ -23,7 +23,7 @@ use super::{Emitter, EmitterError, NativeModule};
 use crate::kernels::program::Program;
 
 /// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
-const NORM_KERNARG_BYTES: u16 = 104;
+const NORM_KERNARG_BYTES: u16 = 128;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2048;
 /// The GELU gate's argument block and workgroup.
@@ -47,10 +47,6 @@ pub(crate) fn gemma4_row_entry(table_row: u64, position: u32) -> [u8; GEMMA4_ROW
     entry[8..12].copy_from_slice(&position.to_le_bytes());
     entry
 }
-
-/// The key/value write's argument block and the widest row it takes (kernel-forge's `KV_WRITE_WIDEST`).
-const KV_WRITE_KERNARG_BYTES: u16 = 64;
-pub(crate) const GEMMA4_KV_WRITE_WIDEST: u64 = 1024;
 
 /// **Gemma 4's programs.** The products and the activation tile they read are the dense engine's
 /// ([`Self::dense`]): Gemma's runner carries them as its own entries.
@@ -80,13 +76,12 @@ pub(crate) enum Gemma4Kernel {
     GeluGate,
     Gather,
     ScaleAdd,
-    KvWrite,
     AttentionTiledSliding,
     AttentionTiledFull,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -104,7 +99,6 @@ impl Gemma4Kernel {
         Self::GeluGate,
         Self::Gather,
         Self::ScaleAdd,
-        Self::KvWrite,
         Self::AttentionTiledSliding,
         Self::AttentionTiledFull,
     ];
@@ -147,7 +141,7 @@ impl Gemma4Kernel {
         match self {
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
-            Self::Gather | Self::ScaleAdd | Self::KvWrite => GEMMA4_ELEMENT_THREADS as u16,
+            Self::Gather | Self::ScaleAdd => GEMMA4_ELEMENT_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
             Self::AttentionTiledSliding => {
@@ -178,7 +172,6 @@ impl Gemma4Kernel {
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
-            Self::KvWrite => KV_WRITE_KERNARG_BYTES,
             Self::AttentionTiledSliding | Self::AttentionTiledFull => TILED_KERNARG_BYTES,
         }
     }
@@ -208,7 +201,6 @@ impl Gemma4Kernel {
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
-            Self::KvWrite => b"tf.gemma4.kv_write",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
             _ => unreachable!("a dense program's record is its own module's"),
@@ -233,7 +225,6 @@ impl Gemma4Kernel {
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
-            Self::KvWrite => emitter.emit_gemma4_kv_write(),
             Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
             _ => unreachable!("a dense program is built above"),
@@ -282,6 +273,11 @@ pub(crate) struct NormArguments {
     /// The rotary's angle table (a row a position), `log2` of the segments a row and the row table, where one is
     /// asked.
     rotary: Option<(u64, u32, u64)>,
+    /// The paged pool the stored segments are also written into, its row's bytes, the place's element offset, `log2`
+    /// of the segments a row and the row table, where asked.
+    pool: Option<(u64, u32, u32, u32, u64)>,
+    /// The input's segments a row, where its rows carry other segments too (0: back to back).
+    input_row: u32,
 }
 
 impl NormArguments {
@@ -320,6 +316,8 @@ impl NormArguments {
             tile: 0,
             then: None,
             rotary: None,
+            pool: None,
+            input_row: 0,
         })
     }
 
@@ -341,7 +339,7 @@ impl NormArguments {
     /// # Errors
     /// A tile past 32-bit offsets, or beside a rotary.
     pub(crate) fn tiling(mut self, tile: u64) -> Result<Self, Gemma4ArgumentError> {
-        if self.rotary.is_some() {
+        if self.rotary.is_some() || self.pool.is_some() {
             return Err(Gemma4ArgumentError("a Gemma 4 norm's tile beside a rotary"));
         }
         below_offsets(
@@ -362,7 +360,7 @@ impl NormArguments {
         weight: Option<u64>,
         out: u64,
     ) -> Result<Self, Gemma4ArgumentError> {
-        if self.rotary.is_some() {
+        if self.rotary.is_some() || self.pool.is_some() {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm's second norm beside a rotary",
             ));
@@ -390,6 +388,7 @@ impl NormArguments {
             || !u64::from(self.segments).is_multiple_of(heads)
             || self.tile != 0
             || self.then.is_some()
+            || self.pool.is_some()
         {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm's rotary over heads not a power of two, or beside a tile or a second norm",
@@ -400,6 +399,79 @@ impl NormArguments {
             "a Gemma 4 rotary's angle table past 32-bit offsets",
         )?;
         self.rotary = Some((angles, heads.trailing_zeros(), row_table));
+        Ok(self)
+    }
+
+    /// **Each stored segment also written into the paged pool** as the key/value write writes it (its rounding and its
+    /// place): segment `t` is head `t % heads` of row `t / heads`, whose seat's table row and position are its entry's
+    /// in `row_table`; the head's `width` halves at the place's element `offset + head · width` of the pool row its
+    /// position names, rows of `row_bytes` from `pool`. The key/value write then has nothing left to do.
+    ///
+    /// # Errors
+    /// A head count that is not a power of two or does not divide the segments, a rotary over another row table or
+    /// head count, a pool beside a tile or a second norm, or an offset past 32 bits.
+    pub(crate) fn pooling(
+        mut self,
+        pool: PoolPlace,
+        values: bool,
+        row_table: u64,
+        heads: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        let shift = heads.trailing_zeros();
+        if !heads.is_power_of_two()
+            || !u64::from(self.segments).is_multiple_of(heads)
+            || self.tile != 0
+            || self.then.is_some()
+            || self
+                .rotary
+                .is_some_and(|(_, rotary_shift, table)| rotary_shift != shift || table != row_table)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's pool over heads not a power of two, another row table, or beside a tile or a second norm",
+            ));
+        }
+        let offset = u32::try_from(pool.offset)
+            .map_err(|_| Gemma4ArgumentError("a pool place's offset past 32 bits"))?;
+        let row_bytes = u32::try_from(pool.row_bytes)
+            .map_err(|_| Gemma4ArgumentError("a pool row past 32 bits"))?;
+        if (pool.offset + heads * u64::from(self.width)) * 2 > pool.row_bytes {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's pool write past its pool row",
+            ));
+        }
+        let base = if values { pool.values } else { pool.keys };
+        self.pool = Some((base, row_bytes, offset, shift, row_table));
+        Ok(self)
+    }
+
+    /// **The input's rows carry `segments_a_row` segments**, of which this norm's are each row's first `heads` (its
+    /// rotary's or its pool's): segment `t` reads segment `(t / heads) · segments_a_row + t % heads` of `x` and is
+    /// stored as segment `t` (a layer's query heads, or its key's or value's at their own `x`, of one product's rows).
+    /// Rows that carry the norm's segments alone read as they lie.
+    ///
+    /// # Errors
+    /// No rotary and no pool to say the segments a row, fewer segments a row than they, or a count past 32 bits.
+    pub(crate) fn reading_rows(mut self, segments_a_row: u64) -> Result<Self, Gemma4ArgumentError> {
+        let shift = match (self.rotary, self.pool) {
+            (Some((_, shift, _)), _) | (None, Some((_, _, _, shift, _))) => shift,
+            (None, None) => {
+                return Err(Gemma4ArgumentError(
+                    "a Gemma 4 norm's rows of other segments without a rotary or a pool",
+                ));
+            }
+        };
+        if segments_a_row < 1 << shift {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's rows of fewer segments than its own",
+            ));
+        }
+        below_offsets(
+            u64::from(self.segments >> shift) * segments_a_row * u64::from(self.width) * 4,
+            "a Gemma 4 norm's input rows past 32-bit offsets",
+        )?;
+        if segments_a_row != 1 << shift {
+            self.input_row = size(segments_a_row)?;
+        }
         Ok(self)
     }
 
@@ -417,7 +489,8 @@ impl NormArguments {
             0x2c,
             u32::from(self.add)
                 | (u32::from(self.then.is_some()) << 1)
-                | (u32::from(self.rotary.is_some()) << 2),
+                | (u32::from(self.rotary.is_some()) << 2)
+                | (u32::from(self.pool.is_some()) << 3),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -431,6 +504,14 @@ impl NormArguments {
             put_u32(&mut block, 0x58, shift);
             put_u64(&mut block, 0x60, row_table);
         }
+        if let Some((pool, row_bytes, offset, shift, row_table)) = self.pool {
+            put_u32(&mut block, 0x58, shift);
+            put_u64(&mut block, 0x60, row_table);
+            put_u64(&mut block, 0x68, pool);
+            put_u32(&mut block, 0x70, row_bytes);
+            put_u32(&mut block, 0x74, offset);
+        }
+        put_u32(&mut block, 0x78, self.input_row);
         block
     }
 
@@ -677,78 +758,6 @@ impl ScaleAddArguments {
     }
 }
 
-/// **One key/value write's arguments**: `rows` rows of `width` binary32 keys and values into the pool at `place`, each row
-/// at its seat's position (`row_table`: [`GEMMA4_ROW_ENTRY_BYTES`] a row, as the attention reads them).
-///
-/// **The program trusts the row table** as the attention does: the engine promises every row's position within its
-/// seat's mapped blocks by a host check before the dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct KvWriteArguments {
-    keys: u64,
-    values: u64,
-    place: PoolPlace,
-    row_table: u64,
-    rows: u32,
-    width: u32,
-}
-
-impl KvWriteArguments {
-    /// # Errors
-    /// No row; a width of none or past [`GEMMA4_KV_WRITE_WIDEST`]; a place whose width passes its row; or rows past
-    /// 32-bit offsets.
-    pub(crate) fn new(
-        keys: u64,
-        values: u64,
-        place: PoolPlace,
-        row_table: u64,
-        rows: u64,
-        width: u64,
-    ) -> Result<Self, Gemma4ArgumentError> {
-        if rows == 0 || width == 0 || width > GEMMA4_KV_WRITE_WIDEST {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 key/value write of no row or of a width past the program's",
-            ));
-        }
-        if (place.offset + width) * 2 > place.row_bytes {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 key/value write past its pool row",
-            ));
-        }
-        below_offsets(
-            rows * width * 4,
-            "a Gemma 4 key/value write's rows past 32-bit offsets",
-        )?;
-        // the pool row's bytes and the place's offset are 32-bit words of the arguments
-        size(place.row_bytes)?;
-        size(place.offset)?;
-        Ok(Self {
-            keys,
-            values,
-            place,
-            row_table,
-            rows: size(rows)?,
-            width: size(width)?,
-        })
-    }
-
-    pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(KV_WRITE_KERNARG_BYTES)];
-        put_u64(&mut block, 0x00, self.keys);
-        put_u64(&mut block, 0x08, self.values);
-        put_u64(&mut block, 0x10, self.place.keys);
-        put_u64(&mut block, 0x18, self.place.values);
-        put_u64(&mut block, 0x28, self.row_table);
-        put_u32(&mut block, 0x30, self.place.row_bytes as u32);
-        put_u32(&mut block, 0x34, self.place.offset as u32);
-        put_u32(&mut block, 0x38, self.width);
-        block
-    }
-
-    pub(crate) const fn workgroups(&self) -> u32 {
-        self.rows
-    }
-}
-
 /// **Where a layer's keys and values lie in the pool** for the attention and the key/value write: the key and value
 /// arenas of its producer's pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row
 /// `row_bytes` apart, the layer's key heads from element `offset`, one head width apart.
@@ -853,6 +862,8 @@ pub(crate) struct TiledAttentionRecord {
     table: u64,
     first: u32,
     rows: u32,
+    /// The products' tile the rows are also stored into and the tile's token of the seat's first row, where asked.
+    tile: Option<(u64, u32)>,
 }
 
 impl TiledAttentionRecord {
@@ -886,11 +897,29 @@ impl TiledAttentionRecord {
             table,
             first,
             rows: rows as u32,
+            tile: None,
         })
     }
 
+    /// **The rows also stored as the products' half-precision tile** at `tile` (`PrefillHalf`'s layout and bits over
+    /// the rows' width), the seat's first row as the tile's token `token`: the output projection reads it with no
+    /// `PrefillHalf` pass of its own.
+    ///
+    /// # Errors
+    /// A null tile, or a token past 32 bits.
+    pub(crate) fn tiling(mut self, tile: u64, token: usize) -> Result<Self, Gemma4ArgumentError> {
+        let token =
+            u32::try_from(token).map_err(|_| Gemma4ArgumentError("a tile token past 32 bits"))?;
+        if tile == 0 {
+            return Err(Gemma4ArgumentError("a tiled attention's tile at null"));
+        }
+        self.tile = Some((tile, token));
+        Ok(self)
+    }
+
     /// The record's bytes: out `0x00`, queries `0x08`, keys `0x10`, values `0x18`, the table row `0x20`, the first
-    /// position `0x30`, the layer's first element `0x34`, the rows `0x38`.
+    /// position `0x30`, the layer's first element `0x34`, the rows `0x38`; the tile `0x28` (null for none) and its token
+    /// of the first row `0x3c`.
     pub(crate) fn bytes(&self) -> [u8; GEMMA4_SEAT_RECORD_BYTES] {
         let mut block = [0_u8; GEMMA4_SEAT_RECORD_BYTES];
         put_u64(&mut block, 0x00, self.out);
@@ -901,6 +930,10 @@ impl TiledAttentionRecord {
         put_u32(&mut block, 0x30, self.first);
         put_u32(&mut block, 0x34, self.place.offset as u32);
         put_u32(&mut block, 0x38, self.rows);
+        if let Some((tile, token)) = self.tile {
+            put_u64(&mut block, 0x28, tile);
+            put_u32(&mut block, 0x3c, token);
+        }
         block
     }
 }

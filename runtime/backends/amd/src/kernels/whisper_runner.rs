@@ -326,6 +326,18 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.queue_dispatch(kernel, workgroups, args, true, Some(load))
     }
 
+    /// [`Self::push_reading`] beside the dispatch before it ([`Self::push_beside`]): a dispatch of the same load
+    /// after the one that is gated on it (the value's norm beside the key's, both written into the pool's row).
+    pub(crate) fn push_reading_beside(
+        &mut self,
+        kernel: K,
+        workgroups: u32,
+        args: &[u8],
+        load: usize,
+    ) -> io::Result<()> {
+        self.queue_dispatch(kernel, workgroups, args, false, Some(load))
+    }
+
     /// **Says whether the dispatches queued from now are a staged pass's**: a full argument arena
     /// then refuses a dispatch rather than flush part of the pass ungated.
     pub(crate) fn stage(&mut self, staging: bool) {

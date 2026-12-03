@@ -14,8 +14,8 @@
 //! runtime's (`tenta_pool_runtime::SeatPool`); this program reads the pool where the caller says it lies
 //! ([`Gemma4PoolView`]). Its road through the Plugin ABI is `NativePrefillEngine`'s, the next step of the slice.
 //!
-//! **The position promise.** The attention and the key/value write trust the row table (`emitter::gemma4_program`'s
-//! `TiledAttentionRecord` and `KvWriteArguments`): a row's position past its seat's mapped blocks would read or write
+//! **The position promise.** The attention and the norms that write the keys and values into the pool trust the row
+//! table (`emitter::gemma4_program`'s `TiledAttentionRecord` and `NormArguments::pooling`): a row's position past its seat's mapped blocks would read or write
 //! past them. [`Gemma4Engine::step`] admits every run before any effect: its first position at most what its seat
 //! holds and its last inside the positions the caller mapped for it, the pool laid out by the model's rows. A run that
 //! cannot be promised is refused by name and nothing runs; mapping the blocks is the caller's (its room for the pass).
@@ -39,8 +39,8 @@ use super::selection::{
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
-    KvWriteArguments, NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord,
-    gemma4_row_entry, tiled_attention_workgroups,
+    NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
+    tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -131,9 +131,13 @@ struct Layer {
     sliding: bool,
     place: RowPlace,
     head: usize,
+    /// **The query's plane, and an owning layer's key and value rows after it**: the image lays a layer's `attn_q`,
+    /// `attn_k` and `attn_v` back to back (`tenta_execution_artifact`'s constructor order), so an owning layer's three
+    /// are one plane of their rows, one product a pass, its output rows the query's heads, then the key's, then the
+    /// value's.
     query: Plane,
-    /// An owning layer's key and value planes and its key norm's offset in the constants.
-    key_value: Option<(Plane, Plane, u64)>,
+    /// An owning layer's key norm's offset in the constants.
+    key_value: Option<u64>,
     output: Plane,
     gate: Plane,
     up: Plane,
@@ -203,11 +207,10 @@ struct Scratch {
     normed: MemoryBuffer,
     /// The products' half-precision activation tile, lane-major in groups of sixteen rows.
     tile: MemoryBuffer,
+    /// A layer's query rows, and an owning layer's key and value rows after them, of one product.
     query: MemoryBuffer,
     query_normed: MemoryBuffer,
-    key: MemoryBuffer,
     key_normed: MemoryBuffer,
-    value: MemoryBuffer,
     value_normed: MemoryBuffer,
     attended: MemoryBuffer,
     projected: MemoryBuffer,
@@ -350,11 +353,11 @@ impl Figures {
 /// 20 ms of a 43 ms decode step on one seat, 81 ms of 108 on eight), as the dense engine's `batch_logits` measured for
 /// Bielik. The head writes its tile's rows on the card ([`Scratch::head`]) and only the rows read are copied across:
 /// a tile of sixteen rows written across the bus took 12.3 ms a decode step (2026-12-03, the dense engine's products).
-const LOGITS_AT: usize = 24;
+const LOGITS_AT: usize = 22;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
 /// `width`: a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 25] {
+fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 23] {
     let rows = GEMMA4_WAVE_ROWS;
     let f32s = |count: usize| rows * count * 4;
     [
@@ -364,10 +367,9 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 25] {
         f32s(figures.hidden),
         f32s(figures.hidden),
         rows * figures.widest_input * 2,
+        // a layer's query, key and value rows of one product, and the query's heads normed
+        f32s(figures.queries + 2 * figures.kv_width),
         f32s(figures.queries),
-        f32s(figures.queries),
-        f32s(figures.kv_width),
-        f32s(figures.kv_width),
         f32s(figures.kv_width),
         f32s(figures.kv_width),
         f32s(figures.queries),
@@ -734,12 +736,20 @@ impl Gemma4Engine {
             }
             let owns = count(row.producer) == index;
             let (queries, keys) = (query_heads * head, kv_heads * head);
+            let mut query = sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?;
             let key_value = if owns {
-                Some((
-                    sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
-                    sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?,
-                    sources.vector(&name("attn_k_norm.weight"), head)?,
-                ))
+                let bytes = |plane: Plane| plane.dense().bytes as u64;
+                let key = sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?;
+                let value = sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?;
+                if key.offset != query.offset + bytes(query)
+                    || value.offset != key.offset + bytes(key)
+                {
+                    return Err(invalid(
+                        "a Gemma 4 owning layer's query, key and value do not lie back to back",
+                    ));
+                }
+                query.rows += 2 * keys;
+                Some(sources.vector(&name("attn_k_norm.weight"), head)?)
             } else {
                 None
             };
@@ -753,7 +763,7 @@ impl Gemma4Engine {
                 sliding,
                 place,
                 head,
-                query: sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?,
+                query,
                 key_value,
                 output: sources.matrix(
                     &name("attn_output.weight"),
@@ -833,9 +843,6 @@ impl Gemma4Engine {
                 layer.input_gate,
                 layer.projection,
             ]);
-            if let Some((key, value, _)) = layer.key_value {
-                planes.extend([key, value]);
-            }
         }
         let end = |plane: &Plane| plane.offset + plane.dense().bytes as u64;
         let [_, part] = gemma4_weight_parts(metadata)
@@ -936,9 +943,7 @@ impl Gemma4Engine {
             tile,
             query,
             query_normed,
-            key,
             key_normed,
-            value,
             value_normed,
             attended,
             projected,
@@ -977,9 +982,7 @@ impl Gemma4Engine {
             tile: tile?,
             query: query?,
             query_normed: query_normed?,
-            key: key?,
             key_normed: key_normed?,
-            value: value?,
             value_normed: value_normed?,
             attended: attended?,
             projected: projected?,
@@ -1314,7 +1317,8 @@ impl Gemma4Engine {
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
 
-    /// **`out = rotary(norm(x) · w)` over `rows · heads` heads of `head`** in one dispatch: the head norm, then
+    /// **`out = rotary(norm(x) · w)` over `rows · heads` heads of `head`, of `x`'s rows of `heads_a_row` heads** in one
+    /// dispatch: the head norm, then
     /// the CPU oracle's `rotate_halves` bits over the stored head by the angle row of row `t / heads`'s position in
     /// `row_table`, from the resident table `angles`.
     #[allow(clippy::too_many_arguments)]
@@ -1324,7 +1328,7 @@ impl Gemma4Engine {
         x: u64,
         weight: Option<u64>,
         rows: usize,
-        heads: usize,
+        (heads, heads_a_row): (usize, usize),
         head: usize,
         angles: u64,
         row_table: u64,
@@ -1338,6 +1342,7 @@ impl Gemma4Engine {
             self.figures.epsilon,
         )
         .and_then(|args| args.rotating(angles, self.positions as u64, row_table, heads as u64))
+        .and_then(|args| args.reading_rows(heads_a_row as u64))
         .map_err(argument)?;
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
@@ -1691,13 +1696,11 @@ impl Gemma4Engine {
         );
         let s = |buffer: &MemoryBuffer| buffer.va();
         let scratch = &self.scratch;
-        let (normed, q, qn, k, kn, v, vn) = (
+        let (normed, q, qn, kn, vn) = (
             s(&scratch.normed),
             s(&scratch.query),
             s(&scratch.query_normed),
-            s(&scratch.key),
             s(&scratch.key_normed),
-            s(&scratch.value),
             s(&scratch.value_normed),
         );
         let (attended, projected, gate_out, up_out, gated, small, small_gated) = (
@@ -1713,49 +1716,74 @@ impl Gemma4Engine {
             s(&scratch.row_table) + (half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES) as u64;
         let angles = self.angles(sliding);
         let heads = figures.query_heads;
-        let kv_width = figures.kv_heads * head;
         let tile = s(&scratch.tile);
         // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
         if !normed_in {
             self.norm_tiled(normed, state, norms.0, rows, false, None)?;
         }
+        // (an owning layer's key and value rows by the same product: a row's heads the query's, the key's, the value's)
         self.product(query, q, rows)?;
-        // (the key and value products read the query's tile and write their own buffers)
-        if let Some((key, value, _)) = key_value {
-            self.beside();
-            self.product(key, k, rows)?;
-            self.beside();
-            self.product(value, v, rows)?;
-        }
-        // the query's head norm and its rotary in one dispatch
-        self.head_norm_rotary(qn, q, Some(norms.1), rows, heads, head, angles, row_table)?;
+        let heads_a_row = query.rows / head;
+        let (k, v) = (
+            q + (heads * head * 4) as u64,
+            q + ((heads + figures.kv_heads) * head * 4) as u64,
+        );
         let pool_place = pool.place(place)?;
-        if let Some((_, _, key_norm)) = key_value {
-            // (the key's and the value's norms beside the query's: each reads and writes its own buffers)
-            self.beside();
-            self.head_norm_rotary(
+        if let Some(key_norm) = key_value {
+            // the key's head norm and its rotary, and the value's norm, each written into the pool by the same
+            // dispatch (the key/value write's rounding and place); the key's first, a load of a staged pass (the
+            // pool's row it names)
+            let key_heads = figures.kv_heads as u64;
+            let keys = NormArguments::new(
                 kn,
                 k,
-                Some(key_norm),
-                rows,
-                figures.kv_heads,
-                head,
-                angles,
-                row_table,
-            )?;
-            self.beside();
-            self.norm(vn, v, None, rows * figures.kv_heads, head, false, None)?;
-            let args =
-                KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
-                    .map_err(argument)?;
-            // (a load of a staged pass: the pool's row it names)
+                Some(self.constants.va() + key_norm),
+                rows as u64 * key_heads,
+                head as u64,
+                figures.epsilon,
+            )
+            .and_then(|args| args.rotating(angles, self.positions as u64, row_table, key_heads))
+            .and_then(|args| args.pooling(pool_place, false, row_table, key_heads))
+            .and_then(|args| args.reading_rows(heads_a_row as u64))
+            .map_err(argument)?;
             self.runner.push_reading(
-                Gemma4Kernel::KvWrite,
-                args.workgroups(),
-                &args.kernarg(),
+                Gemma4Kernel::Norm,
+                keys.workgroups(),
+                &keys.kernarg(),
                 place.row,
             )?;
+            let values = NormArguments::new(
+                vn,
+                v,
+                None,
+                rows as u64 * key_heads,
+                head as u64,
+                figures.epsilon,
+            )
+            .and_then(|args| args.pooling(pool_place, true, row_table, key_heads))
+            .and_then(|args| args.reading_rows(heads_a_row as u64))
+            .map_err(argument)?;
+            // (the value's and the query's norms beside the key's: each reads and writes its own buffers, the value's
+            // the same load of a staged pass behind the key's gate)
+            self.runner.push_reading_beside(
+                Gemma4Kernel::Norm,
+                values.workgroups(),
+                &values.kernarg(),
+                place.row,
+            )?;
+            self.beside();
         }
+        // the query's head norm and its rotary in one dispatch
+        self.head_norm_rotary(
+            qn,
+            q,
+            Some(norms.1),
+            rows,
+            (heads, heads_a_row),
+            head,
+            angles,
+            row_table,
+        )?;
         // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
         let row_bytes = (heads * head * 4) as u64;
         let slot = (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
@@ -1770,6 +1798,7 @@ impl Gemma4Engine {
                 segment.first,
                 segment.rows,
             )
+            .and_then(|record| record.tiling(tile, segment.row))
             .map_err(argument)?;
             block.extend_from_slice(&record.bytes());
         }
@@ -1787,8 +1816,7 @@ impl Gemma4Engine {
             &records.to_le_bytes(),
             place.row,
         )?;
-        // h += rms(O · a) · w_post_attn
-        self.tile(attended, rows, heads * head)?;
+        // h += rms(O · a) · w_post_attn (the attention wrote a's tile)
         self.product(output, projected, rows)?;
         // (x' = rms(h) · w_ffn and its tile by the same dispatch, from the h it stores)
         let args = NormArguments::new(
