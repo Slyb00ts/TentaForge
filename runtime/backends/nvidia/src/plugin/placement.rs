@@ -373,7 +373,7 @@ pub(crate) const GEMMA4_ONE_CARD: &str = "a Gemma 4 text model (profile kind 16)
 pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision keys and values on this backend: no \
      E4M3 key/value cache";
 pub(crate) const GEMMA4_NO_STORE_BELOW: &str = "a Gemma 4 pool takes no key/value store below the NVIDIA card yet \
-     (the host store, role 19, and the disk tier, role 21): its program runs no staged pass";
+     (the host store, role 19, and the disk tier, role 21): its program reads no history streamed from below the card";
 pub(crate) const GEMMA4_SM86_ONLY: &str = "a Gemma 4 text model (profile kind 16) runs on an sm_86 NVIDIA card only: \
      its per-layer F16 projection has no build for another architecture";
 
@@ -1536,12 +1536,12 @@ const MOVE_POOL_CHUNK_BYTES: u64 = 256 << 20;
 
 /// **The card's page tables for the host memory a start registers** ([`super::runtime_overhead::registration_table_bytes`]),
 /// one entry of the working set's tables (priced as code): the engine's `registered` pieces (its page-locked buffers and a
-/// streamed cut's store and sets, the role-19 store the plan names among them) and the move pool the `plan` names
-/// (role 20, in its whole chunks of [`MOVE_POOL_CHUNK_BYTES`]: the host reserves no part of a chunk), which the start
-/// registers on the card before it serves. Nothing where the architecture's rule is not measured or nothing is
-/// registered. The figure is this load's own registrations on its card: the one-model road and each replica's card; the
-/// several-model road, a span by layers and a tensor group, where a card also maps the process's other registrations,
-/// are not priced by it yet (`REGISTRATION_TABLES`' doc).
+/// streamed cut's store and sets, the role-19 store the plan names among them), the move pool the `plan` names (role 20,
+/// in its whole chunks of [`MOVE_POOL_CHUNK_BYTES`]: the host reserves no part of a chunk), which the start registers on
+/// the card before it serves, and what the process's other workspaces register (role 22, `host-registrations`: every
+/// card maps every portable registration of its process). The card owes the rule over all of them with one lead, shared
+/// among the workspaces on it: the first prices its own pieces beside the others', a later one only the pages its own add
+/// to the ones before it on the card. Nothing where the architecture's rule is not measured or nothing is registered.
 fn registration_tables(
     registered: Vec<u64>,
     plan: Option<&[tenta_device::plugin::repr::PrecisionRoleRepr]>,
@@ -1552,12 +1552,22 @@ fn registration_tables(
         .and_then(crate::plugin::precision::move_pool)
         .unwrap_or(0);
     let chunks = usize::try_from(move_pool / CHUNK).unwrap_or(usize::MAX);
-    Some(super::runtime_overhead::registration_table_bytes(
-        compute_capability,
-        registered
-            .into_iter()
-            .chain(std::iter::repeat_n(CHUNK, chunks)),
-    ))
+    let (beside, before) = plan
+        .and_then(crate::plugin::precision::host_registrations)
+        .unwrap_or((0, 0));
+    let rule = |pieces: Vec<u64>| {
+        super::runtime_overhead::registration_table_bytes(compute_capability, pieces, beside)
+    };
+    let priced_before = if before > 0 { rule(Vec::new()) } else { 0 };
+    Some(
+        rule(
+            registered
+                .into_iter()
+                .chain(std::iter::repeat_n(CHUNK, chunks))
+                .collect(),
+        )
+        .saturating_sub(priced_before),
+    )
     .filter(|bytes| *bytes > 0)
 }
 
@@ -3136,6 +3146,7 @@ mod tests {
                 host_held_pieces(&engine, cut)
                     .into_iter()
                     .chain(engine.host_pinned_pieces(&limits)),
+                0,
             )
         };
         let card = card + pages(Some(cut)) - pages(None);
@@ -3308,6 +3319,59 @@ mod tests {
         assert_eq!(pages(vec![1_224_720_384], None, Some((8, 6))), 1);
         assert_eq!(pages(Vec::new(), Some(&plan), Some((8, 9))), 0);
         assert_eq!(pages(Vec::new(), None, Some((8, 6))), 0);
+    }
+
+    /// **The workspaces of a process share one rule a card** (role 22, `host-registrations`): two models on one card,
+    /// the first priced beside nothing and the second beside the first's bytes as the workspace before it, are priced
+    /// together the pages the rule takes over both with one lead, never two leads; a replica's card, priced beside its
+    /// sibling's bytes on the other card, pays for them as the card measured (`cross.txt`); a plan naming no other
+    /// workspace prices its own pieces as before.
+    ///
+    /// **Mutation.** Price the second workspace's own pieces beside the first's without taking off what the first
+    /// priced, or leave the bytes beside out: the card's sum here moves.
+    #[test]
+    fn the_workspaces_of_a_process_share_one_rule_a_card() {
+        use tenta_device::plugin::repr::PrecisionRoleRepr as Role;
+        const MIB: u64 = 1 << 20;
+        let beside = |bytes: u64, before: u64| {
+            [Role::request(
+                tenta_device::plugin::repr::precision_role::HOST_REGISTRATIONS,
+                Role::PREFERRED,
+                Role::NATIVE,
+                [bytes, before, 0, 0],
+            )]
+        };
+        let pages = |registered: Vec<u64>, plan: Option<&[Role]>| {
+            registration_tables(registered, plan, Some((8, 6))).unwrap_or(0) / (2 * MIB)
+        };
+        // Bielik's 74 store chunks of 255 MiB, its last chunk, spare slot and buffers (19 pages alone) beside a small
+        // model's 3 chunks, spare slot and 120 MiB of buffers (one page alone): 19 pages over both maps with one lead, 20
+        // with a lead each
+        let small: Vec<u64> = std::iter::repeat_n(267_386_880, 3)
+            .chain([2_088_960, 120 * MIB])
+            .collect();
+        let large: Vec<u64> = std::iter::repeat_n(267_386_880, 74)
+            .chain([34_078_720, 2_088_960, 270_051_840])
+            .collect();
+        let small_bytes: u64 = small.iter().sum();
+        assert_eq!(pages(small.clone(), None), 1);
+        assert_eq!(pages(large.clone(), None), 19);
+        let both: Vec<u64> = small.iter().chain(&large).copied().collect();
+        let together = pages(both, None);
+        assert_eq!(together, 19);
+        let shared = pages(small.clone(), None)
+            + pages(large.clone(), Some(&beside(small_bytes, small_bytes)));
+        assert_eq!(
+            shared, together,
+            "the card's pages shared between its two workspaces"
+        );
+        assert_eq!(pages(small.clone(), None) + pages(large.clone(), None), 20);
+        // a replica's card pays for its sibling's registrations on the other card as its own
+        let sibling: u64 = large.iter().sum();
+        let replica = pages(large.clone(), Some(&beside(sibling, 0)));
+        let doubled: Vec<u64> = large.iter().chain(&large).copied().collect();
+        assert_eq!(replica, 37);
+        assert_eq!(pages(doubled, None), 37);
     }
 
     /// The closed Gemma 4 E2B shape as the wire carries it, and its block.

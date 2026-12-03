@@ -209,6 +209,9 @@ pub struct Behaviour {
     /// `set_precision_plan` answers a preferred entry honoured in another encoding than the one it
     /// was asked (ABI 22): an answer that claims what it does not compute. The host fences.
     pub precision_honours_another_encoding: bool,
+    /// `get_precision_plan` names `host-registrations` (role 22) as the plan asked it, a price kept as a setting of the
+    /// sealed model (ADR-0050 amendment of 2026-12-03): the plan check does not hold it.
+    pub precision_names_host_registrations: bool,
     /// A graph load computes `FP16` activation roles and their storage word (ADR-0050 amendment of 2026-12-02): storage `1`
     /// is answered honoured and the arena the plan's answer carries (ABI 69) is half the begin's. A backend that re-plans
     /// its arena at the plan; off in the conforming fixture, which computes `f32` graphs only.
@@ -425,6 +428,7 @@ impl Behaviour {
             precision_after_first_write: false,
             precision_answers_required_native: false,
             precision_honours_another_encoding: false,
+            precision_names_host_registrations: false,
             graph_stores_half: false,
             graph_plan_arena_unanswered: false,
             working_set_device_weight_bytes: 0,
@@ -12422,6 +12426,9 @@ pub fn fixture_precision_rows() -> Vec<crate::plugin::repr::PrecisionCapabilityR
         Row::native(role::MOVE_POOL),
         // the key/value disk tier (ADR-0050 amendment of 2026-11-22): listed for the same reason
         Row::native(role::KV_DISK_STORE),
+        // the host memory other workspaces register (ADR-0050 amendment of 2026-12-03): listed so the sweep asks it and
+        // holds the sealed model's effective plan to naming it unnamed
+        Row::native(role::HOST_REGISTRATIONS),
     ]
 }
 
@@ -12793,7 +12800,8 @@ extern "C" fn set_precision_plan(
 }
 
 /// **ABI 22 `get_precision_plan`**: one entry per capability row of the seat's model — the answer
-/// the plan was given where it named the role, native and unnamed otherwise.
+/// the plan was given where it named the role, native and unnamed otherwise, and `host-registrations` (role 22) always
+/// unnamed: it priced the load and is no setting of the model.
 extern "C" fn get_precision_plan(
     seat: *const SeatContextRepr,
     out: MutSliceRepr<crate::plugin::repr::PrecisionRoleRepr>,
@@ -12820,13 +12828,17 @@ extern "C" fn get_precision_plan(
             return Status::INVALID;
         };
         let planned = session.precision.clone().unwrap_or_default();
+        let names_registrations = state.behaviour.precision_names_host_registrations;
         drop(state);
         let effective: Vec<Role> = fixture_precision_rows()
             .iter()
             .map(|row| {
                 planned
                     .iter()
-                    .find(|answer| answer.role == row.role)
+                    .find(|answer| {
+                        answer.role == row.role
+                            && (answer.role != role::HOST_REGISTRATIONS || names_registrations)
+                    })
                     .copied()
                     .unwrap_or_else(|| {
                         let parameters = if row.role == role::PROMPT_PASS {

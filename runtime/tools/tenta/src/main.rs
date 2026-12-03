@@ -6400,6 +6400,111 @@ fn name_the_move_pool(
     Ok(Some(planned))
 }
 
+/// **What each workspace's card pays for beside its own registrations** (role 22, `host-registrations`, ADR-0050
+/// amendment of 2026-12-03): for the process's workspaces as `(card, the host bytes it registers)` in the order they load,
+/// each one's `(beside, before)`: the bytes of every other workspace on another card and of those before it on its own
+/// card, and the part of them before it on its own card. A card maps every portable registration of its process, so the
+/// workspaces on it are priced the rule over all of them with one lead: the first beside the other cards' alone, a later
+/// one only what its own add to the ones before it.
+fn host_registrations_beside(workspaces: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    workspaces
+        .iter()
+        .enumerate()
+        .map(|(index, (card, _))| {
+            workspaces
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .fold((0_u64, 0_u64), |(beside, before), (other, (on, bytes))| {
+                    if on != card {
+                        (beside.saturating_add(*bytes), before)
+                    } else if other < index {
+                        (beside.saturating_add(*bytes), before.saturating_add(*bytes))
+                    } else {
+                        (beside, before)
+                    }
+                })
+        })
+        .collect()
+}
+
+/// **The host bytes each workspace registers, and so what each card pays for beside its own** ([`host_registrations_beside`]),
+/// where the backend lists `host-registrations` (role 22) and the process holds more than one workspace: each workspace's
+/// `(card, host_held_bytes)` as its working set answered it once the stores below its card are named (role 19's store, and
+/// role 21's stage window and spill sets where a disk tier is planned), and the move pool every workspace is told (role 20),
+/// which each reserves after its load. The one computation of role 22 on every road. `None` where the role is not listed or one
+/// workspace is all the process holds: nothing is named and the readings stand.
+///
+/// # Errors
+///
+/// The backend's role list unread.
+fn host_registrations_of(
+    host: &impl plugin_session::PlanReadings,
+    workspaces: &[(u64, u64)],
+) -> io::Result<Option<Vec<(u64, u64)>>> {
+    if workspaces.len() < 2
+        || !host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)?
+    {
+        return Ok(None);
+    }
+    let move_pool = precision::planned_move_pool().unwrap_or(0);
+    Ok(Some(host_registrations_beside(
+        &workspaces
+            .iter()
+            .map(|(card, held)| (*card, held.saturating_add(move_pool)))
+            .collect::<Vec<_>>(),
+    )))
+}
+
+/// **The reports several models on one card cut `P` beside** (the one-model road's order, [`one_model_plan`]): each
+/// model's host key/value store (role 19, `stores` in the models' order) and the move pool (role 20) named first, then,
+/// where the backend lists `host-registrations` (role 22), each model told what the others register beside it on the card
+/// ([`host_registrations_of`]) and read again, so a backend that prices what the host memory registered with it costs the
+/// card (NVIDIA's page tables) prices the card's one map once. `None` where nothing was named: the first reading stands.
+///
+/// # Errors
+///
+/// The backend's role list or predicates unread, or a reading refused.
+fn several_models_priced_reports(
+    arguments: &Arguments,
+    host: &impl plugin_session::PlanReadings,
+    names: &[&str],
+    stores: &[u64],
+    read: impl Fn() -> io::Result<plugin_session::PlacementReports>,
+) -> io::Result<Option<plugin_session::PlacementReports>> {
+    let selection = precision::selection();
+    let _held = precision::hold_selection();
+    for (name, store) in names.iter().zip(stores) {
+        precision::select(name);
+        precision::set_model_kv_host_store(*store);
+    }
+    precision::restore_selection(selection);
+    let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
+    if !moves && stores.iter().all(|store| *store == 0) {
+        return Ok(None);
+    }
+    let named = read()?;
+    let card = host.loading_card();
+    let workspaces: Vec<(u64, u64)> = named
+        .models
+        .iter()
+        .map(|(_, working)| (card, working.host_held_bytes))
+        .collect();
+    let Some(beside) = host_registrations_of(host, &workspaces)? else {
+        return Ok(Some(named));
+    };
+    for (name, beside) in names.iter().zip(beside) {
+        precision::select(name);
+        precision::set_host_registrations(beside);
+        println!(
+            "tenta serve host_registrations card={card} model={name} beside={} before={}",
+            beside.0, beside.1
+        );
+    }
+    precision::restore_selection(selection);
+    read().map(Some)
+}
+
 /// [`cache_tiers_of`], with the start-up line that names what each served model keeps below the
 /// device: `tenta prefix_tiers memory=<bytes> disk=<dir|off> disk_bytes=<bytes> remote=off`.
 fn cache_tiers_announced(
@@ -13132,6 +13237,8 @@ fn execute_serve_replicas(
 /// prerequisite P1): what the one-card road decides for one model, decided on this card.
 struct PlannedReplica {
     source: std::rc::Rc<plugin_session::OriginalPreparedSourceSlot>,
+    /// The model it was planned from, read again once its stores are named.
+    artifact: std::rc::Rc<plugin_session::PreparedModel>,
     mixed: bool,
     seats: usize,
     pool: KvPoolSize,
@@ -13139,6 +13246,104 @@ struct PlannedReplica {
     window: crate::backend::ReportedWindow,
     drafter: Option<plugin_session::DrafterPlan>,
     weights_on_card: WeightsOnCard,
+}
+
+/// **Each replica's `P`, cut again beside what the process registers** (role 22, `host-registrations`): every card maps
+/// every portable registration of its process, its siblings' host stores, buffers and move pools among them, and each
+/// replica's share of the host key/value store (role 19) is named only once every replica was planned. Where the backend
+/// lists the role, each replica's working set is read on its card under its share and the move pool
+/// ([`host_registrations_of`] of what each registers), then again told what its siblings register beside it, and its `P`
+/// gives up what that working set is charged past the one its plan cut `P` beside ([`one_model_plan`], whose card parts it
+/// replaces for the post-load line). Answers each replica's `(beside, before)` for its load's plan; `None`, before any
+/// reading, where the backend does not list the role or one replica is served, and every plan stands.
+///
+/// # Errors
+///
+/// The backend's role list unread, or a reading refused.
+fn replicas_priced_beside_their_registrations(
+    arguments: &Arguments,
+    host: &plugin_session::PluginHost,
+    ordinals: &[u64],
+    planned: &mut [PlannedReplica],
+) -> io::Result<Option<Vec<(u64, u64)>>> {
+    // a backend that does not list the role is read no further: its plans and `P` stand as each replica's plan cut them
+    if !precision::names_pool_accounting()
+        || ordinals.len() < 2
+        || !host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)?
+    {
+        return Ok(None);
+    }
+    let declared = &arguments.models[0];
+    let encodings = crate::backend::declared_cache_encodings(arguments.backend)?;
+    let read = |ordinal: u64, replica: &PlannedReplica| {
+        let (manifest, manifest_hash) = replica.artifact.manifest();
+        host.placement_reports_on(
+            ordinal,
+            &[(
+                declared.name.as_str(),
+                replica.artifact.shape(),
+                replica.seats as u64,
+                declared.positions as u64,
+                manifest,
+                manifest_hash,
+                replica.artifact.metadata(),
+            )],
+            encodings,
+        )
+    };
+    precision::set_host_registrations((0, 0));
+    let mut workspaces = Vec::with_capacity(planned.len());
+    for (ordinal, replica) in ordinals.iter().zip(planned.iter()) {
+        let reports = read(*ordinal, replica)?;
+        let held = reports
+            .models
+            .first()
+            .map_or(0, |(_, working)| working.host_held_bytes);
+        workspaces.push((*ordinal, held));
+    }
+    let Some(beside) = host_registrations_of(host, &workspaces)? else {
+        return Ok(None);
+    };
+    for ((ordinal, replica), beside) in ordinals.iter().zip(planned.iter_mut()).zip(&beside) {
+        let KvPoolSize::FitBudget(p) = replica.pool else {
+            continue;
+        };
+        precision::set_host_registrations(*beside);
+        let reports = read(*ordinal, replica)?;
+        let (_, working) = reports
+            .models
+            .first()
+            .ok_or_else(|| io::Error::other("a placement report for no model"))?;
+        let granule = reports.capabilities.allocation_granule;
+        let charged = tenta_serving::placement::charged_working_set(working, granule);
+        let Some(parts) = memory_ceiling::memory_parts_on(*ordinal) else {
+            continue;
+        };
+        let planned_charged = parts
+            .pass_scratch
+            .saturating_add(parts.graphs)
+            .saturating_add(parts.code)
+            .saturating_add(parts.exchange)
+            .saturating_add(parts.unattributed);
+        let recut = p.saturating_add(planned_charged).saturating_sub(charged);
+        println!(
+            "tenta serve one_budget card={ordinal} p={recut} replica_p={p} working_set={charged} planned_working_set={planned_charged} \
+             host_registrations_beside={} before={}",
+            beside.0, beside.1
+        );
+        let mut again = memory_ceiling::MemoryParts::of(
+            parts.weights,
+            parts.drafter_fixed,
+            (working, charged),
+            parts.driver_overhead,
+            recut,
+        );
+        again.weights_prepared = parts.weights_prepared;
+        memory_ceiling::note_memory_parts(*ordinal, again);
+        replica.pool = KvPoolSize::FitBudget(recut);
+    }
+    precision::set_host_registrations((0, 0));
+    Ok(Some(beside))
 }
 
 /// **Loads one complete copy of the model on each of `ordinals`' cards and serves them under one
@@ -13341,6 +13546,7 @@ fn load_and_serve_replicas(
         );
         planned.push(PlannedReplica {
             source,
+            artifact: std::rc::Rc::clone(&artifact),
             mixed,
             seats,
             pool,
@@ -13378,6 +13584,10 @@ fn load_and_serve_replicas(
             ordinals.len()
         );
     }
+    // **Each replica's `P` cut beside what the process registers** (role 22): every card maps its siblings' registrations
+    // too, and the store's share is named only now, after every replica was planned
+    let beside =
+        replicas_priced_beside_their_registrations(arguments, host, ordinals, &mut planned)?;
     // Step 2: the source parent, one model row and one drafter row a replica, each on its card.
     let mut rows: Vec<(usize, u64)> = (0..ordinals.len()).zip(ordinals.iter().copied()).collect();
     for (replica, ordinal) in ordinals.iter().enumerate() {
@@ -13406,6 +13616,10 @@ fn load_and_serve_replicas(
             span: None,
         };
         host.restore_drafter_plan(&declared.name, planned.drafter);
+        // what its card pays for beside its own registrations, as its `P` was cut beside
+        if let Some(beside) = beside.as_ref().and_then(|beside| beside.get(replica)) {
+            precision::set_host_registrations(*beside);
+        }
         // a backend that takes its drafter's rings from the card's budget cuts this replica's drafter under this card's `P`
         if arguments.backend == backend::Backend::Amd
             && precision::names_pool_accounting()
@@ -13881,10 +14095,40 @@ fn execute_serve(
         // models to it together, so an idle model's room is the busy one's to take
         let pools: Vec<KvPoolSize> = if one_budget_applies(arguments, &host, &admitted)? {
             let granule = reports.capabilities.allocation_granule;
+            // what one whole window of each model costs in its store: its own window's blocks at its own block's bytes
+            let window_store_bytes: Vec<u64> = admitted
+                .iter()
+                .zip(&reports.models)
+                .map(|((declared, ..), (blocks, _))| window_store_need(declared.positions, blocks))
+                .collect();
+            kv_stores = several_models_kv_host_stores(
+                arguments,
+                &host,
+                &admitted,
+                &splits
+                    .iter()
+                    .map(|split| split.in_host())
+                    .collect::<Vec<_>>(),
+                &allowances,
+                &window_store_bytes,
+            )?;
+            // **`P` is cut beside the working sets the loads are charged under their plans** (the one-model road's order):
+            // each model's store and the move pool named first, and what the others register beside each
+            let priced = several_models_priced_reports(
+                arguments,
+                &host,
+                &admitted
+                    .iter()
+                    .map(|(declared, ..)| declared.name.as_str())
+                    .collect::<Vec<_>>(),
+                &kv_stores,
+                || reports_of(&admitted.iter().collect::<Vec<_>>()),
+            )?;
+            let working_sets = &priced.as_ref().unwrap_or(&reports).models;
             // (each model's placed parts, for its own room outside `P` below too)
             let owns: Vec<u64> = admitted
                 .iter()
-                .zip(&reports.models)
+                .zip(working_sets)
                 .map(|((_, _, artifact), (_, working))| {
                     backend::weights_held_on_card(artifact, working)
                         .saturating_add(charged_working_set(working, granule))
@@ -13993,7 +14237,7 @@ fn execute_serve(
                 memory_ceiling::note_device_room(&declared.name, room);
             }
             for (index, ((declared, _, artifact), (_, working))) in
-                admitted.iter().zip(&reports.models).enumerate()
+                admitted.iter().zip(working_sets).enumerate()
             {
                 let mut parts = memory_ceiling::MemoryParts::of(
                     backend::weights_held_on_card(artifact, working),
@@ -14017,23 +14261,6 @@ fn execute_serve(
             if arguments.backend == backend::Backend::Amd {
                 precision::set_drafter_budget(p);
             }
-            // what one whole window of each model costs in its store: its own window's blocks at its own block's bytes
-            let window_store_bytes: Vec<u64> = admitted
-                .iter()
-                .zip(&reports.models)
-                .map(|((declared, ..), (blocks, _))| window_store_need(declared.positions, blocks))
-                .collect();
-            kv_stores = several_models_kv_host_stores(
-                arguments,
-                &host,
-                &admitted,
-                &splits
-                    .iter()
-                    .map(|split| split.in_host())
-                    .collect::<Vec<_>>(),
-                &allowances,
-                &window_store_bytes,
-            )?;
             vec![KvPoolSize::FitBudget(p); admitted.len()]
         } else {
             budgets.into_iter().map(KvPoolSize::FitBudget).collect()
@@ -23905,9 +24132,11 @@ mod tests {
                 .count(),
                 flat.matches("read_reports()?").count()
             ),
-            (3, 1, 2),
+            (4, 1, 2),
             "one reading per road, the several-model road's reading for its drafters' room and that reading again \
-             after an embedding went back to the device, and the one-model road's \
+             after an embedding went back to the device, and its reading `P` is cut beside once each model's store and the \
+             move pool are named (`several_models_priced_reports`, which reads it again where the others' registrations \
+             are told), and the one-model road's \
              second once the host key/value store is named (role 19: the backend answers the store as its \
              host_held_bytes, which the RAM line names) and its third once the move pool is named (role 20), the working \
              set `P` is cut beside (the backend prices the page tables of what both register on the card); the store's \
@@ -30201,6 +30430,122 @@ mod ",
             unlisted.0 - both.0,
             2 * PRICED_PER_STORE,
             "P beside the reading after both are named"
+        );
+    }
+
+    /// **Each card pays for every registration of its process, with one lead** ([`host_registrations_beside`], role 22): two
+    /// replicas on two cards are each told the other's bytes and none before them; two models on one card, the first
+    /// nothing and the second the first's bytes as the ones before it; a card of two models beside a third model on another
+    /// card, each told the other card's bytes and, the second, the first's; one workspace is told nothing.
+    ///
+    /// **Mutation.** Leave the other card's bytes out, or count a later workspace on the same card as one before: a figure
+    /// here fails.
+    #[test]
+    fn each_card_pays_for_every_registration_of_its_process() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            host_registrations_beside(&[(1, 7 * GIB), (2, 7 * GIB)]),
+            vec![(7 * GIB, 0), (7 * GIB, 0)]
+        );
+        assert_eq!(
+            host_registrations_beside(&[(1, GIB), (1, 14 * GIB)]),
+            vec![(0, 0), (GIB, GIB)]
+        );
+        assert_eq!(
+            host_registrations_beside(&[(1, GIB), (1, 14 * GIB), (2, 3 * GIB)]),
+            vec![(3 * GIB, 0), (4 * GIB, GIB), (15 * GIB, 0)]
+        );
+        assert_eq!(host_registrations_beside(&[(1, GIB)]), vec![(0, 0)]);
+    }
+
+    /// **Several models on one card cut `P` beside the readings after their stores are named** (the one-model road's
+    /// order, [`several_models_priced_reports`]): a scripted backend that lists the host key/value store (role 19), the
+    /// move pool (role 20) and `host-registrations` (role 22) is read once with the move pool named and again once each
+    /// model is told the others' registrations, and the second reading stands; one that lists roles 19 and 20 alone is read
+    /// once with the move pool named; one that lists none, with no store share, is not read again.
+    ///
+    /// **Mutation.** Read before the move pool is named, skip the reading after the registrations are told, or stand on the
+    /// first reading where role 22 is listed: this fails.
+    #[test]
+    fn several_models_cut_p_beside_the_readings_after_their_stores_are_named() {
+        use tenta_serving::plugin::precision_role::{HOST_REGISTRATIONS, KV_HOST_STORE, MOVE_POOL};
+        const GIB: u64 = 1 << 30;
+        let _note = KV_HOST_STORE_NOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let arguments = parsed_arguments(
+            [
+                "serve", "--model", "a=a.gguf", "--model", "b=b.gguf", "--vram", "8GiB", "--ram",
+                "32GiB",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parsed");
+        let host_of = |roles: &'static [u32]| ScriptedHost {
+            ceiling: None,
+            reports: reports_ignoring_the_stores,
+            unified: false,
+            drafter: std::cell::Cell::new(0),
+            slope: std::cell::Cell::new(None),
+            ram: None,
+            host_free: Some(60 * GIB),
+            image: std::cell::Cell::new(0),
+            aside: std::cell::Cell::new(0),
+            one_budget: true,
+            seat_ring: std::cell::Cell::new(0),
+            roles,
+        };
+        let readings = |roles: &'static [u32], stores: &[u64]| {
+            precision::set_move_pool(0);
+            let reads = std::cell::Cell::new(0_u32);
+            let named_at_each = std::cell::RefCell::new(Vec::new());
+            let answered = several_models_priced_reports(
+                &arguments,
+                &host_of(roles),
+                &["a", "b"],
+                stores,
+                || {
+                    reads.set(reads.get() + 1);
+                    named_at_each
+                        .borrow_mut()
+                        .push(precision::planned_move_pool().is_some_and(|bytes| bytes > 0));
+                    let mut reports = unified_reports_of(10 * GIB, 24 * GIB, 160_776_192);
+                    reports.models.push(reports.models[0]);
+                    for (index, (_, working)) in reports.models.iter_mut().enumerate() {
+                        working.host_held_bytes = (index as u64 + 1) * GIB;
+                        working.code_bytes = u64::from(reads.get());
+                    }
+                    Ok(reports)
+                },
+            )
+            .expect("the readings");
+            precision::set_move_pool(0);
+            precision::set_model_kv_host_store(0);
+            precision::set_host_registrations((0, 0));
+            (
+                answered.map(|reports| reports.models[0].1.code_bytes),
+                reads.get(),
+                named_at_each.into_inner(),
+            )
+        };
+        assert_eq!(
+            readings(
+                &[KV_HOST_STORE, MOVE_POOL, HOST_REGISTRATIONS],
+                &[GIB, 14 * GIB]
+            ),
+            (Some(2), 2, vec![true, true]),
+            "read once with the stores named and again with the registrations told"
+        );
+        assert_eq!(
+            readings(&[KV_HOST_STORE, MOVE_POOL], &[GIB, 14 * GIB]),
+            (Some(1), 1, vec![true]),
+            "read once with the stores named"
+        );
+        assert_eq!(
+            readings(&[], &[0, 0]),
+            (None, 0, Vec::new()),
+            "nothing named: the first reading stands"
         );
     }
 

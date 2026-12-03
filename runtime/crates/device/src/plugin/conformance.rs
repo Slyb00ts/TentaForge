@@ -2805,6 +2805,16 @@ where
             if row.role == precision_role::KV_DISK_STORE {
                 return Role::request(row.role, Role::REQUIRED, Role::NATIVE, [64 << 30, 0, 0, 0]);
             }
+            // and the host memory other workspaces register: REQUIRED, `NATIVE`, a non-zero byte count and its part
+            // before on the device (8 GiB and 2 GiB here)
+            if row.role == precision_role::HOST_REGISTRATIONS {
+                return Role::request(
+                    row.role,
+                    Role::REQUIRED,
+                    Role::NATIVE,
+                    [8 << 30, 2 << 30, 0, 0],
+                );
+            }
             Role::request(row.role, Role::PREFERRED, encoding, [0; 4])
         })
         .collect();
@@ -2826,6 +2836,7 @@ where
                 && row.role != precision_role::KV_HOST_STORE
                 && row.role != precision_role::MOVE_POOL
                 && row.role != precision_role::KV_DISK_STORE
+                && row.role != precision_role::HOST_REGISTRATIONS
         })
         .find_map(|row| {
             CANDIDATES
@@ -2895,6 +2906,12 @@ where
         if asked.role == precision_role::KV_DISK_STORE && answered.parameters != asked.parameters {
             return CheckOutcome::Unrefused;
         }
+        // and the host memory other workspaces register
+        if asked.role == precision_role::HOST_REGISTRATIONS
+            && answered.parameters != asked.parameters
+        {
+            return CheckOutcome::Unrefused;
+        }
     }
     let mut again = vec![Role::UNWRITTEN; plan.len()];
     if adapter
@@ -2918,17 +2935,21 @@ where
     };
     effective.truncate(usize::try_from(written).unwrap_or(0));
     // every capability row, in order (a role the plan asked is named, a role it did not is unnamed); the plan asks every row
-    // but `weight-storage`, so the rows asked are all of them
+    // but `weight-storage`, so the rows asked are all of them. The host memory other workspaces register prices the load
+    // and is no setting of the sealed model (ADR-0050 amendment of 2026-12-03): it comes back unnamed, its parameters zero
     if effective.len() != rows.len()
         || effective.iter().zip(&rows).any(|(entry, row)| {
             entry.role != row.role
                 || !row.computes(entry.encoding)
-                || plan
-                    .iter()
-                    .find(|asked| asked.role == entry.role)
-                    .map_or(entry.requirement != Role::UNNAMED, |asked| {
-                        entry.requirement != asked.requirement
-                    })
+                || if entry.role == precision_role::HOST_REGISTRATIONS {
+                    entry.requirement != Role::UNNAMED || entry.parameters != [0; 4]
+                } else {
+                    plan.iter()
+                        .find(|asked| asked.role == entry.role)
+                        .map_or(entry.requirement != Role::UNNAMED, |asked| {
+                            entry.requirement != asked.requirement
+                        })
+                }
         })
     {
         return CheckOutcome::Unrefused;

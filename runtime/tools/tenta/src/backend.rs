@@ -849,8 +849,11 @@ pub(crate) const fn rewinding_seats_take_stores(
 ///   and the served requests from the host store and staged from the tier answer a resident start's texts
 ///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`). One card only: Gemma 4 forms no tensor group.
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
-/// - The Apple GPU and NVIDIA: no. The Apple GPU loads no kind 16 yet; NVIDIA's program of its dense engine
-///   (`4a41a2c80`) has not been checked over the stores.
+/// - The Apple GPU and NVIDIA: no. The Apple GPU loads no kind 16 yet. NVIDIA's program of its dense engine
+///   (`4a41a2c80`) attends only over the card's pool by its block tables (`DenseEngine::gemma4_launches`): the
+///   streamed history the dense engine stages from its host store into rings is read by the Llama program's attention
+///   alone, so a request past the card's pool has no road and the backend refuses both roles by name
+///   (`placement::GEMMA4_NO_STORE_BELOW`; `evidence/TF-P02-104/nvidia-gemma4-served-roads-20261203.md`).
 pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
     match backend {
         Backend::Amd => true,

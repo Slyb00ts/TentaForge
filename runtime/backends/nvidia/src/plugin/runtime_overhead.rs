@@ -80,11 +80,10 @@ struct RegistrationRule {
 /// **Every card of the process pays for every registration** (a portable registration is mapped into every context): with
 /// two RTX 3090s visible and both contexts open (raw `cross.txt`), 1, 4 and 16 GiB registered on either card, by
 /// `alloc_pinned` and by `register_host`, took 1, 4 and 16 pages on the card registered on and the same 1, 4 and 16 on the
-/// other, and both cards gave them back with the registration. The price is still per card and of its own load's pieces:
-/// it reaches the one-model road and each replica's card (a replica's card prices its own registrations, not its
-/// sibling's). The several-model road, a span by layers and a tensor group are not reached yet (commit 6 of the series):
-/// there each card owes the rule over every registration the process makes (every model's engine buffers, host stores and
-/// sets on every card, and the move pool once), one lead, and so does a replica's card for its siblings' registrations.
+/// other, and both cards gave them back with the registration. So each card owes the rule over every registration the
+/// process makes (every workspace's engine buffers, host store and sets on every card, and each one's move pool), with one
+/// lead: a load prices its own pieces beside the bytes the plan's `host-registrations` (role 22) names of the others
+/// (`placement::registration_tables`).
 const REGISTRATION_TABLES: &[(u32, u32, RegistrationRule)] = &[(
     8,
     6,
@@ -97,12 +96,14 @@ const REGISTRATION_TABLES: &[(u32, u32, RegistrationRule)] = &[(
     },
 )];
 
-/// **The card bytes the page tables of the host memory registered in `pieces` take** ([`REGISTRATION_TABLES`]): the
-/// pieces' map (each rounded up to its unit, and its own part) and the context's, one page every whole span of it. Zero
-/// where the architecture is not measured or no byte is registered.
+/// **The card bytes the page tables of the host memory registered in `pieces` and `beside` take** ([`REGISTRATION_TABLES`]):
+/// the pieces' map (each rounded up to its unit, and its own part), the `beside` bytes the process's other workspaces
+/// register (their own pieces' parts are theirs to know, so these map as their bytes) and the context's, one page every
+/// whole span of it. Zero where the architecture is not measured or no byte is registered.
 pub fn registration_table_bytes(
     compute_capability: Option<(u32, u32)>,
     pieces: impl IntoIterator<Item = u64>,
+    beside: u64,
 ) -> u64 {
     let Some(rule) = compute_capability.and_then(|(major, minor)| {
         REGISTRATION_TABLES
@@ -121,7 +122,7 @@ pub fn registration_table_bytes(
                 .saturating_mul(rule.unit)
                 .saturating_add(rule.each)
         })
-        .fold(0_u64, u64::saturating_add);
+        .fold(beside, u64::saturating_add);
     if mapped == 0 {
         return 0;
     }
@@ -143,7 +144,7 @@ mod tests {
     fn the_registration_tables_are_priced_as_the_card_measured_them() {
         const GIB: u64 = 1024 * MIB;
         let pages = |pieces: &[u64]| {
-            registration_table_bytes(Some((8, 6)), pieces.iter().copied()) / (2 * MIB)
+            registration_table_bytes(Some((8, 6)), pieces.iter().copied(), 0) / (2 * MIB)
         };
         let held = |pages_priced: u64, taken: u64, what: &str| {
             assert!(
@@ -236,10 +237,36 @@ mod tests {
                 .collect();
             assert_eq!(pages(&pieces), taken, "{what}");
         }
-        assert_eq!(registration_table_bytes(Some((8, 9)), [16 * GIB]), 0);
-        assert_eq!(registration_table_bytes(None, [16 * GIB]), 0);
-        assert_eq!(registration_table_bytes(Some((8, 6)), []), 0);
-        assert_eq!(registration_table_bytes(Some((8, 6)), [0]), 0);
+        assert_eq!(registration_table_bytes(Some((8, 9)), [16 * GIB], 0), 0);
+        assert_eq!(registration_table_bytes(None, [16 * GIB], 0), 0);
+        assert_eq!(registration_table_bytes(Some((8, 6)), [], 0), 0);
+        assert_eq!(registration_table_bytes(Some((8, 6)), [0], 0), 0);
+    }
+
+    /// **A card pays for what the rest of the process registers** (raw `cross.txt`, two RTX 3090s in one process): 1, 4 and
+    /// 16 GiB registered on the other card took 1, 4 and 16 pages on this one, so those bytes beside this card's own model
+    /// (its 5 pages of 17 pieces) are 1, 4 and 16 pages more, with one lead; the bytes beside alone are priced as the card
+    /// took them, and nothing is priced on an architecture not measured.
+    ///
+    /// **Mutation.** Leave the bytes beside out of the map, or take a second lead for them: a figure here fails.
+    #[test]
+    fn a_card_prices_what_the_rest_of_the_process_registers() {
+        const GIB: u64 = 1024 * MIB;
+        let model: Vec<u64> = std::iter::once(1_224_780_288)
+            .chain(std::iter::repeat_n(256 * MIB, 16))
+            .collect();
+        for (beside, taken) in [(GIB, 1), (4 * GIB, 4), (16 * GIB, 16)] {
+            let own = registration_table_bytes(Some((8, 6)), model.iter().copied(), 0);
+            let with = registration_table_bytes(Some((8, 6)), model.iter().copied(), beside);
+            assert_eq!(own / (2 * MIB), 5);
+            assert_eq!((with - own) / (2 * MIB), taken, "{beside} B beside");
+            assert_eq!(
+                registration_table_bytes(Some((8, 6)), [], beside) / (2 * MIB),
+                taken,
+                "{beside} B beside alone"
+            );
+            assert_eq!(registration_table_bytes(Some((8, 9)), [], beside), 0);
+        }
     }
 
     #[test]

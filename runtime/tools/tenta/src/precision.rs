@@ -2127,6 +2127,32 @@ fn kv_host_store_in(every: bool, bytes: u64) {
     });
 }
 
+/// **Tells the selected model's later readings and load what the process's other workspaces register beside it** (the
+/// `host-registrations` entry, role 22, ADR-0050 amendment of 2026-12-03): REQUIRED, `NATIVE`, `[beside, before, 0, 0]`,
+/// the bytes its card pays for beside its own and the part of them the workspaces before it on its card register; a zero
+/// `beside` removes the entry. Written only for a backend that lists the role.
+pub(crate) fn set_host_registrations((beside, before): (u64, u64)) {
+    replan(false, |current| {
+        let mut plan: Vec<Role> = current
+            .iter()
+            .copied()
+            .filter(|entry| entry.role != role::HOST_REGISTRATIONS)
+            .collect();
+        if beside > 0 {
+            insert_in_role_order(
+                &mut plan,
+                Role::request(
+                    role::HOST_REGISTRATIONS,
+                    Role::REQUIRED,
+                    Role::NATIVE,
+                    [beside, before.min(beside), 0, 0],
+                ),
+            );
+        }
+        plan
+    });
+}
+
 /// **Asks every later load for a key/value disk store of `bytes`** (the `kv-disk-store` entry, role 21, ADR-0050
 /// amendments of 2026-11-22 and 2026-11-23): REQUIRED, `NATIVE`, `[bytes, seal, 0, 0]`, the bytes never a zero (zero
 /// removes the entry), the seal `KV_DISK_SEAL_AES_256_GCM` under `--nvme-seal on` and `KV_DISK_SEAL_NONE` otherwise.

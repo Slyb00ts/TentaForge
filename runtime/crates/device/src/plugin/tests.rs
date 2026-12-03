@@ -24647,6 +24647,39 @@ fn a_plan_after_the_first_write_is_not_held_in_both_hosting_modes() {
     }
 }
 
+/// **A backend that keeps `host-registrations` as a setting of the sealed model is not held, in both hosting modes**
+/// (ADR-0050 amendment of 2026-12-03): the conforming fixture lists role 22, is asked it REQUIRED with its parameters,
+/// honours it, and names it unnamed with zero parameters in the effective plan, so it is held
+/// (`precision_plan_holds_on_the_fixture_in_both_hosting_modes`); one that names it back as the plan asked it is not.
+///
+/// **Mutation.** Hold role 22 to the asked requirement in the check, as the other roles are: the conforming fixture is not
+/// held and that test fails; drop the role from the check's special case: this one is held and fails.
+#[cfg(unix)]
+#[test]
+fn host_registrations_named_in_the_effective_plan_are_not_held_in_both_hosting_modes() {
+    let _lock = fixture::behaviour_lock();
+    assert!(
+        fixture::fixture_precision_rows()
+            .iter()
+            .any(|row| row.role == super::repr::precision_role::HOST_REGISTRATIONS),
+        "the fixture lists the role"
+    );
+    let behaviour = Behaviour {
+        precision_names_host_registrations: true,
+        ..Behaviour::conforming()
+    };
+    for (mode, outcome) in ["in-process", "worker"]
+        .into_iter()
+        .zip(precision_plan_in_both_modes(
+            behaviour,
+            fixture::conforming_tables,
+            ConformanceWorld::fixed().expected_predicates,
+        ))
+    {
+        assert_eq!(outcome, CheckOutcome::Unrefused, "{mode}");
+    }
+}
+
 /// **A backend that answers a required entry it does not compute as native is not held, in both
 /// hosting modes**: the host refuses the answer and fences, so the check reports the loss.
 ///
@@ -33812,7 +33845,7 @@ fn the_move_pool_role_is_one_spelling() {
 
 /// **`kv-disk-store` is role 21, spelled one way** (ABI 66, ADR-0050 amendment of 2026-11-22): `NATIVE` with a non-zero byte
 /// count in `parameters[0]`, as `kv-host-store`; a zero, another encoding or a stray second parameter is refused on both
-/// sides (one admission, `admit_precision_plan`), and the role is named and listed last.
+/// sides (one admission, `admit_precision_plan`), and the role is named and listed.
 ///
 /// **Mutation.** Admit a zero, drop the role from the known list or its name, or let a second parameter through: this fails.
 #[test]
@@ -33828,8 +33861,7 @@ fn the_kv_disk_store_role_is_one_spelling() {
     };
     assert_eq!(precision_role::KV_DISK_STORE, 21);
     assert_eq!(precision_role::name(21), Some("kv-disk-store"));
-    assert_eq!(precision_role::KNOWN.last(), Some(&21));
-    assert_eq!(precision_role::KNOWN.len(), 21);
+    assert!(precision_role::KNOWN.contains(&21));
     assert_eq!(precision_role::meaningful_parameters(21), Some(2));
     assert_eq!(
         (
@@ -33855,6 +33887,54 @@ fn the_kv_disk_store_role_is_one_spelling() {
             entry(PrecisionRoleRepr::NATIVE, [64 << 30, 2, 0, 0]),
             entry(PrecisionRoleRepr::NATIVE, [64 << 30, 0, 1, 0]),
             entry(0, [64 << 30, 0, 0, 0]),
+        ] {
+            assert!(admit_precision_plan(&[refused], function).is_err());
+        }
+    }
+}
+
+/// **`host-registrations` is role 22, spelled one way** (ADR-0050 amendment of 2026-12-03): `NATIVE`, a non-zero byte count
+/// beside the load in `parameters[0]` and the part of it the workspaces before it on its device register in
+/// `parameters[1]`, never past it; a zero count, a part past the count, another encoding or a stray third parameter is
+/// refused on both sides (one admission, `admit_precision_plan`), and the role is named and listed last.
+///
+/// **Mutation.** Admit a zero count or a part past it, drop the role from the known list or its name, or let a third
+/// parameter through: this fails.
+#[test]
+fn the_host_registrations_role_is_one_spelling() {
+    use crate::plugin::repr::{PrecisionRoleRepr, admit_precision_plan, precision_role};
+    let entry = |encoding, parameters: [u64; 4]| PrecisionRoleRepr {
+        struct_size: std::mem::size_of::<PrecisionRoleRepr>(),
+        role: precision_role::HOST_REGISTRATIONS,
+        requirement: PrecisionRoleRepr::REQUIRED,
+        encoding,
+        reason: 0,
+        parameters,
+    };
+    assert_eq!(precision_role::HOST_REGISTRATIONS, 22);
+    assert_eq!(precision_role::name(22), Some("host-registrations"));
+    assert_eq!(precision_role::KNOWN.last(), Some(&22));
+    assert_eq!(precision_role::KNOWN.len(), 22);
+    assert_eq!(precision_role::meaningful_parameters(22), Some(2));
+    for function in [
+        GroupFunction::SetPrecisionPlan,
+        GroupFunction::PlanWorkingSetBytes,
+    ] {
+        for admitted in [
+            [8 << 30, 0, 0, 0],
+            [8 << 30, 2 << 30, 0, 0],
+            [8 << 30, 8 << 30, 0, 0],
+        ] {
+            assert!(
+                admit_precision_plan(&[entry(PrecisionRoleRepr::NATIVE, admitted)], function)
+                    .is_ok()
+            );
+        }
+        for refused in [
+            entry(PrecisionRoleRepr::NATIVE, [0, 0, 0, 0]),
+            entry(PrecisionRoleRepr::NATIVE, [1 << 30, 2 << 30, 0, 0]),
+            entry(PrecisionRoleRepr::NATIVE, [8 << 30, 0, 1, 0]),
+            entry(0, [8 << 30, 0, 0, 0]),
         ] {
             assert!(admit_precision_plan(&[refused], function).is_err());
         }

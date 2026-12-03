@@ -133,6 +133,9 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // the disk bytes the pool's host store sinks its least recently used slots into (ABI 66 role 21
         // `kv-disk-store`, ADR-0069's amendment of 2026-11-23): any non-zero count, its second parameter the seal
         Row::native(role::KV_DISK_STORE).with_parameter(1, u64::MAX),
+        // the host memory the process's other workspaces register (ADR-0050 role 22 `host-registrations`): every card maps
+        // every portable registration of the process, so the card's page tables are priced over them too
+        Row::native(role::HOST_REGISTRATIONS).with_parameter(0, u64::MAX),
     ]
 }
 
@@ -215,6 +218,21 @@ pub(crate) fn move_pool(plan: &[Role]) -> Option<u64> {
                 && entry.parameters[1..] == [0; 3]
         })
         .map(|entry| entry.parameters[0])
+}
+
+/// **The host memory the process's other workspaces register beside this load** (`host-registrations`, role 22): the
+/// bytes this load's card pays for beside its own and the part of them the workspaces before it on the card register,
+/// `None` where the plan names none.
+#[must_use]
+pub(crate) fn host_registrations(plan: &[Role]) -> Option<(u64, u64)> {
+    plan.iter()
+        .find(|entry| {
+            entry.role == role::HOST_REGISTRATIONS
+                && entry.encoding == Role::NATIVE
+                && entry.parameters[0] > 0
+                && entry.parameters[1] <= entry.parameters[0]
+        })
+        .map(|entry| (entry.parameters[0], entry.parameters[1]))
 }
 
 /// **The host KV store's bytes a plan grants** (`kv-host-store`, `NATIVE` with a non-zero `parameters[0]`), `None` where
@@ -428,6 +446,8 @@ pub(crate) fn resolve(
                     && entry.parameters[0] > 0
                     && entry.parameters[1..] == [0; 3]
             }
+            // the host memory the process's other workspaces register: `NATIVE`, a non-zero count and its part before
+            role::HOST_REGISTRATIONS => host_registrations(std::slice::from_ref(entry)).is_some(),
             role::RECURRENT_STATE => match state_format_of(entry.encoding) {
                 Some(format) => {
                     state = format;
@@ -778,10 +798,12 @@ pub(crate) fn effective(
                 role::KV_HOST_STORE if kv_host_store.is_some() => Role::REQUIRED,
                 role::MOVE_POOL if move_pool.is_some() => Role::REQUIRED,
                 role::KV_DISK_STORE if kv_disk_store.is_some() => Role::REQUIRED,
+                // the other workspaces' registrations price the load and are no setting of the sealed model
                 role::POOL_ACCOUNTING
                 | role::KV_HOST_STORE
                 | role::MOVE_POOL
-                | role::KV_DISK_STORE => Role::UNNAMED,
+                | role::KV_DISK_STORE
+                | role::HOST_REGISTRATIONS => Role::UNNAMED,
                 _ => Role::PREFERRED,
             };
             let asked = Role::request(row.role, requirement, encoding, parameters);
@@ -843,6 +865,55 @@ mod tests {
         );
         assert!(named.honoured());
         assert_eq!(entry(None).requirement, Role::UNNAMED);
+    }
+
+    /// **What the process's other workspaces register is listed, honoured as asked and read back** (role 22,
+    /// `host-registrations`): the role is a capability row; a required `[beside, before]` is honoured with both and read
+    /// back as asked; a part past the count is not computed, so a required one refuses the plan; the effective plan
+    /// leaves it unnamed (a price, not a setting). **Mutation.** Drop the row, honour a part past the count, or name the
+    /// role in the effective plan: this fails.
+    #[test]
+    fn the_host_registrations_are_listed_honoured_and_read_back() {
+        assert!(
+            capability_rows()
+                .iter()
+                .any(|row| row.role == role::HOST_REGISTRATIONS)
+        );
+        let plan = [Role::request(
+            role::HOST_REGISTRATIONS,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [8 << 30, 2 << 30, 0, 0],
+        )];
+        let (_, answers) =
+            resolve(&plan, true, ActivationChoice::Fixed).expect("the registrations");
+        assert!(answers[0].honoured());
+        assert_eq!(answers[0].parameters, [8 << 30, 2 << 30, 0, 0]);
+        assert_eq!(host_registrations(&plan), Some((8 << 30, 2 << 30)));
+        assert_eq!(host_registrations(&[]), None);
+        let past = [Role::request(
+            role::HOST_REGISTRATIONS,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1 << 30, 2 << 30, 0, 0],
+        )];
+        assert!(resolve(&past, true, ActivationChoice::Fixed).is_err());
+        assert!(
+            effective(
+                StateFormat::F32,
+                false,
+                0,
+                false,
+                (false, None, None),
+                None,
+                None,
+                None,
+                None,
+            )
+            .into_iter()
+            .find(|r| r.role == role::HOST_REGISTRATIONS)
+            .is_none_or(|r| r.requirement == Role::UNNAMED)
+        );
     }
 
     /// **Role 21 is listed only for a card whose copy stream waits on a host word**: the open-time probe's verdict

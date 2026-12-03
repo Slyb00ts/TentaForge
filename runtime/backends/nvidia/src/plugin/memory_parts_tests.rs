@@ -983,6 +983,7 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     let registration = super::runtime_overhead::registration_table_bytes(
         Some(compute_capability),
         registered.iter().copied(),
+        0,
     );
     let parts_priced = working.pass_scratch_bytes
         + working.graph_bytes

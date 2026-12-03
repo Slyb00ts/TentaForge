@@ -6325,6 +6325,18 @@ pub mod precision_role {
     /// and holds the role to its echo in `get_precision_plan`. `plan_working_set_bytes` prices the backend's stream
     /// window from it. The files are made in the directory group 46 (`set_disk_directory`) names.
     pub const KV_DISK_STORE: u32 = 21;
+    /// `host-registrations` (ADR-0050 amendment of 2026-12-03): the host memory the process's other workspaces register
+    /// with the driver, for a backend whose device pays for the map of every registration its process makes (NVIDIA's
+    /// page tables of portable page-locked memory, one map a process that every device holds). The encoding is `NATIVE`;
+    /// `parameters[0]` is the bytes the other workspaces register that this load's device pays for beside its own: every
+    /// workspace on another device, and every workspace before this one on its own device, each its working set's
+    /// `host_held_bytes` and the move pool it is told; `parameters[1]` is the part of those the workspaces before this one
+    /// on its own device register, zero where it is the first there (a first workspace prices the device's own part of
+    /// the map, a later one only what its own registrations add). Never a zero `parameters[0]` (the role is absent where
+    /// the process holds no other workspace), and `parameters[1]` never past it. The host writes it REQUIRED, only to a
+    /// backend that lists the role, before `plan_working_set_bytes` and the load; the backend echoes it, and one that
+    /// does not list it refuses it as it refuses every required entry it does not compute.
+    pub const HOST_REGISTRATIONS: u32 = 22;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
     /// `kv-disk-store`'s `parameters[1]`: every block of the tier is sealed with AES-256-GCM under a key held only in the
@@ -6346,7 +6358,7 @@ pub mod precision_role {
     pub const E4M3_BLOCK16_FEATURES: u64 = 16;
 
     /// Every role version 1 names, in increasing order.
-    pub const KNOWN: [u32; 21] = [
+    pub const KNOWN: [u32; 22] = [
         WEIGHT_STORAGE,
         PROMPT_ACTIVATION,
         DECODE_ACTIVATION,
@@ -6368,6 +6380,7 @@ pub mod precision_role {
         KV_HOST_STORE,
         MOVE_POOL,
         KV_DISK_STORE,
+        HOST_REGISTRATIONS,
     ];
 
     /// The role's name in the ADR's table, or `None` for an id version 1 does not name.
@@ -6395,6 +6408,7 @@ pub mod precision_role {
             KV_HOST_STORE => "kv-host-store",
             MOVE_POOL => "move-pool",
             KV_DISK_STORE => "kv-disk-store",
+            HOST_REGISTRATIONS => "host-registrations",
             _ => return None,
         })
     }
@@ -6414,6 +6428,8 @@ pub mod precision_role {
             VERIFY_LANES | DRAFTER_SPLIT | DRAFTER_YIELD | KV_HOST_STORE | MOVE_POOL => 1,
             // the disk bytes and (ADR-0050 amendment of 2026-11-23) the tier's seal
             KV_DISK_STORE => 2,
+            // the bytes beside and the part of them the workspaces before on the device register (2026-12-03)
+            HOST_REGISTRATIONS => 2,
             // the accounting, (ABI 52) the cap on the model's own account of the device's budget, and (ABI 64) the room the
             // device ceiling leaves the load outside `P`; zero for none
             POOL_ACCOUNTING => 3,
@@ -6609,6 +6625,13 @@ impl PrecisionRoleRepr {
             || self.role == precision_role::MOVE_POOL
             || self.role == precision_role::KV_DISK_STORE)
             && (self.encoding != Self::NATIVE || self.parameters[0] == 0)
+        {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        if self.role == precision_role::HOST_REGISTRATIONS
+            && (self.encoding != Self::NATIVE
+                || self.parameters[0] == 0
+                || self.parameters[1] > self.parameters[0])
         {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
