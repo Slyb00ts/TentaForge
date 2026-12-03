@@ -2282,6 +2282,20 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
         // Scale, mask, and the online softmax in exp2.
         float s[16];
         float local_max[2] = {NEG, NEG};
+        // **A step every row sees whole computes no mask** (no radius, the step inside the input, and under the causal
+        // mask the step's last position at or before the SIMD group's first row): each value is the score scaled, as
+        // the mask below would have kept it, so the bits are the same. At 32K causal rows that is all but the steps on
+        // the diagonal (`evidence/TF-P02-104/apple-attention-whole-steps-20261203.md`: 3 to 5 % of the kernel).
+        const bool whole = unlimited && first_position + 32 <= params.tokens
+                           && (params.causal == 0 || first_position + 31 <= first_token);
+        if (whole) {
+            #pragma unroll
+            for (uint e = 0; e < 16; ++e) {
+                const float value = c_hand[e] * scale2;
+                s[e] = value;
+                local_max[(e >> 2) & 1] = max(local_max[(e >> 2) & 1], value);
+            }
+        } else
         #pragma unroll
         for (uint nn = 0; nn < 2; ++nn) {
             #pragma unroll
