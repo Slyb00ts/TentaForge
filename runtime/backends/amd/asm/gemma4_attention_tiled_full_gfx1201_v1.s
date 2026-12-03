@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_attention_tiled_full_gfx1201_v1.s
-// Description: Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: 8 heads of 512 over one key head, every position up to the query's, unscaled scores, a pool row of 512 half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is 8 tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.
+// Description: Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: 8 heads of 512 over one key head, every position up to the query's, unscaled scores, a pool row of 512 half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is 16 tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj gemma4_attention_tiled_full_gfx1201_v1.s
 // =============================================================================
 
@@ -8,7 +8,7 @@
         // the seat's record: s[0:1] from here names it, as a dispatch of the seat alone
         s_load_dwordx2 s[12:13], s[0:1], 0x0
         s_wait_kmcnt 0x0
-        s_lshr_b32 s14, ttmp9, 6
+        s_lshr_b32 s14, ttmp9, 7
         s_lshl_b32 s14, s14, 6
         s_add_u32 s0, s12, s14
         s_addc_u32 s1, s13, 0
@@ -24,7 +24,7 @@
         // The head count is not a power of two here, so the tile of queries and the head come
         // out of a division rather than a shift and a mask.
         // the workgroup within its seat
-        s_and_b32 s19, ttmp9, 63
+        s_and_b32 s19, ttmp9, 127
         s_lshr_b32 s30, s19, 3
         s_and_b32 s20, 7, s19
         s_lshl_b32 s21, s30, 4

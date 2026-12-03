@@ -53,8 +53,37 @@ use tenta_schedule::rotary::{
 };
 use tenta_schedule::shared_kv::{RowsRead, rows_read, skip_from};
 
-/// Rows one wave carries: the pass ceiling.
-pub(crate) const GEMMA4_WAVE_ROWS: usize = 128;
+/// Rows one wave carries: the pass ceiling, the dense engine's prompt pass (a served chunk of 256 tokens is one wave).
+pub(crate) const GEMMA4_WAVE_ROWS: usize = 256;
+
+/// Rows of logits one wave reads at most: the head's rows on the card and across the bus. A wave is cut where its
+/// rows read would pass them ([`wave_ends`]), so the head is priced at what a step reads, never at a wave's rows.
+pub(crate) const GEMMA4_HEAD_ROWS: usize = 128;
+
+/// **Where each wave of a step's `rows` ends** (one past its last row): at most [`GEMMA4_WAVE_ROWS`] rows and at most
+/// [`GEMMA4_HEAD_ROWS`] rows read (a run's every row where it asks for every row's logits, its last where it asks for
+/// the last). A row's bits do not depend on the rows beside it, so where a wave is cut changes no answer.
+fn wave_ends(runs: &[Gemma4Run<'_>], rows: &[(usize, usize, u32)]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let (mut start, mut read) = (0, 0);
+    for (at, (run, position, _)) in rows.iter().enumerate() {
+        let last = position + 1 == runs[*run].first + runs[*run].tokens.len();
+        let reads = match runs[*run].logits {
+            RowsRead::Every => 1,
+            RowsRead::Last if last => 1,
+            RowsRead::Last | RowsRead::None => 0,
+        };
+        if at - start == GEMMA4_WAVE_ROWS || read + reads > GEMMA4_HEAD_ROWS {
+            ends.push(at);
+            (start, read) = (at, 0);
+        }
+        read += reads;
+    }
+    if start < rows.len() {
+        ends.push(rows.len());
+    }
+    ends
+}
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -188,7 +217,7 @@ struct Scratch {
     second: MemoryBuffer,
     small: MemoryBuffer,
     small_gated: MemoryBuffer,
-    /// The head's rows of the pass's width, on the card.
+    /// The head's rows read ([`GEMMA4_HEAD_ROWS`] at most), on the card.
     head: MemoryBuffer,
     logits: MemoryBuffer,
 }
@@ -330,8 +359,8 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 26] {
         f32s(width),
         f32s(figures.per_layer),
         f32s(figures.per_layer),
-        f32s(figures.vocabulary),
-        f32s(figures.vocabulary),
+        GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
+        GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
     ]
 }
 
@@ -975,7 +1004,10 @@ impl Gemma4Engine {
                     .map(move |(offset, token)| (index, run.first + offset, *token))
             })
             .collect();
-        for wave in rows.chunks(GEMMA4_WAVE_ROWS) {
+        let mut begin = 0;
+        for end in wave_ends(runs, &rows) {
+            let wave = &rows[begin..end];
+            begin = end;
             // the wave's segments: each run's rows in it, read where they end the run and it asks for logits
             let mut segments: Vec<(usize, usize)> = Vec::new();
             for (run, ..) in wave {
@@ -1503,5 +1535,67 @@ impl Gemma4Engine {
             true,
             Some(norms.6),
         )
+    }
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::{GEMMA4_HEAD_ROWS, GEMMA4_WAVE_ROWS, Gemma4Run, wave_ends};
+    use tenta_schedule::shared_kv::RowsRead;
+
+    fn rows(runs: &[Gemma4Run<'_>]) -> Vec<(usize, usize, u32)> {
+        runs.iter()
+            .enumerate()
+            .flat_map(|(index, run)| {
+                run.tokens
+                    .iter()
+                    .enumerate()
+                    .map(move |(offset, token)| (index, run.first + offset, *token))
+            })
+            .collect()
+    }
+
+    fn run(tokens: &[u32], first: usize, logits: RowsRead) -> Gemma4Run<'_> {
+        Gemma4Run {
+            table: 0,
+            held: first,
+            mapped: first + tokens.len(),
+            tokens,
+            first,
+            logits,
+        }
+    }
+
+    /// **A wave ends at its rows or at the head's rows read**: a served chunk of 256 is one wave, a prompt past it
+    /// two; a verify run reading every row is cut at the head's rows, and a decode row beside it goes on in the wave
+    /// whose reads leave it room.
+    ///
+    /// **Mutation caught:** the cut on rows read left out (a wave reading past the head's rows), or a wave cut one row
+    /// late (`>` for `==` on the rows).
+    #[test]
+    fn a_wave_ends_at_its_rows_or_at_the_heads_rows_read() {
+        let chunk = vec![7_u32; GEMMA4_WAVE_ROWS];
+        let runs = [run(&chunk, 0, RowsRead::Last)];
+        assert_eq!(wave_ends(&runs, &rows(&runs)), vec![GEMMA4_WAVE_ROWS]);
+        let prompt = vec![7_u32; GEMMA4_WAVE_ROWS + 3];
+        let runs = [run(&prompt, 40, RowsRead::Last)];
+        assert_eq!(
+            wave_ends(&runs, &rows(&runs)),
+            vec![GEMMA4_WAVE_ROWS, GEMMA4_WAVE_ROWS + 3]
+        );
+        let verify = vec![7_u32; GEMMA4_HEAD_ROWS + 5];
+        let one = [9_u32];
+        let runs = [
+            run(&verify, 10, RowsRead::Every),
+            run(&one, 3, RowsRead::Last),
+        ];
+        assert_eq!(
+            wave_ends(&runs, &rows(&runs)),
+            vec![GEMMA4_HEAD_ROWS, GEMMA4_HEAD_ROWS + 6]
+        );
+        let quiet = vec![7_u32; GEMMA4_HEAD_ROWS + 5];
+        let runs = [run(&quiet, 0, RowsRead::None), run(&one, 3, RowsRead::Last)];
+        assert_eq!(wave_ends(&runs, &rows(&runs)), vec![GEMMA4_HEAD_ROWS + 6]);
+        assert!(wave_ends(&[], &[]).is_empty());
     }
 }

@@ -184,7 +184,7 @@ impl Gemma4Kernel {
         }
         match self {
             Self::Norm => 32,
-            // each pair's partial scores, then the fold
+            // the walk's exchange of partial scores, then the fold, in the same bytes
             Self::AttentionTiledFull => GEMMA4_FULL_GROUP_SEGMENT,
             _ => 0,
         }
@@ -677,7 +677,7 @@ pub(crate) struct PoolPlace {
 
 /// **Query tiles of sixteen rows one seat's slot of the tiled attention holds** (kernel-forge's
 /// `GEMMA4_TILED_SLOT_TILES`): a wave's rows of one seat.
-pub(crate) const GEMMA4_TILED_SLOT_TILES: u32 = 8;
+pub(crate) const GEMMA4_TILED_SLOT_TILES: u32 = 16;
 /// **The cards Gemma 4's attention programs are written for**, each a row of [`gemma4_walk_rule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gemma4Target {
@@ -723,8 +723,9 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
 pub(crate) const GEMMA4_FULL_WALK_PAIRS: u32 = 4;
 /// gfx1201's range (kernel-forge's `GEMMA4_FULL_RANGE_POSITIONS`, emitted into the program).
 pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 256;
-/// Local memory of the full layers' attention (kernel-forge's `GEMMA4_FULL_GROUP_SEGMENT`): each pair's exchange of
-/// partial scores during the walk, then every wave's maximum and total and one pair's accumulators for the fold.
+/// Local memory of the full layers' attention (kernel-forge's `GEMMA4_FULL_GROUP_SEGMENT`): the fold's maxima and totals
+/// of every wave (2 KiB) and one pair's accumulators (32 KiB). The walk's exchange of partial scores, 2 KiB a pair (8 KiB),
+/// uses the same bytes before the fold.
 pub(crate) const GEMMA4_FULL_GROUP_SEGMENT: u32 = 34816;
 
 /// Bytes of one seat's record of the tiled attention (kernel-forge's `SEAT_RECORD_BYTES`).
@@ -848,7 +849,7 @@ mod tests {
             offset: 256,
         };
         let record =
-            TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 700, 128).expect("a record");
+            TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 700, 256).expect("a record");
         let bytes = record.bytes();
         let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"));
         assert_eq!(
@@ -858,17 +859,17 @@ mod tests {
         assert_eq!(long(0x28), 0);
         assert_eq!(
             [word(&bytes, 0x30), word(&bytes, 0x34), word(&bytes, 0x38)],
-            [700, 256, 128]
+            [700, 256, 256]
         );
         assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 0).is_err());
-        assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 129).is_err());
+        assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 257).is_err());
         let wide = PoolPlace {
             row_bytes: 2048,
             ..place
         };
         assert!(TiledAttentionRecord::new(0x10, 0x20, wide, 0x30, 0, 1).is_err());
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
-        assert_eq!(tiled_attention_workgroups(3), 3 * 64);
+        assert_eq!(tiled_attention_workgroups(3), 3 * 128);
     }
 
     #[test]

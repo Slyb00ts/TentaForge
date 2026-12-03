@@ -803,7 +803,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
     assert_eq!(bits(&again), bits(&want));
 }
 
-/// **A step that fails part way has no effect**: one seat's decode row beside another seat's prompt of 300 rows (three
+/// **A step that fails part way has no effect**: one seat's decode row beside another seat's prompt of 600 rows (three
 /// waves), the third wave failed by the engine's test fault after its dispatches are queued; the seats hold what they
 /// held, and the same step stepped again answers the bits a rig that never saw the failure answers, running as many
 /// dispatches as it does there.
@@ -818,7 +818,7 @@ fn a_step_that_fails_part_way_has_no_effect() {
     let context = card();
     let first = tokens(40, 41);
     let decode = tokens(1, 43);
-    let second = tokens(300, 47);
+    let second = tokens(600, 47);
     let run = |rig: &mut Rig, fail: Option<usize>| {
         let (a, b) = (rig.open_seat().expect("a"), rig.open_seat().expect("b"));
         rig.step(&[Ask {
@@ -1228,8 +1228,8 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
 }
 
 /// **The device's and the host's time of each phase of the cells** (`--diagnostics gpu-stamps`; diagnostic, never a
-/// gate): one prompt of 8,192 tokens, one of 32,768, then 32 decode steps of one seat and of eight seats, each seat
-/// past a 2,048-token prompt (the cells' decode ladder). The stamped run prices every dispatch on the card's clock (a
+/// gate): one prompt of 2,048 tokens, one of 8,192, one of 32,768, then 32 decode steps of one seat, of eight and of
+/// thirty-two seats, each seat past a 2,048-token prompt (the cells' decode ladder). The stamped run prices every dispatch on the card's clock (a
 /// stamp before each one keeps every dispatch behind the one before it, as every Gemma 4 dispatch already is) and
 /// splits each flush into the host's build, publish and wait; the unstamped run gives each phase's wall time without
 /// the stamps' own cost.
@@ -1242,8 +1242,8 @@ fn profile_the_phases(stamped: bool) {
     let mut engine = image.engine(
         &context,
         PoolSize {
-            blocks: 2_200 + 8 * 140,
-            seats: 9,
+            blocks: 2_200 + 32 * 140,
+            seats: 33,
             positions: 32_768 + 64,
         },
     );
@@ -1255,7 +1255,11 @@ fn profile_the_phases(stamped: bool) {
         engine.engine.report_profile(name);
         eprintln!("tenta profile_wall phase={name} stamped={stamped} seconds={seconds:.4}");
     };
-    for (name, length) in [("prompt-8k", 8_192), ("prompt-32k", 32_768)] {
+    for (name, length) in [
+        ("prompt-2k", 2_048),
+        ("prompt-8k", 8_192),
+        ("prompt-32k", 32_768),
+    ] {
         let prompt = tokens(length, length as u64);
         let seat = engine.open_seat().expect("a seat");
         phase(&mut engine, name, &mut |engine| {
@@ -1270,7 +1274,7 @@ fn profile_the_phases(stamped: bool) {
         });
         engine.close_seat(seat);
     }
-    for clients in [1_usize, 8] {
+    for clients in [1_usize, 8, 32] {
         let seats: Vec<usize> = (0..clients)
             .map(|index| {
                 let seat = engine.open_seat().expect("a seat");

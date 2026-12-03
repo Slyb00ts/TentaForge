@@ -393,8 +393,9 @@ pub fn write_gemma_sliding() -> String {
 }
 
 /// **Query tiles of sixteen one seat's slot of Gemma 4's attention holds**: a wave of the engine is
-/// 128 rows (`GEMMA4_WAVE_ROWS`), so a seat's rows of it are at most eight tiles.
-pub const GEMMA4_SEAT_TILES: usize = 8;
+/// 256 rows (`GEMMA4_WAVE_ROWS`, the dense engine's prompt pass), so a seat's rows of it are at most
+/// sixteen tiles.
+pub const GEMMA4_SEAT_TILES: usize = 16;
 
 /// **Gemma 4's sliding layers** (ADR-0016 amendment of 2026-12-02): eight heads of 256 over one key
 /// head, causal, a key at most 511 positions behind its query (the window of 512,
@@ -436,9 +437,11 @@ const GEMMA4_FULL: Geometry = Geometry {
 pub const GEMMA4_FULL_WALK_PAIRS: usize = 4;
 /// **Positions of one fixed range of that walk**, from position zero (gfx1201's row of the same rule).
 pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 256;
-/// Bytes of local memory Gemma 4's full layers' attention takes: each pair's exchange of partial scores
-/// during the walk; then, for the fold, every wave's maximum and total and one pair's accumulators.
+/// Bytes of local memory Gemma 4's full layers' attention takes: the fold's every wave's maximum and total
+/// (`pairs · 2 · 32 · 8`) and one pair's accumulators (`2 · 32 · 128 · 4`). The walk's exchange of partial
+/// scores, 2 KiB a pair, lies in the same bytes before the fold and is smaller than they are.
 pub const GEMMA4_FULL_GROUP_SEGMENT: usize = GEMMA4_FULL_WALK_PAIRS * 2 * 32 * 8 + 2 * 32 * 128 * 4;
+const _: () = assert!(GEMMA4_FULL_WALK_PAIRS * 2048 <= GEMMA4_FULL_GROUP_SEGMENT);
 
 /// **Gemma 4's prompt and decode attention over every seat of a wave in one dispatch**: a record a
 /// seat (a dispatch's argument block, [`SEAT_RECORD_BYTES`]) and a slot of
@@ -626,7 +629,10 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             && geometry.key_splits == 1
             && walk.pairs.is_power_of_two()
             && walk.pairs > 1
-            && walk.range_tiles.is_power_of_two()),
+            && walk.range_tiles.is_power_of_two()
+            // a pair is left out of a row it saw no key of only because a hidden score is `-inf`
+            // (an all-seats program's mask), so its maximum stays the walk's start
+            && seat_tiles > 1),
         "a walk shared over fixed ranges is the split head's causal all-seats walk"
     );
     assert!(
@@ -2265,10 +2271,10 @@ mod tests {
             let lines = instructions(&text);
             let has = |line: &str| lines.iter().any(|held| held == line);
             assert!(
-                has("s_and_b32 s19, ttmp9, 63"),
-                "a slot of eight tiles of eight heads"
+                has("s_and_b32 s19, ttmp9, 127"),
+                "a slot of sixteen tiles of eight heads"
             );
-            assert!(has("s_lshr_b32 s14, ttmp9, 6"));
+            assert!(has("s_lshr_b32 s14, ttmp9, 7"));
             let exit = lines.windows(3).any(|w| {
                 w[0] == "s_cmp_lt_u32 s21, s16"
                     && w[1] == "s_cbranch_scc1 .Lseat_tile"
@@ -2291,7 +2297,7 @@ mod tests {
             );
             assert_eq!(has("s_sub_u32 s26, s24, 511"), radius == Some(511));
         }
-        assert_eq!(super::GEMMA4_SEAT_TILES, 8);
+        assert_eq!(super::GEMMA4_SEAT_TILES, 16);
     }
 
     #[test]
