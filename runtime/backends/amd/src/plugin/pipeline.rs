@@ -224,8 +224,7 @@ impl LoadedModel {
         let chosen = Seat::admitted(seat);
         let count = self.stage_count();
         let started = Instant::now();
-        if let [token] = request.tokens.as_slice() {
-            let token = *token;
+        if let Some(token) = request.decode_token() {
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
             })?;

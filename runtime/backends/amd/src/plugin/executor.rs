@@ -4740,8 +4740,9 @@ impl AmdBackend {
     ///
     /// # Errors
     /// `speech-rows-mismatch` by name, before any work: a chunk whose pads do not form the runs the
-    /// windows expect, or a one-token chunk holding a pad (a one-token chunk runs as a step, whose
-    /// pass writes no image row; the host cuts runs into chunks of two or more).
+    /// windows expect, or a one-token chunk holding a pad (the host cuts runs into chunks of two or
+    /// more; a one-token step word is a decode step, whose pass writes no image row, and a one-token
+    /// prompt chunk is held to the same refusal so the two roads refuse alike).
     pub(crate) fn image_feed(
         &self,
         text_raw: u64,
@@ -4780,8 +4781,8 @@ impl AmdBackend {
                 .map_err(|refusal| AmdPluginRefusal::SpeechRefused(refusal.to_string()))?;
             if tokens.len() == 1 && !plan.segments.is_empty() {
                 return Err(AmdPluginRefusal::SpeechRefused(
-                    "speech-rows-mismatch: an image pad in a one-token chunk, which runs as a step \
-                     whose pass writes no image row"
+                    "speech-rows-mismatch: an image pad in a one-token chunk (the host cuts an image's \
+                     runs into chunks of two or more)"
                         .to_owned(),
                 ));
             }

@@ -68,6 +68,21 @@ pub struct StepRequest {
     /// The seat the seat framing named, or `None` for the plain framing, whose seat is zero by
     /// Stage 1's rule and which only an executable that names no model may send.
     pub seat: Option<u32>,
+    /// **A prompt's chunk** (group 31), whatever its length: a chunk of one token runs the prompt road, so its bits
+    /// are that token's inside a longer chunk (a token is a prompt token or a decode token, never both). A step
+    /// word's or a decode batch's lone token is a decode token.
+    pub prompt: bool,
+}
+
+impl StepRequest {
+    /// The token of a decode step: one token that is not a prompt's chunk.
+    #[must_use]
+    pub fn decode_token(&self) -> Option<u32> {
+        match self.tokens.as_slice() {
+            [token] if !self.prompt => Some(*token),
+            _ => None,
+        }
+    }
 }
 
 /// **One chunk of a `prefill_rows` call** (ABI 30 group 31, ADR-0058), as the tables read it: the
@@ -209,6 +224,7 @@ pub fn decode_step_payload(bytes: &[u8]) -> AmdPluginResult<StepRequest> {
         tokens,
         first_position,
         seat,
+        prompt: false,
     })
 }
 
@@ -1733,7 +1749,7 @@ impl LoadedModel {
         into: Option<&mut [f32]>,
     ) -> io::Result<()> {
         let answers_a_row =
-            request.tokens.len() == 1 || matches!(self.engine, ResidentEngine::Whisper(_));
+            request.decode_token().is_some() || matches!(self.engine, ResidentEngine::Whisper(_));
         match into {
             None if answers_a_row => {
                 let mut scratch = vec![0.0_f32; self.vocabulary];
@@ -1760,9 +1776,14 @@ impl LoadedModel {
         // the one before it.
         apply_occupancy(&mut self.occupancy, &[seat], None);
         self.stamp_word(
-            [1, seat as u64, request.first_position]
-                .into_iter()
-                .chain(request.tokens.iter().map(|token| u64::from(*token))),
+            [
+                1,
+                seat as u64,
+                request.first_position,
+                u64::from(request.prompt),
+            ]
+            .into_iter()
+            .chain(request.tokens.iter().map(|token| u64::from(*token))),
         );
         if self.spanned() {
             let elapsed = self
@@ -1804,12 +1825,12 @@ impl LoadedModel {
             }
             ResidentEngine::Dense(engine) => {
                 engine.set_sequence(seat)?;
-                if let [token] = request.tokens.as_slice() {
+                if let Some(token) = request.decode_token() {
                     let at = u32::try_from(first).map_err(|_| {
                         io::Error::other("a position exceeds what the device can name")
                     })?;
                     let row = answered(&mut into)?;
-                    (None, engine.decode_step_logits_into(*token, at, row)?)
+                    (None, engine.decode_step_logits_into(token, at, row)?)
                 } else {
                     let (row, elapsed) =
                         engine.prefill_span(&request.tokens, first, into.is_some())?;
@@ -1818,9 +1839,9 @@ impl LoadedModel {
             }
             ResidentEngine::Mixed(engine) => {
                 engine.select_seat(seat)?;
-                if let [token] = request.tokens.as_slice() {
+                if let Some(token) = request.decode_token() {
                     let row = answered(&mut into)?;
-                    (None, engine.decode_logits_into(*token, first, row)?)
+                    (None, engine.decode_logits_into(token, first, row)?)
                 } else {
                     let (row, elapsed) =
                         engine.prefill_span(&request.tokens, first, into.is_some())?;
@@ -5443,6 +5464,7 @@ impl LoadedModel {
                 tokens: vec![*token],
                 first_position: *position,
                 seat: None,
+                prompt: false,
             };
             match answers.first_mut() {
                 Some(RowAnswer::Row(row)) => self
@@ -6421,8 +6443,16 @@ impl LoadedModel {
                 }
             })?;
             let admitted = match &self.engine {
+                // **A speech decoder's prompt chunk runs its step word's own pass** (its lone road,
+                // `step_chunk`; a speech model packs nothing), admitted by that word's own rule: the
+                // host sends every prompt chunk through this group where it is offered
+                // (`ModelStepExecutor::prefills_rows`), so a speech prompt must not refuse here
                 ResidentEngine::Whisper(_) => {
-                    return Err(whisper_refused("batched prefill in this slice"));
+                    admit_speech_step(
+                        chunk.first,
+                        self.written.get(seat.index()).copied().flatten(),
+                    )?;
+                    Ok(())
                 }
                 ResidentEngine::Vision(_) => {
                     return Err(vision_refused("prompt words"));
@@ -6553,8 +6583,10 @@ impl LoadedModel {
                 })
             } else {
                 match &mut self.engine {
+                    // a speech model packs nothing (`packed_groups`): its chunks run on their lone
+                    // road below, so no group of one reaches this pass
                     ResidentEngine::Whisper(_) => {
-                        return Err(whisper_refused("batched prefill in this slice"));
+                        return Err(whisper_refused("a packed prompt pass"));
                     }
                     ResidentEngine::Vision(_) => {
                         return Err(vision_refused("prompt words"));
@@ -6610,6 +6642,7 @@ impl LoadedModel {
                 tokens: chunk.tokens.clone(),
                 first_position: chunk.first,
                 seat: Some(chunk.slot),
+                prompt: true,
             };
             let mut pick = None;
             let into: Option<&mut [f32]> = if chunk.decides {
@@ -7030,6 +7063,7 @@ impl LoadedModel {
                 tokens: vec![*token],
                 first_position: *position,
                 seat: None,
+                prompt: false,
             };
             self.step_into(*seat, &request, into)
                 .map_err(|error| device_refusal(&error))?;
@@ -7490,7 +7524,7 @@ impl LoadedModel {
         let first = usize::try_from(request.first_position)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position past the host"))?;
         let chosen = crate::kernels::chunk::Seat::admitted(seat);
-        if let [token] = request.tokens.as_slice() {
+        if let Some(token) = request.decode_token() {
             let into = decode_row(into)?;
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
@@ -7502,9 +7536,9 @@ impl LoadedModel {
                     ResidentEngine::Vision(_) => Err(vision_road("a span")),
                     ResidentEngine::PostNorm(_) => Err(post_norm_road("a span")),
                     ResidentEngine::Dense(engine) => {
-                        engine.decode_step_logits_into(*token, at, into)
+                        engine.decode_step_logits_into(token, at, into)
                     }
-                    ResidentEngine::Mixed(engine) => engine.decode_logits_into(*token, first, into),
+                    ResidentEngine::Mixed(engine) => engine.decode_logits_into(token, first, into),
                 }
             })?;
             return Ok(elapsed.into_iter().sum());

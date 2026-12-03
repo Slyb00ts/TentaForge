@@ -3595,9 +3595,10 @@ fn retiring_one_resident_executor_leaves_the_other_whole_in_either_order() {
 /// Two executors share one typed session whose policy admits a single retained event record. Every
 /// step waits each event it makes before it makes the next, and a successful wait retires the typed
 /// front with its record, so both serve many interleaved steps and the session holds no record
-/// between them. One event left live fills the bound: the next step of either executor is refused
-/// with the bound's own refusal, before it reaches the backend, and waiting that event gives the
-/// credit back. Retiring one executor leaves the other serving under the same bound.
+/// between them. One event left live fills the bound: the next event-producing call is refused
+/// with the bound's own refusal, before it reaches the backend, while neither executor's prompt
+/// chunk or decode step meets it (neither mints a record), and waiting that event gives the credit
+/// back. Retiring one executor leaves the other serving under the same bound.
 ///
 /// This replaces the ADR-0026 witness that the two executors' steps filled the bound together and
 /// that retiring one returned exactly its own records: waited records are no longer retained until
@@ -3628,25 +3629,22 @@ fn the_event_record_bound_counts_live_records_and_waiting_executors_never_meet_i
         let held = execution
             .copy_from_host(a.executor.input_allocation(), 0, &[1])
             .expect("a copy left live");
+        // The bound's own refusal: the next event-producing call, refused before it reaches the
+        // backend.
+        let refusal = execution
+            .copy_from_host(a.executor.input_allocation(), 0, &[2])
+            .expect_err("the bound admitted a copy past the one live record");
+        assert!(
+            refusal.to_string().contains("copy_from_host"),
+            "a full record bound answered {refusal:?}"
+        );
+        // **A prompt chunk is admitted while the bound is full**: a bound executor sends it as a
+        // call of group 31 (`ModelStepExecutor::prefills_rows`), which mints no event record, as
+        // its decode step word mints none (ADR-0038).
         for executor in [&mut a.executor, &mut b.executor] {
-            // **A prefill chunk and not a decode**: since ADR-0038 a bound executor's decode is a
-            // step word that mints no event at all, so the bound has nothing to refuse it with —
-            // which is the improvement and not a gap. A prefill still copies in, executes and
-            // copies out, and it is what this bound is about.
-            let refusal = executor
-                .prefill(slot, &[7], 99, true)
-                .expect_err("the bound admitted a chunk past the one live record");
-            // The record bound's own refusal: the first event-producing call of the chunk, refused
-            // before it reaches the backend.
-            assert!(
-                matches!(
-                    &refusal,
-                    crate::error::ServingRefusal::ExecutorRefused { subject, reason }
-                        if *subject == "copying prefill tokens to device allocation"
-                            && reason.contains("copy_from_host")
-                ),
-                "a full record bound answered {refusal:?}"
-            );
+            executor
+                .prefill(slot, &[7], 0, true)
+                .expect("a prompt call needs no event record");
         }
         // And a decode is admitted while the bound is full, because it mints no record.
         for executor in [&mut a.executor, &mut b.executor] {
@@ -4086,6 +4084,7 @@ fn a_bound_executor_reports_the_backends_occupancy_unknown_until_a_step() {
     let second = RequestSlotId::new(1);
     assert_eq!(executor.last_device_occupancy(), None, "before any step");
 
+    assert_eq!(executor.reserve_seat(second, 16).expect("an answer"), None);
     executor
         .prefill(second, &[1, 2, 3], 0, true)
         .expect("a prefill");
@@ -4154,6 +4153,7 @@ fn an_executor_without_group_16_falls_back_to_wall_time_occupancy() {
     let second = RequestSlotId::new(1);
     assert_eq!(executor.last_device_occupancy(), None, "before any step");
 
+    assert_eq!(executor.reserve_seat(second, 16).expect("an answer"), None);
     executor
         .prefill(second, &[1, 2, 3], 0, true)
         .expect("a prefill");
@@ -4197,6 +4197,7 @@ fn an_executor_reports_unknown_occupancy_when_the_backends_own_call_errors() {
     let (mut fixture, mut executor, _binding, _port, _workspace) =
         create_model_bound_parts_with_tables(8, Behaviour::conforming(), tables, &|_| {});
     let second = RequestSlotId::new(1);
+    assert_eq!(executor.reserve_seat(second, 16).expect("an answer"), None);
     executor
         .prefill(second, &[1, 2, 3], 0, true)
         .expect("a prefill");
@@ -4567,8 +4568,8 @@ fn a_batch_below_the_floor_is_not_dispatched() {
 /// adapter — a fenced adapter could not be asked what its pool holds, which is what made this
 /// unreachable before.
 ///
-/// **Mutation.** Replacing either `step_refusal` on the `execute` arms with `ExecutorRefused`: the
-/// `429` below becomes a `500` and this fails. Mapping every refusal rather than only the one over
+/// **Mutation.** Replacing the `step_refusal` of the prompt call (`prefill_rows_call`) or of the
+/// decode word with `ExecutorRefused`: the `429` below becomes a `500` and this fails. Mapping every refusal rather than only the one over
 /// a dry pool: the control fails.
 #[test]
 fn a_refused_prefill_and_decode_over_a_dry_pool_are_the_pool_running_dry() {
@@ -4585,16 +4586,17 @@ fn a_refused_prefill_and_decode_over_a_dry_pool_are_the_pool_running_dry() {
     let slot = RequestSlotId::new(0);
     // **The fixture refuses with `INVALID`, not its default `BUSY`**: since the audits of 2026-11-18 an ordinary `BUSY` of
     // a step or a prompt word is "not now" whatever the pool holds (`pool_room_short`), so the refusal that is the
-    // backend's own unless the pool is dry is any other status.
+    // backend's own unless the pool is dry is any other status. A bound executor's prompt chunk crosses group 31
+    // (`ModelStepExecutor::prefills_rows`), so the function refused for the prefill arm is that one.
     fixture::refuse_only_with(
-        tenta_device::plugin::groups::GroupFunction::Execute,
+        tenta_device::plugin::groups::GroupFunction::PrefillRows,
         Status::INVALID,
     );
 
     // **The control: the pool has room**, so a refused step is this backend's own and keeps its
     // words. The same refused `execute`, over the same fixture, differing only in the pool.
     let refusal = ModelStepExecutor::prefill(&mut executor, slot, &[3, 5], 0, true)
-        .expect_err("the backend refuses every execute");
+        .expect_err("the backend refuses every prompt call");
     assert!(
         matches!(
             refusal,
@@ -4639,11 +4641,7 @@ fn a_refused_prefill_and_decode_over_a_dry_pool_are_the_pool_running_dry() {
         };
     let refusal = ModelStepExecutor::prefill(&mut executor, slot, &[3, 5], 0, true)
         .expect_err("a refused prefill");
-    dry(
-        "plugin adapter execute on prefill",
-        &refusal,
-        events.taken(),
-    );
+    dry("a prompt chunk", &refusal, events.taken());
     // **The decode arm names the step word now** (ADR-0038): a bound executor's decode goes through
     // group 17, so the function the fixture refuses is that one. `refuse_only` moves the flag and
     // leaves the loaded model standing, which `configure` would not. The subject the refusal
@@ -7368,16 +7366,20 @@ fn a_batched_prefill_hands_each_seat_the_row_its_own_prefill_answers() {
             .expect("the held chunk")
             .is_none()
     );
-    // The ordinary road answers the same bits for the same chunk.
+    assert_eq!(
+        fixture::prefill_batches().len(),
+        before + 1,
+        "a held chunk was dispatched again"
+    );
+    // The ordinary road (a call of that one chunk) answers the same bits for the same chunk.
     let ordinary = executor
         .prefill(seats[0], &[1, 2, 3], 0, true)
         .expect("an ordinary chunk")
         .expect("a deciding row");
     assert_eq!(bits_of(&ordinary), bits_of(&row));
     assert_eq!(
-        fixture::prefill_batches().len(),
-        before + 1,
-        "a held chunk was dispatched again"
+        fixture::prefill_batches()[before + 1..],
+        [vec![(0, 0, 3, true)]]
     );
     // A held chunk the request does not ask for is a seat ahead of its request: refused, and the
     // seat steps no more until it is released.
@@ -7566,7 +7568,8 @@ fn a_release_or_a_truncation_drops_the_chunk_a_batched_prefill_held() {
             .expect("a released seat holds no chunk"),
         1
     );
-    // A truncation to nothing releases the seat on the backend: the request reserves it again.
+    // A truncation to nothing ends whatever the seat held and keeps its promise; the request
+    // reserves again as any opening does.
     executor.truncate_seat(seats[1], 0).expect("truncated");
     assert_eq!(
         executor.reserve_seat(seats[1], 64).expect("an answer"),
@@ -7577,6 +7580,120 @@ fn a_release_or_a_truncation_drops_the_chunk_a_batched_prefill_held() {
             .prepare_prefill_batch(&[chunk(seats[1])])
             .expect("a truncated seat holds no chunk"),
         1
+    );
+    fixture.shutdown();
+}
+
+/// **Where group 31 is offered, every prompt chunk crosses it and `execute` carries decode steps
+/// only** (`ModelStepExecutor::prefills_rows`, the coordinator's rule of 2026-12-03): a chunk no
+/// batched call prepared, one token long or longer, deciding or not, and the lone fallback of a
+/// batched offer refused `BUSY`, is a `prefill_rows` call of that one chunk; its row is the one the
+/// batched road answers for the same chunk, bit for bit. A backend reads a one-token `execute` word
+/// as a decode step, so a prompt's last token is never computed as one.
+///
+/// **Mutation.** Send a lone chunk as the step word again (drop the group 31 branch of
+/// `prefill_one`): the chunks below reach no `prefill_rows` call and, with `execute` refused, every
+/// lone chunk fails; this fails.
+#[test]
+fn every_prompt_chunk_crosses_group_31_where_it_is_offered() {
+    use tenta_device::plugin::Status;
+    let vocab = 8;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 2);
+    let seats = [0, 1].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    assert!(
+        executor.prefills_rows(),
+        "the conforming fixture declares group 31"
+    );
+    // `execute` refused for the whole test: a prompt chunk that reached it would fail
+    fixture::refuse_only_with(
+        tenta_device::plugin::groups::GroupFunction::Execute,
+        Status::INVALID,
+    );
+    let before = fixture::prefill_batches().len();
+    assert!(
+        executor
+            .prefill(seats[0], &[1, 2, 3, 4], 0, false)
+            .expect("a lone chunk that decides nothing")
+            .is_none()
+    );
+    let tail = executor
+        .prefill(seats[0], &[5], 4, true)
+        .expect("a prompt's one-token tail")
+        .expect("a deciding row");
+    assert_eq!(
+        fixture::prefill_batches()[before..],
+        [vec![(0, 0, 4, false)], vec![(0, 4, 1, true)]]
+    );
+    // the same tail prepared by a batched call answers the same bits
+    executor
+        .truncate_seat(seats[0], 4)
+        .expect("back to the prompt's tail");
+    let tail_chunk = crate::execute::PrefillChunk {
+        slot: seats[0],
+        first_position: 4,
+        tokens: vec![5],
+        decides: true,
+        prompt_end: 5,
+    };
+    assert_eq!(
+        executor
+            .prepare_prefill_batch(std::slice::from_ref(&tail_chunk))
+            .expect("a call"),
+        1
+    );
+    let batched = executor
+        .prefill(seats[0], &[5], 4, true)
+        .expect("the held tail")
+        .expect("a deciding row");
+    assert_eq!(bits_of(&batched), bits_of(&tail));
+    // a batched offer answered `BUSY` once: the seat's own chunk is a call of one chunk, unpoisoned
+    executor
+        .truncate_seat(seats[0], 4)
+        .expect("back to the prompt's tail");
+    fixture::refuse_only_with(
+        tenta_device::plugin::groups::GroupFunction::PrefillRows,
+        Status::BUSY,
+    );
+    assert!(
+        executor
+            .prepare_prefill_batch(std::slice::from_ref(&tail_chunk))
+            .is_err()
+    );
+    fixture::refuse_only_with(
+        tenta_device::plugin::groups::GroupFunction::Execute,
+        Status::INVALID,
+    );
+    let calls = fixture::prefill_batches().len();
+    let fallback = executor
+        .prefill(seats[0], &[5], 4, true)
+        .expect("the fallback")
+        .expect("a deciding row");
+    assert_eq!(bits_of(&fallback), bits_of(&tail));
+    assert_eq!(fixture::prefill_batches()[calls..], [vec![(0, 4, 1, true)]]);
+    fixture::refuse_only(None);
+    // a lone chunk past its seat's promise is refused, as a batched one is: the backend holds a
+    // prompt chunk to the blocks its seat was promised, and the refusal names a prompt chunk
+    let past = executor
+        .prefill(seats[0], &[6; 64], 5, false)
+        .expect_err("a chunk past the promise was admitted");
+    assert!(past.to_string().contains("a prompt chunk"), "{past}");
+    // a truncation to nothing keeps the seat's promise, as AMD's block table and NVIDIA's seat
+    // table keep it (the host's open truncates to what it reuses after its reserve): a chunk
+    // within the promise is admitted without a fresh reserve
+    executor
+        .truncate_seat(seats[0], 0)
+        .expect("truncated to nothing");
+    executor
+        .prefill(seats[0], &[1, 2, 3], 0, false)
+        .expect("a chunk within the promise a truncation kept");
+    // a release (`reserve_seat` to zero) drops it: the same chunk without a fresh reserve is refused
+    executor.release_seat(seats[0]).expect("released");
+    assert!(
+        executor.prefill(seats[0], &[1, 2, 3], 0, false).is_err(),
+        "a chunk was admitted on a released seat's promise"
     );
     fixture.shutdown();
 }
@@ -7613,6 +7730,9 @@ fn a_partial_batched_prefill_abandons_its_seats_and_a_refused_one_does_not() {
         Status::BUSY,
     );
     assert!(executor.prepare_prefill_batch(&both).is_err());
+    // the seat's own chunk crosses the same group, so it waits out the same `BUSY`, unpoisoned
+    assert!(executor.prefill(seats[0], &[1, 2, 3], 0, true).is_err());
+    fixture::refuse_only(None);
     assert!(
         executor.prefill(seats[0], &[1, 2, 3], 0, true).is_ok(),
         "a refusal before any effect left the seat to its own prefill"

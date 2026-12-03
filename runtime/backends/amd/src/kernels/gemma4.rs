@@ -1118,8 +1118,9 @@ impl Gemma4Engine {
     }
 
     /// **`values` (rows of `k`) into the products' half-precision tile**: the dense engine's `PrefillHalf` over the
-    /// pass's width ([`batch_width`]), so its rows past `rows` hold what lies past them and answer only rows no one
-    /// reads.
+    /// pass's width ([`batch_width`]). The tile's rows past `rows` hold what lies past the values here, and an earlier
+    /// tile's halves where a norm or a gate wrote the tile ([`NormArguments::tiling`], [`GeluArguments::tiling`] write
+    /// only their rows); a product's rows from them are rows no one reads.
     fn tile(&mut self, values: u64, rows: usize, k: usize) -> io::Result<()> {
         let width = batch_width(rows);
         self.dense(&Dispatch {
@@ -1548,7 +1549,7 @@ impl Gemma4Engine {
             hidden as u64,
             figures.epsilon,
         )
-        .map(|args| {
+        .and_then(|args| {
             args.adding()
                 .then_norm(Some(self.constants.va() + norms.3), normed)
         })

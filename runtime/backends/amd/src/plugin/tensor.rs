@@ -1606,12 +1606,11 @@ impl LoadedModel {
         // (TF-P02-095 S9): one row through the single-token products, which read the weights as a
         // stream at a rate the sixteen-row tile of a batched step does not reach (`Mxfp4GemmF16T1`
         // against `T16`), and which answer the same row bit for bit (the row-exact rule).
-        if let ([token], ResidentEngine::Mixed(_)) = (request.tokens.as_slice(), &self.engine) {
+        if let (Some(token), ResidentEngine::Mixed(_)) = (request.decode_token(), &self.engine) {
             let into = super::resident::decode_row(into)?;
             self.admit_unfenced()?;
             let vocabulary = self.vocabulary;
             scratch(&mut self.tensor_rows, self.stages.len(), vocabulary);
-            let token = *token;
             if self.rehearses() {
                 let held = &mut self.tensor_rows;
                 let answers = rehearse_cards(
@@ -1662,12 +1661,12 @@ impl LoadedModel {
             let (elapsed, _) = self.settle_group(device_refusal, results)?;
             return Ok(elapsed);
         }
-        if let [token] = request.tokens.as_slice() {
+        if let Some(token) = request.decode_token() {
             let into = super::resident::decode_row(into)?;
             let at = u32::try_from(first).map_err(|_| {
                 AmdPluginRefusal::MalformedStepPayload("a position past the device")
             })?;
-            let tokens = [*token];
+            let tokens = [token];
             let streams = [BatchStream {
                 position: at,
                 region: u32::try_from(seat).map_err(|_| {

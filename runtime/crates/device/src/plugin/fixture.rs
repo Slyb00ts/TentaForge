@@ -896,6 +896,10 @@ struct SharedPrefix {
 struct SeatRecord {
     positions: u64,
     blocks: u64,
+    /// The blocks the seat's last granted `reserve_seat` promised: a truncation gives back what the
+    /// seat holds above its cut and keeps the promise, as a backend's block table does, and only a
+    /// reserve (zero is the host's release) moves it. A prompt chunk is admitted within it.
+    promised: u64,
     /// A pending verify (ABI 20): its first position and how many tokens it verified. While it is
     /// here, every word naming the seat but `commit_verified` and `release_seat` answers `BUSY`.
     verify: Option<(u64, u64)>,
@@ -5214,6 +5218,7 @@ extern "C" fn reserve_seat(
         if granted {
             let record = state.seats.entry(key).or_default();
             record.blocks = wanted;
+            record.promised = wanted;
         }
         let answer = SeatReservationRepr {
             struct_size: std::mem::size_of::<SeatReservationRepr>(),
@@ -9414,8 +9419,10 @@ pub fn prefill_batches() -> Vec<Vec<(u32, u64, usize, bool)>> {
 /// **ABI 30 `prefill_rows`**, batched: every chunk's row, when it decides, is exactly the row the
 /// ordinary prefill of that chunk answers ([`fixture_prefill_row`]), and every named seat is left
 /// holding `first_position + len` positions. The fixture's `execute` keeps no seat's positions,
-/// so the position a chunk starts at is not compared with the seat's; its reservation must cover
-/// the chunk's last token. The whole call is admitted before any row is written or any seat moves.
+/// so the position a chunk starts at is not compared with the seat's; its reservation (what the
+/// seat holds, or its promise, which a truncation keeps) must cover the chunk's last token, so a
+/// host that sends a chunk past its seat's promise is refused. The whole call is admitted before
+/// any row is written or any seat moves.
 extern "C" fn prefill_rows(
     executable: ExecutableHandle,
     seat: *const SeatContextRepr,
@@ -9530,7 +9537,7 @@ fn fixture_prefill_rows(
             .copied()
             .unwrap_or_default();
         let end = chunk.first_position.saturating_add(tokens.len() as u64);
-        if blocks_for(end) > record.blocks {
+        if blocks_for(end) > record.blocks.max(record.promised) {
             return Err(Status::INVALID);
         }
     }

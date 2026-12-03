@@ -2452,6 +2452,13 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// **Whether this executor writes the prompt chunks of several seats in one call** (ABI 30
     /// group 31, ADR-0058): a model binding and `batched-prefill` declared. The default runs every
     /// chunk on its own.
+    ///
+    /// **Where it does, every prompt chunk crosses group 31 and `execute` carries decode steps only**
+    /// (the coordinator's rule of 2026-12-03): a chunk no batched call prepared, the fallback of a
+    /// refused or `BUSY` offer included, is sent as a `prefill_rows` call of that one chunk. A
+    /// one-token `execute` word is a decode step and a one-token chunk of group 31 is a prompt
+    /// token, so a backend computes a prompt's last token one way whichever road the slice took (a
+    /// token is a prompt token or a decode token, never both).
     fn prefills_rows(&self) -> bool {
         false
     }
@@ -8362,10 +8369,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.prepared.drop_slot(slot);
         // So is a prepared prompt chunk: the truncation decides where the seat stands now.
         self.drop_prepared_prefill(slot);
-        // A truncation ends whatever a verify pass left on this seat: to nothing it releases the
-        // seat on the backend too, and anything else would be refused while the verify waits.
-        // To nothing, the backend's truncation ends any verify itself; otherwise a waiting verify
-        // is settled first — a drafted run to nothing, a plain step kept as it ran.
+        // A truncation ends whatever a verify pass left on this seat. To nothing, the backend's
+        // truncation ends any verify itself (it keeps the seat's promise: only a release,
+        // `reserve_seat` to zero, drops that); otherwise a waiting verify is settled first, since
+        // anything else would be refused while it waits — a drafted run to nothing, a plain step
+        // kept as it ran.
         if positions == 0 {
             self.forget_verifies(slot);
         } else {
@@ -10487,7 +10495,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if !self.prefill_rows_offered || chunks.is_empty() {
             return Ok(0);
         }
-        self.prefill_rows_call(chunks, &[])
+        self.prefill_rows_call("a batched prefill", chunks, &[])
     }
 
     fn prepare_mixed_prefill_batch(
@@ -10518,7 +10526,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if held {
             return Ok(0);
         }
-        self.prefill_rows_call(chunks, steps)
+        self.prefill_rows_call("a batched prefill", chunks, steps)
     }
 
     fn open_request(&mut self, slot: RequestSlotId, drafts: bool) {
@@ -10698,8 +10706,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 }
 
 impl AdapterModelStepExecutor {
-    /// **One prompt chunk through `execute`, or the result a batched prefill prepared for it**
-    /// (ADR-0058): [`ModelStepExecutor::prefill`]'s body.
+    /// **One prompt chunk, or the result a batched prefill prepared for it** (ADR-0058): a call of
+    /// group 31 where the executor offers it, `execute` only where it does not;
+    /// [`ModelStepExecutor::prefill`]'s body.
     fn prefill_one(
         &mut self,
         slot: RequestSlotId,
@@ -10716,6 +10725,28 @@ impl AdapterModelStepExecutor {
         {
             self.last_slot = Some(slot);
             return Ok(prepared);
+        }
+        // **Where group 31 is offered, a prompt chunk is never an `execute` word** ([`ModelStepExecutor::prefills_rows`]):
+        // the chunk crosses as a call of its own, whose refusal is the call's (an ordinary refusal moved nothing, a
+        // `PARTIAL` poisons the seat), then is taken as a batched call's chunk is. Its prompt end is the chunk's own end:
+        // a drafter passes over nothing on it, as on an `execute` word, which names no prompt end (ABI 48).
+        if self.prefill_rows_offered {
+            let chunk = PrefillChunk {
+                slot,
+                first_position,
+                tokens: tokens.to_vec(),
+                decides: decide_next_token,
+                prompt_end: first_position + tokens.len() as u64,
+            };
+            self.prefill_rows_call("a prompt chunk", std::slice::from_ref(&chunk), &[])?;
+            let taken = self
+                .take_prepared_prefill(slot, tokens, first_position, decide_next_token)?
+                .ok_or(ServingRefusal::ExecutorRefused {
+                    subject: "a prefill chunk",
+                    reason: "a call of one chunk held no result for it".to_owned(),
+                })?;
+            self.last_slot = Some(slot);
+            return Ok(taken);
         }
         let _prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
         self.flush_commits();
@@ -10909,8 +10940,12 @@ impl AdapterModelStepExecutor {
     /// **`steps` ride the same call as one-token deciding chunks** after `chunks` (TF-P02-128,
     /// ADR-0062 C1): each one's row is held for the decode naming exactly that step, and each crosses with the mark
     /// its planner's word gave it ([`MixedStep::decode_row`]). Empty for an ordinary batched prefill.
+    ///
+    /// `subject` names the call in its refusals and events: `a batched prefill`, or `a prompt chunk`
+    /// for one seat's own chunk carried alone ([`ModelStepExecutor::prefills_rows`]).
     fn prefill_rows_call(
         &mut self,
+        subject: &'static str,
         chunks: &[PrefillChunk],
         steps: &[MixedStep],
     ) -> ServingResult<usize> {
@@ -10935,7 +10970,7 @@ impl AdapterModelStepExecutor {
                     .any(|(held, _)| held.slot == *slot)
             {
                 return Err(ServingRefusal::ExecutorRefused {
-                    subject: "a batched prefill",
+                    subject,
                     reason: format!(
                         "slot {} is named twice, or still holds a prepared chunk",
                         slot.get()
@@ -10944,7 +10979,7 @@ impl AdapterModelStepExecutor {
             }
         }
         let first = *slots.first().ok_or(ServingRefusal::ExecutorRefused {
-            subject: "a batched prefill",
+            subject,
             reason: "was handed no chunk".to_owned(),
         })?;
         let seat = self.seat_context(first)?;
@@ -11040,7 +11075,7 @@ impl AdapterModelStepExecutor {
             }
             this.poisoned.borrow_mut().extend(slots.iter().copied());
             ServingRefusal::ExecutorRefused {
-                subject: "a batched prefill",
+                subject,
                 reason: reason.to_owned(),
             }
         };
@@ -11060,7 +11095,7 @@ impl AdapterModelStepExecutor {
                 // **A failure after the call began to run leaves its seats where nothing can say**
                 // (ADR-0058 amendment, `Status::PARTIAL`): none of them steps again until it is
                 // released. Any other refusal moved nothing and is the caller's to fall back from.
-                let mut refused = self.plugin_step_refusal("a batched prefill", &refusal);
+                let mut refused = self.plugin_step_refusal(subject, &refusal);
                 if matches!(
                     refusal,
                     tenta_device::plugin::PluginRefusal::PluginRefused {
@@ -11078,7 +11113,7 @@ impl AdapterModelStepExecutor {
                         .is_some_and(|slot| self.device_lost_now(*slot));
                     if lost {
                         refused = ServingRefusal::DeviceLost {
-                            subject: "a batched prefill",
+                            subject,
                             reason: refused.to_string(),
                         };
                     }

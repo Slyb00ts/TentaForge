@@ -338,15 +338,21 @@ impl NormArguments {
 
     /// The stored segment normed again in the same dispatch, `out2 = norm(out) · w2` (`norm(out)` without a weight),
     /// with the first norm's bits of a norm that read `out` from memory; a tile is then the second norm's.
-    pub(crate) const fn then_norm(mut self, weight: Option<u64>, out: u64) -> Self {
-        self.then = Some((
-            match weight {
-                Some(weight) => weight,
-                None => 0,
-            },
-            out,
-        ));
-        self
+    ///
+    /// # Errors
+    /// A second norm after a rotary.
+    pub(crate) fn then_norm(
+        mut self,
+        weight: Option<u64>,
+        out: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if self.rotary.is_some() {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's second norm beside a rotary",
+            ));
+        }
+        self.then = Some((weight.unwrap_or(0), out));
+        Ok(self)
     }
 
     /// Each stored segment, a head, rotated in place after its norm by the angle row of its row (the CPU oracle's

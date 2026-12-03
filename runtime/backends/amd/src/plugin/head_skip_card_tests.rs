@@ -35,12 +35,12 @@ const STEPS: usize = 8;
 const SEATS: u32 = 4;
 const WINDOW: u64 = 2_048;
 
-fn bits(row: &[f32]) -> Vec<u32> {
+pub(super) fn bits(row: &[f32]) -> Vec<u32> {
     row.iter().map(|value| value.to_bits()).collect()
 }
 
 /// `count` tokens of a vocabulary of `vocabulary`, away from its first and last thousand.
-fn tokens(count: usize, vocabulary: usize) -> Vec<u32> {
+pub(super) fn tokens(count: usize, vocabulary: usize) -> Vec<u32> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let span = (vocabulary - 2_000) as u64;
     (0..count)
@@ -67,7 +67,7 @@ fn chunks(prompt: &[u32]) -> Vec<(usize, &[u32])> {
 
 /// One `prefill_rows` call of `chunks` (slot, first, tokens, decides), answering the deciding
 /// chunks' rows in order.
-fn prefill_call(
+pub(super) fn prefill_call(
     host: &mut Host,
     text: &Resident,
     vocabulary: usize,

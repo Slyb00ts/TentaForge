@@ -655,6 +655,7 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
     let fused = norm(h_fused.va(), ob.va(), wb.va())
         .adding()
         .then_norm(Some(w2b.va()), x_fused.va())
+        .expect("the second norm")
         .tiling(tile_fused.va())
         .expect("the tile");
     pass(

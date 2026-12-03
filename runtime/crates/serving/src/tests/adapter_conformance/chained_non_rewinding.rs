@@ -109,6 +109,7 @@ fn a_seat_that_cannot_rewind_adopts_its_chained_step_and_answers_the_unchained_p
         let (mut fixture, mut executor) = non_rewinding(2, Behaviour::conforming(), chained);
         open_plain(&mut executor, slot);
         executor.open_request(other, false);
+        assert_eq!(executor.reserve_seat(other, 64).expect("an answer"), None);
         let mut token = 3_u32;
         let mut prompt_at = 0_u64;
         let mut run = Vec::new();
@@ -179,6 +180,10 @@ fn eight_seats_that_cannot_rewind_ride_the_chain_through_a_release_a_prefill_and
                 state[3] = None;
             }
             if round == 9 {
+                assert_eq!(
+                    executor.reserve_seat(slots[8], 16).expect("an answer"),
+                    None
+                );
                 executor
                     .prefill(slots[8], &[1, 2, 3], 0, true)
                     .expect("a prompt beside the chain");
@@ -335,6 +340,7 @@ fn a_busy_chained_enqueue_falls_back_to_the_unchained_road_on_a_seat_that_cannot
         let (mut fixture, mut executor) = non_rewinding(2, Behaviour::conforming(), chained);
         open_plain(&mut executor, slot);
         executor.open_request(other, false);
+        assert_eq!(executor.reserve_seat(other, 64).expect("an answer"), None);
         let mut token = 2_u32;
         let mut run = Vec::new();
         for position in 3_u64..33 {
@@ -429,6 +435,7 @@ fn a_reused_seat_never_takes_the_last_requests_adopted_pick() {
     let (mut fixture, mut executor) = non_rewinding(2, Behaviour::conforming(), true);
     open_plain(&mut executor, slot);
     executor.open_request(other, false);
+    assert_eq!(executor.reserve_seat(other, 64).expect("an answer"), None);
     let first = greedy(&mut executor, slot, 3, 5);
     executor
         .prefill(other, &[1], 0, false)
