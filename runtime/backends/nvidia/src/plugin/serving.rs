@@ -5174,6 +5174,10 @@ impl<E: StepEngine> ServedModel<E> {
                 self.seats.set_held(seat, 0);
                 self.reset_images(seat);
             }
+        } else {
+            // the step's passes ran: a rise of its seats is owed no more step (a body refused after a pass ran is
+            // missed, which only keeps such a seat out of the sink ahead until its next pass or its release)
+            tenta_pool_runtime::PoolHost::pool_mut(self).note_stepped(seats);
         }
         // an ordinary BUSY promises no effect: one met here, after admission, follows the seats' positions forgotten above
         let block = self.seats.block_bytes().max(1);

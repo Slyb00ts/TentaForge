@@ -18,7 +18,11 @@
 //! - **Who sinks** (decision 4): never a seat of the step (its pass reads its blocks). On need, the
 //!   one spill order over the seats outside the step: idle unpinned seats, then live seats, then
 //!   pinned ones ([`SeatPool::sink_for_room`]). Ahead of need, the idle unpinned seats alone, least
-//!   recently used first ([`SeatPool::sink_ahead`], run by [`SeatPool::settle`]).
+//!   recently used first ([`SeatPool::sink_ahead`], run by [`SeatPool::settle`]), never a seat whose
+//!   rise is still owed its step: the settle that commits a rise would otherwise sink the slots it
+//!   raised, and the seat would rise and sink for ever. A rise is owed until a pass of the seat
+//!   ran ([`SeatPool::note_stepped`], said by the device after its dispatch), never only until an
+//!   ask finds it whole: a pass is refused whole while any member still rises.
 //! - **A sink never renames a row under a step.** A sink changes no row until its commit at rest,
 //!   and that commit is [`SeatPool::settle`]'s alone, at a word's start: the roads inside a word
 //!   ([`SeatPool::advance_spill_jobs`], [`SeatPool::land_spill_jobs`]) leave a landed sink for the
@@ -97,6 +101,35 @@ pub enum StepRise {
 }
 
 impl SeatPool {
+    /// **A pass of `seats` was dispatched** (every member of it): the device says so once the pass
+    /// is on the card, never at a rise's or a room's answer, since a pass whose other member still
+    /// rises is refused whole after its found-whole members were asked. The next
+    /// [`Self::settle`] takes them off the seats a rise is owed (the sink ahead may take their
+    /// slots from then). A device that never says it leaves such a seat out of the sink ahead
+    /// until it holds no block: the sink for room still takes it, so nothing waits on it.
+    pub fn note_stepped(&mut self, seats: &[usize]) {
+        if self.rising_seats.is_empty() {
+            return;
+        }
+        for &seat in seats {
+            if self.rising_seats.contains(&seat) && !self.stepped_seats.contains(&seat) {
+                self.stepped_seats.push(seat);
+            }
+        }
+    }
+
+    /// **Whether a rise of `seat` is still owed its step** (the sink ahead keeps its slots).
+    #[must_use]
+    pub fn rise_owed(&self, seat: usize) -> bool {
+        self.rising_seats.contains(&seat)
+    }
+
+    /// `seat` is owed no rise's step any more.
+    fn forget_rise(&mut self, seat: usize) {
+        self.rising_seats.retain(|&rising| rising != seat);
+        self.stepped_seats.retain(|&stepped| stepped != seat);
+    }
+
     /// **The store slots the sinks in flight will free at their commits** (their moves as
     /// planned).
     #[must_use]
@@ -338,12 +371,23 @@ impl SeatPool {
             .table
             .deep_held(seat)
             .map_err(table_error::<H>)?;
+        // (a seat found whole stays listed: another member of its pass may still rise, and the
+        // pass is refused whole until none does; only a pass that ran takes it off, at a settle)
         if deep == 0 {
             return Ok(StepRise::Whole);
         }
-        // **the staged seat never rises** (decision 8): its deep blocks are read where they are
+        // **the staged seat never rises** (decision 8): its deep blocks are read where they are,
+        // so no rise of it is owed a step
         if host.pool_mut().table.staged_region() == Some(seat) {
+            host.pool_mut().forget_rise(seat);
             return Ok(StepRise::Staged { deep });
+        }
+        // the slots its rise takes are kept from the sink ahead until its pass ran
+        {
+            let pool = host.pool_mut();
+            if !pool.rising_seats.contains(&seat) {
+                pool.rising_seats.push(seat);
+            }
         }
         let planned = host.pool_mut().rising_slots(seat);
         let unplanned = deep.saturating_sub(planned);
@@ -387,6 +431,9 @@ impl SeatPool {
         // **nothing moves and nothing started**: the seat's own store blocks take the low mark's
         // card blocks too, down to the promises' own, before the road refuses
         if moving == 0 && Self::exchange_for_rise(host, seat, &seats, waiting, true)?.0 == 0 {
+            // (the seat stays owed its rise: it still waits to step, and a sink ahead of the slots
+            // its rises took would raise them again word after word; a request given up is
+            // released, and the settle forgets an empty seat)
             let (pool, device) = host.spill_parts();
             let short = pool
                 .bytes_for_blocks(waiting, device.arena().account())
@@ -406,7 +453,8 @@ impl SeatPool {
     /// **Sinks idle seats' store slots ahead of need** (the store's free-room watermark, the twin of
     /// [`Self::spill_ahead`] one level down): where the store's free slots fall below the low mark
     /// ([`Self::free_marks`], what one widest pass's spill takes) with no job in flight and no
-    /// chained pass, the seats nobody promised, least recently used first, unpinned and no move's,
+    /// chained pass, the seats nobody promised, least recently used first, unpinned, no move's and
+    /// none whose rise is still owed its step ([`Self::rise_before_step`]),
     /// sink their store slots as a job, up to the high mark, at most the deep slots free. So a
     /// spill finds a store slot and a step's room does not wait for the disk.
     ///
@@ -434,7 +482,7 @@ impl SeatPool {
                 .into_iter()
                 .filter(|&seat| {
                     let promised = pool.granted.get(seat).is_some_and(|granted| *granted > 0);
-                    !promised && !pool.kv_use.is_pinned(seat)
+                    !promised && !pool.kv_use.is_pinned(seat) && !pool.rise_owed(seat)
                 })
                 .collect();
             (low, high, pool.store_room(), candidates)

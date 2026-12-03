@@ -632,6 +632,16 @@ impl SeatPool {
     pub fn settle<H: SpillHost>(host: &mut H, ahead: bool) -> Result<(), H::Error> {
         // a word starts: the seats of the last word's step are no step's any more
         host.pool_mut().step_seats.clear();
+        // a seat whose pass ran, or that holds no block any more (released, cancelled, swapped
+        // or preempted out), is owed no step
+        {
+            let pool = host.pool_mut();
+            let stepped = std::mem::take(&mut pool.stepped_seats);
+            let table = &pool.table;
+            pool.rising_seats.retain(|&seat| {
+                !stepped.contains(&seat) && table.held(seat).is_ok_and(|held| held > 0)
+            });
+        }
         Self::advance_jobs(host, true)?;
         if ahead {
             Self::spill_ahead(host)?;

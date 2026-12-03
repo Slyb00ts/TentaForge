@@ -20995,6 +20995,15 @@ impl ScheduleEngine {
             }
         }
         submitted?;
+        // the pass is on the card (waited, chained or left in flight): a rise of its seats is owed
+        // no more step
+        let mut stepped: Vec<usize> = pass_rows(pass).into_iter().map(RowPlan::seat).collect();
+        if let Some(runs) = pass.runs() {
+            stepped.extend(runs.iter().map(|run| run_base(*run).seat()));
+        }
+        stepped.sort_unstable();
+        stepped.dedup();
+        self.pool.note_stepped(&stepped);
         // a tensor group's streamed pass ran: its copies are waited for (one card's, in its own road)
         if stream.is_some() && self.tensor.is_some() {
             self.finish_kv_pass()?;

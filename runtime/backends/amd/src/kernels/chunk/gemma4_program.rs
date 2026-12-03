@@ -351,7 +351,11 @@ impl NativePrefillEngine {
             .engine
             .as_mut()
             .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
-        engine.step(&view, &stepped)
+        let rows = engine.step(&view, &stepped)?;
+        // the pass ran: a rise of its seats is owed no more step
+        let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
+        self.pool.note_stepped(&seats);
+        Ok(rows)
     }
 
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.

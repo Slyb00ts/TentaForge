@@ -117,6 +117,20 @@ pub struct SeatPool {
     /// plans a sink of one, whichever member's room asks; [`SeatPool::settle`] forgets them at the
     /// next word's start. Always empty on a table without deep slots.
     pub(crate) step_seats: Vec<usize>,
+    /// **The seats whose rise is still owed its step** ([`SeatPool::rise_before_step`]): a seat
+    /// asked a rise with a block deep, until a settle finds that a pass of it ran
+    /// ([`SeatPool::note_stepped`]) or that it holds no block (released, cancelled, swapped or
+    /// preempted out), or until it is the staged seat. A rise refused for room keeps it: the seat
+    /// still waits to step (AMD's card run of 2026-12-03 rose and sank 34 blocks 34,000 times in
+    /// 120 s where the refusal took it off).
+    /// [`SeatPool::sink_ahead`] never takes one, so the settle that commits a rise does not sink
+    /// the slots it raised, and a seat found whole while another member of its pass still rises
+    /// keeps its slots through the refused passes (AMD's card run of 2026-12-03, a rise and a sink
+    /// of the same 34 blocks word after word). Always empty on a table without deep slots.
+    pub(crate) rising_seats: Vec<usize>,
+    /// **The seats of the passes that ran since the word's settle** ([`SeatPool::note_stepped`]):
+    /// the next settle takes them off [`Self::rising_seats`].
+    pub(crate) stepped_seats: Vec<usize>,
     /// **The group's rule of one map** (slice 2b-6, decided change b): the most extents each kind
     /// of backing may reach on this rank while its group runs one word ([`crate::GroupCaps`]),
     /// `None` for a pool that is no rank of a group, or between a group's words.
@@ -248,6 +262,8 @@ impl SeatPool {
             ahead: 0,
             recut_owed: 0,
             step_seats: Vec::new(),
+            rising_seats: Vec::new(),
+            stepped_seats: Vec::new(),
             group_caps: None,
         }
     }

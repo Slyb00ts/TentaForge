@@ -4375,7 +4375,11 @@ impl NativePrefillEngine {
                 })
                 .and_then(|embedded| Ok(embedded + self.run(at)?));
             elapsed += match chunk {
-                Ok(time) => time,
+                Ok(time) => {
+                    // the chunk's pass ran: a rise of its seat is owed no more step
+                    self.pool.note_stepped(&[self.active_sequence.index()]);
+                    time
+                }
                 Err(error) if written > 0 => {
                     return Err(io::Error::other(
                         crate::kernels::schedule::PromptPassesWritten {
@@ -4483,6 +4487,9 @@ impl NativePrefillEngine {
         let ran = self.run(0);
         self.packed_runs.clear();
         elapsed += ran?;
+        // the pass ran: a rise of its seats is owed no more step
+        let stepped: Vec<usize> = ready.iter().map(|(seat, ..)| seat.index()).collect();
+        self.pool.note_stepped(&stepped);
         let resident = self.program.bielik_mut()?.resident.take().ok_or_else(|| {
             io::Error::other("no model is resident in this engine; `make_resident` was not called")
         })?;
@@ -6327,12 +6334,17 @@ impl NativePrefillEngine {
             plan.push(port.export(0, vas.hidden, count * HIDDEN * 4)?);
         }
         self.dispatch_count = dispatched + plan.len();
+        // the pass ran (submitted and waited): a rise of its seats is owed no more step
+        let stepped: Vec<usize> = ready.iter().map(|(seat, ..)| seat.index()).collect();
         if let Some(mut frame) = tensor {
             let started = Instant::now();
             self.tensor_finish(&plan, &mut frame)?;
+            self.pool.note_stepped(&stepped);
             return Ok(streamed + started.elapsed());
         }
-        Ok(streamed + self.submit_pass(plan)?)
+        let submitted = self.submit_pass(plan)?;
+        self.pool.note_stepped(&stepped);
+        Ok(streamed + submitted)
     }
 
     /// **Whether [`Self::truncate_sequence`] admits `seat`**, asked without moving anything: a

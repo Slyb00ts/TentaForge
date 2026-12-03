@@ -495,6 +495,72 @@ fn deep_roads_a_rise_nothing_can_make_room_for_answers_the_room_short() {
         )
     );
     assert!(host.pool.spill_jobs.is_empty());
+    assert!(
+        host.pool.rise_owed(0),
+        "a rise refused for room is still owed its step"
+    );
+}
+
+/// **A seat refused for room keeps its slots against the sink ahead until it steps or is
+/// released** (AMD's card run of 2026-12-03 with a 256-slot store: a seat taken off the list at its
+/// room refusal had 34 of its store slots sunk ahead at the next settle, rose them again, was
+/// refused again, 34,000 times in 120 s). Seat 0, unpromised, holds two card blocks and 12 deep
+/// blocks behind a six-slot store, the card held whole by promised seats: its first rise fills the
+/// store, its next ask is refused for room, and the settles after it sink nothing of it while it
+/// waits; released, it is forgotten.
+///
+/// **Mutation caught:** the seat taken off the list at its room refusal (its slots sink ahead), or
+/// kept past its release.
+#[test]
+fn deep_roads_a_seat_refused_for_room_keeps_its_slots_until_it_steps() {
+    let mut host = host_over(256, 16, 6, [14, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    table(&mut host).add_deep_store(16).expect("deep slots");
+    spill(&mut host, 0, 6, 6);
+    sink(&mut host, 0, 6);
+    spill(&mut host, 0, 12, 6);
+    sink(&mut host, 0, 6);
+    for (seat, blocks) in [(1, 5), (2, 5), (3, 4)] {
+        map(&mut host, seat, blocks);
+        host.pool.granted[seat] = 64;
+    }
+    assert_eq!(
+        (
+            host.pool.table.free_blocks(),
+            host.pool.store_room(),
+            deep(&host, 0)
+        ),
+        (0, 6, 12)
+    );
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert_eq!(
+        SeatPool::rise_before_step(&mut host, 0, &[0]),
+        Ok(StepRise::InFlight {
+            rising: 6,
+            waiting: 6
+        })
+    );
+    land(&mut host);
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert!(
+        SeatPool::rise_before_step(&mut host, 0, &[0])
+            .is_err_and(|refusal| refusal.starts_with("pool_room_short: seat 0's step needs 6")),
+        "the store full of its own blocks and the card of promised seats"
+    );
+    for word in 0..4 {
+        SeatPool::settle(&mut host, true).expect("settled");
+        assert_eq!(
+            (
+                host.pool.sinking_slots(),
+                deep(&host, 0),
+                host.pool.rise_owed(0)
+            ),
+            (0, 6, true),
+            "word {word}: nothing of the waiting seat sinks ahead"
+        );
+    }
+    table(&mut host).release(0).expect("released");
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert!(!host.pool.rise_owed(0), "released, it is forgotten");
 }
 
 /// **A step whose spill finds no store slot sinks other seats' slots and names them in its
@@ -736,11 +802,17 @@ fn deep_roads_the_staged_seat_never_rises_and_sinks_its_own_slots() {
     assert_eq!((deep(&host, 0), host.pool.store_room()), (8, 8));
     // it never rises, and its room is asked with its blocks below the store
     let jobs = host.pool.spill_jobs.len();
+    // (a seat whose rise was owed before it became the staged one)
+    host.pool.rising_seats.push(0);
     assert_eq!(
         SeatPool::rise_before_step(&mut host, 0, &[]),
         Ok(StepRise::Staged { deep: 8 })
     );
     assert_eq!(host.pool.spill_jobs.len(), jobs, "no rise planned");
+    assert!(
+        !host.pool.rise_owed(0),
+        "the staged seat is owed no rise's step"
+    );
     assert_eq!(grow(&mut host, 16, 22), Vec::<String>::new());
     assert_eq!(grow(&mut host, 22, 24), Vec::<String>::new());
     assert_eq!(
@@ -886,4 +958,176 @@ fn deep_roads_the_exchange_never_spills_a_promised_seat_and_the_fill_back_does_n
         (0, 6, 2, 2),
         "whole, and the idle seat gave the two blocks below its keep tail"
     );
+}
+
+/// **A seat whose rise landed is not sunk by the next settle's sink ahead of need** (AMD's card run
+/// of 2026-12-03: a Gemma 4 seat of 313 blocks over a 256-slot store waited `a-transfer-in-flight`
+/// for 120 s, the log one rise of 34 blocks and one sink of 34 blocks, word after word, 5,000
+/// times). Seat 0, unpromised, holds two card blocks and 12 deep blocks behind a six-slot store; the
+/// other seats fill the card. Its first ask rises six; the settle that commits that rise finds the
+/// store below its low mark with seat 0 the only seat holding a slot, and the sink ahead took the
+/// slots just raised, so the seat never stood whole. The seat a rise was asked for keeps its store
+/// slots against the sink ahead until a pass of it ran (`note_stepped`): found whole and not yet
+/// stepped it is still kept, and the settle after its pass forgets it.
+///
+/// **Mutation caught:** the sink ahead free to take the seat a rise was asked for (the seat never
+/// stands whole within the words a rise needs), the seat forgotten at the ask that found it whole,
+/// or kept past its pass (an idle seat's slots never sink ahead again).
+#[test]
+fn deep_roads_the_sink_ahead_never_takes_the_slots_a_rise_just_raised() {
+    let mut host = host_over(256, 16, 6, [14, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    table(&mut host).add_deep_store(16).expect("deep slots");
+    spill(&mut host, 0, 6, 6);
+    sink(&mut host, 0, 6);
+    spill(&mut host, 0, 12, 6);
+    sink(&mut host, 0, 6);
+    for (seat, blocks) in [(1, 5), (2, 5), (3, 4)] {
+        map(&mut host, seat, blocks);
+    }
+    assert_eq!(
+        (
+            host.pool.table.free_blocks(),
+            host.pool.store_room(),
+            deep(&host, 0),
+            on_card(&host, 0)
+        ),
+        (0, 6, 12, 2)
+    );
+    let mut words = 0;
+    loop {
+        SeatPool::settle(&mut host, true).expect("settled");
+        let rise = SeatPool::rise_before_step(&mut host, 0, &[0]).expect("a rise");
+        if rise == StepRise::Whole {
+            break;
+        }
+        land(&mut host);
+        words += 1;
+        assert!(words < 16, "seat 0 never stands whole: {rise:?}");
+    }
+    assert_eq!(deep(&host, 0), 0);
+    assert_eq!(
+        host.pool.store_room(),
+        0,
+        "the store full of seat 0's slots"
+    );
+    // found whole, its pass not yet run (refused, say): the settle keeps its slots
+    land(&mut host);
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert!(host.pool.rise_owed(0));
+    assert_eq!(
+        host.pool.sinking_slots(),
+        0,
+        "a whole seat not yet stepped keeps its slots"
+    );
+    // its pass ran: the next settle's sink ahead takes its slots as any idle seat's
+    assert_eq!(
+        SeatPool::rise_before_step(&mut host, 0, &[0]),
+        Ok(StepRise::Whole)
+    );
+    host.pool.note_stepped(&[0]);
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert!(!host.pool.rise_owed(0));
+    assert!(host.pool.sinking_slots() > 0, "seat 0's slots sink ahead");
+}
+
+/// **A seat found whole keeps its slots while another member of its pass still rises** (the review
+/// of 9a4cb0a92: AMD's `rise_for_pass` and NVIDIA's refuse the whole pass with `BUSY` while any
+/// member rises, so a seat taken off at the ask that found it whole was sunk ahead by the next
+/// settle and rose again, the same rise and sink over two seats). Seat 0 holds three deep blocks,
+/// seat 1 twelve behind a six-slot store: seat 0 stands whole after its first rise, seat 1 rises
+/// over several words by the exchange over the card. Every word asks both seats' rises with the
+/// pass of both and runs the pass only when both are whole: until then no settle sinks seat 0's
+/// slots, and the settle after the pass ran forgets both.
+///
+/// **Mutation caught:** a seat taken off the list at the ask that found it whole (seat 0's slots
+/// sink while seat 1 still rises), or the pass's seats kept after it ran.
+#[test]
+fn deep_roads_a_seat_whole_before_its_pass_keeps_its_slots_while_a_member_rises() {
+    let mut host = host_over(256, 32, 6, [5, 14, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    table(&mut host).add_deep_store(32).expect("deep slots");
+    spill(&mut host, 0, 3, 3);
+    sink(&mut host, 0, 3);
+    spill(&mut host, 1, 6, 6);
+    sink(&mut host, 1, 6);
+    spill(&mut host, 1, 12, 6);
+    sink(&mut host, 1, 6);
+    assert_eq!(
+        (host.pool.store_room(), deep(&host, 0), deep(&host, 1)),
+        (6, 3, 12)
+    );
+    let pass = [0, 1];
+    let (mut words, mut whole_first) = (0, None);
+    loop {
+        SeatPool::settle(&mut host, true).expect("settled");
+        if whole_first.is_some() {
+            assert_eq!(
+                (deep(&host, 0), host.pool.rise_owed(0)),
+                (0, true),
+                "word {words}: seat 0 whole and kept while seat 1 rises"
+            );
+        }
+        let first = SeatPool::rise_before_step(&mut host, 0, &pass).expect("seat 0's rise");
+        let second = SeatPool::rise_before_step(&mut host, 1, &pass).expect("seat 1's rise");
+        if first == StepRise::Whole && whole_first.is_none() {
+            whole_first = Some(words);
+        }
+        if first == StepRise::Whole && second == StepRise::Whole {
+            break;
+        }
+        // the pass is refused whole: nothing says it ran
+        land(&mut host);
+        words += 1;
+        assert!(words < 32, "the pass never runs: {first:?} {second:?}");
+    }
+    assert!(
+        whole_first.is_some_and(|first| first < words),
+        "seat 0 stood whole while seat 1 still rose: {whole_first:?} of {words} words"
+    );
+    host.pool.note_stepped(&pass);
+    SeatPool::settle(&mut host, true).expect("settled");
+    assert!(!host.pool.rise_owed(0) && !host.pool.rise_owed(1));
+}
+
+/// **A seat that holds no block any more is owed no rise's step** (released, cancelled, swapped or
+/// preempted out: each leaves the seat's region empty): the settle after it forgets the seat, with
+/// no pass said, so the sink ahead takes its slots again once a new context fills it; a seat that
+/// still holds blocks stays listed.
+///
+/// **Mutation caught:** an emptied seat kept, or a seat holding blocks forgotten.
+#[test]
+fn deep_roads_a_released_seat_is_owed_no_rise() {
+    for release in [true, false] {
+        let mut host = host_over(256, 32, 6, [5, 5, 0, 0], Some(SpillRoad::CopyQueueJobs));
+        table(&mut host).add_deep_store(32).expect("deep slots");
+        for seat in [0, 1] {
+            spill(&mut host, seat, 3, 3);
+            sink(&mut host, seat, 3);
+        }
+        for seat in [0, 1] {
+            assert!(matches!(
+                SeatPool::rise_before_step(&mut host, seat, &[seat]),
+                Ok(StepRise::InFlight { .. })
+            ));
+        }
+        land(&mut host);
+        SeatPool::settle(&mut host, true).expect("settled");
+        assert!(host.pool.rise_owed(0) && host.pool.rise_owed(1));
+        // seat 0 released (the host's release, a cancel) or cut to nothing (a swap's or a
+        // preemption's export)
+        if release {
+            table(&mut host).release(0).expect("released");
+        } else {
+            table(&mut host).truncate(0, 0).expect("cut");
+        }
+        assert_eq!(host.pool.table.held(0), Ok(0));
+        SeatPool::settle(&mut host, true).expect("settled");
+        assert!(
+            !host.pool.rise_owed(0),
+            "release {release}: the empty seat forgotten"
+        );
+        assert!(
+            host.pool.rise_owed(1),
+            "release {release}: the seat holding blocks kept"
+        );
+    }
 }
