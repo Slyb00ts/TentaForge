@@ -862,12 +862,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         (
             "onnx/tts-supertonic-3/duration_predictor.onnx",
             TEXT,
-            [218, 163, 212, 157],
+            [218, 163, 212, 151],
         ),
         (
             "onnx/tts-supertonic-3/text_encoder.onnx",
             TEXT,
-            [359, 293, 335, 269],
+            [359, 293, 335, 263],
         ),
         (
             "onnx/tts-supertonic-3/vector_estimator.onnx",
@@ -876,12 +876,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 96),
             ],
-            [913, 645, 875, 607],
+            [913, 645, 875, 579],
         ),
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
             &[("batch_size", 1), ("latent_length", 96)],
-            [153, 81, 153, 81],
+            [153, 81, 153, 71],
         ),
     ];
     let rules =
@@ -1135,9 +1135,10 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
                 .filter(|launch| which(&launch.kernel))
                 .count()
         };
-        let (pointwise_splits, mma_splits) = (
+        let (pointwise_splits, mma_splits, edges) = (
             count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
             count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
+            count(|kernel| matches!(kernel, Which::ConvEdge)),
         );
         if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
             assert!(
@@ -1148,6 +1149,11 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
         assert!(
             (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
             "{:?}: {mma_splits} split matrix-unit launches",
+            operands.0
+        );
+        assert_eq!(
+            edges, 28,
+            "{:?}: the estimator's 28 border Pads are the padding of their Convs",
             operands.0
         );
         let mut alone_claim = one.claim(1, false, operands);
@@ -1171,7 +1177,8 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
             }
         }
         eprintln!(
-            "{path} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, both rows equal their one-row requests",
+            "{path} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads folded, both rows \
+             equal their one-row requests",
             operands.0
         );
     }
@@ -1294,8 +1301,12 @@ fn padded_convs(card: &Arc<Card>, rules: Rules) -> Loaded {
 /// first tap lies in the padding under an infinite weight, is a NaN in both loads, and an output of it whose first tap lies inside is
 /// infinite: a kernel that skipped a padding tap would answer a number there.
 ///
+/// Then Supertonic-3's border Pads ([`edge_padded_rows`], at the dilations 1, 2, 4 and 8): every Pad folded and every Conv run by the general
+/// kernel's edge form (`graph_conv_edge_f32`, with and without its Relu epilogue) answers the bytes of the Pads, alone and two requests in
+/// one call on two seats.
+///
 /// **Mutation.** Run the folded Conv with the padding on the other sides, with no padding at all, or by a kernel that skips a tap outside
-/// the plane: an output differs.
+/// the plane, or clamp a border tap to another element than the nearest inside: an output differs.
 #[test]
 #[ignore = "opens the card"]
 fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
@@ -1391,6 +1402,179 @@ fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
                 );
             }
         }
+    }
+    // Supertonic-3's border Pads before its one-row depthwise Convs: every Pad folded, each Conv on the general kernel's edge form, the bytes
+    // of the Pads, alone and two requests on two seats
+    let kept = edge_padded_rows(
+        &card,
+        Rules {
+            folding: false,
+            ..Rules::ALL
+        },
+    );
+    let folded = edge_padded_rows(&card, Rules::ALL);
+    assert!(kept.plan.pads.is_empty());
+    assert_eq!(
+        folded.plan.pads.len(),
+        4,
+        "every border Pad is its Conv's padding"
+    );
+    assert!(folded.plan.pads.values().all(|fold| fold.edge));
+    let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| kept.port_frames(&mut rng)).collect();
+    for half in [false, true] {
+        let answers = |model: &Loaded| -> (Vec<Vec<Vec<u8>>>, Vec<Which>) {
+            let mut claim = model.claim(1, false, half);
+            let alone: Vec<Vec<Vec<u8>>> = (0..inputs.len())
+                .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                .collect();
+            let mut pair = model.claim(2, false, half);
+            let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+            assert!(
+                together[0] == alone[1] && together[1] == alone[0],
+                "half {half}: two requests of one call differ from the requests alone"
+            );
+            let launches = claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches
+                .iter()
+                .map(|launch| launch.kernel)
+                .collect();
+            (alone, launches)
+        };
+        let (want, with_pads) = answers(&kept);
+        let (got, without) = answers(&folded);
+        let edges = without
+            .iter()
+            .filter(|kernel| matches!(kernel, Which::ConvEdge))
+            .count();
+        assert_eq!(edges, 4, "half {half}: {without:?}");
+        assert_eq!(
+            with_pads.len(),
+            without.len() + 4,
+            "half {half}: {with_pads:?}"
+        );
+        assert!(want[0] != want[1], "the requests answer differently");
+        for (request, (want, got)) in want.iter().zip(&got).enumerate() {
+            for (port, (want, got)) in want.iter().zip(got).enumerate() {
+                assert!(
+                    want == got,
+                    "half {half}, request {request}, output {port}: the folded border Pad answers other bytes"
+                );
+            }
+        }
+    }
+}
+
+/// Supertonic-3's estimator pattern, loaded under `rules`: a `[1, 512, 96]` input squared (the estimator's `Mul`), then four branches, one
+/// for each of its dilations 1, 2, 4 and 8: a Pad by its border of `2 * dilation` positions either side of the row, read through an
+/// Unsqueeze as `[1, 512, 1, 96 + 4 * dilation]` by a depthwise `[1, 5]` Conv at that dilation with no padding of its own (`[1, 512, 1, 96]`),
+/// the Conv of dilations 2 and 8 followed by a Relu (its epilogue). Weights and biases pseudo-random.
+fn edge_padded_rows(card: &Arc<Card>, rules: Rules) -> Loaded {
+    use tenta_schedule::graph::{Dim, GraphNode};
+    const DILATIONS: [u64; 4] = [1, 2, 4, 8];
+    let count = u32::try_from(DILATIONS.len()).unwrap();
+    let mut dims: Vec<Vec<u64>> = vec![vec![1, 512, 96]];
+    for _ in DILATIONS {
+        dims.push(vec![512, 1, 1, 5]);
+        dims.push(vec![512]);
+    }
+    let mut nodes = Vec::new();
+    let mut outputs = Vec::new();
+    let mut node = |dims: &mut Vec<Vec<u64>>, op: GraphOp, operands: Vec<u32>, result: Vec<u64>| {
+        let value = u32::try_from(dims.len()).unwrap();
+        dims.push(result);
+        nodes.push(GraphNode {
+            op,
+            dtype: 66,
+            operands,
+            result: value,
+        });
+        value
+    };
+    let squared = node(&mut dims, GraphOp::Mul, vec![0, 0], vec![1, 512, 96]);
+    for (at, dilation) in DILATIONS.into_iter().enumerate() {
+        let weights = 1 + 2 * u32::try_from(at).unwrap();
+        let padded = node(
+            &mut dims,
+            GraphOp::Pad {
+                pads: vec![0, 0, 2 * dilation, 0, 0, 2 * dilation],
+                edge: true,
+                value: 0,
+            },
+            vec![squared],
+            vec![1, 512, 96 + 4 * dilation],
+        );
+        let row = node(
+            &mut dims,
+            GraphOp::Unsqueeze { axes: vec![2] },
+            vec![padded],
+            vec![1, 512, 1, 96 + 4 * dilation],
+        );
+        let conv = node(
+            &mut dims,
+            GraphOp::Conv {
+                group: 512,
+                kernel: [1, 5],
+                pads: [0; 4],
+                strides: [1, 1],
+                dilations: [1, dilation],
+            },
+            vec![row, weights, weights + 1],
+            vec![1, 512, 1, 96],
+        );
+        let out = if dilation == 2 || dilation == 8 {
+            node(&mut dims, GraphOp::Relu, vec![conv], vec![1, 512, 1, 96])
+        } else {
+            conv
+        };
+        outputs.push(out);
+    }
+    let program = GraphProgram {
+        input_count: 1,
+        weight_count: 2 * count,
+        dtypes: vec![66; dims.len()],
+        dims: dims
+            .iter()
+            .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+            .collect(),
+        expressions: Vec::new(),
+        nodes,
+        outputs,
+        input_symbols: vec![vec![0; 3]],
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let mut rng = Rng(0x0ed9_e5ee_d0f1_e1d5);
+    let mut span = Vec::new();
+    let mut offsets = Vec::new();
+    for weight in &dims[1..1 + 2 * DILATIONS.len()] {
+        offsets.push(span.len() as u64);
+        let count: u64 = weight.iter().product();
+        span.extend((0..count).flat_map(|_| rng.unit().to_le_bytes()));
+        span.resize(span.len().next_multiple_of(64), 0);
+    }
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            offsets,
+            rules,
+            card_target(card).expect("a known card"),
+            kernels::Stored::F32,
+        )
+        .expect("a plan"),
+    );
+    let weights = card.alloc(span.len()).expect("weights");
+    weights.write(&span).expect("written");
+    Loaded {
+        card: Arc::clone(card),
+        program: Arc::new(program),
+        plan,
+        weights,
+        seats: 2,
     }
 }
 

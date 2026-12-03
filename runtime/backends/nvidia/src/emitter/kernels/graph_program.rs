@@ -402,13 +402,43 @@ pub const CONV_WORDS: [&str; 18] = [
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
-#[allow(clippy::too_many_lines)]
 pub fn conv_f32(
     target: Target,
     tail: Option<&ConvTail>,
     widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
-    let mut k = conv_setup("graph_conv_f32", target, tail, widths)?;
+    conv_general(target, tail, widths, false)
+}
+
+/// Builds `graph_conv_edge_f32`: [`conv_f32`]'s parameters and launch, for a Conv whose padding repeats the border (a Pad by `edge` folded into
+/// it, the ADR-0045 amendment of 2026-11-30): a tap outside the plane reads the nearest element inside (its row clamped to `[0, height - 1]`,
+/// its column to `[0, width - 1]`), which is the element the Pad wrote there. The taps, their order and every rounding are [`conv_f32`]'s, so
+/// an output is the bits the Pad and a Conv with no padding of its own gave. The padding and the extents are read as signed 32-bit words.
+///
+/// # Errors
+/// As [`conv_f32`].
+pub fn conv_edge_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    conv_general(target, tail, widths, true)
+}
+
+/// [`conv_f32`] (`edge` false: a tap outside the plane reads `+0.0`) or [`conv_edge_f32`] (`edge`: it reads the nearest element inside).
+#[allow(clippy::too_many_lines)]
+fn conv_general(
+    target: Target,
+    tail: Option<&ConvTail>,
+    widths: &[Stored],
+    edge: bool,
+) -> Result<PtxKernel, EmitError> {
+    let plain = if edge {
+        "graph_conv_edge_f32"
+    } else {
+        "graph_conv_f32"
+    };
+    let mut k = conv_setup(plain, target, tail, widths)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -492,6 +522,19 @@ pub fn conv_f32(
     );
     let (wv, xv, prod) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
     let tap = r32(&mut k);
+    // the edge kernel's last row and column (registers the zero kernel never declares, so its text is unchanged)
+    let (last_row, last_column) = if edge {
+        let (last_row, last_column) = (r32(&mut k), r32(&mut k));
+        k.line(format!("sub.u32 {last_row}, {height}, 1;"));
+        k.line(format!("sub.u32 {last_column}, {width}, 1;"));
+        (Some(last_row), Some(last_column))
+    } else {
+        (None, None)
+    };
+    let (last_row, last_column) = (
+        last_row.map(|r| r.to_string()).unwrap_or_default(),
+        last_column.map(|r| r.to_string()).unwrap_or_default(),
+    );
     k.line(format!("mov.u32 {ci}, 0;"));
     k.label("LC")?;
     k.line(format!("setp.ge.u32 {done}, {ci}, {cg};"));
@@ -506,10 +549,17 @@ pub fn conv_f32(
     k.line(format!("@{done} bra LIEND;"));
     k.line(format!("mul.lo.u32 {tap}, {i}, {dh};"));
     k.line(format!("mad.lo.u32 {rr}, {oh}, {sh}, {tap};"));
-    k.line(format!("sub.u32 {ry}, {rr}, {pt};"));
-    k.line(format!("setp.ge.u32 {rok}, {rr}, {pt};"));
-    k.line(format!("setp.lt.u32 {rok2}, {ry}, {height};"));
-    k.line(format!("and.pred {rok}, {rok}, {rok2};"));
+    if edge {
+        // the nearest row inside: max(0, min(rr - pad_top, height - 1)), signed
+        k.line(format!("sub.s32 {ry}, {rr}, {pt};"));
+        k.line(format!("max.s32 {ry}, {ry}, 0;"));
+        k.line(format!("min.s32 {ry}, {ry}, {last_row};"));
+    } else {
+        k.line(format!("sub.u32 {ry}, {rr}, {pt};"));
+        k.line(format!("setp.ge.u32 {rok}, {rr}, {pt};"));
+        k.line(format!("setp.lt.u32 {rok2}, {ry}, {height};"));
+        k.line(format!("and.pred {rok}, {rok}, {rok2};"));
+    }
     k.line(format!("mad.lo.u32 {wrow_i}, {i}, {kw}, {wbase};"));
     k.line(format!("mad.lo.u32 {xrow}, {ry}, {width}, {xbase};"));
     k.line(format!("mov.u32 {j}, 0;"));
@@ -518,24 +568,33 @@ pub fn conv_f32(
     k.line(format!("@{done} bra LJEND;"));
     k.line(format!("mul.lo.u32 {tap}, {j}, {dw};"));
     k.line(format!("mad.lo.u32 {cc}, {ow}, {sw}, {tap};"));
-    k.line(format!("sub.u32 {cx}, {cc}, {pl};"));
-    k.line(format!("setp.ge.u32 {cok}, {cc}, {pl};"));
-    k.line(format!("setp.lt.u32 {cok2}, {cx}, {width};"));
-    k.line(format!("and.pred {cok}, {cok}, {cok2};"));
-    k.line(format!("and.pred {cok}, {cok}, {rok};"));
+    if edge {
+        // the nearest column inside, as the row
+        k.line(format!("sub.s32 {cx}, {cc}, {pl};"));
+        k.line(format!("max.s32 {cx}, {cx}, 0;"));
+        k.line(format!("min.s32 {cx}, {cx}, {last_column};"));
+    } else {
+        k.line(format!("sub.u32 {cx}, {cc}, {pl};"));
+        k.line(format!("setp.ge.u32 {cok}, {cc}, {pl};"));
+        k.line(format!("setp.lt.u32 {cok2}, {cx}, {width};"));
+        k.line(format!("and.pred {cok}, {cok}, {cok2};"));
+        k.line(format!("and.pred {cok}, {cok}, {rok};"));
+    }
     k.line(format!("add.u32 {wi}, {wrow_i}, {j};"));
     let wp = element_address(&mut k, w, wi);
     k.line(format!("ld.global.f32 {wv}, [{wp}];"));
-    k.line(format!("mov.f32 {xv}, 0f00000000;"));
+    if !edge {
+        k.line(format!("mov.f32 {xv}, 0f00000000;"));
+    }
     k.line(format!("add.u32 {xi}, {xrow}, {cx};"));
     let xp = stored_address(&mut k, x, xi, width_of(widths, 0));
-    emit_load(
-        &mut k,
-        &format!("@{cok} "),
-        xv,
-        &xp.to_string(),
-        width_of(widths, 0),
-    );
+    // every tap of the edge kernel reads inside the plane
+    let guard = if edge {
+        String::new()
+    } else {
+        format!("@{cok} ")
+    };
+    emit_load(&mut k, &guard, xv, &xp.to_string(), width_of(widths, 0));
     k.line(format!("mul.rn.f32 {prod}, {xv}, {wv};"));
     k.line(format!("add.rn.f32 {acc}, {acc}, {prod};"));
     k.line(format!("add.u32 {j}, {j}, 1;"));
@@ -7674,6 +7733,55 @@ pub fn byte_table_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel, Em
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The edge Conv builds for both targets, clamps every tap into the plane and reads it unguarded** (the ADR-0045 amendment of
+    /// 2026-11-30, a Pad by its border is its Conv's padding): `graph_conv_edge_f32` takes [`conv_f32`]'s parameters, rounds the product
+    /// before the sum as it does, clamps the row and the column by `max.s32`/`min.s32` and loads `x` with no predicate; with a tail and at a
+    /// stored width it takes the tail's name and the width's suffix as [`conv_f32`] does.
+    ///
+    /// **Mutation.** Keep the bounds guard on the load, drop a clamp, fuse the product into the sum, or name it as the zero kernel: an
+    /// assertion fails.
+    #[test]
+    fn the_edge_conv_builds_and_clamps_its_taps() {
+        let tail = ConvTail {
+            name: "graph_conv_edge_f32_tail_0".to_owned(),
+            inputs: vec![TailInput::Conv, TailInput::Element],
+            steps: vec![ChainStep {
+                op: ChainOp::Add,
+                lhs: ChainSrc::In(0),
+                rhs: ChainSrc::In(1),
+            }],
+        };
+        for target in [Target::Sm86, Target::Sm121a] {
+            let kernel = conv_edge_f32(target, None, &[]).unwrap();
+            assert_eq!(kernel.descriptor.name, "graph_conv_edge_f32");
+            assert_eq!(kernel.descriptor.args.len(), 4 + CONV_WORDS.len());
+            let text = kernel.image.text();
+            assert_eq!(text.matches("max.s32").count(), 2, "{target:?}");
+            assert_eq!(text.matches("min.s32").count(), 2, "{target:?}");
+            assert!(text.contains("mul.rn.f32") && text.contains("add.rn.f32"));
+            assert!(!text.contains("fma") && !text.contains(".ftz"));
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('@') && line.contains("ld.global")),
+                "{target:?}: a guarded load"
+            );
+            let zero = conv_f32(target, None, &[]).unwrap();
+            assert!(
+                zero.image
+                    .text()
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('@') && line.contains("ld.global"))
+            );
+            let tailed = conv_edge_f32(target, Some(&tail), &[]).unwrap();
+            assert_eq!(tailed.descriptor.name, "graph_conv_edge_f32_tail_0");
+            assert_eq!(tailed.descriptor.args.len(), 5 + CONV_WORDS.len());
+            let half = conv_edge_f32(target, None, &[Stored::F16, Stored::F16]).unwrap();
+            assert!(half.descriptor.name.starts_with("graph_conv_edge_f32_s"));
+            assert!(half.image.text().contains("ld.global.b16"));
+        }
+    }
 
     /// **The split rows of the pointwise Conv are a table of the target and one image's shape**: on the 3090's rows Supertonic-3's
     /// 2048 to 512 at 96 positions splits deep in 3 parts, its 1024 to 256 at 90 half in 6 and its 512 to 144 at 96 half in 4; a short sum

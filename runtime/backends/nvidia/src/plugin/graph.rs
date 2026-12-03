@@ -227,6 +227,23 @@ enum Place {
     Seat(u64),
 }
 
+/// **A Pad the shared planner folded into the Conv behind it** (`fold_pads`): the padding the Conv runs with, `[top, left, bottom, right]`,
+/// and whether it repeats the border (the Conv then runs [`Which::ConvEdge`]) or is `+0.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldedPad {
+    pads: [u64; 4],
+    edge: bool,
+}
+
+/// **The dimensions a Conv reads its input by**: where a Pad of one row of `[N, C, W]` is folded into it, the Pad's input read as that row,
+/// `[N, C, 1, W]` (the Conv read the Pad's result through such a view); any other input as it is.
+fn conv_input_dims(dims: Vec<u64>, folded: Option<&FoldedPad>) -> Vec<u64> {
+    match (dims.as_slice(), folded) {
+        (&[n, c, w], Some(_)) => vec![n, c, 1, w],
+        _ => dims,
+    }
+}
+
 /// **Everything a load computes once, at `begin_graph_load`.**
 #[derive(Debug)]
 struct Plan {
@@ -246,9 +263,8 @@ struct Plan {
     elided: std::collections::BTreeSet<usize>,
     /// The results no dispatch stores: every result of a group but its last member's.
     unstored: std::collections::BTreeSet<u32>,
-    /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with,
-    /// `[top, left, bottom, right]`.
-    pads: BTreeMap<usize, [u64; 4]>,
+    /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with.
+    pads: BTreeMap<usize, FoldedPad>,
     /// The part of a seat's buffer a split Conv writes its parts to (`kernels::pointwise_split`, `conv_mma::conv_mma_split_rule`),
     /// `(offset, bytes)`: the largest any Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none
     /// splits ([`with_split_region`]).
@@ -299,10 +315,11 @@ fn with_split_region(
         else {
             continue;
         };
-        let pads = plan.pads.get(node).unwrap_or(pads);
+        let folded = plan.pads.get(node);
+        let pads = folded.map_or(pads, |folded| &folded.pads);
         let largest = |value: Option<&u32>| value.and_then(|value| program.max_dims(*value));
         let (Some(x), Some(w), Some(out)) = (
-            largest(reads.first()),
+            largest(reads.first()).map(|x| conv_input_dims(x, folded)),
             largest(reads.get(1)),
             program.max_dims(*write),
         ) else {
@@ -512,7 +529,7 @@ struct ListPlan {
     groups: Vec<PlanGroup>,
     elided: std::collections::BTreeSet<usize>,
     unstored: std::collections::BTreeSet<u32>,
-    pads: BTreeMap<usize, [u64; 4]>,
+    pads: BTreeMap<usize, FoldedPad>,
     half: BTreeSet<u32>,
 }
 
@@ -557,7 +574,7 @@ fn plan_graph_list(
         .iter()
         .map(|(symbol, (least, _))| (*symbol, (*least, *least)))
         .collect();
-    let mut pads: BTreeMap<usize, [u64; 4]> = BTreeMap::new();
+    let mut pads: BTreeMap<usize, FoldedPad> = BTreeMap::new();
     if rules.folding {
         let mut stated = stated_steps(program, fused);
         state_widths(
@@ -629,7 +646,13 @@ fn plan_graph_list(
                     {
                         *input = fold.source;
                     }
-                    pads.insert(*node, fold.pads);
+                    pads.insert(
+                        *node,
+                        FoldedPad {
+                            pads: fold.pads,
+                            edge: fold.edge,
+                        },
+                    );
                 }
                 let mut at = 0;
                 fused.steps.retain(|_| {
@@ -673,10 +696,11 @@ fn plan_graph_list(
     let head_at = |at: usize, symbols: &Symbols| -> bool {
         (|| {
             let step = placed.get(at)?;
+            let folded = pads.get(&stated.get(at)?.0?);
             Some(conv_takes_a_tail(
                 op_at(at)?,
-                pads.get(&stated.get(at)?.0?),
-                &program.dims_with(*step.reads.first()?, symbols)?,
+                folded.map(|folded| &folded.pads),
+                &conv_input_dims(program.dims_with(*step.reads.first()?, symbols)?, folded),
                 &program.dims_with(step.write?, symbols)?,
             ))
         })()
@@ -1173,6 +1197,9 @@ enum EwSrc {
 #[derive(Clone, Copy, Debug)]
 enum Which {
     Conv,
+    /// The general kernel over a padding that repeats the border (`graph_conv_edge_f32`): a Pad by `edge` folded into a Conv that runs
+    /// [`Which::Conv`] ([`conv_takes_a_pad`]). Built once a binding, as a Conv's tail is.
+    ConvEdge,
     ConvDense,
     ConvDirect3,
     /// The tiled 3x3 kernel of one group at stride 1 or 2 (`graph_conv_tile3`), the direct kernel's sums.
@@ -1500,6 +1527,8 @@ impl Kernels {
             Which::ConvRow => &self.conv_row,
             // a depthwise Conv carries its kernel, built by its size (`grouped_launches`); one without it is refused (`launch_all`)
             Which::ConvDepthwise(..) => &self.conv,
+            // the edge Conv carries its kernel, built once a binding (`grouped_launches`); one without it is refused (`launch_all`)
+            Which::ConvEdge => &self.conv,
             Which::ConvDense => &self.conv_dense,
             Which::ConvDirect3 => &self.conv_direct3,
             // a row the load did not build is refused before the lookup (`launch_all`); never asked here
@@ -1741,10 +1770,14 @@ fn conv_takes_a_tail(op: &GraphOp, folded: Option<&[u64; 4]>, x: &[u64], out: &[
 /// Conv's padding): what this backend answers the shared `fold_pads`. The general, the dense, the direct and tiled 3x3 and the depthwise
 /// kernels, and the matrix unit's, read a position outside the plane as `+0.0` on any side by any amount and take its product like any other
 /// tap, in the order they sum the padded tensor in. A fold is taken where the Conv runs the same one of those with the padding as it ran over
-/// the padded tensor: `padded` and `source` are the dimensions of the Pad's result and of its input, `out` the Conv's result's. The pointwise
-/// kernel and the row kernel run only a Conv with no padding, so a 1x1 Conv and a row Conv keep their Pad (the folded Conv would run another
-/// kernel than the padded tensor's); no kernel clamps its reads, so a Pad by its border keeps its dispatch; the kernels read four axes, so a Pad of one row of
-/// `[N, C, W]` does too.
+/// the padded tensor: `padded` and `source` are the dimensions of the Pad's result as the Conv reads it and of the Pad's input (`[N, C, W]`
+/// read as the row `[N, C, 1, W]`), `out` the Conv's result's. The pointwise kernel and the row kernel run only a Conv with no padding, so a
+/// 1x1 Conv and a row Conv keep their Pad (the folded Conv would run another kernel than the padded tensor's).
+///
+/// **A Pad by its border** is taken only where the folded Conv runs the general kernel ([`Which::Conv`], a depthwise Conv of one output row
+/// among them: `kernels::depthwise_runs`), whose edge form clamps every tap into the plane (`kernels::conv_edge_f32`, the same taps in the
+/// same order): no other kernel has that form, so a Conv on the matrix unit on any card (`conv_mma::conv_mma_applies` at no tile floor), the
+/// dense, the direct, the depthwise and the row kernel keep their Pad. The edge kernel reads its padding and extents as signed 32-bit words.
 fn conv_takes_a_pad(
     op: &GraphOp,
     fold: &PadFold,
@@ -1762,7 +1795,12 @@ fn conv_takes_a_pad(
     else {
         return false;
     };
-    let (&[_, c, padded_h, _], &[_, _, h, _], &[_, m, ho, _]) = (padded, source, out) else {
+    let source = match *source {
+        [n, c, w] => [n, c, 1, w],
+        [n, c, h, w] => [n, c, h, w],
+        _ => return false,
+    };
+    let (&[_, c, padded_h, padded_w], [_, _, h, w], &[_, m, ho, wo]) = (padded, source, out) else {
         return false;
     };
     let kernel_with = |pads: [u64; 4], rows: u64| {
@@ -1781,7 +1819,30 @@ fn conv_takes_a_pad(
         )
     };
     let (before, after) = (kernel_with(*pads, padded_h), kernel_with(fold.pads, h));
-    !fold.edge && fold.pads.iter().all(|pad| u32::try_from(*pad).is_ok()) && before == after
+    if before != after || fold.pads.iter().any(|pad| u32::try_from(*pad).is_err()) {
+        return false;
+    }
+    if !fold.edge {
+        return true;
+    }
+    // the general kernel alone has the edge form: a depthwise Conv of one output row runs it too
+    let general = match after.0 {
+        kernels::ConvVariant::General => true,
+        kernels::ConvVariant::Depthwise => !kernels::depthwise_runs(ho),
+        _ => false,
+    };
+    // the clamp reads the plane's last row and column: an empty plane has none
+    let signed = h > 0
+        && w > 0
+        && fold
+            .pads
+            .iter()
+            .chain(&[h, w, padded_h, padded_w])
+            .all(|extent| i32::try_from(*extent).is_ok());
+    general
+        && !after.1
+        && !conv_mma::conv_mma_applies(*group, c, *kernel, m, ho.saturating_mul(wo), 0)
+        && signed
 }
 
 /// The tail class of one chain input of a Conv with `filters` filters and `hw` pixels an image producing `total` elements, or none when the tail
@@ -2022,6 +2083,20 @@ fn depthwise_kernel(
     })
 }
 
+/// The general Conv over a border padding with no tail ([`Which::ConvEdge`]), its operands stored at `widths` (empty: `f32`), built once a
+/// distinct width of a binding.
+fn edge_kernel(
+    card: &Arc<Card>,
+    target: Target,
+    built: &mut BTreeMap<String, Arc<Function>>,
+    widths: &[kernels::Stored],
+) -> Result<Arc<Function>, NvidiaGraphError> {
+    let signature = format!("edge{}", width_key(widths));
+    cached_kernel(card, built, signature, |_| {
+        kernels::conv_edge_f32(target, None, widths)
+    })
+}
+
 /// The kernel of the Conv `which` with `tail` in its epilogue, its operands stored at `widths` (empty: `f32`; a split Conv's are its
 /// combine's), built once a distinct pair of a binding.
 fn tail_kernel(
@@ -2054,6 +2129,10 @@ fn tail_kernel(
         Which::Conv => {
             tail.name = format!("graph_conv_f32_tail_{count}");
             kernels::conv_f32(target, Some(&tail), widths)
+        }
+        Which::ConvEdge => {
+            tail.name = format!("graph_conv_edge_f32_tail_{count}");
+            kernels::conv_edge_f32(target, Some(&tail), widths)
         }
         Which::ConvDense => {
             tail.name = format!("graph_conv_dense_f32_tail_{count}");
@@ -2102,6 +2181,7 @@ fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
     let tails = launch.reads.iter().skip(3).map(|operand| operand.2);
     let widths: Vec<kernels::Stored> = match launch.kernel {
         Which::Conv
+        | Which::ConvEdge
         | Which::ConvDense
         | Which::ConvDirect3
         | Which::ConvTile3(_)
@@ -2178,8 +2258,8 @@ fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
 
 /// **The kernel a launch of `which` with no epilogue runs where an operand is stored as binary16** (`widths` not empty, in the kernel's
 /// order: [`stored_widths`]), built once a distinct kernel and widths of the load; the `f32` launches run the load's own table
-/// ([`Kernels`]). A split Conv's is its combine; a matrix-unit MatMul's operands are the one `f16` term the load runs it under. A chain and a
-/// depthwise Conv are built by their own ([`chain_kernel`], [`depthwise_kernel`]).
+/// ([`Kernels`]). A split Conv's is its combine; a matrix-unit MatMul's operands are the one `f16` term the load runs it under. A chain, a
+/// depthwise Conv and an edge Conv are built by their own ([`chain_kernel`], [`depthwise_kernel`], [`edge_kernel`]).
 fn stored_kernel(
     card: &Arc<Card>,
     target: Target,
@@ -2255,9 +2335,9 @@ fn stored_kernel(
         Which::SoftmaxRows => kernels::softmax_rows_f32(target, widths),
         Which::SoftmaxThread => kernels::softmax_thread_f32(target, widths),
         Which::TransposeSwap => kernels::transpose_swap_f32(target, widths),
-        Which::ConvDepthwise(..) | Which::Chain => Err(crate::emitter::EmitError::BadOperand(
-            "a kernel built by its own builder",
-        )),
+        Which::ConvDepthwise(..) | Which::ConvEdge | Which::Chain => Err(
+            crate::emitter::EmitError::BadOperand("a kernel built by its own builder"),
+        ),
     })
 }
 
@@ -2418,6 +2498,14 @@ fn grouped_launches(
                 &stored_widths(&launch),
             )?);
         }
+        if matches!(launch.kernel, Which::ConvEdge) && launch.function.is_none() {
+            launch.function = Some(edge_kernel(
+                card,
+                target,
+                &mut built,
+                &stored_widths(&launch),
+            )?);
+        }
         if matches!(
             launch.kernel,
             Which::Add | Which::Mul | Which::Sub | Which::Div
@@ -2555,6 +2643,9 @@ fn launch_all(
         if matches!(launch.kernel, Which::ConvDepthwise(..)) && launch.function.is_none() {
             return Err(NvidiaGraphError::Invalid("the depthwise kernel"));
         }
+        if matches!(launch.kernel, Which::ConvEdge) && launch.function.is_none() {
+            return Err(NvidiaGraphError::Invalid("the edge Conv's kernel"));
+        }
         if let Which::ConvPointwise(tile) = launch.kernel
             && launch.function.is_none()
             && !kernels.conv_pointwise.iter().any(|(row, _)| *row == tile)
@@ -2577,6 +2668,7 @@ fn launch_all(
             .unwrap_or_else(|| kernels.of(launch.kernel));
         match launch.kernel {
             Which::Conv
+            | Which::ConvEdge
             | Which::ConvPointwise(_)
             | Which::ConvPointwiseSplit(..)
             | Which::ConvMmaSplit(..)
@@ -4250,7 +4342,11 @@ fn prepare(
                         strides,
                         dilations,
                     } => {
-                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        // a Pad of one row folded into this Conv: its input `[N, C, W]` read as that row
+                        let x = conv_input_dims(
+                            dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?,
+                            folded,
+                        );
                         let w = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
                         let (&[_, c, h, wd], &[m, cg, _, _], &[_, _, ho, wo]) =
                             (x.as_slice(), w.as_slice(), out_dims.as_slice())
@@ -4263,7 +4359,7 @@ fn prepare(
                             return Err(NvidiaGraphError::Invalid("conv group"));
                         }
                         // a Pad the load folded into this Conv is its padding: positions outside the plane on any side by any amount
-                        let pads = folded.unwrap_or(pads);
+                        let pads = folded.map_or(pads, |folded| &folded.pads);
                         let variant = kernels::conv_variant_dilated(
                             *group, *kernel, *pads, *strides, *dilations, c, m,
                         );
@@ -4412,6 +4508,16 @@ fn prepare(
                                 launch.block = 0;
                                 launch.scratch = Some((Place::Seat(plan.split_region.0), bytes));
                             }
+                        }
+                        // a Pad by its border folded into this Conv: the general kernel's edge form, which reads a padding position as the
+                        // nearest element inside (`conv_takes_a_pad` folds it only where the Conv runs the general kernel)
+                        if folded.is_some_and(|folded| folded.edge) {
+                            if !matches!(launch.kernel, Which::Conv) {
+                                return Err(NvidiaGraphError::Invalid(
+                                    "a border folded into a Conv whose kernel has no edge form",
+                                ));
+                            }
+                            launch.kernel = Which::ConvEdge;
                         }
                         launch.words = [
                             c,
@@ -6799,11 +6905,12 @@ mod tests {
     /// **A Pad before a Conv is the Conv's padding** (the ADR-0045 amendment of 2026-11-30, a Pad is its Conv's padding, with this backend's
     /// `takes`): a Pad by `+0.0` of one row above, two columns left, three rows below and four columns right before a 3x3 Conv is no step of
     /// the list the load runs; the Conv reads the Pad's input with that padding, and still takes the Relu behind it. A load that folds nothing
-    /// keeps the Pad. A Pad by its border, a 1x1 Conv (the pointwise kernel reads no padding), a row Conv and a Pad of one row of `[N, C, W]`
-    /// keep theirs.
+    /// keeps the Pad. A 1x1 Conv (the pointwise kernel reads no padding), a row Conv, and a Pad by its border before the dense kernel keep
+    /// theirs; a Pad by its border before a Conv of the general kernel and a Pad of one row of `[N, C, W]` read through its view are taken.
     ///
-    /// **Mutation.** Keep the Pad's step in the list, leave the Conv reading the Pad's result, take a Pad by its border, or take a fold whose
-    /// Conv would run another kernel than over the padded tensor: an assertion fails.
+    /// **Mutation.** Keep the Pad's step in the list, leave the Conv reading the Pad's result, take a Pad by its border before a kernel with no
+    /// edge form, refuse the one row of three axes, or take a fold whose Conv would run another kernel than over the padded tensor: an
+    /// assertion fails.
     #[test]
     fn a_pad_before_a_conv_is_the_convs_padding() {
         let conv = |kernel: [u64; 2]| GraphOp::Conv {
@@ -6848,7 +6955,13 @@ mod tests {
         .expect("a plan");
         assert_eq!(
             plan.pads.iter().collect::<Vec<_>>(),
-            [(&1, &[1, 2, 3, 4])],
+            [(
+                &1,
+                &FoldedPad {
+                    pads: [1, 2, 3, 4],
+                    edge: false
+                }
+            )],
             "the Conv's node and its padding, top, left, bottom, right"
         );
         let steps: Vec<(usize, Vec<u32>)> = plan
@@ -6895,7 +7008,7 @@ mod tests {
         assert_eq!(
             pads_of(&padded(true, [3, 3], &[1, 16, 12, 14])),
             0,
-            "a border"
+            "a border before the dense kernel"
         );
         assert_eq!(
             pads_of(&padded(false, [1, 1], &[1, 16, 14, 16])),
@@ -6925,13 +7038,66 @@ mod tests {
             &[1, 8, 1, 96],
             &[1, 16, 1, 96],
         ));
-        // one row of three axes is no plane a kernel reads
+        // one row of three axes is read as the row the Conv reads through its view
+        assert!(conv_takes_a_pad(
+            &conv([1, 3]),
+            &fold([0, 1, 0, 1], false),
+            &[1, 8, 1, 98],
+            &[1, 8, 96],
+            &[1, 16, 1, 96],
+        ));
+        // the Conv's own read of three axes is no plane a kernel reads
         assert!(!conv_takes_a_pad(
             &conv([1, 3]),
             &fold([0, 1, 0, 1], false),
             &[1, 8, 98],
             &[1, 8, 96],
             &[1, 16, 96],
+        ));
+        // a border before a 3x5 Conv of two groups, which runs the general kernel: its edge form
+        let grouped = GraphOp::Conv {
+            group: 2,
+            kernel: [3, 5],
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+        };
+        assert!(conv_takes_a_pad(
+            &grouped,
+            &fold([1, 2, 3, 4], true),
+            &[1, 8, 14, 16],
+            &[1, 8, 10, 10],
+            &[1, 16, 12, 12],
+        ));
+        // a border before the row kernel's Conv, before a one-group Conv the matrix unit may run, before the depthwise kernel of several
+        // output rows: none has the edge form
+        assert!(!conv_takes_a_pad(
+            &conv([1, 3]),
+            &fold([0, 1, 0, 1], true),
+            &[1, 512, 1, 98],
+            &[1, 512, 96],
+            &[1, 2048, 1, 96],
+        ));
+        assert!(!conv_takes_a_pad(
+            &conv([5, 5]),
+            &fold([2, 2, 2, 2], true),
+            &[1, 8, 14, 14],
+            &[1, 8, 10, 10],
+            &[1, 16, 10, 10],
+        ));
+        let depthwise = |rows: u64| GraphOp::Conv {
+            group: 8,
+            kernel: [rows, 5],
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+        };
+        assert!(!conv_takes_a_pad(
+            &depthwise(5),
+            &fold([2, 2, 2, 2], true),
+            &[1, 8, 14, 14],
+            &[1, 8, 10, 10],
+            &[1, 8, 10, 10],
         ));
         assert!(!conv_takes_a_pad(
             &GraphOp::Relu,
@@ -6940,6 +7106,125 @@ mod tests {
             &[1, 8, 10, 10],
             &[1, 16, 12, 14],
         ));
+    }
+
+    /// **A border Pad before Supertonic-3's one-row depthwise Conv is the Conv's padding** (the ADR-0045 amendment of 2026-11-30, a Pad is its
+    /// Conv's padding; the estimator's 28 `Pad(edge) -> depthwise Conv`): `[1, 512, W]` padded by its border sixteen positions either side,
+    /// read through an Unsqueeze as `[1, 512, 1, W + 32]` by a depthwise `[1, 5]` Conv at dilation 8, is no step of the list the load runs; the
+    /// Conv reads `[1, 512, W]` with the padding `[0, 16, 0, 16]` by its border, and still takes the Relu behind it. The same Pad before a Conv
+    /// that pads by its own is the planner's refusal (zeros outside a border are no border), and the Pad stays.
+    ///
+    /// **Mutation.** Refuse a source of three axes, refuse the border before the general kernel, carry the fold without its border, or take
+    /// the Conv's own padding beside a border: an assertion fails.
+    #[test]
+    fn a_border_pad_before_the_voices_depthwise_conv_is_its_padding() {
+        let program = |own: u64| {
+            written_program(
+                &[
+                    &[1, 512, 96],
+                    &[512, 1, 1, 5],
+                    &[512],
+                    &[1, 512, 128],
+                    &[1, 512, 1, 128],
+                    &[1, 512, 1, 96 + 2 * own],
+                    &[1, 512, 1, 96 + 2 * own],
+                ],
+                2,
+                vec![
+                    (
+                        GraphOp::Pad {
+                            pads: vec![0, 0, 16, 0, 0, 16],
+                            edge: true,
+                            value: 0,
+                        },
+                        vec![0],
+                    ),
+                    (GraphOp::Unsqueeze { axes: vec![2] }, vec![3]),
+                    (
+                        GraphOp::Conv {
+                            group: 512,
+                            kernel: [1, 5],
+                            pads: [0, own, 0, own],
+                            strides: [1, 1],
+                            dilations: [1, 8],
+                        },
+                        vec![4, 1, 2],
+                    ),
+                    (GraphOp::Relu, vec![5]),
+                ],
+            )
+        };
+        let plan_with = |program: &GraphProgram, folding: bool| {
+            plan_of(
+                program,
+                &[],
+                Vec::new(),
+                Rules {
+                    folding,
+                    ..Rules::ALL
+                },
+                Target::Sm121a,
+                kernels::Stored::F32,
+            )
+            .expect("a plan")
+        };
+        let plan = plan_with(&program(0), true);
+        assert_eq!(
+            plan.pads.iter().collect::<Vec<_>>(),
+            [(
+                &2,
+                &FoldedPad {
+                    pads: [0, 16, 0, 16],
+                    edge: true
+                }
+            )]
+        );
+        let conv_reads = plan.fused.steps.iter().find_map(|step| match step {
+            FusedStep::Node { node: 2, reads, .. } => Some(reads.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            conv_reads,
+            Some(vec![0, 1, 2]),
+            "the Conv reads the Pad's input"
+        );
+        assert!(
+            !plan
+                .fused
+                .steps
+                .iter()
+                .any(|step| matches!(step, FusedStep::Node { node: 0, .. })),
+            "the Pad is no step"
+        );
+        assert_eq!(plan.groups.len(), 1, "the folded Conv still takes its Relu");
+        assert!(plan.groups[0].head);
+        assert!(plan_with(&program(0), false).pads.is_empty());
+        // a Conv with padding of its own keeps its border Pad
+        assert!(plan_with(&program(1), true).pads.is_empty());
+        // every dilation of the estimator, on its own word
+        for dilation in [1, 2, 4, 8] {
+            let conv = GraphOp::Conv {
+                group: 512,
+                kernel: [1, 5],
+                pads: [0; 4],
+                strides: [1, 1],
+                dilations: [1, dilation],
+            };
+            let fold = PadFold {
+                pad: 0,
+                conv: 1,
+                source: 0,
+                pads: [0, 2 * dilation, 0, 2 * dilation],
+                edge: true,
+            };
+            assert!(conv_takes_a_pad(
+                &conv,
+                &fold,
+                &[1, 512, 1, 96 + 4 * dilation],
+                &[1, 512, 96],
+                &[1, 512, 1, 96],
+            ));
+        }
     }
 
     /// **A batch normalization is five steps of a chain** (the 3090's `ChainOp::SqrtPlus`, `cddf26f47`): `x - mean`, `sqrt(var + epsilon)`, the

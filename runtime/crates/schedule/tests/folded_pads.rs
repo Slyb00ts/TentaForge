@@ -229,6 +229,45 @@ fn a_pad_of_one_row_folds_through_its_view() {
     assert_eq!(case(true, [0, 1, 0, 1]), Vec::new());
 }
 
+/// **A Pad of a plane by its border is the padding of a Conv with none of its own**: `[1, 4, 8, 8]`
+/// padded by its border one row above, two columns left, three rows below and four columns right
+/// before a 3x3 Conv folds with those amounts and the border; the same Pad before a Conv that pads by
+/// its own stays (zeros outside a repeated border are not a border).
+///
+/// **Mutations.** The border dropped from the fold: the first case differs. A border folded whatever
+/// the Conv pads: the second case folds.
+#[test]
+fn a_border_pad_of_a_plane_is_the_padding_of_a_conv_with_none() {
+    let case = |own: [u64; 4]| {
+        let out = 12 - 2 + 2 * own[0];
+        let (program, loose) = program_of(
+            &[
+                PLANE,
+                &[1, 4, 12, 14],
+                &[1, 4, out, out + 2],
+                &[1, 4, out, out + 2],
+            ],
+            vec![
+                pad(0, 1, &[0, 0, 1, 2, 0, 0, 3, 4], true),
+                conv(1, 2, own),
+                other(&[2], 3),
+            ],
+        );
+        folds(&program, &loose, &BTreeMap::new()).folds
+    };
+    assert_eq!(
+        case([0; 4]),
+        vec![PadFold {
+            pad: 0,
+            conv: 1,
+            source: 0,
+            pads: [1, 2, 3, 4],
+            edge: true,
+        }]
+    );
+    assert_eq!(case([1; 4]), Vec::new());
+}
+
 /// **What is no Conv's padding stays a Pad**: a constant that is not `+0.0` (`-0.0` among them: a
 /// Conv's padding is `+0.0`), amounts on the batch or the channels, a result two dispatches read, a
 /// result that is an output port, a reader that is no Conv, a Conv that reads it as another operand,
