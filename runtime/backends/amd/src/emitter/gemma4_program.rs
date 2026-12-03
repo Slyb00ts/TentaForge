@@ -72,6 +72,10 @@ pub(crate) enum Gemma4Kernel {
     F16T16,
     /// The dense engine's flat copy: the rows the head answered, from the card to the host's logits.
     CopyFlat,
+    /// The dense engine's greedy and sampled picks (ADR-0063, ABI 45 group 42): a row the head answered, scanned or
+    /// drawn on the card, only its word and its sixteen-byte record crossing to the host.
+    ArgmaxPick,
+    SampledPick,
     Norm,
     GeluGate,
     Gather,
@@ -82,7 +86,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -94,6 +98,8 @@ impl Gemma4Kernel {
         Self::F16T32,
         Self::F16T16,
         Self::CopyFlat,
+        Self::ArgmaxPick,
+        Self::SampledPick,
         Self::Norm,
         Self::GeluGate,
         Self::Gather,
@@ -121,6 +127,8 @@ impl Gemma4Kernel {
             Self::F16T32 => Program::F16GemmF16T32,
             Self::F16T16 => Program::F16GemmF16T16,
             Self::CopyFlat => Program::CopyFlat,
+            Self::ArgmaxPick => Program::F32ArgmaxPick,
+            Self::SampledPick => Program::F32SampledPick,
             _ => return None,
         })
     }
@@ -161,6 +169,8 @@ impl Gemma4Kernel {
             Self::F16T32 => super::F16GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::F16T16 => super::F16GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::CopyFlat => super::CopyFlatKernelIr::V1.kernarg_bytes,
+            Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
+            Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
             Self::Norm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,

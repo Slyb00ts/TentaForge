@@ -728,8 +728,11 @@ inline half4 chunk_key4(thread const KeyRef (&key_ref)[4], uint w, uint at, uint
 // `chunk_scores_within<.., true>` also masks every position below the row's `low` (a windowed row,
 // the DSpine drafter's); `chunk_scores` is the form with no lower bound, the same instructions.
 // `KeysAhead` loads the keys of the next op before an op runs (the decode partials, where the time is
-// the cache's loads); the prompt rows keep their registers. Neither moves a bit.
-template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage>
+// the cache's loads); the prompt rows keep their registers. Neither moves a bit. `InfiniteIsNan` makes a seen
+// position's infinite score a NaN, so the row's head answers NaN (Gemma 4's rule, the CPU oracle's
+// `infinite_score_is_nan`); without it a score of −∞ weighs zero. A finite score takes the same instructions either way.
+template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
+          bool InfiniteIsNan = false>
 inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread const Rows &rows,
                                 uint kv_head, uint chunk_first, uint total_positions,
                                 thread const uint (&low)[2], thread const uint (&visible)[2],
@@ -882,7 +885,10 @@ inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread c
                     uint position = first_position + nn * 16 + fn + j;
                     const bool seen =
                         position < visible[ri] && (!Windowed || position >= low[ri]);
-                    float value = seen ? c_hand[nn * 8 + ri * 4 + j] * scale2 : CHUNK_NEG;
+                    const float score = c_hand[nn * 8 + ri * 4 + j];
+                    float value = seen ? (InfiniteIsNan && isinf(score) ? as_type<float>(0x7fc00000u)
+                                                                         : score * scale2)
+                                       : CHUNK_NEG;
                     s[sb][nn * 8 + ri * 4 + j] = value;
                     local_max[ri] = max(local_max[ri], value);
                 }
@@ -1909,6 +1915,313 @@ CHUNK_INSTANCES("f16_256", 0, 256)
 CHUNK_INSTANCES("fp8_64", 1, 64)
 CHUNK_INSTANCES("fp8_128", 1, 128)
 CHUNK_INSTANCES("fp8_256", 1, 256)
+
+// ---------------------------------------------------------------------------------------------
+// **Gemma 4's attention** (ADR-0016 amendment of 2026-12-02, slice 7): the dense engine's chunk walk over a pool laid
+// out by `tenta_pool_runtime::KvRows`, its instances Gemma's own.
+// - **The layer's place in a row.** A pool row is `row_elements` halves; a layer reads its keys and values at `offset`
+//   within it (two sliding layers share a row of 512 at 0 and 256, a full layer takes it whole), its key heads `width`
+//   apart from there.
+// - **The window.** A sliding layer's row at position `p` sees `max(0, p + 1 − window) ..= p`; `window` 0 sees every
+//   position. The prompt walk of sixteen rows starts at the chunk that holds its first row's lowest position, and a
+//   decode row's partials write no record for a chunk wholly below its window, the combine starting at the row's own
+//   first chunk. A later row of the walk skips a chunk wholly below its own window (its merge and its accumulation),
+//   as its decode never computes that chunk, so the prompt and the decode give a row the same bits.
+// - **An infinite score answers a NaN head** (`chunk_scores_within`'s `InfiniteIsNan`).
+// Every chunk runs `chunk_scores_within`, `chunk_value_refs` and the value ops in the dense engine's order.
+// ---------------------------------------------------------------------------------------------
+
+struct Gemma4Reading {
+    uint row_elements;
+    uint offset;
+    uint window;
+};
+
+inline uint gemma4_low(uint visible, uint window) {
+    return window != 0 && visible > window ? visible - window : 0;
+}
+
+inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, device const uchar *values,
+                                                 device const uint *table, uint block_positions,
+                                                 constant Gemma4Reading &reading, uint width) {
+    return ElementRows<half, PagedCache>{(device const half *)keys + reading.offset,
+                                         (device const half *)values + reading.offset,
+                                         PagedCache{table, block_positions}, ulong(reading.row_elements), width};
+}
+
+// The prompt: sixteen query rows (consecutive positions of one seat) of one head per SIMD group, four a threadgroup.
+template <uint D>
+kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
+                                    device const uchar *keys [[buffer(1)]],
+                                    device const uchar *values [[buffer(2)]],
+                                    device float *output [[buffer(3)]],
+                                    device const uint *table [[buffer(4)]],
+                                    constant PagedAttentionParams &params [[buffer(5)]],
+                                    constant Gemma4Reading &reading [[buffer(6)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
+    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
+    if (first_token >= params.tokens) {
+        return;
+    }
+    const Exchange exchange = EXCHANGE_FOR(simd_group);
+    const uint head = group.x;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint query_heads = params.query_heads;
+    const uint kv_head = head / (query_heads / params.kv_heads);
+    const auto rows = gemma4_rows(keys, values, table, params.block_positions, reading, D);
+    const uint total_positions = params.history + params.tokens;
+    const uint own_limit = params.history + min(first_token + 16, params.tokens);
+
+    uint row_token[2];
+    uint visible[2];
+    uint low[2];
+    device const float *row_pointer[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        row_token[ri] = first_token + fm + 8 * ri;
+        visible[ri] = params.history + row_token[ri] + 1;
+        low[ri] = gemma4_low(visible[ri], reading.window);
+        row_pointer[ri] = query + (ulong(min(row_token[ri], params.tokens - 1)) * query_heads + head) * D;
+    }
+    half q_frag[D / 16][8];
+    chunk_query<D>(row_pointer, fn, q_frag);
+
+    float accumulated[D / 32][16];
+    #pragma unroll
+    for (uint c = 0; c < D / 32; ++c) {
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            accumulated[c][e] = 0.0f;
+        }
+    }
+    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
+    float row_sum[2] = {0.0f, 0.0f};
+    const float scale2 = params.scale * 1.44269504089f;
+    // the walk's first chunk: the one that holds the lowest position its first row sees
+    const uint walk_first =
+        gemma4_low(params.history + first_token + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS;
+    for (uint chunk_first = walk_first; chunk_first < own_limit; chunk_first += CHUNK_POSITIONS) {
+        half p[2][16];
+        float m[2];
+        float l[2];
+        chunk_scores_within<D, decltype(rows), true, false, NoStage, true>(
+            q_frag, rows, kv_head, chunk_first, total_positions, low, visible, scale2, fm, fn, exchange, p, m, l);
+        float keep[2];
+        float take[2];
+        // a chunk wholly below a row's window is not that row's: its decode never computes it either
+        bool merged[2];
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            merged[ri] = chunk_first + CHUNK_POSITIONS > low[ri];
+            if (merged[ri]) {
+                merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
+            }
+        }
+        typename decltype(rows)::ValueRef value_refs[2][2][2];
+        chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
+        #pragma unroll
+        for (uint c = 0; c < D / 32; ++c) {
+            float o[16];
+            chunk_values_at<D>(p, value_refs, fm, fn, c, exchange, o);
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint ri = 0; ri < 2; ++ri) {
+                    if (merged[ri]) {
+                        #pragma unroll
+                        for (uint j = 0; j < 4; ++j) {
+                            const uint e = nn * 8 + ri * 4 + j;
+                            accumulated[c][e] = fma(o[e], take[ri], accumulated[c][e] * keep[ri]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        if (row_token[ri] < params.tokens) {
+            const float inverse = row_sum[ri] > 0.0f ? 1.0f / row_sum[ri] : 0.0f;
+            device float *destination = output + (ulong(row_token[ri]) * query_heads + head) * D;
+            #pragma unroll
+            for (uint c = 0; c < D / 32; ++c) {
+                #pragma unroll
+                for (uint nn = 0; nn < 2; ++nn) {
+                    float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0], accumulated[c][nn * 8 + ri * 4 + 1],
+                                      accumulated[c][nn * 8 + ri * 4 + 2], accumulated[c][nn * 8 + ri * 4 + 3]);
+                    *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
+                }
+            }
+        }
+    }
+}
+
+// One chunk of decode row `group.z` (row `r` at position `history + r`): the SIMD group's sixteen fragment rows are the
+// query heads of a KV head (the rest repeat the last head and are not written), a threadgroup the KV heads of one chunk,
+// so a row's window is spread over a threadgroup a chunk. A chunk wholly below the row's window, or past its position,
+// writes no record. Record: [m, l, values[D]].
+template <uint D>
+kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
+                                      device const uchar *keys [[buffer(1)]],
+                                      device const uchar *values [[buffer(2)]],
+                                      device float *partials [[buffer(3)]],
+                                      device const uint *table [[buffer(4)]],
+                                      constant ChunkParams &params [[buffer(5)]],
+                                      constant Gemma4Reading &reading [[buffer(6)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    EXCHANGE_DECLARE(CHUNK_GROUP_SIMDS)
+    const uint chunk = group.x;
+    const uint kv_head = group.y * CHUNK_GROUP_SIMDS + simd_group;
+    const uint row_index = group.z;
+    const uint positions = params.history + row_index + 1;
+    const uint chunk_first = chunk * CHUNK_POSITIONS;
+    const uint row_low = gemma4_low(positions, reading.window);
+    if (chunk_first >= positions || chunk_first + CHUNK_POSITIONS <= row_low || kv_head >= params.kv_heads) {
+        return;
+    }
+    const Exchange exchange = EXCHANGE_FOR(simd_group);
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint per_group = params.query_heads / params.kv_heads;
+    const auto rows = gemma4_rows(keys, values, table, params.block_positions, reading, D);
+    uint fragment_head[2];
+    uint visible[2];
+    uint low[2];
+    device const float *row_pointer[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        fragment_head[ri] = kv_head * per_group + min(fm + 8 * ri, per_group - 1);
+        visible[ri] = positions;
+        low[ri] = row_low;
+        row_pointer[ri] = query + (ulong(row_index) * params.query_heads + fragment_head[ri]) * D;
+    }
+    half q_frag[D / 16][8];
+    chunk_query<D>(row_pointer, fn, q_frag);
+    const float scale2 = params.scale * 1.44269504089f;
+    half p[2][16];
+    float m[2];
+    float l[2];
+    chunk_scores_within<D, decltype(rows), true, true, NoStage, true>(
+        q_frag, rows, kv_head, chunk_first, positions, low, visible, scale2, fm, fn, exchange, p, m, l);
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        device float *record =
+            partials + ((ulong(row_index) * params.query_heads + fragment_head[ri]) * params.chunks + chunk) * (D + 2);
+        if (fm + 8 * ri < per_group && fn == 0) {
+            record[0] = m[ri];
+            record[1] = l[ri];
+        }
+    }
+    typename decltype(rows)::ValueRef value_refs[2][2][2];
+    chunk_value_refs(rows, kv_head, chunk_first, positions, fm, value_refs);
+    half4 v_next[8];
+    chunk_values_step_load(value_refs, fn, 0, 0, v_next);
+    #pragma unroll
+    for (uint c = 0; c < D / 32; c += 2) {
+        float o[2][16];
+        #pragma unroll
+        for (uint g = 0; g < 2; ++g) {
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                o[g][i] = 0.0f;
+            }
+        }
+        #pragma unroll
+        for (uint step = 0; step < 4; ++step) {
+            half4 v_now[8];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                v_now[i] = v_next[i];
+            }
+            if (step + 1 < 4) {
+                chunk_values_step_load(value_refs, fn, c, step + 1, v_next);
+            } else if (c + 2 < D / 32) {
+                chunk_values_step_load(value_refs, fn, c + 2, 0, v_next);
+            }
+            chunk_values_step_ops(p, v_now, step, fm, fn, exchange, o);
+        }
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            if (fm + 8 * ri < per_group) {
+                device float *record =
+                    partials + ((ulong(row_index) * params.query_heads + fragment_head[ri]) * params.chunks + chunk)
+                                   * (D + 2);
+                #pragma unroll
+                for (uint g = 0; g < 2; ++g) {
+                    #pragma unroll
+                    for (uint nn = 0; nn < 2; ++nn) {
+                        *(device float4 *)(record + 2 + (c + g) * 32 + nn * 16 + fn) =
+                            float4(o[g][nn * 8 + ri * 4 + 0], o[g][nn * 8 + ri * 4 + 1], o[g][nn * 8 + ri * 4 + 2],
+                                   o[g][nn * 8 + ri * 4 + 3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The merge of a decode row's chunk records in chunk order from the row's first chunk (the one that holds the lowest
+// position its window sees): `attention_chunk_combine_f32`'s fold, a threadgroup one SIMD group of 32 columns.
+kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
+                                     device float *output [[buffer(1)]],
+                                     constant ChunkParams &params [[buffer(2)]],
+                                     constant Gemma4Reading &reading [[buffer(3)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint width = params.width;
+    const uint slices = (width + 31) / 32;
+    const uint head = group.x / slices;
+    const uint row_index = group.y;
+    const uint column = lane + 32 * (group.x % slices);
+    const uint positions = params.history + row_index + 1;
+    const uint used = (positions + CHUNK_POSITIONS - 1) / CHUNK_POSITIONS;
+    const ulong row = ulong(row_index) * params.query_heads + head;
+    const uint stride = width + 2;
+    device const float *records = partials + row * params.chunks * stride;
+    const bool active = column < width;
+    float M = CHUNK_NEG;
+    float L = 0.0f;
+    float accumulated = 0.0f;
+    uint c = gemma4_low(positions, reading.window) / CHUNK_POSITIONS;
+    for (; c + 32 <= used; c += 32) {
+        combine_block<32>(records, stride, column, active, c, M, L, accumulated);
+    }
+    for (; c + 8 <= used; c += 8) {
+        combine_block<8>(records, stride, column, active, c, M, L, accumulated);
+    }
+    for (; c < used; ++c) {
+        combine_block<1>(records, stride, column, active, c, M, L, accumulated);
+    }
+    if (active) {
+        output[row * width + column] = accumulated * (L > 0.0f ? 1.0f / L : 0.0f);
+    }
+}
+
+#define GEMMA4_ATTENTION_INSTANCES(width)                                                            \
+    template [[host_name("gemma4_attention_prompt_" #width)]] kernel void                            \
+    gemma4_attention_prompt<width>(                                                                  \
+        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
+        device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                \
+        device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]], \
+        constant Gemma4Reading &reading [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]); \
+    template [[host_name("gemma4_attention_partials_" #width)]] kernel void                          \
+    gemma4_attention_partials<width>(                                                                \
+        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
+        device const uchar *values [[buffer(2)]], device float *partials [[buffer(3)]],              \
+        device const uint *table [[buffer(4)]], constant ChunkParams &params [[buffer(5)]],          \
+        constant Gemma4Reading &reading [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+GEMMA4_ATTENTION_INSTANCES(256)
+GEMMA4_ATTENTION_INSTANCES(512)
 
 // ---------------------------------------------------------------------------------------------
 // The DSpine drafter's block attention (TF-P02-104; `tenta_reference::dspine::block_attention` is

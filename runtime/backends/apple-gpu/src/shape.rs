@@ -1186,6 +1186,159 @@ impl KvPaging {
     }
 }
 
+/// **One Gemma 4 attention dispatch over a pool laid out by `tenta_pool_runtime::KvRows`** (ADR-0016 amendment of
+/// 2026-12-02, slice 7): `tokens` rows of one seat at positions `history ..`, `query_heads` heads of `width` (256 for a
+/// sliding layer, 512 for a full one) over `kv_heads` key heads read at `offset` elements into the pool's rows of
+/// `paging.row_elements()` halves, a row at position `p` seeing `max(0, p + 1 − window) ..= p` (`window` `None`: from
+/// position 0). The cache is half precision; the scale is Gemma's, one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gemma4AttentionShape {
+    paging: KvPaging,
+    query_heads: u32,
+    kv_heads: u32,
+    width: u32,
+    tokens: u32,
+    history: u32,
+    offset: u32,
+    window: Option<u32>,
+}
+
+/// The head widths Gemma 4's attention instances are compiled for (`GEMMA4_ATTENTION_INSTANCES`).
+pub const GEMMA4_ATTENTION_WIDTHS: [u32; 2] = [256, 512];
+
+impl Gemma4AttentionShape {
+    /// # Errors
+    /// [`MetalError::InvalidShape`] for a narrow cache, a head width with no instance, query heads that are not whole
+    /// groups of at most eight a key head, an offset off a four-element boundary, heads that pass the pool's row, a
+    /// window of zero, no rows, or positions that overflow.
+    pub fn new(
+        paging: KvPaging,
+        (query_heads, kv_heads, width): (u32, u32, u32),
+        tokens: u32,
+        history: u32,
+        offset: u32,
+        window: Option<u32>,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("gemma4_attention");
+        if paging.format() != KvCacheFormat::Half {
+            return Err(refuse(format!(
+                "a {:?} cache: Gemma 4's attention reads half rows",
+                paging.format()
+            )));
+        }
+        if !GEMMA4_ATTENTION_WIDTHS.contains(&width) {
+            return Err(refuse(format!("no instance reads heads of {width}")));
+        }
+        if kv_heads == 0
+            || tokens == 0
+            || !query_heads.is_multiple_of(kv_heads)
+            || query_heads / kv_heads == 0
+            || query_heads / kv_heads > 8
+        {
+            return Err(refuse(format!(
+                "{query_heads} query heads over {kv_heads} key heads, {tokens} rows"
+            )));
+        }
+        // the halves are read four at a time, eight bytes aligned
+        if !offset.is_multiple_of(4)
+            || u64::from(offset) + u64::from(kv_heads) * u64::from(width)
+                > u64::from(paging.row_elements())
+        {
+            return Err(refuse(format!(
+                "{kv_heads} key heads of {width} at offset {offset} of a row of {}",
+                paging.row_elements()
+            )));
+        }
+        if window == Some(0) {
+            return Err(refuse("a window of no position".to_owned()));
+        }
+        let positions = history
+            .checked_add(tokens)
+            .filter(|positions| *positions <= MAX_INDEXED_ELEMENTS)
+            .ok_or_else(|| refuse(format!("{history} + {tokens} positions overflows")))?;
+        bytes_of("gemma4_attention", &[tokens, query_heads, width])?;
+        bytes_of(
+            "gemma4_attention",
+            &[positions.div_ceil(64), tokens, query_heads, width + 2],
+        )?;
+        Ok(Self {
+            paging,
+            query_heads,
+            kv_heads,
+            width,
+            tokens,
+            history,
+            offset,
+            window,
+        })
+    }
+
+    pub const fn paging(self) -> KvPaging {
+        self.paging
+    }
+
+    pub const fn query_heads(self) -> u32 {
+        self.query_heads
+    }
+
+    pub const fn kv_heads(self) -> u32 {
+        self.kv_heads
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn history(self) -> u32 {
+        self.history
+    }
+
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+
+    pub const fn window(self) -> Option<u32> {
+        self.window
+    }
+
+    /// Bytes of the queries and of the output: `tokens` rows of `query_heads` heads of `width` `f32`s.
+    pub const fn query_bytes(self) -> usize {
+        self.tokens as usize * self.query_heads as usize * self.width as usize * ELEMENT_BYTES
+    }
+
+    /// Positions of the seat the dispatch reads: its history and its rows.
+    pub const fn positions(self) -> u32 {
+        self.history + self.tokens
+    }
+
+    /// Chunks of 64 positions of the longest row, the partials' records a (row, head).
+    pub const fn chunks(self) -> usize {
+        (self.positions() as usize).div_ceil(64)
+    }
+
+    /// Bytes of the decode partials: a `[maximum, denominator, width values]` record a (row, head, chunk).
+    pub const fn partials_bytes(self) -> usize {
+        self.tokens as usize
+            * self.query_heads as usize
+            * self.chunks()
+            * (self.width as usize + 2)
+            * ELEMENT_BYTES
+    }
+
+    /// The kernels' `Gemma4Reading`: the pool row's elements, the layer's offset in it, the window (0: none).
+    pub fn reading_words(self) -> [u32; 3] {
+        [
+            self.paging.row_elements(),
+            self.offset,
+            self.window.unwrap_or(0),
+        ]
+    }
+}
+
 /// **The carry the prompt's attention keeps between two parts of a span** (`crate::kernels::PromptPart`, ADR-0069 B3):
 /// each SIMD group of sixteen rows of each of `query_heads` heads, 32 lanes of four floats and half a head of `width`
 /// of accumulation. One figure for the kernel's admission and for the working set's price.

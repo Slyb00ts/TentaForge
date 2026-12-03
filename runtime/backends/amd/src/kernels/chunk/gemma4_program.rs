@@ -5,7 +5,9 @@
 // =============================================================================
 
 use super::*;
-use crate::kernels::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights};
+use crate::kernels::gemma4::{
+    Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights, Picked, RowDraw, StepAnswers,
+};
 use tenta_execution_artifact::ResidentMetadata;
 use tenta_pool_runtime::KvRows;
 use tenta_schedule::shared_kv::RowsRead;
@@ -282,6 +284,16 @@ impl NativePrefillEngine {
         &mut self,
         runs: &[(Seat, &[u32], usize, RowsRead)],
     ) -> io::Result<Vec<Option<Vec<f32>>>> {
+        self.gemma4_step_drawn(runs, &[]).map(|(rows, _)| rows)
+    }
+
+    /// **[`Self::gemma4_step`] with each row read answered as `draws` says** (`Gemma4Engine::step_drawn`): a row picked
+    /// on the card answers no logits; the picks come back in the rows' order.
+    fn gemma4_step_drawn(
+        &mut self,
+        runs: &[(Seat, &[u32], usize, RowsRead)],
+        draws: &[RowDraw],
+    ) -> io::Result<StepAnswers> {
         if !matches!(&self.program, ProgramPart::Gemma4(part) if part.engine.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -360,15 +372,15 @@ impl NativePrefillEngine {
             .engine
             .as_mut()
             .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
-        let rows = engine.step(&view, &stepped, staged.as_mut())?;
+        let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws)?;
         // the pass ran: a rise of its seats is owed no more step
         let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
         self.pool.note_stepped(&seats);
-        Ok(rows)
+        Ok(answered)
     }
 
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.
-    pub(super) const fn runs_gemma4(&self) -> bool {
+    pub(crate) const fn runs_gemma4(&self) -> bool {
         matches!(self.program, ProgramPart::Gemma4(_))
     }
 
@@ -426,6 +438,20 @@ impl NativePrefillEngine {
         tokens: &[u32],
         streams: &[BatchStream],
     ) -> io::Result<Duration> {
+        let began = std::time::Instant::now();
+        self.gemma4_decode_drawn(tokens, streams, &[])?;
+        Ok(began.elapsed())
+    }
+
+    /// **[`Self::gemma4_decode_batch`] with each stream's row answered as `draws` says** (one a stream; none answers
+    /// every row whole): the rows answered whole wait for the batched head's readers ([`Self::gemma4_take_rows`]), the
+    /// picks made on the card come back in the streams' order.
+    pub(crate) fn gemma4_decode_drawn(
+        &mut self,
+        tokens: &[u32],
+        streams: &[BatchStream],
+        draws: &[RowDraw],
+    ) -> io::Result<Vec<Picked>> {
         if tokens.len() != streams.len() || tokens.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -447,16 +473,39 @@ impl NativePrefillEngine {
                 )
             })
             .collect();
-        let began = std::time::Instant::now();
-        let rows = self.gemma4_step(&runs)?;
-        let rows = rows
-            .into_iter()
-            .map(|row| row.ok_or_else(|| io::Error::other("a Gemma 4 decode answered no row")))
-            .collect::<io::Result<Vec<_>>>()?;
+        let (rows, picked) = self.gemma4_step_drawn(&runs, draws)?;
+        self.gemma4_hold_rows(rows, draws, tokens.len())?;
+        Ok(picked)
+    }
+
+    /// **Holds the rows a step answered whole for the batched head's readers**: every row read where `draws` is empty,
+    /// else one a [`RowDraw::Row`], each one vocabulary wide.
+    fn gemma4_hold_rows(
+        &mut self,
+        answered: Vec<Option<Vec<f32>>>,
+        draws: &[RowDraw],
+        read: usize,
+    ) -> io::Result<()> {
+        let vocabulary = self.vocabulary();
+        let whole = if draws.is_empty() {
+            read
+        } else {
+            draws.iter().filter(|draw| **draw == RowDraw::Row).count()
+        };
+        let flat: Vec<f32> = answered.into_iter().flatten().flatten().collect();
+        if flat.len() != whole * vocabulary {
+            return Err(io::Error::other(
+                "a Gemma 4 step answered rows that are not one vocabulary a row answered whole",
+            ));
+        }
+        let rows = flat
+            .chunks_exact(vocabulary.max(1))
+            .map(<[f32]>::to_vec)
+            .collect();
         if let ProgramPart::Gemma4(part) = &mut self.program {
             part.pending = rows;
         }
-        Ok(began.elapsed())
+        Ok(())
     }
 
     /// **[`Self::verify_rows`] for Gemma 4**: the flattened streams (a token a stream, each run's in its positions'
@@ -468,6 +517,19 @@ impl NativePrefillEngine {
         tokens: &[u32],
         streams: &[BatchStream],
     ) -> io::Result<Duration> {
+        let began = std::time::Instant::now();
+        self.gemma4_verify_drawn(tokens, streams, &[])?;
+        Ok(began.elapsed())
+    }
+
+    /// **[`Self::gemma4_verify`] with each stream's row answered as `draws` says** (one a stream; none answers every
+    /// row whole), as [`Self::gemma4_decode_drawn`] answers them.
+    pub(crate) fn gemma4_verify_drawn(
+        &mut self,
+        tokens: &[u32],
+        streams: &[BatchStream],
+        draws: &[RowDraw],
+    ) -> io::Result<Vec<Picked>> {
         if tokens.len() != streams.len() || tokens.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -515,28 +577,13 @@ impl NativePrefillEngine {
                 )
             })
             .collect();
-        let vocabulary = self.vocabulary();
-        let began = std::time::Instant::now();
-        let answered = self.gemma4_step(&runs)?;
-        let mut rows = Vec::with_capacity(tokens.len());
-        for ((_, _, count), run) in spans.iter().zip(answered) {
-            let run =
-                run.ok_or_else(|| io::Error::other("a Gemma 4 verify run answered no rows"))?;
-            if run.len() != count * vocabulary {
-                return Err(io::Error::other(
-                    "a Gemma 4 verify run answered rows that are not one vocabulary a token",
-                ));
-            }
-            rows.extend(run.chunks_exact(vocabulary).map(<[f32]>::to_vec));
-        }
-        if let ProgramPart::Gemma4(part) = &mut self.program {
-            part.pending = rows;
-        }
-        Ok(began.elapsed())
+        let (rows, picked) = self.gemma4_step_drawn(&runs, draws)?;
+        self.gemma4_hold_rows(rows, draws, tokens.len())?;
+        Ok(picked)
     }
 
     /// **The rows the last batched decode or verify pass answered**, taken once: the batched head's readers for Gemma 4.
-    pub(super) fn gemma4_take_rows(&mut self) -> io::Result<Vec<Vec<f32>>> {
+    pub(crate) fn gemma4_take_rows(&mut self) -> io::Result<Vec<Vec<f32>>> {
         match &mut self.program {
             ProgramPart::Gemma4(part) if !part.pending.is_empty() => {
                 Ok(std::mem::take(&mut part.pending))
@@ -564,7 +611,7 @@ mod tests {
     fn a_gemma4_step_over_the_staged_seat_reads_the_tier_after_its_rows_are_mapped() {
         let source = include_str!("gemma4_program.rs");
         let step = source
-            .split_once("pub(crate) fn gemma4_step(")
+            .split_once("fn gemma4_step_drawn(")
             .expect("the step")
             .1
             .split_once("\n    }\n")
@@ -574,7 +621,7 @@ mod tests {
         let ready = at("self.ready_rows(&ready)?");
         let mapped = at("self.row_for(seat,");
         let taken = at("KvStage::take_pass");
-        let dispatched = at("engine.step(&view, &stepped, staged.as_mut())");
+        let dispatched = at("engine.step_drawn(&view, &stepped, staged.as_mut(), draws)");
         assert!(ready < mapped && mapped < taken && taken < dispatched);
         let program = include_str!("../gemma4.rs");
         // (the program's own tests are no dispatch of a step)

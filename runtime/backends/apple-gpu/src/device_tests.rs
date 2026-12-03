@@ -3062,6 +3062,8 @@ mod plumbing;
 mod fp8_cache;
 #[path = "fp_weight_tests.rs"]
 mod fp_weight;
+#[path = "gemma4_attention_tests.rs"]
+mod gemma4_attention;
 #[path = "gemma4_block_tests.rs"]
 mod gemma4_block;
 #[path = "gemma4_product_tests.rs"]

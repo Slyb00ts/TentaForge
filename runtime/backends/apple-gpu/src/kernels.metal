@@ -2413,7 +2413,35 @@ kernel void kv_append_rows_f16(device const float *source [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
-// kv_append_paged_fp8: `positions` rows of `row_elements` from `source` as E4M3 codes into a paged
+// gemma4_kv_append_f16: `count / width` rows of `width` from `source`, rounded to half (nearest, ties to even), into a
+// paged pool of rows of `row_elements` at `offset` within each row (a layer's place in a `tenta_pool_runtime::KvRows`
+// row), at positions first_position ..; every other element of the pool keeps its bits. One element a thread.
+// ---------------------------------------------------------------------------------------------
+
+struct Gemma4AppendParams {
+    uint count;
+    uint width;
+    uint row_elements;
+    uint offset;
+    uint first_position;
+    uint block_positions;
+};
+
+kernel void gemma4_kv_append_f16(device const float *source [[buffer(0)]],
+                                 device const uint *table [[buffer(1)]],
+                                 device half *cache [[buffer(2)]],
+                                 constant Gemma4AppendParams &params [[buffer(3)]],
+                                 uint index [[thread_position_in_grid]]) {
+    if (index >= params.count) {
+        return;
+    }
+    const PagedCache paged = {table, params.block_positions};
+    const uint position = params.first_position + index / params.width;
+    cache[paged.row(position) * params.row_elements + params.offset + index % params.width] = half(source[index]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// kv_append_paged_fp8:`positions` rows of `row_elements` from `source` as E4M3 codes into a paged
 // FP8 cache (see e4m3_from_float), one scale a position and key head of `head_width` elements:
 // max |x| / 448, rounded as a division. One SIMD group per (position, key head).
 // ---------------------------------------------------------------------------------------------

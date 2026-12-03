@@ -33,6 +33,9 @@ use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, kernel_block_bytes};
 use super::schedule::kv_stage::StagedReads;
+use super::selection::{
+    PICK_RECORDS, SELECTION_PAGE_BYTES, SELECTION_PAGES, ScannedRow, SelectionBuffer,
+};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
@@ -43,6 +46,7 @@ use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
     Gemma4Metadata, ResidentMetadata, ResidentMetadataSource, gemma4_weight_parts,
@@ -219,6 +223,26 @@ struct Scratch {
     /// The head's rows read ([`GEMMA4_HEAD_ROWS`] at most), on the card.
     head: MemoryBuffer,
     logits: MemoryBuffer,
+}
+
+/// **How a row a step reads is answered** (ADR-0063, ABI 45 group 42): whole, its logits copied to the host, or
+/// picked on the card, greedily or drawn under its own parameters, only the pick's word and record crossing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RowDraw {
+    Row,
+    Greedy,
+    Sampled(SamplingParamsRepr),
+}
+
+/// **What a drawn step answers**: each run's rows answered whole (none where it asks for none or every one was picked),
+/// and the picks made on the card in the rows' order.
+pub(crate) type StepAnswers = (Vec<Option<Vec<f32>>>, Vec<Picked>);
+
+/// **A pick a step made on the card**, as its program wrote it and the selection word confirmed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Picked {
+    Greedy(GreedyPickRepr),
+    Sampled(SampledPickRepr),
 }
 
 /// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie in the table row at
@@ -461,6 +485,7 @@ pub(crate) fn gemma4_working_set(
     let host = arguments.next_multiple_of(4096)
         + allocated(bytes[LOGITS_AT] as u64)
         + allocated(records_bytes(block.layers.len()))
+        + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
         + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
@@ -520,6 +545,12 @@ pub(crate) struct Gemma4Engine {
     /// The current wave's segments of each half (the wave's rows, the rows read past the skip): consecutive rows of
     /// one seat at consecutive positions.
     segments: [Vec<TiledRows>; 2],
+    /// **The picks' selection page** (ADR-0063, ABI 45 group 42): a row drawn on the card writes its word and its
+    /// sixteen-byte record here, and nothing else of the row crosses to the host.
+    selection: SelectionBuffer,
+    /// **Whether the next dispatch runs beside the one before it** ([`Self::beside`]): it reads nothing that one writes
+    /// and writes nothing it reads, so its packet carries no barrier.
+    next_beside: bool,
     /// **Whether a wave carries only the rows read past the last owning layer** (decision 7). Always on; a test turns
     /// it off to hold the rows read to the bits of a wave that carries every row.
     pub(crate) skip: bool,
@@ -860,6 +891,15 @@ impl Gemma4Engine {
             MemoryKind::HostData,
         )?;
         records.zero()?;
+        let selection = SelectionBuffer::new({
+            let mut word = MemoryBuffer::allocate(
+                context,
+                (SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64,
+                MemoryKind::HostData,
+            )?;
+            word.zero()?;
+            word
+        })?;
         Ok(Self {
             runner: WhisperRunner::open(context)?,
             weights,
@@ -878,6 +918,8 @@ impl Gemma4Engine {
             scratch,
             records,
             segments: [Vec::new(), Vec::new()],
+            selection,
+            next_beside: false,
             skip: true,
             #[cfg(test)]
             fail_after_waves: None,
@@ -1034,9 +1076,36 @@ impl Gemma4Engine {
         runs: &[Gemma4Run<'_>],
         staged: Option<&mut StagedReads<'_>>,
     ) -> io::Result<Vec<Option<Vec<f32>>>> {
+        self.step_drawn(pool, runs, staged, &[])
+            .map(|(rows, _)| rows)
+    }
+
+    /// **[`Self::step`] with each row read answered as `draws` says** (one entry a row read, in the step's order; none
+    /// answers every row whole): a row picked on the card answers no logits, its pick comes back in the rows' order.
+    ///
+    /// # Errors
+    /// [`Self::step`]'s, or draws that are not one a row read.
+    pub(crate) fn step_drawn(
+        &mut self,
+        pool: &Gemma4PoolView,
+        runs: &[Gemma4Run<'_>],
+        staged: Option<&mut StagedReads<'_>>,
+        draws: &[RowDraw],
+    ) -> io::Result<StepAnswers> {
+        let read: usize = runs
+            .iter()
+            .map(|run| match run.logits {
+                RowsRead::Every => run.tokens.len(),
+                RowsRead::Last => 1,
+                RowsRead::None => 0,
+            })
+            .sum();
+        if !draws.is_empty() && draws.len() != read {
+            return Err(refused("a Gemma 4 step's draws are not one a row it reads"));
+        }
         self.admit(pool, runs)?;
         self.runner.stage(staged.is_some());
-        let answered = self.waves(pool, runs, staged);
+        let answered = self.waves(pool, runs, staged, draws);
         self.runner.stage(false);
         answered
     }
@@ -1049,8 +1118,11 @@ impl Gemma4Engine {
         pool: &Gemma4PoolView,
         runs: &[Gemma4Run<'_>],
         mut staged: Option<&mut StagedReads<'_>>,
-    ) -> io::Result<Vec<Option<Vec<f32>>>> {
+        draws: &[RowDraw],
+    ) -> io::Result<StepAnswers> {
         let mut answers: Vec<Option<Vec<f32>>> = vec![None; runs.len()];
+        let mut picked = Vec::new();
+        let mut drawn = 0;
         // every row of the step: (run, position, token), in run order
         let rows: Vec<(usize, usize, u32)> = runs
             .iter()
@@ -1093,7 +1165,24 @@ impl Gemma4Engine {
                 .into_iter()
                 .map(|(segment, row)| (segments[segment].0, row))
                 .collect();
-            let logits = match self.wave(pool, runs, wave, &deciding, staged.as_deref_mut()) {
+            let wave_draws: Vec<RowDraw> = if draws.is_empty() {
+                vec![RowDraw::Row; deciding.len()]
+            } else {
+                draws
+                    .get(drawn..drawn + deciding.len())
+                    .ok_or_else(|| refused("a Gemma 4 step's draws are not one a row it reads"))?
+                    .to_vec()
+            };
+            drawn += deciding.len();
+            let logits = match self.wave(
+                pool,
+                runs,
+                wave,
+                &deciding,
+                &wave_draws,
+                &mut picked,
+                staged.as_deref_mut(),
+            ) {
                 Ok(logits) => logits,
                 Err(error) => {
                     // a wave that failed part way leaves no queued dispatch for the next step's flush
@@ -1103,10 +1192,12 @@ impl Gemma4Engine {
             };
             // (a verify run's rows, wave after wave, in its positions' order)
             for ((run, _), row) in deciding.iter().zip(logits) {
-                answers[*run].get_or_insert_with(Vec::new).extend(row);
+                if let Some(row) = row {
+                    answers[*run].get_or_insert_with(Vec::new).extend(row);
+                }
             }
         }
-        Ok(answers)
+        Ok((answers, picked))
     }
 
     /// The entries (the seat's table row, the position) of `rows`, written at the `half`'th half of the row table.
@@ -1138,7 +1229,18 @@ impl Gemma4Engine {
     }
 
     fn push(&mut self, kernel: Gemma4Kernel, workgroups: u32, kernarg: &[u8]) -> io::Result<()> {
-        self.runner.push(kernel, workgroups, kernarg)
+        if std::mem::take(&mut self.next_beside) {
+            self.runner.push_beside(kernel, workgroups, kernarg)
+        } else {
+            self.runner.push(kernel, workgroups, kernarg)
+        }
+    }
+
+    /// **Runs the next dispatch beside the one before it**: the caller vouches that it reads nothing that one writes
+    /// and writes nothing it reads (two products of one tile, two norms of other buffers). The next barrier orders
+    /// every reader behind both; what each computes, and so every bit, is its own.
+    fn beside(&mut self) {
+        self.next_beside = true;
     }
 
     /// **`values` (rows of `k`) into the products' half-precision tile**: the dense engine's `PrefillHalf` over the
@@ -1302,17 +1404,20 @@ impl Gemma4Engine {
         )
     }
 
-    /// **One wave**: its rows through every layer, answering the logits of the rows `deciding` names (each its run and
-    /// its index in the wave), in that order.
-    #[allow(clippy::too_many_lines)]
+    /// **One wave**: its rows through every layer, answering the rows `deciding` names (each its run and its index in
+    /// the wave), in that order, each as `draws` says: its logits, or `None` where it was picked on the card (the pick
+    /// pushed to `picked`).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn wave(
         &mut self,
         pool: &Gemma4PoolView,
         runs: &[Gemma4Run<'_>],
         wave: &[(usize, usize, u32)],
         deciding: &[(usize, usize)],
+        draws: &[RowDraw],
+        picked: &mut Vec<Picked>,
         staged: Option<&mut StagedReads<'_>>,
-    ) -> io::Result<Vec<Vec<f32>>> {
+    ) -> io::Result<Vec<Option<Vec<f32>>>> {
         let count = wave.len();
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
@@ -1437,21 +1542,112 @@ impl Gemma4Engine {
         self.tile(normed, read, hidden)?;
         let (embedding, head) = (self.embedding, s(&self.scratch.head));
         self.product(embedding, head, read)?;
-        // the rows read, across the bus
-        let bytes = read * figures.vocabulary * 4;
-        let quads = bytes / COPY_QUAD_BYTES;
-        self.dense(&Dispatch {
-            program: Program::CopyFlat,
-            workgroups: (quads / COPY_QUADS_PER_WORKGROUP) as u32,
-            barrier: true,
-            arguments: vec![(0, s(&self.scratch.logits)), (8, head), (16, quads as u64)],
-        })?;
+        let vocabulary = figures.vocabulary;
+        // the picks on the card, beside one another behind the head: a row's word and its record
+        let picks = draws.iter().filter(|draw| **draw != RowDraw::Row).count();
+        if picks > PICK_RECORDS {
+            return Err(refused(
+                "a Gemma 4 wave picks more rows than a selection page holds",
+            ));
+        }
+        if picks > 0 {
+            self.selection.arm_records(read)?;
+        }
+        let row_bytes = (vocabulary * 4) as u64;
+        let mut first = true;
+        for (row, draw) in draws.iter().enumerate() {
+            if *draw == RowDraw::Row {
+                continue;
+            }
+            self.selection.arm(row)?;
+            let (word, source) = (
+                self.selection.va() + (row * 4) as u64,
+                head + row as u64 * row_bytes,
+            );
+            let record = self
+                .selection
+                .pick_va(row)
+                .ok_or_else(|| refused("a Gemma 4 pick past the selection page's records"))?;
+            let (kernel, arguments) = match draw {
+                RowDraw::Sampled(params) => (
+                    Gemma4Kernel::SampledPick,
+                    super::qwen::sampled_pick_arguments(word, source, vocabulary, record, params),
+                ),
+                _ => (
+                    Gemma4Kernel::ArgmaxPick,
+                    super::qwen::argmax_pick_arguments(word, source, vocabulary, record),
+                ),
+            };
+            let (_, block) = dense_entry(&Dispatch {
+                program: kernel
+                    .dense()
+                    .ok_or_else(|| refused("a pick of no dense program"))?,
+                workgroups: 1,
+                barrier: true,
+                arguments,
+            })?;
+            if first {
+                self.push(kernel, 1, &block)?;
+            } else {
+                self.runner.push_beside(kernel, 1, &block)?;
+            }
+            first = false;
+        }
+        // the rows answered whole (every row read, where any is, or where the margin instrument reads them), across
+        // the bus
+        let copied = picks < read
+            || (picks > 0 && crate::diagnostics::on(crate::diagnostics::Instrument::LogitMargin));
+        if copied {
+            let bytes = read * vocabulary * 4;
+            let quads = bytes / COPY_QUAD_BYTES;
+            self.dense(&Dispatch {
+                program: Program::CopyFlat,
+                workgroups: (quads / COPY_QUADS_PER_WORKGROUP) as u32,
+                barrier: true,
+                arguments: vec![(0, s(&self.scratch.logits)), (8, head), (16, quads as u64)],
+            })?;
+        }
         self.flush(staged)?;
-        let all = self.scratch.logits.read_f32(0, read * figures.vocabulary)?;
-        Ok(all
-            .chunks_exact(figures.vocabulary)
-            .map(<[f32]>::to_vec)
-            .collect())
+        let vocabulary_word = u32::try_from(vocabulary)
+            .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
+        let mut answered = Vec::with_capacity(read);
+        for (row, draw) in draws.iter().enumerate() {
+            let scanned = ScannedRow::new(&self.scratch.logits, row * vocabulary * 4, vocabulary);
+            match draw {
+                RowDraw::Row => {
+                    answered.push(Some(
+                        self.scratch
+                            .logits
+                            .read_f32(row * vocabulary * 4, vocabulary)?,
+                    ));
+                }
+                RowDraw::Greedy => {
+                    let token = self.selection.token(row, scanned)?;
+                    let record = self.selection.pick(row)?;
+                    if record.admit(vocabulary_word).is_err() || record.token != token {
+                        return Err(super::chunk::SelectionUnconfirmed::error(format!(
+                            "row {row}'s pick record {record:?} does not admit or does not name the selection \
+                             {token}, so the step that produced it is not usable"
+                        )));
+                    }
+                    picked.push(Picked::Greedy(record));
+                    answered.push(None);
+                }
+                RowDraw::Sampled(_) => {
+                    let token = self.selection.token(row, scanned)?;
+                    let record = self.selection.sampled(row)?;
+                    if record.admit(vocabulary_word).is_err() || record.token != token {
+                        return Err(super::chunk::SelectionUnconfirmed::error(format!(
+                            "row {row}'s sampled pick record {record:?} does not admit or does not name the \
+                             selection {token}, so the step that produced it is not usable"
+                        )));
+                    }
+                    picked.push(Picked::Sampled(record));
+                    answered.push(None);
+                }
+            }
+        }
+        Ok(answered)
     }
 
     /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table of the `half`'th
@@ -1524,14 +1720,19 @@ impl Gemma4Engine {
             self.norm_tiled(normed, state, norms.0, rows, false, None)?;
         }
         self.product(query, q, rows)?;
+        // (the key and value products read the query's tile and write their own buffers)
         if let Some((key, value, _)) = key_value {
+            self.beside();
             self.product(key, k, rows)?;
+            self.beside();
             self.product(value, v, rows)?;
         }
         // the query's head norm and its rotary in one dispatch
         self.head_norm_rotary(qn, q, Some(norms.1), rows, heads, head, angles, row_table)?;
         let pool_place = pool.place(place)?;
         if let Some((_, _, key_norm)) = key_value {
+            // (the key's and the value's norms beside the query's: each reads and writes its own buffers)
+            self.beside();
             self.head_norm_rotary(
                 kn,
                 k,
@@ -1542,6 +1743,7 @@ impl Gemma4Engine {
                 angles,
                 row_table,
             )?;
+            self.beside();
             self.norm(vn, v, None, rows * figures.kv_heads, head, false, None)?;
             let args =
                 KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
@@ -1606,6 +1808,8 @@ impl Gemma4Engine {
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
         self.product(gate, gate_out, rows)?;
+        // (the up product reads the gate's tile and writes its own buffer)
+        self.beside();
         self.product(up, up_out, rows)?;
         // (the down product's tile written by the same dispatch)
         let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)

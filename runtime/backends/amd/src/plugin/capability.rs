@@ -541,15 +541,15 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // ABI 32/33 group 33 (ADR-0063): a decode step, a deciding prompt chunk or a verify run flagged
     // greedy answers the pick of its row (`GreedyPickRepr::of_row`) in place of the row. The
     // mixed engine on one card makes it on the card (`Program::F32ArgmaxPick`) and copies no row
-    // out, and so does the in-process tensor group's first card for decode steps and verify runs
-    // (`LoadedModel::decode_picks_on_card`); every other model scans the row it answers
+    // out, and so do the in-process tensor group's first card and Gemma 4's program for decode
+    // steps and verify runs (`LoadedModel::decode_picks_on_card`); every other model scans the row it answers
     // (`resident::with_rows_for_picks`).
     // Offered together with `greedy_rows_table` in `plugin::tables::tables`.
     capabilities.greedy_rows = true;
     capabilities.greedy_verify = true;
     // ABI 45 group 42: a step or verify run of a seat that draws on the device answers
-    // `SampledPickRepr::of_row` of its row in place of the row; the mixed engine of one card and the
-    // in-process pair draw it on the card (`Program::F32SampledPick`), every other road from the
+    // `SampledPickRepr::of_row` of its row in place of the row; the mixed engine of one card, the
+    // in-process pair and Gemma 4's program (decode and verify) draw it on the card (`Program::F32SampledPick`), every other road from the
     // row on the host. Offered together with `sampled_rows_table` in `plugin::tables::tables`.
     capabilities.sampled_rows = true;
     // ABI 46: drawn drafts judged by rejection sampling (`verify_speculative`, `draft_sampled`)

@@ -1908,10 +1908,27 @@ impl LoadedModel {
                 engine.select_seat(crate::kernels::chunk::Seat::admitted(seat))?;
                 engine.decode_answer(token, first, pick)?
             }
+            ResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                let stream = crate::kernels::chunk::BatchStream {
+                    position: u32::try_from(position)
+                        .map_err(|_| io::Error::other("a position past what a stream names"))?,
+                    region: u32::try_from(seat)
+                        .map_err(|_| io::Error::other("a seat this device cannot name"))?,
+                };
+                let began = std::time::Instant::now();
+                gemma4_answers(
+                    engine,
+                    &[token],
+                    &[stream],
+                    std::slice::from_mut(pick),
+                    false,
+                )?;
+                began.elapsed()
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "only the mixed engine answers a greedy pick on the card",
+                    "only the mixed engine and Gemma 4's program answer a pick on the card",
                 ));
             }
         };
@@ -1943,8 +1960,13 @@ impl LoadedModel {
         } else {
             true
         };
-        whole
-            && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.answers_picks_in(streams))
+        // **Gemma 4's program picks on its one card** (ADR-0063, ABI 45 group 42): a wave's rows read are at most a
+        // selection page's records, so any count of streams
+        let gemma4 = !self.spanned()
+            && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
+        gemma4
+            || whole
+                && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.answers_picks_in(streams))
     }
 
     /// **The blocks this model's one staged seat reaches below its host store** (decision 8 of
@@ -5529,6 +5551,12 @@ impl LoadedModel {
                     }
                     (steps.len(), elapsed)
                 }
+                ResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                    let began = std::time::Instant::now();
+                    gemma4_answers(engine, &tokens, &batch_streams, answers, false)
+                        .map_err(|error| device_refusal(&error))?;
+                    (steps.len(), began.elapsed())
+                }
                 ResidentEngine::Dense(engine) => {
                     let mut rows = rows_only(answers)?;
                     let elapsed = engine
@@ -6912,6 +6940,21 @@ impl LoadedModel {
                         });
                     }
                 }
+                if engine.runs_gemma4() {
+                    let span = tenta_device::hot_trace::Span::start();
+                    let answered = gemma4_answers(engine, &tokens, &streams, answers, true);
+                    span.stop(tenta_device::hot_trace::Point::AmdVerifyPass);
+                    if let Err(error) = answered {
+                        apply_occupancy(&mut self.occupancy, &seats, None);
+                        return Err(verify_refusal(&error));
+                    }
+                    for (slot, first, tokens) in runs {
+                        self.pending[*slot as usize] = Some((*first, tokens.len() as u64));
+                        self.mark_written(*slot as usize, Some(*first + tokens.len() as u64));
+                    }
+                    apply_occupancy(&mut self.occupancy, &seats, Some(started.elapsed()));
+                    return Ok(total);
+                }
                 let span = tenta_device::hot_trace::Span::start();
                 let answered = engine
                     .verify_rows(&tokens, &streams)
@@ -7165,6 +7208,77 @@ pub(super) fn rows_only<'a>(
             }
         })
         .collect()
+}
+
+/// **A batched decode or a verify pass of Gemma 4's program answering `answers`** (ADR-0063, ABI 45 group 42), one
+/// a stream: a greedy or sampled pick drawn on the card, only its record crossing; a row, and a speculative pick (its
+/// one definition read on the host from its row), answered from the row copied whole.
+fn gemma4_answers(
+    engine: &mut crate::kernels::chunk::NativePrefillEngine,
+    tokens: &[u32],
+    streams: &[crate::kernels::chunk::BatchStream],
+    answers: &mut [RowAnswer<'_>],
+    verify: bool,
+) -> io::Result<()> {
+    use crate::kernels::gemma4::{Picked, RowDraw};
+    // a sampled row longer than the program draws from is drawn on the host, from its row
+    let drawn_on_card = engine.vocabulary() <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS;
+    let draws: Vec<RowDraw> = answers
+        .iter()
+        .map(|answer| match answer {
+            RowAnswer::Row(_) | RowAnswer::Speculative(..) => RowDraw::Row,
+            RowAnswer::Sampled(..) if !drawn_on_card => RowDraw::Row,
+            RowAnswer::Pick(_) => RowDraw::Greedy,
+            RowAnswer::Sampled(params, _) => RowDraw::Sampled(*params),
+        })
+        .collect();
+    let picked = if verify {
+        engine.gemma4_verify_drawn(tokens, streams, &draws)?
+    } else {
+        engine.gemma4_decode_drawn(tokens, streams, &draws)?
+    };
+    let rows = if draws.contains(&RowDraw::Row) {
+        engine.gemma4_take_rows()?
+    } else {
+        Vec::new()
+    };
+    let (mut rows, mut picked) = (rows.into_iter(), picked.into_iter());
+    let short =
+        || io::Error::other("a Gemma 4 step answered fewer rows or picks than it was asked");
+    for answer in answers.iter_mut() {
+        match answer {
+            RowAnswer::Row(into) => {
+                let row = rows.next().ok_or_else(short)?;
+                if row.len() != into.len() {
+                    return Err(io::Error::other(
+                        "a Gemma 4 row that is not one vocabulary wide",
+                    ));
+                }
+                into.copy_from_slice(&row);
+            }
+            RowAnswer::Speculative(params, proposal, pick) => {
+                let row = rows.next().ok_or_else(short)?;
+                **pick = tenta_device::plugin::repr::SpeculativePickRepr::of_row(
+                    &row,
+                    params,
+                    proposal.as_ref(),
+                );
+            }
+            RowAnswer::Pick(pick) => match picked.next().ok_or_else(short)? {
+                Picked::Greedy(record) => **pick = record,
+                Picked::Sampled(_) => return Err(io::Error::other("a greedy row answered a draw")),
+            },
+            RowAnswer::Sampled(params, pick) if !drawn_on_card => {
+                let row = rows.next().ok_or_else(short)?;
+                **pick = tenta_device::plugin::repr::SampledPickRepr::of_row(&row, params);
+            }
+            RowAnswer::Sampled(_, pick) => match picked.next().ok_or_else(short)? {
+                Picked::Sampled(record) => **pick = record,
+                Picked::Greedy(_) => return Err(io::Error::other("a sampled row answered a scan")),
+            },
+        }
+    }
+    Ok(())
 }
 
 /// **Answers picks by scanning rows on the host** (ADR-0063 §4, the road of a model that does not

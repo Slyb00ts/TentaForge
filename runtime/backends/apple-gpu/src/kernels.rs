@@ -32,7 +32,9 @@ use crate::shape::{
     PagedAppendShape, PickShape, RmsNormShape, RotaryPairing, RotaryShape, SampleShape,
     fill_elements,
 };
-use crate::shape::{ENCODER_TILE_ROWS, EncoderAttentionShape};
+use crate::shape::{
+    ENCODER_TILE_ROWS, EncoderAttentionShape, GEMMA4_ATTENTION_WIDTHS, Gemma4AttentionShape,
+};
 
 /// The source every kernel compiles from, at run time.
 pub const KERNEL_SOURCE: &str = include_str!("kernels.metal");
@@ -258,6 +260,13 @@ struct ChunkPipelines {
     verify: MetalPipeline,
 }
 
+/// Gemma 4's attention pipelines of one head width (`GEMMA4_ATTENTION_INSTANCES`).
+struct Gemma4AttentionPipelines {
+    width: u32,
+    prompt: MetalPipeline,
+    partials: MetalPipeline,
+}
+
 /// `CHUNK_POSITIONS` in the source: the positions of one attention chunk, cut from position 0.
 pub const ATTENTION_CHUNK_POSITIONS: usize = 64;
 
@@ -388,6 +397,8 @@ fn token_tile_for(
 struct MppKernels {
     chunk: Vec<ChunkPipelines>,
     chunk_combine: MetalPipeline,
+    gemma4_attention: Vec<Gemma4AttentionPipelines>,
+    gemma4_attention_combine: MetalPipeline,
     /// Whether the cooperative tensors have the layout the hand-mapped kernels (the decode tile,
     /// the chunk attention) are written for: asked of the device once at open.
     hand_layout: bool,
@@ -524,6 +535,7 @@ pub struct KernelSet {
     encoder_elementwise_f32: MetalPipeline,
     gemma4_gelu_gate_f32: MetalPipeline,
     gemma4_rotary_f32: MetalPipeline,
+    gemma4_kv_append_f16: MetalPipeline,
     encoder_mean_f32: MetalPipeline,
     affine_rows_f32: MetalPipeline,
     scale_in_place_f32: MetalPipeline,
@@ -829,6 +841,17 @@ impl KernelSet {
                 Ok(MppKernels {
                     chunk,
                     chunk_combine: pipeline("attention_chunk_combine_f32")?,
+                    gemma4_attention: GEMMA4_ATTENTION_WIDTHS
+                        .iter()
+                        .map(|&width| {
+                            Ok(Gemma4AttentionPipelines {
+                                width,
+                                prompt: pipeline(&format!("gemma4_attention_prompt_{width}"))?,
+                                partials: pipeline(&format!("gemma4_attention_partials_{width}"))?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, MetalError>>()?,
+                    gemma4_attention_combine: pipeline("gemma4_attention_combine")?,
                     hand_layout,
                     wide_steps,
                     gpu_cores: device.identity().gpu_cores,
@@ -994,6 +1017,7 @@ impl KernelSet {
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
             gemma4_gelu_gate_f32: pipeline("gemma4_gelu_gate_f32")?,
             gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
+            gemma4_kv_append_f16: pipeline("gemma4_kv_append_f16")?,
             encoder_mean_f32: pipeline("encoder_mean_f32")?,
             affine_rows_f32: pipeline("affine_rows_f32")?,
             scale_in_place_f32: pipeline("scale_in_place_f32")?,
@@ -3306,6 +3330,223 @@ impl KernelSet {
             ],
             grid,
             [fixed_threads(pipeline, threads)?, 1, 1],
+        ))
+    }
+
+    /// Gemma 4's attention pipelines of `shape`'s head width.
+    fn gemma4_attention_pipelines(
+        &self,
+        shape: Gemma4AttentionShape,
+        kernel: &'static str,
+    ) -> Result<(&Gemma4AttentionPipelines, &MppKernels), MetalError> {
+        let mpp = self.mpp_or_refuse(kernel)?;
+        mpp.gemma4_attention
+            .iter()
+            .find(|entry| entry.width == shape.width())
+            .map(|entry| (entry, mpp))
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel,
+                reason: format!("no instance reads heads of {}", shape.width()),
+            })
+    }
+
+    /// The words of `ChunkParams` for `shape` (scale one, every chunk).
+    fn gemma4_chunk_words(shape: Gemma4AttentionShape) -> Vec<u8> {
+        words(&[
+            shape.query_heads(),
+            shape.kv_heads(),
+            shape.width(),
+            shape.history(),
+            1.0_f32.to_bits(),
+            shape.tokens(),
+            shape.paging().block_positions(),
+            shape.chunks() as u32,
+            0,
+            u32::MAX,
+        ])
+    }
+
+    /// What every Gemma 4 attention dispatch reads: the table's entries for the seat's positions, the queries and the
+    /// pool's two planes whole.
+    fn admit_gemma4_reads(
+        shape: Gemma4AttentionShape,
+        query: usize,
+        table: &[u8],
+        (keys, values): (usize, usize),
+    ) -> Result<(), MetalError> {
+        let paging = shape.paging();
+        paging.admit_table(table, shape.positions())?;
+        at_least("query", query, shape.query_bytes())?;
+        at_least("keys", keys, paging.key_cache_bytes())?;
+        at_least("values", values, paging.value_cache_bytes())
+    }
+
+    /// **Gemma 4's prompt attention** (ADR-0016 amendment of 2026-12-02, slice 7): the rows of one seat at positions
+    /// `history ..`, a SIMD group walking sixteen rows of one head over the chunks from the one that holds its first
+    /// row's lowest visible position, reading the layer's place in the pool's rows. A row has the bits
+    /// [`Self::gemma4_attention_partials`] and [`Self::gemma4_attention_combine`] give it.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] without the matrix-unit kernels, for a table entry past the pool, and for a buffer
+    /// shorter than the shape.
+    pub fn gemma4_attention_prompt<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_prompt")?;
+        Self::admit_gemma4_reads(
+            shape,
+            query.byte_len(),
+            table.host_bytes(),
+            (keys.byte_len(), values.byte_len()),
+        )?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        Ok(MetalDispatch::checked(
+            &entry.prompt,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.query_heads(),
+                    shape.kv_heads(),
+                    shape.width(),
+                    shape.history(),
+                    1.0_f32.to_bits(),
+                    shape.tokens(),
+                    shape.paging().block_positions(),
+                ])),
+                MetalBinding::Inline(words(&shape.reading_words())),
+            ],
+            [
+                shape.query_heads() as usize,
+                (shape.tokens() as usize).div_ceil(64),
+                1,
+            ],
+            [fixed_threads(&entry.prompt, 4 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// **First half of Gemma 4's decode attention**: row `r` of `shape` at position `history + r`, one chunk of 64
+    /// positions a threadgroup (the KV heads of the chunk, one a SIMD group), so a row's window spreads over a
+    /// threadgroup a chunk. A chunk wholly below a row's window writes no record. Run
+    /// [`Self::gemma4_attention_combine`] after it.
+    ///
+    /// # Errors
+    /// As [`Self::gemma4_attention_prompt`], and for partials shorter than [`Gemma4AttentionShape::partials_bytes`].
+    pub fn gemma4_attention_partials<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        partials: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_partials")?;
+        Self::admit_gemma4_reads(
+            shape,
+            query.byte_len(),
+            table.host_bytes(),
+            (keys.byte_len(), values.byte_len()),
+        )?;
+        at_least("partials", partials.byte_len(), shape.partials_bytes())?;
+        Ok(MetalDispatch::checked(
+            &entry.partials,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                partials.bind(),
+                table.bind(),
+                MetalBinding::Inline(Self::gemma4_chunk_words(shape)),
+                MetalBinding::Inline(words(&shape.reading_words())),
+            ],
+            [
+                shape.chunks(),
+                (shape.kv_heads() as usize).div_ceil(ATTENTION_CHUNK_GROUP),
+                shape.tokens() as usize,
+            ],
+            [
+                fixed_threads(&entry.partials, SIMD_WIDTH * ATTENTION_CHUNK_GROUP)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **Second half of Gemma 4's decode attention**: each (row, head)'s chunk records merged in order from the row's
+    /// first chunk, a threadgroup of one SIMD group for 32 columns of a (row, head).
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] without the matrix-unit kernels, and for a buffer shorter than the shape.
+    pub fn gemma4_attention_combine<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        partials: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("gemma4_attention_combine")?;
+        at_least("partials", partials.byte_len(), shape.partials_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        Ok(MetalDispatch::checked(
+            &mpp.gemma4_attention_combine,
+            vec![
+                partials.bind(),
+                output.bind(),
+                MetalBinding::Inline(Self::gemma4_chunk_words(shape)),
+                MetalBinding::Inline(words(&shape.reading_words())),
+            ],
+            [
+                shape.query_heads() as usize * (shape.width() as usize).div_ceil(SIMD_WIDTH),
+                shape.tokens() as usize,
+                1,
+            ],
+            [SIMD_WIDTH, 1, 1],
+        ))
+    }
+
+    /// **Gemma 4's key/value write**: `tokens` rows of `kv_heads × width` floats (`shape`'s) from `source`, rounded to
+    /// half, at the seat's positions `history ..` and the layer's offset within the pool's rows; nothing else of the
+    /// plane is written. One plane a dispatch.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] for a table entry past the pool and a buffer shorter than the shape.
+    pub fn gemma4_kv_append<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        source: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        plane: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let paging = shape.paging();
+        paging.admit_table(table.host_bytes(), shape.positions())?;
+        let width = shape.kv_heads() * shape.width();
+        let count = shape.tokens() * width;
+        at_least("source", source.byte_len(), count as usize * 4)?;
+        at_least("plane", plane.byte_len(), paging.key_cache_bytes())?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.gemma4_kv_append_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.gemma4_kv_append_f16,
+            vec![
+                source.bind(),
+                table.bind(),
+                plane.bind(),
+                MetalBinding::Inline(words(&[
+                    count,
+                    width,
+                    paging.row_elements(),
+                    shape.offset(),
+                    shape.history(),
+                    paging.block_positions(),
+                ])),
+            ],
+            [(count as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
         ))
     }
 

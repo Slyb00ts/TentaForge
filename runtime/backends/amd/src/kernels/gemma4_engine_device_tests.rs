@@ -4,7 +4,9 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_engine_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights};
+use super::gemma4::{
+    Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights, Picked, RowDraw, StepAnswers,
+};
 use crate::memory::{CacheArena, MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use tenta_backend_cpu::gemma4_oracle;
@@ -301,6 +303,11 @@ impl Rig {
     /// The asks' blocks mapped (the caller's room for the pass), then one step of the program; the seats hold the
     /// positions written after it.
     fn step(&mut self, asks: &[Ask<'_>]) -> std::io::Result<Vec<Option<Vec<f32>>>> {
+        self.step_drawn(asks, &[]).map(|(rows, _)| rows)
+    }
+
+    /// [`Self::step`] with each row read answered as `draws` says.
+    fn step_drawn(&mut self, asks: &[Ask<'_>], draws: &[RowDraw]) -> std::io::Result<StepAnswers> {
         let entries = self.pool.entries;
         for ask in asks {
             let end = ask.first + ask.tokens.len();
@@ -337,7 +344,9 @@ impl Rig {
                 }
             })
             .collect();
-        let answers = self.engine.step(&self.pool.view(), &runs, None)?;
+        let answers = self
+            .engine
+            .step_drawn(&self.pool.view(), &runs, None, draws)?;
         for ask in asks {
             if let Some(Some((_, held))) = self.pool.seats.get_mut(ask.seat) {
                 *held = ask.first + ask.tokens.len();
@@ -1329,4 +1338,85 @@ fn gemma4_phases_priced_by_the_device_stamps() {
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
 fn gemma4_phases_wall_time_without_stamps() {
     profile_the_phases(false);
+}
+
+/// **A pick made on the card is the one definition of the row it picks from** (ADR-0063, ABI 45 group 42): three
+/// seats' decode rows answered whole, then the same step stepped again with the first row picked greedily, the second
+/// drawn under its parameters and the third answered whole; the greedy record is `GreedyPickRepr::of_row` of the first
+/// row, the drawn one `SampledPickRepr::of_row` of the second under the same parameters, and the third row the same
+/// bits.
+///
+/// **Mutation caught.** A pick pointed at another row of the head (the record of the wrong seat), a sampled pick handed
+/// the greedy program, or a record read before the pass that writes it (an armed record refused).
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
+    use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+    let image = Image::read();
+    let context = card();
+    let mut rig = image.engine(
+        &context,
+        PoolSize {
+            blocks: 24,
+            seats: 3,
+            positions: 2048,
+        },
+    );
+    let prompts = [tokens(40, 51), tokens(73, 53), tokens(17, 57)];
+    let decode = [tokens(1, 61), tokens(1, 67), tokens(1, 71)];
+    let seats: Vec<usize> = (0..3).map(|_| rig.open_seat().expect("a seat")).collect();
+    for (seat, prompt) in seats.iter().zip(&prompts) {
+        rig.step(&[Ask {
+            seat: *seat,
+            tokens: prompt,
+            first: 0,
+            logits: false,
+        }])
+        .expect("a prompt");
+    }
+    let asks: Vec<Ask<'_>> = seats
+        .iter()
+        .zip(prompts.iter().zip(&decode))
+        .map(|(seat, (prompt, token))| Ask {
+            seat: *seat,
+            tokens: token,
+            first: prompt.len(),
+            logits: true,
+        })
+        .collect();
+    let rows: Vec<Vec<f32>> = rig
+        .step(&asks)
+        .expect("the rows")
+        .into_iter()
+        .map(|row| row.expect("a row"))
+        .collect();
+    let params = SamplingParamsRepr {
+        temperature: 0.8,
+        top_p: 0.95,
+        top_k: 64,
+        reserved: 0,
+        seed: 0x5eed,
+        position: 41,
+    };
+    let (answered, picked) = rig
+        .step_drawn(
+            &asks,
+            &[RowDraw::Greedy, RowDraw::Sampled(params), RowDraw::Row],
+        )
+        .expect("the picks");
+    let want_greedy = GreedyPickRepr::of_row(&rows[0]);
+    let want_sampled = SampledPickRepr::of_row(&rows[1], &params);
+    println!(
+        "gemma4_pick greedy={:?} sampled={:?} picked={picked:?}",
+        want_greedy, want_sampled
+    );
+    assert_eq!(
+        picked,
+        vec![Picked::Greedy(want_greedy), Picked::Sampled(want_sampled)]
+    );
+    assert!(answered[0].is_none() && answered[1].is_none());
+    assert_eq!(
+        bits(answered[2].as_ref().expect("the third row")),
+        bits(&rows[2])
+    );
 }
