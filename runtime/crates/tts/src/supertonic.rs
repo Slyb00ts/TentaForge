@@ -10,9 +10,10 @@
 //! `total_step` calls of the estimator, and the cut of the vocoder's audio to the duration. The graphs are reached through [`GraphRunner`], so a test runs the
 //! whole host without a card.
 //!
-//! **Buckets.** The graphs are specialised at load (ADR-0045 amendment of 2026-11-01): the text graphs at [`TEXT_BUCKET`] ids (a text of up to that many ids is
-//! padded and masked; a longer one is the caller's to split at sentence boundaries), the estimator and the vocoder at one of [`LATENT_BUCKETS`] latent frames
-//! (the smallest that holds the duration). The prior beyond the real frames and the mask beyond them are zero.
+//! **Buckets.** The graphs are specialised at load (ADR-0045 amendment of 2026-11-01): the text graphs and the estimator at one of [`TEXT_BUCKETS`] ids (the
+//! smallest that holds the text, padded and masked; a longer text is the caller's to split at sentence boundaries), the estimator and the vocoder at one of
+//! [`LATENT_BUCKETS`] latent frames (the smallest that holds the duration, at least the text bucket's floor). The prior beyond the real frames and the masks
+//! beyond the real ids and frames are zero; on the GB10 a text answered the same bits in either text bucket (the note of 2026-12-03).
 //!
 //! **The prior.** Element `c * frames + l` of the prior is [`crate::noise::normal`] `(seed, draw, c * frames + l)`: a function of the seed, the draw (the
 //! first is stream 0; a paced chunk that ends loud is spoken again over stream 1) and of the real frame count alone, not of the bucket, so the same
@@ -30,10 +31,20 @@ pub const SAMPLE_RATE: u32 = 44_100;
 pub const SAMPLES_PER_FRAME: usize = 3_072;
 /// The channels of the latent: `latent_dim` 24 times `chunk_compress_factor` 6.
 pub const LATENT_CHANNELS: usize = 144;
-/// The ids the text graphs are specialised at.
-pub const TEXT_BUCKET: usize = 128;
-/// The latent lengths the estimator and the vocoder are specialised at, ascending.
-pub const LATENT_BUCKETS: [usize; 3] = [96, 160, 256];
+/// **The ids the text graphs and the estimator are specialised at**, ascending, each with the smallest latent bucket the estimator is loaded at beside
+/// it. The long bucket's estimator is loaded from 128 frames, which a text of more than 128 ids nearly fills at its usual pace (the Polish cell's 205
+/// ids speak 13.6 s at speed 1.2): a faster chunk pads to it, and eight graphs fewer are loaded. The longest chunk is the last bucket's: one sentence
+/// of the Polish standing cell is one chunk, as in the release's own chunking, where 128 ids cut it in two
+/// (`evidence/TF-P02-104/gb10-supertonic-buckets-20261203.md`). A chunk of several sentences near 256 ids can pass the largest latent bucket at the
+/// default speed; it is cut again by [`split_in_half`], at a sentence mark first.
+pub const TEXT_BUCKETS: [(usize, usize); 2] = [(128, 64), (256, 128)];
+/// The ids of the longest chunk: the last of [`TEXT_BUCKETS`].
+pub const MAX_CHUNK_IDS: usize = match TEXT_BUCKETS.last() {
+    Some((ids, _)) => *ids,
+    None => 0,
+};
+/// The latent lengths the estimator and the vocoder are specialised at, ascending: every 32 frames (2.2 s), so a chunk pads by at most 31.
+pub const LATENT_BUCKETS: [usize; 7] = [64, 96, 128, 160, 192, 224, 256];
 /// Elements of the text-to-latent style (`[1, 50, 256]`).
 pub const STYLE_TTL_LEN: usize = 50 * 256;
 /// Elements of the duration style (`[1, 8, 16]`).
@@ -304,7 +315,7 @@ pub fn normalise(text: &str, language: Language) -> String {
     format!("<{code}>{out}</{code}>")
 }
 
-/// The text graphs' inputs: ids padded with zeros to [`TEXT_BUCKET`], the mask (1 for a real id) and the real length.
+/// The text graphs' inputs: ids padded with zeros to the smallest of [`TEXT_BUCKETS`] that holds them, the mask (1 for a real id) and the real length.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextInputs {
     pub ids: Vec<i64>,
@@ -312,10 +323,75 @@ pub struct TextInputs {
     pub length: usize,
 }
 
+impl TextInputs {
+    /// The text bucket the ids are padded to.
+    #[must_use]
+    pub fn bucket(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+/// The smallest of [`TEXT_BUCKETS`] that holds `ids`, `None` past the largest.
+#[must_use]
+pub fn text_bucket_for(ids: usize) -> Option<usize> {
+    TEXT_BUCKETS
+        .iter()
+        .map(|(text, _)| *text)
+        .find(|b| *b >= ids)
+}
+
+/// The smallest latent bucket the estimator is loaded at beside the text bucket `text` (0 for a length that is no text bucket).
+#[must_use]
+pub fn latent_floor(text: usize) -> usize {
+    TEXT_BUCKETS
+        .iter()
+        .find(|(ids, _)| *ids == text)
+        .map_or(0, |(_, floor)| *floor)
+}
+
+/// The lengths one graph call is specialised at: the text's ids (0 for the vocoder) and the latent frames (0 for the text graphs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallShape {
+    pub text: usize,
+    pub latent: usize,
+}
+
+impl CallShape {
+    /// Every shape `graph` is loaded at: the text graphs at each text bucket, the estimator at each text bucket and each latent bucket from its floor, the
+    /// vocoder at each latent bucket.
+    #[must_use]
+    pub fn loads(graph: Graph) -> Vec<Self> {
+        let texts = TEXT_BUCKETS.iter().map(|(text, _)| *text);
+        match graph {
+            Graph::DurationPredictor | Graph::TextEncoder => {
+                texts.map(|text| Self { text, latent: 0 }).collect()
+            }
+            Graph::VectorEstimator => texts
+                .flat_map(|text| {
+                    LATENT_BUCKETS
+                        .iter()
+                        .filter(move |latent| **latent >= latent_floor(text))
+                        .map(move |latent| Self {
+                            text,
+                            latent: *latent,
+                        })
+                })
+                .collect(),
+            Graph::Vocoder => LATENT_BUCKETS
+                .iter()
+                .map(|latent| Self {
+                    text: 0,
+                    latent: *latent,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The ids and mask of a text.
 ///
 /// # Errors
-/// No character the voice knows, or more than [`TEXT_BUCKET`] ids (the caller splits at sentence boundaries).
+/// No character the voice knows, or more than [`MAX_CHUNK_IDS`] ids (the caller splits at sentence boundaries).
 pub fn prepare(
     indexer: &UnicodeIndexer,
     text: &str,
@@ -329,13 +405,13 @@ pub fn prepare(
         return refuse("the text has no character the voice knows");
     }
     let length = ids.len();
-    if length > TEXT_BUCKET {
+    let Some(bucket) = text_bucket_for(length) else {
         return refuse(format!(
-            "the text is {length} ids and a chunk holds {TEXT_BUCKET}: split it at sentence boundaries"
+            "the text is {length} ids and a chunk holds {MAX_CHUNK_IDS}: split it at sentence boundaries"
         ));
-    }
-    ids.resize(TEXT_BUCKET, 0);
-    let mask = (0..TEXT_BUCKET)
+    };
+    ids.resize(bucket, 0);
+    let mask = (0..bucket)
         .map(|k| if k < length { 1.0 } else { 0.0 })
         .collect();
     Ok(TextInputs { ids, mask, length })
@@ -359,7 +435,7 @@ pub fn bucket_for(frames: usize) -> Option<usize> {
 pub enum Graph {
     /// `text_ids`, `style_dp`, `text_mask` to the duration in seconds (`[1]`).
     DurationPredictor,
-    /// `text_ids`, `style_ttl`, `text_mask` to `text_emb` (`[1, 256, 128]`).
+    /// `text_ids`, `style_ttl`, `text_mask` to `text_emb` (`[1, 256, ids]`, at the text bucket).
     TextEncoder,
     /// `noisy_latent`, `text_emb`, `style_ttl`, `latent_mask`, `text_mask`, `current_step`, `total_step` to `denoised_latent` (`[1, 144, bucket]`).
     VectorEstimator,
@@ -390,8 +466,8 @@ impl Tensor {
     }
 }
 
-/// What runs the graphs. `bucket` is the latent length the estimator and the vocoder were specialised at (0 for the text graphs). The first output of the graph
-/// is returned, flat and row-major.
+/// What runs the graphs. `shape` is the text and latent lengths the graph was specialised at ([`CallShape`]). The first output of the graph is returned, flat and
+/// row-major.
 pub trait GraphRunner {
     /// Runs `graph` on `inputs` (in port order).
     ///
@@ -400,7 +476,7 @@ pub trait GraphRunner {
     fn run(
         &mut self,
         graph: Graph,
-        bucket: usize,
+        shape: CallShape,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal>;
 }
@@ -530,6 +606,10 @@ struct Encoded {
     text_emb: Tensor,
     style_ttl: Tensor,
     text_mask: Tensor,
+    /// The text bucket the ids were padded to.
+    text_bucket: usize,
+    /// The smallest latent bucket to run at: the options' and the text bucket's floor.
+    min_bucket: usize,
 }
 
 /// **The flow and the vocoder over one draw of the noise**: `seconds` of audio, cut to that time.
@@ -540,7 +620,7 @@ fn speak<R: GraphRunner>(
     seconds: f32,
     draw: u32,
 ) -> Result<Synthesis, TtsRefusal> {
-    let (frames, bucket) = frames_and_bucket(seconds, options.min_bucket)?;
+    let (frames, bucket) = frames_and_bucket(seconds, encoded.min_bucket)?;
     let mask = Tensor::floats(&[1, 1, bucket as u64], latent_mask(frames, bucket));
     let mut latent = prior(options.seed, draw, frames, bucket);
     let latent_len = LATENT_CHANNELS * bucket;
@@ -548,7 +628,10 @@ fn speak<R: GraphRunner>(
         let noisy = Tensor::floats(&[1, LATENT_CHANNELS as u64, bucket as u64], latent);
         latent = runner.run(
             Graph::VectorEstimator,
-            bucket,
+            CallShape {
+                text: encoded.text_bucket,
+                latent: bucket,
+            },
             &[
                 noisy,
                 encoded.text_emb.clone(),
@@ -563,7 +646,10 @@ fn speak<R: GraphRunner>(
     }
     let wav = runner.run(
         Graph::Vocoder,
-        bucket,
+        CallShape {
+            text: 0,
+            latent: bucket,
+        },
         &[Tensor::floats(
             &[1, LATENT_CHANNELS as u64, bucket as u64],
             latent,
@@ -602,18 +688,25 @@ pub fn synthesize<R: GraphRunner>(
         return refuse("a synthesis needs at least one step and a positive speed");
     }
     let inputs = prepare(indexer, text, options.language)?;
+    let text_bucket = inputs.bucket();
+    let text_shape = CallShape {
+        text: text_bucket,
+        latent: 0,
+    };
+    // the estimator is loaded beside the text bucket from its floor up
+    let min_bucket = options.min_bucket.max(latent_floor(text_bucket));
     let ids = Tensor {
-        dims: vec![1, TEXT_BUCKET as u64],
+        dims: vec![1, text_bucket as u64],
         data: TensorData::I64(inputs.ids.clone()),
     };
-    let text_mask = Tensor::floats(&[1, 1, TEXT_BUCKET as u64], inputs.mask.clone());
+    let text_mask = Tensor::floats(&[1, 1, text_bucket as u64], inputs.mask.clone());
     let style_dp = Tensor::floats(&[1, 8, 16], style.dp.clone());
     let style_ttl = Tensor::floats(&[1, 50, 256], style.ttl.clone());
 
     // 1. the duration: at the model's pace, and at the style's own with the spare time
     let duration = runner.run(
         Graph::DurationPredictor,
-        0,
+        text_shape,
         &[ids.clone(), style_dp, text_mask.clone()],
     )?;
     finite(&duration, "the duration", 1)?;
@@ -625,20 +718,22 @@ pub fn synthesize<R: GraphRunner>(
         unhurried
     };
     // a paced chunk has to fit at the model's pace too, where its last way is spoken: a text is split by its length, never by its noise
-    frames_and_bucket(unhurried, options.min_bucket)?;
-    frames_and_bucket(first, options.min_bucket)?;
+    frames_and_bucket(unhurried, min_bucket)?;
+    frames_and_bucket(first, min_bucket)?;
 
     // 2. the text encoding
     let embedding = runner.run(
         Graph::TextEncoder,
-        0,
+        text_shape,
         &[ids, style_ttl.clone(), text_mask.clone()],
     )?;
-    finite(&embedding, "the text embedding", 256 * TEXT_BUCKET)?;
+    finite(&embedding, "the text embedding", 256 * text_bucket)?;
     let encoded = Encoded {
-        text_emb: Tensor::floats(&[1, 256, TEXT_BUCKET as u64], embedding),
+        text_emb: Tensor::floats(&[1, 256, text_bucket as u64], embedding),
         style_ttl,
         text_mask,
+        text_bucket,
+        min_bucket,
     };
 
     // 3. the flow and the audio
@@ -773,7 +868,9 @@ pub fn split_chunks(
     Ok(chunks)
 }
 
-/// A text cut in two at the space nearest its middle (after a comma or colon when one is near), for a chunk whose duration overflows the largest bucket.
+/// A text cut in two at the space nearest its middle, for a chunk whose duration overflows the largest bucket. A space after a sentence mark (`.`, `!`,
+/// `?`) is preferred over one after a comma, colon or semicolon, and that over a bare space: a chunk of several sentences (up to [`MAX_CHUNK_IDS`] ids,
+/// more than the largest latent bucket holds at the default speed) is cut where the chunker would have cut it.
 #[must_use]
 pub fn split_in_half(text: &str) -> Option<(String, String)> {
     let middle = text.len() / 2;
@@ -781,10 +878,15 @@ pub fn split_in_half(text: &str) -> Option<(String, String)> {
         .char_indices()
         .filter(|(_, c)| *c == ' ')
         .min_by_key(|(at, _)| {
-            let after_mark = text
-                .get(..*at)
-                .is_some_and(|head| head.ends_with([',', ':', ';']));
-            at.abs_diff(middle) / if after_mark { 3 } else { 1 }
+            let head = text.get(..*at).unwrap_or("");
+            let weight = if head.ends_with(['.', '!', '?']) {
+                6
+            } else if head.ends_with([',', ':', ';']) {
+                3
+            } else {
+                1
+            };
+            at.abs_diff(middle) / weight
         })?
         .0;
     let (head, tail) = (text.get(..best)?.trim(), text.get(best..)?.trim());
@@ -871,7 +973,7 @@ mod tests {
     /// A runner that answers shapes and records the calls.
     struct Fake {
         seconds: f32,
-        calls: Vec<(Graph, usize, Vec<Vec<u64>>)>,
+        calls: Vec<(Graph, CallShape, Vec<Vec<u64>>)>,
         steps_seen: Vec<(f32, f32)>,
         /// The vocoder calls still to answer audio that sounds to its very end.
         loud: usize,
@@ -881,17 +983,18 @@ mod tests {
         fn run(
             &mut self,
             graph: Graph,
-            bucket: usize,
+            shape: CallShape,
             inputs: &[Tensor],
         ) -> Result<Vec<f32>, TtsRefusal> {
             self.calls.push((
                 graph,
-                bucket,
+                shape,
                 inputs.iter().map(|t| t.dims.clone()).collect(),
             ));
+            let bucket = shape.latent;
             Ok(match graph {
                 Graph::DurationPredictor => vec![self.seconds],
-                Graph::TextEncoder => vec![0.25; 256 * TEXT_BUCKET],
+                Graph::TextEncoder => vec![0.25; 256 * shape.text],
                 Graph::VectorEstimator => {
                     let float = |t: &Tensor| match &t.data {
                         TensorData::F32(v) => v.clone(),
@@ -945,7 +1048,8 @@ mod tests {
         // "<en>Hello there.</en>": the capital H and the tag's brackets are unknown to this indexer and are dropped, a full stop is added, the double
         // space is one
         assert_eq!(inputs.length, "enello there.en".len());
-        assert_eq!(inputs.ids.len(), TEXT_BUCKET);
+        assert_eq!(inputs.ids.len(), 128);
+        assert_eq!(inputs.bucket(), 128);
         assert_eq!(&inputs.ids[..6], &[5, 14, 5, 12, 12, 15]);
         assert_eq!(
             inputs.mask.iter().filter(|m| **m == 1.0).count(),
@@ -958,8 +1062,17 @@ mod tests {
             Ok(5),
             "the full stop and the tag's letters are known"
         );
-        assert!(prepare(&indexer(), &"a".repeat(TEXT_BUCKET - 4), english).is_err());
-        assert!(prepare(&indexer(), &"a".repeat(TEXT_BUCKET - 5), english).is_ok());
+        // the tag's two letters on each side and the added full stop: 5 ids past the text's own
+        let padded =
+            |len: usize| prepare(&indexer(), &"a".repeat(len), english).map(|t| t.ids.len());
+        assert_eq!(padded(128 - 5), Ok(128));
+        assert_eq!(
+            padded(128 - 4),
+            Ok(256),
+            "a text past the first bucket pads to the second"
+        );
+        assert_eq!(padded(MAX_CHUNK_IDS - 5), Ok(256));
+        assert!(padded(MAX_CHUNK_IDS - 4).is_err());
     }
 
     /// **A text is prepared as the release prepares it.** The expected strings are the release's own preparation of these texts (its reference
@@ -1012,10 +1125,134 @@ mod tests {
         assert_eq!(latent_frames(0.0696), 1);
         assert_eq!(latent_frames(0.0697), 2);
         assert_eq!(latent_frames(5.071 / 1.05), 70);
+        assert_eq!(bucket_for(1), Some(64));
         assert_eq!(bucket_for(70), Some(96));
         assert_eq!(bucket_for(96), Some(96));
-        assert_eq!(bucket_for(97), Some(160));
+        assert_eq!(bucket_for(97), Some(128));
+        assert_eq!(bucket_for(200), Some(224));
+        assert_eq!(bucket_for(256), Some(256));
         assert_eq!(bucket_for(257), None);
+        assert_eq!(text_bucket_for(1), Some(128));
+        assert_eq!(text_bucket_for(129), Some(256));
+        assert_eq!(text_bucket_for(257), None);
+        assert_eq!(
+            (latent_floor(128), latent_floor(256), latent_floor(7)),
+            (64, 128, 0)
+        );
+    }
+
+    /// **Every shape a call can ask is loaded**: the text graphs at both text buckets, the estimator at each text bucket from its latent floor, the
+    /// vocoder at each latent bucket.
+    #[test]
+    fn the_loads_are_every_shape_a_call_asks() {
+        let shapes = |graph| CallShape::loads(graph);
+        let texts = [128, 256]
+            .map(|text| CallShape { text, latent: 0 })
+            .to_vec();
+        assert_eq!(shapes(Graph::DurationPredictor), texts);
+        assert_eq!(shapes(Graph::TextEncoder), texts);
+        let estimator = shapes(Graph::VectorEstimator);
+        assert_eq!(estimator.len(), 7 + 5);
+        assert!(estimator.contains(&CallShape {
+            text: 128,
+            latent: 64
+        }));
+        assert!(!estimator.contains(&CallShape {
+            text: 256,
+            latent: 96
+        }));
+        assert!(estimator.contains(&CallShape {
+            text: 256,
+            latent: 128
+        }));
+        assert_eq!(shapes(Graph::Vocoder).len(), LATENT_BUCKETS.len());
+        assert!(shapes(Graph::Vocoder).iter().all(|shape| shape.text == 0));
+    }
+
+    /// **Every call a synthesis asks is a loaded shape**: texts of 1, 128, 129 and 256 ids, durations from 1 to 17 s, at the model's pace and at a
+    /// faster one (two draws and the last way), each call's shape is one of its graph's [`CallShape::loads`].
+    ///
+    /// **Mutations (run):** the text bucket's floor not applied; the long bucket's estimator loaded from a higher floor.
+    #[test]
+    fn every_call_asks_a_loaded_shape() {
+        let english = Language::ENGLISH;
+        for ids in [1_usize, 128, 129, 256] {
+            // the tag's letters on each side and the added full stop are five ids
+            let text = "a".repeat(ids.saturating_sub(5).max(1));
+            assert_eq!(
+                prepare(&indexer(), &text, english).map(|t| t.length),
+                Ok(ids.max(6))
+            );
+            for seconds in [1.0_f32, 5.0, 9.0, 13.0, 17.0] {
+                for (pace, loud) in [(1.0_f32, 0_usize), (1.5, 0), (1.5, PACED_DRAWS as usize)] {
+                    let mut runner = fake(seconds);
+                    runner.loud = loud;
+                    let options = SynthesisOptions {
+                        language: english,
+                        ..SynthesisOptions::default()
+                    };
+                    // a duration past the largest bucket is refused by name; every call made before it is checked too
+                    drop(synthesize(
+                        &mut runner,
+                        &indexer(),
+                        &VoiceStyle { pace, ..style() },
+                        &text,
+                        &options,
+                    ));
+                    for (graph, shape, _) in &runner.calls {
+                        assert!(
+                            CallShape::loads(*graph).contains(shape),
+                            "{ids} ids, {seconds} s, pace {pace}: {graph:?} at {shape:?} is not loaded"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **A text past the first text bucket** is read at the second, and its flow runs at that bucket's latent floor or above.
+    ///
+    /// **Mutations (run):** the ids padded to the first bucket; the floor not applied (the estimator asked at 96 beside 256 ids).
+    #[test]
+    fn a_long_text_runs_at_the_long_bucket_from_its_floor() {
+        let mut runner = fake(5.0);
+        let long = "a ".repeat(70);
+        let out = synthesize(
+            &mut runner,
+            &indexer(),
+            &style(),
+            &long,
+            &SynthesisOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // 5.0 s / 1.05: 69 frames, padded to the long bucket's floor
+        assert_eq!((out.frames, out.bucket), (69, 128));
+        let text = CallShape {
+            text: 256,
+            latent: 0,
+        };
+        assert_eq!(runner.calls[0].1, text);
+        assert_eq!(runner.calls[0].2[0], vec![1, 256]);
+        assert_eq!(runner.calls[1].1, text);
+        assert_eq!(
+            runner.calls[2].1,
+            CallShape {
+                text: 256,
+                latent: 128
+            }
+        );
+        assert_eq!(
+            runner.calls[2].2[1],
+            vec![1, 256, 256],
+            "the text embedding at 256 ids"
+        );
+        assert_eq!(
+            runner.calls.last().map(|call| call.1),
+            Some(CallShape {
+                text: 0,
+                latent: 128
+            })
+        );
     }
 
     #[test]
@@ -1201,7 +1438,13 @@ mod tests {
             runner.calls[0].2,
             vec![vec![1, 128], vec![1, 8, 16], vec![1, 1, 128]]
         );
-        assert_eq!(runner.calls[2].1, 96);
+        assert_eq!(
+            runner.calls[2].1,
+            CallShape {
+                text: 128,
+                latent: 96
+            }
+        );
         assert_eq!(runner.calls[2].2[0], vec![1, 144, 96]);
         assert_eq!(runner.calls[2].2[3], vec![1, 1, 96]);
         // the prior reached the vocoder through the identity estimator: sample k is element (0, k)
@@ -1390,6 +1633,11 @@ mod chunk_tests {
         assert_eq!(a, "aaa bbb,");
         assert_eq!(b, "ccc ddd eee");
         assert!(split_in_half("word").is_none());
+        // a sentence mark is preferred over a nearer comma: the cut where the chunker cuts
+        let (a, b) = split_in_half("First sentence here. Then a second, longer one follows it.")
+            .unwrap_or_default();
+        assert_eq!(a, "First sentence here.");
+        assert_eq!(b, "Then a second, longer one follows it.");
         assert!(is_chunk_too_long(&TtsRefusal(format!(
             "9 s is 300 {CHUNK_TOO_LONG} is 256"
         ))));

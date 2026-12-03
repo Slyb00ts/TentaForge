@@ -7,12 +7,14 @@
 //! **A Supertonic voice is a bundle of four ONNX graphs and a host pipeline** (TF-P02-082). The bundle is a directory in the public release's layout
 //! (`onnx/{duration_predictor,text_encoder,vector_estimator,vocoder}.onnx`, `onnx/unicode_indexer.json`, and the styles in `voice_styles/*.json`).
 //! There is **no new ABI group**: the graphs run through `TensorGraph` (group 21), each as a `ServedGraph`
-//! specialised at its bucket, and every graph call is one request through the one entry (`GraphFront::serve`), funded from the graph account, exactly as
+//! specialised at its shape, and every graph call is one request through the one entry (`GraphFront::serve`), funded from the graph account, exactly as
 //! `/v1/tensors` is. The pipeline between them is [`tenta_tts::supertonic`], the same on every backend.
 //!
-//! Loads (`design note of 2026-11-02`): the duration predictor and the text encoder at 128 ids, the estimator and the vocoder at each latent bucket
-//! (96, 160, 256), eight in all. The weights of a graph are the same bytes in every bucket, so a later bucket is loaded **beside** the first
-//! (`share_graph_weights`, ABI 39): one span for the three where the backend carries the word, three where it does not.
+//! Loads (`design note of 2026-11-02`, the buckets of 2026-12-03): every [`CallShape::loads`] of each graph, from the shared table of
+//! [`tenta_tts::supertonic::TEXT_BUCKETS`] and [`tenta_tts::supertonic::LATENT_BUCKETS`]: the duration predictor and the text encoder at each text bucket,
+//! the estimator at each text bucket and each latent bucket from that text bucket's floor, the vocoder at each latent bucket. The weights of a graph are the
+//! same bytes in every shape, so a later shape is loaded **beside** the first (`share_graph_weights`, ABI 39): one span a graph where the backend carries
+//! the word, one a shape where it does not.
 //!
 //! **The voice built into the engine is the default one** (owner, 2026-11-28): [`tenta_tts::supertonic::BUILT_IN_STYLES`] are styles of every
 //! bundle, and a request that names no `voice` speaks with `--voice`, by default [`tenta_tts::supertonic::DEFAULT_VOICE`]. The bundle's own
@@ -34,9 +36,9 @@ use tenta_serving::graph::ServedGraph;
 use tenta_serving::graph_charges::GraphCharges;
 use tenta_serving::tts::TtsRefusal;
 use tenta_serving::tts::supertonic::{
-    CHUNK_SILENCE_SAMPLES, DEFAULT_SPEED, DEFAULT_STEPS, DEFAULT_VOICE, Graph, GraphRunner,
-    LANGUAGES, LATENT_BUCKETS, Language, SAMPLE_RATE, SynthesisOptions, TEXT_BUCKET, Tensor,
-    TensorData, UnicodeIndexer, VoiceStyle, is_chunk_too_long, split_chunks, split_in_half,
+    CHUNK_SILENCE_SAMPLES, CallShape, DEFAULT_SPEED, DEFAULT_STEPS, DEFAULT_VOICE, Graph,
+    GraphRunner, LANGUAGES, Language, MAX_CHUNK_IDS, SAMPLE_RATE, SynthesisOptions, TEXT_BUCKETS,
+    Tensor, TensorData, UnicodeIndexer, VoiceStyle, is_chunk_too_long, split_chunks, split_in_half,
     synthesize, tensor_frame,
 };
 use tenta_serving::{
@@ -82,12 +84,44 @@ fn executor_refused(reason: impl std::fmt::Display) -> ServingRefusal {
     }
 }
 
-/// One loaded graph: which it is, the bucket it was specialised at (0 for the text graphs), the rows of requests one call carries (`batch`) and the served graph.
+/// One loaded graph: which it is, the shape it was specialised at, the rows of requests one call carries (`batch`) and the served graph.
 struct Slot<'d, 'l> {
     graph: Graph,
-    bucket: usize,
+    shape: CallShape,
     batch: usize,
     served: ServedGraph<'d, 'l, ()>,
+}
+
+/// The symbols a graph is specialised at for `shape` and `batch` rows: `text_length` where the shape has a text bucket, `latent_length` where it has a
+/// latent one.
+fn shape_symbols(shape: CallShape, batch: usize) -> Vec<(String, u64)> {
+    let mut symbols = vec![("batch_size".to_owned(), batch as u64)];
+    if shape.text > 0 {
+        symbols.push(("text_length".to_owned(), shape.text as u64));
+    }
+    if shape.latent > 0 {
+        symbols.push(("latent_length".to_owned(), shape.latent as u64));
+    }
+    symbols
+}
+
+/// The suffix of a loaded graph's name for `shape` and `batch` rows: `-<frames>` for a latent bucket, `-t<ids>` before it for a text bucket past the first
+/// (the first keeps the names the voice had with one text bucket), `-b<rows>` for more than one row.
+fn shape_suffix(shape: CallShape, batch: usize) -> String {
+    let mut suffix = String::new();
+    if TEXT_BUCKETS
+        .first()
+        .is_some_and(|(first, _)| shape.text > *first)
+    {
+        suffix.push_str(&format!("-t{}", shape.text));
+    }
+    if shape.latent > 0 {
+        suffix.push_str(&format!("-{}", shape.latent));
+    }
+    if batch > 1 {
+        suffix.push_str(&format!("-b{batch}"));
+    }
+    suffix
 }
 
 /// The rows the estimator is also loaded at, beside its one row: two rows are the most that pays (the graph is bound by its arithmetic from the second row on,
@@ -104,33 +138,29 @@ struct ServedRunner<'a, 'd, 'l> {
 }
 
 impl ServedRunner<'_, '_, '_> {
-    /// Whether the estimator is loaded at `batch` rows for `bucket`.
-    fn has(&self, graph: Graph, bucket: usize, batch: usize) -> bool {
+    /// Whether `graph` is loaded at `batch` rows for `shape`.
+    fn has(&self, graph: Graph, shape: CallShape, batch: usize) -> bool {
         self.slots
             .iter()
-            .any(|slot| slot.graph == graph && slot.bucket == bucket && slot.batch == batch)
+            .any(|slot| slot.graph == graph && slot.shape == shape && slot.batch == batch)
     }
 
-    /// One call of `graph` at `bucket` (0 for the text graphs) carrying `batch` rows: the first output, flat, rows one after another.
+    /// One call of `graph` at `shape` carrying `batch` rows: the first output, flat, rows one after another.
     fn call(
         &mut self,
         graph: Graph,
-        bucket: usize,
+        shape: CallShape,
         batch: usize,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal> {
-        let wanted = if matches!(graph, Graph::DurationPredictor | Graph::TextEncoder) {
-            0
-        } else {
-            bucket
-        };
         let slot = self
             .slots
             .iter_mut()
-            .find(|slot| slot.graph == graph && slot.bucket == wanted && slot.batch == batch)
+            .find(|slot| slot.graph == graph && slot.shape == shape && slot.batch == batch)
             .ok_or_else(|| {
                 TtsRefusal(format!(
-                    "the voice has no {graph:?} at bucket {wanted} and {batch} rows"
+                    "the voice has no {graph:?} at {} ids, {} frames and {batch} rows",
+                    shape.text, shape.latent
                 ))
             })?;
         let body = tensor_frame(GraphModel::model(&slot.served), inputs);
@@ -170,10 +200,10 @@ impl GraphRunner for ServedRunner<'_, '_, '_> {
     fn run(
         &mut self,
         graph: Graph,
-        bucket: usize,
+        shape: CallShape,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal> {
-        self.call(graph, bucket, 1, inputs)
+        self.call(graph, shape, 1, inputs)
     }
 }
 
@@ -285,16 +315,22 @@ impl VoiceConfig {
             *counter = counter.wrapping_add(1);
             *counter
         });
-        let chunks = split_chunks(&self.indexer, input, language, TEXT_BUCKET, self.max_chunks)
-            .map_err(|error| {
-                if error.0.contains("chunks") || error.0.contains("longer") {
-                    ServingRefusal::Speech {
-                        code: SpeechCode::InputTooLong,
-                    }
-                } else {
-                    invalid()
+        let chunks = split_chunks(
+            &self.indexer,
+            input,
+            language,
+            MAX_CHUNK_IDS,
+            self.max_chunks,
+        )
+        .map_err(|error| {
+            if error.0.contains("chunks") || error.0.contains("longer") {
+                ServingRefusal::Speech {
+                    code: SpeechCode::InputTooLong,
                 }
-            })?;
+            } else {
+                invalid()
+            }
+        })?;
         Ok(Prepared {
             chunks,
             style,
@@ -398,7 +434,7 @@ fn speak_prepared<R: GraphRunner>(
 /// A graph call a request's thread asks of the loop, and the way the answer comes back.
 struct Call {
     graph: Graph,
-    bucket: usize,
+    shape: CallShape,
     inputs: Vec<Tensor>,
     reply: mpsc::Sender<Result<Vec<f32>, TtsRefusal>>,
 }
@@ -420,14 +456,14 @@ impl GraphRunner for ChannelRunner {
     fn run(
         &mut self,
         graph: Graph,
-        bucket: usize,
+        shape: CallShape,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal> {
         let lost = || TtsRefusal("the voice loop went away".to_owned());
         self.events
             .send(Event::Call(Call {
                 graph,
-                bucket,
+                shape,
                 inputs: inputs.to_vec(),
                 reply: self.reply.clone(),
             }))
@@ -569,7 +605,7 @@ impl SpeechModel for VoiceModel<'_, '_> {
     }
 }
 
-/// **Runs the calls the request threads posted**: two estimator calls of one bucket as one call of two rows where that is loaded (a batch that is
+/// **Runs the calls the request threads posted**: two estimator calls of one shape as one call of two rows where that is loaded (a batch that is
 /// refused is run as its calls one by one, which answer the same bits), every other call alone, in the order they were posted.
 fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
     let mut calls: Vec<Option<Call>> = calls.into_iter().map(Some).collect();
@@ -578,25 +614,25 @@ fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
             continue;
         };
         let mate = (first.graph == Graph::VectorEstimator
-            && runner.has(first.graph, first.bucket, BATCH_ROWS))
+            && runner.has(first.graph, first.shape, BATCH_ROWS))
         .then(|| {
             (at + 1..calls.len()).find(|&other| {
                 calls
                     .get(other)
                     .and_then(Option::as_ref)
-                    .is_some_and(|call| call.graph == first.graph && call.bucket == first.bucket)
+                    .is_some_and(|call| call.graph == first.graph && call.shape == first.shape)
             })
         })
         .flatten()
         .and_then(|other| calls.get_mut(other).and_then(Option::take));
         let Some(second) = mate else {
-            let answer = runner.call(first.graph, first.bucket, 1, &first.inputs);
+            let answer = runner.call(first.graph, first.shape, 1, &first.inputs);
             drop(first.reply.send(answer));
             continue;
         };
         let stacked = stack(&[&first.inputs, &second.inputs]);
         let rows = runner
-            .call(first.graph, first.bucket, BATCH_ROWS, &stacked)
+            .call(first.graph, first.shape, BATCH_ROWS, &stacked)
             .ok()
             .and_then(|output| unstack(&output, BATCH_ROWS));
         match rows.as_deref() {
@@ -606,7 +642,7 @@ fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
             }
             _ => {
                 for call in [first, second] {
-                    let answer = runner.call(call.graph, call.bucket, 1, &call.inputs);
+                    let answer = runner.call(call.graph, call.shape, 1, &call.inputs);
                     drop(call.reply.send(answer));
                 }
             }
@@ -780,38 +816,13 @@ pub(crate) fn execute_supertonic(
     )
     .map_err(serve::refusal_as_io)?;
     let owner = serve::local_tenant()?;
-    // eight loads: the text graphs once, the estimator and the vocoder at every latent bucket, each later bucket beside the first of its graph
+    // every shape of each graph (`CallShape::loads`), each later shape beside the first of its graph
     let mut slots: Vec<Slot<'_, '_>> = Vec::new();
     let mut loaded: io::Result<()> = Ok(());
     'loads: for (graph, file) in FILES {
-        let buckets: &[usize] = if matches!(graph, Graph::DurationPredictor | Graph::TextEncoder) {
-            &[0]
-        } else {
-            &LATENT_BUCKETS
-        };
-        for &bucket in buckets {
-            let symbols: Vec<(String, u64)> = match graph {
-                Graph::DurationPredictor | Graph::TextEncoder => vec![
-                    ("batch_size".to_owned(), 1),
-                    ("text_length".to_owned(), TEXT_BUCKET as u64),
-                ],
-                Graph::VectorEstimator => vec![
-                    ("batch_size".to_owned(), 1),
-                    ("text_length".to_owned(), TEXT_BUCKET as u64),
-                    ("latent_length".to_owned(), bucket as u64),
-                ],
-                Graph::Vocoder => vec![
-                    ("batch_size".to_owned(), 1),
-                    ("latent_length".to_owned(), bucket as u64),
-                ],
-            };
-            let suffix = if bucket == 0 {
-                String::new()
-            } else {
-                format!("-{bucket}")
-            };
+        for shape in CallShape::loads(graph) {
             let part = DeclaredModel {
-                name: format!("{}.{file}{suffix}", declared.name),
+                name: format!("{}.{file}{}", declared.name, shape_suffix(shape, 1)),
                 path: bundle.join(format!("onnx/{file}.onnx")),
                 budget: None,
                 host_budget: None,
@@ -830,7 +841,7 @@ pub(crate) fn execute_supertonic(
                 arguments.backend.realization_id(),
                 owner,
                 &declaration,
-                symbols,
+                shape_symbols(shape, 1),
                 &donors,
                 &arguments.precision,
                 None,
@@ -842,7 +853,7 @@ pub(crate) fn execute_supertonic(
                     drop(donors);
                     slots.push(Slot {
                         graph,
-                        bucket,
+                        shape,
                         batch: 1,
                         served,
                     });
@@ -854,18 +865,17 @@ pub(crate) fn execute_supertonic(
             }
         }
     }
-    // **the estimator at two rows** for every bucket the schedule's work cap lets it (a refusal is a bucket that is served one row at a time, never a failed
+    // **the estimator at two rows** for every shape the schedule's work cap lets it (a refusal is a shape that is served one row at a time, never a failed
     // start), each beside the estimator's weights already loaded
     let mut batch_variants = 0_usize;
     if loaded.is_ok() {
-        for &bucket in &LATENT_BUCKETS {
-            let symbols = vec![
-                ("batch_size".to_owned(), BATCH_ROWS as u64),
-                ("text_length".to_owned(), TEXT_BUCKET as u64),
-                ("latent_length".to_owned(), bucket as u64),
-            ];
+        for shape in CallShape::loads(Graph::VectorEstimator) {
             let part = DeclaredModel {
-                name: format!("{}.vector_estimator-{bucket}-b{BATCH_ROWS}", declared.name),
+                name: format!(
+                    "{}.vector_estimator{}",
+                    declared.name,
+                    shape_suffix(shape, BATCH_ROWS)
+                ),
                 path: bundle.join("onnx/vector_estimator.onnx"),
                 budget: None,
                 host_budget: None,
@@ -884,7 +894,7 @@ pub(crate) fn execute_supertonic(
                 arguments.backend.realization_id(),
                 owner,
                 &declaration,
-                symbols,
+                shape_symbols(shape, BATCH_ROWS),
                 &donors,
                 &arguments.precision,
                 None,
@@ -896,13 +906,14 @@ pub(crate) fn execute_supertonic(
                     batch_variants += 1;
                     slots.push(Slot {
                         graph: Graph::VectorEstimator,
-                        bucket,
+                        shape,
                         batch: BATCH_ROWS,
                         served,
                     });
                 }
                 Err(error) => println!(
-                    "tenta voice batch_rows={BATCH_ROWS} bucket={bucket} loaded=no reason={error}"
+                    "tenta voice batch_rows={BATCH_ROWS} text={} bucket={} loaded=no reason={error}",
+                    shape.text, shape.latent
                 ),
             }
         }

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tenta_tts::TtsRefusal;
 use tenta_tts::supertonic::{
-    Graph, GraphRunner, SAMPLE_RATE, SynthesisOptions, Tensor, UnicodeIndexer, VoiceStyle,
-    synthesize, tensor_frame,
+    CallShape, Graph, GraphRunner, SAMPLE_RATE, SynthesisOptions, Tensor, UnicodeIndexer,
+    VoiceStyle, synthesize, tensor_frame,
 };
 
 /// The ADR-0045 dtype codes of the two element types a Supertonic call carries.
@@ -55,20 +55,21 @@ impl GraphRunner for TentaRunner {
     fn run(
         &mut self,
         graph: Graph,
-        bucket: usize,
+        shape: CallShape,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal> {
+        let (text, bucket) = (shape.text, shape.latent);
         let (file, symbols) = match graph {
             Graph::DurationPredictor => (
                 "duration_predictor",
-                "batch_size=1,text_length=128".to_owned(),
+                format!("batch_size=1+text_length={text}"),
             ),
-            Graph::TextEncoder => ("text_encoder", "batch_size=1,text_length=128".to_owned()),
+            Graph::TextEncoder => ("text_encoder", format!("batch_size=1+text_length={text}")),
             Graph::VectorEstimator => (
                 "vector_estimator",
-                format!("batch_size=1,text_length=128,latent_length={bucket}"),
+                format!("batch_size=1+text_length={text}+latent_length={bucket}"),
             ),
-            Graph::Vocoder => ("vocoder", format!("batch_size=1,latent_length={bucket}")),
+            Graph::Vocoder => ("vocoder", format!("batch_size=1+latent_length={bucket}")),
         };
         self.calls += 1;
         let input = self.work.join(format!("call{}.in", self.calls));
@@ -79,11 +80,12 @@ impl GraphRunner for TentaRunner {
         let status = Command::new(&self.tenta)
             .arg("--model")
             .arg(format!("m={}", model.display()))
+            .arg("--diagnostics")
+            .arg(format!("graph-symbols={symbols}"))
             .args(["run", "--backend", &self.backend, "--tensors"])
             .arg(&input)
             .arg("--out")
             .arg(&output)
-            .env("TENTA_GRAPH_SYMBOLS", symbols)
             .env("LC_ALL", "C.UTF-8")
             .output()
             .map_err(|e| TtsRefusal(e.to_string()))?;
