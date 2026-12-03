@@ -400,6 +400,8 @@ struct MppKernels {
     q5_k_gemm_h: GemmTiles,
     q6_k_gemm_h: GemmTiles,
     q8_step_gemm_h: GemmTiles,
+    q4_0_gemm_h: GemmTiles,
+    f16_gemm_h: GemmTiles,
     affine_gemm_h: GemmTiles,
     bf16_gemm_h: GemmTiles,
     mxfp4_gemm_h: GemmTiles,
@@ -439,6 +441,10 @@ struct MppKernels {
     vector_rows_most: Option<u32>,
     nax_decode_q8step: MetalPipeline,
     nax_decode_q8step_s16: MetalPipeline,
+    nax_decode_q40: MetalPipeline,
+    nax_decode_q40_s16: MetalPipeline,
+    nax_decode_f16: MetalPipeline,
+    nax_decode_f16_s16: MetalPipeline,
     nax_decode_affine: MetalPipeline,
     nax_decode_affine_s8: MetalPipeline,
     nax_decode_bf16: MetalPipeline,
@@ -840,6 +846,14 @@ impl KernelSet {
                         wide: pipeline("nax_q8_step_gemm_h")?,
                         narrow: pipeline("nax_q8_step_gemm_h_64")?,
                     },
+                    q4_0_gemm_h: GemmTiles {
+                        wide: pipeline("nax_q4_0_gemm_h")?,
+                        narrow: pipeline("nax_q4_0_gemm_h_64")?,
+                    },
+                    f16_gemm_h: GemmTiles {
+                        wide: pipeline("nax_f16_gemm_h")?,
+                        narrow: pipeline("nax_f16_gemm_h_64")?,
+                    },
                     affine_gemm_h: GemmTiles {
                         wide: pipeline("nax_affine_gemm_h")?,
                         narrow: pipeline("nax_affine_gemm_h_64")?,
@@ -906,6 +920,10 @@ impl KernelSet {
                     vector_rows_most: None,
                     nax_decode_q8step: pipeline("nax_decode_q8step")?,
                     nax_decode_q8step_s16: pipeline("nax_decode_q8step_s16")?,
+                    nax_decode_q40: pipeline("nax_decode_q40")?,
+                    nax_decode_q40_s16: pipeline("nax_decode_q40_s16")?,
+                    nax_decode_f16: pipeline("nax_decode_f16")?,
+                    nax_decode_f16_s16: pipeline("nax_decode_f16_s16")?,
                     nax_decode_affine: pipeline("nax_decode_affine")?,
                     nax_decode_affine_s8: pipeline("nax_decode_affine_s8")?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
@@ -2053,8 +2071,9 @@ impl KernelSet {
         ))
     }
 
-    /// Whether the matrix-unit decode product serves this matrix: `Q4_K`, `Q5_K` or `Q6_K` in whole
-    /// super-blocks, with the matrix-unit kernels compiled.
+    /// Whether the matrix-unit decode product serves this matrix: a K-quant, a Q8 or affine step, a
+    /// BF16/FP4 resident or a file's `Q4_0` or `F16` plane, in whole 256-element steps, with the
+    /// matrix-unit kernels compiled.
     #[must_use]
     pub fn nax_decode_serves(&self, format: BlockFormat, columns: u32) -> bool {
         self.mpp.is_some()
@@ -2067,6 +2086,8 @@ impl KernelSet {
                     | BlockFormat::Bf16
                     | BlockFormat::Mxfp4
                     | BlockFormat::Nvfp4
+                    | BlockFormat::Q40
+                    | BlockFormat::F16
             )
             && columns.is_multiple_of(256)
             || (matches!(format, BlockFormat::Affine(_))
@@ -2346,6 +2367,10 @@ impl KernelSet {
                 (BlockFormat::Q6K, true) => &mpp.nax_decode_q6k_s8,
                 (BlockFormat::Q8Step, false) => &mpp.nax_decode_q8step,
                 (BlockFormat::Q8Step, true) => &mpp.nax_decode_q8step_s16,
+                (BlockFormat::Q40, false) => &mpp.nax_decode_q40,
+                (BlockFormat::Q40, true) => &mpp.nax_decode_q40_s16,
+                (BlockFormat::F16, false) => &mpp.nax_decode_f16,
+                (BlockFormat::F16, true) => &mpp.nax_decode_f16_s16,
                 (BlockFormat::Bf16, false) => &mpp.nax_decode_bf16,
                 (BlockFormat::Bf16, true) => &mpp.nax_decode_bf16_s16,
                 (BlockFormat::Mxfp4, false) => &mpp.nax_decode_mxfp4,
@@ -2766,8 +2791,8 @@ impl KernelSet {
             BlockFormat::Bf16 => &self.bf16_rows_f32,
             BlockFormat::Mxfp4 => &self.mxfp4_rows_f32,
             BlockFormat::Nvfp4 => &self.nvfp4_rows_f32,
-            BlockFormat::Q80 => {
-                unreachable!("GatherShape refuses Q8")
+            BlockFormat::Q80 | BlockFormat::Q40 | BlockFormat::F16 => {
+                unreachable!("GatherShape refuses Q8_0, Q4_0 and F16 tables")
             }
         };
         let mut parameters = vec![
@@ -3304,7 +3329,7 @@ impl KernelSet {
     }
 
     /// Whether the matrix-unit product serves this format, token count and width: the kernels
-    /// compiled, the format is `Q4_K`, `Q5_K`, `Q6_K`, a Q8 step or an affine step, enough tokens fill a tile, and the width is whole
+    /// compiled, the format is a K-quant, a Q8 or affine step, a BF16/FP4 resident or a file's `Q4_0` or `F16` plane, enough tokens fill a tile, and the width is whole
     /// K chunks.
     #[must_use]
     pub fn mpp_gemm_serves(&self, format: BlockFormat, tokens: u32, columns: u32) -> bool {
@@ -3316,7 +3341,9 @@ impl KernelSet {
                 | BlockFormat::Q8Step
                 | BlockFormat::Bf16
                 | BlockFormat::Mxfp4
-                | BlockFormat::Nvfp4 => columns.is_multiple_of(256),
+                | BlockFormat::Nvfp4
+                | BlockFormat::Q40
+                | BlockFormat::F16 => columns.is_multiple_of(256),
                 // A 128-wide step is the K chunk.
                 BlockFormat::Affine(_) => columns.is_multiple_of(128),
                 _ => false,
@@ -3682,6 +3709,8 @@ impl KernelSet {
             BlockFormat::Q5K => &mpp.q5_k_gemm_h,
             BlockFormat::Q6K => &mpp.q6_k_gemm_h,
             BlockFormat::Q8Step => &mpp.q8_step_gemm_h,
+            BlockFormat::Q40 => &mpp.q4_0_gemm_h,
+            BlockFormat::F16 => &mpp.f16_gemm_h,
             BlockFormat::Affine(_) => &mpp.affine_gemm_h,
             BlockFormat::Bf16 => &mpp.bf16_gemm_h,
             BlockFormat::Mxfp4 => &mpp.mxfp4_gemm_h,

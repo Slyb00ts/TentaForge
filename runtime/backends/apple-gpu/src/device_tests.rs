@@ -73,7 +73,9 @@ impl BlockReference {
             BlockFormat::Affine(_)
             | BlockFormat::Bf16
             | BlockFormat::Mxfp4
-            | BlockFormat::Nvfp4 => {
+            | BlockFormat::Nvfp4
+            | BlockFormat::Q40
+            | BlockFormat::F16 => {
                 unreachable!("resident tests use independently packed residents")
             }
         }
@@ -109,7 +111,9 @@ fn reference_row_dot(
             BlockFormat::Affine(_)
             | BlockFormat::Bf16
             | BlockFormat::Mxfp4
-            | BlockFormat::Nvfp4 => {
+            | BlockFormat::Nvfp4
+            | BlockFormat::Q40
+            | BlockFormat::F16 => {
                 unreachable!("resident tests use an independent F64 dot product")
             }
         };
@@ -929,7 +933,9 @@ fn block_matrix(numbers: &mut Numbers, format: BlockFormat, rows: u32, columns: 
             BlockFormat::Affine(_)
             | BlockFormat::Bf16
             | BlockFormat::Mxfp4
-            | BlockFormat::Nvfp4 => {
+            | BlockFormat::Nvfp4
+            | BlockFormat::Q40
+            | BlockFormat::F16 => {
                 unreachable!("resident tests use independently packed residents")
             }
         }
@@ -949,7 +955,9 @@ fn decoded(format: BlockFormat, block: &[u8]) -> Vec<f32> {
             BlockFormat::Affine(_)
             | BlockFormat::Bf16
             | BlockFormat::Mxfp4
-            | BlockFormat::Nvfp4 => {
+            | BlockFormat::Nvfp4
+            | BlockFormat::Q40
+            | BlockFormat::F16 => {
                 unreachable!("resident tests decode their independently packed residents")
             }
         };
@@ -3054,6 +3062,8 @@ mod plumbing;
 mod fp8_cache;
 #[path = "fp_weight_tests.rs"]
 mod fp_weight;
+#[path = "gemma4_product_tests.rs"]
+mod gemma4_product;
 
 #[path = "interleave_tests.rs"]
 mod interleave;

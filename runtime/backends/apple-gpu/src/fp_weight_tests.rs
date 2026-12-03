@@ -540,8 +540,9 @@ fn the_matrix_unit_decode_over_the_fp_residents_is_exact_and_independent_of_the_
     }
 }
 
-/// **One order for the resident formats too** (`assert_one_order`): BF16, MXFP4, NVFP4 and the
-/// resident Q8 step, a small matrix and (Q8) a large one.
+/// **One order for the resident formats too** (`assert_one_order`): BF16, MXFP4, NVFP4, the
+/// resident Q8 step and Gemma 4's file planes (Q4_0, F16), small matrices and (Q8, Q4_0, F16) one past
+/// `NAXD_SMALL_BYTES`, which takes the split-4 decode tile.
 #[test]
 fn the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_formats() {
     let Opened {
@@ -584,6 +585,28 @@ fn the_prompt_product_and_the_decode_tile_sum_in_one_order_for_the_resident_form
             kernels,
             &mut numbers,
             BlockFormat::Q8Step,
+            rows,
+            columns,
+            0,
+            &bytes,
+        );
+    }
+    for (format, rows, columns) in [
+        (BlockFormat::Q40, 70_u32, 1_536_u32),
+        (BlockFormat::Q40, 12_288, 1_536),
+        // past `NAXD_SMALL_BYTES`: the split-4 decode tiles
+        (BlockFormat::Q40, 24_576, 4_096),
+        (BlockFormat::F16, 12_288, 2_048),
+        (BlockFormat::Q40, 40, 256),
+        (BlockFormat::F16, 70, 1_536),
+        (BlockFormat::F16, 8_960, 1_536),
+    ] {
+        let (bytes, _) = super::gemma4_product::plane(&mut numbers, format, rows, columns);
+        super::assert_one_order(
+            device,
+            kernels,
+            &mut numbers,
+            format,
             rows,
             columns,
             0,
@@ -2208,6 +2231,12 @@ fn tile_residents(
         }
     }
     all.push(("Q8Step".to_owned(), q8, bytes));
+    // Gemma 4's planes' blocks (Q4_0 with a normal half scale of either sign a block, and F16), under the test's
+    // group shift: the tiles cut the grid alike whatever the rows' layout
+    for format in [BlockFormat::Q40, BlockFormat::F16] {
+        let (bytes, _) = super::gemma4_product::plane(numbers, format, rows, columns);
+        all.push((format!("{format:?}"), format, bytes));
+    }
     for fp in [Fp::Bf16, Fp::Mxfp4, Fp::Nvfp4] {
         all.push((
             format!("{fp:?}"),

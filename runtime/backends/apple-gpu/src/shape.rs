@@ -70,7 +70,19 @@ pub enum BlockFormat {
     /// Resident NVFP4 (destination code 5): sixteen E4M3 group scales then 128 bytes of E2M1
     /// codes, 144 bytes a 256-element step (`pack_nvfp4_row`).
     Nvfp4,
+    /// The file's `Q4_0` as stored (Gemma 4's matrices): a 256-element step of eight 18-byte blocks, each an fp16
+    /// scale `d` then sixteen bytes, the low nibbles its elements 0-15 and the high ones 16-31; a weight is
+    /// `f16(d · (q − 8))`.
+    Q40,
+    /// Row-major fp16 weights as the file stores them (Gemma 4's per-layer model projection): 512 bytes a 256-element
+    /// step, each weight itself.
+    F16,
 }
+
+/// Bytes of a 256-element step of the file's `Q4_0`: eight blocks of an fp16 scale and sixteen code bytes.
+pub const Q4_0_STEP_BYTES: usize = 8 * 18;
+/// Bytes of a 256-element step of row-major fp16 weights.
+pub const F16_STEP_BYTES: usize = 256 * 2;
 
 /// The largest row-group shift a matrix layout takes: ADR-0016 interleaves rows by 32.
 pub const MAX_GROUP_SHIFT: u32 = 5;
@@ -84,7 +96,9 @@ impl BlockFormat {
             | Self::Q8Step
             | Self::Bf16
             | Self::Mxfp4
-            | Self::Nvfp4 => K_QUANT_ELEMENTS as u32,
+            | Self::Nvfp4
+            | Self::Q40
+            | Self::F16 => K_QUANT_ELEMENTS as u32,
             Self::Q80 => Q8_0_ELEMENTS as u32,
             Self::Affine(_) => 128,
         }
@@ -102,6 +116,8 @@ impl BlockFormat {
             Self::Bf16 => tenta_execution_artifact::BF16_STEP_BYTES,
             Self::Mxfp4 => tenta_execution_artifact::MXFP4_STEP_BYTES,
             Self::Nvfp4 => tenta_execution_artifact::NVFP4_STEP_BYTES,
+            Self::Q40 => Q4_0_STEP_BYTES,
+            Self::F16 => F16_STEP_BYTES,
         }
     }
 }
@@ -128,6 +144,8 @@ impl GemvShape {
             BlockFormat::Bf16 => "bf16_product",
             BlockFormat::Mxfp4 => "mxfp4_product",
             BlockFormat::Nvfp4 => "nvfp4_product",
+            BlockFormat::Q40 => "q4_0_product",
+            BlockFormat::F16 => "f16_product",
         });
         if rows == 0 || columns == 0 {
             return Err(refuse(format!("{rows} rows by {columns} columns is empty")));
@@ -646,7 +664,10 @@ impl GatherShape {
         tokens: u32,
     ) -> Result<Self, MetalError> {
         let refuse = invalid("rows_f32");
-        if matches!(format, BlockFormat::Q80) {
+        if matches!(
+            format,
+            BlockFormat::Q80 | BlockFormat::Q40 | BlockFormat::F16
+        ) {
             return Err(refuse(format!("{format:?} rows have no gather kernel")));
         }
         if tokens == 0 {

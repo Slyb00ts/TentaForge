@@ -32,6 +32,15 @@ constant uint MPP_FORMAT_BF16 = 4;
 constant uint MPP_FORMAT_MXFP4 = 5;
 constant uint MPP_FORMAT_NVFP4 = 6;
 constant uint MPP_FORMAT_Q5K = 7;
+// The file's `Q4_0` as stored (Gemma 4's matrices): a 256-element step is eight 18-byte blocks, each a half scale `d`
+// then sixteen bytes whose low nibbles are its elements 0-15 and high nibbles 16-31; a weight is `half(q - 8) * d`,
+// rounded to half as the Q8 step's `half(q - 128) * scale` and the K-quants' `q * scale - min` are.
+constant uint MPP_FORMAT_Q40 = 8;
+// Row-major half-precision weights as the file stores them (Gemma 4's per-layer model projection): 512 bytes a
+// 256-element step, each weight itself.
+constant uint MPP_FORMAT_F16 = 9;
+constant uint Q40_STEP_BYTES = 144;
+constant uint F16_STEP_BYTES = 512;
 
 // One item dequantises 64 elements (Q4_K: a group of one row, the low nibbles of its 32 bytes
 // being sub-block 2g and the high nibbles 2g + 1, so each byte is read once) or 32 (Q6_K: a
@@ -54,6 +63,30 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
     uint k = k0 + part * span;
     uint block = k / 256;
     uint offset = k % 256;
+    if (Format == MPP_FORMAT_Q40) {
+        // One 18-byte block: its half scale, then the codes, read as half-words (a block lies on an even byte).
+        device const uchar *source =
+            weights + block_offset(absolute_row, block, blocks_per_row, Q40_STEP_BYTES, shift) + 18 * (offset / 32);
+        const half d = as_type<half>(*(device const ushort *)source);
+        device const ushort *codes = (device const ushort *)(source + 2);
+        for (uint i = 0; i < 8; ++i) {
+            const ushort pair = codes[i];
+            const uint lo0 = pair & 15u, hi0 = (pair >> 4) & 15u, lo1 = (pair >> 8) & 15u, hi1 = (pair >> 12) & 15u;
+            destination[2 * i] = half(int(lo0) - 8) * d;
+            destination[2 * i + 1] = half(int(lo1) - 8) * d;
+            destination[16 + 2 * i] = half(int(hi0) - 8) * d;
+            destination[16 + 2 * i + 1] = half(int(hi1) - 8) * d;
+        }
+        return;
+    }
+    if (Format == MPP_FORMAT_F16) {
+        device const half4 *source = (device const half4 *)(
+            weights + block_offset(absolute_row, block, blocks_per_row, F16_STEP_BYTES, shift) + 2 * offset);
+        for (uint i = 0; i < 8; ++i) {
+            *(threadgroup half4 *)(destination + 4 * i) = source[i];
+        }
+        return;
+    }
     if (Format == MPP_FORMAT_Q4K) {
         device const uchar *source =
             weights + block_offset(absolute_row, block, blocks_per_row, Q4K_BLOCK_BYTES, shift);
@@ -124,12 +157,12 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
                 destination[c * 8 + j] = half(fma(scale, float((packed >> (j * bits)) & mask), bias));
             }
         }
-    } else if (Format >= MPP_FORMAT_BF16) {
+    } else if (Format >= MPP_FORMAT_BF16 && Format <= MPP_FORMAT_NVFP4) {
         // 32 elements of a resident BF16, MXFP4 or NVFP4 step, each the value the one decode the
         // vector products use (`fp_step_weight`) gives, read here as words. Each is exact in half precision: a BF16 value in
         // half's range, an E2M1 code under an E8M0 scale in 104..=128 (the range the transcoder
         // admits) or under an E4M3 group scale.
-        constexpr uint fp = Format >= MPP_FORMAT_BF16 ? Format - MPP_FORMAT_BF16 : 0;
+        constexpr uint fp = Format >= MPP_FORMAT_BF16 && Format <= MPP_FORMAT_NVFP4 ? Format - MPP_FORMAT_BF16 : 0;
         device const uchar *source =
             weights + block_offset(absolute_row, block, blocks_per_row, FP_STEP_BYTES[fp], shift);
         if (Format == MPP_FORMAT_BF16) {
@@ -3128,6 +3161,8 @@ NAX_GEMM_INSTANCE("nax_affine_gemm_h", MPP_FORMAT_AFFINE, 128)
 NAX_GEMM_INSTANCE("nax_bf16_gemm_h", MPP_FORMAT_BF16, 128)
 NAX_GEMM_INSTANCE("nax_mxfp4_gemm_h", MPP_FORMAT_MXFP4, 128)
 NAX_GEMM_INSTANCE("nax_nvfp4_gemm_h", MPP_FORMAT_NVFP4, 128)
+NAX_GEMM_INSTANCE("nax_q4_0_gemm_h", MPP_FORMAT_Q40, 128)
+NAX_GEMM_INSTANCE("nax_f16_gemm_h", MPP_FORMAT_F16, 128)
 // The narrow tile: 64 tokens a threadgroup (four SIMD groups), for a pass whose tokens would leave the
 // last wave of 128-token tiles mostly empty; the same sums in the same order a row.
 NAX_GEMM_INSTANCE("nax_q4_k_gemm_h_64", MPP_FORMAT_Q4K, 64)
@@ -3137,6 +3172,8 @@ NAX_GEMM_INSTANCE("nax_q8_step_gemm_h_64", MPP_FORMAT_Q8STEP, 64)
 NAX_GEMM_INSTANCE("nax_affine_gemm_h_64", MPP_FORMAT_AFFINE, 64)
 NAX_GEMM_INSTANCE("nax_bf16_gemm_h_64", MPP_FORMAT_BF16, 64)
 NAX_GEMM_INSTANCE("nax_mxfp4_gemm_h_64", MPP_FORMAT_MXFP4, 64)
+NAX_GEMM_INSTANCE("nax_q4_0_gemm_h_64", MPP_FORMAT_Q40, 64)
+NAX_GEMM_INSTANCE("nax_f16_gemm_h_64", MPP_FORMAT_F16, 64)
 NAX_GEMM_INSTANCE("nax_nvfp4_gemm_h_64", MPP_FORMAT_NVFP4, 64)
 
 // The step order's group count (TF-P02-077, owner decisions of 2026-11-14 and 2026-11-15): on a device whose matrix
@@ -3866,6 +3903,108 @@ kernel void nax_decode_q8step_t(device const uchar *weights [[buffer(0)]],
     NAXD_EPILOGUE
 }
 
+// The file's `Q4_0` step (`MPP_FORMAT_Q40`): eight 18-byte blocks, a 32-wide sub-block `s` the block at `18 * s`. A
+// lane's four values of a `kh` are elements `e0 .. e0 + 3` (`e0 = 2 * fn + 4 * kh`), the low nibbles of codes `e0 ..`
+// below 16 and the high nibbles of codes `e0 - 16 ..` from 16; each is `half(q - 8) * d`, the prompt product's stage.
+template <uint SPLIT>
+kernel void nax_decode_q40_t(device const uchar *weights [[buffer(0)]],
+                             device const half *input [[buffer(1)]],
+                             device float *output [[buffer(2)]],
+                             constant GemmParams &params [[buffer(3)]],
+                             uint2 tile [[threadgroup_position_in_grid]],
+                             uint thread_index [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    NAXD_PROLOGUE
+    for (uint kgroup = simd_gid; kgroup < SPLIT; kgroup += simd_groups) {
+        NAXD_GROUP_START
+        for (uint b = kgroup; b < blocks_per_row; b += SPLIT) {
+            device const uchar *block[4];
+            #pragma unroll
+            for (uint t = 0; t < 4; ++t) {
+                block[t] = weights + block_offset(w_row[t], b, blocks_per_row, Q40_STEP_BYTES,
+                                                  params.group_shift);
+            }
+            #pragma unroll
+            for (uint s = 0; s < 8; ++s) {
+                #pragma unroll
+                for (uint kh = 0; kh < 2; ++kh) {
+                    NAXD_LOAD_A(b * 256 + s * 32 + kh * 4 + fn, kh)
+                    const uint e0 = 2 * fn + 4 * kh;
+                    const uint nibble = e0 >= 16 ? 4 : 0;
+                    #pragma unroll
+                    for (uint nn = 0; nn < 2; ++nn) {
+                        #pragma unroll
+                        for (uint ri = 0; ri < 2; ++ri) {
+                            const uint t = nn * 2 + ri;
+                            device const uchar *sub = block[t] + 18 * s;
+                            const half d = as_type<half>(*(device const ushort *)sub);
+                            device const ushort *codes = (device const ushort *)(sub + 2 + (e0 & 15));
+                            const uint pair0 = codes[0];
+                            const uint pair1 = codes[1];
+                            const uint at = (2 * kh + nn) * 8 + ri * 4;
+                            NAXD_B[at + 0] = half(int((pair0 >> nibble) & 15u) - 8) * d;
+                            NAXD_B[at + 1] = half(int((pair0 >> (8 + nibble)) & 15u) - 8) * d;
+                            NAXD_B[at + 2] = half(int((pair1 >> nibble) & 15u) - 8) * d;
+                            NAXD_B[at + 3] = half(int((pair1 >> (8 + nibble)) & 15u) - 8) * d;
+                        }
+                    }
+                }
+                NAXD_RUN
+            }
+        }
+        NAXD_RESULT
+    }
+    NAXD_EPILOGUE
+}
+
+// Row-major half-precision weights (`MPP_FORMAT_F16`): a lane's four values of a `kh` read as one `half4`.
+template <uint SPLIT>
+kernel void nax_decode_f16_t(device const uchar *weights [[buffer(0)]],
+                             device const half *input [[buffer(1)]],
+                             device float *output [[buffer(2)]],
+                             constant GemmParams &params [[buffer(3)]],
+                             uint2 tile [[threadgroup_position_in_grid]],
+                             uint thread_index [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    NAXD_PROLOGUE
+    for (uint kgroup = simd_gid; kgroup < SPLIT; kgroup += simd_groups) {
+        NAXD_GROUP_START
+        for (uint b = kgroup; b < blocks_per_row; b += SPLIT) {
+            device const uchar *block[4];
+            #pragma unroll
+            for (uint t = 0; t < 4; ++t) {
+                block[t] = weights + block_offset(w_row[t], b, blocks_per_row, F16_STEP_BYTES,
+                                                  params.group_shift);
+            }
+            #pragma unroll
+            for (uint s = 0; s < 8; ++s) {
+                #pragma unroll
+                for (uint kh = 0; kh < 2; ++kh) {
+                    NAXD_LOAD_A(b * 256 + s * 32 + kh * 4 + fn, kh)
+                    #pragma unroll
+                    for (uint nn = 0; nn < 2; ++nn) {
+                        #pragma unroll
+                        for (uint ri = 0; ri < 2; ++ri) {
+                            const uint t = nn * 2 + ri;
+                            const half4 w = *(device const half4 *)(block[t] + 2 * (s * 32 + 2 * fn + 4 * kh));
+                            const uint at = (2 * kh + nn) * 8 + ri * 4;
+                            NAXD_B[at + 0] = w.x;
+                            NAXD_B[at + 1] = w.y;
+                            NAXD_B[at + 2] = w.z;
+                            NAXD_B[at + 3] = w.w;
+                        }
+                    }
+                }
+                NAXD_RUN
+            }
+        }
+        NAXD_RESULT
+    }
+    NAXD_EPILOGUE
+}
+
 // The resident BF16, MXFP4 and NVFP4 steps: a lane's eight contiguous values of each 32-wide
 // sub-block (`2 * fn` into it, `4 * kh` for the second four), formed by `fp_step_weight`.
 template <uint Format, uint SPLIT>
@@ -4151,6 +4290,38 @@ template [[host_name("nax_decode_q8step")]] kernel void nax_decode_q8step_t<4>(d
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]);
 template [[host_name("nax_decode_q8step_s16")]] kernel void nax_decode_q8step_t<16>(device const uchar *weights [[buffer(0)]],
+    device const half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_q40")]] kernel void nax_decode_q40_t<4>(device const uchar *weights [[buffer(0)]],
+    device const half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_q40_s16")]] kernel void nax_decode_q40_t<16>(device const uchar *weights [[buffer(0)]],
+    device const half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_f16")]] kernel void nax_decode_f16_t<4>(device const uchar *weights [[buffer(0)]],
+    device const half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_f16_s16")]] kernel void nax_decode_f16_t<16>(device const uchar *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],
     device float *output [[buffer(2)]],
     constant GemmParams &params [[buffer(3)]],
