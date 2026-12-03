@@ -556,7 +556,9 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 /// [`CAPITAL_OF_FRANCE`] with the oracle's four greedy tokens after it, and for a prompt of 530 tokens with four decode
 /// tokens; frozen from card 1 (an R9700, gfx1201) on 2026-12-03 with the products the dense engine's, the 530 tokens'
 /// again the same day with the full layers' walk shared over `gemma4_walk_rule`'s ranges (its rows past the first range
-/// fold the pairs; the question's rows all lie inside it and kept their digest). Bits are equal
+/// fold the pairs; the question's rows all lie inside it and kept their digest), and again the same day with the sliding
+/// layers' walk shared by four waves over ranges of 64 (the question's rows lie inside its first range and kept their
+/// digest). Bits are equal
 /// within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
@@ -564,7 +566,7 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 fn the_engines_logits_answer_the_gfx1201_golden() {
     const GOLDEN: [(&str, u64); 2] = [
         ("capital-of-france", 0xab59_af0d_1833_89fe),
-        ("tokens-530", 0xe700_9127_5851_d9c0),
+        ("tokens-530", 0x84d0_fc05_122d_3b81),
     ];
     let image = Image::read();
     let context = card();

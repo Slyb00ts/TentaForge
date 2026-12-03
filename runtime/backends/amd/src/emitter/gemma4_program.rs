@@ -148,8 +148,11 @@ impl Gemma4Kernel {
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::KvWrite => GEMMA4_ELEMENT_THREADS as u16,
-            // a wave a head of 256; two split a head of 512, a pair of them each of the walk's pairs
-            Self::AttentionTiledSliding => 32,
+            // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
+            // them each of the full walk's pairs (`gemma4_walk_rule`)
+            Self::AttentionTiledSliding => {
+                32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
+            }
             Self::AttentionTiledFull => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // the dense engine's, answered above
             _ => 0,
@@ -192,6 +195,8 @@ impl Gemma4Kernel {
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // the walk's exchange of partial scores, then the fold, in the same bytes
             Self::AttentionTiledFull => GEMMA4_FULL_GROUP_SEGMENT,
+            // the sliding walk's fold
+            Self::AttentionTiledSliding => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -780,6 +785,11 @@ pub(crate) struct Gemma4WalkRule {
     pub(crate) pairs: u32,
     /// Positions of one range.
     pub(crate) range_positions: u32,
+    /// **Waves a workgroup of the sliding layers' attention holds**, each a unit of the same walk over ranges of
+    /// `sliding_range_positions` (a sliding head is one wave's; the window only moves where the walk starts).
+    pub(crate) sliding_waves: u32,
+    /// Positions of one range of the sliding walk.
+    pub(crate) sliding_range_positions: u32,
 }
 
 /// **The rule of `target`.** gfx1201: four pairs over ranges of 256 positions. A prompt wave of one seat is 64
@@ -789,12 +799,22 @@ pub(crate) struct Gemma4WalkRule {
 /// seats past 2K): four over 256 took 30, 417, 14 and 24 ms where one pair took 81, 1,216, 45 and 60; four over 512,
 /// 1,024 and 2,048 took 32 to 45 ms at 8K and 424 to 485 at 32K, two over 2,048 782 at 32K, eight over 256 418 at 32K
 /// (and 10 ms at one seat's decode) (`evidence/TF-P02-104/gemma4-amd-shared-walk-20261203.md`).
+///
+/// The sliding layers: four waves over ranges of 64. One seat's decode had one wave a head walk its whole window of 512
+/// keys, 1.4 ms of an 8 ms step. Stamped over the same phases (2K, 8K and 32K prompts; 32 decode steps of 1, 8 and 32
+/// seats), the sliding attention took 5.2, 19.0, 75.1, 44.9, 58.9 and 80.3 ms with one wave; four over 64 took 2.8,
+/// 10.5, 41.5, 18.4, 28.3 and 65.5, four over 128 3.0, 10.8, 42.8, 18.1, 28.2 and 65.1, eight over 64 3.4, 12.6,
+/// 50.5, 15.2, 25.9 and 70.6, eight over 32 about the same, sixteen over 32 5.7, 22.1, 88.0, 16.3, 35.8 and more. Served,
+/// four over 64 and eight over 64 decode one client within 1 % of each other and four is ahead at 32 clients
+/// (`evidence/TF-P02-104/gemma4-amd-sliding-walk-20261203.md`).
 #[must_use]
 pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
     match target {
         Gemma4Target::Gfx1201 => Gemma4WalkRule {
             pairs: GEMMA4_FULL_WALK_PAIRS,
             range_positions: GEMMA4_FULL_RANGE_POSITIONS,
+            sliding_waves: GEMMA4_SLIDING_WALK_WAVES,
+            sliding_range_positions: GEMMA4_SLIDING_RANGE_POSITIONS,
         },
     }
 }
@@ -807,6 +827,14 @@ pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 256;
 /// of every wave (2 KiB) and one pair's accumulators (32 KiB). The walk's exchange of partial scores, 2 KiB a pair (8 KiB),
 /// uses the same bytes before the fold.
 pub(crate) const GEMMA4_FULL_GROUP_SEGMENT: u32 = 34816;
+
+/// gfx1201's sliding waves (kernel-forge's `GEMMA4_SLIDING_WALK_WAVES`, emitted into the program).
+pub(crate) const GEMMA4_SLIDING_WALK_WAVES: u32 = 4;
+/// gfx1201's sliding range (kernel-forge's `GEMMA4_SLIDING_RANGE_POSITIONS`, emitted into the program).
+pub(crate) const GEMMA4_SLIDING_RANGE_POSITIONS: u32 = 64;
+/// Local memory of the sliding layers' attention (kernel-forge's `GEMMA4_SLIDING_GROUP_SEGMENT`): the fold's maxima and
+/// totals of every wave (2 KiB) and one wave's accumulators (16 KiB).
+pub(crate) const GEMMA4_SLIDING_GROUP_SEGMENT: u32 = 18432;
 
 /// Bytes of one seat's record of the tiled attention (kernel-forge's `SEAT_RECORD_BYTES`).
 pub(crate) const GEMMA4_SEAT_RECORD_BYTES: usize = 64;

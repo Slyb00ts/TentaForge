@@ -628,8 +628,13 @@ fn tile_rows(buffer: &MemoryBuffer, rows: usize, width: usize) -> Vec<u16> {
 /// wider per-layer input, against the gate and `PrefillHalf` apart. The reference tile is read through
 /// [`tile_half`], which is first held to `f32_to_fp16` of the reference's own values.
 ///
+/// **And a layer's end chained into the next layer's attention norm** (the review of `5b5e57fd3`): the add, the
+/// layer's output scale, the second norm of the stored, scaled rows and its tile in one dispatch answer the scaled norm,
+/// the norm and `PrefillHalf` apart.
+///
 /// **Mutation caught.** A tile lane storing its eight values `0, 1, 2, …` moves half of every row's halves; a
-/// second norm that adds into its output moves every value of `x'`.
+/// second norm that adds into its output moves every value of `x'`; a second norm that reads the sum before its
+/// scale moves every value of the chained `x`.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
@@ -743,6 +748,68 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
             .filter(|(a, b)| a != b)
             .count(),
     );
+    // **a layer's end chained into the next layer's attention norm**: `h = (h + norm(o) · w) · scale`, then
+    // `x = norm(h) · w'` and its tile, in one dispatch against the scaled norm, the norm and `PrefillHalf` apart
+    let scale = activations(1, hidden, 25);
+    let sb = buffer(&context, &floats(&scale));
+    let (h2_fused, h2_apart) = (
+        buffer(&context, &padded(&h, hidden)),
+        buffer(&context, &padded(&h, hidden)),
+    );
+    let (x2_fused, x2_apart) = (
+        buffer(&context, &padded(&[], hidden)),
+        buffer(&context, &padded(&[], hidden)),
+    );
+    let (tile2_fused, tile2_apart) = (
+        buffer(&context, &vec![0; width * hidden * 2]),
+        buffer(&context, &vec![0; width * hidden * 2]),
+    );
+    let chained = norm(h2_fused.va(), ob.va(), wb.va())
+        .adding()
+        .scaled_by(sb.va())
+        .then_norm(Some(w2b.va()), x2_fused.va())
+        .expect("the second norm")
+        .tiling(tile2_fused.va())
+        .expect("the tile");
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        chained.workgroups(),
+        &chained.kernarg(),
+    );
+    let ending = norm(h2_apart.va(), ob.va(), wb.va())
+        .adding()
+        .scaled_by(sb.va());
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        ending.workgroups(),
+        &ending.kernarg(),
+    );
+    let next = norm(x2_apart.va(), h2_apart.va(), w2b.va());
+    pass(
+        &mut runner,
+        Gemma4Kernel::Norm,
+        next.workgroups(),
+        &next.kernarg(),
+    );
+    half_tile(&mut runner, tile2_apart.va(), x2_apart.va(), hidden);
+    runner.flush().expect("ran");
+    let chain_differing = (
+        differing(
+            &bits(&h2_fused, rows * hidden),
+            &bits(&h2_apart, rows * hidden),
+        ),
+        differing(
+            &bits(&x2_fused, rows * hidden),
+            &bits(&x2_apart, rows * hidden),
+        ),
+        tile_rows(&tile2_fused, rows, hidden)
+            .iter()
+            .zip(&tile_rows(&tile2_apart, rows, hidden))
+            .filter(|(a, b)| a != b)
+            .count(),
+    );
     // the gates: rows of 6,144 read whole, and one layer's rows of 256 of a per-layer input 8,960 wide
     let mut gate_differing = Vec::new();
     for (k, stride) in [(6144_usize, None), (256, Some(8960_usize))] {
@@ -800,8 +867,9 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
     }
     println!(
         "gemma4_fused_tiles rows={rows} layout_off={layout_off} norm(h,x,tile)={norm_differing:?} \
-         gates(out,tile)={gate_differing:?}"
+         chain(h,x,tile)={chain_differing:?} gates(out,tile)={gate_differing:?}"
     );
+    assert_eq!(chain_differing, (0, 0, 0), "the chained layer end");
     assert_eq!(layout_off, 0, "the reference tile's layout");
     assert_eq!(norm_differing, (0, 0, 0));
     assert_eq!(gate_differing, vec![(0, 0), (0, 0)]);

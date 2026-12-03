@@ -415,8 +415,23 @@ const GEMMA4_SLIDING: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: GEMMA4_SEAT_TILES,
-    walk: None,
+    walk: Some(Walk {
+        pairs: GEMMA4_SLIDING_WALK_WAVES,
+        range_tiles: GEMMA4_SLIDING_RANGE_POSITIONS / TILE,
+    }),
 };
+
+/// **Waves Gemma 4's sliding layers' key walk is shared by** (gfx1201's row of the AMD backend's
+/// `gemma4_walk_rule`): a workgroup is this many waves of one head, each a unit of the [`Walk`] (a head
+/// is one wave's, so a unit is one wave where a full layer's is the split head's pair).
+pub const GEMMA4_SLIDING_WALK_WAVES: usize = 4;
+/// **Positions of one fixed range of the sliding walk**, from position zero (gfx1201's row of the same rule).
+pub const GEMMA4_SLIDING_RANGE_POSITIONS: usize = 64;
+/// Bytes of local memory Gemma 4's sliding layers' attention takes: the fold's every wave's maximum and total
+/// (`waves · 2 · 32 · 8`, a unit's slot of two halves of which only the first is written) and one wave's
+/// accumulators (`32 · 128 · 4`): 18,432 at four waves.
+pub const GEMMA4_SLIDING_GROUP_SEGMENT: usize =
+    GEMMA4_SLIDING_WALK_WAVES * 2 * 32 * 8 + 32 * 128 * 4;
 
 /// **Gemma 4's full layers**: eight heads of 512 over one key head, causal, two waves splitting a
 /// head; everything else [`GEMMA4_SLIDING`]'s.
@@ -619,10 +634,10 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         walk,
     } = geometry;
     assert!(
-        walk.is_none_or(|walk| split_head
-            && seats
+        walk.is_none_or(|walk| seats
             && CAUSAL
-            && radius.is_none()
+            // a sliding walk is one wave a unit (the window only moves where the walk starts)
+            && (split_head || radius.is_some())
             && !grouped
             && !narrow
             && !grid
@@ -633,8 +648,11 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             // a pair is left out of a row it saw no key of only because a hidden score is `-inf`
             // (an all-seats program's mask), so its maximum stays the walk's start
             && seat_tiles > 1),
-        "a walk shared over fixed ranges is the split head's causal all-seats walk"
+        "a walk shared over fixed ranges is a causal all-seats walk: the split head's, or a sliding one's"
     );
+    // **A unit of the walk** is the split head's pair of waves, or one wave of a sliding head: its
+    // ranges are walked without the pair's exchange, so a unit past its last range just stops
+    let units_of_one = walk.is_some() && !split_head;
     assert!(
         seat_tiles.is_power_of_two() && (seat_tiles == 1 || (seats && unit_scale && !grouped)),
         "a seat's slot of several tiles is an all-seats program's, its tile and head cut by a shift"
@@ -956,6 +974,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_add_u32 s22, s22, s47");
         out.line("s_add_u32 s23, s23, s47");
     }
+    if units_of_one {
+        out.comment("s48 the wave, the walk's unit; s45 zero, the fold's one half");
+        out.line("v_lshrrev_b32 v5, 5, v0");
+        out.line("v_readfirstlane_b32 s48, v5");
+        out.line("s_mov_b32 s45, 0");
+    }
     out.comment("this lane's query, absolute, and the first key its row of the score tile holds");
     out.line(&format!("v_lshlrev_b32 v{keyidx}, 3, v3"));
     out.line(&format!("v_add_u32 v{qidx}, s21, v2"));
@@ -1147,7 +1171,30 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line(&format!("s_cmp_lt_u32 s24, {radius}"));
         out.line("s_cselect_b32 s26, 0, s26");
         out.line(&format!("s_lshr_b32 s27, s26, {tile_shift}"));
+        if let Some(walk) = walk {
+            let Walk { pairs, range_tiles } = walk;
+            out.comment(
+                "**The wave's ranges of the window**: range k of the absolute key grid is wave k mod",
+            );
+            out.comment(
+                "waves'; this wave starts at its first range that reaches the window's first tile s27,",
+            );
+            out.comment(
+                "r0 + ((wave - r0) mod waves), at that range's first tile or the window's, the later",
+            );
+            out.line(&format!("s_lshr_b32 s59, s27, {}", range_tiles.ilog2()));
+            out.line("s_sub_u32 s58, s48, s59");
+            out.line(&format!("s_and_b32 s58, s58, {}", pairs - 1));
+            out.line("s_add_u32 s58, s58, s59");
+            out.line(&format!("s_lshl_b32 s58, s58, {}", range_tiles.ilog2()));
+            out.line("s_max_u32 s27, s27, s58");
+        }
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        if walk.is_some() {
+            out.comment("a wave with no range of the window publishes an empty sum");
+            out.line("s_cmp_ge_u32 s27, s25");
+            out.line("s_cbranch_scc1 .Lwalk_done");
+        }
     } else if grid {
         out.comment(
             "**The slice's walk**: s27 counts the slice's own tiles, which its table holds one after",
@@ -1225,7 +1272,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_cbranch_scc1 .Lwalked");
     }
     out.label(".Lkeytile");
-    if walk.is_some() {
+    if walk.is_some() && !units_of_one {
         out.comment("a pair past its last range steps through the exchange's barriers alone");
         out.line("s_cmp_ge_u32 s27, s25");
         out.line("s_cbranch_scc1 .Lpad");
@@ -1780,9 +1827,13 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         ));
         out.line("s_add_u32 s27, s27, s59");
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
-        out.label(".Lnext");
-        out.line("s_add_u32 s57, s57, 1");
-        out.line("s_cmp_lt_u32 s57, s56");
+        if units_of_one {
+            out.line("s_cmp_lt_u32 s27, s25");
+        } else {
+            out.label(".Lnext");
+            out.line("s_add_u32 s57, s57, 1");
+            out.line("s_cmp_lt_u32 s57, s56");
+        }
     } else {
         out.line(&format!("s_add_u32 s26, s26, {TILE}"));
         out.line("s_add_u32 s27, s27, 1");
@@ -1790,14 +1841,16 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     }
     out.line("s_cbranch_scc1 .Lkeytile");
     if let Some(walk) = walk {
-        out.line("s_branch .Lwalk_done");
-        out.label(".Lpad");
-        out.comment("the two barriers of a tile's exchange of partial scores");
-        for _ in 0..2 {
-            out.line("s_barrier_signal -1");
-            out.line("s_barrier_wait -1");
+        if !units_of_one {
+            out.line("s_branch .Lwalk_done");
+            out.label(".Lpad");
+            out.comment("the two barriers of a tile's exchange of partial scores");
+            for _ in 0..2 {
+                out.line("s_barrier_signal -1");
+                out.line("s_barrier_wait -1");
+            }
+            out.line("s_branch .Lnext");
         }
-        out.line("s_branch .Lnext");
         out.label(".Lwalk_done");
         walk_fold(
             &mut out, walk, o, maxv, den, qf, kaddr, s, negbig, DIM_TILES,
