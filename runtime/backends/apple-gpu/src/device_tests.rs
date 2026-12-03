@@ -3164,6 +3164,73 @@ fn gemm_speed() {
     }
 }
 
+/// **Diagnostic: Qwen3-Reranker 4B's products at a pass of 8,192 rows** (ignored; prints `RRPRODUCT`): the served BF16
+/// prompt product at each of the layer's shapes (q, k and v, o, gate and up, down: 2,560 hidden, 32 query and 8 key
+/// heads of 128, 9,728 feed-forward), the best of eight runs after a warm one, beside the same shape's PyTorch MPS time
+/// (`apple-reranker-products-20261203.py`). FLOPs: `2 M N K`. The digest (FNV-1a over the output) is how a layout probe is
+/// held to the served bits (`evidence/TF-P02-104/apple-product-tile-band-20261203.md`).
+#[test]
+#[ignore = "a timing diagnostic"]
+fn diagnostic_reranker_products_at_8192_rows() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_4b4b);
+    let tokens = 8_192u32;
+    for (label, rows, columns) in [
+        ("warm", 4_096u32, 2_560u32),
+        ("q", 4_096, 2_560),
+        ("k v", 1_024, 2_560),
+        ("o", 2_560, 4_096),
+        ("gate up", 9_728, 2_560),
+        ("down", 2_560, 9_728),
+    ] {
+        // The values are not read for a check: BF16 bits of magnitudes about 2^-8 to 2^-7, any lane order.
+        let matrix: Vec<u8> = (0..rows as usize * columns as usize)
+            .flat_map(|_| {
+                [
+                    (numbers.next() & 0xff) as u8,
+                    0x3b | ((numbers.next() & 1) << 7) as u8,
+                ]
+            })
+            .collect();
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| numbers.signed_unit())
+            .collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(tokens * columns, &source, &mut half)
+                .expect("a conversion")])
+            .expect("it runs");
+        let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+        let shape = GemmShape::new(BlockFormat::Bf16, tokens, rows, columns).expect("a shape");
+        let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+        let mut best = f64::MAX;
+        for _ in 0..9 {
+            let report = device
+                .run(&[kernels
+                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
+                    .expect("a dispatch")])
+                .expect("it runs");
+            best = best.min(report.gpu_seconds);
+        }
+        let digest = output
+            .as_bytes()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "RRPRODUCT {label} served: {tokens} x {rows} x {columns}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
+            best * 1e3,
+            flops / best / 1e12
+        );
+    }
+}
+
 /// **The narrow token tile writes the bits of the wide one.** The tile only cuts the grid of
 /// threadgroups; a SIMD group owns the same 32 token rows by the same weight columns and walks K in
 /// the same order, so every output element is the same sum. Held bit for bit across formats, token

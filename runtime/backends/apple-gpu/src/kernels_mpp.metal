@@ -2794,6 +2794,14 @@ inline uint matrix_k(uint position) {
 constant uint NAX_BN = MPP_TILE_N;
 constant uint NAX_BK = MPP_KC;
 constant uint NAX_BKP = MPP_KC + 8;
+// The token tiles of a band of the prompt product's grid (`nax_gemm_run`), for a pass of at least NAX_TILE_BAND_TOKENS
+// rows; a shorter pass keeps the grid's own order (a band of one). On the M5 Max, Qwen3-Reranker 4B's BF16 products at
+// 8,192 rows (`diagnostic_reranker_products_at_8192_rows`) ran 7 to 16 % faster at 8 than in the grid's order (q and gate/up 7 %, down 16 %), and
+// slower at 2, 16 and 32 than at 8; the decoders' products at 256 and 512 rows (`gemm_speed`) gained nothing, some
+// were slower, so they keep the grid's order. Either order gives every tile the same sums
+// (`the_tile_band_writes_the_grid_orders_bits` holds a banded pass with a short last band to the grid's order).
+constant uint NAX_TILE_BAND = 8;
+constant uint NAX_TILE_BAND_TOKENS = 4096;
 
 template <uint Format, bool Quads, uint BM>
 inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
@@ -2812,6 +2820,19 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
     constexpr uint span = (Format == MPP_FORMAT_Q4K || Format == MPP_FORMAT_Q5K) ? 64 : 32;
     static_assert(SM % 16 == 0 && SN % 32 == 0, "a SIMD group's block is whole fragments");
 
+    // **The tiles in bands** (`NAX_TILE_BAND`): a long pass's threadgroups are taken a band of token tiles at a time, the
+    // row tiles across the band, so the tiles in flight share their activation rows and weight rows in the cache. Only
+    // which threadgroup computes a tile moves; every tile's sums are the same.
+    {
+        const uint across = (params.rows + NAX_BN - 1) / NAX_BN;
+        const uint down = (params.tokens + BM - 1) / BM;
+        const uint linear = tile.y * across + tile.x;
+        const uint tall = params.tokens >= NAX_TILE_BAND_TOKENS ? NAX_TILE_BAND : 1;
+        const uint band = linear / (across * tall);
+        const uint within = linear % (across * tall);
+        const uint height = min(tall, down - band * tall);
+        tile = uint2(within / height, band * tall + within % height);
+    }
     const uint first_row = tile.x * NAX_BN;
     const uint first_token = tile.y * BM;
     const uint columns = params.columns;

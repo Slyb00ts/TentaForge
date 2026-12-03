@@ -1439,6 +1439,83 @@ fn encoder_pass_products_at_8192_rows() {
     }
 }
 
+/// **The band order writes the grid order's bits** (`NAX_TILE_BAND`): from `NAX_TILE_BAND_TOKENS` rows the prompt product
+/// takes its threadgroups a band of token tiles at a time. A pass of 4,296 token rows (a token-tile count no multiple of
+/// the band at either token tile, so a short last band) over three row tiles of 192 weight rows writes its first 4,095
+/// rows the bits of a 4,095-row pass, which keeps the grid's order, and every row a finite one, in the Q8 step, BF16,
+/// Q4_K and Q6_K.
+///
+/// **Mutation.** Drop the band's row offset (`within % height`), or take every band whole (`height = tall`): tiles are
+/// never computed, their rows stay the NaN the output was filled with, and this fails.
+#[test]
+fn the_tile_band_writes_the_grid_orders_bits() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x7117_4296);
+    let (rows, columns, below, banded) = (192_u32, 6_144_u32, 4_095_u32, 4_296_u32);
+    for format in [
+        BlockFormat::Q8Step,
+        BlockFormat::Bf16,
+        BlockFormat::Q4K,
+        BlockFormat::Q6K,
+    ] {
+        if !kernels.mpp_gemm_serves(format, rows, columns) {
+            eprintln!("{format:?}: the matrix-unit kernels do not serve it here: skipped");
+            continue;
+        }
+        let matrix = match format {
+            BlockFormat::Q8Step | BlockFormat::Bf16 => {
+                tile_residents(&mut numbers, rows, columns)
+                    .into_iter()
+                    .find(|(_, at, _)| *at == format)
+                    .expect("a resident")
+                    .2
+            }
+            _ => block_matrix(&mut numbers, format, rows, columns),
+        };
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = crate::test_support::round_half(
+            &(0..banded * columns)
+                .map(|_| numbers.signed_unit())
+                .collect::<Vec<f32>>(),
+        );
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (banded * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(banded * columns, &source, &mut half)
+                .expect("a conversion")])
+            .expect("it converts");
+        let mut answers = Vec::new();
+        for tokens in [below, banded] {
+            let shape = GemmShape::new(format, tokens, rows, columns)
+                .and_then(|shape| shape.with_group_shift(0))
+                .expect("a shape");
+            let mut output = filled(device, &vec![0xff_u8; (tokens * rows) as usize * 4]);
+            device
+                .run(&[kernels
+                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
+                    .expect("a dispatch")])
+                .expect("it runs");
+            answers.push(read(&output));
+        }
+        assert!(
+            answers
+                .iter()
+                .all(|answer| answer.iter().all(|value| value.is_finite())),
+            "{format:?}: every row written"
+        );
+        for (index, (grid, band)) in answers[0].iter().zip(&answers[1]).enumerate() {
+            assert_eq!(
+                grid.to_bits(),
+                band.to_bits(),
+                "{format:?}: element {index} differs between {below} and {banded} rows"
+            );
+        }
+    }
+}
+
 /// **A row's bits at the long pass's edge** (`kernels::MPP_LONG_PASS_COLUMNS`): the served product (`gemm_mpp_f16`,
 /// whose token tile follows the pass's rows) of 6,144 columns over 4,095 and 4,096 token rows in the Q8 step, BF16 and
 /// Q4_K, and over 8,191 and 8,192 in Q6_K, writes every shared row the same bits, and the same bits as those rows' first
