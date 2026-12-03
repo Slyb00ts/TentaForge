@@ -70,6 +70,25 @@ struct Geometry {
     /// amendment of 2026-12-02): a seat's rows are up to this many tiles of sixteen, and a workgroup
     /// whose tile starts past its seat's tokens ends at once. One for a draft block.
     seat_tiles: usize,
+    /// **Pairs of waves a workgroup's key walk is shared by, over fixed ranges of the absolute key
+    /// grid** (Gemma 4's full layers, 2026-12-03): see [`Walk`]. `None` walks one pair over every tile.
+    walk: Option<Walk>,
+}
+
+/// **A key walk shared by pairs of waves over fixed absolute ranges** (Gemma 4's full layers; the
+/// AMD backend's `gemma4_walk_rule`, a table row per architecture). The key grid is cut into ranges
+/// of `range_tiles` sixteen-key tiles from position zero; range `k` is walked by pair `k mod pairs`,
+/// each pair its ranges in ascending order as one running softmax. The pairs step in lockstep (the
+/// split head's exchange is a workgroup barrier): a pair past its last range runs the barriers alone.
+/// Pair 0 then folds every pair's maximum, total and accumulator in pair order, a pair that saw no
+/// key of a row (its maximum still the walk's start and its total zero) left out of that row. A row's
+/// bits are a function of its own position: a row within the first range is the one-pair walk's bits.
+#[derive(Clone, Copy)]
+struct Walk {
+    /// Pairs of waves (each pair the split head's two waves).
+    pairs: usize,
+    /// Sixteen-key tiles a range holds.
+    range_tiles: usize,
 }
 
 impl Geometry {
@@ -109,6 +128,7 @@ const QWEN35: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **One card's share of `qwen35`'s heads on a tensor-parallel group** (TF-P02-095 S13 for the
@@ -132,6 +152,7 @@ const fn qwen35_share(key_heads: usize) -> Geometry {
         key_splits: 1,
         grid: false,
         seat_tiles: 1,
+        walk: None,
     }
 }
 
@@ -154,6 +175,7 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
         key_splits: 1,
         grid: false,
         seat_tiles: 1,
+        walk: None,
     }
 }
 
@@ -165,6 +187,7 @@ const fn qwen35_grid(key_heads: usize) -> Geometry {
     Geometry {
         grid: true,
         seat_tiles: 1,
+        walk: None,
         ..qwen35_share(key_heads)
     }
 }
@@ -186,6 +209,7 @@ const QWEN3: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **The routed engine's layers** (OLMoE-1B-7B, ADR-0066 amendment of 2026-11-05): sixteen heads of
@@ -206,6 +230,7 @@ const MHA128: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
@@ -224,6 +249,7 @@ const QWEN3_32: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
@@ -243,6 +269,7 @@ const LLAMA_BIDIRECTIONAL: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **The DFlash drafter's attention** (TF-P02-021): thirty-two heads of one hundred and
@@ -264,6 +291,7 @@ const DFLASH: Geometry = Geometry {
     key_splits: DFLASH_KEY_SPLITS,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **Workgroups the DSpine drafter's attention cuts each head's key walk into** (TF-P02-104 S3): its
@@ -297,6 +325,7 @@ const DSPINE: Geometry = Geometry {
     key_splits: DSPINE_KEY_SPLITS,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 /// **One rank's share of the DSpine drafter's heads over a tensor pair** (TF-P02-104 S4, the drafter
@@ -339,6 +368,7 @@ const GEMMA_SLIDING: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 const GEMMA_FULL: Geometry = Geometry {
@@ -355,6 +385,7 @@ const GEMMA_FULL: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: 1,
+    walk: None,
 };
 
 pub fn write_gemma_sliding() -> String {
@@ -383,6 +414,7 @@ const GEMMA4_SLIDING: Geometry = Geometry {
     key_splits: 1,
     grid: false,
     seat_tiles: GEMMA4_SEAT_TILES,
+    walk: None,
 };
 
 /// **Gemma 4's full layers**: eight heads of 512 over one key head, causal, two waves splitting a
@@ -392,8 +424,21 @@ const GEMMA4_FULL: Geometry = Geometry {
     query_stride: 4096,
     radius: None,
     split_head: true,
+    walk: Some(Walk {
+        pairs: GEMMA4_FULL_WALK_PAIRS,
+        range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
+    }),
     ..GEMMA4_SLIDING
 };
+
+/// **Pairs of waves Gemma 4's full layers' key walk is shared by** (gfx1201's row of the AMD backend's
+/// `gemma4_walk_rule`): a workgroup is this many pairs of the split head's two waves.
+pub const GEMMA4_FULL_WALK_PAIRS: usize = 4;
+/// **Positions of one fixed range of that walk**, from position zero (gfx1201's row of the same rule).
+pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 256;
+/// Bytes of local memory Gemma 4's full layers' attention takes: each pair's exchange of partial scores
+/// during the walk; then, for the fold, every wave's maximum and total and one pair's accumulators.
+pub const GEMMA4_FULL_GROUP_SEGMENT: usize = GEMMA4_FULL_WALK_PAIRS * 2 * 32 * 8 + 2 * 32 * 128 * 4;
 
 /// **Gemma 4's prompt and decode attention over every seat of a wave in one dispatch**: a record a
 /// seat (a dispatch's argument block, [`SEAT_RECORD_BYTES`]) and a slot of
@@ -568,7 +613,22 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         key_splits: _,
         grid,
         seat_tiles,
+        walk,
     } = geometry;
+    assert!(
+        walk.is_none_or(|walk| split_head
+            && seats
+            && CAUSAL
+            && radius.is_none()
+            && !grouped
+            && !narrow
+            && !grid
+            && geometry.key_splits == 1
+            && walk.pairs.is_power_of_two()
+            && walk.pairs > 1
+            && walk.range_tiles.is_power_of_two()),
+        "a walk shared over fixed ranges is the split head's causal all-seats walk"
+    );
     assert!(
         seat_tiles.is_power_of_two() && (seat_tiles == 1 || (seats && unit_scale && !grouped)),
         "a seat's slot of several tiles is an all-seats program's, its tile and head cut by a shift"
@@ -880,6 +940,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("v_lshrrev_b32 v5, 5, v0");
         out.line("v_readfirstlane_b32 s47, v5");
         out.line("s_nop 1");
+        if walk.is_some() {
+            out.comment("s48 the pair of waves, s45 and s47 the wave's half of the head");
+            out.line("s_lshr_b32 s48, s47, 1");
+            out.line("s_and_b32 s47, s47, 1");
+            out.line("s_mov_b32 s45, s47");
+        }
         out.line("s_lshl_b32 s47, s47, 8");
         out.line("s_add_u32 s22, s22, s47");
         out.line("s_add_u32 s23, s23, s47");
@@ -1088,6 +1154,24 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line(&format!("s_lshl_b32 s26, s60, {tile_shift}"));
         out.line(&format!("s_lshl_b32 s62, s61, {tile_shift}"));
         out.line(&format!("s_lshl_b32 s25, s25, {tile_shift}"));
+    } else if let Some(walk) = walk {
+        let Walk { pairs, range_tiles } = walk;
+        let cycle = pairs * range_tiles;
+        out.comment(
+            "**The pair's ranges**: range k of the absolute key grid is pair k mod pairs'; this",
+        );
+        out.comment(
+            "pair starts at its first, s27 the tile and s26 its position. s56 is the iterations",
+        );
+        out.comment("every pair steps through, the first pair's tile count, s57 the iteration.");
+        out.line(&format!("s_mul_i32 s27, s48, {range_tiles}"));
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        out.line(&format!("s_lshr_b32 s56, s25, {}", cycle.ilog2()));
+        out.line(&format!("s_lshl_b32 s56, s56, {}", range_tiles.ilog2()));
+        out.line(&format!("s_and_b32 s57, s25, {}", cycle - 1));
+        out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
+        out.line("s_add_u32 s56, s56, s57");
+        out.line("s_mov_b32 s57, 0");
     } else {
         out.line("s_mov_b32 s26, 0");
         out.line("s_mov_b32 s27, 0");
@@ -1135,6 +1219,11 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_cbranch_scc1 .Lwalked");
     }
     out.label(".Lkeytile");
+    if walk.is_some() {
+        out.comment("a pair past its last range steps through the exchange's barriers alone");
+        out.line("s_cmp_ge_u32 s27, s25");
+        out.line("s_cbranch_scc1 .Lpad");
+    }
     if narrow {
         out.comment(
             "**Where this tile is, from the block table**, in the three units this cache is",
@@ -1673,12 +1762,41 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_add_u32 s26, s26, s62");
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s26, s25");
+    } else if let Some(walk) = walk {
+        let Walk { pairs, range_tiles } = walk;
+        out.comment("the next tile, past the other pairs' ranges at the end of one of this pair's");
+        out.line("s_add_u32 s27, s27, 1");
+        out.line(&format!("s_and_b32 s59, s27, {}", range_tiles - 1));
+        out.line("s_cmp_eq_u32 s59, 0");
+        out.line(&format!(
+            "s_cselect_b32 s59, {}, 0",
+            (pairs - 1) * range_tiles
+        ));
+        out.line("s_add_u32 s27, s27, s59");
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        out.label(".Lnext");
+        out.line("s_add_u32 s57, s57, 1");
+        out.line("s_cmp_lt_u32 s57, s56");
     } else {
         out.line(&format!("s_add_u32 s26, s26, {TILE}"));
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s27, s25");
     }
     out.line("s_cbranch_scc1 .Lkeytile");
+    if let Some(walk) = walk {
+        out.line("s_branch .Lwalk_done");
+        out.label(".Lpad");
+        out.comment("the two barriers of a tile's exchange of partial scores");
+        for _ in 0..2 {
+            out.line("s_barrier_signal -1");
+            out.line("s_barrier_wait -1");
+        }
+        out.line("s_branch .Lnext");
+        out.label(".Lwalk_done");
+        walk_fold(
+            &mut out, walk, o, maxv, den, qf, kaddr, s, negbig, DIM_TILES,
+        );
+    }
     if geometry.key_splits > 1 {
         split_fold(&mut out, geometry, o, maxv, den, DIM_TILES);
     }
@@ -1745,6 +1863,142 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     out.line("s_mov_b32 exec_lo, s33");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The fold of a walk shared by pairs** ([`Walk`]). Every wave publishes its rows' maximum and
+/// total in local memory (`[pair][half][lane]`, 8 bytes); the first pair takes the largest maximum of
+/// the pairs, in pair order, scales its own accumulator and total to it, then takes each other pair's
+/// in turn as that pair publishes it (`[half][quad][lane]`, one pair's 32 KiB at a time): a row's
+/// factor `exp(m - top)` times the pair's sums, added in pair order. A pair whose maximum is still the
+/// walk's start and whose total is zero saw no key of that row and is left out of it, so a row inside
+/// the first range keeps the one-pair walk's bits (its own factor is `exp(0) = 1`). The other pairs end
+/// here; the first goes on to the division and the store.
+#[allow(clippy::too_many_arguments)]
+fn walk_fold(
+    out: &mut Source,
+    walk: Walk,
+    o: usize,
+    maxv: usize,
+    den: usize,
+    partial: usize,
+    address: usize,
+    free: usize,
+    negbig: usize,
+    dim_tiles: usize,
+) {
+    let pairs = walk.pairs;
+    let quads = 2 * dim_tiles;
+    // the first pair's partials are loaded in two batches of this many quads, into the query's registers
+    let batch = 16;
+    assert!(quads.is_multiple_of(batch) && den == maxv + 1);
+    let (factor, top, held) = (free, free + 1, free + 2);
+    let partials_at = pairs * 512;
+    let slot = |out: &mut Source| {
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+    };
+    out.comment("every wave's maximum and total, at [pair][half][lane]");
+    out.line(&format!("v_lshlrev_b32 v{address}, 3, v1"));
+    out.line("s_lshl_b32 s49, s48, 1");
+    out.line("s_add_u32 s49, s49, s45");
+    out.line("s_lshl_b32 s49, s49, 8");
+    out.line(&format!("v_add_u32 v{address}, s49, v{address}"));
+    out.line(&format!("ds_store_b64 v{address}, v[{maxv}:{den}]"));
+    out.line("s_wait_dscnt 0x0");
+    slot(out);
+    out.comment("this half's lane of the first pair's maxima, and of a pair's published partials");
+    out.line(&format!("v_lshlrev_b32 v{address}, 3, v1"));
+    out.line("s_lshl_b32 s49, s45, 8");
+    out.line(&format!("v_add_u32 v{address}, s49, v{address}"));
+    out.line(&format!("v_lshlrev_b32 v{}, 4, v1", address + 1));
+    out.line("s_lshl_b32 s49, s45, 14");
+    out.line(&format!("s_add_u32 s49, s49, {partials_at}"));
+    out.line(&format!("v_add_u32 v{0}, s49, v{0}", address + 1));
+    out.line("s_cmp_lg_u32 s48, 0");
+    out.line("s_cbranch_scc1 .Lgive");
+    out.comment("the first pair: the largest maximum of the pairs, in pair order");
+    out.line(&format!("v_mov_b32 v{top}, v{maxv}"));
+    for pair in 1..pairs {
+        out.line(&format!(
+            "ds_load_b64 v[{held}:{}], v{address} offset:{}",
+            held + 1,
+            pair * 512
+        ));
+        out.line("s_wait_dscnt 0x0");
+        out.line(&format!("v_max_f32 v{top}, v{top}, v{held}"));
+    }
+    let exponent = |out: &mut Source, from: usize| {
+        out.line(&format!("v_sub_f32 v{factor}, v{from}, v{top}"));
+        out.line(&format!("v_mul_f32 v{factor}, 0x3fb8aa3b, v{factor}"));
+        out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
+        out.line("s_nop 1");
+    };
+    exponent(out, maxv);
+    out.line(&format!("v_mul_f32 v{den}, v{den}, v{factor}"));
+    for index in 0..8 * dim_tiles {
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v{factor}", o + index));
+    }
+    for pair in 1..pairs {
+        out.comment(&format!("pair {pair}'s sums, published"));
+        slot(out);
+        out.line(&format!(
+            "ds_load_b64 v[{held}:{}], v{address} offset:{}",
+            held + 1,
+            pair * 512
+        ));
+        out.line("s_wait_dscnt 0x0");
+        exponent(out, held);
+        for first in (0..quads).step_by(batch) {
+            for quad in 0..batch {
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v{} offset:{}",
+                    partial + 4 * quad,
+                    partial + 4 * quad + 3,
+                    address + 1,
+                    (first + quad) * 512
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+            out.comment("a row this pair saw no key of is left out");
+            out.line(&format!("v_cmp_ne_u32_e32 vcc_lo, v{held}, v{negbig}"));
+            out.line(&format!("v_cmp_neq_f32_e64 s34, 0, v{}", held + 1));
+            out.line("s_or_b32 vcc_lo, vcc_lo, s34");
+            out.line("s_and_saveexec_b32 s35, vcc_lo");
+            if first == 0 {
+                out.line(&format!("v_fmac_f32 v{den}, v{}, v{factor}", held + 1));
+            }
+            for index in 0..4 * batch {
+                out.line(&format!(
+                    "v_fmac_f32 v{}, v{}, v{factor}",
+                    o + 4 * first + index,
+                    partial + index
+                ));
+            }
+            out.line("s_mov_b32 exec_lo, s35");
+        }
+        slot(out);
+    }
+    out.line("s_branch .Lfolded");
+    out.label(".Lgive");
+    for pair in 1..pairs {
+        out.line(&format!("s_cmp_lg_u32 s48, {pair}"));
+        out.line(&format!("s_cbranch_scc1 .Lgiven{pair}"));
+        for quad in 0..quads {
+            out.line(&format!(
+                "ds_store_b128 v{}, v[{}:{}] offset:{}",
+                address + 1,
+                o + 4 * quad,
+                o + 4 * quad + 3,
+                quad * 512
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        out.label(&format!(".Lgiven{pair}"));
+        slot(out);
+        slot(out);
+    }
+    out.line("s_endpgm");
+    out.label(".Lfolded");
 }
 
 /// Elements of one grid record: a query head's 256 accumulator elements, its maximum and total, and

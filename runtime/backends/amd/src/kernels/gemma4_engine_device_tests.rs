@@ -443,27 +443,26 @@ fn relative_to(got: &[f32], want: &[f32]) -> f64 {
         / largest
 }
 
-/// The distance of a row's two largest values over its largest magnitude.
-fn top_two_gap(row: &[f32]) -> f64 {
-    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for value in row {
-        if *value > first {
-            (first, second) = (*value, first);
-        } else if *value > second {
-            second = *value;
+/// The indices of a row's two largest values, the largest first.
+fn top_two(row: &[f32]) -> (usize, usize) {
+    let (mut first, mut second) = (0, usize::MAX);
+    for (index, value) in row.iter().enumerate().skip(1) {
+        if *value > row[first] {
+            (first, second) = (index, first);
+        } else if second == usize::MAX || *value > row[second] {
+            second = index;
         }
     }
-    let largest = row
-        .iter()
-        .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
-    (f64::from(first) - f64::from(second)) / largest
+    (first, second)
 }
 
 /// **The engine answers each row of the CPU oracle's logits within twice the oracle's own drift on that row, and its
-/// greedy token wherever the oracle's top two lie farther apart than that drift** (the 3090's ruling of 2026-12-03 for
-/// slices 5 and 6): the oracle's drift on a row is its distance from the oracle run with the last bit of every third
-/// norm value flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the definition's own sensitivity to a
-/// reduction's last bit, measured on the same rows; a near-tie inside it is reported, not failed. Prompts of 1, 2, 8 and
+/// greedy token wherever the oracle's top two are no near-tie** (the 3090's ruling of 2026-12-03 for slices 5 and 6,
+/// the near-tie tightened the same day): the oracle's drift on a row is its distance from the oracle run with the last
+/// bit of every third norm value flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the definition's own
+/// sensitivity to a reduction's last bit, measured on the same rows. A row is a near-tie, reported and not failed,
+/// only where the gap between the oracle's top two logits is smaller than twice that gap's own change under the
+/// flipped bit (the same two tokens' logits in the flipped run); everywhere else the greedy token is equal. Prompts of 1, 2, 8 and
 /// 64 tokens, one of 530 (past the sliding window of 512 and two tiles of 256) with four decode tokens, and the real
 /// question of [`CAPITAL_OF_FRANCE`] in E2B's chat template with the oracle's own four greedy tokens after it, on E2B's
 /// own image. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
@@ -512,17 +511,16 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
                 got.iter().all(|value| value.is_finite()),
                 "{name} row {row}"
             );
-            let (error, drift, gap) = (
-                relative_to(got, want),
-                relative_to(drifted, want),
-                top_two_gap(want),
-            );
+            let (error, drift) = (relative_to(got, want), relative_to(drifted, want));
+            let (first, second) = top_two(want);
+            let gap = f64::from(want[first]) - f64::from(want[second]);
+            let gap_change = (gap - (f64::from(drifted[first]) - f64::from(drifted[second]))).abs();
             let greedy_equal = argmax(got) == argmax(want);
-            let near_tie = gap <= drift;
+            let near_tie = gap < 2.0 * gap_change;
             println!(
                 "gemma4_engine_against_oracle case={name} prompt={} row={row} relative={error:.3e} \
-                 oracle_drift={drift:.3e} bound={:.3e} top_two_gap={gap:.3e} greedy={} \
-                 oracle_greedy={} near_tie={near_tie}",
+                 oracle_drift={drift:.3e} bound={:.3e} top_two_gap={gap:.3e} gap_change={gap_change:.3e} \
+                 greedy={} oracle_greedy={} near_tie={near_tie}",
                 prompt.len(),
                 2.0 * drift,
                 argmax(got),
@@ -546,7 +544,9 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 
 /// **The gfx1201 golden**: the FNV-1a digest of every logits row's bits, each row finite, for the question of
 /// [`CAPITAL_OF_FRANCE`] with the oracle's four greedy tokens after it, and for a prompt of 530 tokens with four decode
-/// tokens; frozen from card 1 (an R9700, gfx1201) on 2026-12-03 with the products the dense engine's. Bits are equal
+/// tokens; frozen from card 1 (an R9700, gfx1201) on 2026-12-03 with the products the dense engine's, the 530 tokens'
+/// again the same day with the full layers' walk shared over `gemma4_walk_rule`'s ranges (its rows past the first range
+/// fold the pairs; the question's rows all lie inside it and kept their digest). Bits are equal
 /// within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
@@ -554,7 +554,7 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 fn the_engines_logits_answer_the_gfx1201_golden() {
     const GOLDEN: [(&str, u64); 2] = [
         ("capital-of-france", 0xab59_af0d_1833_89fe),
-        ("tokens-530", 0x69f9_7f5b_29cc_31f7),
+        ("tokens-530", 0xe700_9127_5851_d9c0),
     ];
     let image = Image::read();
     let context = card();

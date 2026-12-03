@@ -145,9 +145,9 @@ impl Gemma4Kernel {
             Self::Rotary | Self::Gather | Self::ScaleAdd | Self::KvWrite => {
                 GEMMA4_ELEMENT_THREADS as u16
             }
-            // a wave a head of 256; two split a head of 512
+            // a wave a head of 256; two split a head of 512, a pair of them each of the walk's pairs
             Self::AttentionTiledSliding => 32,
-            Self::AttentionTiledFull => 64,
+            Self::AttentionTiledFull => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -184,8 +184,8 @@ impl Gemma4Kernel {
         }
         match self {
             Self::Norm => 32,
-            // the two waves' partial scores
-            Self::AttentionTiledFull => 2048,
+            // each pair's partial scores, then the fold
+            Self::AttentionTiledFull => GEMMA4_FULL_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -678,6 +678,55 @@ pub(crate) struct PoolPlace {
 /// **Query tiles of sixteen rows one seat's slot of the tiled attention holds** (kernel-forge's
 /// `GEMMA4_TILED_SLOT_TILES`): a wave's rows of one seat.
 pub(crate) const GEMMA4_TILED_SLOT_TILES: u32 = 8;
+/// **The cards Gemma 4's attention programs are written for**, each a row of [`gemma4_walk_rule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gemma4Target {
+    /// RDNA4 (the R9700): 64 compute units.
+    Gfx1201,
+}
+
+/// The card this backend's programs are written for.
+pub(crate) const GEMMA4_TARGET: Gemma4Target = Gemma4Target::Gfx1201;
+
+/// **How a card shares a full layer's key walk** (2026-12-03, the coordinator's lever after the dense products).
+/// A workgroup of the full layers' attention is `pairs` pairs of the split head's two waves; the key grid is cut
+/// into ranges of `range_positions` from position zero, range `k` walked by pair `k mod pairs` as one running softmax
+/// over its ranges in ascending order, and the first pair folds the pairs in pair order. Part of the numerics of a
+/// row on that card (its golden carries them): a function of the row's own position and the target, never of its
+/// batch, its chunk or the seats beside it. A row within the first range is the one-pair walk's bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gemma4WalkRule {
+    /// Pairs of waves a workgroup holds.
+    pub(crate) pairs: u32,
+    /// Positions of one range.
+    pub(crate) range_positions: u32,
+}
+
+/// **The rule of `target`.** gfx1201: four pairs over ranges of 256 positions. A prompt wave of one seat is 64
+/// workgroups of the full layers, which at two waves each left one wave a SIMD of the card's 128 and the walk of a
+/// 32K prompt 1,216 ms of its 2,902 (`evidence/TF-P02-104/gemma4-amd-dense-products-20261203.md`). Measured over the
+/// pairs and the range (the full layers' stamped time at an 8K and a 32K prompt and 32 decode steps of one and of eight
+/// seats past 2K): four over 256 took 30, 417, 14 and 24 ms where one pair took 81, 1,216, 45 and 60; four over 512,
+/// 1,024 and 2,048 took 32 to 45 ms at 8K and 424 to 485 at 32K, two over 2,048 782 at 32K, eight over 256 418 at 32K
+/// (and 10 ms at one seat's decode) (`evidence/TF-P02-104/gemma4-amd-shared-walk-20261203.md`).
+#[must_use]
+pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
+    match target {
+        Gemma4Target::Gfx1201 => Gemma4WalkRule {
+            pairs: GEMMA4_FULL_WALK_PAIRS,
+            range_positions: GEMMA4_FULL_RANGE_POSITIONS,
+        },
+    }
+}
+
+/// gfx1201's pairs (kernel-forge's `GEMMA4_FULL_WALK_PAIRS`, emitted into the program).
+pub(crate) const GEMMA4_FULL_WALK_PAIRS: u32 = 4;
+/// gfx1201's range (kernel-forge's `GEMMA4_FULL_RANGE_POSITIONS`, emitted into the program).
+pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 256;
+/// Local memory of the full layers' attention (kernel-forge's `GEMMA4_FULL_GROUP_SEGMENT`): each pair's exchange of
+/// partial scores during the walk, then every wave's maximum and total and one pair's accumulators for the fold.
+pub(crate) const GEMMA4_FULL_GROUP_SEGMENT: u32 = 34816;
+
 /// Bytes of one seat's record of the tiled attention (kernel-forge's `SEAT_RECORD_BYTES`).
 pub(crate) const GEMMA4_SEAT_RECORD_BYTES: usize = 64;
 

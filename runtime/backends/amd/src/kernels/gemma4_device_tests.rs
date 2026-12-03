@@ -11,9 +11,9 @@ use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments, PoolPlace,
-    RotaryArguments, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
-    tiled_attention_workgroups,
+    GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments,
+    PoolPlace, RotaryArguments, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
+    gemma4_walk_rule, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -932,34 +932,42 @@ fn layout(layers: usize, owning: usize, key_heads: usize) -> (ModelShape, KvRows
 struct Pool {
     keys: Vec<u16>,
     values: Vec<u16>,
-    /// A seat's blocks, its table row `SEAT_ENTRIES` entries apart.
+    /// A seat's blocks, its table row `entries` entries apart.
     table: Vec<u32>,
     /// The elements of a pool row.
     row: usize,
+    /// Positions of an arena.
+    positions: usize,
+    /// Entries of a seat's table row.
+    entries: usize,
 }
-
-const POOL_BLOCKS: usize = 128;
-const POOL_POSITIONS: usize = POOL_BLOCKS * 16;
-const SEAT_ENTRIES: usize = 80;
 
 impl Pool {
     fn new(rows: &KvRows) -> Self {
+        Self::with(rows, 128, &[8, 50, 70], 80)
+    }
+
+    /// A pool of `blocks` blocks an arena, its seats holding `seats` blocks each through table rows of `entries`.
+    fn with(rows: &KvRows, blocks: usize, seats: &[usize], entries: usize) -> Self {
         let row = rows.row_elements();
+        let positions = blocks * 16;
         let half = |seed: u64| -> Vec<u16> {
-            activations(rows.rows() * POOL_POSITIONS, row, seed)
+            activations(rows.rows() * positions, row, seed)
                 .into_iter()
                 .map(|value| tenta_quant::encode::f32_to_fp16(value * 0.8))
                 .collect()
         };
-        // the physical blocks in a shuffled order: 37 is prime to 128
-        let order: Vec<u32> = (0..POOL_BLOCKS as u32)
-            .map(|block| (block * 37 + 11) % 128)
+        // the physical blocks in a shuffled order: 37 is prime to every count of blocks here
+        assert!(!blocks.is_multiple_of(37));
+        let order: Vec<u32> = (0..blocks as u32)
+            .map(|block| (block * 37 + 11) % blocks as u32)
             .collect();
-        let mut table = vec![u32::MAX; 3 * SEAT_ENTRIES];
+        let mut table = vec![u32::MAX; seats.len() * entries];
         let mut next = order.iter();
-        for (seat, blocks) in [8_usize, 50, 70].into_iter().enumerate() {
-            for entry in 0..blocks {
-                table[seat * SEAT_ENTRIES + entry] = *next.next().expect("a block");
+        for (seat, &held) in seats.iter().enumerate() {
+            assert!(held <= entries);
+            for entry in 0..held {
+                table[seat * entries + entry] = *next.next().expect("a block");
             }
         }
         Self {
@@ -967,18 +975,20 @@ impl Pool {
             values: half(43),
             table,
             row,
+            positions,
+            entries,
         }
     }
 
     /// The bytes of one arena.
     fn arena_bytes(&self) -> u64 {
-        (POOL_POSITIONS * self.row * 2) as u64
+        (self.positions * self.row * 2) as u64
     }
 
     /// The index in a side of element `element` of position `position` of `seat` in arena `arena`.
     fn index(&self, arena: usize, seat: usize, position: usize, element: usize) -> usize {
-        let block = self.table[seat * SEAT_ENTRIES + position / 16] as usize;
-        (arena * POOL_POSITIONS + block * 16 + position % 16) * self.row + element
+        let block = self.table[seat * self.entries + position / 16] as usize;
+        (arena * self.positions + block * 16 + position % 16) * self.row + element
     }
 
     /// The `f64` value of element `element` of position `position` of `seat` in arena `arena` of `side`.
@@ -1100,7 +1110,7 @@ fn attention_on_card(
         .iter()
         .map(|(seat, position)| {
             (
-                cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
+                cards.table.va() + (seat * pool.entries * 4) as u64,
                 *position,
             )
         })
@@ -1401,6 +1411,77 @@ fn run_of(seat: usize, first: usize, last: usize) -> Vec<(usize, usize)> {
     (first..=last).map(|position| (seat, position)).collect()
 }
 
+/// **A full layer's walk shared by pairs over fixed ranges answers the reference, alone equal to batch** (the AMD
+/// backend's `gemma4_walk_rule` of this card; gfx1201: four pairs over ranges of 256 positions, a cycle of 1,024): on
+/// E2B's first full layer, a seat of 10,240 positions beside a short one, a run of 17 rows off the tile grid across
+/// the first range's end, a run of 16 across the first cycle's end (where the first pair takes its second range), the
+/// last and first positions of the second and third ranges, a row past many cycles and the seat's last, and a row of
+/// the short seat; one dispatch, then each row alone in a record of one row.
+///
+/// **Mutation caught.** The pair's next range taken one range early (`pairs − 2` ranges skipped) walks a range twice
+/// and another never.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_in_a_batch() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let (rows, readings) = e2b_readings();
+    let reading = readings[1];
+    assert_eq!((reading.head, reading.window), (512, None));
+    let pool = Pool::with(&rows, 700, &[640, 8], 640);
+    let cards = PoolCards::new(&context, &pool);
+    let rule = gemma4_walk_rule(GEMMA4_TARGET);
+    let range = rule.range_positions as usize;
+    let cycle = range * rule.pairs as usize;
+    assert!(cycle < 5_000, "the seat reaches past several cycles");
+    let sites: Vec<(usize, usize)> = [
+        run_of(0, range - 8, range + 8),
+        run_of(0, cycle - 7, cycle + 8),
+        vec![
+            (0, 2 * range - 1),
+            (0, 2 * range),
+            (0, 3 * range - 1),
+            (0, 3 * range),
+            (0, 5_000),
+            (0, 10_239),
+            (1, 100),
+        ],
+    ]
+    .concat();
+    let queries = attention_queries(sites.len(), reading.heads * reading.head, 97);
+    let want = attention_reference(&pool, &queries, &sites, reading);
+    let batch = attention_on_card(
+        &context,
+        &mut runner,
+        (&pool, &cards),
+        &queries,
+        &sites,
+        reading,
+    );
+    let worst = batch
+        .iter()
+        .zip(&want)
+        .map(|(got, want)| (f64::from(*got) - want).abs())
+        .fold(0.0_f64, f64::max)
+        / 0.8;
+    let differing = alone_against_batch(
+        &context,
+        &mut runner,
+        (&pool, &cards),
+        &queries,
+        &sites,
+        reading,
+        &batch,
+    );
+    println!(
+        "gemma4_attention_walk rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
+        sites.len()
+    );
+    assert!(worst <= TOLERANCE, "worst {worst:e}");
+    assert_eq!(differing, 0);
+}
+
 /// **Consecutive rows of a seat in full and partial tiles of sixteen answer the reference, alone equal to batch**: on
 /// E2B's first sliding and first full layer, a run of 51 positions starting off the tile grid (590 to 640: three full
 /// tiles of the slot and one of three rows, whose windows start in four different key tiles), a run of 41 from
@@ -1587,7 +1668,7 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
             .iter()
             .flat_map(|(seat, position)| {
                 gemma4_row_entry(
-                    cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
+                    cards.table.va() + (seat * pool.entries * 4) as u64,
                     *position as u32,
                 )
             })

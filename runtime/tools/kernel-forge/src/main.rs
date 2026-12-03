@@ -2935,6 +2935,22 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_TILED_SLOT_TILES",
         },
+        // **Gemma 4's full layers' shared walk**: gfx1201's row of the backend's `gemma4_walk_rule`.
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_FULL_WALK_PAIRS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FULL_WALK_PAIRS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_FULL_RANGE_POSITIONS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FULL_RANGE_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_FULL_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FULL_GROUP_SEGMENT",
+        },
         HostConstant {
             generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
