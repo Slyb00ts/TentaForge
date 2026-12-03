@@ -1,8 +1,10 @@
 // =============================================================================
 // File: gemma4_projection.rs
 // Description: Gemma 4's F16 per-layer projection, bit for bit the CPU Gemma 4 oracle's exact product: sixteen lanes
-//              by column, each a multiply then an add in column order, summed by the fixed tree.
+//              by column, each a multiply then an add in column order, summed by the fixed tree. A matrix-vector product
+//              for passes of up to eight tokens and a tiled product for prompt passes, the same bits.
 // Example: let (lanes, rows) = gemv_build(Target::Sm86, 1)?; gemma4_f16_gemv(Target::Sm86, 1, lanes, rows)?
+//          gemma4_f16_gemm_tiled(Target::Sm86)?
 // =============================================================================
 
 //! **Arithmetic** (the CPU oracle's `tenta_backend_cpu::gemma4_oracle::f16_product`, the dense decoder's exact
@@ -13,7 +15,8 @@
 //! - The sixteen lanes are added by the fixed tree: `l` with `l + 8`, then the eight with `+ 4`, the four with `+ 2`, the
 //!   two together.
 //!
-//! Every operation is `.rn` and none is fused, so an output is a function of its weight row and its token alone.
+//! Every operation is `.rn` and none is fused, so an output is a function of its weight row and its token alone,
+//! whatever the kernel, the tile or the batch: [`gemma4_f16_gemv`] and [`gemma4_f16_gemm_tiled`] answer the same bits.
 //!
 //! **Layouts.** Weights the file's, row-major `f16`, `K` a row; activations and outputs row-major `f32`.
 
@@ -312,6 +315,292 @@ pub fn gemma4_f16_gemv(
     k.finish()
 }
 
+/// The fewest tokens a pass gives [`gemma4_f16_gemm_tiled`]; fewer go to [`gemma4_f16_gemv`] in launches of at most
+/// [`PROJECTION_MOST_TOKENS`]. On E2B's shape on sm_86 the launches of eight take 88 us at 16 tokens against the tiled
+/// product's 96 us, and 123 us at 17 against 99 us (`examples/gemma4_projection_timing.rs`,
+/// `evidence/TF-P02-104/nvidia-gemma4-f16-projection-tiled-20261203.md`). Both answer the same bits, so the choice moves
+/// no output.
+pub const TILED_FROM_TOKENS: u32 = 17;
+
+/// Weight rows a block of [`gemma4_f16_gemm_tiled`] answers: eight warps of eight rows.
+pub const TILED_ROWS: u32 = 64;
+
+/// Tokens a block of [`gemma4_f16_gemm_tiled`] answers: four groups of eight a warp.
+pub const TILED_TOKENS: u32 = 32;
+
+/// Threads of a block of [`gemma4_f16_gemm_tiled`]: eight a group of eight rows by eight tokens.
+const TILED_THREADS: u32 = 256;
+
+/// Columns a stage of [`gemma4_f16_gemm_tiled`] holds: two steps of sixteen.
+const TILED_COLUMNS: u32 = 32;
+
+/// Floats a stage's column of weights takes: the block's rows, padded by four so that the eight columns a quarter-warp
+/// reads at once fall in distinct banks.
+const W_PITCH: u32 = TILED_ROWS + 4;
+
+/// Floats a stage's column of activations takes, padded as [`W_PITCH`].
+const X_PITCH: u32 = TILED_TOKENS + 4;
+
+/// Bytes of a stage's weights (`f32`, column-major).
+const W_STAGE_BYTES: u32 = TILED_COLUMNS * W_PITCH * 4;
+
+/// Bytes of a stage: its weights, then its activations (`f32`, column-major).
+const TILED_STAGE_BYTES: u32 = W_STAGE_BYTES + TILED_COLUMNS * X_PITCH * 4;
+
+const _: () = assert!(2 * TILED_STAGE_BYTES <= 48 * 1024);
+
+/// Builds `gemma4_f16_gemm_tiled(w, x, out, k, n, m)`: the product of [`gemma4_f16_gemv`] for passes of
+/// [`TILED_FROM_TOKENS`] tokens or more, every output the module's arithmetic in the same order, so the same bits.
+///
+/// A block answers [`TILED_ROWS`] weight rows by [`TILED_TOKENS`] tokens, so a pass reads the weights once a 32-token
+/// tile, not once every eight tokens. Two stages of [`TILED_COLUMNS`] columns in shared memory, the weights widened to
+/// `f32` as they are stored, both operands column-major; a turn adds one stage while the other fills: a thread loads the
+/// next stage's words before it adds the current one's, and stores them after. Warp `w` answers rows `8 w ..`; its thread `8 g + q` answers tokens `8 g ..` and
+/// keeps lanes `q` and `q + 8` of those 64 outputs, adding a step's columns `16 s + q` and `16 s + q + 8` in ascending
+/// `s`. The tree is the matrix-vector product's: lane `q` with `q + 8` inside the thread, then shuffles four, two and
+/// one threads away; thread `q = 0` stores. A token past `m` reads the last one and stores nothing; a row past `n` reads
+/// the last row and stores nothing. Block `(256, 1, 1)`, grid [`tiled_launch_config`] (token tiles fastest: the blocks
+/// that share a weight tile run together and meet it in L2); `w` and `x` 16-byte aligned.
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn gemma4_f16_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "gemma4_f16_gemm_tiled")?;
+    k.exact_block([TILED_THREADS, 1, 1])?;
+    k.shared(2 * TILED_STAGE_BYTES, 0);
+    for name in ["w", "x", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "n", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (weights, x, out) = (k.ld_param("w")?, k.ld_param("x")?, k.ld_param("out")?);
+    let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let r = regs(&mut k, RegClass::B32, 12);
+    let (tid, q, group, warp, row_base, tok_base, turns, c, tmp, last, read_w, read_x) = (
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
+    );
+    let sr = regs(&mut k, RegClass::B32, 2);
+    let (store_w, store_x) = (sr[0], sr[1]);
+    let p = regs(&mut k, RegClass::Pred, 4);
+    let (done, more, first, ok) = (p[0], p[1], p[2], p[3]);
+    let d = regs(&mut k, RegClass::B64, 3);
+    let (gw, gx, at) = (d[0], d[1], d[2]);
+    k.line(format!("setp.eq.u32 {done}, {m}, 0;"));
+    k.line(format!("@{done} ret;"));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {q}, {tid}, 7;"));
+    k.line(format!("setp.eq.u32 {first}, {q}, 0;"));
+    k.line(format!("shr.u32 {group}, {tid}, 3;"));
+    k.line(format!("and.b32 {group}, {group}, 3;"));
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {row_base}, {tmp}, {TILED_ROWS};"));
+    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+    k.line(format!("mul.lo.u32 {tok_base}, {tmp}, {TILED_TOKENS};"));
+    k.line(format!("shr.u32 {turns}, {kk}, 5;"));
+    // the reads of a step: column `q` of the stage's weights at this warp's eight rows, and of its activations at this
+    // thread's eight tokens
+    k.line(format!("mov.u32 {read_w}, smem;"));
+    k.line(format!(
+        "mad.lo.u32 {read_w}, {q}, {}, {read_w};",
+        W_PITCH * 4
+    ));
+    k.line(format!("mad.lo.u32 {read_w}, {warp}, 32, {read_w};"));
+    k.line(format!("mov.u32 {read_x}, smem;"));
+    k.line(format!("add.u32 {read_x}, {read_x}, {W_STAGE_BYTES};"));
+    k.line(format!(
+        "mad.lo.u32 {read_x}, {q}, {}, {read_x};",
+        X_PITCH * 4
+    ));
+    k.line(format!("mad.lo.u32 {read_x}, {group}, 32, {read_x};"));
+    // the loads of a stage: eight weights of row `tid % 64` from column `8 (tid / 64)`, four activations of token
+    // `tid % 32` from column `4 (tid / 32)`
+    k.line(format!("sub.u32 {last}, {n}, 1;"));
+    k.line(format!("and.b32 {tmp}, {tid}, {};", TILED_ROWS - 1));
+    k.line(format!("mov.u32 {store_w}, smem;"));
+    k.line(format!("mad.lo.u32 {store_w}, {tmp}, 4, {store_w};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {row_base};"));
+    k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {kk};"));
+    k.line(format!("shr.u32 {c}, {tid}, 6;"));
+    k.line(format!(
+        "mad.lo.u32 {store_w}, {c}, {}, {store_w};",
+        8 * W_PITCH * 4
+    ));
+    k.line(format!("mad.lo.u32 {tmp}, {c}, 8, {tmp};"));
+    k.line(format!("mad.wide.u32 {gw}, {tmp}, 2, {weights};"));
+    k.line(format!("sub.u32 {last}, {m}, 1;"));
+    k.line(format!("and.b32 {tmp}, {tid}, {};", TILED_TOKENS - 1));
+    k.line(format!("mov.u32 {store_x}, smem;"));
+    k.line(format!("add.u32 {store_x}, {store_x}, {W_STAGE_BYTES};"));
+    k.line(format!("mad.lo.u32 {store_x}, {tmp}, 4, {store_x};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {tok_base};"));
+    k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {kk};"));
+    k.line(format!("shr.u32 {c}, {tid}, 5;"));
+    k.line(format!(
+        "mad.lo.u32 {store_x}, {c}, {}, {store_x};",
+        4 * X_PITCH * 4
+    ));
+    k.line(format!("mad.lo.u32 {tmp}, {c}, 4, {tmp};"));
+    k.line(format!("mad.wide.u32 {gx}, {tmp}, 4, {x};"));
+    // the sums of lane `q` (`acc[0]`) and lane `q + 8` (`acc[1]`) of (row j, token t)
+    let acc: Vec<Vec<Vec<Reg>>> = (0..2)
+        .map(|_| (0..8).map(|_| regs(&mut k, RegClass::F32, 8)).collect())
+        .collect();
+    for lane in acc.iter().flatten().flatten() {
+        k.line(format!("mov.b32 {lane}, 0f00000000;"));
+    }
+    let staged_w = regs(&mut k, RegClass::B32, 4);
+    let staged_x = regs(&mut k, RegClass::F32, 4);
+    let wf = regs(&mut k, RegClass::F32, 8);
+    let xf = regs(&mut k, RegClass::F32, 8);
+    let product = k.reg(RegClass::F32);
+    let (lo, hi) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
+    let quad = |items: &[Reg]| {
+        format!(
+            "{{{}}}",
+            items
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let load = |k: &mut KernelBuilder, guard: &str| {
+        k.line(format!(
+            "{guard}ld.global.nc.v4.u32 {}, [{gw}];",
+            quad(&staged_w)
+        ));
+        k.line(format!(
+            "{guard}ld.global.nc.v4.f32 {}, [{gx}];",
+            quad(&staged_x)
+        ));
+        k.line(format!("{guard}add.u64 {gw}, {gw}, {};", TILED_COLUMNS * 2));
+        k.line(format!("{guard}add.u64 {gx}, {gx}, {};", TILED_COLUMNS * 4));
+    };
+    // the stage a turn reads (`flip` its offset) and the one it stores
+    let stages = regs(&mut k, RegClass::B32, 5);
+    let (flip, now_w, now_x, next_w, next_x) =
+        (stages[0], stages[1], stages[2], stages[3], stages[4]);
+    let store = |k: &mut KernelBuilder, guard: &str| {
+        for (i, word) in staged_w.iter().enumerate() {
+            k.line(format!("{guard}mov.b32 {{{lo}, {hi}}}, {word};"));
+            for (half, h) in [(2 * i as u32, lo), (2 * i as u32 + 1, hi)] {
+                k.line(format!("{guard}cvt.f32.f16 {product}, {h};"));
+                k.line(format!(
+                    "{guard}st.shared.f32 [{next_w}+{}], {product};",
+                    half * W_PITCH * 4
+                ));
+            }
+        }
+        for (i, value) in staged_x.iter().enumerate() {
+            k.line(format!(
+                "{guard}st.shared.f32 [{next_x}+{}], {value};",
+                i as u32 * X_PITCH * 4
+            ));
+        }
+    };
+    let compute = |k: &mut KernelBuilder| {
+        for step in 0..TILED_COLUMNS / 16 {
+            for (lane, sums) in acc.iter().enumerate() {
+                let column = 16 * step + 8 * lane as u32;
+                for (i, part) in wf.chunks(4).enumerate() {
+                    k.line(format!(
+                        "ld.shared.v4.f32 {}, [{now_w}+{}];",
+                        quad(part),
+                        column * W_PITCH * 4 + 16 * i as u32
+                    ));
+                }
+                for (i, part) in xf.chunks(4).enumerate() {
+                    k.line(format!(
+                        "ld.shared.v4.f32 {}, [{now_x}+{}];",
+                        quad(part),
+                        column * X_PITCH * 4 + 16 * i as u32
+                    ));
+                }
+                for (j, by_token) in sums.iter().enumerate() {
+                    for (t, sum) in by_token.iter().enumerate() {
+                        k.line(format!("mul.rn.f32 {product}, {}, {};", wf[j], xf[t]));
+                        k.line(format!("add.rn.f32 {sum}, {sum}, {product};"));
+                    }
+                }
+            }
+        }
+    };
+    k.line(format!("mov.u32 {next_w}, {store_w};"));
+    k.line(format!("mov.u32 {next_x}, {store_x};"));
+    load(&mut k, "");
+    store(&mut k, "");
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {c}, 0;"));
+    k.line(format!("mov.u32 {flip}, 0;"));
+    k.label("TURN")?;
+    k.line(format!("add.u32 {now_w}, {read_w}, {flip};"));
+    k.line(format!("add.u32 {now_x}, {read_x}, {flip};"));
+    k.line(format!("xor.b32 {flip}, {flip}, {TILED_STAGE_BYTES};"));
+    k.line(format!("add.u32 {next_w}, {store_w}, {flip};"));
+    k.line(format!("add.u32 {next_x}, {store_x}, {flip};"));
+    k.line(format!("add.u32 {c}, {c}, 1;"));
+    k.line(format!("setp.lt.u32 {more}, {c}, {turns};"));
+    let guard = format!("@{more} ");
+    load(&mut k, &guard);
+    compute(&mut k);
+    store(&mut k, &guard);
+    k.line("bar.sync 0;");
+    k.line(format!("@{more} bra TURN;"));
+    // the tree: lane `q` with `q + 8` here, then `d` = 4, 2, 1 threads away
+    let peer = k.reg(RegClass::F32);
+    let (row, token, index) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    for (j, (lows, highs)) in acc[0].iter().zip(&acc[1]).enumerate() {
+        k.line(format!("mad.lo.u32 {row}, {warp}, 8, {row_base};"));
+        k.line(format!("add.u32 {row}, {row}, {j};"));
+        k.line(format!("setp.lt.u32 {ok}, {row}, {n};"));
+        k.line(format!("and.pred {ok}, {ok}, {first};"));
+        for (t, (&sum, &high)) in lows.iter().zip(highs).enumerate() {
+            k.line(format!("add.rn.f32 {sum}, {sum}, {high};"));
+            for distance in [4, 2, 1] {
+                k.line(format!(
+                    "shfl.sync.bfly.b32 {peer}, {sum}, {distance}, 0x1f, 0xffffffff;"
+                ));
+                k.line(format!("add.rn.f32 {sum}, {sum}, {peer};"));
+            }
+            k.line(format!("mad.lo.u32 {token}, {group}, 8, {tok_base};"));
+            k.line(format!("add.u32 {token}, {token}, {t};"));
+            k.line(format!("setp.lt.and.u32 {done}, {token}, {m}, {ok};"));
+            k.line(format!("mad.lo.u32 {index}, {token}, {n}, {row};"));
+            k.line(format!("mad.wide.u32 {at}, {index}, 4, {out};"));
+            k.line(format!("@{done} st.global.f32 [{at}], {sum};"));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The launch of [`gemma4_f16_gemm_tiled`] for `n` rows of `k` columns (a multiple of 64) and `m` tokens.
+#[must_use]
+pub fn tiled_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    (k > 0
+        && k.is_multiple_of(2 * TILED_COLUMNS)
+        && n > 0
+        && m > 0
+        && u64::from(n) * u64::from(k) <= u64::from(u32::MAX)
+        && u64::from(m) * u64::from(k) <= u64::from(u32::MAX)
+        && u64::from(m) * u64::from(n) <= u64::from(u32::MAX) / 4
+        && n.div_ceil(TILED_ROWS) <= 65_535)
+        .then(|| LaunchConfig {
+            grid: [m.div_ceil(TILED_TOKENS), n.div_ceil(TILED_ROWS), 1],
+            block: [TILED_THREADS, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
 /// The launch of [`gemma4_f16_gemv`] built for `tokens`, `lanes` and `rows` for `n` rows of `k` columns and
 /// `m <= tokens` tokens.
 #[must_use]
@@ -379,5 +668,27 @@ mod tests {
         assert_eq!(gemv_build(Target::Sm86, 9), None);
         assert_eq!(gemv_build(Target::Sm121a, 1), None);
         assert!(gemv_launch_config(1536, 8960, 1, 1, 1, 1).is_none());
+    }
+
+    #[test]
+    fn the_tiled_projection_builds_without_a_fused_step_and_holds_its_shapes() {
+        let tiled = gemma4_f16_gemm_tiled(Target::Sm86).expect("tiled");
+        let text = tiled.image.text();
+        assert!(!text.contains("fma."), "no fused step");
+        assert_eq!(
+            tiled_launch_config(1536, 8960, 256).expect("E2B").grid,
+            [8, 140, 1]
+        );
+        assert_eq!(
+            tiled_launch_config(1536, 8960, 9).expect("E2B").grid,
+            [1, 140, 1]
+        );
+        assert_eq!(
+            tiled_launch_config(1600, 515, 33).expect("short").grid,
+            [2, 9, 1]
+        );
+        assert!(tiled_launch_config(1520, 8960, 256).is_none());
+        assert!(tiled_launch_config(1536, 8960, 0).is_none());
+        assert!(tiled_launch_config(1536, 0, 256).is_none());
     }
 }

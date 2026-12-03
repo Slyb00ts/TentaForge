@@ -1,18 +1,23 @@
 // =============================================================================
 // File: sm86_gemma4_projection.rs
 // Description: Gemma 4's F16 per-layer projection on a card answers the CPU Gemma 4 oracle's exact product bit for bit,
-//              at every token count of the matrix-vector product.
+//              at every token count of the matrix-vector product, and the tiled prompt product answers the
+//              matrix-vector product's bits at every token count, alone and in pieces of eight.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_projection -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]
 
+use std::sync::Arc;
+
 use tenta_backend_cpu::gemma4_oracle;
-use tenta_backend_nvidia::driver::{Arg, Driver};
+use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
+use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::gemma4_projection::{
-    GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, gemma4_f16_gemv, gemv_launch_config,
+    GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, gemma4_f16_gemm_tiled, gemma4_f16_gemv,
+    gemv_build, gemv_launch_config, tiled_launch_config,
 };
-use tenta_backend_nvidia::kernel::Target;
+use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
 struct Draw(u32);
 
@@ -146,5 +151,170 @@ fn the_projection_answers_the_oracle_bit_for_bit() {
             }
         }
         println!("{n} rows of {columns}: every token count answers the oracle");
+    }
+}
+
+/// The outputs of one launch of `function` over `m` tokens of `x`, `m * n` words.
+fn product_of(
+    card: &Arc<Card>,
+    function: &Function,
+    config: LaunchConfig,
+    weights: &DeviceBuffer,
+    x: &[f32],
+    shape: (usize, usize, usize),
+) -> Vec<u32> {
+    let (n, columns, m) = shape;
+    let xb = card.alloc(x.len() * 4).expect("alloc");
+    xb.write(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+        .expect("write");
+    // one row of sentinels past the outputs shows a token past `m` stays unwritten
+    let out = card.alloc((m + 1) * n * 4).expect("alloc");
+    out.write(&vec![0xff_u8; (m + 1) * n * 4]).expect("write");
+    function
+        .launch(
+            config.grid,
+            config.block,
+            config.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(weights),
+                Arg::Ptr(&xb),
+                Arg::Ptr(&out),
+                Arg::U32(columns as u32),
+                Arg::U32(n as u32),
+                Arg::U32(m as u32),
+            ],
+            None,
+        )
+        .expect("launch");
+    card.synchronize().expect("sync");
+    let mut got = vec![0_u8; (m + 1) * n * 4];
+    out.read(&mut got).expect("read");
+    let words: Vec<u32> = got
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    assert!(
+        words[m * n..].iter().all(|&w| w == u32::MAX),
+        "{n}x{columns} m{m}: a token past m was written"
+    );
+    words[..m * n].to_vec()
+}
+
+/// The first output where two products differ, if any (a NaN on both sides is the same).
+fn first_difference(got: &[u32], want: &[u32]) -> Option<(usize, usize)> {
+    let differing = got
+        .iter()
+        .zip(want)
+        .filter(|(g, w)| !same(f32::from_bits(**g), f32::from_bits(**w)))
+        .count();
+    got.iter()
+        .zip(want)
+        .position(|(g, w)| !same(f32::from_bits(*g), f32::from_bits(*w)))
+        .map(|first| (first, differing))
+}
+
+/// **The tiled prompt product answers the matrix-vector product's bits** (ignored: a card): E2B's 8,960 rows of 1,536,
+/// 515 rows of 1,600 (rows past a block's 64, columns not whole blocks of 256) and 300 rows of 64 (one turn), at 1, 7,
+/// 8, 9, 16, 17, 31, 32, 33, 255 and 256 tokens (and 100 on the small shapes). Each tiled product equals the engine's
+/// matrix-vector builds run over the same tokens in pieces of eight (the road it replaces), the one-token build run on
+/// every token alone, and the CPU oracle; the tokens hold a NaN and an infinity, the weights a row of zeros.
+#[test]
+#[ignore = "a card"]
+fn the_tiled_projection_answers_the_matrix_vector_bits() {
+    let card = Driver::load().expect("driver").open(0).expect("card");
+    let target = Target::of_capability(card.info().compute_capability).expect("a known card");
+    let load = |ptx: PtxKernel| {
+        let module = card.load_ptx(ptx.image.text()).expect("module");
+        (
+            module.function(&ptx.descriptor.name).expect("function"),
+            module,
+        )
+    };
+    let (tiled, _tiled_module) = load(gemma4_f16_gemm_tiled(target).expect("tiled"));
+    let gemv: Vec<_> = (1..=PROJECTION_MOST_TOKENS)
+        .map(|tokens| {
+            let (lanes, rows) = gemv_build(target, tokens).expect("a build");
+            let (function, module) =
+                load(gemma4_f16_gemv(target, tokens, lanes, rows).expect("projection"));
+            (tokens, lanes, rows, function, module)
+        })
+        .collect();
+    let mut draw = Draw(0x2468_ace1);
+    for (n, columns, counts) in [
+        (
+            8_960_usize,
+            1536_usize,
+            &[1_usize, 7, 8, 9, 16, 17, 31, 32, 33, 255, 256][..],
+        ),
+        (515, 1600, &[1, 9, 33, 100, 256][..]),
+        (300, 64, &[1, 8, 9, 100, 255][..]),
+    ] {
+        let mut plane: Vec<u8> = (0..n * columns)
+            .flat_map(|_| draw.half().to_le_bytes())
+            .collect();
+        plane[5 * columns * 2..6 * columns * 2].fill(0);
+        let wb = card.alloc(plane.len()).expect("alloc");
+        wb.write(&plane).expect("write");
+        for &m in counts {
+            let mut inputs: Vec<f32> = (0..m * columns).map(|_| draw.value()).collect();
+            if m >= 2 {
+                inputs[columns + 17] = f32::NAN;
+            }
+            if m >= 3 {
+                inputs[3 * columns - 3] = f32::INFINITY;
+            }
+            let config =
+                tiled_launch_config(columns as u32, n as u32, m as u32).expect("tiled launch");
+            let got = product_of(&card, &tiled, config, &wb, &inputs, (n, columns, m));
+            let piece = |from: usize, count: usize| {
+                let (tokens, lanes, rows, function, _) = &gemv[count - 1];
+                let config = gemv_launch_config(
+                    columns as u32,
+                    n as u32,
+                    count as u32,
+                    *tokens,
+                    *lanes,
+                    *rows,
+                )
+                .expect("launch");
+                product_of(
+                    &card,
+                    function,
+                    config,
+                    &wb,
+                    &inputs[from * columns..(from + count) * columns],
+                    (n, columns, count),
+                )
+            };
+            let eights: Vec<u32> = (0..m)
+                .step_by(8)
+                .flat_map(|from| piece(from, (m - from).min(8)))
+                .collect();
+            let alone: Vec<u32> = (0..m).flat_map(|token| piece(token, 1)).collect();
+            let oracle: Vec<u32> = gemma4_oracle::f16_product(&plane, n, columns, &inputs, m)
+                .expect("oracle")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            for (road, want) in [
+                ("pieces of eight", &eights),
+                ("one token alone", &alone),
+                ("the oracle", &oracle),
+            ] {
+                if let Some((first, count)) = first_difference(&got, want) {
+                    panic!(
+                        "{n}x{columns} m{m}: the tiled product differs from {road} in {count} outputs, the first {first} \
+                         (token {}, row {}): {} against {}",
+                        first / n,
+                        first % n,
+                        f32::from_bits(got[first]),
+                        f32::from_bits(want[first])
+                    );
+                }
+            }
+        }
+        println!("{n} rows of {columns}: the tiled product answers every road's bits");
     }
 }

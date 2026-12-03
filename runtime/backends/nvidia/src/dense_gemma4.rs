@@ -22,9 +22,10 @@
 //! segment, none of a chunk before a prompt's last. The rows kept are gathered once; every operation of a row is its
 //! own, so a row read answers the bits a pass carrying every row answers.
 //!
-//! **Launches a pass**: the word gather, the entry norm, the per-layer projection in launches of at most eight tokens,
-//! the per-layer table's gather, the per-layer inputs and the two angle gathers. **A layer**: the query product (and
-//! the key and value products), the head preparation, the key/value write (an owning layer), the attention (the split
+//! **Launches a pass**: the word gather, the entry norm, the per-layer projection (the matrix-vector product in
+//! launches of at most eight tokens below 17 tokens, one launch of the tiled product from 17, the same bits), the
+//! per-layer table's gather, the per-layer inputs and the two angle gathers. **A layer**: the query product (and the
+//! key and value products), the head preparation, the key/value write (an owning layer), the attention (the split
 //! kernels and their combine), the quantiser and the output product, the sandwich, the gate and up products, the
 //! `GeGLU`, the down product, the plain sandwich, the per-layer gate product, its `GeGLU`, the projection product and
 //! the scaled sandwich. **The cut** (a prompt pass reading each seat's last row): five row gathers, two angle gathers
@@ -67,7 +68,7 @@ use tenta_quant::Q6_K_BLOCK_BYTES;
 pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat staged from the key/value disk tier \
      is not run yet: the program reads no stage window";
 
-/// The most rows a launch of the per-layer projection or of the head carries.
+/// The most rows a launch of the per-layer projection's matrix-vector product or of the head carries.
 const ROWS_A_LAUNCH: u32 = 8;
 
 /// The `f16` elements of the 16-byte piece a layer's place and the pool's pitch are whole multiples of: the key/value
@@ -129,6 +130,8 @@ struct Gemma4Kernels {
     per_layer_inputs: Function,
     /// The per-layer projection for `tokens` rows at index `tokens - 1`: its lanes, its rows a thread and the kernel.
     projection: Vec<(u32, u32, Function)>,
+    /// The per-layer projection of [`gemma4_projection::TILED_FROM_TOKENS`] rows or more.
+    projection_tiled: Function,
     word_gather: Function,
     table_gather: Function,
     gather_rows: Function,
@@ -772,27 +775,46 @@ impl DenseEngine {
             ],
             stream,
         )?;
-        for from in (0..m).step_by(ROWS_A_LAUNCH as usize) {
-            let count = (m - from).min(ROWS_A_LAUNCH);
-            let (lanes, rows, function) = &k.projection[count as usize - 1];
-            let (x, out) = (
-                rows_view(&b.x, hidden * 4, from, count)?,
-                rows_view(&b.projected, width * 4, from, count)?,
-            );
+        if m >= gemma4_projection::TILED_FROM_TOKENS {
             launch(
-                function,
-                gemma4_projection::gemv_launch_config(hidden, width, count, count, *lanes, *rows)
+                &k.projection_tiled,
+                gemma4_projection::tiled_launch_config(hidden, width, m)
                     .ok_or("the per-layer projection's launch")?,
                 &[
                     Arg::Ptr(&gemma.per_layer_projection),
-                    Arg::View(&x),
-                    Arg::View(&out),
+                    Arg::Ptr(&b.x),
+                    Arg::Ptr(&b.projected),
                     Arg::U32(hidden),
                     Arg::U32(width),
-                    Arg::U32(count),
+                    Arg::U32(m),
                 ],
                 stream,
             )?;
+        } else {
+            for from in (0..m).step_by(ROWS_A_LAUNCH as usize) {
+                let count = (m - from).min(ROWS_A_LAUNCH);
+                let (lanes, rows, function) = &k.projection[count as usize - 1];
+                let (x, out) = (
+                    rows_view(&b.x, hidden * 4, from, count)?,
+                    rows_view(&b.projected, width * 4, from, count)?,
+                );
+                launch(
+                    function,
+                    gemma4_projection::gemv_launch_config(
+                        hidden, width, count, count, *lanes, *rows,
+                    )
+                    .ok_or("the per-layer projection's launch")?,
+                    &[
+                        Arg::Ptr(&gemma.per_layer_projection),
+                        Arg::View(&x),
+                        Arg::View(&out),
+                        Arg::U32(hidden),
+                        Arg::U32(width),
+                        Arg::U32(count),
+                    ],
+                    stream,
+                )?;
+            }
         }
         launch(
             &k.table_gather,
@@ -1237,6 +1259,7 @@ impl Gemma4Kernels {
         Ok(Self {
             quantize: load(q4_0_gemm::q4_0_quantize_f32(t))?,
             tiled: load(q4_0_gemm::q4_0_gemm_tiled(t))?,
+            projection_tiled: load(gemma4_projection::gemma4_f16_gemm_tiled(t))?,
             entry_norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, true))?,
             norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, false))?,
             sandwich: load(gemma4_kernels::gemma4_sandwich_f32(
