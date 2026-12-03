@@ -1392,7 +1392,9 @@ fn prompt_attention_case(
 }
 
 /// The prompt attention's device time at the 27B's attention (24 query heads over 4 KV heads of 256), a pass of 256 rows
-/// after a growing history. A timing, not a check.
+/// after a growing history, and at Bielik 7B's (32 query heads over 8 KV heads of 128), a pass of 512 rows. A timing, not
+/// a check; each case prints a digest of its output so a change that claims the same bits is checked against the one
+/// before it.
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
 fn prompt_attention_speed() {
@@ -1409,6 +1411,22 @@ fn prompt_attention_speed() {
             40,
         );
         eprintln!("ATTN 256 rows after {history}: {:.0} us", time * 1e6);
+    }
+    for history in [0u32, 0, 1_536, 7_680, 31_744] {
+        let (output, time) = prompt_attention_case(
+            device,
+            kernels,
+            &mut numbers,
+            (32, 8, 128, 512, history),
+            20,
+        );
+        let digest = output.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        eprintln!(
+            "ATTN 32x8x128 512 rows after {history}: {:.0} us digest={digest:016x}",
+            time * 1e6
+        );
     }
 }
 
