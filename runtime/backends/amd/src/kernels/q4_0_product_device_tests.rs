@@ -1,0 +1,306 @@
+// =============================================================================
+// File: q4_0_product_device_tests.rs
+// Description: The Q4_0 and F16 products (the Q4_K and BF16 program bodies over the file's own blocks and rows) on the card: every tile the product table chooses answers each row's bits, a row alone equal to every wider pass, within the stated bound of an exact reference over Gemma 4 E2B's shapes; and its tied Q6_K head's rows the same bits at every count of rows read.
+// Example: cargo test -p tenta-backend-amd --release --lib q4_0_product -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+//! **What Gemma 4's engine relies on** (ADR-0016 amendment of 2026-12-02, slice 5, the dense engine's
+//! numerics): a `Q4_0` or `F16` plane's product through `product::matrix_product` (`Q40GemmF16T16`,
+//! `F16GemmF16T16`, their `T32` and wide tiles; a single token is the sixteen-token tile's column)
+//! over the lane-major half-precision tile `PrefillHalf` writes. The value of a `Q4_0` weight is
+//! `f16(d · (q − 8))`, of an `F16` weight its own bits, and the activation `f16(a)`; their products
+//! are exact in binary32 and the matrix unit sums them, so a row's answer is the same column of the
+//! same matrix steps whatever the pass's width.
+
+use super::gemm::half_bits;
+use super::product::{Product, batch_width, matrix_product};
+use super::program::{Dispatch, Program};
+use super::qwen::{DispatchRunner, half_arguments, sliced_workgroups};
+use super::resident::{Kind, Plane, kernel_block_bytes};
+use crate::memory::MemoryBuffer;
+
+/// The widest pass the test runs: Gemma 4's wave.
+const WIDEST: usize = 128;
+
+/// Gemma 4 E2B's `Q4_0` and `F16` products: (name, encoding, output rows, input columns).
+const SHAPES: [(&str, Kind, usize, usize); 8] = [
+    ("sliding query", Kind::Q40, 2_048, 1_536),
+    ("key", Kind::Q40, 256, 1_536),
+    ("full attention output", Kind::Q40, 1_536, 4_096),
+    ("gate", Kind::Q40, 6_144, 1_536),
+    ("down", Kind::Q40, 1_536, 6_144),
+    ("shared down", Kind::Q40, 1_536, 12_288),
+    ("per-layer branch projection", Kind::Q40, 1_536, 256),
+    ("per-layer model projection", Kind::F16, 8_960, 1_536),
+];
+
+fn mix(seed: u64, index: usize) -> u64 {
+    let mut value = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(index as u64)
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 31;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 29)
+}
+
+/// A deterministic value in about `[-2, 2]`.
+fn pseudo_random(seed: u64, index: usize) -> f32 {
+    ((mix(seed, index) % 4_001) as f32 - 2_000.0) / 1_000.0
+}
+
+fn upload(runner: &DispatchRunner, bytes: &[u8]) -> MemoryBuffer {
+    let mut buffer = runner
+        .allocate_device(bytes.len().max(4) as u64)
+        .expect("a buffer");
+    buffer.write(0, bytes).expect("written");
+    buffer
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// A row-major plane as the file stores it: a `Q4_0` block a small finite half scale of either sign
+/// and sixteen mixed code bytes; an `F16` weight a finite half of either sign up to about 0.06.
+fn plane_bytes(kind: Kind, rows: usize, columns: usize, seed: u64) -> Vec<u8> {
+    if kind == Kind::F16 {
+        return (0..rows * columns)
+            .flat_map(|index| half_bits(pseudo_random(seed, index) * 0.03).to_le_bytes())
+            .collect();
+    }
+    let blocks = rows * columns / 32;
+    let mut bytes = vec![0_u8; blocks * 18];
+    for (index, block) in bytes.chunks_mut(18).enumerate() {
+        let magnitude = 0.0005 + (mix(seed, 2 * index) % 1_000) as f32 * 0.000_02;
+        let d = if mix(seed, 2 * index + 1).is_multiple_of(2) {
+            magnitude
+        } else {
+            -magnitude
+        };
+        block[0..2].copy_from_slice(&half_bits(d).to_le_bytes());
+        for (at, byte) in block[2..].iter_mut().enumerate() {
+            *byte = mix(seed ^ 0x51, index * 18 + at) as u8;
+        }
+    }
+    bytes
+}
+
+/// The weight of `row`, `column` as the operand holds it: `f16(d · (q − 8))`, or the half itself.
+fn weight(kind: Kind, bytes: &[u8], columns: usize, row: usize, column: usize) -> f64 {
+    if kind == Kind::F16 {
+        let at = 2 * (row * columns + column);
+        return f64::from(tenta_quant::fp16_to_f32(u16::from_le_bytes([
+            bytes[at],
+            bytes[at + 1],
+        ])));
+    }
+    let block = (row * columns + column) / 32;
+    let at = block * 18;
+    let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    let within = column % 32;
+    let byte = bytes[at + 2 + within % 16];
+    let code = if within < 16 { byte & 15 } else { byte >> 4 };
+    f64::from(tenta_quant::fp16_to_f32(half_bits(
+        d * (f32::from(code) - 8.0),
+    )))
+}
+
+/// One product of `tokens` tokens over the tile, through the product table.
+fn dispatch(
+    plane: Plane,
+    weights: &MemoryBuffer,
+    tile: &MemoryBuffer,
+    output: &MemoryBuffer,
+    tokens: usize,
+) -> Dispatch {
+    matrix_product(Product {
+        plane,
+        weights: weights.va(),
+        scales: 0,
+        output: output.va(),
+        activation: tile.va(),
+        tokens,
+        residual: 0,
+        accumulate: false,
+        narrow_long: false,
+    })
+    .expect("a whole tile")
+}
+
+/// **Every tile answers a row's bits, alone and in every wider pass, within 2^-16 of the sum of the
+/// terms' magnitudes of the exact reference** (the weights and activations the operand holds, summed
+/// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's seven `Q4_0` shapes and
+/// its `F16` one at
+/// one token and 16 (`T16`), 32 (`T32`), 64 and 128 (the wide tile at one and two token tiles), each
+/// pass's rows the bits of the 128-token pass's.
+///
+/// **Mutation caught.** Block `j`'s scale read from the other half of its dword (an odd block's `d`
+/// taken as an even one's) moves every product past the bound; an `F16` lane's dword pair permuted
+/// into `(0, 1)` order instead of `(0, 2)` does too.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
+    const BOUND: f64 = 1.0 / (1 << 16) as f64;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, kind, rows, columns)) in SHAPES.into_iter().enumerate() {
+        let seed = 0x40_0000 + shape as u64;
+        let bytes = plane_bytes(kind, rows, columns, seed);
+        let weights = upload(&runner, &bytes);
+        let plane = Plane::row_major(0, rows, columns, kind, kernel_block_bytes(kind));
+        let input: Vec<f32> = (0..WIDEST * columns)
+            .map(|index| pseudo_random(seed ^ 0x33, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((WIDEST * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, WIDEST),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let widest = runner
+            .allocate_device((WIDEST * rows * 4) as u64)
+            .expect("a buffer");
+        // sixteen passes in one submission, so the figure is the products' and not the submission's
+        let passes = vec![dispatch(plane, &weights, &tile, &widest, WIDEST); 16];
+        let took = runner.submit(&passes).expect("the widest pass runs") / 16;
+        let widest = widest.read_f32(0, WIDEST * rows).expect("read");
+        let mut worst = 0.0_f64;
+        for token in (0..WIDEST).step_by(7) {
+            for row in (0..rows).step_by(13) {
+                let (mut sum, mut magnitude) = (0.0_f64, 0.0_f64);
+                for column in 0..columns {
+                    let a = f64::from(tenta_quant::fp16_to_f32(half_bits(
+                        input[token * columns + column],
+                    )));
+                    let term = a * weight(kind, &bytes, columns, row, column);
+                    sum += term;
+                    magnitude += term.abs();
+                }
+                let got = f64::from(widest[token * rows + row]);
+                worst = worst.max((got - sum).abs() / magnitude);
+            }
+        }
+        let mut differing = 0_usize;
+        for tokens in [1_usize, 16, 32, 64] {
+            let output = runner
+                .allocate_device((WIDEST * rows * 4) as u64)
+                .expect("a buffer");
+            let pass = dispatch(plane, &weights, &tile, &output, tokens);
+            runner.submit(&[pass]).expect("the pass runs");
+            let got = output.read_f32(0, tokens * rows).expect("read");
+            differing += got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        println!(
+            "q4_0_product shape=\"{name}\" kind={kind:?} rows={rows} columns={columns} worst_relative={worst:.3e} \
+             alone_against_batch={differing} widest_us={:.1}",
+            took.as_secs_f64() * 1e6
+        );
+        assert!(worst <= BOUND, "{name}: worst {worst:e}");
+        assert_eq!(differing, 0, "{name}");
+    }
+}
+
+/// Gemma 4 E2B's tied head: a `Q6_K` plane of the vocabulary's rows over the hidden width.
+const HEAD: (usize, usize) = (262_144, 1_536);
+
+/// A row-major `Q6_K` plane as the file stores it: each 210-byte block mixed code and scale bytes and
+/// a small finite half scale `d` of either sign in its last two bytes.
+fn q6_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
+    let blocks = rows * columns / 256;
+    let mut bytes = vec![0_u8; blocks * 210];
+    for (index, block) in bytes.chunks_mut(210).enumerate() {
+        for (at, byte) in block[..208].iter_mut().enumerate() {
+            *byte = mix(seed, index * 210 + at) as u8;
+        }
+        let magnitude = 0.0002 + (mix(seed ^ 0x77, index) % 1_000) as f32 * 0.000_002;
+        let d = if mix(seed ^ 0x99, index).is_multiple_of(2) {
+            magnitude
+        } else {
+            -magnitude
+        };
+        block[208..].copy_from_slice(&half_bits(d).to_le_bytes());
+    }
+    bytes
+}
+
+/// **The head answers a row's bits whatever the number of rows read** (the review of lever 3, 2026-12-03):
+/// the engine hands the head `batch_width` of the rows a wave reads, so one read row runs `Q6GemmF16T16`,
+/// seventeen to thirty-two `Q6GemmF16T32` and thirty-three or more the wide tile. Over Gemma 4 E2B's
+/// 262,144×1,536 head, every row read at 1, 16, 17, 32, 33 and 128 rows is the bits of that row read alone.
+/// Were they to differ, the head would have to run one tile for every count.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
+    let (rows, columns) = HEAD;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let seed = 0x46_0000;
+    let weights = upload(&runner, &q6_k_plane_bytes(rows, columns, seed));
+    let plane = Plane::row_major(0, rows, columns, Kind::Q6, kernel_block_bytes(Kind::Q6));
+    // a micro tile's rows past the last token, so a token read alone takes a whole tile
+    let micro = batch_width(1);
+    let mut input: Vec<f32> = (0..WIDEST * columns)
+        .map(|index| pseudo_random(seed ^ 0x33, index))
+        .collect();
+    input.resize((WIDEST + micro) * columns, 0.0);
+    let source = upload(&runner, &floats(&input));
+    let write_tile =
+        |runner: &mut DispatchRunner, tile: &MemoryBuffer, first: usize, width: usize| {
+            runner
+                .submit(&[Dispatch {
+                    program: Program::PrefillHalf,
+                    barrier: true,
+                    workgroups: sliced_workgroups(columns, width),
+                    arguments: half_arguments(
+                        tile.va(),
+                        source.va() + (first * columns * 4) as u64,
+                        columns,
+                    ),
+                }])
+                .expect("the activation tile is written");
+        };
+    let output = runner
+        .allocate_device((WIDEST * rows * 4) as u64)
+        .expect("a buffer");
+    // each token read alone: its own tile, one row read
+    let alone_tile = runner
+        .allocate_device((micro * columns * 2) as u64)
+        .expect("a buffer");
+    let mut alone = Vec::with_capacity(WIDEST * rows);
+    for token in 0..WIDEST {
+        write_tile(&mut runner, &alone_tile, token, micro);
+        let pass = dispatch(plane, &weights, &alone_tile, &output, batch_width(1));
+        runner.submit(&[pass]).expect("the pass runs");
+        alone.extend(output.read_f32(0, rows).expect("read"));
+    }
+    assert!(alone.iter().all(|value| value.is_finite()), "a finite head");
+    let tile = runner
+        .allocate_device((WIDEST * columns * 2) as u64)
+        .expect("a buffer");
+    write_tile(&mut runner, &tile, 0, WIDEST);
+    for read in [1_usize, 16, 17, 32, 33, 128] {
+        let pass = dispatch(plane, &weights, &tile, &output, batch_width(read));
+        let program = pass.program;
+        runner.submit(&[pass]).expect("the pass runs");
+        let got = output.read_f32(0, read * rows).expect("read");
+        let differing = got
+            .iter()
+            .zip(&alone)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("gemma4_head read={read} program={program:?} differing={differing}");
+        assert_eq!(differing, 0, "{read} rows read through {program:?}");
+    }
+}

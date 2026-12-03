@@ -44,14 +44,15 @@ use super::{
     DeltaChunkedKernelIr, DeltaRuleF16KernelIr, DeltaRuleKernelIr, DeltaWmmaKernelIr,
     DflashConvKernelIr, DspineBridgeKernelIr, ElementwiseKernelIr, EmbedGatherBf16KernelIr,
     EmbedGatherKernelIr, EmbedGatherQ4KernelIr, EmbedGatherQ5KernelIr, EmbedGatherQ6KernelIr,
-    EmbedGatherQ8KernelIr, Emitter, EmitterError, F32AddKernelIr, F32ArgmaxKernelIr,
-    F32DotKernelIr, F32Top16KernelIr, Fp4ProbeKernelIr, Fp8ChannelActivationKernelIr,
-    Fp8ChannelMaximumKernelIr, Fp8ChannelR32T16KernelIr, Fp8ChannelR64T16KernelIr,
-    Fp8ChannelR64T64KernelIr, Fp8ChannelT256KernelIr, Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr,
-    Fp8QuantizeHalfKernelIr, GatedSiluKernelIr, HalfFlatKernelIr, HalfFlatMxKernelIr,
-    HalfFp8KernelIr, HeadNormRotaryFp8KernelIr, HeadNormRotaryKernelIr, Instruction,
-    Int4DotProbeKernelIr, KvAppendBatched128KernelIr, KvAppendBatched256KernelIr,
-    KvAppendBatched384KernelIr, KvAppendBatched512KernelIr, KvAppendBatched2048KernelIr,
+    EmbedGatherQ8KernelIr, Emitter, EmitterError, F16GemmF16KernelIr, F16GemmF16T16KernelIr,
+    F16GemmF16T32KernelIr, F32AddKernelIr, F32ArgmaxKernelIr, F32DotKernelIr, F32Top16KernelIr,
+    Fp4ProbeKernelIr, Fp8ChannelActivationKernelIr, Fp8ChannelMaximumKernelIr,
+    Fp8ChannelR32T16KernelIr, Fp8ChannelR64T16KernelIr, Fp8ChannelR64T64KernelIr,
+    Fp8ChannelT256KernelIr, Fp8DecodeProbeKernelIr, Fp8ProbeKernelIr, Fp8QuantizeHalfKernelIr,
+    GatedSiluKernelIr, HalfFlatKernelIr, HalfFlatMxKernelIr, HalfFp8KernelIr,
+    HeadNormRotaryFp8KernelIr, HeadNormRotaryKernelIr, Instruction, Int4DotProbeKernelIr,
+    KvAppendBatched128KernelIr, KvAppendBatched256KernelIr, KvAppendBatched384KernelIr,
+    KvAppendBatched512KernelIr, KvAppendBatched2048KernelIr,
     KvAppendBatchedInt4KeysFp8ValuesKernelIr, KvAppendBatchedInt4KeysKernelIr,
     KvAppendBatchedKernelIr, KvAppendFp8H128KernelIr, KvAppendFp8H128Keys1KernelIr,
     KvAppendFp8H128Keys2KernelIr, KvAppendFp8H128Keys3KernelIr, KvAppendFp8H128Keys4KernelIr,
@@ -73,21 +74,22 @@ use super::{
     Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr,
     Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr,
     Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
-    Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, RmsApplyKernelIr,
-    RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowsKernelIr, RmsSumKernelIr,
-    RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr,
-    RotaryInt4KernelIr, RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr,
-    RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr,
-    SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr,
-    SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr,
-    WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr,
-    argmax_pick_program, attention_decode_fused_fp8_h4_program,
-    attention_decode_fused_fp8_h8_program, attention_decode_fused_fp8_h12_program,
-    attention_decode_fused_fp8_h16_program, attention_decode_fused_fp8_program,
-    attention_decode_fused_h4_program, attention_decode_fused_h8_program,
-    attention_decode_fused_h12_program, attention_decode_fused_h16_program,
-    attention_decode_fused_program, attention_decode_int4_keys_fp8_values_program,
-    attention_decode_int4_keys_program, attention_decode_mha128_program, attention_decode_program,
+    Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
+    Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, RmsApplyKernelIr, RmsBatchedKernelIr,
+    RmsFp8KernelIr, RmsRowKernelIr, RmsRowsKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr,
+    RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr,
+    RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
+    SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
+    SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
+    StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
+    WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
+    attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
+    attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
+    attention_decode_fused_fp8_program, attention_decode_fused_h4_program,
+    attention_decode_fused_h8_program, attention_decode_fused_h12_program,
+    attention_decode_fused_h16_program, attention_decode_fused_program,
+    attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
+    attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
@@ -122,7 +124,8 @@ use super::{
     dspine_message_program, dspine_rank_sum_program, dspine_resolve_program,
     dspine_row_scale_program, elementwise_program, embed_gather_bf16_program, embed_gather_program,
     embed_gather_q4_program, embed_gather_q5_program, embed_gather_q6_program,
-    embed_gather_q8_program, f32_add_program, f32_argmax_program, f32_dot_program,
+    embed_gather_q8_program, f16_gemm_f16_program, f16_gemm_f16_t16_program,
+    f16_gemm_f16_t32_program, f32_add_program, f32_argmax_program, f32_dot_program,
     f32_top16_program, fp4_probe_program, fp8_channel_activation_program,
     fp8_channel_maximum_program, fp8_channel_r32_t16_program, fp8_channel_r64_t16_program,
     fp8_channel_r64_t64_program, fp8_channel_t256_program, fp8_decode_probe_program,
@@ -158,7 +161,8 @@ use super::{
     nucleus_sampling_program, nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program,
     nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
     prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
-    q4_decode_program, q4_gemm_f16_experts_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
+    q4_0_gemm_f16_program, q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_decode_program,
+    q4_gemm_f16_experts_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
     q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
     q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
     q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q5_gemm_f16_program,
@@ -190,8 +194,7 @@ use super::{
 use super::{
     gemma4_attention_tiled_full_program, gemma4_attention_tiled_sliding_program,
     gemma4_gather_program, gemma4_gelu_gate_program, gemma4_kv_write_program, gemma4_norm_program,
-    gemma4_product_f16_program, gemma4_product_q4_0_program, gemma4_product_q6_k_program,
-    gemma4_quantize_program, gemma4_rotary_program, gemma4_scale_add_program,
+    gemma4_rotary_program, gemma4_scale_add_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -461,6 +464,10 @@ pub(super) fn build_q4_gemm_f16(emitter: Emitter) -> Result<NativeModule, Emitte
     build(emitter, q4_gemm_f16_spec())
 }
 
+pub(super) fn build_q4_0_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_0_gemm_f16_spec())
+}
+
 pub(super) fn build_q5_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q5_gemm_f16_spec())
 }
@@ -587,6 +594,10 @@ pub(super) fn build_bf16_gemm_f16(emitter: Emitter) -> Result<NativeModule, Emit
     build(emitter, bf16_gemm_f16_spec())
 }
 
+pub(super) fn build_f16_gemm_f16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, f16_gemm_f16_spec())
+}
+
 pub(super) fn build_bf16_gemm_f16_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, bf16_gemm_f16_t1_spec())
 }
@@ -595,8 +606,16 @@ pub(super) fn build_bf16_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, 
     build(emitter, bf16_gemm_f16_t16_spec())
 }
 
+pub(super) fn build_f16_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, f16_gemm_f16_t16_spec())
+}
+
 pub(super) fn build_bf16_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, bf16_gemm_f16_t32_spec())
+}
+
+pub(super) fn build_f16_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, f16_gemm_f16_t32_spec())
 }
 
 pub(super) fn build_embed_gather_bf16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -1268,10 +1287,6 @@ pub(super) fn build_gemma4(
 /// The spec of one of Gemma 4's programs.
 fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
     match kernel {
-        Gemma4Kernel::Quantize => gemma4_quantize_spec(),
-        Gemma4Kernel::ProductQ4_0 => gemma4_product_q4_0_spec(),
-        Gemma4Kernel::ProductQ6K => gemma4_product_q6_k_spec(),
-        Gemma4Kernel::ProductF16 => gemma4_product_f16_spec(),
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
         Gemma4Kernel::Rotary => gemma4_rotary_spec(),
@@ -1280,54 +1295,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::KvWrite => gemma4_kv_write_spec(),
         Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
         Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
-    }
-}
-
-/// The quantizer: `v0` to `v61`, eight granules.
-fn gemma4_quantize_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-quantize-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::Quantize.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0007,
-        source_bytes: Gemma4Kernel::Quantize.source_ir(),
-        program: gemma4_quantize_program().to_vec(),
-    }
-}
-
-/// The `Q4_0` product: `v0` to `v121`, sixteen granules.
-fn gemma4_product_q4_0_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-product-q4-0-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::ProductQ4_0.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_000f,
-        source_bytes: Gemma4Kernel::ProductQ4_0.source_ir(),
-        program: gemma4_product_q4_0_program().to_vec(),
-    }
-}
-
-/// The `Q6_K` product: `v0` to `v155`, twenty granules.
-fn gemma4_product_q6_k_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-product-q6-k-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::ProductQ6K.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0013,
-        source_bytes: Gemma4Kernel::ProductQ6K.source_ir(),
-        program: gemma4_product_q6_k_program().to_vec(),
-    }
-}
-
-/// The exact `F16` product: `v0` to `v99`, thirteen granules.
-fn gemma4_product_f16_spec() -> ModuleSpec {
-    ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-product-f16-v1",
-        kernel_abi_version: 1,
-        kernarg_bytes: Gemma4Kernel::ProductF16.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_000c,
-        source_bytes: Gemma4Kernel::ProductF16.source_ir(),
-        program: gemma4_product_f16_program().to_vec(),
+        _ => unreachable!("a dense program is built by its own module"),
     }
 }
 
@@ -1844,12 +1812,20 @@ pub(super) fn build_q4_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, Em
     build(emitter, q4_gemm_f16_t16_spec())
 }
 
+pub(super) fn build_q4_0_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_0_gemm_f16_t16_spec())
+}
+
 pub(super) fn build_q5_gemm_f16_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q5_gemm_f16_t16_spec())
 }
 
 pub(super) fn build_q4_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4_gemm_f16_t32_spec())
+}
+
+pub(super) fn build_q4_0_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_0_gemm_f16_t32_spec())
 }
 
 pub(super) fn build_q5_gemm_f16_t32(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -2259,6 +2235,18 @@ fn q4_gemm_f16_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_001f,
         source_bytes: Q4GemmF16KernelIr::V1.canonical_bytes(),
         program: q4_gemm_f16_program().to_vec(),
+    }
+}
+
+/// The Q4_0 matrix product at the wide prompt tile (Gemma 4), with its own register granule.
+fn q4_0_gemm_f16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-0-gemm-f16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q40GemmF16KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001e,
+        source_bytes: Q40GemmF16KernelIr::V1.canonical_bytes(),
+        program: q4_0_gemm_f16_program().to_vec(),
     }
 }
 
@@ -2745,6 +2733,18 @@ fn bf16_gemm_f16_spec() -> ModuleSpec {
     }
 }
 
+/// The F16 matrix product at the wide prompt tile (Gemma 4), with its own register granule.
+fn f16_gemm_f16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-f16-gemm-f16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: F16GemmF16KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0013,
+        source_bytes: F16GemmF16KernelIr::V1.canonical_bytes(),
+        program: f16_gemm_f16_program().to_vec(),
+    }
+}
+
 /// The BF16 product over a single token. Its granule is asserted against the source by `kernel-forge --check`.
 fn bf16_gemm_f16_t1_spec() -> ModuleSpec {
     ModuleSpec {
@@ -2769,6 +2769,18 @@ fn bf16_gemm_f16_t16_spec() -> ModuleSpec {
     }
 }
 
+/// The F16 matrix product at a sixteen-token tile (Gemma 4), with its own register granule.
+fn f16_gemm_f16_t16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-f16-gemm-f16-t16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: F16GemmF16T16KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000b,
+        source_bytes: F16GemmF16T16KernelIr::V1.canonical_bytes(),
+        program: f16_gemm_f16_t16_program().to_vec(),
+    }
+}
+
 /// The BF16 product over two tiles of sixteen tokens. Its granule is asserted against the source by `kernel-forge --check`.
 fn bf16_gemm_f16_t32_spec() -> ModuleSpec {
     ModuleSpec {
@@ -2778,6 +2790,18 @@ fn bf16_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0011,
         source_bytes: Bf16GemmF16T32KernelIr::V1.canonical_bytes(),
         program: bf16_gemm_f16_t32_program().to_vec(),
+    }
+}
+
+/// The F16 matrix product at a thirty-two-token tile (Gemma 4), with its own register granule.
+fn f16_gemm_f16_t32_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-f16-gemm-f16-t32-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: F16GemmF16T32KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: F16GemmF16T32KernelIr::V1.canonical_bytes(),
+        program: f16_gemm_f16_t32_program().to_vec(),
     }
 }
 
@@ -5584,6 +5608,18 @@ fn q4_gemm_f16_t16_spec() -> ModuleSpec {
     }
 }
 
+/// The Q4_0 matrix product at a sixteen-token tile (Gemma 4), with its own register granule.
+fn q4_0_gemm_f16_t16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-0-gemm-f16-t16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q40GemmF16T16KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0011,
+        source_bytes: Q40GemmF16T16KernelIr::V1.canonical_bytes(),
+        program: q4_0_gemm_f16_t16_program().to_vec(),
+    }
+}
+
 /// The `Q5_K` sibling, with its own register granule.
 fn q5_gemm_f16_t16_spec() -> ModuleSpec {
     ModuleSpec {
@@ -5605,6 +5641,18 @@ fn q4_gemm_f16_t32_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0013,
         source_bytes: Q4GemmF16T32KernelIr::V1.canonical_bytes(),
         program: q4_gemm_f16_t32_program().to_vec(),
+    }
+}
+
+/// The Q4_0 matrix product at a thirty-two-token tile (Gemma 4), with its own register granule.
+fn q4_0_gemm_f16_t32_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-0-gemm-f16-t32-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q40GemmF16T32KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0013,
+        source_bytes: Q40GemmF16T32KernelIr::V1.canonical_bytes(),
+        program: q4_0_gemm_f16_t32_program().to_vec(),
     }
 }
 
@@ -6208,8 +6256,10 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-q4-gemm-f16-t1c-v1" => Ok(q4_gemm_f16_t1c_spec()),
         "gfx1201-q5-gemm-f16-t1-v1" => Ok(q5_gemm_f16_t1_spec()),
         "gfx1201-q4-gemm-f16-t16-v1" => Ok(q4_gemm_f16_t16_spec()),
+        "gfx1201-q4-0-gemm-f16-t16-v1" => Ok(q4_0_gemm_f16_t16_spec()),
         "gfx1201-q5-gemm-f16-t16-v1" => Ok(q5_gemm_f16_t16_spec()),
         "gfx1201-q4-gemm-f16-t32-v1" => Ok(q4_gemm_f16_t32_spec()),
+        "gfx1201-q4-0-gemm-f16-t32-v1" => Ok(q4_0_gemm_f16_t32_spec()),
         "gfx1201-q5-gemm-f16-t32-v1" => Ok(q5_gemm_f16_t32_spec()),
         "gfx1201-fp4-probe-v1" => Ok(fp4_probe_spec()),
         "gfx1201-int4-dot-probe-v1" => Ok(int4_dot_probe_spec()),
@@ -6338,10 +6388,6 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-whisper-flash-v1" => Ok(whisper_flash_spec()),
         "gfx1201-whisper-flash-d80-v1" => Ok(whisper_flash_d80_spec()),
         "gfx1201-whisper-rotary-table-v1" => Ok(whisper_rotary_table_spec()),
-        "gfx1201-gemma4-quantize-v1" => Ok(gemma4_quantize_spec()),
-        "gfx1201-gemma4-product-q4-0-v1" => Ok(gemma4_product_q4_0_spec()),
-        "gfx1201-gemma4-product-q6-k-v1" => Ok(gemma4_product_q6_k_spec()),
-        "gfx1201-gemma4-product-f16-v1" => Ok(gemma4_product_f16_spec()),
         "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
         "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
         "gfx1201-gemma4-attention-tiled-sliding-v1" => {
@@ -6468,9 +6514,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-fp8-quantize-half-v1" => Ok(fp8_quantize_half_spec()),
         "gfx1201-silu-half-flat-fp8-v1" => Ok(silu_half_flat_fp8_spec()),
         "gfx1201-bf16-gemm-f16-v1" => Ok(bf16_gemm_f16_spec()),
+        "gfx1201-f16-gemm-f16-v1" => Ok(f16_gemm_f16_spec()),
         "gfx1201-bf16-gemm-f16-t1-v1" => Ok(bf16_gemm_f16_t1_spec()),
         "gfx1201-bf16-gemm-f16-t16-v1" => Ok(bf16_gemm_f16_t16_spec()),
+        "gfx1201-f16-gemm-f16-t16-v1" => Ok(f16_gemm_f16_t16_spec()),
         "gfx1201-bf16-gemm-f16-t32-v1" => Ok(bf16_gemm_f16_t32_spec()),
+        "gfx1201-f16-gemm-f16-t32-v1" => Ok(f16_gemm_f16_t32_spec()),
         "gfx1201-embed-gather-bf16-v1" => Ok(embed_gather_bf16_spec()),
         "gfx1201-nvfp4-gemm-f16-t32-v1" => Ok(nvfp4_gemm_f16_t32_spec()),
         "gfx1201-embed-gather-q8-v1" => Ok(embed_gather_q8_spec()),
@@ -6522,6 +6571,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-prefill-half-v1" => Ok(prefill_half_spec()),
         "gfx1201-q6-k-gemm-wmma-f16-v1" => Ok(q6_gemm_f16_spec()),
         "gfx1201-q4-k-gemm-wmma-f16-v1" => Ok(q4_gemm_f16_spec()),
+        "gfx1201-q4-0-gemm-f16-v1" => Ok(q4_0_gemm_f16_spec()),
         "gfx1201-q5-k-gemm-wmma-f16-v1" => Ok(q5_gemm_f16_spec()),
         "gfx1201-wmma-f16-probe-v1" => Ok(wmma_probe_f16_spec()),
         "gfx1201-rms-batched-v1" => Ok(rms_batched_spec()),

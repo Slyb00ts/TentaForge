@@ -16,6 +16,10 @@ use tenta_execution_artifact::{AFFINE_STEP_COLUMNS, AffineResident, INTERLEAVE_R
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Q4,
+    /// **`Q4_0` as the file stores it** (Gemma 4, ADR-0016 amendment of 2026-12-02, slice 5): row-major
+    /// 18-byte blocks of 32 values, eight of them the 144 bytes of a 256-value step. Read by the
+    /// `Q4_K` products' body; only Gemma 4's engine places such a plane today.
+    Q40,
     /// `Q5_K` resident interleaved (TF-P02-079, registry code 121 under `amd-qwen3-dense`): the
     /// 176-byte block copied whole, read by the `Q5_K` products.
     Q5,
@@ -32,6 +36,10 @@ pub enum Kind {
     /// **BF16 kept as its bits** (code 71 under `amd-qwen38-mxfp4`): the 512-byte resident step, in
     /// the half-precision lane order. The head of the Quark W4A4 file.
     Bf16,
+    /// **Half precision as the file stores it, row after row** (Gemma 4's per-layer projection,
+    /// ADR-0016 amendment of 2026-12-02, slice 5): a 256-value step of 512 bytes, read by the BF16
+    /// products' body; only Gemma 4's engine places such a plane today.
+    F16,
     /// **FP8 E4M3 kept as released, one scale a row** (TF-P02-139, `fp8-e4m3-channel`, resident code
     /// 199 under `amd-qwen36-nvfp4`): rows interleaved in thirty-twos, a step a row's 256 codes, then
     /// one `f32` scale a stored row after the codes ([`Plane::bytes`] holds both). Its input is
@@ -53,12 +61,14 @@ impl Kind {
         match self {
             Self::Affine(_) => AFFINE_STEP_COLUMNS,
             Self::Q4
+            | Self::Q40
             | Self::Q5
             | Self::Q6
             | Self::Q8
             | Self::Nvfp4
             | Self::Mxfp4
             | Self::Bf16
+            | Self::F16
             | Self::Fp8 => 256,
         }
     }

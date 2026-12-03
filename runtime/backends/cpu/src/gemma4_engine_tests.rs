@@ -520,12 +520,6 @@ fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest
     }
 }
 
-thread_local! {
-    /// **The drift control's fault**: while set on the stepping thread, the last bit of every third value the engine's
-    /// norms answer (`Gemma4Body::normed`: the attention, feed-forward and final norms) is flipped.
-    pub(super) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// **The oracle's own last-bit spread**: E2B's logits with the last bit of every third norm value flipped against the
 /// oracle's own, as a relative error to a row's largest magnitude, and whether any greedy token moves; prompts of 1 and 8
 /// tokens, and one of 530 with four decode tokens (the same tokens as AMD's card check). A GPU's logits are held within
@@ -604,16 +598,14 @@ fn the_oracles_own_drift_when_a_norms_last_bit_moves() {
     };
     for (length, decodes) in [(1_usize, 0_usize), (8, 0), (530, 4)] {
         let (prompt, decodes) = (tokens(length, 3), tokens(decodes, 5));
-        let run = || {
-            crate::gemma4_oracle::model_logits(
-                &metadata, &constants, &weights, 2048, &prompt, &decodes,
-            )
-            .expect("the oracle")
-        };
-        let want = run();
-        NORM_LAST_BIT_FLIPPED.set(true);
-        let got = run();
-        NORM_LAST_BIT_FLIPPED.set(false);
+        let want = crate::gemma4_oracle::model_logits(
+            &metadata, &constants, &weights, 2048, &prompt, &decodes,
+        )
+        .expect("the oracle");
+        let got = crate::gemma4_oracle::model_logits_with_norms_flipped(
+            &metadata, &constants, &weights, 2048, &prompt, &decodes,
+        )
+        .expect("the oracle");
         let (mut worst, mut greedy_differing) = (0.0_f64, 0);
         for (got, want) in got.iter().zip(&want) {
             let largest = want

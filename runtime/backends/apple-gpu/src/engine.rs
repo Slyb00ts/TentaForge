@@ -125,6 +125,11 @@ pub(crate) const fn kernel_block_bytes(kind: Kind) -> usize {
         // FP8 E4M3 a row's step: 256 one-byte codes (the row scales follow the codes); no Metal
         // kernel reads it yet (`format_of` refuses it by name).
         Kind::Fp8 => 256,
+        // `Q4_0` eight blocks a 256-value step (Gemma 4's file); no Metal kernel reads it yet
+        // (`format_of` refuses it by name).
+        Kind::Q40 => 144,
+        // a row-major half-precision step (Gemma 4's file); refused by `format_of` as `Q4_0` is
+        Kind::F16 => 512,
         Kind::Affine(setting) => setting.step_bytes(),
     }
 }
@@ -138,6 +143,13 @@ pub(crate) fn format_of(kind: Kind) -> AppleResult<BlockFormat> {
         Kind::Nvfp4 => Ok(BlockFormat::Nvfp4),
         Kind::Mxfp4 => Ok(BlockFormat::Mxfp4),
         Kind::Bf16 => Ok(BlockFormat::Bf16),
+        Kind::Q40 => Err(AppleRefusal::NotComputed(
+            "a Q4_0 plane as the file stores it: the Apple GPU has no kernel for it yet".to_owned(),
+        )),
+        Kind::F16 => Err(AppleRefusal::NotComputed(
+            "a row-major F16 plane as the file stores it: the Apple GPU has no kernel for it yet"
+                .to_owned(),
+        )),
         Kind::Fp8 => Err(AppleRefusal::NotComputed(
             "an FP8 E4M3 plane of one scale a row (resident code 199): the Apple GPU has no kernel \
              for it yet"

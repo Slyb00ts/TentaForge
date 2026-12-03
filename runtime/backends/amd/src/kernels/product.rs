@@ -178,6 +178,14 @@ fn streamed_tile(plane: Plane) -> bool {
 pub const STREAMED_MIN_ROWS: usize = 2_048;
 
 fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, usize, u32) {
+    // **A `Q4_0` or `F16` plane has no single-token form** (Gemma 4): a single token is column zero
+    // of the sixteen-token tile its engine always writes, so a row alone answers the bits every wider
+    // tile answers for it.
+    let tokens = if matches!(plane.kind, Kind::Q40 | Kind::F16) {
+        tokens.max(GEMM_MICRO_TOKENS_PER_TILE)
+    } else {
+        tokens
+    };
     // **An FP8 plane as released** (TF-P02-139): the W8A8 products, one definition at every width
     // (`kernels::fp8_channel`), so a single step is a narrow product's token zero and the program is
     // a function of the width alone.
@@ -207,13 +215,28 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
         return if row_major
             && !matches!(
                 plane.kind,
-                Kind::Nvfp4 | Kind::Mxfp4 | Kind::Bf16 | Kind::Q5 | Kind::Affine(_)
+                Kind::Nvfp4
+                    | Kind::Mxfp4
+                    | Kind::Bf16
+                    | Kind::Q5
+                    | Kind::Q40
+                    | Kind::F16
+                    | Kind::Affine(_)
             ) {
             let program = match plane.kind {
                 Kind::Q6 => Program::Q6Gemv,
                 Kind::Q4 | Kind::Q8 => Program::Q4GemvWave32,
-                Kind::Nvfp4 | Kind::Mxfp4 | Kind::Bf16 | Kind::Q5 | Kind::Affine(_) | Kind::Fp8 => {
-                    unreachable!("an FP4, BF16, Q5_K, FP8 or affine plane took another arm")
+                Kind::Nvfp4
+                | Kind::Mxfp4
+                | Kind::Bf16
+                | Kind::Q5
+                | Kind::Q40
+                | Kind::F16
+                | Kind::Affine(_)
+                | Kind::Fp8 => {
+                    unreachable!(
+                        "an FP4, BF16, F16, Q5_K, Q4_0, FP8 or affine plane took another arm"
+                    )
                 }
             };
             (program, 1, (plane.rows / ROW_MAJOR_GEMV_ROWS) as u32)
@@ -229,6 +252,9 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
             // so they cannot carry a verify pass either.
             let program = match plane.kind {
                 Kind::Q4 => Program::Q4GemmF16T1,
+                Kind::Q40 | Kind::F16 => {
+                    unreachable!("a Q4_0 or F16 plane's single token is a sixteen-token tile's")
+                }
                 Kind::Q6 => Program::Q6GemmF16T1,
                 // **Not reached by any pass the engine plans today**: dense `qwen3` runs sequences
                 // of more than one row only (`AttentionGeometry::Plain128`), and a prompt pass is
@@ -319,6 +345,22 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
         ),
         (Kind::Q4, false, false) => (
             Program::Q4GemmF16,
+            GEMM_Q4_TOKENS_PER_TILE,
+            GEMM_Q4_ROWS_PER_GROUP,
+        ),
+        // `Q4_0`: the `Q4_K` product's three tiles at its geometry, over the file's own blocks.
+        (Kind::Q40, true, _) => (
+            Program::Q40GemmF16T16,
+            GEMM_MICRO_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        (Kind::Q40, false, true) => (
+            Program::Q40GemmF16T32,
+            GEMM_NARROW_TOKENS_PER_TILE,
+            GEMM_Q4_NARROW_ROWS_PER_GROUP,
+        ),
+        (Kind::Q40, false, false) => (
+            Program::Q40GemmF16,
             GEMM_Q4_TOKENS_PER_TILE,
             GEMM_Q4_ROWS_PER_GROUP,
         ),
@@ -445,6 +487,22 @@ fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, u
         ),
         (Kind::Bf16, false, false) => (
             Program::Bf16GemmF16,
+            GEMM_BF16_TOKENS_PER_TILE,
+            GEMM_BF16_ROWS_PER_GROUP,
+        ),
+        // `F16` (Gemma 4): the BF16 product's three tiles over the file's half-precision rows.
+        (Kind::F16, true, _) => (
+            Program::F16GemmF16T16,
+            GEMM_MICRO_TOKENS_PER_TILE,
+            GEMM_BF16_ROWS_PER_GROUP,
+        ),
+        (Kind::F16, false, true) => (
+            Program::F16GemmF16T32,
+            GEMM_NARROW_TOKENS_PER_TILE,
+            GEMM_BF16_ROWS_PER_GROUP,
+        ),
+        (Kind::F16, false, false) => (
+            Program::F16GemmF16,
             GEMM_BF16_TOKENS_PER_TILE,
             GEMM_BF16_ROWS_PER_GROUP,
         ),
@@ -595,8 +653,10 @@ fn build_product(product: Product, tiles: usize) -> Dispatch {
     let superblocks = plane.columns / 256;
     let mut arguments = if tokens == 1
         && row_major
-        && !matches!(plane.kind, Kind::Nvfp4 | Kind::Mxfp4 | Kind::Bf16)
-    {
+        && !matches!(
+            plane.kind,
+            Kind::Nvfp4 | Kind::Mxfp4 | Kind::Bf16 | Kind::Q40 | Kind::F16
+        ) {
         // The row-major matrix-vector product reads a row stride where the tiled products read a
         // row count, and takes its residual as an address rather than as a flag.
         vec![
@@ -1650,6 +1710,16 @@ mod tests {
             (Kind::Q5, INTERLEAVED, 256, Program::Q5GemmF16),
             (Kind::Q5, INTERLEAVED, 32, Program::Q5GemmF16T32),
             (Kind::Q5, INTERLEAVED, 16, Program::Q5GemmF16T16),
+            // `Q4_0`, Gemma 4's: the `Q4_K` tiles, a single token the sixteen-token tile's
+            (Kind::Q40, 0, 256, Program::Q40GemmF16),
+            (Kind::Q40, 0, 32, Program::Q40GemmF16T32),
+            (Kind::Q40, 0, 16, Program::Q40GemmF16T16),
+            (Kind::Q40, 0, 1, Program::Q40GemmF16T16),
+            // `F16`, Gemma 4's per-layer projection: the BF16 tiles
+            (Kind::F16, 0, 256, Program::F16GemmF16),
+            (Kind::F16, 0, 32, Program::F16GemmF16T32),
+            (Kind::F16, 0, 16, Program::F16GemmF16T16),
+            (Kind::F16, 0, 1, Program::F16GemmF16T16),
         ] {
             let (program, _, _) = matrix_program(plane(kind, shift, 4_096), tokens, false);
             assert_eq!(

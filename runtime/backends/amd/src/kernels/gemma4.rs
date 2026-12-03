@@ -27,13 +27,17 @@
 //! one only the rows read go on (a run's last row where it asks for logits); the final norm and the tied `Q6_K` head.
 //! The soft-cap is the pick's, not the engine's: the engine answers the raw head, as the oracle does.
 
+use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP};
+use super::product::{Product, batch_width, matrix_product};
+use super::program::{Dispatch, Program};
+use super::qwen::{half_arguments, sliced_workgroups};
+use super::resident::{Kind, kernel_block_bytes};
 use super::schedule::kv_stage::StagedReads;
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments,
-    GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace,
-    ProductArguments, QuantizeArguments, RotaryArguments, ScaleAddArguments, TiledAttentionRecord,
-    gemma4_row_entry, tiled_attention_workgroups,
+    GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
+    KvWriteArguments, NormArguments, PoolPlace, RotaryArguments, ScaleAddArguments,
+    TiledAttentionRecord, gemma4_row_entry, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -64,13 +68,27 @@ fn argument(error: crate::emitter::gemma4_program::Gemma4ArgumentError) -> io::E
     refused(error.0)
 }
 
-/// **A matrix of the weights arena**: its offset in the arena, its rows and columns and its encoding.
+/// **A matrix of the weights arena**: its offset in the arena, row-major as the file stores it, read by the dense
+/// engine's products of its kind.
 #[derive(Clone, Copy, Debug)]
 struct Plane {
     offset: u64,
     rows: usize,
     columns: usize,
-    encoding: PlaneEncoding,
+    kind: Kind,
+}
+
+impl Plane {
+    /// The plane as the product table reads it.
+    fn dense(self) -> super::resident::Plane {
+        super::resident::Plane::row_major(
+            self.offset,
+            self.rows,
+            self.columns,
+            self.kind,
+            kernel_block_bytes(self.kind),
+        )
+    }
 }
 
 /// One layer of the engine.
@@ -151,9 +169,8 @@ struct Scratch {
     state: MemoryBuffer,
     kept: MemoryBuffer,
     normed: MemoryBuffer,
-    codes: MemoryBuffer,
-    scales: MemoryBuffer,
-    sums: MemoryBuffer,
+    /// The products' half-precision activation tile, lane-major in groups of sixteen rows.
+    tile: MemoryBuffer,
     query: MemoryBuffer,
     query_normed: MemoryBuffer,
     key: MemoryBuffer,
@@ -171,6 +188,8 @@ struct Scratch {
     second: MemoryBuffer,
     small: MemoryBuffer,
     small_gated: MemoryBuffer,
+    /// The head's rows of the pass's width, on the card.
+    head: MemoryBuffer,
     logits: MemoryBuffer,
 }
 
@@ -277,12 +296,13 @@ impl Figures {
 /// head writes its rows across the bus and the host reads them as its own memory; read on the card behind the PCIe
 /// aperture, a row of 262,144 logits took the host 10 ms (2026-12-03, `gemma4_phases_priced_by_the_device_stamps`:
 /// 20 ms of a 43 ms decode step on one seat, 81 ms of 108 on eight), as the dense engine's `batch_logits` measured for
-/// Bielik.
-const LOGITS_AT: usize = 26;
+/// Bielik. The head writes its tile's rows on the card ([`Scratch::head`]) and only the rows read are copied across:
+/// a tile of sixteen rows written across the bus took 12.3 ms a decode step (2026-12-03, the dense engine's products).
+const LOGITS_AT: usize = 25;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
 /// `width`: a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 27] {
+fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 26] {
     let rows = GEMMA4_WAVE_ROWS;
     let f32s = |count: usize| rows * count * 4;
     [
@@ -292,9 +312,7 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 27] {
         f32s(figures.hidden),
         f32s(figures.hidden),
         f32s(figures.hidden),
-        rows * figures.widest_input,
-        f32s(figures.widest_input / 32),
-        f32s(figures.widest_input / 16),
+        rows * figures.widest_input * 2,
         f32s(figures.queries),
         f32s(figures.queries),
         f32s(figures.kv_width),
@@ -312,6 +330,7 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 27] {
         f32s(width),
         f32s(figures.per_layer),
         f32s(figures.per_layer),
+        f32s(figures.vocabulary),
         f32s(figures.vocabulary),
     ]
 }
@@ -369,6 +388,33 @@ pub(crate) fn gemma4_working_set(
         .map_err(|past| invalid(past.to_string()))
 }
 
+/// **One of the dense engine's dispatches as an entry of Gemma's runner**: the entry and the argument block written as
+/// the dense runner writes it (each word eight bytes in turn, a later one over an earlier where they overlap).
+///
+/// # Errors
+///
+/// A program Gemma's runner does not carry, or a word past the program's block.
+pub(crate) fn dense_entry(dispatch: &Dispatch) -> io::Result<(Gemma4Kernel, Vec<u8>)> {
+    let kernel = Gemma4Kernel::of_dense(dispatch.program).ok_or_else(|| {
+        invalid(format!(
+            "{:?} is not a program Gemma 4's runner carries",
+            dispatch.program
+        ))
+    })?;
+    let mut block = vec![0_u8; usize::from(kernel.kernarg_bytes())];
+    for (offset, value) in &dispatch.arguments {
+        let end = (offset + 8).min(block.len());
+        if *offset >= end {
+            return Err(invalid(format!(
+                "{:?}'s argument at {offset} lies past its block",
+                dispatch.program
+            )));
+        }
+        block[*offset..end].copy_from_slice(&value.to_le_bytes()[..end - offset]);
+    }
+    Ok((kernel, block))
+}
+
 /// **Gemma 4's text engine on one card.**
 pub(crate) struct Gemma4Engine {
     runner: WhisperRunner<Gemma4Kernel>,
@@ -419,17 +465,17 @@ impl Sources<'_> {
     /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in the weights span.
     fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> io::Result<Plane> {
         let source = self.source(name)?;
-        let plane = match encoding {
-            Q4_0_SOURCE => PlaneEncoding::Q4_0,
-            GEMMA4_Q6_K => PlaneEncoding::Q6K,
-            GEMMA4_F16 => PlaneEncoding::F16,
+        let kind = match encoding {
+            Q4_0_SOURCE => Kind::Q40,
+            GEMMA4_Q6_K => Kind::Q6,
+            GEMMA4_F16 => Kind::F16,
             _ => {
                 return Err(invalid(
                     "a Gemma 4 matrix encoding this engine does not read",
                 ));
             }
         };
-        let length = rows as u64 * plane.row_bytes(columns as u64);
+        let length = (rows * (columns / 256) * kernel_block_bytes(kind)) as u64;
         if source.destination_span != 0
             || source.destination_encoding != encoding
             || source.destination_rows as usize != rows
@@ -446,7 +492,7 @@ impl Sources<'_> {
             offset: source.destination_offset,
             rows,
             columns,
-            encoding: plane,
+            kind,
         })
     }
 
@@ -548,6 +594,12 @@ impl Gemma4Engine {
             count(block.kv_heads),
         );
         let (vocabulary, per_layer) = (count(block.vocabulary), count(block.per_layer_input));
+        // a row of logits is whole copy workgroups, so the rows read cross the bus in one flat copy
+        if !(vocabulary * 4).is_multiple_of(COPY_QUAD_BYTES * COPY_QUADS_PER_WORKGROUP) {
+            return Err(invalid(
+                "a Gemma 4 vocabulary whose logits rows are not whole copy workgroups",
+            ));
+        }
         let all = block.layers.len();
         let rows = KvRows::of(&metadata.shape)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
@@ -672,9 +724,7 @@ impl Gemma4Engine {
                 planes.extend([key, value]);
             }
         }
-        let end = |plane: &Plane| {
-            plane.offset + plane.rows as u64 * plane.encoding.row_bytes(plane.columns as u64)
-        };
+        let end = |plane: &Plane| plane.offset + plane.dense().bytes as u64;
         let [_, part] = gemma4_weight_parts(metadata)
             .map_err(|error| invalid(format!("the Gemma 4 weights parts: {error}")))?;
         let card_end = match weights.table {
@@ -758,9 +808,7 @@ impl Gemma4Engine {
             state,
             kept,
             normed,
-            codes,
-            scales,
-            sums,
+            tile,
             query,
             query_normed,
             key,
@@ -778,6 +826,7 @@ impl Gemma4Engine {
             second,
             small,
             small_gated,
+            head,
             logits,
         ] = {
             let mut at = 0;
@@ -801,9 +850,7 @@ impl Gemma4Engine {
             state: state?,
             kept: kept?,
             normed: normed?,
-            codes: codes?,
-            scales: scales?,
-            sums: sums?,
+            tile: tile?,
             query: query?,
             query_normed: query_normed?,
             key: key?,
@@ -821,6 +868,7 @@ impl Gemma4Engine {
             second: second?,
             small: small?,
             small_gated: small_gated?,
+            head: head?,
             logits: logits?,
         })
     }
@@ -1036,53 +1084,44 @@ impl Gemma4Engine {
         self.runner.push(kernel, workgroups, kernarg)
     }
 
-    /// `values` (rows of `k`) quantised into the scratch's codes, scales and sums by blocks of `block`.
-    fn quantize(
-        &mut self,
-        values: u64,
-        rows: usize,
-        k: usize,
-        block: ActivationBlock,
-    ) -> io::Result<()> {
-        let args = QuantizeArguments::new(
-            values,
-            self.scratch.codes.va(),
-            self.scratch.scales.va(),
-            self.scratch.sums.va(),
-            rows as u64,
-            k as u64,
-            block,
-        )
-        .map_err(argument)?;
-        self.push(Gemma4Kernel::Quantize, args.workgroups(), &args.kernarg())
+    /// **`values` (rows of `k`) into the products' half-precision tile**: the dense engine's `PrefillHalf` over the
+    /// pass's width ([`batch_width`]), so its rows past `rows` hold what lies past them and answer only rows no one
+    /// reads.
+    fn tile(&mut self, values: u64, rows: usize, k: usize) -> io::Result<()> {
+        let width = batch_width(rows);
+        self.dense(&Dispatch {
+            program: Program::PrefillHalf,
+            workgroups: sliced_workgroups(k, width),
+            barrier: true,
+            arguments: half_arguments(self.scratch.tile.va(), values, k),
+        })
     }
 
-    /// `out = plane · activations` of `rows` rows: the quantised codes the last [`Self::quantize`] left, or the
-    /// binary32 rows at `exact` for an `F16` plane.
-    fn product(&mut self, plane: Plane, out: u64, rows: usize, exact: u64) -> io::Result<()> {
-        let (codes, scales, sums) = match plane.encoding {
-            PlaneEncoding::F16 => (exact, 0, 0),
-            _ => (
-                self.scratch.codes.va(),
-                self.scratch.scales.va(),
-                self.scratch.sums.va(),
-            ),
-        };
-        let args = ProductArguments::new(
-            plane.encoding,
-            out,
-            self.weights.card + plane.offset,
-            codes,
-            scales,
-            sums,
-            plane.rows as u64,
-            plane.columns as u64,
-            rows as u64,
-        )
-        .map_err(argument)?;
+    /// **`out = plane · tile` of `rows` rows**: the dense engine's product of the plane's kind over the tile the last
+    /// [`Self::tile`] wrote, dispatched over the pass's width ([`batch_width`]): a row's bits are one column of the
+    /// same matrix steps whatever the width, and no width takes another definition (a single row is a sixteen-row
+    /// tile's column).
+    fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
+        let dispatch = matrix_product(Product {
+            plane: plane.dense(),
+            weights: self.weights.card + plane.offset,
+            scales: 0,
+            output: out,
+            activation: self.scratch.tile.va(),
+            tokens: batch_width(rows),
+            residual: 0,
+            accumulate: false,
+            narrow_long: false,
+        })?;
         self.runner
-            .name_next(|| format!("{:?}:{}x{}", plane.encoding, plane.rows, plane.columns));
-        self.push(args.kernel(), args.workgroups(), &args.kernarg())
+            .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
+        self.dense(&dispatch)
+    }
+
+    /// One of the dense engine's dispatches on Gemma's runner ([`dense_entry`]).
+    fn dense(&mut self, dispatch: &Dispatch) -> io::Result<()> {
+        let (kernel, block) = dense_entry(dispatch)?;
+        self.push(kernel, dispatch.workgroups, &block)
     }
 
     /// `out = norm(x) · w` (or added into `out`, then scaled) over `segments` of `width`.
@@ -1197,7 +1236,8 @@ impl Gemma4Engine {
             s(&self.scratch.inputs),
         );
         let projection = self.projection;
-        self.product(projection, first, count, state)?;
+        self.tile(state, count, hidden)?;
+        self.product(projection, first, count)?;
         self.scale_add(second, first, None, count * width, scales.projection)?;
         self.norm(
             first,
@@ -1270,9 +1310,18 @@ impl Gemma4Engine {
             false,
             None,
         )?;
-        self.quantize(normed, read, hidden, ActivationBlock::Of256)?;
-        let (embedding, logits) = (self.embedding, s(&self.scratch.logits));
-        self.product(embedding, logits, read, 0)?;
+        self.tile(normed, read, hidden)?;
+        let (embedding, head) = (self.embedding, s(&self.scratch.head));
+        self.product(embedding, head, read)?;
+        // the rows read, across the bus
+        let bytes = read * figures.vocabulary * 4;
+        let quads = bytes / COPY_QUAD_BYTES;
+        self.dense(&Dispatch {
+            program: Program::CopyFlat,
+            workgroups: (quads / COPY_QUADS_PER_WORKGROUP) as u32,
+            barrier: true,
+            arguments: vec![(0, s(&self.scratch.logits)), (8, head), (16, quads as u64)],
+        })?;
         self.flush(staged)?;
         let all = self.scratch.logits.read_f32(0, read * figures.vocabulary)?;
         Ok(all
@@ -1343,11 +1392,11 @@ impl Gemma4Engine {
         let kv_width = figures.kv_heads * head;
         // x = rms(h) · w_attn; q (and k, v) from one quantisation
         self.norm(normed, state, Some(norms.0), rows, hidden, false, None)?;
-        self.quantize(normed, rows, hidden, ActivationBlock::Of32)?;
-        self.product(query, q, rows, 0)?;
+        self.tile(normed, rows, hidden)?;
+        self.product(query, q, rows)?;
         if let Some((key, value, _)) = key_value {
-            self.product(key, k, rows, 0)?;
-            self.product(value, v, rows, 0)?;
+            self.product(key, k, rows)?;
+            self.product(value, v, rows)?;
         }
         self.norm(qn, q, Some(norms.1), rows * heads, head, false, None)?;
         let args = RotaryArguments::new(qn, angles, rows as u64, heads as u64, (head / 2) as u64)
@@ -1417,23 +1466,23 @@ impl Gemma4Engine {
             place.row,
         )?;
         // h += rms(O · a) · w_post_attn
-        self.quantize(attended, rows, heads * head, ActivationBlock::Of32)?;
-        self.product(output, projected, rows, 0)?;
+        self.tile(attended, rows, heads * head)?;
+        self.product(output, projected, rows)?;
         self.norm(state, projected, Some(norms.2), rows, hidden, true, None)?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
         self.norm(normed, state, Some(norms.3), rows, hidden, false, None)?;
-        self.quantize(normed, rows, hidden, ActivationBlock::Of32)?;
-        self.product(gate, gate_out, rows, 0)?;
-        self.product(up, up_out, rows, 0)?;
+        self.tile(normed, rows, hidden)?;
+        self.product(gate, gate_out, rows)?;
+        self.product(up, up_out, rows)?;
         let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)
             .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
-        self.quantize(gated, rows, feed_forward, ActivationBlock::Of32)?;
-        self.product(down, projected, rows, 0)?;
+        self.tile(gated, rows, feed_forward)?;
+        self.product(down, projected, rows)?;
         self.norm(state, projected, Some(norms.4), rows, hidden, true, None)?;
         // h = (h + rms(Pr · (gelu(Gi · h) ⊙ P[l])) · w_post) · layer_output_scale
-        self.quantize(state, rows, hidden, ActivationBlock::Of32)?;
-        self.product(input_gate, small, rows, 0)?;
+        self.tile(state, rows, hidden)?;
+        self.product(input_gate, small, rows)?;
         let args = GeluArguments::new(
             small_gated,
             small,
@@ -1443,8 +1492,8 @@ impl Gemma4Engine {
         .and_then(|args| args.with_other_rows(per_layer as u64, width as u64))
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
-        self.quantize(small_gated, rows, per_layer, ActivationBlock::Of32)?;
-        self.product(projection, projected, rows, 0)?;
+        self.tile(small_gated, rows, per_layer)?;
+        self.product(projection, projected, rows)?;
         self.norm(
             state,
             projected,

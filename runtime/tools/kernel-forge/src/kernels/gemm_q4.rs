@@ -13,10 +13,20 @@ use crate::asm::Source;
 /// with `q` five bits wide instead of four, so one program body reads both — the fifth bit is
 /// placed beside the nibble before the operand is scaled, and nothing downstream knows the
 /// difference (TF-P02-079, ADR-0016 amendment of 2026-10-04).
+///
+/// **`Q4_0` is read by the same body** (Gemma 4, ADR-0016 amendment of 2026-12-02, slice 5): eight of
+/// the file's 18-byte blocks are 144 bytes, the stride of one 256-value step, so the walk, the
+/// activation tile and every matrix step are the `Q4_K` program's. What differs is the step's
+/// insides: block `j` is a half-precision `d` at byte `18j` and sixteen code bytes after it, value `i`
+/// the low nibble of byte `i` and value `16 + i` its high nibble, the value `d · (q − 8)`. A lane's
+/// eight code bytes of a block (its half of the contraction) hold exactly the values the `Q4_K`
+/// operand puts in its four low and four high registers, so only the loads, their realignment
+/// (an even block's codes sit two bytes past a dword) and the scale change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Q4K,
     Q5K,
+    Q40,
 }
 
 impl Format {
@@ -24,13 +34,14 @@ impl Format {
         match self {
             Self::Q4K => "q4_gemm_f16",
             Self::Q5K => "q5_gemm_f16",
+            Self::Q40 => "q4_0_gemm_f16",
         }
     }
 
     /// Bytes of one 256-value block.
     pub const fn block_bytes(self) -> usize {
         match self {
-            Self::Q4K => 144,
+            Self::Q4K | Self::Q40 => 144,
             Self::Q5K => 176,
         }
     }
@@ -40,6 +51,8 @@ impl Format {
         match self {
             Self::Q4K => 16,
             Self::Q5K => 48,
+            // a lane's code bytes are addressed block by block from the step itself
+            Self::Q40 => 0,
         }
     }
 
@@ -52,6 +65,9 @@ impl Format {
             Self::Q5K => {
                 "gfx1201 Q5_K matrix product of the routed experts on half-precision WMMA (ADR-0066): the sixteen-token tile's program over one tile of a pass's expert-sorted rows, reading the plane of the tile's own expert from a per-tile table."
             }
+            Self::Q40 => {
+                "gfx1201 Q4_0 matrix product of the routed experts on half-precision WMMA: the sixteen-token tile's program over one tile of a pass's expert-sorted rows."
+            }
         }
     }
 
@@ -62,6 +78,9 @@ impl Format {
             }
             Self::Q5K => {
                 "gfx1201 Q5_K matrix product on half-precision WMMA: the Q4_K program with each value's fifth bit placed beside its nibble before the operand is scaled. The super-block scale, the sub-block scale and the minimum are folded into the matrix operand, so a single accumulator carries the whole contraction."
+            }
+            Self::Q40 => {
+                "gfx1201 Q4_0 matrix product on half-precision WMMA over the file's row-major 18-byte blocks: the Q4_K program's walk, tile and matrix steps, a block's codes realigned from the dword below them where they sit two bytes past one, and each value d * (q - 8) folded into the matrix operand in half precision, so a single accumulator carries the whole contraction."
             }
         }
     }
@@ -183,7 +202,22 @@ pub fn write_q5(token_tiles: usize, row_tiles: usize, flat: bool, hoist: bool) -
     )
 }
 
-/// The one program body for both K-quants, at every shape.
+/// **The `Q4_0` product, at the shapes the `Q4_K` one is cut at for a prompt** (the wide tile, and the
+/// thirty-two- and sixteen-token tiles of two waves) and the single-token form that reads token zero
+/// of a sixteen-token tile. See [`Format`].
+pub fn write_q4_0(token_tiles: usize, row_tiles: usize, row_groups: usize) -> String {
+    write_format(
+        Format::Q40,
+        token_tiles,
+        row_tiles,
+        false,
+        row_groups,
+        true,
+        false,
+    )
+}
+
+/// The one program body for every format, at every shape.
 #[allow(clippy::too_many_arguments)]
 pub fn write_format(
     format: Format,
@@ -324,6 +358,11 @@ fn write_format_columned(
     #[allow(non_snake_case)]
     let KERNEL = format.kernel();
     let fifth = format == Format::Q5K;
+    let q4_0 = format == Format::Q40;
+    assert!(
+        !q4_0 || (hoist && !split),
+        "the Q4_0 product is the hoisted, unsplit form"
+    );
     assert!(
         !split || (!flat && row_groups.is_power_of_two() && row_groups > 1),
         "a split contraction needs a tiled form and a power-of-two group of at least two waves"
@@ -352,7 +391,15 @@ fn write_format_columned(
     // same waves over sixteen, thirty-two and sixty-four workgroups moved nothing. It is bytes in
     // flight per wave. Four pairs at once is four times as many, and costs `12 * ROW_TILES` more
     // registers without changing what any of them holds.
-    let af = araw + if hoist { 16 * ROW_TILES } else { 4 * ROW_TILES };
+    // A `Q4_0` pair is five dwords a row tile: an even block's twelve bytes from the dword below its
+    // codes, then the odd block's eight.
+    let bank_dwords = if q4_0 { 5 } else { 4 };
+    let af = araw
+        + if hoist {
+            4 * bank_dwords * ROW_TILES
+        } else {
+            bank_dwords * ROW_TILES
+        };
     // **How many sub-blocks of activations the shape holds at once.**
     //
     // A super-block is eight sub-blocks and the loop used to load one, stop on it, spend it and load
@@ -369,7 +416,8 @@ fn write_format_columned(
     let acc = b + 8 * TOKEN_TILES * banks;
     let dsc = acc + 8 * ROW_TILES * TOKEN_TILES;
     let dmn = dsc + 8 * ROW_TILES;
-    let bias = dmn + 8 * ROW_TILES;
+    // a `Q4_0` step has no minimums: its five-dword pairs take their registers
+    let bias = dmn + if q4_0 { 0 } else { 8 * ROW_TILES };
     let neg = bias + 1;
     let wh = neg + 1;
     let wq = wh + ROW_TILES;
@@ -493,7 +541,12 @@ fn write_format_columned(
         out.line(&format!("v_add_u32 v{tbase}, s19, v{tbase}"));
     }
     out.line(&format!("v_mov_b32 v{bias}, 0x64006400"));
-    out.line(&format!("v_mov_b32 v{neg}, 0xe400e400"));
+    if q4_0 {
+        out.comment("the seed and the eight the codes are stored above, removed together: -1032");
+        out.line(&format!("v_mov_b32 v{neg}, 0xe408e408"));
+    } else {
+        out.line(&format!("v_mov_b32 v{neg}, 0xe400e400"));
+    }
     out.line(&format!("v_lshlrev_b32 v{}, 3, v4", tmp + 1));
     for tile in 0..ROW_TILES {
         out.line(&format!("v_add_u32 v{tmp}, {}, v3", 16 * tile));
@@ -583,13 +636,32 @@ fn write_format_columned(
     out.comment("Both row headers are fetched before either is decoded, and every extracted field");
     out.comment("lands in the register that will hold it, so the eight scales of a row are eight");
     out.comment("independent chains rather than one chain through a shared temporary.");
-    for tile in 0..ROW_TILES {
-        out.line(&format!(
-            "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
-            tmp + 4 * tile,
-            tmp + 4 * tile + 3,
-            wh + tile
-        ));
+    if q4_0 {
+        out.comment(
+            "a Q4_0 step's eight scales: block j's d is the low half of the dword at 36 (j / 2)",
+        );
+        out.comment(
+            "for an even block and the high half of the dword at 36 (j / 2) + 16 for an odd one",
+        );
+        for tile in 0..ROW_TILES {
+            for block in 0..8 {
+                out.line(&format!(
+                    "global_load_dword v{}, v{}, s[6:7] offset:{}",
+                    dsc + 8 * tile + block,
+                    wh + tile,
+                    36 * (block / 2) + 16 * (block % 2)
+                ));
+            }
+        }
+    } else {
+        for tile in 0..ROW_TILES {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+                tmp + 4 * tile,
+                tmp + 4 * tile + 3,
+                wh + tile
+            ));
+        }
     }
     if fifth {
         out.comment("the fifth bits of this lane's byte positions, thirty-two and sixteen bytes");
@@ -610,7 +682,7 @@ fn write_format_columned(
         }
     }
     out.line("s_wait_loadcnt 0x0");
-    for tile in 0..ROW_TILES {
+    for tile in (0..ROW_TILES).filter(|_| !q4_0) {
         let header = tmp + 4 * tile;
         out.line(&format!("v_cvt_f32_f16 v{pt}, v{header}"));
         out.line(&format!("v_lshrrev_b32 v{}, 16, v{header}", pt + 1));
@@ -687,10 +759,27 @@ fn write_format_columned(
             ));
         }
     }
-    let bank =
-        |pair: usize, tile: usize| araw + 4 * (if hoist { pair * ROW_TILES } else { 0 } + tile);
+    let bank = |pair: usize, tile: usize| {
+        araw + bank_dwords * (if hoist { pair * ROW_TILES } else { 0 } + tile)
+    };
     let weights_of = |out: &mut Source, pair: usize| {
-        for tile in 0..ROW_TILES {
+        for tile in (0..ROW_TILES).filter(|_| q4_0) {
+            out.line(&format!(
+                "global_load_dwordx3 v[{}:{}], v{}, s[6:7] offset:{}",
+                bank(pair, tile),
+                bank(pair, tile) + 2,
+                wq + tile,
+                36 * pair
+            ));
+            out.line(&format!(
+                "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:{}",
+                bank(pair, tile) + 3,
+                bank(pair, tile) + 4,
+                wq + tile,
+                36 * pair + 20
+            ));
+        }
+        for tile in (0..ROW_TILES).filter(|_| !q4_0) {
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:{}",
                 bank(pair, tile),
@@ -782,7 +871,35 @@ fn write_format_columned(
                 );
                 out.comment("than zero and one; the activation tile is stored in that same order.");
                 let mut sources = Vec::new();
-                for index in 0..4 {
+                if q4_0 {
+                    // block 2 · pair + half: an even block's codes realigned from the dword below
+                    // them, in place; its low nibbles are values 0 to 15 of the block and its high
+                    // nibbles 16 to 31, the Q4_K operand's four low and four high registers
+                    let codes = if half == 0 {
+                        out.line(&format!(
+                            "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
+                            bank(pair, tile),
+                            bank(pair, tile) + 1
+                        ));
+                        out.line(&format!(
+                            "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
+                            bank(pair, tile) + 1,
+                            bank(pair, tile) + 2
+                        ));
+                        bank(pair, tile)
+                    } else {
+                        bank(pair, tile) + 3
+                    };
+                    for index in 0..2 {
+                        out.line(&format!(
+                            "v_lshrrev_b32 v{}, 4, v{}",
+                            st + 2 + index,
+                            codes + index
+                        ));
+                    }
+                    sources.extend([codes, codes + 1, st + 2, st + 3]);
+                }
+                for index in (0..4).filter(|_| !q4_0) {
                     let mut source = bank(pair, tile) + index;
                     if half == 1 {
                         out.line(&format!("v_lshrrev_b32 v{}, 4, v{source}", st + index));
@@ -837,22 +954,44 @@ fn write_format_columned(
                     "half precision, so this subtraction is exact, whereas scaling first and",
                 );
                 out.comment("subtracting afterwards cancels away most of a small weight.");
-                out.line(&format!(
-                    "v_cvt_f16_f32 v{}, v{}",
-                    tmp + 1,
-                    dsc + 8 * tile + block
-                ));
-                out.line(&format!(
-                    "v_cvt_f16_f32 v{tmp}, v{}",
-                    dmn + 8 * tile + block
-                ));
-                for index in 0..8 {
+                for index in (0..8).filter(|_| q4_0) {
                     out.line(&format!(
                         "v_pk_add_f16 v{0}, v{0}, v{neg}",
                         af + 8 * tile + index
                     ));
                 }
-                for index in 0..8 {
+                for index in (0..8).filter(|_| q4_0) {
+                    // `d` is the half the block's dword holds it in: low for an even block, high
+                    // for an odd one; `d · (q − 8)` rounded once
+                    let select = if block % 2 == 0 {
+                        "op_sel_hi:[1,0]"
+                    } else {
+                        "op_sel:[0,1] op_sel_hi:[1,1]"
+                    };
+                    out.line(&format!(
+                        "v_pk_mul_f16 v{0}, v{0}, v{1} {select}",
+                        af + 8 * tile + index,
+                        dsc + 8 * tile + block
+                    ));
+                }
+                if !q4_0 {
+                    out.line(&format!(
+                        "v_cvt_f16_f32 v{}, v{}",
+                        tmp + 1,
+                        dsc + 8 * tile + block
+                    ));
+                    out.line(&format!(
+                        "v_cvt_f16_f32 v{tmp}, v{}",
+                        dmn + 8 * tile + block
+                    ));
+                }
+                for index in (0..8).filter(|_| !q4_0) {
+                    out.line(&format!(
+                        "v_pk_add_f16 v{0}, v{0}, v{neg}",
+                        af + 8 * tile + index
+                    ));
+                }
+                for index in (0..8).filter(|_| !q4_0) {
                     out.line(&format!(
                         "v_pk_fma_f16 v{0}, v{0}, v{1}, v{tmp} op_sel_hi:[1,0,0]",
                         af + 8 * tile + index,

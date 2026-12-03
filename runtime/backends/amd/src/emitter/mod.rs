@@ -108,6 +108,9 @@ mod embed_gather_q4;
 mod embed_gather_q5;
 mod embed_gather_q6;
 mod embed_gather_q8;
+mod f16_gemm_f16;
+mod f16_gemm_f16_t16;
+mod f16_gemm_f16_t32;
 mod f32_top16;
 mod fp4_probe;
 mod fp8_channel_activation;
@@ -127,11 +130,7 @@ mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_kv_write;
 mod gemma4_norm;
-mod gemma4_product_f16;
-mod gemma4_product_q4_0;
-mod gemma4_product_q6_k;
 pub(crate) mod gemma4_program;
-mod gemma4_quantize;
 mod gemma4_rotary;
 mod gemma4_scale_add;
 mod graph_add;
@@ -256,6 +255,9 @@ mod prefill_half;
 mod prefill_half_mx;
 mod prefill_quantize;
 mod q4;
+mod q4_0_gemm_f16;
+mod q4_0_gemm_f16_t16;
+mod q4_0_gemm_f16_t32;
 mod q4_gemm_f16;
 mod q4_gemm_f16_experts;
 mod q4_gemm_f16_t1;
@@ -463,8 +465,10 @@ pub enum Instruction {
     Q4GemmF16T1cProgram,
     Q5GemmF16T1Program,
     Q4GemmF16T16Program,
+    Q40GemmF16T16Program,
     Q5GemmF16T16Program,
     Q4GemmF16T32Program,
+    Q40GemmF16T32Program,
     Q5GemmF16T32Program,
     Q6GemmF16T16Program,
     Nvfp4GemmF16Program,
@@ -488,9 +492,12 @@ pub enum Instruction {
     Fp8QuantizeHalfProgram,
     SiluHalfFlatFp8Program,
     Bf16GemmF16Program,
+    F16GemmF16Program,
     Bf16GemmF16T1Program,
     Bf16GemmF16T16Program,
+    F16GemmF16T16Program,
     Bf16GemmF16T32Program,
+    F16GemmF16T32Program,
     EmbedGatherBf16Program,
     EmbedGatherQ8Program,
     EmbedGatherQ4Program,
@@ -672,10 +679,6 @@ pub enum Instruction {
     WhisperFlashD80Program,
     WhisperRotaryTableProgram,
     // Gemma 4's products (ADR-0016 amendment of 2026-12-02, slice 5).
-    Gemma4QuantizeProgram,
-    Gemma4ProductQ4_0Program,
-    Gemma4ProductQ6KProgram,
-    Gemma4ProductF16Program,
     Gemma4NormProgram,
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
@@ -759,6 +762,7 @@ pub enum Instruction {
     PrefillHalfProgram,
     Q6GemmF16Program,
     Q4GemmF16Program,
+    Q40GemmF16Program,
     Q5GemmF16Program,
     WmmaProbeF16Program,
     RmsBatchedProgram,
@@ -1137,6 +1141,13 @@ pub struct Q4GemmF16KernelIr {
     pub kernarg_bytes: u16,
 }
 
+/// The Q4_0 matrix product at the wide prompt tile (Gemma 4): the Q4_K program body over the file's Q4_0 blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q40GemmF16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// The `Q5_K` product at the shape of its `Q4_K` sibling (TF-P02-079).
 pub struct Q5GemmF16KernelIr {
@@ -1382,6 +1393,13 @@ pub struct Bf16GemmF16KernelIr {
     pub kernarg_bytes: u16,
 }
 
+/// The F16 matrix product at the wide prompt tile (Gemma 4): the BF16 program body over a row-major half-precision plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F16GemmF16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
 /// The BF16 product over a single token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bf16GemmF16T1KernelIr {
@@ -1396,9 +1414,23 @@ pub struct Bf16GemmF16T16KernelIr {
     pub kernarg_bytes: u16,
 }
 
+/// The F16 matrix product at a sixteen-token tile (Gemma 4): the BF16 program body over a row-major half-precision plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F16GemmF16T16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
 /// The BF16 product over two tiles of sixteen tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bf16GemmF16T32KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// The F16 matrix product at a thirty-two-token tile (Gemma 4): the BF16 program body over a row-major half-precision plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F16GemmF16T32KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -2345,6 +2377,13 @@ pub struct Q4GemmF16T16KernelIr {
     pub kernarg_bytes: u16,
 }
 
+/// The Q4_0 matrix product at a sixteen-token tile (Gemma 4): the Q4_K program body over the file's Q4_0 blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q40GemmF16T16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// The `Q5_K` product at the shape of its `Q4_K` sibling (TF-P02-079).
 pub struct Q5GemmF16T16KernelIr {
@@ -2354,6 +2393,13 @@ pub struct Q5GemmF16T16KernelIr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4GemmF16T32KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// The Q4_0 matrix product at a thirty-two-token tile (Gemma 4): the Q4_K program body over the file's Q4_0 blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q40GemmF16T32KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -2811,6 +2857,21 @@ impl WmmaProbeF16KernelIr {
 }
 
 impl Q4GemmF16KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q4.gemm.f16\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+impl Q40GemmF16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
         kernarg_bytes: 128,
@@ -3347,6 +3408,21 @@ impl Bf16GemmF16KernelIr {
     }
 }
 
+impl F16GemmF16KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.bf16.gemm.v1\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Bf16GemmF16T1KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 64,
@@ -3377,7 +3453,37 @@ impl Bf16GemmF16T16KernelIr {
     }
 }
 
+impl F16GemmF16T16KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.bf16.t16.v1\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Bf16GemmF16T32KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.bf16.t32.v1\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+impl F16GemmF16T32KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
         kernarg_bytes: 128,
@@ -5722,6 +5828,21 @@ impl Q4GemmF16T16KernelIr {
     }
 }
 
+impl Q40GemmF16T16KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q40.gemm.t16.");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Q5GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
@@ -5746,6 +5867,21 @@ impl Q4GemmF16T32KernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.q4.gemm.t32.v");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
+impl Q40GemmF16T32KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q40.gemm.t32.");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -6392,6 +6528,10 @@ impl Emitter {
                 output.extend_from_slice(&q4_gemm_f16::program());
                 return Ok(());
             }
+            Instruction::Q40GemmF16Program => {
+                output.extend_from_slice(&q4_0_gemm_f16::program());
+                return Ok(());
+            }
             Instruction::Q5GemmF16Program => {
                 output.extend_from_slice(&q5_gemm_f16::program());
                 return Ok(());
@@ -6524,6 +6664,10 @@ impl Emitter {
                 output.extend_from_slice(&bf16_gemm_f16::program());
                 return Ok(());
             }
+            Instruction::F16GemmF16Program => {
+                output.extend_from_slice(&f16_gemm_f16::program());
+                return Ok(());
+            }
             Instruction::Bf16GemmF16T1Program => {
                 output.extend_from_slice(&bf16_gemm_f16_t1::program());
                 return Ok(());
@@ -6532,8 +6676,16 @@ impl Emitter {
                 output.extend_from_slice(&bf16_gemm_f16_t16::program());
                 return Ok(());
             }
+            Instruction::F16GemmF16T16Program => {
+                output.extend_from_slice(&f16_gemm_f16_t16::program());
+                return Ok(());
+            }
             Instruction::Bf16GemmF16T32Program => {
                 output.extend_from_slice(&bf16_gemm_f16_t32::program());
+                return Ok(());
+            }
+            Instruction::F16GemmF16T32Program => {
+                output.extend_from_slice(&f16_gemm_f16_t32::program());
                 return Ok(());
             }
             Instruction::EmbedGatherBf16Program => {
@@ -7396,22 +7548,6 @@ impl Emitter {
                 output.extend_from_slice(&whisper_rotary_table::program());
                 return Ok(());
             }
-            Instruction::Gemma4QuantizeProgram => {
-                output.extend_from_slice(&gemma4_quantize::program());
-                return Ok(());
-            }
-            Instruction::Gemma4ProductQ4_0Program => {
-                output.extend_from_slice(&gemma4_product_q4_0::program());
-                return Ok(());
-            }
-            Instruction::Gemma4ProductQ6KProgram => {
-                output.extend_from_slice(&gemma4_product_q6_k::program());
-                return Ok(());
-            }
-            Instruction::Gemma4ProductF16Program => {
-                output.extend_from_slice(&gemma4_product_f16::program());
-                return Ok(());
-            }
             Instruction::Gemma4NormProgram => {
                 output.extend_from_slice(&gemma4_norm::program());
                 return Ok(());
@@ -7548,12 +7684,20 @@ impl Emitter {
                 output.extend_from_slice(&q4_gemm_f16_t16::program());
                 return Ok(());
             }
+            Instruction::Q40GemmF16T16Program => {
+                output.extend_from_slice(&q4_0_gemm_f16_t16::program());
+                return Ok(());
+            }
             Instruction::Q5GemmF16T16Program => {
                 output.extend_from_slice(&q5_gemm_f16_t16::program());
                 return Ok(());
             }
             Instruction::Q4GemmF16T32Program => {
                 output.extend_from_slice(&q4_gemm_f16_t32::program());
+                return Ok(());
+            }
+            Instruction::Q40GemmF16T32Program => {
+                output.extend_from_slice(&q4_0_gemm_f16_t32::program());
                 return Ok(());
             }
             Instruction::Q5GemmF16T32Program => {
@@ -7804,6 +7948,11 @@ impl Emitter {
         object::build_q4_gemm_f16(self)
     }
 
+    /// The Q4_0 matrix product at the wide prompt tile (Gemma 4).
+    pub fn emit_q40_gemm_f16(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_0_gemm_f16(self)
+    }
+
     pub fn emit_q5_gemm_f16(self) -> Result<NativeModule, EmitterError> {
         object::build_q5_gemm_f16(self)
     }
@@ -7956,6 +8105,11 @@ impl Emitter {
         object::build_bf16_gemm_f16(self)
     }
 
+    /// The F16 matrix product at the wide prompt tile (Gemma 4).
+    pub fn emit_f16_gemm_f16(self) -> Result<NativeModule, EmitterError> {
+        object::build_f16_gemm_f16(self)
+    }
+
     pub fn emit_bf16_gemm_f16_t1(self) -> Result<NativeModule, EmitterError> {
         object::build_bf16_gemm_f16_t1(self)
     }
@@ -7964,8 +8118,18 @@ impl Emitter {
         object::build_bf16_gemm_f16_t16(self)
     }
 
+    /// The F16 matrix product at a sixteen-token tile (Gemma 4).
+    pub fn emit_f16_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
+        object::build_f16_gemm_f16_t16(self)
+    }
+
     pub fn emit_bf16_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
         object::build_bf16_gemm_f16_t32(self)
+    }
+
+    /// The F16 matrix product at a thirty-two-token tile (Gemma 4).
+    pub fn emit_f16_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
+        object::build_f16_gemm_f16_t32(self)
     }
 
     pub fn emit_embed_gather_bf16(self) -> Result<NativeModule, EmitterError> {
@@ -8839,26 +9003,6 @@ impl Emitter {
         object::build_whisper(self, whisper_program::WhisperKernel::RotaryTable)
     }
 
-    /// **Gemma 4: the Q8 activation quantizer** (ADR-0016 amendment of 2026-12-02, slice 5).
-    pub fn emit_gemma4_quantize(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Quantize)
-    }
-
-    /// **Gemma 4: the `Q4_0` product against the Q8 blocks of 32.**
-    pub fn emit_gemma4_product_q4_0(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductQ4_0)
-    }
-
-    /// **Gemma 4: the `Q6_K` product against the Q8 blocks of 256.**
-    pub fn emit_gemma4_product_q6_k(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductQ6K)
-    }
-
-    /// **Gemma 4: the exact `F16` product.**
-    pub fn emit_gemma4_product_f16(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductF16)
-    }
-
     /// **Gemma 4: the root-mean-square norm of segments, in the card's own reduction order.**
     pub fn emit_gemma4_norm(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Norm)
@@ -8993,12 +9137,22 @@ impl Emitter {
         object::build_q4_gemm_f16_t16(self)
     }
 
+    /// The Q4_0 matrix product at a sixteen-token tile (Gemma 4).
+    pub fn emit_q40_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_0_gemm_f16_t16(self)
+    }
+
     pub fn emit_q5_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_q5_gemm_f16_t16(self)
     }
 
     pub fn emit_q4_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
         object::build_q4_gemm_f16_t32(self)
+    }
+
+    /// The Q4_0 matrix product at a thirty-two-token tile (Gemma 4).
+    pub fn emit_q40_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_0_gemm_f16_t32(self)
     }
 
     pub fn emit_q5_gemm_f16_t32(self) -> Result<NativeModule, EmitterError> {
@@ -9244,6 +9398,10 @@ fn q4_gemm_f16_program() -> [Instruction; 1] {
     [Instruction::Q4GemmF16Program]
 }
 
+fn q4_0_gemm_f16_program() -> [Instruction; 1] {
+    [Instruction::Q40GemmF16Program]
+}
+
 fn q5_gemm_f16_program() -> [Instruction; 1] {
     [Instruction::Q5GemmF16Program]
 }
@@ -9376,6 +9534,10 @@ fn bf16_gemm_f16_program() -> [Instruction; 1] {
     [Instruction::Bf16GemmF16Program]
 }
 
+fn f16_gemm_f16_program() -> [Instruction; 1] {
+    [Instruction::F16GemmF16Program]
+}
+
 fn bf16_gemm_f16_t1_program() -> [Instruction; 1] {
     [Instruction::Bf16GemmF16T1Program]
 }
@@ -9384,8 +9546,16 @@ fn bf16_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::Bf16GemmF16T16Program]
 }
 
+fn f16_gemm_f16_t16_program() -> [Instruction; 1] {
+    [Instruction::F16GemmF16T16Program]
+}
+
 fn bf16_gemm_f16_t32_program() -> [Instruction; 1] {
     [Instruction::Bf16GemmF16T32Program]
+}
+
+fn f16_gemm_f16_t32_program() -> [Instruction; 1] {
+    [Instruction::F16GemmF16T32Program]
 }
 
 fn embed_gather_bf16_program() -> [Instruction; 1] {
@@ -10197,22 +10367,6 @@ fn whisper_rotary_table_program() -> [Instruction; 1] {
     [Instruction::WhisperRotaryTableProgram]
 }
 
-fn gemma4_quantize_program() -> [Instruction; 1] {
-    [Instruction::Gemma4QuantizeProgram]
-}
-
-fn gemma4_product_q4_0_program() -> [Instruction; 1] {
-    [Instruction::Gemma4ProductQ4_0Program]
-}
-
-fn gemma4_product_q6_k_program() -> [Instruction; 1] {
-    [Instruction::Gemma4ProductQ6KProgram]
-}
-
-fn gemma4_product_f16_program() -> [Instruction; 1] {
-    [Instruction::Gemma4ProductF16Program]
-}
-
 fn gemma4_norm_program() -> [Instruction; 1] {
     [Instruction::Gemma4NormProgram]
 }
@@ -10337,12 +10491,20 @@ fn q4_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::Q4GemmF16T16Program]
 }
 
+fn q4_0_gemm_f16_t16_program() -> [Instruction; 1] {
+    [Instruction::Q40GemmF16T16Program]
+}
+
 fn q5_gemm_f16_t16_program() -> [Instruction; 1] {
     [Instruction::Q5GemmF16T16Program]
 }
 
 fn q4_gemm_f16_t32_program() -> [Instruction; 1] {
     [Instruction::Q4GemmF16T32Program]
+}
+
+fn q4_0_gemm_f16_t32_program() -> [Instruction; 1] {
+    [Instruction::Q40GemmF16T32Program]
 }
 
 fn q5_gemm_f16_t32_program() -> [Instruction; 1] {

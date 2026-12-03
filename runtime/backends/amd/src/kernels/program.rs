@@ -112,11 +112,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// 2026-11-27) 224 in the same, and its FP8 prompt attention 225 in a hundred and twenty-seven, and its FP8
 /// fused decode attention and its rows reader 227 in a hundred and twenty-eight, and the sixteen programs of a
 /// tensor group's shares over that cache (the append, the prompt attention, the fused step and the rows reader
-/// at one to four key heads) 243 in a hundred and thirty-seven.
+/// at one to four key heads) 243 in a hundred and thirty-seven, and the three `Q4_0` and three `F16` products (Gemma 4)
+/// 249 in a hundred and forty-one.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 137 * 65_536;
+pub const CODE_BYTES: u64 = 141 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -293,14 +294,20 @@ pub enum Program {
     PrefillHalf,
     /// The wide Q4_K matrix product.
     Q4GemmF16,
+    /// The wide Q4_0 matrix product (Gemma 4): the Q4_K program body over the file's 18-byte blocks.
+    Q40GemmF16,
     /// The wide Q6_K matrix product.
     Q6GemmF16,
     /// The same product over a thirty-two token tile.
     Q4GemmF16T32,
+    /// The Q4_0 product over a thirty-two token tile.
+    Q40GemmF16T32,
     /// The same product over a thirty-two token tile.
     Q6GemmF16T32,
     /// The sixteen-token tile, which splits its contraction across the group's waves.
     Q4GemmF16T16,
+    /// The Q4_0 product over a sixteen token tile.
+    Q40GemmF16T16,
     /// The sixteen-token tile of the Q6_K product.
     Q6GemmF16T16,
     /// The rotary over a whole chunk of positions.
@@ -522,6 +529,13 @@ pub enum Program {
     Bf16GemmF16T16,
     /// The BF16 product over two tiles of sixteen tokens.
     Bf16GemmF16T32,
+    /// The wide F16 matrix product (Gemma 4's per-layer projection): the BF16 program body over a
+    /// row-major half-precision plane.
+    F16GemmF16,
+    /// The F16 product over two tiles of sixteen tokens.
+    F16GemmF16T32,
+    /// The F16 product over one tile of sixteen tokens.
+    F16GemmF16T16,
     /// The embedding lookup over a resident BF16 table (TF-P02-095).
     EmbedGatherBf16,
     /// The FP8 path cost probe of the S4 decision, not a product (TF-P02-095).
@@ -797,7 +811,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 243;
+    pub const COUNT: usize = 249;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -834,10 +848,13 @@ impl Program {
         Self::AttentionDecodeInt4KeysFp8Values,
         Self::PrefillHalf,
         Self::Q4GemmF16,
+        Self::Q40GemmF16,
         Self::Q6GemmF16,
         Self::Q4GemmF16T32,
+        Self::Q40GemmF16T32,
         Self::Q6GemmF16T32,
         Self::Q4GemmF16T16,
+        Self::Q40GemmF16T16,
         Self::Q6GemmF16T16,
         Self::RotaryBatched,
         Self::RotaryHalf,
@@ -931,6 +948,9 @@ impl Program {
         Self::Bf16GemmF16T1,
         Self::Bf16GemmF16T16,
         Self::Bf16GemmF16T32,
+        Self::F16GemmF16,
+        Self::F16GemmF16T32,
+        Self::F16GemmF16T16,
         Self::EmbedGatherBf16,
         Self::Mxfp4Fp8CostProbe,
         Self::EmbedGatherQ8,
@@ -1106,10 +1126,13 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => "emit_attention_decode_int4_keys_fp8_values",
             Self::PrefillHalf => "emit_prefill_half",
             Self::Q4GemmF16 => "emit_q4_gemm_f16",
+            Self::Q40GemmF16 => "emit_q40_gemm_f16",
             Self::Q6GemmF16 => "emit_q6_gemm_f16",
             Self::Q4GemmF16T32 => "emit_q4_gemm_f16_t32",
+            Self::Q40GemmF16T32 => "emit_q40_gemm_f16_t32",
             Self::Q6GemmF16T32 => "emit_q6_gemm_f16_t32",
             Self::Q4GemmF16T16 => "emit_q4_gemm_f16_t16",
+            Self::Q40GemmF16T16 => "emit_q40_gemm_f16_t16",
             Self::Q6GemmF16T16 => "emit_q6_gemm_f16_t16",
             Self::RotaryBatched => "emit_rotary_batched",
             Self::RotaryHalf => "emit_rotary_half",
@@ -1215,6 +1238,9 @@ impl Program {
             Self::Bf16GemmF16T1 => "emit_bf16_gemm_f16_t1",
             Self::Bf16GemmF16T16 => "emit_bf16_gemm_f16_t16",
             Self::Bf16GemmF16T32 => "emit_bf16_gemm_f16_t32",
+            Self::F16GemmF16 => "emit_f16_gemm_f16",
+            Self::F16GemmF16T32 => "emit_f16_gemm_f16_t32",
+            Self::F16GemmF16T16 => "emit_f16_gemm_f16_t16",
             Self::EmbedGatherBf16 => "emit_embed_gather_bf16",
             Self::Mxfp4Fp8CostProbe => "emit_mxfp4_fp8_cost_probe",
             Self::EmbedGatherQ8 => "emit_embed_gather_q8",
@@ -1375,10 +1401,13 @@ impl Program {
             }
             Self::PrefillHalf => emitter.emit_prefill_half(),
             Self::Q4GemmF16 => emitter.emit_q4_gemm_f16(),
+            Self::Q40GemmF16 => emitter.emit_q40_gemm_f16(),
             Self::Q6GemmF16 => emitter.emit_q6_gemm_f16(),
             Self::Q4GemmF16T32 => emitter.emit_q4_gemm_f16_t32(),
+            Self::Q40GemmF16T32 => emitter.emit_q40_gemm_f16_t32(),
             Self::Q6GemmF16T32 => emitter.emit_q6_gemm_f16_t32(),
             Self::Q4GemmF16T16 => emitter.emit_q4_gemm_f16_t16(),
+            Self::Q40GemmF16T16 => emitter.emit_q40_gemm_f16_t16(),
             Self::Q6GemmF16T16 => emitter.emit_q6_gemm_f16_t16(),
             Self::RotaryBatched => emitter.emit_rotary_batched(),
             Self::RotaryHalf => emitter.emit_rotary_half(),
@@ -1490,6 +1519,9 @@ impl Program {
             Self::Bf16GemmF16T1 => emitter.emit_bf16_gemm_f16_t1(),
             Self::Bf16GemmF16T16 => emitter.emit_bf16_gemm_f16_t16(),
             Self::Bf16GemmF16T32 => emitter.emit_bf16_gemm_f16_t32(),
+            Self::F16GemmF16 => emitter.emit_f16_gemm_f16(),
+            Self::F16GemmF16T32 => emitter.emit_f16_gemm_f16_t32(),
+            Self::F16GemmF16T16 => emitter.emit_f16_gemm_f16_t16(),
             Self::EmbedGatherBf16 => emitter.emit_embed_gather_bf16(),
             Self::Mxfp4Fp8CostProbe => emitter.emit_mxfp4_fp8_cost_probe(),
             Self::EmbedGatherQ8 => emitter.emit_embed_gather_q8(),
@@ -1652,10 +1684,13 @@ impl Program {
             }
             Self::PrefillHalf => Some("prefill_half_gfx1201_v1.s"),
             Self::Q4GemmF16 => Some("q4_gemm_f16_gfx1201_v1.s"),
+            Self::Q40GemmF16 => Some("q4_0_gemm_f16_gfx1201_v1.s"),
             Self::Q6GemmF16 => Some("q6_gemm_f16_gfx1201_v1.s"),
             Self::Q4GemmF16T32 => Some("q4_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Q40GemmF16T32 => Some("q4_0_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q6GemmF16T32 => Some("q6_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q4GemmF16T16 => Some("q4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q40GemmF16T16 => Some("q4_0_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q6GemmF16T16 => Some("q6_gemm_f16_t16_gfx1201_v1.s"),
             Self::RotaryBatched => Some("rotary_batched_gfx1201_v1.s"),
             Self::RotaryHalf => Some("rotary_half_gfx1201_v1.s"),
@@ -1769,6 +1804,9 @@ impl Program {
             Self::Bf16GemmF16T1 => Some("bf16_gemm_f16_t1_gfx1201_v1.s"),
             Self::Bf16GemmF16T16 => Some("bf16_gemm_f16_t16_gfx1201_v1.s"),
             Self::Bf16GemmF16T32 => Some("bf16_gemm_f16_t32_gfx1201_v1.s"),
+            Self::F16GemmF16 => Some("f16_gemm_f16_gfx1201_v1.s"),
+            Self::F16GemmF16T32 => Some("f16_gemm_f16_t32_gfx1201_v1.s"),
+            Self::F16GemmF16T16 => Some("f16_gemm_f16_t16_gfx1201_v1.s"),
             Self::EmbedGatherBf16 => Some("embed_gather_bf16_gfx1201_v1.s"),
             Self::Mxfp4Fp8CostProbe => Some("mxfp4_fp8_cost_probe_gfx1201_v1.s"),
             Self::EmbedGatherQ8 => Some("embed_gather_q8_gfx1201_v1.s"),
@@ -1952,10 +1990,13 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_WAVES * 32,
             Self::PrefillHalf => 256,
             Self::Q4GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
+            Self::Q40GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
             Self::Q6GemmF16 => 256,
             Self::Q4GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q40GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16T32 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::Q4GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q40GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16T16 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::RotaryBatched => 256,
             Self::RotaryHalf => 256,
@@ -2062,6 +2103,7 @@ impl Program {
             Self::Bf16GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Bf16GemmF16T16 => 256,
             Self::Bf16GemmF16T32 => 256,
+            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 => 256,
             Self::EmbedGatherBf16 => 256,
             Self::Mxfp4Fp8CostProbe => 256,
             Self::EmbedGatherQ8 => 256,
@@ -2207,10 +2249,13 @@ impl Program {
             Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_GROUP_SEGMENT,
             Self::PrefillHalf => 0,
             Self::Q4GemmF16 => 0,
+            Self::Q40GemmF16 => 0,
             Self::Q6GemmF16 => 0,
             Self::Q4GemmF16T32 => 0,
+            Self::Q40GemmF16T32 => 0,
             Self::Q6GemmF16T32 => 0,
             Self::Q4GemmF16T16 => 0,
+            Self::Q40GemmF16T16 => 0,
             Self::Q6GemmF16T16 => 0,
             Self::RotaryBatched => 0,
             Self::RotaryHalf => 0,
@@ -2327,6 +2372,7 @@ impl Program {
             Self::Bf16GemmF16T1 => 0,
             Self::Bf16GemmF16T16 => 0,
             Self::Bf16GemmF16T32 => 0,
+            Self::F16GemmF16 | Self::F16GemmF16T32 | Self::F16GemmF16T16 => 0,
             Self::EmbedGatherBf16 => 0,
             Self::Mxfp4Fp8CostProbe => 0,
             Self::EmbedGatherQ8 => 0,

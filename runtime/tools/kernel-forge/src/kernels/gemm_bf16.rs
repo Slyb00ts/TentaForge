@@ -49,6 +49,20 @@ pub const MIRROR_ROWS_ARGUMENT: usize = super::gemm_mxfp4::MIRROR_ROWS_ARGUMENT;
 const WIDEN: u32 = 0x4780_0000;
 const NARROW: u32 = 0x3780_0000;
 
+/// **What the plane's two-byte values are, and so how a lane reads them.**
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// BF16 in the order of the resident step `relay_bf16_step` writes, widened by the product.
+    Bf16,
+    /// **Half precision as the file stores it, row after row** (Gemma 4's per-layer projection,
+    /// ADR-0016 amendment of 2026-12-02, slice 5): the weight is the operand, so nothing is widened
+    /// or taken back. A lane reads its half `h` of group `g` at `32g + 16h` of the row's step, and
+    /// two byte permutes a dword pair put the values in the activation tile's order
+    /// (`0, 2, 1, 3, 4, 6, 5, 7`). No single-token form: a single token is a sixteen-token tile's
+    /// column.
+    F16,
+}
+
 /// `token_tiles` of one is the single-token form a continuation uses.
 pub fn write(token_tiles: usize) -> String {
     write_shaped(token_tiles, token_tiles == 1)
@@ -56,6 +70,18 @@ pub fn write(token_tiles: usize) -> String {
 
 /// One token tile with `flat` false is the tiled sixteen-token shape a small batch wants.
 pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
+    write_encoded(token_tiles, flat, Encoding::Bf16)
+}
+
+/// The half-precision product of a row-major `F16` plane at `token_tiles` sixteen-token tiles
+/// ([`Encoding::F16`]).
+pub fn write_f16(token_tiles: usize) -> String {
+    write_encoded(token_tiles, false, Encoding::F16)
+}
+
+fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
+    let f16 = encoding == Encoding::F16;
+    assert!(!(f16 && flat), "the F16 product has no single-token form");
     assert!(
         !flat || token_tiles == 1,
         "the flat form carries one token and was asked for {token_tiles} tiles"
@@ -100,10 +126,15 @@ pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
     } else {
         format!("_t{}", 16 * TOKEN_TILES)
     };
-    let file = format!("{KERNEL}{suffix}_gfx1201_v1.s");
+    let kernel = if f16 { "f16_gemm_f16" } else { KERNEL };
+    let file = format!("{kernel}{suffix}_gfx1201_v1.s");
     let mut out = Source::new(
         &file,
-        "gfx1201 BF16 matrix product on half-precision WMMA. Each BF16 value is widened to single precision by a shift, multiplied by 2^16 and narrowed to half precision; the accumulators are multiplied by 2^-16 before they are stored.",
+        if f16 {
+            "gfx1201 F16 matrix product on half-precision WMMA over a row-major plane: each lane's eight values of a group are two byte permutes a dword pair into the activation tile's order."
+        } else {
+            "gfx1201 BF16 matrix product on half-precision WMMA. Each BF16 value is widened to single precision by a shift, multiplied by 2^16 and narrowed to half precision; the accumulators are multiplied by 2^-16 before they are stored."
+        },
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx2 s[12:13], s[0:1], 0x20");
@@ -158,8 +189,13 @@ pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
         16 * TOKEN_TILES
     ));
     out.line(&format!("v_add_u32 v{tbase}, s19, v{tbase}"));
-    out.comment("this lane's half of every group: two hundred and fifty-six bytes a half");
-    out.line(&format!("v_lshlrev_b32 v{}, 8, v4", tmp + 1));
+    if f16 {
+        out.comment("this lane's half of every group: sixteen bytes a half");
+        out.line(&format!("v_lshlrev_b32 v{}, 4, v4", tmp + 1));
+    } else {
+        out.comment("this lane's half of every group: two hundred and fifty-six bytes a half");
+        out.line(&format!("v_lshlrev_b32 v{}, 8, v4", tmp + 1));
+    }
     out.line(&format!("v_add_u32 v{tmp}, v{rowb}, v3"));
     out.line(&format!("v_lshrrev_b32 v{group}, s25, v{tmp}"));
     out.line(&format!("v_mul_lo_u32 v{wh}, s18, v{group}"));
@@ -215,7 +251,11 @@ pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
                 "global_load_dwordx4 v[{}:{}], v{wq}, s[6:7] offset:{}",
                 code + 4 * quad,
                 code + 4 * quad + 3,
-                128 * half + 16 * quad
+                if f16 {
+                    256 * half + 32 * quad
+                } else {
+                    128 * half + 16 * quad
+                }
             ));
         }
         for local in 0..8 {
@@ -237,8 +277,29 @@ pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
                 }
                 out.line("s_waitcnt vmcnt(0)");
             }
-            out.comment("each dword two BF16 values: widened, times 2^16, narrowed to a half pair");
-            for index in 0..4 {
+            if f16 {
+                out.comment("the values 0..7 in the tile's order: (0, 2), (1, 3), (4, 6), (5, 7)");
+                for pair_of in 0..2 {
+                    let (low, high) = (
+                        code + 4 * local + 2 * pair_of,
+                        code + 4 * local + 2 * pair_of + 1,
+                    );
+                    out.line(&format!(
+                        "v_perm_b32 v{}, v{high}, v{low}, 0x05040100",
+                        af + 2 * pair_of
+                    ));
+                    out.line(&format!(
+                        "v_perm_b32 v{}, v{high}, v{low}, 0x07060302",
+                        af + 2 * pair_of + 1
+                    ));
+                }
+            }
+            if !f16 {
+                out.comment(
+                    "each dword two BF16 values: widened, times 2^16, narrowed to a half pair",
+                );
+            }
+            for index in (0..4).filter(|_| !f16) {
                 let word = code + 4 * local + index;
                 out.line(&format!("v_lshlrev_b32 v{pair}, 16, v{word}"));
                 out.line(&format!("v_and_b32 v{}, 0xffff0000, v{word}", pair + 1));
@@ -279,8 +340,10 @@ pub fn write_shaped(token_tiles: usize, flat: bool) -> String {
     out.line("s_add_u32 s21, s21, 1");
     out.line("s_cmp_lt_u32 s21, s10");
     out.line("s_cbranch_scc1 .Lsuperblock");
-    out.comment("the 2^16 the weights carried, taken back");
-    for index in 0..8 * ROW_TILES * TOKEN_TILES {
+    if !f16 {
+        out.comment("the 2^16 the weights carried, taken back");
+    }
+    for index in (0..8 * ROW_TILES * TOKEN_TILES).filter(|_| !f16) {
         out.line(&format!("v_mul_f32 v{0}, s23, v{0}", acc + index));
     }
     out.comment("the result, token major");

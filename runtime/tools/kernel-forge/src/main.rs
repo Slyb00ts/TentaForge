@@ -528,21 +528,8 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::stream::attention(),
             "stream_attention_gfx1201_v1.s",
         ),
-        // **Gemma 4's products** (ADR-0016 amendment of 2026-12-02, slice 5): the CPU oracle's Q8
-        // activations and its integer and exact products, bit for bit.
-        "gemma4-quantize" => (kernels::gemma4::quantize(), "gemma4_quantize_gfx1201_v1.s"),
-        "gemma4-product-q4-0" => (
-            kernels::gemma4::product_q4_0(),
-            "gemma4_product_q4_0_gfx1201_v1.s",
-        ),
-        "gemma4-product-q6-k" => (
-            kernels::gemma4::product_q6_k(),
-            "gemma4_product_q6_k_gfx1201_v1.s",
-        ),
-        "gemma4-product-f16" => (
-            kernels::gemma4::product_f16(),
-            "gemma4_product_f16_gfx1201_v1.s",
-        ),
+        // **Gemma 4's own programs** (ADR-0016 amendment of 2026-12-02, slice 5); its products are
+        // the dense engine's.
         "gemma4-norm" => (kernels::gemma4::norm(), "gemma4_norm_gfx1201_v1.s"),
         "gemma4-gelu-gate" => (
             kernels::gemma4::gelu_gate(),
@@ -651,6 +638,21 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         // **The `Q5_K` products, cut at the `Q4_K` shapes** (TF-P02-079): the same program body
         // with the fifth bit placed beside each nibble. See `kernels::gemm_q4::Format`.
+        // **The `Q4_0` products** (Gemma 4, ADR-0016 amendment of 2026-12-02, slice 5): the `Q4_K`
+        // program body over the file's 18-byte blocks, at the `Q4_K` prompt shapes; a single token
+        // is a sixteen-token tile's column. See `kernels::gemm_q4::Format`.
+        "gemm-q4-0" => (
+            kernels::gemm_q4::write_q4_0(4, 2, kernels::gemm_q4::WIDE_WAVES),
+            "q4_0_gemm_f16_gfx1201_v1.s",
+        ),
+        "gemm-q4-0-t32" => (
+            kernels::gemm_q4::write_q4_0(2, 1, kernels::gemm_q4::NARROW_WAVES),
+            "q4_0_gemm_f16_t32_gfx1201_v1.s",
+        ),
+        "gemm-q4-0-t16" => (
+            kernels::gemm_q4::write_q4_0(1, 1, kernels::gemm_q4::NARROW_WAVES),
+            "q4_0_gemm_f16_t16_gfx1201_v1.s",
+        ),
         "gemm-q5" => (
             kernels::gemm_q4::write_q5(4, 1, false, true),
             "q5_gemm_f16_gfx1201_v1.s",
@@ -777,6 +779,20 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "gemm-bf16-t16" => (
             kernels::gemm_bf16::write_shaped(1, false),
             "bf16_gemm_f16_t16_gfx1201_v1.s",
+        ),
+        // **The `F16` products** (Gemma 4's per-layer projection, ADR-0016 amendment of
+        // 2026-12-02, slice 5): the BF16 program body over a row-major half-precision plane.
+        "gemm-f16" => (
+            kernels::gemm_bf16::write_f16(4),
+            "f16_gemm_f16_gfx1201_v1.s",
+        ),
+        "gemm-f16-t32" => (
+            kernels::gemm_bf16::write_f16(2),
+            "f16_gemm_f16_t32_gfx1201_v1.s",
+        ),
+        "gemm-f16-t16" => (
+            kernels::gemm_bf16::write_f16(1),
+            "f16_gemm_f16_t16_gfx1201_v1.s",
         ),
         "embed-gather-bf16" => (
             kernels::embed_bf16::write(),
@@ -1129,6 +1145,9 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q4", "q4_gemm_f16"),
     ("gemm-q6", "q6_gemm_f16"),
     ("gemm-q5", "q5_gemm_f16"),
+    ("gemm-q4-0", "q4_0_gemm_f16"),
+    ("gemm-q4-0-t32", "q4_0_gemm_f16_t32"),
+    ("gemm-q4-0-t16", "q4_0_gemm_f16_t16"),
     ("gemm-q5-t1", "q5_gemm_f16_t1"),
     ("gemm-q5-t16", "q5_gemm_f16_t16"),
     ("gemm-q5-t32", "q5_gemm_f16_t32"),
@@ -1319,6 +1338,9 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-bf16-t1", "bf16_gemm_f16_t1"),
     ("gemm-bf16-t16", "bf16_gemm_f16_t16"),
     ("gemm-bf16-t32", "bf16_gemm_f16_t32"),
+    ("gemm-f16", "f16_gemm_f16"),
+    ("gemm-f16-t32", "f16_gemm_f16_t32"),
+    ("gemm-f16-t16", "f16_gemm_f16_t16"),
     ("embed-gather-bf16", "embed_gather_bf16"),
     ("gemm-nvfp4", "nvfp4_gemm_f16"),
     ("gemm-nvfp4-t1", "nvfp4_gemm_f16_t1"),
@@ -1343,10 +1365,6 @@ const EVERY: &[(&str, &str)] = &[
     ("stream-ple-gate", "stream_ple_gate"),
     ("stream-ple-conv", "stream_ple_conv"),
     ("stream-attention", "stream_attention"),
-    ("gemma4-quantize", "gemma4_quantize"),
-    ("gemma4-product-q4-0", "gemma4_product_q4_0"),
-    ("gemma4-product-q6-k", "gemma4_product_q6_k"),
-    ("gemma4-product-f16", "gemma4_product_f16"),
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     ("gemma4-rotary", "gemma4_rotary"),
@@ -1773,6 +1791,134 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         shift: true,
         host: "backends/amd/src/kernels/fp8_channel.rs",
         constant: "T64_TOKENS_PER_TILE",
+    },
+    // **Gemma 4's `Q4_0` and `F16` products** (ADR-0016 amendment of 2026-12-02, slice 5): the
+    // `Q4_K` and BF16 products' geometry, bound like theirs.
+    HostGeometry {
+        source: "q4_0_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_NARROW_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_NARROW_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_NARROW_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MICRO_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_NARROW_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t32_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MICRO_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "f16_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_BF16_BLOCK_BYTES",
     },
     // **The `Q5_K` products** (TF-P02-079): the row group, the token tile and the block stride
     // of each of the four, bound like every other product's.
@@ -2763,21 +2909,6 @@ fn host_constants() -> Vec<HostConstant> {
     vec![
         // **Gemma 4's programs' geometry** (ADR-0016 amendment of 2026-12-02, slice 5): what the backend's
         // `emitter::gemma4_program` dispatches and cuts its grids by.
-        HostConstant {
-            generated: u64::from(kernels::gemma4::QUANTIZE_THREADS),
-            host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_QUANTIZE_THREADS",
-        },
-        HostConstant {
-            generated: u64::from(kernels::gemma4::PRODUCT_THREADS),
-            host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_PRODUCT_THREADS",
-        },
-        HostConstant {
-            generated: u64::from(kernels::gemma4::PRODUCT_TOKENS),
-            host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_PRODUCT_TOKENS",
-        },
         HostConstant {
             generated: u64::from(kernels::gemma4::NORM_THREADS),
             host: "backends/amd/src/emitter/gemma4_program.rs",

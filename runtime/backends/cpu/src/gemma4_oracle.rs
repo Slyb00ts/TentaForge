@@ -341,6 +341,36 @@ pub fn model_logits(
     Ok(rows)
 }
 
+#[cfg(feature = "drift-control")]
+thread_local! {
+    /// **The drift control's fault**: while set on the stepping thread, the last bit of every third value the engine's
+    /// norms answer (`Gemma4Body::normed`: the attention, feed-forward and final norms) is flipped.
+    pub(crate) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// **The oracle's own drift**: [`model_logits`] with the last bit of every third value its norms answer flipped. A
+/// GPU's logits of a row are held within twice this row's distance from [`model_logits`]'s, and its greedy token to the
+/// oracle's wherever the oracle's top two lie farther apart than that distance (ADR-0016 amendment of 2026-12-02, the
+/// 3090's ruling of 2026-12-03).
+///
+/// # Errors
+///
+/// As [`model_logits`].
+#[cfg(feature = "drift-control")]
+pub fn model_logits_with_norms_flipped(
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    constants: &[u8],
+    weights: &[u8],
+    capacity: usize,
+    prompt: &[u32],
+    decodes: &[u32],
+) -> io::Result<Vec<Vec<f32>>> {
+    NORM_LAST_BIT_FLIPPED.set(true);
+    let rows = model_logits(metadata, constants, weights, capacity, prompt, decodes);
+    NORM_LAST_BIT_FLIPPED.set(false);
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

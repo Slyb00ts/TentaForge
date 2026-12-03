@@ -18,6 +18,10 @@ fault-injection = []
 # slice S6 (`tenta placement --backend cpu`), so the matrix and its one dependency sit behind this
 # feature, which only the development edge below turns on — the same pattern as `fault-injection`.
 matrix = ["dep:tenta-conformance"]
+# **The Gemma 4 oracle's drift control** (ADR-0016 amendment of 2026-12-02, slices 5 and 6): the oracle run with
+# the last bit of every third value its norms answer flipped, the measure a GPU's logits are bounded by. For the
+# development edges of this crate and of the GPU backends that hold their engines to the oracle; never shipped.
+drift-control = []
 # Diagnostic only (TF-P02-092 CG1): one standard-error line per executed graph node with its wall
 # time, its kernel road and the SIMD level. Never on in a shipped or gated build.
 graph-node-profile = []
@@ -63,7 +67,7 @@ tenta-reference = { path = "../../crates/reference" }
 tenta-serving = { path = "../../crates/serving" }
 # The crate's own fault-injection profile, for the refusal tests, without turning it on for the
 # shipped library.
-tenta-backend-cpu = { path = ".", features = ["fault-injection", "matrix"] }
+tenta-backend-cpu = { path = ".", features = ["fault-injection", "matrix", "drift-control"] }
 # The device crate's process worker fixture — the status table and the process deadline the worker
 # conformance test shares with the device crate's own — for the tests only. The shipped library
 # keeps its plain dependency without the fixture.

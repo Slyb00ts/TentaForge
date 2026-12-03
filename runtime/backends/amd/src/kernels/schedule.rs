@@ -6142,7 +6142,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q4GemvF16
         | Program::Q4GemvF16C2
         | Program::Q4GemvWave32
-        | Program::Q4GemvC2 => GEMM_Q4_BLOCK_BYTES as u64,
+        | Program::Q4GemvC2
+        | Program::Q40GemmF16
+        | Program::Q40GemmF16T16
+        | Program::Q40GemmF16T32 => GEMM_Q4_BLOCK_BYTES as u64,
         Program::Q5GemmF16
         | Program::Q5GemmF16T1
         | Program::Q5GemmF16T16
@@ -6177,7 +6180,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         Program::Bf16GemmF16
         | Program::Bf16GemmF16T1
         | Program::Bf16GemmF16T16
-        | Program::Bf16GemmF16T32 => crate::kernels::qwen::GEMM_BF16_BLOCK_BYTES as u64,
+        | Program::Bf16GemmF16T32
+        | Program::F16GemmF16
+        | Program::F16GemmF16T32
+        | Program::F16GemmF16T16 => crate::kernels::qwen::GEMM_BF16_BLOCK_BYTES as u64,
         Program::Q8GemmF16
         | Program::Q8GemmF16T1
         | Program::Q8GemmF16T16
@@ -6428,7 +6434,7 @@ fn embedding_program(kind: Kind, group_shift: u32) -> io::Result<Program> {
         Kind::Affine(_) => Ok(Program::MlxAffineGather),
         // The BF16 table of the Quark MXFP4 file, widened exactly (TF-P02-095).
         Kind::Bf16 => Ok(Program::EmbedGatherBf16),
-        Kind::Nvfp4 | Kind::Mxfp4 | Kind::Fp8 => Err(io::Error::new(
+        Kind::Nvfp4 | Kind::Mxfp4 | Kind::Fp8 | Kind::Q40 | Kind::F16 => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("no embedding gather reads a {kind:?} table"),
         )),
@@ -6460,12 +6466,14 @@ fn embedding_gather(
         arguments: match kind {
             Kind::Affine(layout) => affine_gather_arguments(output, table, ids, hidden, layout),
             Kind::Q4
+            | Kind::Q40
             | Kind::Q5
             | Kind::Q6
             | Kind::Q8
             | Kind::Nvfp4
             | Kind::Mxfp4
             | Kind::Bf16
+            | Kind::F16
             | Kind::Fp8 => embed_arguments(output, table, ids, hidden, row_bytes),
         },
     })

@@ -51,7 +51,8 @@ pub fn interleaved(row: usize, step: usize, steps: usize, block_bytes: usize) ->
 #[must_use]
 pub const fn kernel_block_bytes(kind: Kind) -> usize {
     match kind {
-        Kind::Q4 => GEMM_Q4_BLOCK_BYTES,
+        Kind::Q4 | Kind::Q40 => GEMM_Q4_BLOCK_BYTES,
+        Kind::F16 => 512,
         Kind::Q5 => GEMM_Q5_BLOCK_BYTES,
         Kind::Q6 => GEMM_Q6_BLOCK_BYTES,
         Kind::Q8 => Q8_BLOCK * Q8_BLOCKS_PER_STEP,

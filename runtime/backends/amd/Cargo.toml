@@ -341,7 +341,7 @@ tenta-reference = { path = "../../crates/reference" }
 # the on-card checks of Mul, Concat and Slice hold the gfx1201 gather programs to bit for bit, as NVIDIA's check does.
 # A development dependency: no shipped build of this backend reaches another backend. Its world (`matrix`) opens it
 # behind its own adapter, the post-norm encoder's oracle through the same words.
-tenta-backend-cpu = { path = "../cpu", features = ["matrix"] }
+tenta-backend-cpu = { path = "../cpu", features = ["matrix", "drift-control"] }
 # The JFK clip's log-mel for the Whisper engine's on-card checks (TF-P02-129), as the host computes it.
 tenta-audio = { path = "../../crates/audio" }
 tenta-quant = { path = "../../crates/quant" }

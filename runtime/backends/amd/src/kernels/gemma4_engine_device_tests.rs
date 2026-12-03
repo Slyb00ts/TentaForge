@@ -424,40 +424,63 @@ fn argmax(row: &[f32]) -> usize {
         .0
 }
 
-/// **The engine answers the CPU oracle's logits within twice the oracle's own last-bit spread, and the same greedy
-/// token**:
-/// prompts of 1, 2, 8 and 64 tokens, and one of 530 (past the sliding window of 512 and two tiles of 256) with four
-/// decode tokens, on E2B's own image. Every product is the oracle's bits for the same activations, and the norms, the
-/// gates and the attention are the card's own reductions; a difference in their last bits moves a `Q8` activation code
-/// and the rows drift apart through the 35 layers. Measured (2026-12-03, card 1, the tiled attention, whose weights are
-/// half precision): 1.7·10^-2 for a prompt of one token (the attention trivial there), 5.5·10^-2 at most on the short
-/// prompts and 6.7·10^-2 over the long prompt and its decode tokens, every greedy token equal (3.7·10^-2 and 6.3·10^-2
-/// on 2026-12-02 under the scalar attention). The drift's source, measured junction by junction: the embedding is the
-/// oracle's bits, the per-layer inputs and the first norm within 9·10^-7; the first jump is the first product (the
-/// query, 4.7·10^-4), where the norm's last bits move `Q8` codes across a rounding edge. The oracle against itself
-/// with the last bit of every third value its norms answer flipped drifts as far (2.0·10^-2, 3.4·10^-2 and 5.4·10^-2 on
-/// the same prompts, every greedy token equal): the figure is the definition's sensitivity to a norm's last bit, not
-/// a fault of the card. The bound is twice the widest of those, 2 · 5.4·10^-2 of a row's largest magnitude; each
-/// program is held tight on its own inputs by its own test (the products bit for bit, the norm and the gates at their
-/// stated ulps).
+/// **The chat-template question the real-text check asks**: `<bos><|turn>user\nWhat is the capital of France?<turn|>\n
+/// <|turn>model\n` as E2B's tokenizer writes it, llama.cpp's and the release's `tokenizers` alike
+/// (`crates/tokenizer/tests/fixtures/gemma4-e2b-chat-corpus-v1.tsv`, `chat/en-user-only`).
+const CAPITAL_OF_FRANCE: [u32; 16] = [
+    2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236_881, 106, 107, 105, 4368, 107,
+];
+
+/// A row's largest difference from `want` over `want`'s largest magnitude.
+fn relative_to(got: &[f32], want: &[f32]) -> f64 {
+    let largest = want
+        .iter()
+        .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
+    got.iter()
+        .zip(want)
+        .map(|(got, want)| f64::from(*got - *want).abs())
+        .fold(0.0_f64, f64::max)
+        / largest
+}
+
+/// The distance of a row's two largest values over its largest magnitude.
+fn top_two_gap(row: &[f32]) -> f64 {
+    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for value in row {
+        if *value > first {
+            (first, second) = (*value, first);
+        } else if *value > second {
+            second = *value;
+        }
+    }
+    let largest = row
+        .iter()
+        .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
+    (f64::from(first) - f64::from(second)) / largest
+}
+
+/// **The engine answers each row of the CPU oracle's logits within twice the oracle's own drift on that row, and its
+/// greedy token wherever the oracle's top two lie farther apart than that drift** (the 3090's ruling of 2026-12-03 for
+/// slices 5 and 6): the oracle's drift on a row is its distance from the oracle run with the last bit of every third
+/// norm value flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the definition's own sensitivity to a
+/// reduction's last bit, measured on the same rows; a near-tie inside it is reported, not failed. Prompts of 1, 2, 8 and
+/// 64 tokens, one of 530 (past the sliding window of 512 and two tiles of 256) with four decode tokens, and the real
+/// question of [`CAPITAL_OF_FRANCE`] in E2B's chat template with the oracle's own four greedy tokens after it, on E2B's
+/// own image. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
+/// amended on 2026-12-03), the norms, the gates and the attention the card's own reductions.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
-    // twice the oracle's own widest last-bit spread, `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`
-    const TOLERANCE: f64 = 2.0 * 5.4e-2;
     let image = Image::read();
     let context = card();
     let mut engine = image.engine(&context, POOL);
-    let mut cases: Vec<(Vec<u32>, Vec<u32>)> = [1_usize, 2, 8, 64]
-        .into_iter()
-        .map(|length| (tokens(length, 3), Vec::new()))
-        .collect();
-    cases.push((tokens(530, 3), tokens(4, 5)));
-    let mut worst = 0.0_f64;
-    let mut greedy_differing = 0;
-    for (prompt, decodes) in &cases {
-        let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
-        let want = gemma4_oracle::model_logits(
+    let oracle = |prompt: &[u32], decodes: &[u32], flipped: bool| {
+        let read = if flipped {
+            gemma4_oracle::model_logits_with_norms_flipped
+        } else {
+            gemma4_oracle::model_logits
+        };
+        read(
             &image.metadata,
             &image.constants,
             &image.weights,
@@ -465,34 +488,100 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
             prompt,
             decodes,
         )
-        .expect("the oracle");
-        let mut case_worst = 0.0_f64;
-        for (got, want) in got.iter().zip(&want) {
-            assert!(got.iter().all(|value| value.is_finite()));
-            let largest = want
-                .iter()
-                .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
-            let error = got
-                .iter()
-                .zip(want)
-                .map(|(got, want)| f64::from(*got - *want).abs())
-                .fold(0.0_f64, f64::max)
-                / largest;
-            case_worst = case_worst.max(error);
-            greedy_differing += usize::from(argmax(got) != argmax(want));
+        .expect("the oracle")
+    };
+    let mut cases: Vec<(&str, Vec<u32>, Vec<u32>)> = [1_usize, 2, 8, 64]
+        .into_iter()
+        .map(|length| ("tokens", tokens(length, 3), Vec::new()))
+        .collect();
+    cases.push(("tokens", tokens(530, 3), tokens(4, 5)));
+    // the oracle's own greedy answer to the question, four tokens
+    let mut answer = Vec::new();
+    for _ in 0..4 {
+        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, false);
+        answer.push(argmax(rows.last().expect("a row")) as u32);
+    }
+    cases.push(("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer));
+    let (mut past_the_bound, mut greedy_differing, mut near_ties) = (0, 0, 0);
+    for (name, prompt, decodes) in &cases {
+        let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
+        let want = oracle(prompt, decodes, false);
+        let drifted = oracle(prompt, decodes, true);
+        for (row, ((got, want), drifted)) in got.iter().zip(&want).zip(&drifted).enumerate() {
+            assert!(
+                got.iter().all(|value| value.is_finite()),
+                "{name} row {row}"
+            );
+            let (error, drift, gap) = (
+                relative_to(got, want),
+                relative_to(drifted, want),
+                top_two_gap(want),
+            );
+            let greedy_equal = argmax(got) == argmax(want);
+            let near_tie = gap <= drift;
+            println!(
+                "gemma4_engine_against_oracle case={name} prompt={} row={row} relative={error:.3e} \
+                 oracle_drift={drift:.3e} bound={:.3e} top_two_gap={gap:.3e} greedy={} \
+                 oracle_greedy={} near_tie={near_tie}",
+                prompt.len(),
+                2.0 * drift,
+                argmax(got),
+                argmax(want)
+            );
+            past_the_bound += usize::from(error > 2.0 * drift);
+            if near_tie {
+                near_ties += 1;
+            } else {
+                greedy_differing += usize::from(!greedy_equal);
+            }
         }
-        println!(
-            "gemma4_engine_against_oracle prompt={} decodes={} worst_relative={case_worst:.3e}",
-            prompt.len(),
-            decodes.len()
-        );
-        worst = worst.max(case_worst);
     }
     println!(
-        "gemma4_engine_against_oracle worst_relative={worst:.3e} greedy_differing={greedy_differing}"
+        "gemma4_engine_against_oracle past_the_bound={past_the_bound} greedy_differing={greedy_differing} \
+         near_ties={near_ties}"
     );
-    assert!(worst <= TOLERANCE, "worst {worst:e}");
+    assert_eq!(past_the_bound, 0);
     assert_eq!(greedy_differing, 0);
+}
+
+/// **The gfx1201 golden**: the FNV-1a digest of every logits row's bits, each row finite, for the question of
+/// [`CAPITAL_OF_FRANCE`] with the oracle's four greedy tokens after it, and for a prompt of 530 tokens with four decode
+/// tokens; frozen from card 1 (an R9700, gfx1201) on 2026-12-03 with the products the dense engine's. Bits are equal
+/// within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
+/// the amendment names; a speed step never refills it.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_engines_logits_answer_the_gfx1201_golden() {
+    const GOLDEN: [(&str, u64); 2] = [
+        ("capital-of-france", 0xab59_af0d_1833_89fe),
+        ("tokens-530", 0x69f9_7f5b_29cc_31f7),
+    ];
+    let image = Image::read();
+    let context = card();
+    let mut engine = image.engine(&context, POOL);
+    let cases = [
+        (CAPITAL_OF_FRANCE.to_vec(), vec![818, 5279, 529, 7001]),
+        (tokens(530, 3), tokens(4, 5)),
+    ];
+    let mut moved = 0;
+    for ((name, frozen), (prompt, decodes)) in GOLDEN.into_iter().zip(&cases) {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for (row, values) in seat_rows(&mut engine, prompt, prompt.len(), decodes)
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                values.iter().all(|value| value.is_finite()),
+                "{name} row {row}"
+            );
+            for byte in values.iter().flat_map(|value| value.to_le_bytes()) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        println!("gemma4_golden case={name} digest={hash:#018x} frozen={frozen:#018x}");
+        moved += usize::from(hash != frozen);
+    }
+    assert_eq!(moved, 0, "a golden digest moved");
 }
 
 /// **A seat's rows are the same bits alone, in a batch of three, in chunks and with or without the skip**: three seats'

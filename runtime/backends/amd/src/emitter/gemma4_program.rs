@@ -1,13 +1,13 @@
 // =============================================================================
 // File: gemma4_program.rs
-// Description: Gemma 4's program list on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the Q8 activation quantizer, the Q4_0, Q6_K and exact F16 products, the root-mean-square norm and the GELU-tanh gate, each program's workgroup and argument block, and the argument blocks a caller dispatches them with.
-// Example: let args = ProductArguments::new(out, plane, codes, scales, sums, rows, k, tokens)?; runner.push(Gemma4Kernel::ProductQ4_0, args.workgroups(), &args.kernarg())?;
+// Description: Gemma 4's program list on gfx1201 (ADR-0016 amendment of 2026-12-02, slice 5): the dense engine's products and activation tile it carries, the root-mean-square norm, the GELU-tanh gate, the rotary, the gathers, the key/value write and the tiled attention, each program's workgroup and argument block, and the argument blocks a caller dispatches Gemma's own with.
+// Example: runner.push(Gemma4Kernel::of_dense(dispatch.program)?, dispatch.workgroups, &kernarg)?;
 // =============================================================================
 
-//! **The definitions are the CPU oracle's** (`tenta_backend_cpu::gemma4_oracle`; the programs' module comment in
-//! kernel-forge's `gemma4` says how each is computed). A row's value is a function of its own activations and the
-//! weights alone: one lane an output row, the tokens of a workgroup each summed alone, so a token answers the same
-//! bits alone and in any batch.
+//! **The products are the dense engine's** (the amendment's slice 5 row as amended on 2026-12-03): `Q4_0`, `Q6_K`
+//! and `F16` planes through `product::matrix_product` over the half-precision activation tile, the dense engine's
+//! numerics, held by the engine's bound against the CPU oracle (`tenta_backend_cpu::gemma4_oracle`), solo equal to
+//! batch bit for bit and a gfx1201 golden. A token's row is one column of the matrix steps whatever the pass's width.
 //!
 //! **The block kernels are the card's own** (the amendment's slice 5 row): the norm adds its squares in its own
 //! order and roots by `v_sqrt_f32`, the GELU-tanh is binary32 over `v_exp_f32`; a step is held to the CPU's logits
@@ -17,22 +17,11 @@
 //! (`kernels::gemma4_device_tests`).
 //!
 //! **Bounds.** Every program forms its byte offsets in 32 bits from a 64-bit base; the builders refuse an extent past
-//! them before anything is dispatched. No product reads past its plane's last row, so a plane needs no guard bytes:
-//! the `Q6_K` product reads a step from the dword below it and its last four bytes as two halves at the step's own
-//! address.
+//! them before anything is dispatched.
 
 use super::{Emitter, EmitterError, NativeModule};
+use crate::kernels::program::Program;
 
-/// Threads of the quantizer's workgroup: one lane a run of 32 values (kernel-forge's `QUANTIZE_THREADS`).
-pub(crate) const GEMMA4_QUANTIZE_THREADS: u64 = 256;
-/// Threads of a product's workgroup: one lane an output row (kernel-forge's `PRODUCT_THREADS`).
-pub(crate) const GEMMA4_PRODUCT_THREADS: u64 = 64;
-/// Tokens a product's workgroup carries (kernel-forge's `PRODUCT_TOKENS`).
-pub(crate) const GEMMA4_PRODUCT_TOKENS: u64 = 4;
-/// The quantizer's argument block.
-const QUANTIZE_KERNARG_BYTES: u16 = 48;
-/// A product's argument block.
-const PRODUCT_KERNARG_BYTES: u16 = 64;
 /// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
 const NORM_KERNARG_BYTES: u16 = 64;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
@@ -64,13 +53,26 @@ pub(crate) fn gemma4_row_entry(table_row: u64, position: u32) -> [u8; GEMMA4_ROW
 const KV_WRITE_KERNARG_BYTES: u16 = 64;
 pub(crate) const GEMMA4_KV_WRITE_WIDEST: u64 = 1024;
 
-/// **Gemma 4's programs.**
+/// **Gemma 4's programs.** The products and the activation tile they read are the dense engine's
+/// ([`Self::dense`]): Gemma's runner carries them as its own entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Gemma4Kernel {
-    Quantize,
-    ProductQ4_0,
-    ProductQ6K,
-    ProductF16,
+    /// The dense engine's lane-major half-precision activation tile (`Program::PrefillHalf`).
+    Half,
+    /// The dense engine's `Q4_0` products at its three tiles.
+    Q40,
+    Q40T32,
+    Q40T16,
+    /// The dense engine's `Q6_K` products at its three tiles: the tied head.
+    Q6,
+    Q6T32,
+    Q6T16,
+    /// The dense engine's `F16` products at its three tiles: the per-layer model projection.
+    F16,
+    F16T32,
+    F16T16,
+    /// The dense engine's flat copy: the rows the head answered, from the card to the host's logits.
+    CopyFlat,
     Norm,
     GeluGate,
     Rotary,
@@ -82,11 +84,18 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 12] = [
-        Self::Quantize,
-        Self::ProductQ4_0,
-        Self::ProductQ6K,
-        Self::ProductF16,
+    pub(crate) const ALL: [Self; 19] = [
+        Self::Half,
+        Self::Q40,
+        Self::Q40T32,
+        Self::Q40T16,
+        Self::Q6,
+        Self::Q6T32,
+        Self::Q6T16,
+        Self::F16,
+        Self::F16T32,
+        Self::F16T16,
+        Self::CopyFlat,
         Self::Norm,
         Self::GeluGate,
         Self::Rotary,
@@ -101,12 +110,36 @@ impl Gemma4Kernel {
         self as usize
     }
 
+    /// **The dense engine's program this entry is**, `None` for Gemma's own.
+    pub(crate) const fn dense(self) -> Option<Program> {
+        Some(match self {
+            Self::Half => Program::PrefillHalf,
+            Self::Q40 => Program::Q40GemmF16,
+            Self::Q40T32 => Program::Q40GemmF16T32,
+            Self::Q40T16 => Program::Q40GemmF16T16,
+            Self::Q6 => Program::Q6GemmF16,
+            Self::Q6T32 => Program::Q6GemmF16T32,
+            Self::Q6T16 => Program::Q6GemmF16T16,
+            Self::F16 => Program::F16GemmF16,
+            Self::F16T32 => Program::F16GemmF16T32,
+            Self::F16T16 => Program::F16GemmF16T16,
+            Self::CopyFlat => Program::CopyFlat,
+            _ => return None,
+        })
+    }
+
+    /// The entry of the dense engine's `program`, `None` for a program Gemma's runner does not carry.
+    pub(crate) fn of_dense(program: Program) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kernel| kernel.dense() == Some(program))
+    }
+
     pub(crate) const fn threads(self) -> u16 {
+        if let Some(program) = self.dense() {
+            return program.threads();
+        }
         match self {
-            Self::Quantize => GEMMA4_QUANTIZE_THREADS as u16,
-            Self::ProductQ4_0 | Self::ProductQ6K | Self::ProductF16 => {
-                GEMMA4_PRODUCT_THREADS as u16
-            }
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Rotary | Self::Gather | Self::ScaleAdd | Self::KvWrite => {
@@ -115,13 +148,24 @@ impl Gemma4Kernel {
             // a wave a head of 256; two split a head of 512
             Self::AttentionTiledSliding => 32,
             Self::AttentionTiledFull => 64,
+            // the dense engine's, answered above
+            _ => 0,
         }
     }
 
     pub(crate) const fn kernarg_bytes(self) -> u16 {
         match self {
-            Self::Quantize => QUANTIZE_KERNARG_BYTES,
-            Self::ProductQ4_0 | Self::ProductQ6K | Self::ProductF16 => PRODUCT_KERNARG_BYTES,
+            Self::Half => super::PrefillHalfKernelIr::V1.kernarg_bytes,
+            Self::Q40 => super::Q40GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Q40T32 => super::Q40GemmF16T32KernelIr::V1.kernarg_bytes,
+            Self::Q40T16 => super::Q40GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::Q6 => super::Q6GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Q6T32 => super::Q6GemmF16T32KernelIr::V1.kernarg_bytes,
+            Self::Q6T16 => super::Q6GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::F16 => super::F16GemmF16KernelIr::V1.kernarg_bytes,
+            Self::F16T32 => super::F16GemmF16T32KernelIr::V1.kernarg_bytes,
+            Self::F16T16 => super::F16GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::CopyFlat => super::CopyFlatKernelIr::V1.kernarg_bytes,
             Self::Norm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Rotary => ROTARY_ARGUMENT_BYTES,
@@ -135,6 +179,9 @@ impl Gemma4Kernel {
     /// The norm's eight wave sums and the attention's query head, tile weights and wave folds; no other program of the
     /// list holds local memory.
     pub(crate) const fn group_segment(self) -> u32 {
+        if let Some(program) = self.dense() {
+            return program.group_segment();
+        }
         match self {
             Self::Norm => 32,
             // the two waves' partial scores
@@ -146,10 +193,6 @@ impl Gemma4Kernel {
     /// The canonical 24-byte source record its manifest hashes.
     pub(super) fn source_ir(self) -> [u8; 24] {
         let name: &[u8] = match self {
-            Self::Quantize => b"tf.gemma4.quantize",
-            Self::ProductQ4_0 => b"tf.gemma4.q4_0",
-            Self::ProductQ6K => b"tf.gemma4.q6_k",
-            Self::ProductF16 => b"tf.gemma4.f16",
             Self::Norm => b"tf.gemma4.norm",
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Rotary => b"tf.gemma4.rotary",
@@ -158,6 +201,7 @@ impl Gemma4Kernel {
             Self::KvWrite => b"tf.gemma4.kv_write",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
+            _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
         bytes[..name.len()].copy_from_slice(name);
@@ -171,11 +215,10 @@ impl Gemma4Kernel {
     /// # Errors
     /// The emitter's own refusal; none is expected for a closed program.
     pub(crate) fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
+        if let Some(program) = self.dense() {
+            return program.build(emitter);
+        }
         match self {
-            Self::Quantize => emitter.emit_gemma4_quantize(),
-            Self::ProductQ4_0 => emitter.emit_gemma4_product_q4_0(),
-            Self::ProductQ6K => emitter.emit_gemma4_product_q6_k(),
-            Self::ProductF16 => emitter.emit_gemma4_product_f16(),
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Rotary => emitter.emit_gemma4_rotary(),
@@ -184,6 +227,7 @@ impl Gemma4Kernel {
             Self::KvWrite => emitter.emit_gemma4_kv_write(),
             Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
+            _ => unreachable!("a dense program is built above"),
         }
     }
 }
@@ -209,249 +253,6 @@ fn below_offsets(bytes: u64, what: &'static str) -> Result<(), Gemma4ArgumentErr
 
 fn size(value: u64) -> Result<u32, Gemma4ArgumentError> {
     u32::try_from(value).map_err(|_| Gemma4ArgumentError("a Gemma 4 size past 32 bits"))
-}
-
-/// **The activation blocks a product reads**: `Q8` blocks of 32 values for a `Q4_0` plane, of 256 for a `Q6_K` one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActivationBlock {
-    Of32,
-    Of256,
-}
-
-impl ActivationBlock {
-    pub(crate) const fn values(self) -> u64 {
-        match self {
-            Self::Of32 => 32,
-            Self::Of256 => 256,
-        }
-    }
-}
-
-/// **One quantization's arguments**: `rows` rows of `k` binary32 values into their codes (`rows · k` bytes), their
-/// scales (`rows · k / B` binary32) and their sums of sixteen codes (`rows · k / 16` `i32`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct QuantizeArguments {
-    values: u64,
-    codes: u64,
-    scales: u64,
-    sums: u64,
-    runs: u32,
-    block: ActivationBlock,
-}
-
-impl QuantizeArguments {
-    /// # Errors
-    /// No row, a `k` that is not a multiple of 256 (every product's step), or an extent past 32-bit offsets.
-    pub(crate) fn new(
-        values: u64,
-        codes: u64,
-        scales: u64,
-        sums: u64,
-        rows: u64,
-        k: u64,
-        block: ActivationBlock,
-    ) -> Result<Self, Gemma4ArgumentError> {
-        if rows == 0 || k == 0 || !k.is_multiple_of(256) {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 quantization of no row or of a row not a multiple of 256",
-            ));
-        }
-        below_offsets(
-            rows * k * 4,
-            "a Gemma 4 quantization's rows past 32-bit offsets",
-        )?;
-        Ok(Self {
-            values,
-            codes,
-            scales,
-            sums,
-            runs: size(rows * k / 32)?,
-            block,
-        })
-    }
-
-    pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(QUANTIZE_KERNARG_BYTES)];
-        put_u64(&mut block, 0x00, self.values);
-        put_u64(&mut block, 0x08, self.codes);
-        put_u64(&mut block, 0x10, self.scales);
-        put_u64(&mut block, 0x18, self.sums);
-        put_u32(&mut block, 0x20, self.runs);
-        put_u32(
-            &mut block,
-            0x24,
-            (self.block.values() / 32).trailing_zeros(),
-        );
-        block
-    }
-
-    pub(crate) fn workgroups(&self) -> u32 {
-        self.runs.div_ceil(GEMMA4_QUANTIZE_THREADS as u32)
-    }
-}
-
-/// **The encoding a product's plane holds.**
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlaneEncoding {
-    /// The file's `Q4_0` blocks, row-major: against [`ActivationBlock::Of32`].
-    Q4_0,
-    /// The file's `Q6_K` blocks, row-major: against [`ActivationBlock::Of256`]. Nothing past the plane's last row
-    /// is read.
-    Q6K,
-    /// IEEE half precision, row-major: against binary32 rows, exact.
-    F16,
-}
-
-impl PlaneEncoding {
-    /// Bytes of a row of `k` columns.
-    pub(crate) const fn row_bytes(self, k: u64) -> u64 {
-        match self {
-            // an 18-byte block of 32 values; a 210-byte block of 256
-            Self::Q4_0 => k / 32 * tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u64,
-            Self::Q6K => k / 256 * 210,
-            Self::F16 => 2 * k,
-        }
-    }
-
-    pub(crate) const fn kernel(self) -> Gemma4Kernel {
-        match self {
-            Self::Q4_0 => Gemma4Kernel::ProductQ4_0,
-            Self::Q6K => Gemma4Kernel::ProductQ6K,
-            Self::F16 => Gemma4Kernel::ProductF16,
-        }
-    }
-
-    /// The activation blocks it reads, `None` for the exact product.
-    #[cfg(test)]
-    pub(crate) const fn activations(self) -> Option<ActivationBlock> {
-        match self {
-            Self::Q4_0 => Some(ActivationBlock::Of32),
-            Self::Q6K => Some(ActivationBlock::Of256),
-            Self::F16 => None,
-        }
-    }
-}
-
-/// **One product's arguments**: `out[t][o]` (rows `ldo` values apart) of a plane of `o` rows of `k` columns against
-/// `tokens` activation rows: the quantizer's codes, scales and sums, or (`F16`) the binary32 rows in `codes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProductArguments {
-    encoding: PlaneEncoding,
-    out: u64,
-    plane: u64,
-    codes: u64,
-    scales: u64,
-    sums: u64,
-    o: u32,
-    k: u32,
-    tokens: u32,
-    ldo: u32,
-}
-
-impl ProductArguments {
-    /// # Errors
-    /// No row, column or token, a `k` that is not a multiple of 256, rows or a row's bytes past 24 bits, or an
-    /// extent past 32-bit offsets.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        encoding: PlaneEncoding,
-        out: u64,
-        plane: u64,
-        codes: u64,
-        scales: u64,
-        sums: u64,
-        o: u64,
-        k: u64,
-        tokens: u64,
-    ) -> Result<Self, Gemma4ArgumentError> {
-        if o == 0 || tokens == 0 || k == 0 || !k.is_multiple_of(256) {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 product of no row or token, or of a K not a multiple of 256",
-            ));
-        }
-        // a lane's row offset is `v_mul_u32_u24` of its row and the row's bytes: both below 2^24
-        if o >= 1 << 24 || encoding.row_bytes(k) >= 1 << 24 {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 product's rows or row bytes past 24 bits",
-            ));
-        }
-        below_offsets(
-            o * encoding.row_bytes(k),
-            "a Gemma 4 product's plane past 32-bit offsets",
-        )?;
-        below_offsets(
-            tokens * k * 4,
-            "a Gemma 4 product's activations past 32-bit offsets",
-        )?;
-        below_offsets(
-            tokens * o * 4,
-            "a Gemma 4 product's result past 32-bit offsets",
-        )?;
-        Ok(Self {
-            encoding,
-            out,
-            plane,
-            codes,
-            scales,
-            sums,
-            o: size(o)?,
-            k: size(k)?,
-            tokens: size(tokens)?,
-            ldo: size(o)?,
-        })
-    }
-
-    /// The result's rows `ldo` values apart, `O` by default.
-    ///
-    /// # Errors
-    /// A stride below the outputs or past 32-bit offsets.
-    #[cfg(test)]
-    pub(crate) fn with_stride(mut self, ldo: u64) -> Result<Self, Gemma4ArgumentError> {
-        if ldo < u64::from(self.o) {
-            return Err(Gemma4ArgumentError(
-                "a Gemma 4 product's row stride below its row",
-            ));
-        }
-        below_offsets(
-            u64::from(self.tokens) * ldo * 4,
-            "a Gemma 4 product's result past 32-bit offsets",
-        )?;
-        self.ldo = size(ldo)?;
-        Ok(self)
-    }
-
-    pub(crate) const fn kernel(&self) -> Gemma4Kernel {
-        self.encoding.kernel()
-    }
-
-    /// `log2` of the token tiles the grid is cut into: the tiles rounded up to a power of two, the extra ones
-    /// retiring at once.
-    fn tile_shift(&self) -> u32 {
-        u64::from(self.tokens)
-            .div_ceil(GEMMA4_PRODUCT_TOKENS)
-            .next_power_of_two()
-            .trailing_zeros()
-    }
-
-    pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(PRODUCT_KERNARG_BYTES)];
-        put_u64(&mut block, 0x00, self.out);
-        put_u64(&mut block, 0x08, self.plane);
-        put_u64(&mut block, 0x10, self.codes);
-        put_u64(&mut block, 0x18, self.scales);
-        put_u64(&mut block, 0x20, self.sums);
-        put_u32(&mut block, 0x28, self.o);
-        put_u32(&mut block, 0x2c, self.k);
-        put_u32(&mut block, 0x30, self.tokens);
-        put_u32(&mut block, 0x34, self.ldo);
-        put_u32(&mut block, 0x38, self.tile_shift());
-        block
-    }
-
-    pub(crate) fn workgroups(&self) -> u32 {
-        let rows = u64::from(self.o).div_ceil(GEMMA4_PRODUCT_THREADS);
-        u32::try_from(rows << self.tile_shift()).unwrap_or(u32::MAX)
-    }
 }
 
 /// **One norm's arguments**: `segments` segments of `width` values, each `(x · r) · w` (or `x · r` without a weight),
@@ -707,7 +508,8 @@ impl GatherArguments {
             return Err(Gemma4ArgumentError("a Gemma 4 token past its table"));
         }
         below_offsets(
-            table_rows * PlaneEncoding::Q6K.row_bytes(columns),
+            // a `Q6_K` row: a 210-byte block of 256 values
+            table_rows * (columns / 256 * 210),
             "a Gemma 4 gathered table past 32-bit offsets",
         )?;
         below_offsets(
@@ -958,25 +760,10 @@ mod tests {
         u32::from_le_bytes(block[at..at + 4].try_into().expect("4"))
     }
 
-    /// **The grid is the rows' tiles times the token tiles rounded up to a power of two**, and a shape a program
-    /// cannot take is refused before anything runs.
+    /// **A shape a program cannot take is refused before anything runs**, and the blocks carry the words the programs
+    /// read.
     #[test]
     fn the_grid_and_the_blocks_follow_the_shape() {
-        let decode =
-            ProductArguments::new(PlaneEncoding::Q4_0, 1, 2, 3, 4, 5, 1536, 1536, 1).expect("one");
-        assert_eq!(decode.workgroups(), 24);
-        assert_eq!(word(&decode.kernarg(), 0x38), 0);
-        let batch =
-            ProductArguments::new(PlaneEncoding::Q4_0, 1, 2, 3, 4, 5, 2048, 1536, 13).expect("13");
-        // 13 tokens are four tiles: 32 row tiles shifted by two
-        assert_eq!(batch.workgroups(), 32 << 2);
-        assert_eq!(word(&batch.kernarg(), 0x30), 13);
-        assert_eq!(word(&batch.kernarg(), 0x34), 2048);
-        let strided = batch.with_stride(4096).expect("a stride");
-        assert_eq!(word(&strided.kernarg(), 0x34), 4096);
-        assert!(batch.with_stride(100).is_err());
-        assert!(ProductArguments::new(PlaneEncoding::Q6K, 1, 2, 3, 4, 5, 8, 1000, 1).is_err());
-        assert!(ProductArguments::new(PlaneEncoding::F16, 1, 2, 3, 4, 5, 0, 256, 1).is_err());
         // a token at or past the table's rows is refused before any dispatch
         assert!(GatherArguments::new(1, 2, 3, &[0, 9], 10, 256, 1.0).is_ok());
         assert!(GatherArguments::new(1, 2, 3, &[0, 10], 10, 256, 1.0).is_err());
@@ -985,24 +772,6 @@ mod tests {
             .expect("the arguments")
             .kernarg();
         assert_eq!((word(&block, 0x1c), word(&block, 0x20)), (2, 10));
-        // a lane's row offset is a 24-bit product
-        assert!(
-            ProductArguments::new(PlaneEncoding::Q4_0, 1, 2, 3, 4, 5, 1 << 24, 256, 1).is_err()
-        );
-        assert!(
-            ProductArguments::new(PlaneEncoding::Q4_0, 1, 2, 3, 4, 5, (1 << 24) - 1, 256, 1)
-                .is_ok()
-        );
-        assert!(ProductArguments::new(PlaneEncoding::F16, 1, 2, 3, 4, 5, 1, 1 << 23, 1).is_err());
-        assert_eq!(PlaneEncoding::Q4_0.row_bytes(1536), 864);
-        assert_eq!(PlaneEncoding::Q6K.row_bytes(1536), 1260);
-        assert_eq!(PlaneEncoding::F16.row_bytes(1536), 3072);
-        let quantize =
-            QuantizeArguments::new(1, 2, 3, 4, 3, 1536, ActivationBlock::Of256).expect("q");
-        assert_eq!(quantize.workgroups(), 1);
-        assert_eq!(word(&quantize.kernarg(), 0x20), 144);
-        assert_eq!(word(&quantize.kernarg(), 0x24), 3);
-        assert!(QuantizeArguments::new(1, 2, 3, 4, 3, 1000, ActivationBlock::Of32).is_err());
         let norm = NormArguments::new(1, 2, None, 24, 256, 1e-6).expect("heads");
         assert_eq!(norm.workgroups(), 24);
         assert_eq!(word(&norm.kernarg(), 0x2c), 0);

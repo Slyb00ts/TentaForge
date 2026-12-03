@@ -1,14 +1,19 @@
 // =============================================================================
 // File: gemma4_device_tests.rs
-// Description: Gemma 4's programs on the card (ADR-0016 amendment of 2026-12-02, slice 5): the Q8 activation quantizer and the Q4_0, Q6_K and exact F16 products over the E2B file's own matrices, each held to the CPU oracle's bits (tenta_backend_cpu::gemma4_oracle), a token alone and among others; the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd on card 1 and is ignored by the gate.
+// Description: Gemma 4's own programs on the card (ADR-0016 amendment of 2026-12-02, slice 5; its products are the dense engine's, held by q4_0_product_device_tests): the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd on card 1 and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
+use super::gemma4::dense_entry;
+use super::product::{Product, batch_width, matrix_product};
+use super::program::{Dispatch, Program};
+use super::qwen::{half_arguments, sliced_workgroups};
+use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments,
-    PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments, RotaryArguments,
-    ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, tiled_attention_workgroups,
+    GatherArguments, GeluArguments, Gemma4Kernel, KvWriteArguments, NormArguments, PoolPlace,
+    RotaryArguments, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
+    tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -17,7 +22,6 @@ use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 use tenta_pool_runtime::{KvRows, RowPlace};
 
 /// A product checked: its name, encoding, plane, outputs, columns and result stride.
-type ProductCase<'a> = (&'a str, PlaneEncoding, &'a [u8], usize, usize, usize);
 /// A norm checked: its name, weight, width, segments a token and whether it adds into the stream.
 type NormCase<'a> = (&'a str, Option<Vec<f32>>, usize, usize, bool);
 
@@ -93,22 +97,9 @@ fn activations(tokens: usize, k: usize, seed: u64) -> Vec<f32> {
             *value = f32::from_bits(0x0000_1000 + index as u32)
                 * if index % 2 == 0 { 1.0 } else { -1.0 };
         }
-        // an exact zero in the subnormal block: 127 / m is infinite there, and 0 · ∞ is a NaN whose code is 0
         row[170] = 0.0;
     }
     values
-}
-
-/// `values` with a NaN in token 1's columns and an infinity in token 3's: their blocks take a NaN scale and no code.
-fn poisoned(mut values: Vec<f32>, k: usize) -> Vec<f32> {
-    values[k + 200] = f32::NAN;
-    values[3 * k + 5] = f32::INFINITY;
-    values
-}
-
-/// Equal bits, or a NaN on both sides.
-fn same(got: f32, want: f32) -> bool {
-    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
 }
 
 fn card() -> NativeContext {
@@ -131,328 +122,52 @@ fn floats(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// **The quantized rows on the card**: codes, scales and sums of `tokens` rows of `k` values.
-struct Quantized {
-    codes: MemoryBuffer,
-    scales: MemoryBuffer,
-    sums: MemoryBuffer,
-}
-
-fn quantize(
-    context: &NativeContext,
-    runner: &mut WhisperRunner<Gemma4Kernel>,
-    values: &MemoryBuffer,
-    tokens: usize,
-    k: usize,
-    block: ActivationBlock,
-) -> Quantized {
-    let zeros = |bytes: usize| buffer(context, &vec![0xa5_u8; bytes]);
-    let quantized = Quantized {
-        codes: zeros(tokens * k),
-        scales: zeros(tokens * k / 32 * 4),
-        sums: zeros(tokens * k / 16 * 4),
-    };
-    let args = QuantizeArguments::new(
-        values.va(),
-        quantized.codes.va(),
-        quantized.scales.va(),
-        quantized.sums.va(),
-        tokens as u64,
-        k as u64,
-        block,
-    )
-    .expect("the arguments");
-    runner
-        .push(Gemma4Kernel::Quantize, args.workgroups(), &args.kernarg())
-        .expect("pushed");
-    runner.flush().expect("ran");
-    quantized
-}
-
-/// **The quantizer answers the CPU's codes, scales and sums**, in blocks of 32 and of 256, over rows with a zero
-/// block, subnormal values with an exact zero among them (code 0), large outliers, and a NaN and an infinity (their
-/// blocks a NaN scale and codes 0).
-///
-/// **Mutation caught.** An upper clamp at 126 moves codes and sums.
-#[test]
-#[ignore = "opens /dev/kfd"]
-fn the_quantizer_answers_the_cpu_bits() {
-    let context = card();
-    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    for (tokens, k) in [(1_usize, 1536_usize), (5, 12288), (4, 256)] {
-        let mut values = activations(tokens, k, (tokens * k) as u64);
-        if tokens > 3 {
-            values = poisoned(values, k);
-        }
-        let on_card = buffer(&context, &floats(&values));
-        for (block, size) in [(ActivationBlock::Of32, 32), (ActivationBlock::Of256, 256)] {
-            let quantized = quantize(&context, &mut runner, &on_card, tokens, k, block);
-            let (codes, scales, sums) =
-                gemma4_oracle::q8_blocks(&values, tokens, k, size).expect("the oracle");
-            let mut got_codes = vec![0_u8; tokens * k];
-            quantized.codes.read(0, &mut got_codes).expect("read");
-            let got_scales = quantized
-                .scales
-                .read_f32(0, tokens * k / size)
-                .expect("read");
-            let mut got_sums = vec![0_u8; tokens * k / 16 * 4];
-            quantized.sums.read(0, &mut got_sums).expect("read");
-            let code_differences = got_codes
-                .iter()
-                .zip(&codes)
-                .filter(|(got, want)| **got as i8 != **want)
-                .count();
-            let scale_differences = got_scales
-                .iter()
-                .zip(&scales)
-                .filter(|(got, want)| got.to_bits() != want.to_bits())
-                .count();
-            let sum_differences = got_sums
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(&sums)
-                .filter(|(got, want)| i32::from_le_bytes(**got) != **want)
-                .count();
-            println!(
-                "gemma4_quantize tokens={tokens} k={k} block={size} codes_differing={code_differences} \
-                 scales_differing={scale_differences} sums_differing={sum_differences}"
-            );
-            assert_eq!(
-                (code_differences, scale_differences, sum_differences),
-                (0, 0, 0)
-            );
-            assert_eq!(codes[170], 0, "the subnormal block's zero");
-            if tokens > 3 {
-                assert!(scales[(k + 200) / size].is_nan() && scales[3 * k / size].is_nan());
-            }
-        }
-    }
-}
-
-/// One product on the card: the activations quantized (an integer plane) or read as they are (`F16`), then the
-/// product, `tokens` rows of `o` values at `ldo` apart.
+/// **`out = plane · values` on the card** through the engine's road: the dense engine's half-precision tile and its
+/// product of the plane's kind over the pass's width, `tokens` rows of `o` read back.
 #[allow(clippy::too_many_arguments)]
 fn product(
     context: &NativeContext,
     runner: &mut WhisperRunner<Gemma4Kernel>,
-    encoding: PlaneEncoding,
+    kind: Kind,
     plane: &MemoryBuffer,
     values: &[f32],
     tokens: usize,
     o: usize,
     k: usize,
-    ldo: usize,
 ) -> Vec<f32> {
-    let on_card = buffer(context, &floats(values));
-    let quantized = encoding
-        .activations()
-        .map(|block| quantize(context, runner, &on_card, tokens, k, block));
-    let out = buffer(context, &floats(&vec![f32::NAN; tokens * ldo]));
-    let (codes, scales, sums) = match &quantized {
-        Some(held) => (held.codes.va(), held.scales.va(), held.sums.va()),
-        None => (on_card.va(), 0, 0),
-    };
-    let args = ProductArguments::new(
-        encoding,
-        out.va(),
-        plane.va(),
-        codes,
-        scales,
-        sums,
-        o as u64,
-        k as u64,
-        tokens as u64,
-    )
-    .and_then(|args| args.with_stride(ldo as u64))
-    .expect("the arguments");
-    runner
-        .push(args.kernel(), args.workgroups(), &args.kernarg())
-        .expect("pushed");
+    let width = batch_width(tokens);
+    let mut padded = values.to_vec();
+    padded.resize(width * k, f32::NAN);
+    let on_card = buffer(context, &floats(&padded));
+    let tile = buffer(context, &vec![0; width * k * 2]);
+    let out = buffer(context, &floats(&vec![f32::NAN; width * o]));
+    for dispatch in [
+        Dispatch {
+            program: Program::PrefillHalf,
+            workgroups: sliced_workgroups(k, width),
+            barrier: true,
+            arguments: half_arguments(tile.va(), on_card.va(), k),
+        },
+        matrix_product(Product {
+            plane: Plane::row_major(0, o, k, kind, kernel_block_bytes(kind)),
+            weights: plane.va(),
+            scales: 0,
+            output: out.va(),
+            activation: tile.va(),
+            tokens: width,
+            residual: 0,
+            accumulate: false,
+            narrow_long: false,
+        })
+        .expect("a whole tile"),
+    ] {
+        let (kernel, block) = dense_entry(&dispatch).expect("an entry of the runner");
+        runner
+            .push(kernel, dispatch.workgroups, &block)
+            .expect("pushed");
+    }
     runner.flush().expect("ran");
-    let got = out.read_f32(0, tokens * ldo).expect("read");
-    for row in got.chunks_exact(ldo) {
-        assert!(
-            row[o..].iter().all(|value| value.is_nan()),
-            "a stored value past the row"
-        );
-    }
-    got.chunks_exact(ldo)
-        .flat_map(|row| row[..o].iter().copied())
-        .collect()
-}
-
-/// **Every product answers the CPU oracle's bits over the file's own matrices**, a batch of nine tokens and each of
-/// them alone: the `Q4_0` products of a sliding layer's query (2,048 × 1,536), a shared layer's down (1,536 × 12,288,
-/// 48 steps a row) and a per-layer projection (1,536 × 256, one step), the `Q6_K` tied head's first 8,192 rows and
-/// its last 4,096 (the plane's end), and the `F16` per-layer input projection (8,960 × 1,536), its result rows at a
-/// stride past their values.
-///
-/// **Mutations caught.** A `Q4_0` block that subtracts its code sum once instead of eight times, a `Q6_K` step that
-/// multiplies `d_a · d` first, and an `F16` tree that adds lane 0 to lane 1 (and 2 to 3) last each move most outputs.
-#[test]
-#[ignore = "opens /dev/kfd"]
-fn the_products_answer_the_cpu_bits_alone_and_in_a_batch() {
-    let file = File::open();
-    let context = card();
-    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let head = file.tensor("token_embd.weight");
-    let head_row = 1536 / 256 * 210;
-    let cases: Vec<ProductCase<'_>> = vec![
-        (
-            "blk.0.attn_q.weight",
-            PlaneEncoding::Q4_0,
-            file.tensor("blk.0.attn_q.weight"),
-            2048,
-            1536,
-            2048,
-        ),
-        (
-            "blk.20.ffn_down.weight",
-            PlaneEncoding::Q4_0,
-            file.tensor("blk.20.ffn_down.weight"),
-            1536,
-            12288,
-            1536,
-        ),
-        (
-            "blk.3.proj.weight",
-            PlaneEncoding::Q4_0,
-            file.tensor("blk.3.proj.weight"),
-            1536,
-            256,
-            1536,
-        ),
-        (
-            "token_embd.weight[..8192]",
-            PlaneEncoding::Q6K,
-            &head[..8192 * head_row],
-            8192,
-            1536,
-            8192,
-        ),
-        (
-            "token_embd.weight[-4096..]",
-            PlaneEncoding::Q6K,
-            &head[head.len() - 4096 * head_row..],
-            4096,
-            1536,
-            4096,
-        ),
-        (
-            "per_layer_model_proj.weight",
-            PlaneEncoding::F16,
-            file.tensor("per_layer_model_proj.weight"),
-            8960,
-            1536,
-            8960 + 64,
-        ),
-    ];
-    let tokens = 9;
-    for (name, encoding, bytes, o, k, ldo) in cases {
-        let plane = buffer(&context, bytes);
-        let values = activations(tokens, k, (o * k) as u64);
-        let want = match encoding {
-            PlaneEncoding::Q4_0 => gemma4_oracle::q4_0_product(bytes, o, k, &values, tokens),
-            PlaneEncoding::Q6K => gemma4_oracle::q6_k_product(bytes, o, k, &values, tokens),
-            PlaneEncoding::F16 => gemma4_oracle::f16_product(bytes, o, k, &values, tokens),
-        }
-        .expect("the oracle");
-        let batch = product(
-            &context,
-            &mut runner,
-            encoding,
-            &plane,
-            &values,
-            tokens,
-            o,
-            k,
-            ldo,
-        );
-        let differing = |got: &[f32], want: &[f32]| {
-            got.iter()
-                .zip(want)
-                .filter(|(got, want)| got.to_bits() != want.to_bits())
-                .count()
-        };
-        let batch_differing = differing(&batch, &want);
-        let mut alone_differing = 0;
-        let mut alone_against_batch = 0;
-        for token in 0..tokens {
-            let alone = product(
-                &context,
-                &mut runner,
-                encoding,
-                &plane,
-                &values[token * k..(token + 1) * k],
-                1,
-                o,
-                k,
-                ldo,
-            );
-            alone_differing += differing(&alone, &want[token * o..(token + 1) * o]);
-            alone_against_batch += differing(&alone, &batch[token * o..(token + 1) * o]);
-        }
-        println!(
-            "gemma4_product {name} o={o} k={k} tokens={tokens} batch_differing={batch_differing} \
-             alone_differing={alone_differing} alone_against_batch={alone_against_batch}"
-        );
-        assert!(
-            want.iter().all(|value| value.is_finite()),
-            "{name}: the oracle's rows are finite"
-        );
-        assert_eq!(
-            (batch_differing, alone_differing, alone_against_batch),
-            (0, 0, 0),
-            "{name}"
-        );
-        // a NaN and an infinity: the integer products answer NaN rows, the exact one carries them as IEEE does, and
-        // the other tokens keep their bits
-        let values = poisoned(values, k);
-        let want = match encoding {
-            PlaneEncoding::Q4_0 => gemma4_oracle::q4_0_product(bytes, o, k, &values, tokens),
-            PlaneEncoding::Q6K => gemma4_oracle::q6_k_product(bytes, o, k, &values, tokens),
-            PlaneEncoding::F16 => gemma4_oracle::f16_product(bytes, o, k, &values, tokens),
-        }
-        .expect("the oracle");
-        let batch = product(
-            &context,
-            &mut runner,
-            encoding,
-            &plane,
-            &values,
-            tokens,
-            o,
-            k,
-            ldo,
-        );
-        let poisoned_differing = batch
-            .iter()
-            .zip(&want)
-            .filter(|(got, want)| !same(**got, **want))
-            .count();
-        println!("gemma4_product {name} poisoned_differing={poisoned_differing}");
-        assert_eq!(poisoned_differing, 0, "{name}: a NaN and an infinity");
-        assert!(
-            want[o..2 * o].iter().all(|v| v.is_nan()),
-            "{name}: the NaN token"
-        );
-        assert!(
-            want[3 * o..4 * o].iter().all(|v| !v.is_finite()),
-            "{name}: the infinite token"
-        );
-        if encoding != PlaneEncoding::F16 {
-            assert!(want[3 * o..4 * o].iter().all(|v| v.is_nan()), "{name}");
-        }
-        assert!(
-            want[..o]
-                .iter()
-                .chain(&want[4 * o..])
-                .chain(&want[2 * o..3 * o])
-                .all(|v| v.is_finite()),
-            "{name}: the other tokens"
-        );
-    }
+    out.read_f32(0, tokens * o).expect("read")
 }
 
 /// The largest difference of `got` from `want` over the largest magnitude of `want`.
@@ -905,14 +620,16 @@ fn the_gather_answers_the_cpu_bits_alone_and_in_a_batch() {
     }
 }
 
-/// **The per-layer inputs composed of the programs answer the oracle's within 2^-18 of a row's largest value**, alone
-/// equal to batch: the `F16` projection, its `hidden^−½` by the scaled sum, the norm of each layer's 256 values, the
-/// token table gathered times `√256`, and `(normed + table) · 2^−½` by the scaled sum. Only the norm departs from the
-/// CPU's bits (its reduction order is the card's).
+/// **The per-layer inputs composed of the programs answer the oracle's within 2^-10 of a row's largest value**, alone
+/// equal to batch: the `F16` projection (the dense engine's, over the hidden rows rounded to half precision), its
+/// `hidden^−½` by the scaled sum, the norm of each layer's 256 values, the token table gathered times `√256`, and
+/// `(normed + table) · 2^−½` by the scaled sum. The projection's half-precision activations move each of its sums by
+/// at most 2^-11 of the sum of its terms' magnitudes; the norm carries that through (4.4e-4 measured on 2026-12-03,
+/// where the exact product answered within 2^-18), so the bound is twice the rounding.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
-    const TOLERANCE: f64 = 1.0 / (1 << 18) as f64;
+    const TOLERANCE: f64 = 1.0 / (1 << 10) as f64;
     use tenta_schedule::rotary::PerLayerScales;
     let file = File::open();
     let context = card();
@@ -951,13 +668,12 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
         let projected = product(
             &context,
             runner,
-            PlaneEncoding::F16,
+            Kind::F16,
             &projection,
             rows,
             count,
             width,
             HIDDEN,
-            width,
         );
         let projected = buffer(&context, &floats(&projected));
         let scaled = buffer(&context, &floats(&vec![f32::NAN; count * width]));
@@ -1745,10 +1461,12 @@ fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_
 /// bits**: a seat whose last token is position 340 of a block that runs to 351, the positions 341 to 351 of its layer's
 /// keys and values NaN and infinities (an earlier request's leftovers), on E2B's first sliding and first full layer; the
 /// seat's 41 rows (300 to 340, the last tile of nine rows) and a decode row of another seat answer the bits of the same
-/// pool with those positions clean, every value finite.
+/// pool with those positions clean, every value finite. And a seat whose length is a whole number of tiles (its last
+/// token position 351, its 52 rows 300 to 351), the next block's positions 352 to 367 leftovers: the walk ends at the
+/// seat's own last tile, which no mask touches, and reads nothing past it.
 ///
 /// **Mutation caught.** The value tile past the seat's length left unmasked answers NaN in every row of the run's last
-/// tile (zero weight times a NaN value).
+/// tile (zero weight times a NaN value); a walk that reads one tile past a whole-tile seat answers NaN in its rows.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
@@ -1759,60 +1477,63 @@ fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
     let (rows, readings) = e2b_readings();
     let clean = Pool::new(&rows);
     let clean_cards = PoolCards::new(&context, &clean);
-    let sites: Vec<(usize, usize)> = [run_of(1, 300, 340), vec![(2, 77)]].concat();
-    let mut stale = Pool::new(&rows);
-    for reading in readings {
-        for position in 341..352 {
-            for element in 0..reading.head {
-                let at = stale.index(
-                    reading.place.row,
-                    1,
-                    position,
-                    reading.place.offset + element,
-                );
-                let leftover = if element % 3 == 0 {
-                    NEGATIVE_INFINITY
-                } else {
-                    HALF_NAN
-                };
-                stale.keys[at] = leftover;
-                stale.values[at] = leftover;
+    for (last, leftovers) in [(340, 341..352), (351, 352..368)] {
+        let sites: Vec<(usize, usize)> = [run_of(1, 300, last), vec![(2, 77)]].concat();
+        let mut stale = Pool::new(&rows);
+        for reading in readings {
+            for position in leftovers.clone() {
+                for element in 0..reading.head {
+                    let at = stale.index(
+                        reading.place.row,
+                        1,
+                        position,
+                        reading.place.offset + element,
+                    );
+                    let leftover = if element % 3 == 0 {
+                        NEGATIVE_INFINITY
+                    } else {
+                        HALF_NAN
+                    };
+                    stale.keys[at] = leftover;
+                    stale.values[at] = leftover;
+                }
             }
         }
-    }
-    let stale_cards = PoolCards::new(&context, &stale);
-    for reading in readings {
-        let queries = attention_queries(sites.len(), reading.heads * reading.head, 93);
-        let want = attention_on_card(
-            &context,
-            &mut runner,
-            (&clean, &clean_cards),
-            &queries,
-            &sites,
-            reading,
-        );
-        let got = attention_on_card(
-            &context,
-            &mut runner,
-            (&stale, &stale_cards),
-            &queries,
-            &sites,
-            reading,
-        );
-        let differing = got
-            .iter()
-            .zip(&want)
-            .filter(|(got, want)| got.to_bits() != want.to_bits())
-            .count();
-        let finite = got.iter().all(|value| value.is_finite());
-        println!(
-            "gemma4_attention_recycled head={} window={:?} rows={} differing={differing} finite={finite}",
-            reading.head,
-            reading.window,
-            sites.len()
-        );
-        assert!(finite, "head {}", reading.head);
-        assert_eq!(differing, 0, "head {}", reading.head);
+        let stale_cards = PoolCards::new(&context, &stale);
+        for reading in readings {
+            let queries = attention_queries(sites.len(), reading.heads * reading.head, 93);
+            let want = attention_on_card(
+                &context,
+                &mut runner,
+                (&clean, &clean_cards),
+                &queries,
+                &sites,
+                reading,
+            );
+            let got = attention_on_card(
+                &context,
+                &mut runner,
+                (&stale, &stale_cards),
+                &queries,
+                &sites,
+                reading,
+            );
+            let differing = got
+                .iter()
+                .zip(&want)
+                .filter(|(got, want)| got.to_bits() != want.to_bits())
+                .count();
+            let finite = got.iter().all(|value| value.is_finite());
+            println!(
+                "gemma4_attention_recycled head={} window={:?} seat_length={} rows={} differing={differing} finite={finite}",
+                reading.head,
+                reading.window,
+                last + 1,
+                sites.len()
+            );
+            assert!(finite, "head {} length {}", reading.head, last + 1);
+            assert_eq!(differing, 0, "head {} length {}", reading.head, last + 1);
+        }
     }
 }
 

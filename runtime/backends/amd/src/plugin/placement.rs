@@ -2471,8 +2471,9 @@ mod tests {
             assert_eq!(ask_at(ids, None), card, "{ids} ids");
             assert_eq!(ask_at(ids, Some((2, None))), rank, "{ids} ids");
         }
-        assert_eq!((card.bytes, card.allocations), (1_882_169_344, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_894_834_176, 54));
+        // (256 KiB more each since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
+        assert_eq!((card.bytes, card.allocations), (1_882_431_488, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_895_096_320, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -3338,8 +3339,8 @@ mod tests {
         // 2026-11-14): one allocation fewer and a tail page a slot.
         // The zero seed a record's clearing reads is cut with the working set since 2026-11-16 (it
         // was cut at the first sequence's clearing and priced nowhere): 64 KiB and one allocation.
-        // The code buffer is a hundred and thirty-seven modules since the FP8 share programs.
-        assert_eq!(qwen.bytes, 990_851_072);
+        // The code buffer is a hundred and forty-one modules since Gemma 4's `Q4_0` and `F16` products.
+        assert_eq!(qwen.bytes, 991_113_216);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -3352,7 +3353,8 @@ mod tests {
             R9700_VRAM_TOTAL,
         )
         .expect("the mixed engine is sized at one seat");
-        assert_eq!(one.bytes, 677_056_512);
+        // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
+        assert_eq!(one.bytes, 677_318_656);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -3396,8 +3398,9 @@ mod tests {
         // for its hundred-and-twenty-sixth (the NVFP4 prompt product with the shared unpack, TF-P02-139), and
         // 128 KiB more for its hundred-and-twenty-seventh and eighth (its own FP8 prompt and decode
         // attentions, ADR-0050 amendment of 2026-11-27), and 576 KiB more for the nine after them
-        // (the sixteen FP8 programs of a tensor group's shares).
-        assert_eq!(bielik.bytes, 153_399_296);
+        // (the sixteen FP8 programs of a tensor group's shares), and 256 KiB more for the four after them
+        // (Gemma 4's `Q4_0` and `F16` products).
+        assert_eq!(bielik.bytes, 153_661_440);
         assert_eq!(bielik.allocations, 24);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -3527,7 +3530,8 @@ mod tests {
         // group's shares)
         // , and 64 KiB more for the zero seed a record's clearing reads, cut with the working set
         // since 2026-11-16 (it was cut at the first sequence and priced nowhere)
-        assert_eq!(one_chunk, 84_180_992);
+        // , and 256 KiB more for Gemma 4's `Q4_0` and `F16` products (2026-12-03)
+        assert_eq!(one_chunk, 84_443_136);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -3582,7 +3586,7 @@ mod tests {
         }
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk.
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 588_972_032);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 589_234_176);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),
