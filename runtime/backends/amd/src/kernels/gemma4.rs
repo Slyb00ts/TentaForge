@@ -499,10 +499,10 @@ pub(crate) fn gemma4_working_set(
     scratch.push(allocated(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
+    scratch.push(allocated(records_bytes(block.layers.len())));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
-        + allocated(records_bytes(block.layers.len()))
         + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
         + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
     super::whisper::runner_working_set(&runner, &scratch, host)
@@ -557,8 +557,9 @@ pub(crate) struct Gemma4Engine {
     skip_from: Option<usize>,
     rows: KvRows,
     scratch: Scratch,
-    /// **The tiled attention's seat records** (host memory the program reads): a slot of a wave's rows' records for
-    /// each layer and each half of the row table, written while the wave is queued.
+    /// **The tiled attention's seat records** (the card's memory, which the host writes across the bus while the wave
+    /// is queued): a slot of a wave's rows' records for each layer and each half of the row table, one set a chained
+    /// lane. In uncached host memory, every attention workgroup read its record across the bus before it could start.
     records: MemoryBuffer,
     /// The current wave's segments of each half (the wave's rows, the rows read past the skip): consecutive rows of
     /// one seat at consecutive positions.
@@ -921,7 +922,7 @@ impl Gemma4Engine {
         let mut records = MemoryBuffer::allocate(
             context,
             records_bytes(layers.len()).next_multiple_of(4096),
-            MemoryKind::HostData,
+            MemoryKind::DeviceData,
         )?;
         records.zero()?;
         let selection = SelectionBuffer::new({
