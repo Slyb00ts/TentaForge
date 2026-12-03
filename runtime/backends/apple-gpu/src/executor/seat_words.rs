@@ -16,6 +16,20 @@
 //! serving core prefills. A miss is an answer, not a refusal — a refusal broke a run with prefix
 //! sharing on once, because the caller took the error rather than prefilling.
 
+/// **One chunk of a batched prefill** (groups 31 and 33) as the plugin admitted it.
+pub(crate) struct PlannedChunk {
+    pub(crate) slot: u32,
+    /// The chunk answers a row (`PREFILL_CHUNK_DECIDES`).
+    pub(crate) decides: bool,
+    /// The chunk is a decode step of its seat (ABI 65, `PREFILL_CHUNK_DECODE_ROW`): its passes are a decode road's; every
+    /// other chunk's are a prompt chunk's (the engines' `prompt_rows`).
+    pub(crate) decode_row: bool,
+    pub(crate) first: u64,
+    pub(crate) tokens: Vec<u32>,
+    /// One past the prompt's last token (ABI 48).
+    pub(crate) prompt_end: u64,
+}
+
 /// One entry's answer: its whole logits row, or (group 33) the greedy pick of that row.
 pub(crate) enum SeatAnswer<'a> {
     Row(&'a mut [f32]),
@@ -1211,17 +1225,21 @@ impl AppleBackend {
 
     // ---- batched prefill (ABI 30 group 31) -----------------------------------------------------
 
-    /// **One prompt chunk on each of several seats** (ABI 30 group 31, ADR-0058): every chunk is,
-    /// bit for bit, the `execute` step of the same tokens at the same first position, run one after
-    /// another through the engine's own prompt passes; each deciding chunk's last row goes into the
-    /// next destination. Everything a chunk can be refused for is decided before the first seat
+    /// **One prompt chunk on each of several seats** (ABI 30 group 31, ADR-0058): the chunks run one
+    /// after another through the engine's own prompt passes; each deciding chunk's last row goes into
+    /// the next destination. A chunk not marked a decode row is a prompt chunk: under the W8A8 plan its
+    /// passes take the int8 product at any row count (the coordinator's decision of 2026-12-03), where
+    /// an `execute` step, a decode step on an executor that offers this group, keeps the decode tile
+    /// below the prompt product's floor; under every other plan a chunk is, bit for bit, the `execute`
+    /// step of the same tokens at the same first position (the decode tile sums in the prompt
+    /// product's order). Everything a chunk can be refused for is decided before the first seat
     /// moves, so a refusal has no effect and answers its own code; a device fault after a chunk
     /// began answers [`PrefillRowsFailure::Partial`], which the host reads as "abandon every seat".
-    pub fn prefill_rows(
+    pub(crate) fn prefill_rows(
         &mut self,
         executable: ExecutableHandle,
         seat: &SeatContextRepr,
-        chunks: &[(u32, bool, u64, Vec<u32>, u64)],
+        chunks: &[PlannedChunk],
         rows: &mut [&mut [f32]],
     ) -> Result<u64, PrefillRowsFailure> {
         self.prefill_answers(executable, seat, chunks, &mut row_answers(rows))
@@ -1229,11 +1247,11 @@ impl AppleBackend {
 
     /// **`prefill_rows` with a flag a chunk** (group 33): a flagged deciding chunk answers the pick
     /// of its row.
-    pub fn prefill_greedy(
+    pub(crate) fn prefill_greedy(
         &mut self,
         executable: ExecutableHandle,
         seat: &SeatContextRepr,
-        chunks: &[(u32, bool, u64, Vec<u32>, u64)],
+        chunks: &[PlannedChunk],
         flags: &[u8],
         rows: &mut [&mut [f32]],
         picks: &mut [tenta_device::plugin::repr::GreedyPickRepr],
@@ -1241,14 +1259,14 @@ impl AppleBackend {
         let deciding: Vec<u8> = chunks
             .iter()
             .zip(flags)
-            .filter(|(chunk, _)| chunk.1)
+            .filter(|(chunk, _)| chunk.decides)
             .map(|(_, flag)| *flag)
             .collect();
         if flags.len() != chunks.len()
             || chunks
                 .iter()
                 .zip(flags)
-                .any(|(chunk, flag)| !chunk.1 && *flag != 0)
+                .any(|(chunk, flag)| !chunk.decides && *flag != 0)
         {
             return Err(PrefillRowsFailure::Refused(
                 AppleRefusal::MalformedStepPayload(
@@ -1265,7 +1283,7 @@ impl AppleBackend {
         &mut self,
         executable: ExecutableHandle,
         seat: &SeatContextRepr,
-        chunks: &[(u32, bool, u64, Vec<u32>, u64)],
+        chunks: &[PlannedChunk],
         rows: &mut [SeatAnswer<'_>],
     ) -> Result<u64, PrefillRowsFailure> {
         let refused = PrefillRowsFailure::Refused;
@@ -1300,7 +1318,7 @@ impl AppleBackend {
                 "the model resident on this device has no Metal engine",
             ))
             .map_err(refused)?;
-        let deciding = chunks.iter().filter(|chunk| chunk.1).count();
+        let deciding = chunks.iter().filter(|chunk| chunk.decides).count();
         if chunks.is_empty()
             || rows.len() != deciding
             || rows.iter().any(|row| !row.fits(vocabulary))
@@ -1313,7 +1331,13 @@ impl AppleBackend {
         self.settle_spill_jobs(model).map_err(refused)?;
         let engine = self.engine_of(model).map_err(refused)?;
         let mut named: Vec<usize> = Vec::with_capacity(chunks.len());
-        for (chunk_slot, _, first, tokens, _) in chunks {
+        for PlannedChunk {
+            slot: chunk_slot,
+            first,
+            tokens,
+            ..
+        } in chunks
+        {
             let index = slot(*chunk_slot).map_err(refused)?;
             if named.contains(&index) {
                 return Err(refused(AppleRefusal::MalformedStepPayload(
@@ -1353,7 +1377,13 @@ impl AppleBackend {
         }
         // The image plan of every chunk, decided before the first seat moves.
         let mut images = Vec::with_capacity(chunks.len());
-        for (chunk_slot, _, first, tokens, _) in chunks {
+        for PlannedChunk {
+            slot: chunk_slot,
+            first,
+            tokens,
+            ..
+        } in chunks
+        {
             let index = slot(*chunk_slot).map_err(refused)?;
             let first = usize::try_from(*first).map_err(|_| refused(AppleRefusal::OutOfRange))?;
             images.push(
@@ -1383,7 +1413,17 @@ impl AppleBackend {
         // **a first chunk refused for room moved nothing** (an engine's ordinary `BUSY`: a claim the block table could
         // not give, a budget short): the word is that `BUSY`, the host's pool wait, not a partial batch
         let mut moved = false;
-        for ((chunk_slot, decides, first, tokens, prompt_end), image) in chunks.iter().zip(&images)
+        for (
+            PlannedChunk {
+                slot: chunk_slot,
+                decides,
+                decode_row,
+                first,
+                tokens,
+                prompt_end,
+            },
+            image,
+        ) in chunks.iter().zip(&images)
         {
             let first = usize::try_from(*first)
                 .map_err(|_| PrefillRowsFailure::Refused(AppleRefusal::OutOfRange))?;
@@ -1409,6 +1449,10 @@ impl AppleBackend {
             engine
                 .engine
                 .note_prompt_end(index, usize::try_from(*prompt_end).ok());
+            // **a chunk not marked a decode row is a prompt chunk** (the coordinator's decision of 2026-12-03): its passes
+            // take the prompt product at any row count where a plan makes the two differ (W8A8); the mark is set for this
+            // chunk's passes alone and cleared whatever they answer
+            engine.engine.set_prompt_rows(!*decode_row);
             let answers = match image {
                 Some((plan, image_rows)) => engine.engine.step_from_images(
                     &device_record.device,
@@ -1432,8 +1476,9 @@ impl AppleBackend {
                     pass,
                     pick,
                 ),
-            }
-            .map_err(|refusal| {
+            };
+            engine.engine.set_prompt_rows(false);
+            let answers = answers.map_err(|refusal| {
                 if !moved
                     && refusal.refusal_class() == tenta_device::plugin::refusal::RefusalClass::Busy
                 {

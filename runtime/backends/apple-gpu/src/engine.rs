@@ -207,6 +207,11 @@ pub(crate) struct DenseEngine {
     stream: Option<EngineStream>,
     /// Whether the pass being encoded is a verify pass: products take the multi-row kernels.
     rows_mode: bool,
+    /// **Whether the passes being encoded are a prompt chunk's** (a group 31/33 chunk not marked a decode row, ABI 65;
+    /// the coordinator's decision of 2026-12-03): under the W8A8 plan such a pass takes the int8 product at any row count,
+    /// so a prompt's tail under the prompt product's floor is a prompt token's bits, never the decode tile's. Every other
+    /// call (a step word, a batch of seats, a verify) is a decode road and leaves it off.
+    prompt_rows: bool,
     /// **Whether the decode products run on the matrix units** (TF-P02-096): one kernel for the
     /// single step, a verify pass and a batch of seats, every row the same whatever the others
     /// are. Set while the workspace has several seats; one seat keeps the exact fp32 vector
@@ -438,6 +443,7 @@ impl DenseEngine {
             head_width,
             stream,
             rows_mode: false,
+            prompt_rows: false,
             matrix_decode,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
@@ -801,7 +807,9 @@ impl DenseEngine {
         let Some(i8) = self.i8.as_ref() else {
             return Ok(false);
         };
-        if self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS {
+        // a prompt chunk's pass takes it at any row count (the per-token scales and the exact int32 sums make a row's
+        // bits its own); a decode road's short pass keeps the decode tile
+        if self.rows_mode || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows) {
             return Ok(false);
         }
         let Some(copy) = i8.planes.get(&plane.offset) else {
@@ -1174,6 +1182,11 @@ impl DenseEngine {
             answers = Some(self.step(device, arena, seat, pass, deciding)?);
         }
         answers.ok_or_else(|| AppleRefusal::NotComputed("an empty prompt".to_owned()))
+    }
+
+    /// Marks the passes that follow as a prompt chunk's or not ([`Self::prompt_rows`]).
+    pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
+        self.prompt_rows = prompt;
     }
 
     /// **Runs `tokens` from position `first` and answers the last one's logits**: the step a host

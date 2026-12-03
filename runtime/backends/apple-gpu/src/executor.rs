@@ -53,6 +53,7 @@ mod park_words;
 mod resident_table;
 mod seat_image_words;
 mod seat_words;
+pub(crate) use seat_words::PlannedChunk;
 mod share_words;
 mod snapshot_words;
 pub(crate) mod speech_words;

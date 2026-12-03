@@ -14177,6 +14177,133 @@ fn run_chunk_width_does_not_change_the_bits(path: &Path) {
     }
 }
 
+/// **A prompt's short tail is a prompt token's bits** (the decode-versus-prompt rule: a token is a prompt token or a
+/// decode token, never both; the coordinator's decision of 2026-12-03). A prompt of 257 tokens sent as one group 31
+/// chunk (one pass of the test workspace's 512 rows) against 256 + 1, and 287 against 256 + 31, then eight greedy decode
+/// steps: the deciding row, the steps' rows and their tokens are equal bit for bit, on the dense engine (Bielik 7B) and
+/// the hybrid engine (Qwen3.5 0.8B), under the default plan (the decode tile a short pass takes sums in the prompt
+/// product's order) and under the W8A8 plan (`--prompt-precision w8a8`), where a chunk not marked a decode row takes the
+/// int8 product at any row count. In the split arm the first decode step is a one-token chunk marked a decode row
+/// (ABI 65), in the other a step word: a marked chunk stays a decode step under W8A8 too.
+///
+/// **Mutation.** Leave the int8 product's floor of 32 rows for a prompt chunk (`!self.prompt_rows` dropped in
+/// `encode_i8_product`): the W8A8 arms fail. Read every chunk as a prompt chunk (`set_prompt_rows(true)` whatever the
+/// mark): the marked decode step takes the int8 product and the W8A8 arms fail.
+/// `cargo test --release --features apple-gpu short_tail -- --ignored`
+#[test]
+#[ignore = "reads model files; run by hand"]
+fn a_prompts_short_tail_is_a_prompt_tokens_bits() {
+    use tenta_device::plugin::repr::precision_role as role;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let w8a8 = [PrecisionRoleRepr::request(
+        role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::REQUIRED,
+        tenta_core_types::encoding_code::PLAN_INT8,
+        [0; 4],
+    )];
+    // the greedy pick of a row the engine wrote, on the host: both arms read their first decode token the same way
+    let pick = |row: &[u8]| -> u32 {
+        let values: Vec<f32> = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        let mut best = 0;
+        for (index, value) in values.iter().enumerate() {
+            if *value > values[best] {
+                best = index;
+            }
+        }
+        best as u32
+    };
+    let mut failed = Vec::new();
+    for path in [bielik_7b(), qwen35("Qwen3.5-0.8B-Q4_K_M.gguf")] {
+        for (plan, named) in [(&[][..], "default"), (&w8a8[..], "w8a8")] {
+            for (len, widths) in [(257_usize, [256_usize, 1]), (287, [256, 31])] {
+                let prompt: Vec<u32> = (0..len).map(|index| 1 + (index as u32 * 7) % 997).collect();
+                let mut answered = Vec::new();
+                for (split, pieces) in [(false, &[len][..]), (true, &widths[..])] {
+                    executor::reset();
+                    let mut stepping = Stepping::open_seated_planned(
+                        &path,
+                        Seating::Bound {
+                            seats: 1,
+                            pool_positions: 1024,
+                        },
+                        plan,
+                    );
+                    let mut at = 0_usize;
+                    let mut rows = Vec::new();
+                    for (index, width) in pieces.iter().enumerate() {
+                        let deciding = index + 1 == pieces.len();
+                        let answered = stepping
+                            .prefill_rows_ending(
+                                &[(0, deciding, at as u64, prompt[at..at + width].to_vec())],
+                                &[Some(len as u64)],
+                            )
+                            .expect("a prompt chunk");
+                        at += width;
+                        if deciding {
+                            rows = answered;
+                        }
+                    }
+                    let mut tokens = vec![pick(&rows[0])];
+                    for step in 0..8 {
+                        let token = tokens[step];
+                        let last = if split && step == 0 {
+                            stepping
+                                .prefill_rows_marked(
+                                    &[(0, true, len as u64, vec![token])],
+                                    &[],
+                                    &[true],
+                                )
+                                .expect("a marked decode step")
+                                .remove(0)
+                        } else {
+                            let (event, _, last) = stepping
+                                .seat_row(0, (len + step) as u64, &[token], 7000 + step as u64)
+                                .expect("a decode step");
+                            stepping
+                                .adapter
+                                .wait_event(event, u64::MAX)
+                                .expect("waited");
+                            last
+                        };
+                        tokens.push(pick(&last));
+                        rows.push(last);
+                    }
+                    answered.push((rows, tokens));
+                    drop(stepping);
+                }
+                let differs = answered[0]
+                    .0
+                    .iter()
+                    .zip(&answered[1].0)
+                    .position(|(one, two)| one != two);
+                eprintln!(
+                    "short tail {} plan={named} len={len} pieces={widths:?} first_differing_row={differs:?} \
+                     tokens_equal={}",
+                    path.file_name()
+                        .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+                    answered[0].1 == answered[1].1
+                );
+                if differs.is_some() || answered[0].1 != answered[1].1 {
+                    failed.push(format!(
+                        "{} plan={named}: {len} tokens in one chunk are not the bits of {widths:?}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    executor::reset();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// The pieces a prompt of `len` tokens is prefilled in: on the host's 256-position chunk grid, or (`standing`) cut
 /// once more at the last multiple of 16 under its end, the tail its own pass.
 fn prompt_pieces(len: usize, standing: bool, pass: usize) -> Vec<(usize, usize)> {
@@ -14957,13 +15084,14 @@ fn the_snapshot_store_states_a_standing_cut_only_where_its_tests_ran() {
     executor::reset();
 }
 
-/// **Under the W8A8 prompt mode the same cut moves the rows, by design** (`--prompt-precision w8a8`, opt-in): a
-/// pass of 32 rows or more is the int8 prompt product and a narrower one is exact, so that mode's answers are a
-/// function of the 256 chunk grid and it never promises a finer cut. It is also this file's proof that the
-/// comparison above can fail: the same prompts, the same pieces, the rows differ.
+/// **Under the W8A8 prompt mode the same cut answers the uncut prompt's rows too** (`--prompt-precision w8a8`, opt-in;
+/// the coordinator's decision of 2026-12-03): a prompt chunk's pass takes the int8 product at any row count, so the
+/// standing cut's tail of 8 is int8 as the grid's last pass of 88 rows is. Until then a pass under 32 rows was exact
+/// and this test held the rows apart (`evidence/TF-P02-104/apple-hybrid-standing-cut-20261120.md`); its mutation is
+/// `a_prompts_short_tail_is_a_prompt_tokens_bits`'s first.
 #[test]
 #[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored"]
-fn qwen35_under_w8a8_a_prompt_cut_at_its_last_16_point_moves_the_rows() {
+fn qwen35_under_w8a8_a_prompt_cut_at_its_last_16_point_answers_the_uncut_prompts_rows() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
@@ -14992,9 +15120,9 @@ fn qwen35_under_w8a8_a_prompt_cut_at_its_last_16_point_moves_the_rows() {
         rows.push(rows_of_cut_prompts(&mut stepping, &[(0, &prompt, standing)], 6, 256).remove(0));
     }
     executor::reset();
-    assert_ne!(
-        rows[0], rows[1],
-        "under the W8A8 prompt mode a tail of 8 is exact where the grid's last pass of 88 rows is int8"
+    assert!(
+        rows[0] == rows[1],
+        "under the W8A8 prompt mode a tail of 8 is the int8 product as the grid's last pass of 88 rows is"
     );
 }
 

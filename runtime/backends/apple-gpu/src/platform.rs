@@ -2670,6 +2670,17 @@ mod imp {
             self.vocabulary()
         }
 
+        /// **Marks the passes that follow as a prompt chunk's** (a group 31/33 chunk not marked a decode row) or not: the
+        /// dense and the hybrid engine's W8A8 product reads it (`prompt_rows`); no other engine has a prompt product
+        /// that a short pass would leave.
+        pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
+            match self {
+                Self::Dense(engine) => engine.set_prompt_rows(prompt),
+                Self::Hybrid(engine) => engine.set_prompt_rows(prompt),
+                _ => {}
+            }
+        }
+
         /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a
         /// hybrid engine's drafter passes over the passes its window will not hold by then.
         pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
@@ -3995,6 +4006,10 @@ mod imp {
         }
 
         pub(crate) fn note_prompt_end(&mut self, _seat: usize, _prompt_end: Option<usize>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_prompt_rows(&mut self, _prompt: bool) {
             match *self {}
         }
 

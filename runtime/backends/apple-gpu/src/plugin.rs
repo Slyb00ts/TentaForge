@@ -14,7 +14,7 @@
 //! `device_metrics` and `utilization` are null: chapter 34 lets a present telemetry group leave
 //! them empty, and this backend publishes neither rather than a fabricated number.
 
-use crate::executor::{self, CoreCompletionCallback};
+use crate::executor::{self, CoreCompletionCallback, PlannedChunk};
 use crate::ffi;
 use crate::refusal::AppleRefusal;
 use tenta_device::plugin::api::{
@@ -1907,13 +1907,14 @@ extern "C" fn prefill_rows(
             let Ok(tokens) = core_ffi::read_slice(function, chunk.tokens) else {
                 return Status::INVALID;
             };
-            planned.push((
-                chunk.slot,
-                chunk.deciding(),
-                chunk.first_position,
+            planned.push(PlannedChunk {
+                slot: chunk.slot,
+                decides: chunk.deciding(),
+                decode_row: chunk.decode_row(),
+                first: chunk.first_position,
                 tokens,
-                chunk.prompt_end,
-            ));
+                prompt_end: chunk.prompt_end,
+            });
         }
         if !ffi::can_write(out) {
             return Status::INVALID;
@@ -2098,13 +2099,14 @@ extern "C" fn prefill_greedy(
             let Ok(tokens) = core_ffi::read_slice(function, chunk.tokens) else {
                 return Status::INVALID;
             };
-            planned.push((
-                chunk.slot,
-                chunk.deciding(),
-                chunk.first_position,
+            planned.push(PlannedChunk {
+                slot: chunk.slot,
+                decides: chunk.deciding(),
+                decode_row: chunk.decode_row(),
+                first: chunk.first_position,
                 tokens,
-                chunk.prompt_end,
-            ));
+                prompt_end: chunk.prompt_end,
+            });
         }
         if !ffi::can_write(out) {
             return Status::INVALID;
@@ -2112,16 +2114,16 @@ extern "C" fn prefill_greedy(
         let inputs: Vec<tenta_device::plugin::repr::PrefillChunkInput<'_>> = planned
             .iter()
             .zip(&chunks)
-            .map(|((slot, decides, first, tokens, _), chunk)| {
-                tenta_device::plugin::repr::PrefillChunkInput {
-                    slot: *slot,
-                    decides: *decides,
-                    decode_row: false,
-                    first_position: *first,
-                    tokens,
+            .map(
+                |(planned, chunk)| tenta_device::plugin::repr::PrefillChunkInput {
+                    slot: planned.slot,
+                    decides: planned.decides,
+                    decode_row: planned.decode_row,
+                    first_position: planned.first,
+                    tokens: &planned.tokens,
                     prompt_end: chunk.prompt_end,
-                }
-            })
+                },
+            )
             .collect();
         let answered = with_rows_or_none(&destinations, |words| {
             with_out_picks(answers, |records| {

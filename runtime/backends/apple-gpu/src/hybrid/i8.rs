@@ -258,7 +258,9 @@ impl HybridEngine {
         let Some(i8) = self.i8.as_ref() else {
             return Ok(false);
         };
-        if self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS {
+        // a prompt chunk's pass takes it at any row count (the per-token scales and the exact int32 sums make a row's
+        // bits its own); a decode road's short pass keeps the decode tile
+        if self.rows_mode || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows) {
             return Ok(false);
         }
         let Some(copy) = i8.planes.get(&plane.offset) else {

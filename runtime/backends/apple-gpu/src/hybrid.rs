@@ -475,6 +475,11 @@ pub(crate) struct HybridEngine {
     /// Whether the pass being encoded is a verify pass: products take the multi-row kernels (not
     /// the prefill ones) so that every row is the row a single step answers.
     rows_mode: bool,
+    /// **Whether the passes being encoded are a prompt chunk's** (a group 31/33 chunk not marked a decode row, ABI 65;
+    /// the coordinator's decision of 2026-12-03): under the W8A8 plan such a pass takes the int8 product at any row count,
+    /// so a prompt's tail under the prompt product's floor is a prompt token's bits, never the decode tile's. Every other
+    /// call (a step word, a batch of seats, a verify) is a decode road and leaves it off.
+    prompt_rows: bool,
     /// Whether the half copy of the current group's shared input has been made: the products of
     /// a group share one conversion, but only if an earlier product of the group made it.
     half_ready: std::cell::Cell<bool>,
@@ -1236,6 +1241,7 @@ impl HybridEngine {
             stream_window: None,
             keep_spare_states: 0,
             rows_mode: false,
+            prompt_rows: false,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
             qdq_pending: std::cell::Cell::new(false),
@@ -2269,6 +2275,13 @@ impl HybridEngine {
         convert: bool,
     ) -> AppleResult<()> {
         if self.encode_i8_product(batch, plane, rows, tokens, input, output, convert)? {
+            // a group the int8 product starts drops the half copy a fused norm or activation gave (it was made for a
+            // decode tile, and a prompt chunk's short pass takes the int8 product instead), as the dense engine does: a
+            // later product of another input makes its own conversion
+            if convert {
+                self.half_given.set(false);
+                self.half_ready.set(false);
+            }
             return Ok(());
         }
         // **W4A4** (ADR-0016 amendment of 2026-10-16): an MXFP4 plane's input is quantized to MXFP4
@@ -2450,6 +2463,11 @@ impl HybridEngine {
             return Ok(());
         }
         Err(KernelSet::product_refusal(format, columns).into())
+    }
+
+    /// Marks the passes that follow as a prompt chunk's or not ([`Self::prompt_rows`]).
+    pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
+        self.prompt_rows = prompt;
     }
 
     /// **Runs `tokens` from position `first` in passes of at most `chunk` tokens and answers the
