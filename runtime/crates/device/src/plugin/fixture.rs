@@ -9495,7 +9495,7 @@ fn fixture_prefill_rows(
     seat: &SeatContextRepr,
     executable: ExecutableHandle,
     chunks: &[crate::plugin::repr::PrefillChunkRepr],
-    admit_rows: impl FnOnce(usize) -> bool,
+    admit_rows: impl Fn(usize) -> bool,
 ) -> Result<PrefillRowsOutcome, Status> {
     let function = GroupFunction::PrefillRows;
     let mut tokens_of: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
@@ -9520,10 +9520,15 @@ fn fixture_prefill_rows(
     let Some((_, extent)) = state.bound_outputs.get(&executable_key).copied() else {
         return Err(Status::INVALID);
     };
-    let row_words = extent / (seats as usize).max(1) / 4;
-    if row_words == 0 || !admit_rows(row_words) {
+    // a row is the bound window's share a seat, or the whole window where the host cut it to one row, as the step word
+    // reads it: a lone prompt chunk crosses this word where it crossed the step word before
+    let share = extent / (seats as usize).max(1) / 4;
+    let Some(row_words) = [share, extent / 4]
+        .into_iter()
+        .find(|words| *words != 0 && admit_rows(*words))
+    else {
         return Err(Status::INVALID);
-    }
+    };
     for (chunk, tokens) in chunks.iter().zip(&tokens_of) {
         admitted_slot(seats, chunk.slot)?;
         refuse_pending(&state, seat.workspace, chunk.slot)?;

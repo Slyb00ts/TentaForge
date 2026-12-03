@@ -12171,6 +12171,12 @@ mod tests {
                 None,
             )
             .expect("the first model still builds an executor");
+        assert_eq!(
+            ModelStepExecutor::reserve_seat(&mut executor, RequestSlotId::new(0), 16)
+                .expect("an answer"),
+            None,
+            "the first model still promises a seat its prompt"
+        );
         let row =
             ModelStepExecutor::prefill(&mut executor, RequestSlotId::new(0), &[3, 5], 0, true)
                 .expect("the first model still prefills")
@@ -12214,6 +12220,12 @@ mod tests {
         );
         for seat in 0..2 {
             let slot = RequestSlotId::new(seat);
+            // A prompt chunk is admitted within the seat's promise, as a flow's open reserves it.
+            assert_eq!(
+                ModelStepExecutor::reserve_seat(&mut executor, slot, 16).expect("an answer"),
+                None,
+                "the seat is promised its prompt"
+            );
             let row = ModelStepExecutor::prefill(&mut executor, slot, &[3, 5], 0, true)
                 .expect("a prefill through the ABI")
                 .expect("the last chunk decides a row");
