@@ -37,6 +37,8 @@ use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::queue::{CompletionSignal, NativeQueue};
 use crate::submit::NativeContext;
 
+use super::program::Program;
+
 /// Dispatches the arena holds before a chain is flushed in parts.
 const KERNARG_SLOTS: usize = 4096;
 /// How long one submission may run before it is reported lost.
@@ -187,6 +189,9 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     staging: bool,
     /// Dispatches submitted since the runner opened, for the timing lines.
     dispatched: u64,
+    /// Diagnostic (`--diagnostics gpu-stamps`): the device's stamps of every chain and the host's split of each
+    /// flush.
+    stamps: Option<RunnerStamps>,
     /// **The checks' per-dispatch profile**: when set, every push is flushed alone and its wall
     /// time added to its program's and workgroups' entry. Test builds only.
     #[cfg(test)]
@@ -194,6 +199,55 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     /// The checks' split of a flush: seconds publishing the packets, seconds waiting for the card.
     #[cfg(test)]
     pub(crate) split: (f64, f64),
+}
+
+/// **A runner's diagnostic profile** (`--diagnostics gpu-stamps`): the stamp program's own code, the device's stamps,
+/// the names of the dispatches queued since the last flush, and the host's split of its flushes.
+struct RunnerStamps {
+    _code: MemoryBuffer,
+    descriptor: u64,
+    stamps: super::stamp::Stamps,
+    /// Each queued dispatch's name and workgroups, in the queue's order.
+    labels: Vec<(String, u32)>,
+    /// The name [`WhisperRunner::name_next`] gave the next dispatch.
+    named: Option<String>,
+    clock: FlushClock,
+    /// When the last flush ended: the host's build of the next chain is timed from it.
+    since: Option<std::time::Instant>,
+}
+
+/// Seconds the host spent between two flushes (building the next chain), publishing a chain and waiting for it.
+#[derive(Default)]
+struct FlushClock {
+    build: f64,
+    publish: f64,
+    wait: f64,
+    flushes: u64,
+    dispatches: u64,
+}
+
+impl RunnerStamps {
+    fn open(context: &NativeContext) -> io::Result<Self> {
+        let module = Program::Stamp
+            .build(Emitter::gfx1201())
+            .map_err(|error| io::Error::other(format!("the stamp program: {error:?}")))?;
+        let mut code = MemoryBuffer::allocate(
+            context,
+            (module.image.len() as u64).next_multiple_of(4096),
+            MemoryKind::DeviceCode,
+        )?;
+        code.zero()?;
+        code.write(0, &module.image)?;
+        Ok(Self {
+            descriptor: code.va() + module.descriptor_offset,
+            _code: code,
+            stamps: super::stamp::Stamps::open(context)?,
+            labels: Vec::new(),
+            named: None,
+            clock: FlushClock::default(),
+            since: None,
+        })
+    }
 }
 
 impl<K: RunnerProgram> WhisperRunner<K> {
@@ -234,6 +288,11 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             pending: Vec::new(),
             staging: false,
             dispatched: 0,
+            stamps: if super::stamp::requested() {
+                Some(RunnerStamps::open(context)?)
+            } else {
+                None
+            },
             #[cfg(test)]
             profile: None,
             #[cfg(test)]
@@ -316,6 +375,10 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let slot = self.pending.len();
         self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
         self.pending.push((kernel, workgroups, slot, barrier, load));
+        if let Some(stamps) = self.stamps.as_mut() {
+            let name = stamps.named.take().unwrap_or_else(|| format!("{kernel:?}"));
+            stamps.labels.push((name, workgroups));
+        }
         #[cfg(test)]
         if self.profile.is_some() {
             let began = std::time::Instant::now();
@@ -340,6 +403,37 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// nothing for the next word's flush to run.
     pub(crate) fn discard(&mut self) {
         self.pending.clear();
+        if let Some(stamps) = self.stamps.as_mut() {
+            stamps.labels.clear();
+            stamps.named = None;
+        }
+    }
+
+    /// **Names the next dispatch in the device stamps** (`--diagnostics gpu-stamps`): a product's encoding and shape
+    /// where the program alone does not say which matrix it ran. Nothing where the stamps were not asked.
+    pub(crate) fn name_next(&mut self, name: impl FnOnce() -> String) {
+        if let Some(stamps) = self.stamps.as_mut() {
+            stamps.named = Some(name());
+        }
+    }
+
+    /// **Prints the device stamps' totals and the host's split of the flushes since the last report, and starts both
+    /// again** (`--diagnostics gpu-stamps`): a profile of one phase. Nothing where the stamps were not asked.
+    pub(crate) fn report_stamps(&mut self, phase: &str) {
+        if let Some(stamps) = self.stamps.as_mut() {
+            eprintln!("tenta gpu_stamps phase={phase}");
+            stamps.stamps.report_and_clear();
+            let clock = std::mem::take(&mut stamps.clock);
+            eprintln!(
+                "tenta host_split phase={phase} flushes={} dispatches={} build_ms={:.2} publish_ms={:.2} wait_ms={:.2}",
+                clock.flushes,
+                clock.dispatches,
+                clock.build * 1e3,
+                clock.publish * 1e3,
+                clock.wait * 1e3
+            );
+            stamps.since = None;
+        }
     }
 
     /// Submits every queued dispatch as one chain and waits for it.
@@ -364,8 +458,17 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             return Ok(());
         }
         let pending = std::mem::take(&mut self.pending);
-        #[cfg(test)]
         let began = std::time::Instant::now();
+        // diagnostic: a stamp before every dispatch and one behind the last, which then signals the chain's end
+        let stamping = self
+            .stamps
+            .as_ref()
+            .is_some_and(|stamps| stamps.stamps.room() > pending.len() + 1);
+        let labels = self
+            .stamps
+            .as_mut()
+            .map(|stamps| std::mem::take(&mut stamps.labels))
+            .unwrap_or_default();
         self.signal.arm()?;
         let last = pending.len() - 1;
         let mut submitted = None;
@@ -379,17 +482,22 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                         .map_err(|error| io::Error::other(format!("a staged gate: {error:?}")))?;
                 self.queue.publish_barrier_deferred(gate)?;
             }
+            if stamping {
+                self.publish_stamp(0)?;
+                if let (Some(stamps), Some((name, groups))) =
+                    (self.stamps.as_mut(), labels.get(position))
+                {
+                    stamps.stamps.note(name.clone(), *groups);
+                }
+            }
+            let ends = position == last && !stamping;
             let threads = kernel.threads();
             let packet = KernelDispatchPacket::new(
                 [threads, 1, 1],
                 [workgroups * u32::from(threads), 1, 1],
                 self.descriptors[kernel.index()],
                 self.kernargs.va() + (slot * K::KERNARG_SLOT) as u64,
-                if position == last {
-                    self.signal.va()
-                } else {
-                    0
-                },
+                if ends { self.signal.va() } else { 0 },
             )
             .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
             // (what the tier read behind a gate is fresh to the dispatch after it)
@@ -398,7 +506,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             } else {
                 FenceScope::Agent
             };
-            let release = if position == last {
+            let release = if ends {
                 FenceScope::System
             } else {
                 FenceScope::Agent
@@ -406,7 +514,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             let mut packet = packet.with_fence_scopes(acquire, release);
             // the last packet signals the chain's end, so it always waits for every one before it;
             // a dispatch behind a gate waits for the gate
-            if !barrier && !gated && position != last {
+            if !barrier && !gated && !ends {
                 packet = packet.without_barrier();
             }
             packet.group_segment_size = kernel.group_segment();
@@ -420,11 +528,13 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 submitted = Some(self.queue.publish_barrier_deferred(handoff)?);
             }
         }
+        if stamping {
+            submitted = Some(self.publish_stamp(self.signal.va())?);
+        }
         let Some(submitted) = submitted else {
             return Ok(());
         };
         self.queue.commit_deferred(submitted)?;
-        #[cfg(test)]
         let committed = std::time::Instant::now();
         self.queue.wait_completion(&self.signal, submitted, wait)?;
         #[cfg(test)]
@@ -433,7 +543,50 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             self.split.1 += committed.elapsed().as_secs_f64();
         }
         self.dispatched += pending.len() as u64;
+        if let Some(stamps) = self.stamps.as_mut() {
+            let ended = std::time::Instant::now();
+            if let Some(since) = stamps.since {
+                stamps.clock.build += (began - since).as_secs_f64();
+            }
+            stamps.clock.publish += (committed - began).as_secs_f64();
+            stamps.clock.wait += (ended - committed).as_secs_f64();
+            stamps.clock.flushes += 1;
+            stamps.clock.dispatches += pending.len() as u64;
+            if stamping {
+                stamps.stamps.harvest()?;
+            }
+            stamps.since = Some(std::time::Instant::now());
+        }
         Ok(())
+    }
+
+    /// Publishes one stamp (`--diagnostics gpu-stamps`), signalling `completion` when not zero.
+    fn publish_stamp(&mut self, completion: u64) -> io::Result<u64> {
+        let Some(stamps) = self.stamps.as_mut() else {
+            return Err(invalid("a stamp without the stamps"));
+        };
+        let at = stamps
+            .stamps
+            .take()
+            .ok_or_else(|| invalid("a stamp past the stamps' room"))?;
+        let threads = Program::Stamp.threads();
+        let packet = KernelDispatchPacket::new(
+            [threads, 1, 1],
+            [u32::from(threads), 1, 1],
+            stamps.descriptor,
+            at,
+            completion,
+        )
+        .map_err(|error| io::Error::other(format!("a stamp packet: {error:?}")))?
+        .with_fence_scopes(
+            FenceScope::Agent,
+            if completion == 0 {
+                FenceScope::Agent
+            } else {
+                FenceScope::System
+            },
+        );
+        self.queue.publish_deferred(packet)
     }
 }
 

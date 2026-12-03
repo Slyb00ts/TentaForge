@@ -272,6 +272,13 @@ impl Figures {
     }
 }
 
+/// **Where the logits lie among the scratch buffers** ([`scratch_bytes`]): the one buffer in host memory. The tied
+/// head writes its rows across the bus and the host reads them as its own memory; read on the card behind the PCIe
+/// aperture, a row of 262,144 logits took the host 10 ms (2026-12-03, `gemma4_phases_priced_by_the_device_stamps`:
+/// 20 ms of a 43 ms decode step on one seat, 81 ms of 108 on eight), as the dense engine's `batch_logits` measured for
+/// Bielik.
+const LOGITS_AT: usize = 26;
+
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
 /// `width`: a wave's rows of each.
 fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 27] {
@@ -343,14 +350,19 @@ pub(crate) fn gemma4_working_set(
         cwsr_size,
         DispatchRunner::kernarg_kind(),
     ));
-    let mut scratch: Vec<u64> = scratch_bytes(&figures, width)
+    let bytes = scratch_bytes(&figures, width);
+    let mut scratch: Vec<u64> = bytes
         .iter()
-        .map(|bytes| allocated(*bytes as u64))
+        .enumerate()
+        .filter(|(at, _)| *at != LOGITS_AT)
+        .map(|(_, bytes)| allocated(*bytes as u64))
         .collect();
     scratch.push(allocated(constants));
-    // the program's argument arena and the dense engine's transfer banks (a model whose seats rewind moves prefix
-    // and seat images, ABI 28 group 30 and group 43) in host memory
-    let host = arguments.next_multiple_of(4096) + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
+    // the program's argument arena, its logits and the dense engine's transfer banks (a model whose seats rewind
+    // moves prefix and seat images, ABI 28 group 30 and group 43) in host memory
+    let host = arguments.next_multiple_of(4096)
+        + allocated(bytes[LOGITS_AT] as u64)
+        + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
 }
@@ -703,7 +715,21 @@ impl Gemma4Engine {
             small,
             small_gated,
             logits,
-        ] = scratch_bytes(figures, width).map(|bytes| device(context, bytes));
+        ] = {
+            let mut at = 0;
+            scratch_bytes(figures, width).map(|bytes| {
+                at += 1;
+                if at - 1 == LOGITS_AT {
+                    MemoryBuffer::allocate(
+                        context,
+                        (bytes as u64).next_multiple_of(4096),
+                        MemoryKind::HostData,
+                    )
+                } else {
+                    device(context, bytes)
+                }
+            })
+        };
         Ok(Scratch {
             tokens: tokens?,
             row_table: row_table?,
@@ -742,6 +768,12 @@ impl Gemma4Engine {
     }
 
     /// **The rows of the pool this model reads**: the caller lays out one key and one value arena a row.
+    /// **Prints the device stamps and the host's split of the flushes since the last report** (`--diagnostics
+    /// gpu-stamps`), headed by `phase`: one phase's profile.
+    pub(crate) fn report_profile(&mut self, phase: &str) {
+        self.runner.report_stamps(phase);
+    }
+
     pub(crate) const fn rows(&self) -> &KvRows {
         &self.rows
     }
@@ -984,6 +1016,8 @@ impl Gemma4Engine {
             rows as u64,
         )
         .map_err(argument)?;
+        self.runner
+            .name_next(|| format!("{:?}:{}x{}", plane.encoding, plane.rows, plane.columns));
         self.push(args.kernel(), args.workgroups(), &args.kernarg())
     }
 

@@ -1096,3 +1096,101 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
         ),
     }
 }
+
+/// **The device's and the host's time of each phase of the cells** (`--diagnostics gpu-stamps`; diagnostic, never a
+/// gate): one prompt of 8,192 tokens, one of 32,768, then 32 decode steps of one seat and of eight seats, each seat
+/// past a 2,048-token prompt (the cells' decode ladder). The stamped run prices every dispatch on the card's clock (a
+/// stamp before each one keeps every dispatch behind the one before it, as every Gemma 4 dispatch already is) and
+/// splits each flush into the host's build, publish and wait; the unstamped run gives each phase's wall time without
+/// the stamps' own cost.
+fn profile_the_phases(stamped: bool) {
+    if stamped {
+        crate::diagnostics::gpu_stamps();
+    }
+    let context = card();
+    let image = Image::read();
+    let mut engine = image.engine(
+        &context,
+        PoolSize {
+            blocks: 2_200 + 8 * 140,
+            seats: 9,
+            positions: 32_768 + 64,
+        },
+    );
+    let phase = |engine: &mut Rig, name: &str, asks: &mut dyn FnMut(&mut Rig)| {
+        engine.engine.report_profile("setup");
+        let began = std::time::Instant::now();
+        asks(engine);
+        let seconds = began.elapsed().as_secs_f64();
+        engine.engine.report_profile(name);
+        eprintln!("tenta profile_wall phase={name} stamped={stamped} seconds={seconds:.4}");
+    };
+    for (name, length) in [("prompt-8k", 8_192), ("prompt-32k", 32_768)] {
+        let prompt = tokens(length, length as u64);
+        let seat = engine.open_seat().expect("a seat");
+        phase(&mut engine, name, &mut |engine| {
+            engine
+                .step(&[Ask {
+                    seat,
+                    tokens: &prompt,
+                    first: 0,
+                    logits: true,
+                }])
+                .expect("the prompt");
+        });
+        engine.close_seat(seat);
+    }
+    for clients in [1_usize, 8] {
+        let seats: Vec<usize> = (0..clients)
+            .map(|index| {
+                let seat = engine.open_seat().expect("a seat");
+                let prompt = tokens(2_048, 7 + index as u64);
+                engine
+                    .step(&[Ask {
+                        seat,
+                        tokens: &prompt,
+                        first: 0,
+                        logits: true,
+                    }])
+                    .expect("a prompt");
+                seat
+            })
+            .collect();
+        let name = format!("decode-{clients}");
+        let steps = 32;
+        phase(&mut engine, &name, &mut |engine| {
+            for step in 0..steps {
+                let held: Vec<[u32; 1]> = seats
+                    .iter()
+                    .map(|seat| [tokens(1, (step * 31 + seat) as u64)[0]])
+                    .collect();
+                let asks: Vec<Ask<'_>> = seats
+                    .iter()
+                    .zip(&held)
+                    .map(|(seat, token)| Ask {
+                        seat: *seat,
+                        tokens: token,
+                        first: 2_048 + step,
+                        logits: true,
+                    })
+                    .collect();
+                engine.step(&asks).expect("a decode step");
+            }
+        });
+        for seat in seats {
+            engine.close_seat(seat);
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
+fn gemma4_phases_priced_by_the_device_stamps() {
+    profile_the_phases(true);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
+fn gemma4_phases_wall_time_without_stamps() {
+    profile_the_phases(false);
+}
