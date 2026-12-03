@@ -1223,6 +1223,27 @@ fn host_held_pieces(engine: &EngineShape, cut: Option<StreamedCut>) -> Vec<u64> 
     })
 }
 
+/// **The page-locked host buffers the engine a model of `shape` and resident `profile` is built on holds for `limits`,
+/// one entry a registration**: a decoder engine's ([`EngineShape::host_pinned_pieces`]); none for a speech model's or a
+/// tower's engine, nor for a whole-input encoder's or the post-norm cross-encoder's (an encoder `profile`'s engine holds
+/// no logits block, no pick or row staging and no transfer bank). With no profile named the shape alone answers, a
+/// decoder's figure.
+pub(crate) fn page_locked_pieces(
+    shape: &ModelShapeRepr,
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    profile: Option<&str>,
+) -> Vec<u64> {
+    if is_speech(shape)
+        || profile.is_some_and(|profile| {
+            super::encoder_profile(profile) || super::post_norm_profile(profile)
+        })
+    {
+        return Vec::new();
+    }
+    engine.host_pinned_pieces(limits)
+}
+
 /// [`working_set_in`] under a pool mode: [`PoolMode::Seats`] is every pool kind on the wire today, the figure of the
 /// asked seats' state pages and verify lanes; [`PoolMode::OneBudget`] (reached from tests until the wire pool kind of the
 /// memory plan's S2 maps onto it) has no slope in the seats but the block table an id holds. A streamed cut prices the
@@ -1444,19 +1465,22 @@ fn card_working_parts(
         parts
     };
     parts.host_resident_weights = host_resident_embedding_bytes(shape, host_embedding_requested());
-    // the ids' block tables and the decoder engines' page-locked buffers are host memory beside a streamed cut's store;
-    // a speech model's and a tower's engines page-lock none
+    let pinned = page_locked_pieces(
+        shape,
+        &engine,
+        &limits,
+        beside
+            .as_ref()
+            .map(|beside| beside.manifest.profile.name.as_str()),
+    );
+    // the ids' block tables and the engine's page-locked buffers are host memory beside a streamed cut's store
     parts.host_held = host_held_bytes(&engine, streamed)
         + if is_vision(shape) {
             0
         } else {
             engine.id_table_bytes(&limits)
         }
-        + if is_speech(shape) {
-            0
-        } else {
-            engine.host_pinned_bytes(&limits)
-        };
+        + pinned.iter().sum::<u64>();
     if let Some(beside) = beside {
         let manifest = &beside.manifest;
         let host_rows = (parts.host_resident_weights > 0).then(|| {
@@ -1478,7 +1502,7 @@ fn card_working_parts(
         .unwrap_or(0);
         // a whole-input encoder's working set is its step buffers as its build lays them out, over the geometry its
         // resident metadata names (its shape alone reads as a dense decoder's), beside the runtime overhead; its engine
-        // records no graph and page-locks no host buffer (no logits block, no pick or row staging)
+        // records no graph
         if let Some(metadata) = &beside.metadata
             && let Some(steps) = encoder_step_allocations(
                 &manifest.profile.name,
@@ -1491,23 +1515,13 @@ fn card_working_parts(
         {
             parts.pass_scratch = steps;
             parts.graphs = Vec::new();
-            parts.host_held = 0;
         }
     }
-    // every host byte but the ids' block tables is registered with the card; a working set that holds none (a whole-input
-    // encoder's) registers nothing
-    let registered: Vec<u64> = if parts.host_held == 0 {
-        Vec::new()
-    } else {
-        host_held_pieces(&engine, streamed)
-            .into_iter()
-            .chain(if is_speech(shape) {
-                Vec::new()
-            } else {
-                engine.host_pinned_pieces(&limits)
-            })
-            .collect()
-    };
+    // every host byte but the ids' block tables is registered with the card
+    let registered: Vec<u64> = host_held_pieces(&engine, streamed)
+        .into_iter()
+        .chain(pinned)
+        .collect();
     parts.tables.extend(registration_tables(
         registered,
         beside.as_ref().map(|beside| beside.plan.as_slice()),

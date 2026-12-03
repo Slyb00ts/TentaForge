@@ -17,6 +17,7 @@ use crate::dense::DenseEngine;
 use crate::engine::{EngineError, SpeculativeRun, StepRow};
 use crate::plugin::StepEngine;
 use tenta_execution_artifact::DFlashShape;
+use tenta_schedule::shared_kv::RowsRead;
 
 /// The refusal of a word the dense engine has no part for.
 fn dense_refuses(what: &str) -> EngineError {
@@ -40,9 +41,17 @@ impl StepEngine for DenseEngine {
         &mut self,
         rows: &[StepRow],
         per_seat: usize,
-        _headless: bool,
+        headless: bool,
     ) -> Result<(), EngineError> {
-        Self::step_prompt(self, rows, per_seat)
+        if headless {
+            return StepEngine::step_headless(self, rows, per_seat);
+        }
+        Self::step_reading(self, rows, per_seat, RowsRead::Last)
+    }
+
+    /// A prompt chunk none of whose rows is read: the pass leaves out what only the head reads.
+    fn step_headless(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
+        Self::step_reading(self, rows, per_seat, RowsRead::None)
     }
 
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
@@ -1231,16 +1240,58 @@ mod tests {
             "{pool}: the resident engine replays its decode graphs"
         );
         drop(resident);
+        // a second streamed engine steps every prompt chunk headless (the serving trait's prompt word), its rows unread:
+        // every later row equal says its keys and values reached the ring and the store as a headed chunk's do
+        for headless_prompts in [false, true] {
+            streamed_rows_against(
+                card,
+                (limits, &tables),
+                (&steps, &expected),
+                (ring_slots, kv_e4m3, headless_prompts),
+            );
+        }
+    }
+
+    /// The streamed half of [`streamed_dense_rows_are_resident_rows`]: `steps` on an engine whose blocks past
+    /// [`DENSE_RESIDENT`] live in the host store, every step's logits against `expected` but those of a prompt chunk
+    /// stepped headless (`headless_prompts`: every prompt chunk through `StepEngine::step_prompt(.., true)`).
+    fn streamed_rows_against(
+        card: &std::sync::Arc<crate::driver::Card>,
+        (limits, tables): (EngineLimits, &[Vec<u32>]),
+        (steps, expected): (&[DenseScriptStep], &[Vec<Vec<u32>>]),
+        (ring_slots, kv_e4m3, headless_prompts): (u32, bool, bool),
+    ) {
+        let pool = if kv_e4m3 { "E4M3" } else { "f16" };
+        let pool = if headless_prompts {
+            format!("{pool} with headless prompt chunks")
+        } else {
+            pool.to_owned()
+        };
         let mut streamed = dense_card_engine(
             card,
             EngineLimits {
                 pool_blocks: DENSE_RESIDENT as usize,
                 ..limits
             },
-            &tables,
+            tables,
             (kv_e4m3, Some((DENSE_TOTAL, ring_slots))),
         );
+        let mut headless_steps = 0;
         for (index, step) in steps.iter().enumerate() {
+            if headless_prompts && step.per_seat > 1 && step.kept.is_none() {
+                StepEngine::step_prompt(&mut streamed, &step.rows, step.per_seat, true)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{pool}, ring {ring_slots}: headless streamed step {index}: {error:?}"
+                        )
+                    });
+                assert!(
+                    streamed.logits(step.per_seat - 1).is_err(),
+                    "{pool}, ring {ring_slots}: a headless step {index} answers logits"
+                );
+                headless_steps += 1;
+                continue;
+            }
             take_dense_step(&mut streamed, step).unwrap_or_else(|error| {
                 panic!("{pool}, ring {ring_slots}: streamed step {index}: {error:?}")
             });
@@ -1279,7 +1330,7 @@ mod tests {
             0,
             "{pool}, ring {ring_slots}: every decode step streams a row and launches its kernels directly"
         );
-        dense_pool_device_names_its_store(&streamed, (pool, ring_slots));
+        dense_pool_device_names_its_store(&streamed, (&pool, ring_slots));
         // without its one-row attention a pass that reaches below the card is refused by name, before any effect
         streamed.drop_one_row_attention();
         let refused = streamed
@@ -1292,9 +1343,14 @@ mod tests {
             "{pool}, ring {ring_slots}: {}",
             refused.0
         );
+        assert_eq!(
+            headless_steps > 0,
+            headless_prompts,
+            "{pool}, ring {ring_slots}: {headless_steps} headless steps"
+        );
         eprintln!(
-            "{pool}, ring {ring_slots}: {} steps, {DENSE_RESIDENT} of {DENSE_TOTAL} blocks resident, {tail_rows} tail rows, \
-             at most {most_rounds} rounds a step: every row equal",
+            "{pool}, ring {ring_slots}: {} steps ({headless_steps} headless), {DENSE_RESIDENT} of {DENSE_TOTAL} blocks \
+             resident, {tail_rows} tail rows, at most {most_rounds} rounds a step: every row equal",
             steps.len()
         );
     }
@@ -1323,5 +1379,228 @@ mod tests {
                 streamed_dense_rows_are_resident_rows(&card, ring_slots, kv_e4m3);
             }
         }
+    }
+
+    /// The seats and the blocks of each of the headless-chunk tests: seat `s` holds blocks `s * blocks..(s + 1) * blocks`.
+    fn own_blocks(engine: &mut DenseEngine, seats: usize, blocks: usize) {
+        for seat in 0..seats {
+            let row: Vec<u32> = (0..blocks).map(|b| (seat * blocks + b) as u32).collect();
+            engine.set_table_row(seat, &row).unwrap();
+        }
+    }
+
+    /// **A prompt whose chunks before the last step headless answers the headed run's bits** through the serving trait's
+    /// prompt word (`StepEngine::step_prompt`, the plugin's road): `prompt` cut into chunks of `chunk` rows on seat 1,
+    /// every chunk but the last headless (no row of it answers logits), the last deciding, then `decodes` greedy steps;
+    /// against the same chunks on seat 0 each stepped headed. The last chunk's row and every decode row are the same
+    /// bits, and the two seats' keys and values over every block the run filled are the same bytes. Answers the decode
+    /// tokens.
+    fn headless_chunks_answer_the_headed_bits(
+        engine: &mut DenseEngine,
+        blocks: usize,
+        prompt: &[u32],
+        chunk: usize,
+        decodes: usize,
+    ) -> Vec<u32> {
+        let stepper: &mut dyn StepEngine = engine;
+        let mut answered: [Vec<Vec<u32>>; 2] = [Vec::new(), Vec::new()];
+        let mut tokens = Vec::new();
+        for (slot, headless_before_last) in [(0_u32, false), (1, true)] {
+            let chunks: Vec<&[u32]> = prompt.chunks(chunk).collect();
+            for (index, part) in chunks.iter().enumerate() {
+                let rows: Vec<StepRow> = part
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &token)| StepRow {
+                        slot,
+                        token,
+                        position: (index * chunk + i) as u32,
+                    })
+                    .collect();
+                let last = index + 1 == chunks.len();
+                let headless = headless_before_last && !last;
+                stepper.step_prompt(&rows, rows.len(), headless).unwrap();
+                if headless {
+                    assert!(
+                        stepper.logits(rows.len() - 1).is_err(),
+                        "a headless chunk answers logits"
+                    );
+                }
+            }
+            let mut row = stepper.logits(prompt.len() - chunks.len().saturating_sub(1) * chunk - 1);
+            for step in 0..=decodes {
+                let logits = row.unwrap();
+                answered[slot as usize].push(logits.iter().map(|v| v.to_bits()).collect());
+                if slot == 0 {
+                    tokens.push(host_greedy(&logits));
+                }
+                if step == decodes {
+                    break;
+                }
+                stepper
+                    .step(
+                        &[StepRow {
+                            slot,
+                            token: tokens[step],
+                            position: (prompt.len() + step) as u32,
+                        }],
+                        1,
+                    )
+                    .unwrap();
+                row = stepper.logits(0);
+            }
+        }
+        for (read, (headed, headless)) in answered[0].iter().zip(&answered[1]).enumerate() {
+            assert!(
+                headed == headless,
+                "row {read} read (0 the prompt's last, then the decodes) differs after headless chunks"
+            );
+        }
+        // the blocks every position of which the run wrote: the prompt and every decode step but the last's token
+        let filled = (prompt.len() + decodes) / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let image = |seat: usize| {
+            let table: Vec<u32> = (0..filled).map(|b| (seat * blocks + b) as u32).collect();
+            let mut bytes = vec![0_u8; stepper.kv_image_bytes(filled) as usize];
+            stepper.export_blocks(&table, 0, &mut bytes).unwrap();
+            bytes
+        };
+        let (headed, headless) = (image(0), image(1));
+        assert!(headed.iter().any(|&byte| byte != 0), "an empty image");
+        assert!(
+            headed == headless,
+            "the keys and values of {filled} blocks differ after headless chunks"
+        );
+        println!(
+            "{} prompt rows in chunks of {chunk}, {decodes} decodes: {} rows read and {filled} blocks ({} bytes) the same \
+             headless and headed",
+            prompt.len(),
+            answered[0].len(),
+            headed.len()
+        );
+        tokens
+    }
+
+    /// **Bielik 7B's prompt chunks before the last step headless with the headed run's bits** (the Llama-family pass that
+    /// reads no row stops at the last layer's key and value append): over the f16 cache with the half-probability prompt
+    /// attention off and on, and over the E4M3 cache; see [`headless_chunks_answer_the_headed_bits`].
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Bielik 7B file"]
+    fn bielik_chunks_before_the_last_step_headless_with_the_headed_bits() {
+        if GgufFile::open(bielik_file()).is_err() {
+            skipped!("{bielik_file} is not here", bielik_file = bielik_file());
+            return;
+        }
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let (seats, chunk, decodes) = (2, 64, 8);
+        let prompt: Vec<u32> = (0..232).map(|i| token_of(17, i, 32_000)).collect();
+        let blocks = (prompt.len() + decodes + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
+        let limits = EngineLimits {
+            seats,
+            pool_blocks: seats * blocks,
+            max_blocks: blocks,
+            max_rows: chunk,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        for (half, e4m3) in [(false, false), (true, false), (false, true)] {
+            let mut file = GgufFile::open(bielik_file()).unwrap();
+            let mut engine = DenseEngine::from_gguf(&card, &mut file, limits, None).unwrap();
+            if e4m3 {
+                engine.set_kv_e4m3().unwrap();
+            }
+            engine.set_half_prompt_attention(half).unwrap();
+            own_blocks(&mut engine, seats, blocks);
+            let tokens = headless_chunks_answer_the_headed_bits(
+                &mut engine,
+                blocks,
+                &prompt,
+                chunk,
+                decodes,
+            );
+            println!("bielik half={half} e4m3={e4m3}: tokens {tokens:?}");
+        }
+    }
+
+    /// **Gemma 4 E2B's prompt chunks before the last step headless with the headed run's bits** (the pass that reads no
+    /// row goes through no layer past the last that writes keys and values); see
+    /// [`headless_chunks_answer_the_headed_bits`]. The prompt passes the sliding window of 512.
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 E2B file"]
+    fn gemma4_chunks_before_the_last_step_headless_with_the_headed_bits() {
+        use tenta_model_formats::{
+            GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+        };
+        let path = tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf");
+        if !std::path::Path::new(path).exists() {
+            skipped!("{path} is not here");
+            return;
+        }
+        let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+            GgufReadInput::Path {
+                path: path.to_owned().into(),
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).unwrap();
+        let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+            panic!("the file is not read");
+        };
+        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().unwrap();
+        let binding = tenta_execution_artifact::BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(ready.document(), &binding)
+            .unwrap()
+            .metadata;
+        // the weights and constants spans as the file stores them
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| (source.destination_offset + source.destination_length) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+        let mut file = std::fs::File::open(path).unwrap();
+        for source in &metadata.sources {
+            use std::io::{Read as _, Seek as _};
+            let into = if source.destination_span == 0 {
+                &mut weights
+            } else {
+                &mut constants
+            };
+            let at = source.destination_offset as usize;
+            file.seek(std::io::SeekFrom::Start(source.source_byte_offset))
+                .unwrap();
+            file.read_exact(&mut into[at..at + source.destination_length as usize])
+                .unwrap();
+        }
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let (seats, chunk, decodes) = (2, 128, 8);
+        let prompt: Vec<u32> = std::iter::once(2)
+            .chain((1..600).map(|i| 1_000 + token_of(23, i, 30_000)))
+            .collect();
+        let blocks = (prompt.len() + decodes + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
+        let limits = EngineLimits {
+            seats,
+            pool_blocks: seats * blocks,
+            max_blocks: blocks,
+            max_rows: chunk,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut engine =
+            DenseEngine::from_gemma4(&card, &metadata, &weights, &constants, limits, false)
+                .unwrap();
+        own_blocks(&mut engine, seats, blocks);
+        let tokens =
+            headless_chunks_answer_the_headed_bits(&mut engine, blocks, &prompt, chunk, decodes);
+        println!("gemma4 e2b: tokens {tokens:?}");
     }
 }

@@ -796,12 +796,15 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     // the host bytes the engine page-locks for the workspace are what the word's host part prices beside the id tables
     // (no snapshot budget is set here, so no snapshot page is pinned)
     let pinned = crate::driver::pinned_live_bytes() - pinned_before;
+    let profile = snapshot.profile.name().ok();
     let (pinned_priced, id_tables) = {
         let mut state = crate::plugin::models::models();
         let dev = state.device_of_model(seat.model).expect("the device");
         let (shape, limits, ..) = state.ledger_inputs(&dev, &seat).expect("the limits");
         (
-            shape.host_pinned_bytes(&limits),
+            super::placement::page_locked_pieces(&snapshot.shape, &shape, &limits, profile)
+                .iter()
+                .sum::<u64>(),
             shape.id_table_bytes(&limits),
         )
     };
@@ -967,19 +970,14 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     );
     // the image rows a tower's attach allocates are priced and not held before one attaches
     // the card's page tables of the host memory the load registered (its page-locked buffers; the plan names no move pool
-    // and no store, and a working set that holds no host byte registers none), priced among the code's tables and held
-    // where the audit sees no allocation
+    // and no store), priced among the code's tables and held where the audit sees no allocation
     let (image_rows, registered) = {
         let mut state = crate::plugin::models::models();
         let dev = state.device_of_model(seat.model).expect("the device");
         let (shape, limits, ..) = state.ledger_inputs(&dev, &seat).expect("the limits");
         (
             shape.image_buffer_bytes(&limits),
-            if working.host_held_bytes == 0 {
-                Vec::new()
-            } else {
-                shape.host_pinned_pieces(&limits)
-            },
+            super::placement::page_locked_pieces(&snapshot.shape, &shape, &limits, profile),
         )
     };
     let registration = super::runtime_overhead::registration_table_bytes(

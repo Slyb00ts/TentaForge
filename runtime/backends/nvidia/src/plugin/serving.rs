@@ -13939,6 +13939,26 @@ mod tests {
         }
     }
 
+    /// **The card a one-depth test runs on**: the first served test card, `None`, named SKIPPED, where it does not share
+    /// the host's memory (the driver's `CU_DEVICE_ATTRIBUTE_INTEGRATED`, `CardInfo::integrated`): only on one memory is
+    /// the store the tier.
+    fn one_memory_card_or_skip() -> Option<Vec<std::sync::Arc<crate::driver::Card>>> {
+        let ordinals = served_cards_or_skip(1)?;
+        let card = crate::driver::Driver::load()
+            .expect("the driver")
+            .open(ordinals[0])
+            .expect("a card");
+        if !card.info().integrated {
+            skipped!(
+                "the store is the tier only on a one-memory card; card {} ({}) has its own memory",
+                ordinals[0],
+                card.info().name
+            );
+            return None;
+        }
+        Some(vec![card])
+    }
+
     /// **The one-depth tier's card-test model** (the GB10, ADR-0069's amendment of 2026-11-23, decision 9): the 27B's first
     /// eight layers sealed with no host store over a disk tier of 64 MiB (512 slots of two attention layers' keys and
     /// values, 128 KiB), so the store is the tier itself, its card pool cut to 128 blocks under the one byte budget; or,
@@ -14333,12 +14353,9 @@ mod tests {
     #[ignore = "a GPU process: opens the GB10 and reads the 27B; writes a disk tier under evidence/TF-P02-104/raw/"]
     fn a_one_depth_tiers_rows_alone_and_batched_are_the_resident_rows() {
         use tenta_pool_runtime::{SpillDevice, SpillHost, SpillQueue};
-        let Some(ordinals) = served_cards_or_skip(1) else {
+        let Some(cards) = one_memory_card_or_skip() else {
             return;
         };
-        let driver = crate::driver::Driver::load().expect("the driver");
-        let cards = vec![driver.open(ordinals[0]).expect("a card")];
-        assert!(cards[0].info().integrated, "the GB10: one memory");
         let resident = one_depth_alone_then_batched(&cards, false);
         let resident_rows = resident.answers;
         drop(resident.served);
@@ -14393,11 +14410,9 @@ mod tests {
     #[ignore = "a GPU process: opens the GB10 and reads the 27B; writes a disk tier under evidence/TF-P02-104/raw/"]
     fn the_one_depth_legs_at_a_served_windows_set_side() {
         use tenta_pool_runtime::{SpillDevice, SpillHost, SpillQueue};
-        let Some(ordinals) = served_cards_or_skip(1) else {
+        let Some(cards) = one_memory_card_or_skip() else {
             return;
         };
-        let driver = crate::driver::Driver::load().expect("the driver");
-        let cards = vec![driver.open(ordinals[0]).expect("a card")];
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../evidence/TF-P02-104/raw/gb10-one-depth-tier-served-20261124/tier");
         std::fs::create_dir_all(&directory).expect("the tier's directory");
@@ -14711,11 +14726,9 @@ mod tests {
     #[test]
     #[ignore = "a GPU process: opens the GB10 and reads the 27B; writes a disk tier under evidence/TF-P02-104/raw/"]
     fn idle_seats_spill_to_a_one_depth_tier_and_fill_back_with_the_resident_rows() {
-        let Some(ordinals) = served_cards_or_skip(1) else {
+        let Some(cards) = one_memory_card_or_skip() else {
             return;
         };
-        let driver = crate::driver::Driver::load().expect("the driver");
-        let cards = vec![driver.open(ordinals[0]).expect("a card")];
         let resident = one_depth_turns(&cards, false);
         let resident_rows = resident.answers;
         drop(resident.served);
@@ -14747,11 +14760,9 @@ mod tests {
     #[test]
     #[ignore = "a GPU process: opens the GB10 and reads the 27B; writes a disk tier under evidence/TF-P02-104/raw/"]
     fn a_short_request_grows_beside_a_one_depth_tiered_one_with_the_resident_rows() {
-        let Some(ordinals) = served_cards_or_skip(1) else {
+        let Some(cards) = one_memory_card_or_skip() else {
             return;
         };
-        let driver = crate::driver::Driver::load().expect("the driver");
-        let cards = vec![driver.open(ordinals[0]).expect("a card")];
         let resident = one_depth_growth(&cards, false, false);
         let resident_rows = resident.answers;
         drop(resident.served);
@@ -14784,11 +14795,9 @@ mod tests {
     #[test]
     #[ignore = "a GPU process: opens the GB10 and reads the 27B; writes a disk tier under evidence/TF-P02-104/raw/"]
     fn a_one_depth_decode_over_the_async_words_spills_ahead_with_the_resident_rows() {
-        let Some(ordinals) = served_cards_or_skip(1) else {
+        let Some(cards) = one_memory_card_or_skip() else {
             return;
         };
-        let driver = crate::driver::Driver::load().expect("the driver");
-        let cards = vec![driver.open(ordinals[0]).expect("a card")];
         let resident = one_depth_growth(&cards, false, false);
         let resident_rows = resident.answers;
         drop(resident.served);
@@ -17635,9 +17644,13 @@ mod tests {
             Record,
         }
         let path = std::env::var_os("TENTA_NVIDIA_TP_MODEL").map_or_else(
-            || tenta_test_models::path("Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf").into(),
+            || tenta_test_models::path("bench/Qwen3.8-27B-Q4_K_M.gguf").into(),
             std::path::PathBuf::from,
         );
+        if !path.exists() {
+            skipped!("{} is not here", path.display());
+            return;
+        }
         let card = crate::driver::Driver::load()
             .expect("the driver")
             .open(0)

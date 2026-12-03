@@ -2069,17 +2069,19 @@ impl DenseEngine {
         Ok(())
     }
 
-    /// **A prompt step whose logits are those of `read`'s rows of each seat** (decision 7, Gemma 4's program): each seat's
-    /// last row ([`Self::step_prompt`]'s), every row (a verify segment's), or none (a chunk before a prompt's last, whose
-    /// rows go through no layer past the last that writes keys and values). Every row read answers the bits it answers in
-    /// any other reading. The Llama-family program answers each seat's last row only.
+    /// **A prompt step whose logits are those of `read`'s rows of each seat** (decision 7): each seat's last row
+    /// ([`Self::step_prompt`]'s), every row (a verify segment's, Gemma 4's program only), or none (a chunk before a
+    /// prompt's last, whose rows go through no layer past the last that writes keys and values: Gemma 4's shared layers;
+    /// the Llama-family program's last layer past its key and value append, the output norm and the head). Every row read
+    /// answers the bits it answers in any other reading, and the keys and values written are the same bits in every
+    /// reading.
     ///
     /// # Errors
     /// As [`Self::step`], and a reading the program does not take.
     pub fn step_reading(&mut self, rows: &[StepRow], per_seat: usize, read: RowsRead) -> R<()> {
-        if read != RowsRead::Last && matches!(self.program, DenseProgram::Llama(_)) {
+        if read == RowsRead::Every && matches!(self.program, DenseProgram::Llama(_)) {
             return Err(EngineError(
-                "the Llama-family program answers each seat's last row".into(),
+                "the Llama-family program answers each seat's last row or none".into(),
             ));
         }
         self.queue_reading(rows, per_seat, true, read)?;
@@ -2426,8 +2428,9 @@ impl DenseEngine {
     }
 
     /// Queues one step's launches, the Llama-family program's forward pass, on the engine's stream for `m` rows of
-    /// `per_seat` a seat; nothing a launch takes depends on more than `m` and `per_seat`, so a recorded graph of them
-    /// serves every step of that shape.
+    /// `per_seat` a seat; nothing a launch takes depends on more than `m`, `per_seat` and the reading, so a recorded graph
+    /// of them serves every step of that shape (a decode graph is recorded only for a decode step, which reads every row).
+    /// A pass that reads no row ([`RowsRead::None`]) stops at the last layer's key and value append.
     fn launches(&self, m: u32, per_seat: usize, prompt: bool) -> R<()> {
         let llama = match &self.program {
             DenseProgram::Llama(llama) => llama,
@@ -2581,7 +2584,10 @@ impl DenseEngine {
         )?;
         // the residual of the previous layer's down product, added by the norm that follows it
         let mut pending = false;
-        for layer in &llama.layers {
+        let headless = self.read == RowsRead::None;
+        for (index, layer) in llama.layers.iter().enumerate() {
+            // past the last layer's append of keys and values only the head reads the rows
+            let append_only = headless && index + 1 == llama.layers.len();
             let [k_pool, v_pool] = &self.pools[layer.row];
             // set when the attention's combine already quantised its row for the output product
             let mut quantised = false;
@@ -2655,6 +2661,9 @@ impl DenseEngine {
                         ([k_pool, v_pool, &io.table], max_blocks),
                         stream,
                     )?;
+                    if append_only {
+                        return Ok(());
+                    }
                     if let Some(flash) = flash {
                         // the half-probability tensor-core attention over the pool: pointers, then the counts and the scale
                         let [q, kp, vp, tb, ln, out] =
@@ -2708,6 +2717,9 @@ impl DenseEngine {
                     Ok(())
                 },
             )?;
+            if append_only {
+                return Ok(());
+            }
             if !quantised {
                 quantise(&b.attn_out, q_heads * head_dim, m)?;
             }
