@@ -527,20 +527,36 @@ fn prompt_cuts_agree(
     }
 }
 
-fn dense(e4m3: bool) -> (DenseEngine, u64) {
+/// **The model file a test opens, or `None` after a skip line naming it**, where this machine lacks it: a test of a
+/// model that is not here returns (a skip, read as one by the end-run scripts), and a file that is here but does not
+/// open still fails the test.
+fn open_model(path: &str) -> Option<GgufFile> {
+    model_is_here(path).then(|| GgufFile::open(path).unwrap_or_else(|e| panic!("{path}: {e:?}")))
+}
+
+/// Whether the model file `path` is on this machine; where it is not, the test's skip line names it.
+fn model_is_here(path: &str) -> bool {
+    let here = std::path::Path::new(path).is_file();
+    if !here {
+        eprintln!("SKIPPED: {path} is not here");
+    }
+    here
+}
+
+fn dense(e4m3: bool) -> Option<(DenseEngine, u64)> {
     let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
-    let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let mut file = open_model(&path)?;
     let mut engine =
         DenseEngine::from_gguf(&open_card(), &mut file, limits(), Some(LAYERS)).unwrap();
     if e4m3 {
         engine.set_kv_e4m3().unwrap();
     }
-    (engine, 32_000)
+    Some((engine, 32_000))
 }
 
-fn hybrid(variable: &str, default: &str, e4m3: bool) -> (Engine, u64) {
+fn hybrid(variable: &str, default: &str, e4m3: bool) -> Option<(Engine, u64)> {
     let path = std::env::var(variable).unwrap_or_else(|_| default.to_owned());
-    let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let mut file = open_model(&path)?;
     let card = open_card();
     let engine = if e4m3 {
         let shape = Engine::shape_of(&file).unwrap();
@@ -557,7 +573,7 @@ fn hybrid(variable: &str, default: &str, e4m3: bool) -> (Engine, u64) {
     } else {
         Engine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap()
     };
-    (engine, 240_000)
+    Some((engine, 240_000))
 }
 
 /// `half_prompt`: whether the engine must accept the half-probability prompt attention (`None`: either answer is
@@ -822,6 +838,9 @@ fn synthetic_dense_rows_of_many_seats_do_not_depend_on_their_batch() {
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B Q4_K_M file"]
 fn hybrid_rows_of_many_seats_do_not_depend_on_their_batch() {
     let path = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
+    if !model_is_here(&path) {
+        return;
+    }
     for seats in MANY_SEATS {
         let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
         let wide = limits_of(seats, WIDE_POSITIONS, PROMPT_LEN);
@@ -848,6 +867,9 @@ fn hybrid_chunks_packed_into_one_pass_answer_their_solo_bits_at_every_pass_width
 }
 
 fn packed_chunks_match_solo_at_every_pass_width(path: &str) {
+    if !model_is_here(path) {
+        return;
+    }
     const CHUNK: usize = 256;
     const DECODES: usize = 3;
     let lengths = [300usize, 290, 261, 130, 77, 40];
@@ -987,6 +1009,9 @@ fn packed_chunks_match_solo_at_every_pass_width(path: &str) {
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B Q4_K_M file"]
 fn hybrid_rows_over_fewer_state_pages_than_seats_are_the_rows_they_are_alone() {
     let path = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
+    if !model_is_here(&path) {
+        return;
+    }
     let seats = 16;
     let open = |pages| {
         let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
@@ -1048,35 +1073,46 @@ fn hybrid_rows_over_fewer_state_pages_than_seats_are_the_rows_they_are_alone() {
 #[test]
 #[ignore = "opens card 0 and reads the Bielik 7B file"]
 fn dense_rows_do_not_depend_on_their_batch() {
-    let (mut engine, vocabulary) = dense(false);
+    let Some((mut engine, vocabulary)) = dense(false) else {
+        return;
+    };
     all_checks(&mut engine, vocabulary, "dense f16 cache", Some(true));
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Bielik 7B file"]
 fn dense_rows_over_the_e4m3_cache_do_not_depend_on_their_batch() {
-    let (mut engine, vocabulary) = dense(true);
+    let Some((mut engine, vocabulary)) = dense(true) else {
+        return;
+    };
     all_checks(&mut engine, vocabulary, "dense e4m3 cache", None);
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B Q4_K_M file"]
 fn hybrid_kquant_rows_do_not_depend_on_their_batch() {
-    let (mut engine, vocabulary) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false);
+    let Some((mut engine, vocabulary)) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false) else {
+        return;
+    };
     all_checks(&mut engine, vocabulary, "hybrid Q4_K_M", Some(true));
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B MXFP4 file"]
 fn hybrid_mxfp4_rows_do_not_depend_on_their_batch() {
-    let (mut engine, vocabulary) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), false);
+    let Some((mut engine, vocabulary)) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), false)
+    else {
+        return;
+    };
     all_checks(&mut engine, vocabulary, "hybrid MXFP4", Some(true));
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B MXFP4 file"]
 fn hybrid_rows_over_the_e4m3_cache_do_not_depend_on_their_batch() {
-    let (mut engine, vocabulary) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), true);
+    let Some((mut engine, vocabulary)) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), true) else {
+        return;
+    };
     all_checks(&mut engine, vocabulary, "hybrid MXFP4 e4m3 cache", None);
 }
 
@@ -1192,28 +1228,36 @@ fn prompt_tail_in_a_one_token_pass(
 #[test]
 #[ignore = "opens card 0 and reads the Bielik 7B file"]
 fn dense_decode_row_in_a_prompt_pass_equals_a_decode_step() {
-    let (mut engine, vocabulary) = dense(false);
+    let Some((mut engine, vocabulary)) = dense(false) else {
+        return;
+    };
     decode_row_in_a_prompt_pass(&mut engine, vocabulary, "dense f16 cache");
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B Q4_K_M file"]
 fn hybrid_prompt_tail_in_a_one_token_pass_equals_the_tail_of_a_wider_pass() {
-    let (mut engine, vocabulary) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false);
+    let Some((mut engine, vocabulary)) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false) else {
+        return;
+    };
     prompt_tail_in_a_one_token_pass(&mut engine, vocabulary, "hybrid Q4_K_M");
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Bielik 7B file"]
 fn dense_e4m3_decode_row_in_a_prompt_pass_equals_a_decode_step() {
-    let (mut engine, vocabulary) = dense(true);
+    let Some((mut engine, vocabulary)) = dense(true) else {
+        return;
+    };
     decode_row_in_a_prompt_pass(&mut engine, vocabulary, "dense e4m3 cache");
 }
 
 #[test]
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B MXFP4 file"]
 fn hybrid_e4m3_prompt_tail_in_a_one_token_pass_equals_the_tail_of_a_wider_pass() {
-    let (mut engine, vocabulary) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), true);
+    let Some((mut engine, vocabulary)) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), true) else {
+        return;
+    };
     prompt_tail_in_a_one_token_pass(&mut engine, vocabulary, "hybrid MXFP4 e4m3 cache");
 }
 
@@ -1327,13 +1371,19 @@ fn solo_digests_match_the_architectures_golden() {
         );
         return;
     }
-    let (mut dense_engine, dense_vocabulary) = dense(false);
+    let Some((mut dense_engine, dense_vocabulary)) = dense(false) else {
+        return;
+    };
     let mut lines = golden_lines(&mut dense_engine, dense_vocabulary, "dense-f16");
     drop(dense_engine);
-    let (mut quantised, vocabulary) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false);
+    let Some((mut quantised, vocabulary)) = hybrid("TENTA_QWEN_Q4K", qwen_q4k_file(), false) else {
+        return;
+    };
     lines.extend(golden_lines(&mut quantised, vocabulary, "hybrid-q4km"));
     drop(quantised);
-    let (mut mxfp4, vocabulary) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), false);
+    let Some((mut mxfp4, vocabulary)) = hybrid("TENTA_QWEN_MXFP4", qwen_mxfp4_file(), false) else {
+        return;
+    };
     lines.extend(golden_lines(&mut mxfp4, vocabulary, "hybrid-mxfp4"));
     let text = lines.join("\n") + "\n";
     if writing {
@@ -1357,6 +1407,9 @@ fn solo_digests_match_the_architectures_golden() {
 fn a_prompt_past_the_doubled_split_answers_the_same_bits_whatever_its_cut() {
     const LENGTH: usize = 132_400;
     let path = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
+    if !model_is_here(&path) {
+        return;
+    }
     let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
     let max_blocks = (LENGTH + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
     let limits = EngineLimits {
@@ -1541,6 +1594,9 @@ fn decode_steps_keep_the_bits_they_had_when_the_grid_was_the_windows() {
 #[ignore = "opens card 0 and reads the Qwen 3.8 27B Q4_K_M file"]
 fn the_hybrid_decode_grid_follows_the_longest_row_and_not_the_window() {
     let path = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
+    if !model_is_here(&path) {
+        return;
+    }
     let sequence = tokens(78, 300, 240_000);
     let mut reference: Option<Vec<u64>> = None;
     for positions in [720, 8_192] {

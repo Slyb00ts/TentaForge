@@ -13,8 +13,7 @@ struct Loaded {
 }
 
 fn cached(path: &str) -> Option<Vec<u8>> {
-    let home = std::env::var("HOME").ok()?;
-    std::fs::read(format!("{home}/.cache/tentaforge/models/{path}")).ok()
+    std::fs::read(tenta_test_models::cached(path)).ok()
 }
 
 struct Rng(u64);

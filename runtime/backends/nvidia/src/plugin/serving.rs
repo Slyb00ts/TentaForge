@@ -17245,7 +17245,6 @@ mod tests {
     #[test]
     #[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Qwen3.5 0.8B and Bielik 7B files"]
     fn zero_seat_supply_is_answered_exhausted_and_takes_nothing_on_hybrid_and_dense() {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
         let card = crate::driver::Driver::load()
             .expect("the driver")
             .open(0)
@@ -17329,7 +17328,11 @@ mod tests {
         }
         let mut ran = 0;
         let hybrid = std::env::var_os("TENTA_QWEN35_08B").map_or_else(
-            || home.join(".cache/tentaforge/models/qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf"),
+            || {
+                std::path::PathBuf::from(tenta_test_models::cached(
+                    "qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf",
+                ))
+            },
             std::path::PathBuf::from,
         );
         if hybrid.is_file() {
@@ -17344,8 +17347,9 @@ mod tests {
         }
         let dense = std::env::var_os("TENTA_NVIDIA_DENSE_MODEL").map_or_else(
             || {
-                home.join(".cache/tentaforge/models/bielik-7b-q4km")
-                    .join("minitron-Bielik-7B-v3.0-Instruct-GGUF.Q4_K_M.gguf")
+                std::path::PathBuf::from(tenta_test_models::cached(
+                    "bielik-7b-q4km/minitron-Bielik-7B-v3.0-Instruct-GGUF.Q4_K_M.gguf",
+                ))
             },
             std::path::PathBuf::from,
         );

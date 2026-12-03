@@ -22,18 +22,20 @@ const MORE: u64 = 10;
 const SLOPE_TOLERANCE: f64 = 0.01;
 
 fn models() -> Vec<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
     let named = |variable: &str, fallback: &str| {
-        std::env::var_os(variable).map_or_else(|| home.join(fallback), PathBuf::from)
+        std::env::var_os(variable).map_or_else(
+            || PathBuf::from(tenta_test_models::cached(fallback)),
+            PathBuf::from,
+        )
     };
     vec![
         named(
             "TENTA_QWEN35_08B",
-            ".cache/tentaforge/models/qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf",
+            "qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf",
         ),
         named(
             "TENTA_QWEN38_27B",
-            ".cache/tentaforge/models/qwen3.8-27b-stock-q4km/Qwen3.8-27B-Q4_K_M.gguf",
+            "qwen3.8-27b-stock-q4km/Qwen3.8-27B-Q4_K_M.gguf",
         ),
     ]
 }

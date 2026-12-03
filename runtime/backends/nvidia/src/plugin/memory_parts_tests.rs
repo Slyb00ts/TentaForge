@@ -408,10 +408,9 @@ fn what_the_card_holds_after_the_seal_is_what_the_words_price() {
 fn the_small_hybrid_model_holds_what_the_words_price() {
     let path = std::env::var_os("TENTA_QWEN35_08B").map_or_else(
         || {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .expect("HOME")
-                .join(".cache/tentaforge/models/qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf")
+            PathBuf::from(tenta_test_models::cached(
+                "qwen3.5-0.8b-q4km/Qwen3.5-0.8B-Q4_K_M.gguf",
+            ))
         },
         PathBuf::from,
     );

@@ -30,6 +30,17 @@ fn bielik_file() -> &'static str {
 fn qwen_q4k_file() -> &'static str {
     tenta_test_models::path("bench/Qwen3.8-27B-Q4_K_M.gguf")
 }
+
+/// **The model file a test opens, or `None` after a skip line naming it**, where this machine lacks it: a test of a
+/// model that is not here returns (a skip, read as one by the end-run scripts), and a file that is here but does not
+/// open still fails the test.
+fn open_model(path: &str) -> Option<GgufFile> {
+    if !std::path::Path::new(path).is_file() {
+        eprintln!("SKIPPED: {path} is not here");
+        return None;
+    }
+    Some(GgufFile::open(path).unwrap_or_else(|e| panic!("{path}: {e:?}")))
+}
 const LAYERS: usize = 8;
 const CHAINED_SEATS: usize = 8;
 const ROUNDS: usize = 200;
@@ -271,7 +282,9 @@ fn chained_matches_unchained<S: ChainSubject>(subject: &mut S, vocabulary: u64, 
 #[ignore = "opens card 0"]
 fn dense_chained_picks_are_the_unchained_picks() {
     let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
-    let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let Some(mut file) = open_model(&path) else {
+        return;
+    };
     let card = Driver::load().unwrap().open(0).expect("open card 0");
     let mut engine = DenseEngine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
     chained_matches_unchained(&mut engine, 32_000, "dense");
@@ -281,7 +294,9 @@ fn dense_chained_picks_are_the_unchained_picks() {
 #[ignore = "opens card 0"]
 fn hybrid_chained_picks_are_the_unchained_picks() {
     let path = std::env::var("TENTA_QWEN_Q4K").unwrap_or_else(|_| qwen_q4k_file().to_owned());
-    let mut file = GgufFile::open(&path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let Some(mut file) = open_model(&path) else {
+        return;
+    };
     let card = Driver::load().unwrap().open(0).expect("open card 0");
     let mut engine = Engine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
     chained_matches_unchained(&mut engine, 240_000, "hybrid");
