@@ -3166,8 +3166,8 @@ fn gemm_speed() {
 
 /// **Diagnostic: Qwen3-Reranker 4B's products at a pass of 8,192 rows** (ignored; prints `RRPRODUCT`): the served BF16
 /// prompt product at each of the layer's shapes (q, k and v, o, gate and up, down: 2,560 hidden, 32 query and 8 key
-/// heads of 128, 9,728 feed-forward), the best of eight runs after a warm one, beside the same shape's PyTorch MPS time
-/// (`apple-reranker-products-20261203.py`). FLOPs: `2 M N K`. The digest (FNV-1a over the output) is how a layout probe is
+/// heads of 128, 9,728 feed-forward), the best of nine runs (the first shape is a warm one), then the same shape forced to each token tile (64 and 128),
+/// beside the same shape's PyTorch MPS time (`apple-reranker-products-20261203.py`). FLOPs: `2 M N K`. The digest (FNV-1a over the output) is how a layout probe is
 /// held to the served bits (`evidence/TF-P02-104/apple-product-tile-band-20261203.md`).
 #[test]
 #[ignore = "a timing diagnostic"]
@@ -3208,26 +3208,34 @@ fn diagnostic_reranker_products_at_8192_rows() {
         let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
         let shape = GemmShape::new(BlockFormat::Bf16, tokens, rows, columns).expect("a shape");
         let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
-        let mut best = f64::MAX;
-        for _ in 0..9 {
-            let report = device
-                .run(&[kernels
-                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
-                    .expect("a dispatch")])
-                .expect("it runs");
-            best = best.min(report.gpu_seconds);
+        let served = kernels.token_tile_of(shape);
+        for (index, tile) in [served, 64, 128].into_iter().enumerate() {
+            let mut best = f64::MAX;
+            for _ in 0..9 {
+                let report = device
+                    .run(&[kernels
+                        .gemm_mpp_f16_tiled(shape, tile, &weights, &half, &mut output)
+                        .expect("a dispatch")])
+                    .expect("it runs");
+                best = best.min(report.gpu_seconds);
+            }
+            let digest = output
+                .as_bytes()
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+                });
+            let library = if index == 0 {
+                format!("served (tile {tile})")
+            } else {
+                format!("tile {tile}")
+            };
+            eprintln!(
+                "RRPRODUCT {label} {library}: {tokens} x {rows} x {columns}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
+                best * 1e3,
+                flops / best / 1e12
+            );
         }
-        let digest = output
-            .as_bytes()
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-            });
-        eprintln!(
-            "RRPRODUCT {label} served: {tokens} x {rows} x {columns}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
-            best * 1e3,
-            flops / best / 1e12
-        );
     }
 }
 

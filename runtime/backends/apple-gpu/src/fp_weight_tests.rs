@@ -1517,10 +1517,10 @@ fn the_tile_band_writes_the_grid_orders_bits() {
 }
 
 /// **A row's bits at the long pass's edge** (`kernels::MPP_LONG_PASS_COLUMNS`): the served product (`gemm_mpp_f16`,
-/// whose token tile follows the pass's rows) of 6,144 columns over 4,095 and 4,096 token rows in the Q8 step, BF16 and
-/// Q4_K, and over 8,191 and 8,192 in Q6_K, writes every shared row the same bits, and the same bits as those rows' first
-/// 64 alone. On a device where the rule reaches (more than 16 cores) the two passes are asserted to run in different
-/// tiles, so the edge itself is held; elsewhere the bits are still compared.
+/// whose token tile follows the pass's rows) of 6,144 columns over 4,095 and 4,096 token rows in the Q8 step, BF16,
+/// Q4_K and Q6_K, writes every shared row the same bits, and the same bits as those rows' first 64 alone. Where the rule
+/// reaches (Q4_K, on more than 16 cores) the two passes are asserted to run in different tiles, so the edge itself is
+/// held; the other formats keep the wave model's tile on both sides, and their bits are still compared.
 #[test]
 fn a_rows_bits_hold_across_the_long_pass_edge() {
     let Opened {
@@ -1532,7 +1532,7 @@ fn a_rows_bits_hold_across_the_long_pass_edge() {
         (BlockFormat::Q8Step, 4_096_u32),
         (BlockFormat::Bf16, 4_096),
         (BlockFormat::Q4K, 4_096),
-        (BlockFormat::Q6K, 8_192),
+        (BlockFormat::Q6K, 4_096),
     ] {
         if !kernels.mpp_gemm_serves(format, 64, columns) {
             eprintln!("{format:?}: the matrix-unit kernels do not serve it here: skipped");
@@ -1576,7 +1576,7 @@ fn a_rows_bits_hold_across_the_long_pass_edge() {
                 .expect("it runs");
             answers.push(read(&output));
         }
-        if kernels.gpu_cores().is_some_and(|cores| cores > 16) {
+        if format == BlockFormat::Q4K && kernels.gpu_cores().is_some_and(|cores| cores > 16) {
             assert_ne!(
                 tiles[1], tiles[2],
                 "{format:?}: the edge runs in one tile ({tiles:?})"

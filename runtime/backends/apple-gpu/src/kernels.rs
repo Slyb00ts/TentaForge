@@ -339,30 +339,20 @@ fn short_cheap_product(format: BlockFormat, columns: usize) -> bool {
 
 /// **The columns from which a long pass takes the narrow tile** on a device of more cores than
 /// [`MPP_TIE_NARROW_MAX_CORES`] ([`long_pass`]). Measured on the M5 Max (40 cores, both tiles forced and alternated,
-/// `token_tiles_at_long_passes`, `evidence/TF-P02-104/apple-long-pass-token-tile-20261202.md`): at 4,096 columns and
-/// more and 4,096 token rows and more the narrow tile ran 0.64 to 1.00 of the wide tile's time in the Q8 step, BF16
-/// and Q4_K (Qwen3-Reranker 4B's down product at 8,192 rows, Q8 step: 0.684), where the wave model has them tie; Q6_K
-/// lost at 4,096 rows (up to 1.22) and won at 8,192 (0.72 to 0.93). Below 4,096 columns the narrow tile was mostly a
-/// few per cent faster, but BF16 at 4,096 x 2,560 read 1.03 and Q6_K was slower throughout (up to 1.23), so the wave
-/// model keeps them. The formats the scan did not measure (Q5_K, MXFP4, NVFP4, the affine settings) keep it too.
+/// `token_tiles_at_long_passes`): before the product took its threadgroups in bands (`NAX_TILE_BAND` in the source),
+/// the narrow tile ran 0.64 to 1.00 of the wide tile's time at 4,096 columns and more and 4,096 token rows and more in
+/// the Q8 step, BF16 and Q4_K (`evidence/TF-P02-104/apple-long-pass-token-tile-20261202.md`). The band shares the
+/// activation slabs in the cache, and in two scans with it the narrow tile at those cells ran 0.99 to 1.07 of the
+/// wide tile's time in BF16, 0.99 to 1.03 in the Q8 step and 1.10 to 1.17 in Q6_K, so they keep the wave model; Q4_K
+/// still ran 0.93 to 0.96 at 17,408 columns, 0.96 to 1.00 at 9,728 and 0.99 to 1.01 at 4,096
+/// (`evidence/TF-P02-104/apple-long-pass-after-the-band-20261203.md`). The formats no scan measured keep the model.
 const MPP_LONG_PASS_COLUMNS: usize = 4_096;
 
-/// **Whether a product is a long pass** ([`MPP_LONG_PASS_COLUMNS`]): at least that many columns and at least 4,096
-/// token rows (Q6_K: 8,192). A token tile's activation rows are a slab of `tile x columns` halves that every row tile
+/// **Whether a product is a long pass** ([`MPP_LONG_PASS_COLUMNS`]): a Q4_K product of at least that many columns and
+/// at least 4,096 token rows. A token tile's activation rows are a slab of `tile x columns` halves that every row tile
 /// of the product reads again; the narrow tile halves the slab.
 fn long_pass(format: BlockFormat, columns: usize, tokens: usize) -> bool {
-    if !matches!(
-        format,
-        BlockFormat::Q8Step | BlockFormat::Bf16 | BlockFormat::Q4K | BlockFormat::Q6K
-    ) {
-        return false;
-    }
-    let rows_from = if format == BlockFormat::Q6K {
-        8_192
-    } else {
-        4_096
-    };
-    columns >= MPP_LONG_PASS_COLUMNS && tokens >= rows_from
+    format == BlockFormat::Q4K && columns >= MPP_LONG_PASS_COLUMNS && tokens >= 4_096
 }
 
 /// [`MppKernels::token_tile`] for a device of `cores` GPU cores: a function of the product's own
@@ -4037,47 +4027,47 @@ mod token_tile_tests {
         assert_eq!(tile(20, 2_944, 1_025), MPP_TOKENS_TILE);
     }
 
-    /// **A long pass takes the narrow tile above 16 cores** (`MPP_LONG_PASS_COLUMNS`): Qwen3-Reranker 4B's o and down
-    /// products at 4,096 and 8,192 rows in the Q8 step and BF16, Q4_K alike, Q6_K from 8,192 rows; below 4,096 columns,
-    /// below 4,096 rows, and at 16 cores or fewer the wave model decides as before.
+    /// **A long Q4_K pass takes the narrow tile above 16 cores** (`MPP_LONG_PASS_COLUMNS`): Qwen3-Reranker 4B's o and
+    /// down shapes and the 27B's 17,408 columns at 4,096 to 8,192 rows; the Q8 step, BF16 and Q6_K, which the band left
+    /// no faster in the narrow tile, and Q4_K below 4,096 columns or 4,096 rows or at 16 cores or fewer, take the wave
+    /// model's tile.
     #[test]
     fn a_long_pass_takes_the_narrow_tile_on_many_cores() {
-        for format in [BlockFormat::Q8Step, BlockFormat::Bf16, BlockFormat::Q4K] {
-            for (rows, columns) in [(2_560, 4_096), (2_560, 9_728), (5_120, 17_408)] {
-                for tokens in [4_096, 8_100, 8_192] {
+        let wave = |cores: usize, rows: usize, tokens: usize| {
+            let row_tiles = rows.div_ceil(super::MPP_ROWS_TILE);
+            let cost = |tile: usize| (row_tiles * tokens.div_ceil(tile)).div_ceil(cores) * tile;
+            (cost(MPP_TOKENS_TILE_NARROW), cost(MPP_TOKENS_TILE))
+        };
+        for (rows, columns) in [(2_560, 4_096), (2_560, 9_728), (5_120, 17_408)] {
+            for tokens in [4_096, 8_100, 8_192] {
+                assert_eq!(
+                    token_tile_for(40, BlockFormat::Q4K, rows, columns, tokens),
+                    MPP_TOKENS_TILE_NARROW,
+                    "Q4K {tokens}x{rows}x{columns}"
+                );
+                for format in [BlockFormat::Q8Step, BlockFormat::Bf16, BlockFormat::Q6K] {
                     assert_eq!(
                         token_tile_for(40, format, rows, columns, tokens),
-                        MPP_TOKENS_TILE_NARROW,
-                        "{format:?} {tokens}x{rows}x{columns}"
+                        token_tile_for(40, format, rows, 2_560, tokens),
+                        "{format:?} {tokens}x{rows}x{columns}: the wave model's tile"
                     );
                 }
             }
         }
+        // the reranker's o and down, where the band made the wide tile the faster: the wave model ties there and keeps it
+        assert_eq!(wave(40, 2_560, 8_192).0, wave(40, 2_560, 8_192).1);
         assert_eq!(
-            token_tile_for(40, BlockFormat::Q6K, 2_560, 9_728, 8_192),
-            MPP_TOKENS_TILE_NARROW
-        );
-        assert_eq!(
-            token_tile_for(40, BlockFormat::Q6K, 2_560, 9_728, 4_096),
+            token_tile_for(40, BlockFormat::Bf16, 2_560, 9_728, 8_192),
             MPP_TOKENS_TILE
         );
-        // a format the scan did not measure keeps the wave model
+        // (6,144 columns: past the short cheap products', `MPP_SHORT_PRODUCT_COLUMNS`)
         assert_eq!(
-            token_tile_for(40, BlockFormat::Q5K, 2_560, 9_728, 8_192),
-            token_tile_for(40, BlockFormat::Q5K, 2_560, 9_728, 2_048)
-        );
-        // the wave model's own choices where the rule does not reach
-        assert_eq!(
-            token_tile_for(40, BlockFormat::Q8Step, 9_728, 2_560, 8_192),
-            MPP_TOKENS_TILE
+            token_tile_for(40, BlockFormat::Q4K, 2_560, 9_728, 2_048),
+            token_tile_for(40, BlockFormat::Q4K, 2_560, 6_144, 2_048)
         );
         assert_eq!(
-            token_tile_for(40, BlockFormat::Q8Step, 2_560, 9_728, 2_048),
-            MPP_TOKENS_TILE
-        );
-        assert_eq!(
-            token_tile_for(16, BlockFormat::Q8Step, 2_560, 9_728, 8_192),
-            token_tile_for(16, BlockFormat::Q8Step, 2_560, 2_560, 8_192)
+            token_tile_for(16, BlockFormat::Q4K, 2_560, 9_728, 8_192),
+            token_tile_for(16, BlockFormat::Q4K, 2_560, 6_144, 8_192)
         );
     }
 
