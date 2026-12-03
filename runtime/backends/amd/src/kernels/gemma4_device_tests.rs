@@ -396,19 +396,26 @@ fn run(
     runner.flush().expect("ran");
 }
 
-/// **The head norm's rotary on the card**: `rows` rows of `heads` heads of `2 · half` values normed (no weight) and
-/// turned by `angles` in one dispatch, and the same norm without the rotary, both read back.
+/// **The norm of `values` (segments of `2·half`, `heads` a row) on the card**, each row turned by the angle row its
+/// row table entry names in the resident table `table` (a row of `2·half` values a position, `rows_in_table` of them):
+/// row `r`'s entry gives position `positions[r]`. Read back with the same norm without the rotary.
 fn rotary_on_card(
     context: &NativeContext,
     runner: &mut WhisperRunner<Gemma4Kernel>,
     values: &[f32],
-    angles: &[f32],
+    table: &[f32],
+    positions: &[u32],
     heads: usize,
     half: usize,
 ) -> (Vec<f32>, Vec<f32>) {
     let segments = values.len() / (2 * half);
     let data = buffer(context, &floats(values));
-    let table = buffer(context, &floats(angles));
+    let angles = buffer(context, &floats(table));
+    let entries: Vec<u8> = positions
+        .iter()
+        .flat_map(|position| gemma4_row_entry(0, *position))
+        .collect();
+    let row_table = buffer(context, &entries);
     let mut read = |rotating: bool| {
         let out = buffer(context, &floats(&vec![f32::NAN; values.len()]));
         let mut args = NormArguments::new(
@@ -421,7 +428,14 @@ fn rotary_on_card(
         )
         .expect("the arguments");
         if rotating {
-            args = args.rotating(table.va(), heads as u64).expect("the rotary");
+            args = args
+                .rotating(
+                    angles.va(),
+                    (table.len() / (2 * half)) as u64,
+                    row_table.va(),
+                    heads as u64,
+                )
+                .expect("the rotary");
         }
         run(
             runner,
@@ -434,13 +448,16 @@ fn rotary_on_card(
     (read(true), read(false))
 }
 
-/// **The head norm's rotary answers the CPU oracle's bits from the host's angle tables over the norm's own bits**,
+/// **The head norm's rotary answers the CPU oracle's bits from the resident angle table over the norm's own bits**,
 /// alone and in a batch: a sliding layer's eight query heads of 256 (every pair turning at base 10^4, the pair's
 /// halves in two waves) and its one key head, and a full layer's eight query heads of 512 at base 10^6 with the file's
-/// `rope_freqs` factors (the pair's halves in one lane), at positions from 0 to past 100,000. The want is the norm
-/// without its rotary, turned by `rotate_halves`.
+/// `rope_freqs` factors (the pair's halves in one lane), at positions from 0 to past 100,000. The table holds the
+/// positions' rows in another order than the rows (row `r`'s angles at table row `9 − r`, table row 0 NaN), so a
+/// row reads the angle row its row table entry names, never its own index. The want is the norm without its rotary,
+/// turned by `rotate_halves`.
 ///
-/// **Mutation caught.** `b' = b·c − a·s` moves half of every head.
+/// **Mutations caught.** `b' = b·c − a·s` moves half of every head; the angle row taken by the row's index moves every
+/// row.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
@@ -456,6 +473,9 @@ fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
         .map(|word| f32::from_le_bytes(*word))
         .collect();
     let positions = [0_usize, 1, 2, 7, 511, 512, 4_095, 32_768, 100_003];
+    let rows = positions.len();
+    // row r's angles at table row rows - r; table row 0 is NaN, a row no entry names
+    let entries: Vec<u32> = (0..rows).map(|row| (rows - row) as u32).collect();
     for (name, frequencies, heads) in [
         ("sliding queries", half_frequencies(256, 10_000.0), 8),
         ("sliding key", half_frequencies(256, 10_000.0), 1),
@@ -467,13 +487,25 @@ fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
     ] {
         let half = frequencies.len();
         let width = heads * 2 * half;
-        let values = activations(positions.len(), width, width as u64);
-        let mut angles = vec![0.0_f32; positions.len() * 2 * half];
+        let values = activations(rows, width, width as u64);
+        let mut angles = vec![0.0_f32; rows * 2 * half];
         for (position, row) in positions.iter().zip(angles.chunks_exact_mut(2 * half)) {
             rotary_angles(&frequencies, *position, row);
         }
-        let (batch, mut want) =
-            rotary_on_card(&context, &mut runner, &values, &angles, heads, half);
+        let mut table = vec![f32::NAN; (rows + 1) * 2 * half];
+        for (row, entry) in entries.iter().enumerate() {
+            let at = *entry as usize * 2 * half;
+            table[at..at + 2 * half].copy_from_slice(&angles[row * 2 * half..(row + 1) * 2 * half]);
+        }
+        let (batch, mut want) = rotary_on_card(
+            &context,
+            &mut runner,
+            &values,
+            &table,
+            &entries,
+            heads,
+            half,
+        );
         for (row, angles) in want
             .chunks_exact_mut(width)
             .zip(angles.chunks_exact(2 * half))
@@ -481,12 +513,13 @@ fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
             gemma4_oracle::rotate_halves(row, angles);
         }
         let mut alone_against_batch = 0;
-        for row in 0..positions.len() {
+        for row in 0..rows {
             let (alone, _) = rotary_on_card(
                 &context,
                 &mut runner,
                 &values[row * width..(row + 1) * width],
-                &angles[row * 2 * half..(row + 1) * 2 * half],
+                &table,
+                &entries[row..=row],
                 heads,
                 half,
             );
@@ -502,9 +535,8 @@ fn the_head_norms_rotary_answers_the_cpu_bits_alone_and_in_a_batch() {
             .filter(|(got, want)| got.to_bits() != want.to_bits())
             .count();
         println!(
-            "gemma4_norm_rotary {name} heads={heads} half={half} rows={} differing={differing} \
-             alone_against_batch={alone_against_batch}",
-            positions.len()
+            "gemma4_norm_rotary {name} heads={heads} half={half} rows={rows} differing={differing} \
+             alone_against_batch={alone_against_batch}"
         );
         assert_eq!((differing, alone_against_batch), (0, 0), "{name}");
     }

@@ -11,9 +11,10 @@
         s_load_dword s16, s[0:1], 0x30
         s_load_dwordx2 s[22:23], s[0:1], 0x38
         s_load_dwordx4 s[32:35], s[0:1], 0x40
-        // s[40:41] the angle rows, s38 log2 of the segments a row
+        // s[40:41] the angle table, s38 log2 of the segments a row, s[42:43] the row table
         s_load_dwordx2 s[40:41], s[0:1], 0x50
         s_load_dword s38, s[0:1], 0x58
+        s_load_dwordx2 s[42:43], s[0:1], 0x60
         s_wait_kmcnt 0x0
         s_cmp_ge_u32 ttmp9, s12
         s_cbranch_scc1 .Ln_end
@@ -575,10 +576,15 @@
         s_wait_dscnt 0x0
         s_barrier_signal -1
         s_barrier_wait -1
-        // s36 W/2, s39 its bytes, s37 the angle row's bytes: (t >> s38) * W * 4
+        // s36 W/2, s39 its bytes; s37 the row (t >> s38), its entry's position, then the angle row's bytes: position * W * 4
         s_lshr_b32 s36, s13, 1
         s_lshl_b32 s39, s36, 2
         s_lshr_b32 s37, ttmp9, s38
+        s_lshl_b32 s37, s37, 4
+        s_add_u32 s42, s42, s37
+        s_addc_u32 s43, s43, 0
+        s_load_dword s37, s[42:43], 0x8
+        s_wait_kmcnt 0x0
         s_mul_i32 s37, s37, s13
         s_lshl_b32 s37, s37, 2
         s_cmp_ge_u32 0, s18

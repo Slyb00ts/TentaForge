@@ -259,6 +259,7 @@ impl NativePrefillEngine {
             &part.metadata,
             weights,
             constants,
+            self.geometry.positions(),
         )?);
         Ok(())
     }

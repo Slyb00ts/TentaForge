@@ -35,8 +35,9 @@ fn barrier(out: &mut Source) {
 /// the input (`0x08`), the weight of `W` values or 0 (`0x10`), the scale's address or 0 (`0x18`), the segments
 /// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,048), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
 /// a second norm), `W` as binary32 (`0x30`), the half-precision tile's address or 0 (`0x38`), and the second norm's
-/// weight or 0 (`0x40`) and output (`0x48`), the angle rows (`0x50`) and `log2` of the segments a row (`0x58`) of
-/// the rotary (bit 2; never with a tile or a second norm).
+/// weight or 0 (`0x40`) and output (`0x48`), and the rotary's (bit 2; never with a tile or a second norm): the
+/// resident angle table (`0x50`, a row a position), `log2` of the segments a row (`0x58`) and the row table
+/// (`0x60`, sixteen bytes a row, the row's position at byte 8).
 ///
 /// **Where a second norm is asked**, the stored segment `h` is normed again in the same workgroup, `h` held in the
 /// lane's registers in the order the first norm loaded `x`: the squares and sums of a norm that read `h` from
@@ -59,9 +60,10 @@ pub fn norm() -> String {
     out.line("s_load_dword s16, s[0:1], 0x30");
     out.line("s_load_dwordx2 s[22:23], s[0:1], 0x38");
     out.line("s_load_dwordx4 s[32:35], s[0:1], 0x40");
-    out.comment("s[40:41] the angle rows, s38 log2 of the segments a row");
+    out.comment("s[40:41] the angle table, s38 log2 of the segments a row, s[42:43] the row table");
     out.line("s_load_dwordx2 s[40:41], s[0:1], 0x50");
     out.line("s_load_dword s38, s[0:1], 0x58");
+    out.line("s_load_dwordx2 s[42:43], s[0:1], 0x60");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_ge_u32 ttmp9, s12");
     out.line("s_cbranch_scc1 .Ln_end");
@@ -151,7 +153,8 @@ pub fn norm() -> String {
 /// **The rotary of a head norm's segment** (flag bit 2), the CPU oracle's `rotate_halves` over the stored head: the
 /// segment's values pass through the group segment, and value `e` of the head is `a·c − b·s` with its partner
 /// `b = e + W/2` where `e < W/2`, else `b·c + a·s` with `a = e − W/2`, each product and the sum rounded once; the
-/// cosine and sine of pair `i` at `i` and `W/2 + i` of the angle row `t >> s38`.
+/// cosine and sine of pair `i` at `i` and `W/2 + i` of the angle table's row of the position that row `t >> s38` of
+/// the row table names.
 fn norm_rotary(out: &mut Source) {
     out.line("s_bitcmp1_b32 s15, 2");
     out.line("s_cbranch_scc0 .Ln_rotated");
@@ -167,10 +170,15 @@ fn norm_rotary(out: &mut Source) {
         out.label(&format!(".Ln_r_passed{j}"));
     }
     barrier(out);
-    out.comment("s36 W/2, s39 its bytes, s37 the angle row's bytes: (t >> s38) * W * 4");
+    out.comment("s36 W/2, s39 its bytes; s37 the row (t >> s38), its entry's position, then the angle row's bytes: position * W * 4");
     out.line("s_lshr_b32 s36, s13, 1");
     out.line("s_lshl_b32 s39, s36, 2");
     out.line("s_lshr_b32 s37, ttmp9, s38");
+    out.line("s_lshl_b32 s37, s37, 4");
+    out.line("s_add_u32 s42, s42, s37");
+    out.line("s_addc_u32 s43, s43, 0");
+    out.line("s_load_dword s37, s[42:43], 0x8");
+    out.line("s_wait_kmcnt 0x0");
     out.line("s_mul_i32 s37, s37, s13");
     out.line("s_lshl_b32 s37, s37, 2");
     for j in 0..(NORM_WIDEST / NORM_THREADS) {

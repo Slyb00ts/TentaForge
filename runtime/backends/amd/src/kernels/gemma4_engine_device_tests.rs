@@ -127,6 +127,7 @@ impl Image {
                     .map(|pages| (pages.va(), pages.size() as u64)),
             },
             &self.constants,
+            size.positions,
         )
         .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
@@ -921,6 +922,7 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
             table: Some((short.va(), short.size() as u64)),
         },
         &image.constants,
+        POOL.positions,
     );
     match refused {
         Ok(_) => panic!("a table part past its host pages was taken"),

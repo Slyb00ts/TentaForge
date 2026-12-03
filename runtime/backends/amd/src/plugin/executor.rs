@@ -3175,7 +3175,8 @@ impl AmdBackend {
         // **A post-norm cross-encoder** (profile kind 15) is priced from its block at the window the
         // plan asks: one sequence's buffers, the graph programs' code and queue, and its weights
         // **A Gemma 4 text program** (profile kind 16) is priced from its block as the dense engine cuts it: its
-        // runner, constants and a wave's scratch (`kernels::gemma4::gemma4_working_set`), its weights as uploaded
+        // runner, constants, a wave's scratch and the angle tables of the window `positions` asks
+        // (`kernels::gemma4::gemma4_working_set`), its weights as uploaded
         if let Some(metadata) = metadata
             && metadata.gemma4.is_some()
         {
@@ -3184,8 +3185,11 @@ impl AmdBackend {
                 return Ok(Err(why));
             }
             let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
-            let mut working = crate::kernels::gemma4::gemma4_working_set(metadata, cwsr_size)
+            let window = usize::try_from(positions)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            let mut working =
+                crate::kernels::gemma4::gemma4_working_set(metadata, window, cwsr_size)
+                    .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
             working.device_weight_bytes = tenta_execution_artifact::gemma4_weight_parts(metadata)
                 .map(|[_, table]| table.offset + table.length)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;

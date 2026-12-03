@@ -23,7 +23,7 @@ use super::{Emitter, EmitterError, NativeModule};
 use crate::kernels::program::Program;
 
 /// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
-const NORM_KERNARG_BYTES: u16 = 96;
+const NORM_KERNARG_BYTES: u16 = 104;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2048;
 /// The GELU gate's argument block and workgroup.
@@ -264,8 +264,9 @@ pub(crate) struct NormArguments {
     tile: u64,
     /// The second norm's weight (or 0) and output, where one is asked.
     then: Option<(u64, u64)>,
-    /// The rotary's angle rows and `log2` of the segments a row, where one is asked.
-    rotary: Option<(u64, u32)>,
+    /// The rotary's angle table (a row a position), `log2` of the segments a row and the row table, where one is
+    /// asked.
+    rotary: Option<(u64, u32, u64)>,
 }
 
 impl NormArguments {
@@ -355,13 +356,21 @@ impl NormArguments {
         Ok(self)
     }
 
-    /// Each stored segment, a head, rotated in place after its norm by the angle row of its row (the CPU oracle's
-    /// `rotate_halves` bits over the stored head): segment `t` is head `t % heads` of row `t / heads`.
+    /// Each stored segment, a head, rotated in place after its norm by the angle row of its row's position (the CPU
+    /// oracle's `rotate_halves` bits over the stored head): segment `t` is head `t % heads` of row `t / heads`, whose
+    /// position is its entry's in `row_table` ([`gemma4_row_entry`]), and `angles` holds a row of the head's width a
+    /// position, for `positions` positions.
     ///
     /// # Errors
-    /// A head count that is not a power of two or does not divide the segments, or a rotary beside a tile or a second
-    /// norm.
-    pub(crate) fn rotating(mut self, angles: u64, heads: u64) -> Result<Self, Gemma4ArgumentError> {
+    /// A head count that is not a power of two or does not divide the segments, a rotary beside a tile or a second
+    /// norm, or a table past 32-bit offsets.
+    pub(crate) fn rotating(
+        mut self,
+        angles: u64,
+        positions: u64,
+        row_table: u64,
+        heads: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
         if !heads.is_power_of_two()
             || !u64::from(self.segments).is_multiple_of(heads)
             || self.tile != 0
@@ -371,7 +380,11 @@ impl NormArguments {
                 "a Gemma 4 norm's rotary over heads not a power of two, or beside a tile or a second norm",
             ));
         }
-        self.rotary = Some((angles, heads.trailing_zeros()));
+        below_offsets(
+            positions.saturating_mul(u64::from(self.width) * 4),
+            "a Gemma 4 rotary's angle table past 32-bit offsets",
+        )?;
+        self.rotary = Some((angles, heads.trailing_zeros(), row_table));
         Ok(self)
     }
 
@@ -398,9 +411,10 @@ impl NormArguments {
             put_u64(&mut block, 0x40, weight);
             put_u64(&mut block, 0x48, out);
         }
-        if let Some((angles, shift)) = self.rotary {
+        if let Some((angles, shift, row_table)) = self.rotary {
             put_u64(&mut block, 0x50, angles);
             put_u32(&mut block, 0x58, shift);
+            put_u64(&mut block, 0x60, row_table);
         }
         block
     }

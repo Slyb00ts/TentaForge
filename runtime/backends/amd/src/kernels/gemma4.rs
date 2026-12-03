@@ -27,7 +27,7 @@
 //! one only the rows read go on (a run's last row where it asks for logits); the final norm and the tied `Q6_K` head.
 //! The soft-cap is the pick's, not the engine's: the engine answers the raw head, as the oracle does.
 
-use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP};
+use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP, dense_geometry_of};
 use super::product::{Product, batch_width, matrix_product};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
@@ -194,8 +194,6 @@ struct Scratch {
     tokens: MemoryBuffer,
     /// The rows' (first table entry, position) pairs: the wave's, then the rows read's.
     row_table: MemoryBuffer,
-    /// The rows' sliding then full angle tables: the wave's, then the rows read's.
-    angles: MemoryBuffer,
     state: MemoryBuffer,
     kept: MemoryBuffer,
     normed: MemoryBuffer,
@@ -328,17 +326,16 @@ impl Figures {
 /// 20 ms of a 43 ms decode step on one seat, 81 ms of 108 on eight), as the dense engine's `batch_logits` measured for
 /// Bielik. The head writes its tile's rows on the card ([`Scratch::head`]) and only the rows read are copied across:
 /// a tile of sixteen rows written across the bus took 12.3 ms a decode step (2026-12-03, the dense engine's products).
-const LOGITS_AT: usize = 25;
+const LOGITS_AT: usize = 24;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
 /// `width`: a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 26] {
+fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 25] {
     let rows = GEMMA4_WAVE_ROWS;
     let f32s = |count: usize| rows * count * 4;
     [
         rows * 4,
         2 * rows * GEMMA4_ROW_ENTRY_BYTES,
-        2 * rows * 2 * (figures.sliding_half + figures.full_half) * 4,
         f32s(figures.hidden),
         f32s(figures.hidden),
         f32s(figures.hidden),
@@ -365,15 +362,63 @@ fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 26] {
     ]
 }
 
+/// **The positions of the resident angle tables** for a served window of `window` positions: the window in whole
+/// blocks, as the pool's geometry holds it ([`dense_geometry_of`]).
+///
+/// # Errors
+///
+/// A window the geometry refuses.
+pub(crate) fn angle_positions(window: usize) -> io::Result<usize> {
+    Ok(dense_geometry_of(1, window, 1)?.positions())
+}
+
+/// The bytes of the resident angle tables of `positions` positions: a cosine and a sine of every pair of both kinds.
+const fn angle_table_bytes(figures: &Figures, positions: usize) -> usize {
+    positions * 2 * (figures.sliding_half + figures.full_half) * 4
+}
+
+/// Positions of the angle tables computed on the host and written to the card at once.
+const ANGLE_POSITIONS_A_WRITE: usize = 1024;
+
+/// **The resident angle tables** of `positions` positions on the card: every position's sliding row (a cosine and a
+/// sine of each of `sliding`'s pairs, the shared `rotary_angles`), then every position's full row, written once.
+fn angle_tables(
+    context: &NativeContext,
+    positions: usize,
+    sliding: &[f64],
+    full: &[f64],
+) -> io::Result<MemoryBuffer> {
+    let bytes = positions * 2 * (sliding.len() + full.len()) * 4;
+    let mut table = device(context, bytes)?;
+    let mut at = 0;
+    for frequencies in [sliding, full] {
+        let width = 2 * frequencies.len();
+        let mut first = 0;
+        while first < positions {
+            let count = ANGLE_POSITIONS_A_WRITE.min(positions - first);
+            let mut rows = vec![0.0_f32; count * width];
+            for (offset, row) in rows.chunks_exact_mut(width.max(1)).enumerate() {
+                rotary_angles(frequencies, first + offset, row);
+            }
+            table.write(at, &words(&rows, f32::to_le_bytes))?;
+            at += rows.len() * 4;
+            first += count;
+        }
+    }
+    Ok(table)
+}
+
 /// **What a Gemma 4 program holds on the card beside its weights and its pool** (ABI 22 `plan_working_set_bytes`,
-/// priced from the image's metadata as the engine cuts it): its runner's code and queue, the constants span, and every
-/// scratch buffer of a wave, each in the pages its allocation takes.
+/// priced from the image's metadata as the engine cuts it): its runner's code and queue, the constants span, every
+/// scratch buffer of a wave and the resident angle tables of the served window of `window` positions, each in the
+/// pages its allocation takes.
 ///
 /// # Errors
 ///
 /// Metadata with no Gemma 4 block, or a figure past sixty-four bits.
 pub(crate) fn gemma4_working_set(
     metadata: &ResidentMetadata,
+    window: usize,
     cwsr_size: u32,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let block = metadata
@@ -408,6 +453,9 @@ pub(crate) fn gemma4_working_set(
         .map(|(_, bytes)| allocated(*bytes as u64))
         .collect();
     scratch.push(allocated(constants));
+    scratch.push(allocated(
+        angle_table_bytes(&figures, angle_positions(window)?) as u64,
+    ));
     // the program's argument arena, its logits and the dense engine's transfer banks (a model whose seats rewind
     // moves prefix and seat images, ABI 28 group 30 and group 43) in host memory
     let host = arguments.next_multiple_of(4096)
@@ -458,8 +506,11 @@ pub(crate) struct Gemma4Engine {
     projection: Plane,
     projection_norm: u64,
     output_norm: u64,
-    sliding_frequencies: Vec<f64>,
-    full_frequencies: Vec<f64>,
+    /// **The resident angle tables** ([`angle_tables`]): every position of the served window's sliding row, then every
+    /// position's full row, written once at the load. A head norm's rotary reads the row of its row's position.
+    angles: MemoryBuffer,
+    /// The positions the angle tables hold ([`angle_positions`]).
+    positions: usize,
     skip_from: Option<usize>,
     rows: KvRows,
     scratch: Scratch,
@@ -609,6 +660,7 @@ impl Gemma4Engine {
         metadata: &ResidentMetadata,
         weights: Gemma4Weights,
         constants: &[u8],
+        window: usize,
     ) -> io::Result<Self> {
         let block: &Gemma4Metadata = metadata
             .gemma4
@@ -800,6 +852,8 @@ impl Gemma4Engine {
             return Err(refused(TILED_SHAPE_REFUSED));
         }
         let scratch = Self::scratch(context, &figures, all * per_layer)?;
+        let positions = angle_positions(window)?;
+        let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
         let mut records = MemoryBuffer::allocate(
             context,
             records_bytes(layers.len()).next_multiple_of(4096),
@@ -817,8 +871,8 @@ impl Gemma4Engine {
             projection,
             projection_norm,
             output_norm,
-            sliding_frequencies,
-            full_frequencies,
+            angles,
+            positions,
             skip_from: skip_from(&metadata.shape),
             rows,
             scratch,
@@ -834,7 +888,6 @@ impl Gemma4Engine {
         let [
             tokens,
             row_table,
-            angles,
             state,
             kept,
             normed,
@@ -876,7 +929,6 @@ impl Gemma4Engine {
         Ok(Scratch {
             tokens: tokens?,
             row_table: row_table?,
-            angles: angles?,
             state: state?,
             kept: kept?,
             normed: normed?,
@@ -945,6 +997,11 @@ impl Gemma4Engine {
             if run.tokens.is_empty() || run.first > run.held {
                 return Err(refused(
                     "a Gemma 4 run of no token, or starting past what its seat holds",
+                ));
+            }
+            if run.first + run.tokens.len() > self.positions {
+                return Err(refused(
+                    "a Gemma 4 run past the served window its angle tables hold",
                 ));
             }
             if run.first + run.tokens.len() > run.mapped {
@@ -1052,8 +1109,7 @@ impl Gemma4Engine {
         Ok(answers)
     }
 
-    /// The entries (the seat's table row, the position) of `rows` and their angle tables (sliding, then full), written
-    /// at the `half`'th half of the row table and the angles.
+    /// The entries (the seat's table row, the position) of `rows`, written at the `half`'th half of the row table.
     fn write_rows(&mut self, rows: &[(u64, usize)], half: usize) -> io::Result<()> {
         let entries: Vec<u8> = rows
             .iter()
@@ -1061,47 +1117,15 @@ impl Gemma4Engine {
             .collect();
         self.scratch
             .row_table
-            .write(half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES, &entries)?;
-        let (sliding, full) = (self.figures.sliding_half, self.figures.full_half);
-        let mut angles = vec![0.0_f32; rows.len() * 2 * (sliding + full)];
-        let (low, high) = angles.split_at_mut(rows.len() * 2 * sliding);
-        for (row, (_, position)) in rows.iter().enumerate() {
-            if sliding > 0 {
-                rotary_angles(
-                    &self.sliding_frequencies,
-                    *position,
-                    &mut low[row * 2 * sliding..(row + 1) * 2 * sliding],
-                );
-            }
-            if full > 0 {
-                rotary_angles(
-                    &self.full_frequencies,
-                    *position,
-                    &mut high[row * 2 * full..(row + 1) * 2 * full],
-                );
-            }
-        }
-        let at = half * GEMMA4_WAVE_ROWS * 2 * (sliding + full) * 4;
-        let (low, high) = angles.split_at(rows.len() * 2 * sliding);
-        self.scratch
-            .angles
-            .write(at, &words(low, f32::to_le_bytes))?;
-        self.scratch.angles.write(
-            at + GEMMA4_WAVE_ROWS * 2 * sliding * 4,
-            &words(high, f32::to_le_bytes),
-        )?;
-        Ok(())
+            .write(half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES, &entries)
     }
 
-    /// The angle table of the `half`'th rows for a sliding or a full layer.
-    fn angles(&self, half: usize, sliding: bool) -> u64 {
-        let (low, high) = (self.figures.sliding_half, self.figures.full_half);
-        let base =
-            self.scratch.angles.va() + (half * GEMMA4_WAVE_ROWS * 2 * (low + high) * 4) as u64;
+    /// The resident angle table of a sliding or a full layer.
+    fn angles(&self, sliding: bool) -> u64 {
         if sliding {
-            base
+            self.angles.va()
         } else {
-            base + (GEMMA4_WAVE_ROWS * 2 * low * 4) as u64
+            self.angles.va() + (self.positions * 2 * self.figures.sliding_half * 4) as u64
         }
     }
 
@@ -1189,7 +1213,8 @@ impl Gemma4Engine {
     }
 
     /// **`out = rotary(norm(x) · w)` over `rows · heads` heads of `head`** in one dispatch: the head norm, then
-    /// the CPU oracle's `rotate_halves` bits over the stored head by row `t / heads`'s angles at `angles`.
+    /// the CPU oracle's `rotate_halves` bits over the stored head by the angle row of row `t / heads`'s position in
+    /// `row_table`, from the resident table `angles`.
     #[allow(clippy::too_many_arguments)]
     fn head_norm_rotary(
         &mut self,
@@ -1200,6 +1225,7 @@ impl Gemma4Engine {
         heads: usize,
         head: usize,
         angles: u64,
+        row_table: u64,
     ) -> io::Result<()> {
         let args = NormArguments::new(
             out,
@@ -1209,7 +1235,7 @@ impl Gemma4Engine {
             head as u64,
             self.figures.epsilon,
         )
-        .and_then(|args| args.rotating(angles, heads as u64))
+        .and_then(|args| args.rotating(angles, self.positions as u64, row_table, heads as u64))
         .map_err(argument)?;
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
@@ -1421,7 +1447,7 @@ impl Gemma4Engine {
             .collect())
     }
 
-    /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table and angles of the `half`'th
+    /// **One layer** over `rows` rows of `state` and their per-layer inputs, the row table of the `half`'th
     /// rows (the wave's, or the rows read past the skip).
     #[allow(clippy::too_many_lines)]
     fn layer(
@@ -1478,7 +1504,7 @@ impl Gemma4Engine {
         );
         let row_table =
             s(&scratch.row_table) + (half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES) as u64;
-        let angles = self.angles(half, sliding);
+        let angles = self.angles(sliding);
         let heads = figures.query_heads;
         let kv_width = figures.kv_heads * head;
         let tile = s(&scratch.tile);
@@ -1490,10 +1516,19 @@ impl Gemma4Engine {
             self.product(value, v, rows)?;
         }
         // the query's head norm and its rotary in one dispatch
-        self.head_norm_rotary(qn, q, Some(norms.1), rows, heads, head, angles)?;
+        self.head_norm_rotary(qn, q, Some(norms.1), rows, heads, head, angles, row_table)?;
         let pool_place = pool.place(place)?;
         if let Some((_, _, key_norm)) = key_value {
-            self.head_norm_rotary(kn, k, Some(key_norm), rows, figures.kv_heads, head, angles)?;
+            self.head_norm_rotary(
+                kn,
+                k,
+                Some(key_norm),
+                rows,
+                figures.kv_heads,
+                head,
+                angles,
+                row_table,
+            )?;
             self.norm(vn, v, None, rows * figures.kv_heads, head, false, None)?;
             let args =
                 KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
