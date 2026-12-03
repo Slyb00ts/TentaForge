@@ -464,6 +464,10 @@ pub enum AmdPluginRefusal {
     /// ABI 21 group 23: a `span_model` refused before it changed anything, or a word a spanned
     /// model does not offer in this build (a drafter, a prefix store, an encode). `INVALID`.
     SpanRefused(String),
+    /// **A pass over the pool's staged seat that this engine's program does not run** (Gemma 4's: it reads no
+    /// stage window yet), refused before the word asked any room, mapped any row or started any copy: nothing
+    /// moved, and the seat steps as any seat once its promise no longer stages it. `INVALID`.
+    StagedSeatRefused(&'static str),
     /// ABI 21 group 23: a stage of a spanned model failed part way through a word, so the stages
     /// no longer hold one state. **The whole model is fenced**: every later word on it answers
     /// this, `DEVICE_LOST`, until it is released.
@@ -590,6 +594,7 @@ impl AmdPluginRefusal {
             | Self::DrafterSplitStaysWithItsGroup
             | Self::DrafterImageGivenBack
             | Self::SpanRefused(_)
+            | Self::StagedSeatRefused(_)
             | Self::CacheRefused(_)
             | Self::PoolFault(_)
             | Self::PrecisionRefused(_)
@@ -716,6 +721,7 @@ impl AmdPluginRefusal {
             | Self::SeatImageNone(_)
             | Self::ImportNeverFits(_)
             | Self::ImportIntoHeldSeat(_)
+            | Self::StagedSeatRefused(_)
             | Self::TransferTicket(_) => ReasonRule::Fixed(Reason::OTHER),
             // a drafter's own rule, named by its sentence
             Self::DrafterSplitStaysWithItsGroup | Self::DrafterImageGivenBack => {
@@ -897,6 +903,9 @@ impl std::fmt::Display for AmdPluginRefusal {
             Self::SeatInUse(reason) => write!(formatter, "the seat is in use: {reason}"),
             Self::VerifyRefused(reason) => write!(formatter, "the verify word refused: {reason}"),
             Self::SpanRefused(reason) => write!(formatter, "the device span refused: {reason}"),
+            Self::StagedSeatRefused(reason) => {
+                write!(formatter, "the staged seat's pass refused: {reason}")
+            }
             Self::PrecisionRefused(reason) => {
                 write!(formatter, "the precision plan refused: {reason}")
             }

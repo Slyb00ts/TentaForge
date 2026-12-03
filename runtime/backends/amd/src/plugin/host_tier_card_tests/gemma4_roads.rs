@@ -34,7 +34,7 @@ const ROW_ELEMENTS: usize = 512;
 
 /// **Gemma 4 E2B loaded through the words on the host's card**: the manifest Gemma 4's producer writes and the snapshot
 /// its session plans with (`gemma4_artifact::gemma4_load_snapshot`). Answers the model and its vocabulary.
-fn load_gemma4(
+pub(in crate::plugin) fn load_gemma4(
     host: &mut Host,
     seats: u32,
     context: u64,

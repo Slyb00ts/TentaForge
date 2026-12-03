@@ -49,6 +49,11 @@ pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
 
+/// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
+/// disk tier): the program runs no staged pass yet, so the host offers it no store (`backend::gemma4_text_takes_stores`).
+pub(crate) const GEMMA4_STAGED_PASS_REFUSED: &str = "a Gemma 4 pass over a seat staged from the key/value disk tier is \
+     not run yet: the program reads no stage window";
+
 impl NativePrefillEngine {
     /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, never a stage of a span or a rank
     /// of a group; the engine's one pool cut over the model's `KvRows` (a key and a value arena a row, half precision,
@@ -305,6 +310,18 @@ impl NativePrefillEngine {
                 "a Gemma 4 run starting past what its seat holds",
             ));
         }
+        // **no staged pass, refused before anything moves**: a staged seat's row names its blocks on the disk tier
+        // as the stage window's slots (`staged_or`), which only `kv_stage::submit_staged_pass` fills, layer by
+        // layer, and this program's dispatches go through its own runner. A peek at the table, nothing taken: before
+        // the room road (which sinks a staged seat's own blocks for its room), any mapping and any rise
+        if let Some(staged) = self.pool.table.staged_region()
+            && runs.iter().any(|(seat, ..)| seat.index() == staged)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::plugin::AmdPluginRefusal::StagedSeatRefused(GEMMA4_STAGED_PASS_REFUSED),
+            ));
+        }
         let ready: Vec<(Seat, usize, usize)> = runs
             .iter()
             .map(|&(seat, tokens, first, _)| (seat, first, first + tokens.len()))
@@ -502,5 +519,52 @@ impl NativePrefillEngine {
                 "the batched head of a Gemma 4 program read before a batched decode answered",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// **A Gemma 4 step refuses a staged seat by name before anything moves**: the peek reads the table's staged
+    /// region alone (nothing taken from the stage), before the room road, the rows' mapping and the program's step,
+    /// and the refusal crosses as the plugin's own (`device_refusal` hands an `AmdPluginRefusal` through, `INVALID`,
+    /// never a lost device). The seat stepping again once unstaged is the card test's
+    /// (`dense_store_card_tests::a_gemma4_staged_seat_is_refused_and_steps_once_unstaged`).
+    ///
+    /// **Mutation caught:** the peek moved after `ready_rows` or `row_for`, a stage's pass taken to decide, or an
+    /// untyped error (a lost device).
+    #[test]
+    fn a_gemma4_step_refuses_a_staged_seat_before_anything_moves() {
+        let source = include_str!("gemma4_program.rs");
+        let step = source
+            .split_once("pub(crate) fn gemma4_step(")
+            .expect("the step")
+            .1
+            .split_once("\n    }\n")
+            .expect("the step's end")
+            .0;
+        let peek = step
+            .find("self.pool.table.staged_region()")
+            .expect("the step peeks at the staged region");
+        let refused = step
+            .find("AmdPluginRefusal::StagedSeatRefused(GEMMA4_STAGED_PASS_REFUSED)")
+            .expect("the typed refusal");
+        let ready = step
+            .find("self.ready_rows(&ready)?")
+            .expect("the room road");
+        let mapped = step.find("self.row_for(seat,").expect("the rows mapped");
+        let dispatched = step
+            .find("engine.step(&view, &stepped)")
+            .expect("the dispatch");
+        assert!(peek < refused && refused < ready && ready < mapped && mapped < dispatched);
+        assert!(!step.contains("take_pass") && !step.contains("self.kv_stage"));
+        let crossed = crate::plugin::error::device_refusal(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            crate::plugin::AmdPluginRefusal::StagedSeatRefused(super::GEMMA4_STAGED_PASS_REFUSED),
+        ));
+        assert_eq!(
+            crossed,
+            crate::plugin::AmdPluginRefusal::StagedSeatRefused(super::GEMMA4_STAGED_PASS_REFUSED)
+        );
+        assert_eq!(crossed.status(), tenta_device::plugin::Status::INVALID);
     }
 }

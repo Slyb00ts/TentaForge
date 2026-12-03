@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_store_card_tests.rs
-// Description: A host key/value store under the dense engine's pool, on card 0 (ADR-0069 amendment of 2026-11-25, step 3): Bielik 7B's idle seat gives its blocks to the store, is reused below what it holds, and answers the rows of a pool that spilled nothing.
+// Description: A host key/value store under the dense engine's pool, on card 0 (ADR-0069 amendment of 2026-11-25, step 3): Bielik 7B's idle seat (and Gemma 4 E2B's, ADR-0016 amendment of 2026-12-02) gives its blocks to the store, is reused below what it holds, and answers the rows of a pool that spilled nothing.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib plugin::dense_store_card_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -96,6 +96,84 @@ const TAIL: usize = 400;
 /// The steps a reuse decodes.
 const STEPS: usize = 24;
 
+/// **The model a script runs**: Bielik 7B's file, or Gemma 4 E2B's (ADR-0016 amendment of 2026-12-02: kind 16 a
+/// dense model like the others, the stores below its card the dense engine's roads).
+#[derive(Clone, Copy, Debug)]
+enum Model<'a> {
+    Bielik(&'a std::path::Path),
+    Gemma4,
+}
+
+impl Model<'_> {
+    /// **A budget or a store of the script at this model's block** (the Bielik figures, which the script's block counts
+    /// were written for, scaled by the bytes a block costs `P`): Bielik 7B's `P` of 2 GiB holds 767 blocks and Gemma 4
+    /// E2B's (nine rows of 512 elements a position) holds 1,023 at 288 MiB, so its block costs 27/256 of Bielik's and
+    /// the same `P` scaled by that holds the same blocks.
+    const fn scaled(self, bytes: u64) -> u64 {
+        match self {
+            Self::Bielik(_) => bytes,
+            Self::Gemma4 => bytes / 256 * 27,
+        }
+    }
+
+    /// **The most blocks of seat 1 below the card after the second reuse's chunk and steps**, under the host store
+    /// alone: Bielik's chunk is one pass wide enough for the card to hold its blocks, so none from the chunk's base
+    /// leaves; Gemma 4's chunk of 400 tokens is two passes, and the second one's room road gives the seat's own oldest
+    /// card blocks below the block it writes (`SeatPool::card_room_for`'s order), so the first pass's blocks may leave
+    /// again, never a block at or past the second pass's base.
+    const fn kept_below(self) -> usize {
+        match self {
+            Self::Bielik(_) => CHUNK_BASE / BLOCK,
+            Self::Gemma4 => (CHUNK_BASE + crate::kernels::working::CHUNK_TOKENS) / BLOCK,
+        }
+    }
+
+    /// **A host store of the script at this model's slot** (the Bielik figures scaled by the bytes a stored block
+    /// holds): a store slot holds a block's rows alone, 9/64 of Bielik's for Gemma 4 E2B, so the store holds the same
+    /// slots. (Scaled by the card's 27/256 instead, the shallow store holds 256 slots, fewer than one idle seat's 313
+    /// blocks, and that seat's rise before its step never finds its slots.)
+    const fn stored(self, bytes: u64) -> u64 {
+        match self {
+            Self::Bielik(_) => bytes,
+            Self::Gemma4 => bytes / 64 * 9,
+        }
+    }
+
+    /// The model's name in a line (never its file's path).
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Bielik(_) => "Bielik 7B",
+            Self::Gemma4 => "Gemma 4 E2B",
+        }
+    }
+
+    /// The model loaded through the words on `host`'s card, with its vocabulary.
+    fn load(
+        self,
+        host: &mut Host,
+        seats: u32,
+    ) -> Result<(super::vision_card_tests::Resident, usize), super::async_card_tests::SealRefused>
+    {
+        match self {
+            Self::Bielik(file) => try_load_qwen_spanning(host, file, seats, WINDOW, false, PASS)
+                .map(|(text, vocabulary, _)| (text, vocabulary)),
+            Self::Gemma4 => {
+                super::host_tier_card_tests::gemma4_roads::load_gemma4(host, seats, WINDOW)
+            }
+        }
+    }
+
+    /// **The blocks a seat holds after the second reuse's chunk at `base` of `tokens`**: Bielik's dense pass is as
+    /// wide as the next power of two of its tokens, so the chunk claims that many positions from its base; Gemma 4's
+    /// program claims its tokens alone.
+    const fn claimed(self, base: usize, tokens: usize) -> usize {
+        match self {
+            Self::Bielik(_) => (base + tokens.next_power_of_two()).div_ceil(BLOCK),
+            Self::Gemma4 => (base + tokens).div_ceil(BLOCK),
+        }
+    }
+}
+
 /// What one run read and what its three reuses waited for.
 struct Run {
     rows: Vec<Vec<f32>>,
@@ -124,15 +202,16 @@ const fn sized(bytes: u64, fp8: bool) -> u64 {
 /// (and the disk tier) under the smaller `P`; `wide` is the disk tier's script and its
 /// reference's (six seats, two of them writing a prompt and going idle beside seat 1); `fp8`
 /// requires the FP8 key and value cache of the plan.
-fn script(below: Below, wide: bool, fp8: bool, file: &std::path::Path) -> Run {
+fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
+    let sized = |bytes: u64, fp8: bool| model.scaled(sized(bytes, fp8));
     let streamed = below != Below::Nothing;
     let seats: u32 = if wide { 6 } else { 4 };
     let _lock = executor::plugin_lock();
     executor::reset();
     super::resident::kv_host_store_for_tests::set(match below {
         Below::Nothing => 0,
-        Below::Store => sized(HOST_STORE_BYTES, fp8),
-        Below::Disk => sized(SHALLOW_STORE_BYTES, fp8),
+        Below::Store => model.stored(self::sized(HOST_STORE_BYTES, fp8)),
+        Below::Disk => model.stored(self::sized(SHALLOW_STORE_BYTES, fp8)),
     });
     super::resident::kv_disk_store_for_tests::set(
         (below == Below::Disk).then_some((DISK_STORE_BYTES, false)),
@@ -175,10 +254,10 @@ fn script(below: Below, wide: bool, fp8: bool, file: &std::path::Path) -> Run {
             fp8,
         ),
     ));
-    let loaded = try_load_qwen_spanning(&mut host, file, seats, WINDOW, false, PASS);
+    let loaded = model.load(&mut host, seats);
     super::resident::kv_host_store_for_tests::set(0);
     super::resident::kv_disk_store_for_tests::set(None);
-    let (text, vocabulary, _) = match loaded {
+    let (text, vocabulary) = match loaded {
         Ok(loaded) => loaded,
         Err((refusal, detail)) => panic!("sealed: {refusal:?}: {detail}"),
     };
@@ -393,11 +472,11 @@ fn script(below: Below, wide: bool, fp8: bool, file: &std::path::Path) -> Run {
     );
     let (_, _, cut_to) = tier(&text, 1);
     if streamed {
-        // (a dense pass is as wide as the next power of two of its tokens, so the chunk claims
-        // 512 positions from its base: 63 blocks, where the seat held 64 before the cut)
+        // (Bielik's dense pass is as wide as the next power of two of its tokens, so the chunk
+        // claims 512 positions from its base: 63 blocks, where the seat held 64 before the cut)
         assert_eq!(
             cut_to,
-            (CHUNK_BASE + TAIL.next_power_of_two()).div_ceil(BLOCK),
+            model.claimed(CHUNK_BASE, TAIL),
             "the device cut the seat to the chunk's base before the pass (its blocks from there \
              lay in the store): it holds the blocks below the base and the pass's"
         );
@@ -424,7 +503,7 @@ fn script(below: Below, wide: bool, fp8: bool, file: &std::path::Path) -> Run {
         // own blocks behind its keep tail leave again ahead of need while it decodes: there the
         // cut is read from `cut_to` above and the blocks below the card are its oldest)
         assert!(
-            leading == in_store && (below == Below::Disk || in_store <= CHUNK_BASE / BLOCK),
+            leading == in_store && (below == Below::Disk || in_store <= model.kept_below()),
             "the blocks from the chunk's base were cut and written on the card: {leading} \
              leading of {in_store} below the card, block {}",
             CHUNK_BASE / BLOCK
@@ -1144,8 +1223,13 @@ fn a_dense_seat_reused_inside_a_sunk_block_answers_the_resident_rows() {
 
 /// The reference run against the run with `below` under the pool: every row bit for bit.
 fn compare(below: Below, wide: bool, fp8: bool, file: &std::path::Path) {
-    let resident = script(Below::Nothing, wide, fp8, file);
-    let streamed = script(below, wide, fp8, file);
+    compare_model(Model::Bielik(file), below, wide, fp8);
+}
+
+/// [`compare`] over `model`.
+fn compare_model(model: Model<'_>, below: Below, wide: bool, fp8: bool) {
+    let resident = script(model, Below::Nothing, wide, fp8);
+    let streamed = script(model, below, wide, fp8);
     assert_eq!(resident.rows.len(), streamed.rows.len());
     for (index, (a, b)) in resident.rows.iter().zip(&streamed.rows).enumerate() {
         assert!(
@@ -1158,7 +1242,8 @@ fn compare(below: Below, wide: bool, fp8: bool, file: &std::path::Path) {
         );
     }
     eprintln!(
-        "dense store ({below:?}, fp8 {fp8}): {} rows equal; the run's reuses waited {:?}",
+        "dense store ({}, {below:?}, fp8 {fp8}): {} rows equal; the run's reuses waited {:?}",
+        model.name(),
         resident.rows.len(),
         streamed.reuse
     );
@@ -1337,4 +1422,164 @@ fn a_dense_pool_beside_another_gives_its_tail_back_whatever_spill_is_in_flight()
     );
     drop(host);
     executor::reset();
+}
+
+/// **Gemma 4 E2B's idle seat gives its blocks to the host store and is reused below what it holds, answering the rows
+/// of a pool that spilled nothing** (ADR-0016 amendment of 2026-12-02, slice 8: role 19 for kind 16 on the dense
+/// engine's roads): the script of [`a_dense_seat_reused_inside_a_spilled_block_answers_the_resident_rows`] over the
+/// Gemma 4 program, its budgets scaled to its block (`Model::scaled`). Its step asks the same words before its first
+/// row (`NativePrefillEngine::gemma4_step` through `ready_rows`).
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock"]
+fn a_gemma4_seat_reused_inside_a_spilled_block_answers_the_resident_rows() {
+    if !std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")).exists() {
+        eprintln!("SKIPPED: Gemma 4 E2B's file is absent");
+        return;
+    }
+    compare_model(Model::Gemma4, Below::Store, false, false);
+}
+
+/// **And over a disk tier below a smaller host store** (role 21): the wide script's idle seats sink to the tier and
+/// rise before they step, the reused seat's blocks rising before its pass.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock"]
+fn a_gemma4_seat_reused_inside_a_sunk_block_answers_the_resident_rows() {
+    if !std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")).exists() {
+        eprintln!("SKIPPED: Gemma 4 E2B's file is absent");
+        return;
+    }
+    compare_model(Model::Gemma4, Below::Disk, true, false);
+}
+
+/// **A staged Gemma 4 seat is refused by name before anything moves, and steps as any seat once its promise no longer
+/// stages it** (the review of the stores commit, its High): Gemma 4's program runs no staged pass, so its step peeks at
+/// the table's staged region before the room road, any mapping and any rise
+/// (`kernels::chunk::gemma4_program::GEMMA4_STAGED_PASS_REFUSED`). Gemma 4 E2B under a `P` of 767 blocks with a host
+/// store of 512 slots and a disk tier below: seat 0 is promised 1,500 blocks, past the card and the store, so the
+/// table stages it; its prompt chunk is refused with the staged seat's sentence (`PARTIAL`, the prompt word's rule for
+/// any refusal that is no `BUSY`), and the seat holds no block after it. Promised a window the card holds, it writes a prompt and steps, every row the bits of seat 1, which ran
+/// the same script never staged.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock"]
+fn a_gemma4_staged_seat_is_refused_and_steps_once_unstaged() {
+    if !std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")).exists() {
+        eprintln!("SKIPPED: Gemma 4 E2B's file is absent");
+        return;
+    }
+    let model = Model::Gemma4;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    super::resident::kv_host_store_for_tests::set(model.stored(SHALLOW_STORE_BYTES));
+    super::resident::kv_disk_store_for_tests::set(Some((DISK_STORE_BYTES, false)));
+    let mut host = Host::open();
+    host.disk_directory =
+        Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    host.plan = Some(vec![PrecisionRoleRepr::request(
+        role::POOL_ACCOUNTING,
+        PrecisionRoleRepr::REQUIRED,
+        PrecisionRoleRepr::NATIVE,
+        [1, 0, 0, 0],
+    )]);
+    host.pool = Some((
+        WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        model.scaled(STREAMED_BUDGET),
+    ));
+    let loaded = super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, 2, 28_672);
+    super::resident::kv_host_store_for_tests::set(0);
+    super::resident::kv_disk_store_for_tests::set(None);
+    let (text, vocabulary) =
+        loaded.unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let workspace = host.seat(&text, 0);
+    for slot in 0..2 {
+        assert_eq!(
+            host.adapter
+                .acquire_seat(&workspace)
+                .expect("an answer")
+                .seat,
+            slot
+        );
+    }
+    let promise = |host: &mut Host, slot: u32, positions: u64| {
+        let answered = host
+            .adapter
+            .reserve_seat(&host.seat(&text, slot), positions)
+            .expect("an answer");
+        assert_eq!(
+            answered.granted, 1,
+            "seat {slot} is promised {positions} positions: {} blocks wanted, {} available",
+            answered.blocks_wanted, answered.blocks_available
+        );
+    };
+    let prompt = tokens_of(5, 1_000);
+    // staged: a promise past the card and the store
+    promise(&mut host, 0, (1_500 * BLOCK) as u64);
+    let refused = host
+        .prefill(
+            &text,
+            0,
+            0,
+            &prompt[..crate::kernels::working::CHUNK_TOKENS],
+            false,
+            vocabulary,
+        )
+        .expect_err("a staged seat's pass is refused");
+    let record = host
+        .adapter
+        .refusal_reason(host.device)
+        .expect("the device's reason");
+    // (the prompt word is `prefill_rows`, a word over parts: a refusal that is no `BUSY` crosses as `PARTIAL` even
+    // before any part ran, ADR-0058's amendment, `prefill_rows_failure`; the device moved nothing, held below)
+    assert_eq!(refused, Status::PARTIAL, "{:?}", record.text());
+    assert_eq!(record.code, RefusalReasonRepr::OTHER);
+    assert!(
+        record
+            .text()
+            .is_some_and(|text| text.contains("the staged seat's pass refused")),
+        "{:?}",
+        record.text()
+    );
+    assert_eq!(tier(&text, 0).2, 0, "the refused pass mapped no block");
+    // unstaged: the promise released, then one the card holds, and the same script on both seats
+    host.adapter
+        .reserve_seat(&host.seat(&text, 0), 0)
+        .expect("the promise released");
+    let mut rows = [Vec::new(), Vec::new()];
+    for slot in 0..2_u32 {
+        promise(&mut host, slot, 1_100);
+        let mut counted = Waits::default();
+        let row = write(&mut host, &text, slot, 0, &prompt, vocabulary, &mut counted);
+        let next = argmax(&row);
+        rows[slot as usize].push(row);
+        rows[slot as usize].extend(decode(
+            &mut host,
+            &text,
+            slot,
+            (next, prompt.len()),
+            4,
+            vocabulary,
+            &mut counted,
+        ));
+    }
+    assert!(rows[0].iter().flatten().all(|value| value.is_finite()));
+    assert!(
+        rows[0]
+            .iter()
+            .flatten()
+            .zip(rows[1].iter().flatten())
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the seat once staged answers the never-staged seat's rows"
+    );
+    drop(host);
+    executor::reset();
+    eprintln!(
+        "gemma4 staged seat: refused {:?}, then {} rows equal to a seat never staged",
+        record.text(),
+        rows[0].len()
+    );
 }
