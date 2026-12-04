@@ -5,7 +5,8 @@
 //              drift, under the half and the single-precision attention accumulators; a row's bits alone and in a
 //              batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; every row of prompts
 //              of 2,560 and 8,450 tokens the same however its passes of up to 1,536 rows are cut; the architecture's
-//              golden digests; and the word gather's share of a decode step.
+//              golden digests; the word gather's share of a decode step; and a sampled pick on the card (the soft-cap
+//              of ABI 71 included) the definition's draw of the step's row.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -898,4 +899,101 @@ fn the_word_gathers_share_of_a_decode_step() {
         gather_ms * 1e3,
         100.0 * gather_ms / step_ms
     );
+}
+
+/// **A sampled pick drawn on the card by Gemma 4's engine is `SampledPickRepr::of_row` of the step's row** (ABI 45 group
+/// 42, the soft-cap of ABI 71): three seats decode together for eight steps, each step's rows read, then drawn on the card
+/// under one record a row (Gemma's own cap of 30 on two rows, none on the third, temperatures, nucleus masses, top-k
+/// bounds and counters moving each step); each record is the definition's draw of the raw row under its parameters, a
+/// capped row holds `tenta_soft_cap` of its values afterwards and the uncapped row its own bits.
+#[test]
+#[ignore = "a card and the E2B file"]
+fn a_sampled_pick_on_the_card_is_the_draw_of_the_steps_row() {
+    use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
+    let image = Image::get();
+    let card = card();
+    let mut engine = image.engine(&card, None);
+    let prompts: Vec<Vec<u32>> = (0..SEATS as u32)
+        .map(|seat| prompt(51 + seat, 40))
+        .collect();
+    for (seat, tokens) in prompts.iter().enumerate() {
+        engine
+            .step_prompt(&rows_of(seat as u32, tokens, 0), tokens.len())
+            .expect("a seat's prompt");
+    }
+    let shapes = [
+        (0.8f32, 0.95f32, 0u32),
+        (1.0, 0.95, 64),
+        (0.3, 1.0, 0),
+        (1.5, 0.5, 5),
+    ];
+    let (mut drawn, mut moved) = (0usize, 0usize);
+    for step in 0..8usize {
+        let rows: Vec<StepRow> = (0..SEATS)
+            .map(|seat| StepRow {
+                slot: seat as u32,
+                token: prompt(61 + seat as u32, 9)[1 + step],
+                position: (prompts[seat].len() + step) as u32,
+            })
+            .collect();
+        engine.step(&rows, 1).expect("the decode step");
+        let raw: Vec<Vec<f32>> = (0..SEATS)
+            .map(|row| engine.logits(row).expect("a row"))
+            .collect();
+        let picks: Vec<(u32, SamplingParamsRepr)> = (0..SEATS)
+            .map(|row| {
+                let (temperature, top_p, top_k) = shapes[(step + row) % shapes.len()];
+                (
+                    row as u32,
+                    SamplingParamsRepr {
+                        temperature,
+                        top_p,
+                        top_k,
+                        soft_cap: if row == 2 { 0.0 } else { 30.0 },
+                        seed: 1234 + row as u64,
+                        position: step as u64,
+                    },
+                )
+            })
+            .collect();
+        let records = engine.sampled_picks(&picks).expect("the card's draws");
+        for ((row, params), record) in picks.iter().zip(&records) {
+            let raw = &raw[*row as usize];
+            let want = SampledPickRepr::of_row(raw, params);
+            let [token, candidates, draws, reserved] = *record;
+            assert_eq!(
+                SampledPickRepr {
+                    token,
+                    candidates,
+                    draws,
+                    reserved
+                },
+                want,
+                "step {step} row {row} under {params:?}"
+            );
+            let held = engine
+                .logits(*row as usize)
+                .expect("the row after the draw");
+            let expected: Vec<u32> = raw
+                .iter()
+                .map(|value| tenta_numerics::tenta_soft_cap(*value, params.soft_cap).to_bits())
+                .collect();
+            assert_eq!(bits(&held), expected, "step {step} row {row}: the row held");
+            if params.soft_cap != 0.0 {
+                let uncapped = SampledPickRepr::of_row(
+                    raw,
+                    &SamplingParamsRepr {
+                        soft_cap: 0.0,
+                        ..*params
+                    },
+                );
+                moved += usize::from(uncapped.candidates != want.candidates);
+            }
+            drawn += 1;
+        }
+    }
+    println!(
+        "{drawn} draws equal the definition's; the cap moved the candidates of {moved} capped draws"
+    );
+    assert!(moved > 0, "the cap moved no capped draw's candidates");
 }

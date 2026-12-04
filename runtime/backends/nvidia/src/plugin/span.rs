@@ -1257,6 +1257,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::sampled_picks(&mut **engine, picks),
+            Self::Dense(engine) => StepEngine::sampled_picks(&mut **engine, picks),
             Self::Group(group) => group.told(|engine| engine.sampled_picks(picks)),
             _ => Ok(None),
         }

@@ -35,7 +35,7 @@ use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::attention;
 use crate::emitter::kernels::{
     elementwise, greedy_pick, kquant_gemm, kv_e4m3, paged_flash, paged_flash_decode,
-    paged_flash_split, rms_norm, rotary,
+    paged_flash_split, rms_norm, rotary, sampled_pick,
 };
 use crate::engine::kv_stream::{KvStreamSide, StreamAttention};
 use crate::engine::pass_attention::{KeyAppend, KeyRows, PassAttention, layer_rounds, write_runs};
@@ -300,6 +300,8 @@ impl DenseShape {
             4 * rows,
             4 * rows,
             4 * rows * limits.max_blocks as u64,
+            sampled_pick::PARAMS_BYTES as u64 * rows,
+            sampled_pick::SAMPLED_RECORD_BYTES as u64 * rows,
             rotary,
             rotary,
         ]
@@ -613,12 +615,15 @@ struct DenseBuffers {
     pos: DeviceBuffer,
     lens: DeviceBuffer,
     table: DeviceBuffer,
+    /// The sampled pick kernel and its parameter and record buffers (ABI 45 group 42, the soft-cap of ABI 71).
+    sampler: crate::sampled_picker::SampledPicker,
 }
 
 impl DenseBuffers {
     /// **The bytes of the buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits**, in the fields'
-    /// order (the two pick records apart): what [`Self::new`] allocates and a program's working set prices.
-    fn sizes(limits: &EngineLimits, vocabulary: u32) -> [u64; 8] {
+    /// order (the two pick records apart, the sampled picker's parameters and records last): what [`Self::new`]
+    /// allocates and a program's working set prices.
+    fn sizes(limits: &EngineLimits, vocabulary: u32) -> [u64; 10] {
         let rows = limits.max_rows as u64;
         [
             u64::from(vocabulary) * 4 * rows,
@@ -629,13 +634,25 @@ impl DenseBuffers {
             4 * rows,
             4 * rows,
             4 * rows * limits.max_blocks as u64,
+            sampled_pick::PARAMS_BYTES as u64 * rows,
+            sampled_pick::SAMPLED_RECORD_BYTES as u64 * rows,
         ]
     }
 
     /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits.
     fn new(card: &Arc<Card>, limits: &EngineLimits, vocabulary: u32) -> R<Self> {
-        let [logits, first, second, ids, chain_src, pos, lens, table] =
-            Self::sizes(limits, vocabulary).map(|bytes| usize::try_from(bytes).map_err(fail));
+        let [
+            logits,
+            first,
+            second,
+            ids,
+            chain_src,
+            pos,
+            lens,
+            table,
+            _,
+            _,
+        ] = Self::sizes(limits, vocabulary).map(|bytes| usize::try_from(bytes).map_err(fail));
         Ok(Self {
             logits: held::step_zeros(card, logits?)?,
             picked: [
@@ -647,6 +664,11 @@ impl DenseBuffers {
             pos: held::step_zeros(card, pos?)?,
             lens: held::step_zeros(card, lens?)?,
             table: held::step_zeros(card, table?)?,
+            sampler: crate::sampled_picker::SampledPicker::new(
+                card,
+                target_of(card)?,
+                limits.max_rows,
+            )?,
         })
     }
 }
@@ -1941,6 +1963,44 @@ impl DenseEngine {
         self.queue_picks(rows.len())?;
         self.card.synchronize()?;
         self.read_picks(rows.len())
+    }
+
+    /// **The sampled pick of each listed row of the last step** (ABI 45 group 42), `(row, parameters)` each, drawn on the
+    /// card by `sampled_pick_f32` behind the step on the engine's stream and answered as the four words of
+    /// `SampledPickRepr`: the record `SampledPickRepr::of_row` gives that row under those parameters, its soft-cap (ABI
+    /// 71) included, bit for bit. A row is numbered as [`Self::logits`] numbers it.
+    ///
+    /// # Errors
+    /// A row with no logits or outside the limits (as [`Self::logits`]), a capped row named twice, or a driver refusal.
+    pub fn sampled_picks(
+        &self,
+        picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
+    ) -> R<Vec<[u32; 4]>> {
+        let per = match self.read {
+            RowsRead::Last => self.last_per_seat,
+            RowsRead::Every => 1,
+            RowsRead::None => {
+                return Err(EngineError(
+                    "the last step read no row, so none has a sampled pick".into(),
+                ));
+            }
+        };
+        let mut held = Vec::with_capacity(picks.len());
+        for (row, params) in picks {
+            let row = *row as usize;
+            if row >= self.limits.max_rows || row % per != per - 1 {
+                return Err(EngineError(format!(
+                    "row {row} has no logits to draw from (the last step carried {per} rows a seat)"
+                )));
+            }
+            held.push(((row / per) as u32, *params));
+        }
+        self.buffers.sampler.pick(
+            &self.stream,
+            &self.buffers.logits,
+            self.program.vocabulary(),
+            &held,
+        )
     }
 
     /// Queues the pick kernel over the first `rows` rows of the logits on the engine's stream, into the current pick

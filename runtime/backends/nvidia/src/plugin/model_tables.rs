@@ -2914,8 +2914,6 @@ extern "C" fn step_sampled(
         )
         .is_err()
             || !ffi::can_write(out)
-            // no soft-cap in the card's picks (`sampled-soft-cap` absent, ABI 71): the host takes such a row
-            || tenta_device::plugin::repr::any_soft_cap(&params)
         {
             return Status::INVALID;
         }
@@ -2997,8 +2995,6 @@ extern "C" fn verify_sampled(
             None,
         )
         .is_err()
-            // no soft-cap in the card's picks (`sampled-soft-cap` absent, ABI 71): the host takes such a row
-            || tenta_device::plugin::repr::any_soft_cap(&params)
         {
             return Status::INVALID;
         }

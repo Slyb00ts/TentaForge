@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::sampled_pick::{
     PARAMS_BYTES, SAMPLED_RECORD_BYTES, launch_config, params_record, sampled_pick_f32,
+    sampled_soft_cap_f32, soft_cap_launch_config,
 };
 use crate::engine::{EngineError, fail};
 use crate::kernel::Target;
@@ -22,6 +23,9 @@ type R<T> = Result<T, EngineError>;
 pub(crate) struct SampledPicker {
     function: Function,
     _module: Arc<LoadedModule>,
+    /// The soft-cap pass over capped records' rows (ABI 71), launched before the pick where a record carries a cap.
+    soft_cap: Function,
+    _soft_cap_module: Arc<LoadedModule>,
     params: DeviceBuffer,
     records: DeviceBuffer,
     capacity: usize,
@@ -37,9 +41,13 @@ impl SampledPicker {
     pub(crate) fn new(card: &Arc<Card>, target: Target, capacity: usize) -> R<Self> {
         let kernel = sampled_pick_f32(target).map_err(fail)?;
         let module = card.load_ptx(kernel.image.text()).map_err(fail)?;
+        let cap = sampled_soft_cap_f32(target).map_err(fail)?;
+        let cap_module = card.load_ptx(cap.image.text()).map_err(fail)?;
         Ok(Self {
             function: module.function(&kernel.descriptor.name).map_err(fail)?,
             _module: module,
+            soft_cap: cap_module.function(&cap.descriptor.name).map_err(fail)?,
+            _soft_cap_module: cap_module,
             params: crate::engine::step_zeros(card, PARAMS_BYTES * capacity)?,
             records: crate::engine::step_zeros(card, SAMPLED_RECORD_BYTES * capacity)?,
             capacity,
@@ -99,10 +107,12 @@ impl SampledPicker {
 
     /// **The sampled picks of the listed rows**, `(row of the logits, parameters of that row)` each, in order: one
     /// block a row on `stream` behind what is queued there, waited for, and the records read. Each record is
-    /// `SampledPickRepr::of_row` of the row under its parameters, bit for bit. `width` is the row's width.
+    /// `SampledPickRepr::of_row` of the row under its parameters, bit for bit. `width` is the row's width. A record
+    /// that carries a soft-cap (ABI 71) caps its row in place, so the row holds the capped values afterwards.
     ///
     /// # Errors
-    /// More rows than the picker holds, or a driver refusal.
+    /// More rows than the picker holds, a row named twice in a launch where a record carries a soft-cap (the soft-cap
+    /// pass caps each record's row in place), or a driver refusal.
     pub(crate) fn pick(
         &self,
         stream: &Stream,
@@ -117,6 +127,19 @@ impl SampledPicker {
                 self.capacity
             )));
         }
+        let capped = tenta_device::plugin::repr::any_soft_cap(
+            &picks.iter().map(|(_, params)| *params).collect::<Vec<_>>(),
+        );
+        if capped {
+            let mut rows: Vec<u32> = picks.iter().map(|(row, _)| *row).collect();
+            rows.sort_unstable();
+            if rows.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(EngineError(
+                    "a capped launch names a row twice: the soft-cap pass caps each record's row in place"
+                        .into(),
+                ));
+            }
+        }
         let Some(launch) = launch_config(picks.len() as u32) else {
             return Ok(Vec::new());
         };
@@ -129,6 +152,17 @@ impl SampledPicker {
             .map_err(fail)?
             .write(&records)
             .map_err(fail)?;
+        if capped {
+            let cap_launch =
+                soft_cap_launch_config(picks.len() as u32, width).ok_or("soft-cap launch")?;
+            self.soft_cap.launch(
+                cap_launch.grid,
+                cap_launch.block,
+                0,
+                &[Arg::Ptr(logits), Arg::Ptr(&self.params), Arg::U32(width)],
+                Some(stream),
+            )?;
+        }
         self.function.launch(
             launch.grid,
             launch.block,

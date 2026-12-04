@@ -2,7 +2,8 @@
 // File: sampled_pick.rs
 // Description: The sampled pick kernel on a card (ABI 45, group 42): `sampled_pick_f32` against the one definition,
 //              `SampledPickRepr::of_row`, bit for bit. Vocabulary-wide rows of every adversarial shape under many
-//              parameter sets and counters, and a row's pick the same alone, in reverse order and beside other rows.
+//              parameter sets and counters, and a row's pick the same alone, in reverse order and beside other rows;
+//              the soft-cap (ABI 71) the bits of `tenta_numerics::tenta_soft_cap`, and a capped pick the capped row's.
 //              Ignored by default (a GPU process); run with `--ignored`, one test at a time, on one card.
 // Example: CUDA_VISIBLE_DEVICES=<card> cargo test -p tenta-backend-nvidia --test sampled_pick -- --ignored --test-threads=1
 // =============================================================================
@@ -11,6 +12,7 @@
 use tenta_backend_nvidia::driver::{Arg, Driver, Function};
 use tenta_backend_nvidia::emitter::kernels::sampled_pick::{
     PARAMS_BYTES, SAMPLED_RECORD_BYTES, launch_config, params_record, sampled_pick_f32,
+    sampled_soft_cap_f32, soft_cap_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
@@ -147,12 +149,14 @@ fn parameter_sets(rng: &mut Xorshift) -> Vec<SamplingParamsRepr> {
         .collect()
 }
 
-fn function_for(
-    card: &std::sync::Arc<tenta_backend_nvidia::driver::Card>,
-) -> (
-    Function,
-    std::sync::Arc<tenta_backend_nvidia::driver::LoadedModule>,
-) {
+/// The pick and the soft-cap pass the picker launches before it where a record carries a cap.
+struct Kernels {
+    pick: Function,
+    cap: Function,
+    _modules: [std::sync::Arc<tenta_backend_nvidia::driver::LoadedModule>; 2],
+}
+
+fn function_for(card: &std::sync::Arc<tenta_backend_nvidia::driver::Card>) -> Kernels {
     let target = match card.info().compute_capability {
         (12, 1) => Target::Sm121a,
         (8, 9) => Target::Sm89,
@@ -160,14 +164,20 @@ fn function_for(
     };
     let kernel = sampled_pick_f32(target).expect("kernel");
     let module = card.load_ptx(kernel.image.text()).expect("module loads");
-    let function = module.function(&kernel.descriptor.name).expect("entry");
-    (function, module)
+    let cap = sampled_soft_cap_f32(target).expect("kernel");
+    let cap_module = card.load_ptx(cap.image.text()).expect("module loads");
+    Kernels {
+        pick: module.function(&kernel.descriptor.name).expect("entry"),
+        cap: cap_module.function(&cap.descriptor.name).expect("entry"),
+        _modules: [module, cap_module],
+    }
 }
 
-/// One launch: block `b` picks row `jobs[b].0` of `logits` under `jobs[b].1`.
+/// One launch as the picker makes it: the soft-cap pass over the capped records' rows where any record carries a cap,
+/// then block `b` picks row `jobs[b].0` of `logits` under `jobs[b].1`.
 fn launch(
     card: &std::sync::Arc<tenta_backend_nvidia::driver::Card>,
-    function: &Function,
+    kernels: &Kernels,
     logits: &tenta_backend_nvidia::driver::DeviceBuffer,
     width: usize,
     jobs: &[(u32, SamplingParamsRepr)],
@@ -183,8 +193,22 @@ fn launch(
         .unwrap();
     let out = card.alloc(jobs.len() * SAMPLED_RECORD_BYTES).unwrap();
     out.fill(0xee).unwrap();
+    if jobs.iter().any(|(_, entry)| entry.soft_cap != 0.0) {
+        let config = soft_cap_launch_config(jobs.len() as u32, width as u32).unwrap();
+        kernels
+            .cap
+            .launch(
+                config.grid,
+                config.block,
+                0,
+                &[Arg::Ptr(logits), Arg::Ptr(&params), Arg::U32(width as u32)],
+                None,
+            )
+            .expect("launch");
+    }
     let config = launch_config(jobs.len() as u32).unwrap();
-    function
+    kernels
+        .pick
         .launch(
             config.grid,
             config.block,
@@ -235,7 +259,7 @@ fn upload(
 fn the_sampled_pick_kernel_answers_of_row() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    let (function, _module) = function_for(&card);
+    let function = function_for(&card);
     let mut rng = Xorshift(0x5eed_0bad_cafe_f00d);
     let (mut checked, mut kept_first, mut later, mut peak_after_all, mut none) = (0, 0, 0, 0, 0);
     for width in [
@@ -277,7 +301,7 @@ fn the_sampled_pick_kernel_answers_of_row() {
 fn a_rows_sampled_pick_is_the_same_alone_and_beside_other_rows() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    let (function, _module) = function_for(&card);
+    let function = function_for(&card);
     let mut rng = Xorshift(0x1234_5678_9abc_def1);
     let width = 248_320usize;
     let rows: Vec<Vec<f32>> = rows_of(width, &mut rng).into_iter().take(8).collect();
@@ -315,7 +339,7 @@ fn the_answered_tokens_follow_the_nucleus() {
     // own guarantee), so every drawn token is inside it and the heavy tokens are drawn in proportion.
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    let (function, _module) = function_for(&card);
+    let function = function_for(&card);
     let mut rng = Xorshift(0x00dd_ba11_5eed_1234);
     let width = 4_099usize;
     let mut row: Vec<f32> = (0..width).map(|_| rng.unit() * 2.0 - 1.0).collect();
@@ -348,4 +372,174 @@ fn the_answered_tokens_follow_the_nucleus() {
     }
     println!("heavy tokens drawn: {heavy:?}");
     assert!(heavy[0] > heavy[1] && heavy[1] > heavy[2] && heavy[2] > heavy[3]);
+}
+
+/// Reads a whole logits buffer back as `f32`s.
+fn download(logits: &tenta_backend_nvidia::driver::DeviceBuffer, count: usize) -> Vec<f32> {
+    let mut bytes = vec![0u8; count * 4];
+    logits.read(&mut bytes).unwrap();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+/// **The card's soft-cap is `tenta_numerics::tenta_soft_cap`, bit for bit** (ABI 71, `tenta-soft-cap` v2): every 251st
+/// binary32 bit pattern (17,111,424 values: NaNs of many payloads, both infinities, both zeros, subnormals) and, for each
+/// cap, the quotient's edges (`2^-12`, 0.625, 9.5 times the cap and the values a few ulps around them), under caps of 30,
+/// 4, 0.5 and 0.001; `sampled_soft_cap_f32` caps each record's row in place, and the rows are read back.
+#[test]
+#[ignore = "opens card 0 of CUDA_VISIBLE_DEVICES"]
+fn the_soft_cap_on_the_card_is_the_definitions_bits() {
+    let driver = Driver::load().expect("libcuda loads");
+    let card = driver.open(0).expect("open");
+    let function = function_for(&card);
+    let mut sweep: Vec<f32> = (0..=u32::MAX / 251)
+        .map(|n| f32::from_bits(n * 251))
+        .collect();
+    let specials = [
+        0.0f32,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7F80_0001),
+        f32::from_bits(0xFFC0_1234),
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+    ];
+    sweep.extend(specials);
+    let width = 65_536usize;
+    let mut differ_total = 0usize;
+    for cap in [30.0f32, 4.0, 0.5, 0.001] {
+        let mut values = sweep.clone();
+        for edge in [
+            tenta_numerics::TANH_F32_SMALL_BITS,
+            tenta_numerics::TANH_F32_NEAR_BITS,
+            tenta_numerics::TANH_F32_SATURATION_BITS,
+        ] {
+            let at = f32::from_bits(edge) * cap;
+            let mut up = at;
+            let mut down = at;
+            for _ in 0..8 {
+                values.extend([up, down, -up, -down]);
+                up = up.next_up();
+                down = down.next_down();
+            }
+        }
+        values.resize(values.len().div_ceil(width) * width, 1.0);
+        let rows = values.len() / width;
+        let flat: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let logits = card.alloc(flat.len()).unwrap();
+        logits.write(&flat).unwrap();
+        let params = SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            soft_cap: cap,
+            seed: 1,
+            position: 0,
+        };
+        let jobs: Vec<(u32, SamplingParamsRepr)> =
+            (0..rows as u32).map(|row| (row, params)).collect();
+        launch(&card, &function, &logits, width, &jobs);
+        let got = download(&logits, values.len());
+        let mut differ = 0usize;
+        for (value, card_value) in values.iter().zip(&got) {
+            let want = tenta_numerics::tenta_soft_cap(*value, cap);
+            if want.to_bits() != card_value.to_bits() {
+                if differ < 8 {
+                    println!(
+                        "cap {cap}: x {:#010x} card {:#010x} definition {:#010x}",
+                        value.to_bits(),
+                        card_value.to_bits(),
+                        want.to_bits()
+                    );
+                }
+                differ += 1;
+            }
+        }
+        println!(
+            "cap {cap}: {} values over {rows} rows, {differ} differ",
+            values.len()
+        );
+        differ_total += differ;
+    }
+    assert_eq!(differ_total, 0, "the card's soft-cap moved values");
+}
+
+/// **A capped sampled pick on the card is the draw of the capped row** (ABI 71): each record its own copy of a row,
+/// under caps of 30, 4 and 0.5 and many temperatures, nucleus masses, top-k bounds and counters, answers
+/// `SampledPickRepr::of_row` of the raw row under the capped parameters (which reads the capped row); the cap moves some
+/// draws; an uncapped record in the same launch reads and leaves its row bit for bit.
+#[test]
+#[ignore = "opens card 0 of CUDA_VISIBLE_DEVICES"]
+fn a_capped_sampled_pick_is_the_draw_of_the_capped_row() {
+    let driver = Driver::load().expect("libcuda loads");
+    let card = driver.open(0).expect("open");
+    let function = function_for(&card);
+    let mut rng = Xorshift(0x50f7_ca95_0bad_5eed);
+    let (mut checked, mut moved) = (0usize, 0usize);
+    for width in [257usize, 4_099, 65_537, 262_144] {
+        // the rows of every shape, and the model-shaped one stretched past the caps
+        let mut base = rows_of(width, &mut rng);
+        base[0] = base[0].iter().map(|value| value * 4.0).collect();
+        let sets = parameter_sets(&mut rng);
+        let caps = [30.0f32, 4.0, 0.5, 0.0];
+        let mut rows = Vec::new();
+        let mut jobs = Vec::new();
+        for (at, row) in base.iter().enumerate() {
+            for (c, cap) in caps.iter().enumerate() {
+                let mut entry = sets[(at * caps.len() + c) % sets.len()];
+                entry.soft_cap = *cap;
+                jobs.push((rows.len() as u32, entry, at));
+                rows.push(row.clone());
+            }
+        }
+        let logits = upload(&card, &rows);
+        let launched: Vec<(u32, SamplingParamsRepr)> =
+            jobs.iter().map(|(row, entry, _)| (*row, *entry)).collect();
+        let got = launch(&card, &function, &logits, width, &launched);
+        let after = download(&logits, rows.len() * width);
+        for ((row, entry, source), record) in jobs.iter().zip(&got) {
+            let raw = &base[*source];
+            let want = SampledPickRepr::of_row(raw, entry);
+            assert_eq!(
+                *record, want,
+                "width {width} row {source} under {entry:?}: card {record:?}, definition {want:?}"
+            );
+            let held = &after[*row as usize * width..(*row as usize + 1) * width];
+            if entry.soft_cap == 0.0 {
+                assert!(
+                    held.iter()
+                        .zip(raw)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "an uncapped record's row moved"
+                );
+            } else {
+                let uncapped = SampledPickRepr::of_row(
+                    raw,
+                    &SamplingParamsRepr {
+                        soft_cap: 0.0,
+                        ..*entry
+                    },
+                );
+                moved += usize::from(uncapped != want);
+            }
+            checked += 1;
+        }
+        println!("width {width}: {} picks equal", jobs.len());
+    }
+    println!("{checked} picks equal, the cap moved {moved} capped draws");
+    assert!(moved > 10, "the cap moved too few draws to be seen");
 }

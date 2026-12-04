@@ -7361,13 +7361,13 @@ fn unary_f32_labelled(
 }
 
 /// The binary32 immediate of PTX (`0f` and eight hexadecimal digits) for the bits of a constant.
-fn f32_literal(bits: u32) -> String {
+pub(crate) fn f32_literal(bits: u32) -> String {
     format!("0f{bits:08X}")
 }
 
 /// Emits `acc = horner(coefficients, t)` in binary32: the highest coefficient, then `acc = acc * t` and `acc = acc + c` for each lower one, every operation
 /// `.rn` and separate (never fused), as `tenta-numerics`' `horner_f32`.
-fn emit_horner_f32(k: &mut KernelBuilder, acc: Reg, t: Reg, coefficients: &[u32]) {
+pub(crate) fn emit_horner_f32(k: &mut KernelBuilder, acc: Reg, t: Reg, coefficients: &[u32]) {
     let mut rest = coefficients.iter().rev();
     if let Some(top) = rest.next() {
         k.line(format!("mov.f32 {acc}, {};", f32_literal(*top)));

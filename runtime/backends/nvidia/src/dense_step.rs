@@ -119,6 +119,13 @@ impl StepEngine for DenseEngine {
         Self::step_picks(self, rows).map(Some)
     }
 
+    fn sampled_picks(
+        &mut self,
+        picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
+    ) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+        Self::sampled_picks(self, picks).map(Some)
+    }
+
     fn kv_e4m3(&self) -> bool {
         Self::kv_e4m3(self)
     }

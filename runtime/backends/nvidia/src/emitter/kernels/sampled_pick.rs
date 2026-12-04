@@ -20,29 +20,43 @@
 //!    narrows the eligible set to those ranked before it.
 //! 4. After 32 refusals (or an eligible weight of zero) the answer is the peak with `draws = 33`.
 //!
-//! Launch: block `(256, 1, 1)`, grid `(rows, 1, 1)`. Block `b` reads the 32-byte parameter record `params + 32 b`
+//! **The soft-cap** (ABI 71, `sampled-soft-cap`): a record that carries a model's cap has its row read through
+//! `tenta_numerics::tenta_soft_cap` (`tenta-soft-cap` v2 over `tenta-tanh-f32` v1). [`sampled_soft_cap_f32`], launched
+//! over the same records just before the pick, caps each such row in place, each element once, every step one `.rn`
+//! binary32 operation of the definition in its order (never fused), with [`SOFT_CAP_BLOCKS_A_ROW`] blocks a row so the
+//! pass spreads over the card; the pick then reads the capped row. A capped record's row is therefore its own: a
+//! launch names each row once where any record carries a cap (`SampledPicker`'s check), and the row holds the capped
+//! values afterwards. A record without a cap leaves its row as it is.
+//!
+//! Launch: block `(256, 1, 1)`, grid `(rows, 1, 1)`. Block `b` reads the 40-byte parameter record `params + 40 b`
 //! ([`params_record`]) and the logits row that record names, and writes the 16-byte `SampledPickRepr` at
 //! `out + 16 b`. The scale `log2(e) / temperature` and the nucleus mass in `2^-24` units arrive already computed
 //! by the host, so the one division and the one rounding are the definition's own.
 
+use crate::emitter::kernels::graph_program::{emit_horner_f32, f32_literal as literal};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_device::plugin::repr::{
     SAMPLED_DRAW_LANES, SAMPLED_DRAW_ROUNDS, SAMPLED_WEIGHT_POLYNOMIAL, SamplingParamsRepr,
+};
+use tenta_numerics::{
+    TANH_F32_EXP_COEFFICIENTS, TANH_F32_INV_LN2_BITS, TANH_F32_LN2_HI_BITS, TANH_F32_LN2_LO_BITS,
+    TANH_F32_NEAR_BITS, TANH_F32_NEAR_COEFFICIENTS, TANH_F32_SATURATION_BITS, TANH_F32_SMALL_BITS,
 };
 
 /// Threads a block: one per draw lane.
 pub const BLOCK_THREADS: u32 = SAMPLED_DRAW_LANES as u32;
 
 /// Bytes of one parameter record.
-pub const PARAMS_BYTES: usize = 32;
+pub const PARAMS_BYTES: usize = 40;
 
 /// Bytes of one answered record (`SampledPickRepr`).
 pub const SAMPLED_RECORD_BYTES: usize = 16;
 
-/// The 32-byte record block `b` of a launch reads: `[scale bits, mass, top_k, logits row, seed, position]`, the
-/// scale and the mass as [`SamplingParamsRepr::scale`] and [`SamplingParamsRepr::mass`] give them, `row` the index
-/// of the logits row the pick is made over, the position the generator counter of that row.
+/// The 40-byte record block `b` of a launch reads: `[scale bits, mass, top_k, logits row, seed, position, soft-cap
+/// bits, zero]`, the scale and the mass as [`SamplingParamsRepr::scale`] and [`SamplingParamsRepr::mass`] give them,
+/// `row` the index of the logits row the pick is made over, the position the generator counter of that row, the
+/// soft-cap the record's own (positive zero: none).
 #[must_use]
 pub fn params_record(params: &SamplingParamsRepr, row: u32) -> [u8; PARAMS_BYTES] {
     let mut record = [0u8; PARAMS_BYTES];
@@ -52,7 +66,28 @@ pub fn params_record(params: &SamplingParamsRepr, row: u32) -> [u8; PARAMS_BYTES
     record[12..16].copy_from_slice(&row.to_le_bytes());
     record[16..24].copy_from_slice(&params.seed.to_le_bytes());
     record[24..32].copy_from_slice(&params.position.to_le_bytes());
+    record[32..36].copy_from_slice(&params.soft_cap.to_bits().to_le_bytes());
     record
+}
+
+/// Blocks of [`BLOCK_THREADS`] the soft-cap pass gives one row (fewer where the row is narrower): a 262,144-word
+/// row is 16 words a thread.
+pub const SOFT_CAP_BLOCKS_A_ROW: u32 = 64;
+
+/// The launch of [`sampled_soft_cap_f32`] for `rows` records over rows of `width`.
+#[must_use]
+pub fn soft_cap_launch_config(rows: u32, width: u32) -> Option<LaunchConfig> {
+    (rows > 0).then_some(LaunchConfig {
+        grid: [
+            width
+                .div_ceil(BLOCK_THREADS)
+                .clamp(1, SOFT_CAP_BLOCKS_A_ROW),
+            rows,
+            1,
+        ],
+        block: [BLOCK_THREADS, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
 }
 
 /// The launch for `rows` sampled rows.
@@ -189,6 +224,104 @@ impl WeightRegs {
     }
 }
 
+/// `1.5 * 2^23`: `(h + it) - it` rounds a binary32 `h` below `2^22` to an integer, ties to even (`tenta-tanh-f32` v1).
+const ROUNDING_SHIFT_BITS: u32 = 0x4B40_0000;
+
+/// Emits `y = tenta_numerics::tenta_soft_cap(x, cap)` for a `cap` above zero (`tenta-soft-cap` v2): `x` itself where it
+/// is not finite, otherwise `cap * tenta_tanh_f32(x / cap)`, each step of `tenta_tanh_f32` one `.rn` binary32 operation
+/// in the definition's order, never fused (an `.rn` operation is never contracted into a fused multiply-add). The far
+/// form is branched around where a lane does not take it, so a warp whose lanes all lie below 0.625 skips it.
+fn emit_soft_cap(g: &mut Gen, x: Reg, cap: Reg, y: Reg) -> Result<(), EmitError> {
+    let (t, a, z, p, w) = (g.f32(), g.f32(), g.f32(), g.f32(), g.f32());
+    let (bits, magnitude, sign) = (g.b32(), g.b32(), g.b32());
+    let (finite, small, far, below_saturation, saturated) =
+        (g.pred(), g.pred(), g.pred(), g.pred(), g.pred());
+    g.line(format!("testp.finite.f32 {finite}, {x};"));
+    // t = x / cap, one IEEE quotient; a = |t|, its sign kept apart
+    g.line(format!("div.rn.f32 {t}, {x}, {cap};"));
+    g.line(format!("mov.b32 {bits}, {t};"));
+    g.line(format!("and.b32 {magnitude}, {bits}, 0x7FFFFFFF;"));
+    g.line(format!("and.b32 {sign}, {bits}, 0x80000000;"));
+    g.line(format!("mov.b32 {a}, {magnitude};"));
+    // the near form, a + (a z) P(z), z = a a
+    g.line(format!("mul.rn.f32 {z}, {a}, {a};"));
+    emit_horner_f32(&mut g.k, p, z, &TANH_F32_NEAR_COEFFICIENTS);
+    g.line(format!("mul.rn.f32 {w}, {a}, {z};"));
+    g.line(format!("mul.rn.f32 {w}, {w}, {p};"));
+    g.line(format!("add.rn.f32 {y}, {a}, {w};"));
+    // below 2^-12 the answer is a (the magnitudes are compared as the bits of non-negative numbers)
+    g.line(format!(
+        "setp.lt.u32 {small}, {magnitude}, {TANH_F32_SMALL_BITS};"
+    ));
+    g.line(format!("@{small} mov.f32 {y}, {a};"));
+    // the far form, 1 - 2 / (exp(2a) + 1), from 0.625 to below the saturation
+    g.line(format!(
+        "setp.ge.u32 {far}, {magnitude}, {TANH_F32_NEAR_BITS};"
+    ));
+    g.line(format!(
+        "setp.lt.u32 {below_saturation}, {magnitude}, {TANH_F32_SATURATION_BITS};"
+    ));
+    g.line(format!("and.pred {far}, {far}, {below_saturation};"));
+    let near = g.label_name("soft_cap_near");
+    g.line(format!("@!{far} bra {near};"));
+    let (u, h, k, m, r, s, q, e) = (
+        g.f32(),
+        g.f32(),
+        g.f32(),
+        g.f32(),
+        g.f32(),
+        g.f32(),
+        g.f32(),
+        g.f32(),
+    );
+    let power = g.b32();
+    let shift = literal(ROUNDING_SHIFT_BITS);
+    g.line(format!("add.rn.f32 {u}, {a}, {a};"));
+    g.line(format!(
+        "mul.rn.f32 {h}, {u}, {};",
+        literal(TANH_F32_INV_LN2_BITS)
+    ));
+    g.line(format!("add.rn.f32 {k}, {h}, {shift};"));
+    g.line(format!("sub.rn.f32 {k}, {k}, {shift};"));
+    g.line(format!(
+        "mul.rn.f32 {m}, {k}, {};",
+        literal(TANH_F32_LN2_HI_BITS)
+    ));
+    g.line(format!("sub.rn.f32 {r}, {u}, {m};"));
+    g.line(format!(
+        "mul.rn.f32 {m}, {k}, {};",
+        literal(TANH_F32_LN2_LO_BITS)
+    ));
+    g.line(format!("sub.rn.f32 {r}, {r}, {m};"));
+    g.line(format!("mul.rn.f32 {s}, {r}, {r};"));
+    emit_horner_f32(&mut g.k, q, r, &TANH_F32_EXP_COEFFICIENTS);
+    g.line(format!("mul.rn.f32 {q}, {s}, {q};"));
+    g.line(format!("add.rn.f32 {q}, {r}, {q};"));
+    g.line(format!("add.rn.f32 {q}, 0f3F800000, {q};"));
+    // 2^k, k in 1..=28: an exact power of two, so the product only scales
+    g.line(format!("cvt.rzi.s32.f32 {power}, {k};"));
+    g.line(format!("add.s32 {power}, {power}, 127;"));
+    g.line(format!("shl.b32 {power}, {power}, 23;"));
+    g.line(format!("mov.b32 {e}, {power};"));
+    g.line(format!("mul.rn.f32 {e}, {q}, {e};"));
+    g.line(format!("add.rn.f32 {e}, {e}, 0f3F800000;"));
+    g.line(format!("div.rn.f32 {e}, 0f40000000, {e};"));
+    g.line(format!("sub.rn.f32 {y}, 0f3F800000, {e};"));
+    g.place(&near)?;
+    // from 9.5 (and an infinite quotient) the answer is 1
+    g.line(format!(
+        "setp.ge.u32 {saturated}, {magnitude}, {TANH_F32_SATURATION_BITS};"
+    ));
+    g.line(format!("@{saturated} mov.f32 {y}, 0f3F800000;"));
+    // the sign of t put back, then the one product
+    g.line(format!("mov.b32 {bits}, {y};"));
+    g.line(format!("or.b32 {bits}, {bits}, {sign};"));
+    g.line(format!("mov.b32 {y}, {bits};"));
+    g.line(format!("mul.rn.f32 {y}, {cap}, {y};"));
+    g.line(format!("selp.f32 {y}, {y}, {x}, {finite};"));
+    Ok(())
+}
+
 /// Emits a butterfly sum of a `u64` over the warp: every lane ends with the warp's sum.
 fn warp_sum_u64(g: &mut Gen, value: Reg, lo: Reg, hi: Reg, lo2: Reg, hi2: Reg, other: Reg) {
     for offset in [16, 8, 4, 2, 1] {
@@ -224,6 +357,63 @@ fn split_mix(g: &mut Gen, value: Reg, scratch: Reg) {
     g.line(format!("mul.lo.u64 {value}, {value}, 0x94d049bb133111eb;"));
     g.line(format!("shr.u64 {scratch}, {value}, 31;"));
     g.line(format!("xor.b64 {value}, {value}, {scratch};"));
+}
+
+/// Builds `sampled_soft_cap_f32`: the soft-cap of each capped record's row, in place.
+///
+/// Launch ([`soft_cap_launch_config`]): block `(256, 1, 1)`, grid `(blocks a row, records, 1)`. The blocks of
+/// `blockIdx.y = b` read the record `params + 40 b` ([`params_record`]); where its soft-cap is zero they return, else
+/// thread `t` of block `x` replaces element `i` of the row the record names by `tenta_soft_cap(x_i, cap)` for every
+/// `i = x * 256 + t + k * (blocks a row * 256)` below `width`.
+///
+/// # Errors
+/// Only a builder error.
+pub fn sampled_soft_cap_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "sampled_soft_cap_f32")?;
+    k.exact_block([BLOCK_THREADS, 1, 1])?;
+    k.param("logits", ArgKind::Ptr)?;
+    k.param("params", ArgKind::Ptr)?;
+    k.param("width", ArgKind::U32)?;
+    let (logits, params, width) = (
+        k.ld_param("logits")?,
+        k.ld_param("params")?,
+        k.ld_param("width")?,
+    );
+    let mut g = Gen { k, labels: 0 };
+    let (tid, block, blocks, record_index) = (g.b32(), g.b32(), g.b32(), g.b32());
+    g.line(format!("mov.u32 {tid}, %tid.x;"));
+    g.line(format!("mov.u32 {block}, %ctaid.x;"));
+    g.line(format!("mov.u32 {blocks}, %nctaid.x;"));
+    g.line(format!("mov.u32 {record_index}, %ctaid.y;"));
+    let (record, row, a) = (g.b64(), g.b64(), g.b64());
+    g.line(format!(
+        "mad.wide.u32 {record}, {record_index}, {PARAMS_BYTES}, {params};"
+    ));
+    let (cap, cap_bits, uncapped, row_index) = (g.f32(), g.b32(), g.pred(), g.b32());
+    g.line(format!("ld.global.f32 {cap}, [{record}+32];"));
+    g.line(format!("mov.b32 {cap_bits}, {cap};"));
+    g.line(format!("setp.eq.u32 {uncapped}, {cap_bits}, 0;"));
+    g.line(format!("@{uncapped} ret;"));
+    g.line(format!("ld.global.u32 {row_index}, [{record}+12];"));
+    g.line(format!("mul.wide.u32 {row}, {row_index}, {width};"));
+    g.line(format!("shl.b64 {row}, {row}, 2;"));
+    g.line(format!("add.u64 {row}, {row}, {logits};"));
+    let (i, stride, more, v, capped) = (g.b32(), g.b32(), g.pred(), g.f32(), g.f32());
+    g.line(format!("mad.lo.u32 {i}, {block}, {BLOCK_THREADS}, {tid};"));
+    g.line(format!("mul.lo.u32 {stride}, {blocks}, {BLOCK_THREADS};"));
+    let (scan, done) = (g.label_name("cap"), g.label_name("capped"));
+    g.place(&scan)?;
+    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
+    g.line(format!("@{more} bra {done};"));
+    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
+    g.line(format!("ld.global.f32 {v}, [{a}];"));
+    emit_soft_cap(&mut g, v, cap, capped)?;
+    g.line(format!("st.global.f32 [{a}], {capped};"));
+    g.line(format!("add.u32 {i}, {i}, {stride};"));
+    g.line(format!("bra {scan};"));
+    g.place(&done)?;
+    g.line("ret;");
+    g.k.finish()
 }
 
 /// Builds `sampled_pick_f32`.
@@ -675,6 +865,8 @@ mod tests {
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             let kernel = sampled_pick_f32(target).unwrap();
             assert_eq!(kernel.descriptor.name, "sampled_pick_f32");
+            let cap = sampled_soft_cap_f32(target).unwrap();
+            assert_eq!(cap.descriptor.name, "sampled_soft_cap_f32");
         }
     }
 
@@ -684,6 +876,35 @@ mod tests {
         for bits in SAMPLED_WEIGHT_POLYNOMIAL {
             assert!(text.image.text().contains(&format!("0f{bits:08X}")));
         }
+    }
+
+    /// The soft-cap's constants are `tenta-tanh-f32`'s, and none of its steps is fused; the pick reads the row as it
+    /// finds it (its only `fma`s are the sampled weight's five, four times over); the cap's launch spreads a row over
+    /// at most [`SOFT_CAP_BLOCKS_A_ROW`] blocks and none past the row.
+    #[test]
+    fn the_soft_cap_in_the_text_is_the_definitions_and_never_fused() {
+        let pick = sampled_pick_f32(Target::Sm86).unwrap();
+        assert_eq!(pick.image.text().matches("fma.").count(), 5 * 4);
+        assert!(!pick.image.text().contains("div.rn.f32"));
+        let kernel = sampled_soft_cap_f32(Target::Sm86).unwrap();
+        let text = kernel.image.text();
+        for bits in TANH_F32_NEAR_COEFFICIENTS
+            .iter()
+            .chain(&TANH_F32_EXP_COEFFICIENTS)
+            .chain(&[
+                TANH_F32_INV_LN2_BITS,
+                TANH_F32_LN2_HI_BITS,
+                TANH_F32_LN2_LO_BITS,
+            ])
+        {
+            assert!(text.contains(&literal(*bits)), "{bits:08X}");
+        }
+        assert!(text.contains("div.rn.f32"));
+        assert!(!text.contains("fma."), "a fused step");
+        assert!(!text.contains(".ftz"));
+        assert_eq!(soft_cap_launch_config(3, 262_144).unwrap().grid, [64, 3, 1]);
+        assert_eq!(soft_cap_launch_config(1, 257).unwrap().grid, [2, 1, 1]);
+        assert!(soft_cap_launch_config(0, 257).is_none());
     }
 
     #[test]
@@ -707,6 +928,20 @@ mod tests {
             params.seed
         );
         assert_eq!(u64::from_le_bytes(record[24..32].try_into().unwrap()), 41);
+        assert_eq!(word(32), 0, "no cap");
+        assert_eq!(word(36), 0);
+        let capped = params_record(
+            &SamplingParamsRepr {
+                soft_cap: 30.0,
+                ..params
+            },
+            9,
+        );
+        assert_eq!(&capped[..32], &record[..32], "the cap moves no other word");
+        assert_eq!(
+            u32::from_le_bytes(capped[32..36].try_into().unwrap()),
+            30.0f32.to_bits()
+        );
         assert!(launch_config(0).is_none());
     }
 }

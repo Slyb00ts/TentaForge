@@ -111,6 +111,9 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     // ABI 45 group 42 (ADR-0013 amendment of 2026-11-10): a step or a verify run answers its sampled pick
     // (`SampledPickRepr::of_row`), drawn on the card by `sampled_pick_f32` for the engine of one card.
     capabilities.sampled_rows = true;
+    // ABI 71: a record's soft-cap (Gemma 4's 30) is applied to its row before the pick, on the card by
+    // `sampled_soft_cap_f32` ahead of `sampled_pick_f32` (`tenta-soft-cap` v2, bit for bit) and on the host by `SampledPickRepr::of_row` where an engine draws none there.
+    capabilities.sampled_soft_cap = true;
     // ABI 18 group 21 (ADR-0045, TF-P02-080 NV-2): an `onnx-graph` v1 load run on the card by the graph kernels.
     capabilities.tensor_graph = true;
     // ABI 67 group 47: a graph call is queued on its seats' streams and collected later.
