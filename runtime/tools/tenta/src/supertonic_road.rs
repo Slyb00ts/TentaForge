@@ -216,25 +216,36 @@ fn stack(rows: &[&[Tensor]]) -> Vec<Tensor> {
             let first = rows.first()?.get(port)?;
             let mut dims = first.dims.clone();
             *dims.first_mut()? = rows.len() as u64;
+            // each row's values copied once into a vector reserved for them all (a joined iterator of cloned rows grew its vector a value at a
+            // time: 0.5 ms of the voice loop's thread a two-row estimator call on the GB10)
+            let tensors = || rows.iter().filter_map(|row| row.get(port));
             let data = match &first.data {
-                TensorData::F32(_) => TensorData::F32(
-                    rows.iter()
-                        .filter_map(|row| row.get(port))
-                        .flat_map(|tensor| match &tensor.data {
-                            TensorData::F32(values) => values.clone(),
-                            TensorData::I64(_) => Vec::new(),
-                        })
-                        .collect(),
-                ),
-                TensorData::I64(_) => TensorData::I64(
-                    rows.iter()
-                        .filter_map(|row| row.get(port))
-                        .flat_map(|tensor| match &tensor.data {
-                            TensorData::I64(values) => values.clone(),
-                            TensorData::F32(_) => Vec::new(),
-                        })
-                        .collect(),
-                ),
+                TensorData::F32(_) => {
+                    let len_of = |tensor: &'_ Tensor| match &tensor.data {
+                        TensorData::F32(values) => values.len(),
+                        TensorData::I64(_) => 0,
+                    };
+                    let mut values = Vec::with_capacity(tensors().map(len_of).sum());
+                    for tensor in tensors() {
+                        if let TensorData::F32(row) = &tensor.data {
+                            values.extend_from_slice(row);
+                        }
+                    }
+                    TensorData::F32(values)
+                }
+                TensorData::I64(_) => {
+                    let len_of = |tensor: &'_ Tensor| match &tensor.data {
+                        TensorData::I64(values) => values.len(),
+                        TensorData::F32(_) => 0,
+                    };
+                    let mut values = Vec::with_capacity(tensors().map(len_of).sum());
+                    for tensor in tensors() {
+                        if let TensorData::I64(row) = &tensor.data {
+                            values.extend_from_slice(row);
+                        }
+                    }
+                    TensorData::I64(values)
+                }
             };
             Some(Tensor { dims, data })
         })
