@@ -1457,7 +1457,7 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
         temperature: 0.8,
         top_p: 0.95,
         top_k: 64,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 0x5eed,
         position: 41,
     };
@@ -1482,6 +1482,115 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
         bits(answered[2].as_ref().expect("the third row")),
         bits(&rows[2])
     );
+}
+
+/// **A sampled pick under a soft-cap is the one definition of its capped row** (ABI 71, ADR-0016 amendment of
+/// 2026-12-02 decision 8): three seats' decode rows answered whole, then the same step stepped again under caps of 30
+/// (the model's), 4 and 0.5 (rows of logits large against the cap, where the tanh is far from the identity and rounds
+/// many logits to one value) and four seeds each, two seats drawn and the third answered whole. Every drawn record is
+/// `SampledPickRepr::of_row` of the raw row under the capped parameters (the token, its draws, the value's bits), the
+/// row answered whole keeps the head's bits, and the cap moves picks off the uncapped draw's.
+///
+/// **Mutation caught.** The cap's dispatch dropped (the uncapped draw: the first wave, under the model's own cap of 30,
+/// answers other tokens).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
+    use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
+    let image = Image::read();
+    let context = card();
+    let mut rig = image.engine(
+        &context,
+        PoolSize {
+            blocks: 24,
+            seats: 3,
+            positions: 2048,
+        },
+    );
+    let prompts = [tokens(40, 151), tokens(73, 153), tokens(17, 157)];
+    let decode = [tokens(1, 161), tokens(1, 167), tokens(1, 171)];
+    let seats: Vec<usize> = (0..3).map(|_| rig.open_seat().expect("a seat")).collect();
+    for (seat, prompt) in seats.iter().zip(&prompts) {
+        rig.step(&[Ask {
+            seat: *seat,
+            tokens: prompt,
+            first: 0,
+            logits: false,
+        }])
+        .expect("a prompt");
+    }
+    let asks: Vec<Ask<'_>> = seats
+        .iter()
+        .zip(prompts.iter().zip(&decode))
+        .map(|(seat, (prompt, token))| Ask {
+            seat: *seat,
+            tokens: token,
+            first: prompt.len(),
+            logits: true,
+        })
+        .collect();
+    let rows: Vec<Vec<f32>> = rig
+        .step(&asks)
+        .expect("the rows")
+        .into_iter()
+        .map(|row| row.expect("a row"))
+        .collect();
+    let largest = rows
+        .iter()
+        .flatten()
+        .fold(0.0_f32, |most, value| most.max(value.abs()));
+    let (mut draws, mut moved) = (0_u32, 0_u32);
+    for cap in [30.0_f32, 4.0, 0.5] {
+        for seed in [0x5eed_u64, 7, 0xdead_beef, 1 << 40] {
+            let params = |position: u64| SamplingParamsRepr {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 0,
+                soft_cap: cap,
+                seed,
+                position,
+            };
+            let (first, second) = (params(41), params(42));
+            let (answered, picked) = rig
+                .step_drawn(
+                    &asks,
+                    &[
+                        RowDraw::Sampled(first),
+                        RowDraw::Sampled(second),
+                        RowDraw::Row,
+                    ],
+                )
+                .expect("the capped picks");
+            let want = [
+                SampledPickRepr::of_row(&rows[0], &first),
+                SampledPickRepr::of_row(&rows[1], &second),
+            ];
+            assert_eq!(
+                picked,
+                vec![Picked::Sampled(want[0]), Picked::Sampled(want[1])],
+                "cap {cap}, seed {seed:#x}"
+            );
+            assert!(answered[0].is_none() && answered[1].is_none());
+            assert_eq!(
+                bits(answered[2].as_ref().expect("the third row")),
+                bits(&rows[2]),
+                "cap {cap}: the row answered whole keeps the head's bits"
+            );
+            for (row, (params, pick)) in rows.iter().zip([first, second].iter().zip(&want)) {
+                let plain = SampledPickRepr::of_row(
+                    row,
+                    &SamplingParamsRepr {
+                        soft_cap: 0.0,
+                        ..*params
+                    },
+                );
+                draws += 1;
+                moved += u32::from(plain.token != pick.token);
+            }
+        }
+    }
+    println!("gemma4_soft_cap largest={largest} draws={draws} moved={moved}");
+    assert!(moved > 0, "the cap moved no pick of {draws}");
 }
 
 /// **A chained greedy pass is the unchained greedy step, bit for bit** (ABI 44 group 41): three seats past their
@@ -1516,7 +1625,7 @@ fn a_chained_pass_of_sampled_rows_is_the_unchained_drawn_step_bit_for_bit() {
         temperature,
         top_p,
         top_k,
-        reserved: 0,
+        soft_cap: 0.0,
         seed,
         position: 0,
     };

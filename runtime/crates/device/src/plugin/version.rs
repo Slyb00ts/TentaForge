@@ -594,7 +594,16 @@ use std::fmt;
 /// `CHAINED_PICKS_ABSENT`, which the host latches per model. No bridge opcode: a worker-hosted plugin declares the predicate absent. Every wrapper
 /// after group 41 moves by 16 and `PluginTables` grows 2352 -> 2368; conformance check 59
 /// `chained-sampled-follows-declaration` (59 checks), 136 opcodes; ABI 69 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 70;
+///
+/// Version 71 (ADR-0013 amendment of 2026-12-04 on the sampled soft-cap; ADR-0016 amendment of 2026-12-02, decision 8)
+/// turns `SamplingParamsRepr`'s reserved word at offset 12 into `soft_cap`, a binary32 model parameter: positive zero is
+/// no cap, otherwise a finite number above zero (`SamplingParamsDefect::SoftCap` refuses any other value), and every
+/// pick definition (`SampledPickRepr::of_row`, `SpeculativePickRepr::of_row`) reads a capped row through
+/// `tenta_numerics::tenta_soft_cap`. The predicate `sampled-soft-cap` (bit 58, declared only beside `sampled-rows`,
+/// gating no group) says the device's picks apply it; a plugin that declares it absent refuses a capped record and the
+/// host hands it none. No table size, group, opcode or check changes (`PluginTables` 2368 bytes, 59 checks, 136
+/// opcodes); the worker bridge carries the field as it carried the word; ABI 70 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 71;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

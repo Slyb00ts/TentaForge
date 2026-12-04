@@ -276,6 +276,10 @@ pub struct DeviceCapabilities {
     /// of 2026-12-04): a chained step answering its greedy or its sampled pick. Declared only beside `chained_greedy`
     /// and `sampled_rows`; a worker-hosted plugin declares it absent.
     pub chained_sampled: bool,
+    /// **ABI 71: the soft-cap in the device's picks** (ADR-0013 amendment of 2026-12-04 on the sampled soft-cap): a
+    /// sampled or speculative pick under a soft-cap above zero reads its row through `tenta_numerics::tenta_soft_cap`.
+    /// Declared only beside `sampled_rows`.
+    pub sampled_soft_cap: bool,
     /// **ABI 45: sampled picks in place of logits rows** (group 42, ADR-0013 amendment of
     /// 2026-11-10): `step_sampled` and `verify_sampled`, a step or a verify run answering its row,
     /// its greedy pick or its sampled pick. Declared only beside `greedy_rows` and `greedy_verify`.
@@ -388,6 +392,7 @@ impl DeviceCapabilities {
             speech_batch: false,
             chained_greedy: false,
             chained_sampled: false,
+            sampled_soft_cap: false,
             sampled_rows: false,
             speculative_sampling: false,
             unit_tiers: false,

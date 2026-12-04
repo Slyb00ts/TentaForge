@@ -740,6 +740,7 @@ dependencies = [
  "tenta-core-types",
  "tenta-device",
  "tenta-execution-artifact",
+ "tenta-numerics",
  "tenta-rng",
 ]
 
@@ -945,6 +946,7 @@ dependencies = [
  "tenta-core-types",
  "tenta-device",
  "tenta-ir",
+ "tenta-numerics",
  "tenta-plan",
  "tenta-quant",
  "tenta-request-runtime",

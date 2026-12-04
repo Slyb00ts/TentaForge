@@ -266,6 +266,9 @@ pub struct Behaviour {
     /// mean-pooling code `UNSUPPORTED` before any work, as ADR-0043's amendment requires; a suite
     /// run against it uses a world that expects the same declaration.
     pub encode_without_mean: bool,
+    /// The fixture declares `sampled-soft-cap` absent (ABI 71) and refuses a sampled word whose records carry a
+    /// soft-cap `INVALID` before any effect, as a backend whose picks do not apply the cap does.
+    pub soft_cap_absent: bool,
     /// `streaming_window_bytes` reports a window of one slot's bytes whatever it was asked for
     /// (ADR-0040): a window smaller than its slots, which `StreamingWindowRepr::admit` refuses
     /// where the report enters, fencing; conformance check 25 sees the violation.
@@ -450,6 +453,7 @@ impl Behaviour {
             cache_row_without_pairs: false,
             cache_row_high_bit: false,
             encode_without_mean: false,
+            soft_cap_absent: false,
             window_smaller_than_slots: false,
             ledger_hides_disk_in_host: false,
             disk_share_under_reported: false,
@@ -1679,11 +1683,18 @@ extern "C" fn get_capabilities(_device: DeviceHandle, out: *mut CapabilityBlobRe
     ffi::guard(|| {
         let blob = CapabilityBlobRepr {
             struct_size: std::mem::size_of::<CapabilityBlobRepr>(),
-            predicates: if state().behaviour.encode_without_mean {
-                ConformanceWorld::fixed().expected_predicates
-                    & !(1 << crate::plugin::groups::CapabilityPredicate::ModelEncodeMean.bit())
-            } else {
-                ConformanceWorld::fixed().expected_predicates
+            predicates: {
+                let behaviour = &state().behaviour;
+                let mut predicates = ConformanceWorld::fixed().expected_predicates;
+                if behaviour.encode_without_mean {
+                    predicates &=
+                        !(1 << crate::plugin::groups::CapabilityPredicate::ModelEncodeMean.bit());
+                }
+                if behaviour.soft_cap_absent {
+                    predicates &=
+                        !(1 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit());
+                }
+                predicates
             },
             compliance_scopes: ConformanceWorld::fixed().expected_scopes,
             reserved: 0,
@@ -9957,8 +9968,13 @@ fn sampled_params(
     if params.len == 0 {
         return Ok(Vec::new());
     }
-    ffi::with_slice_bounded(function, params, bound, |borrowed| Ok(borrowed.to_vec()))
-        .map_err(|_| Status::INVALID)
+    let read = ffi::with_slice_bounded(function, params, bound, |borrowed| Ok(borrowed.to_vec()))
+        .map_err(|_| Status::INVALID)?;
+    // a fixture whose picks declare no soft-cap refuses a capped record before any effect (ABI 71)
+    if state().behaviour.soft_cap_absent && crate::plugin::repr::any_soft_cap(&read) {
+        return Err(Status::INVALID);
+    }
+    Ok(read)
 }
 
 /// Writes every answered sampled record into the caller's records, leaving the others as the
@@ -11526,8 +11542,9 @@ extern "C" fn enqueue_step_picks(
             Ok(value) => value,
             Err(status) => return status,
         };
+        let declared = !state().behaviour.soft_cap_absent;
         if crate::plugin::hosting::admit_enqueue_step_picks_request(
-            &steps, &kinds, &params, function,
+            &steps, &kinds, &params, declared, function,
         )
         .is_err()
         {
@@ -11849,6 +11866,12 @@ pub fn chained_picks_absent(on: bool) {
     let mut state = state();
     state.behaviour.chained_picks_absent = on;
     state.behaviour.chained_picks_absent_answers = 0;
+}
+
+/// Makes the fixture one whose picks apply no soft-cap (ABI 71): `sampled-soft-cap` is declared absent and a sampled
+/// word whose records carry a cap is refused `INVALID` before any effect.
+pub fn soft_cap_absent(on: bool) {
+    state().behaviour.soft_cap_absent = on;
 }
 
 /// How many sampled rounds [`chained_picks_absent`] refused since it was set.

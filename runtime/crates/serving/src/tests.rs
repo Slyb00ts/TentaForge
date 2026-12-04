@@ -8977,10 +8977,10 @@ fn a_scanned_row_selects_what_the_greedy_program_selects() {
     for (temperature, top_p) in [(1.0, 1.0), (0.0, 0.5), (0.7, 0.9)] {
         for values in &rows {
             let parameters = sampling_parameters(temperature, top_p, 5);
-            let mut own =
-                OrderedSampling::for_request_drawing(&parameters, None, false).expect("a program");
-            let mut scanned =
-                OrderedSampling::for_request_drawing(&parameters, None, false).expect("a program");
+            let mut own = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
+                .expect("a program");
+            let mut scanned = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
+                .expect("a program");
             let mut own_row = StepLogits::of(values.clone()).expect("a row");
             let mut scanned_row = StepLogits::of(values.clone()).expect("a row");
             let peak = crate::scan_row(values).expect("a row with a number");
@@ -9077,10 +9077,11 @@ fn a_constrained_greedy_request_answers_inside_the_constraint() {
             pattern: "ab".to_owned(),
         }),
         Some(&vocabulary),
+        0.0,
     )
     .expect("a pattern this build compiles");
     let mut unconstrained =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false, 0.0)
             .expect("the identity pair is the greedy program");
     assert_eq!(constrained.response_format(), "regex");
     assert_eq!(unconstrained.response_format(), "text");
@@ -9123,8 +9124,9 @@ fn a_constrained_sampled_request_draws_inside_the_constraint() {
             pattern: "a+".to_owned(),
         });
     parameters.temperature = 0.5;
-    let mut sampled = OrderedSampling::for_request_drawing(&parameters, Some(&vocabulary), false)
-        .expect("a pattern this build compiles");
+    let mut sampled =
+        OrderedSampling::for_request_drawing(&parameters, Some(&vocabulary), false, 0.0)
+            .expect("a pattern this build compiles");
     assert!(
         sampled.draws(),
         "a temperature installs the sampled program"
@@ -9153,6 +9155,7 @@ fn a_declared_shape_with_no_vocabulary_installed_is_refused() {
         &constrained_parameters(tenta_request_runtime::intake::ResponseFormat::JsonObject),
         None,
         false,
+        0.0,
     )
     .expect_err("a shape cannot be compiled against a vocabulary that is not there");
     assert!(
@@ -9174,6 +9177,7 @@ fn an_unparseable_shape_is_refused_before_the_request_runs() {
             document: "{ this is not a schema".to_owned(),
         }),
         Some(&vocabulary),
+        0.0,
     )
     .expect_err("a document that is not a schema is not a shape");
     assert!(
@@ -9207,10 +9211,10 @@ fn a_temperature_stops_the_answer_being_the_argmax() {
     const POSITIONS: u64 = 16;
 
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 7), None, false, 0.0)
             .expect("the identity pair is the greedy program");
     let mut sampled =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 7), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 7), None, false, 0.0)
             .expect("a temperature of one half is a program this build runs");
     assert!(!greedy.draws(), "the greedy program consumes no randomness");
     assert!(sampled.draws(), "the sampled program draws");
@@ -9268,6 +9272,7 @@ fn the_temperature_value_decides_how_often_the_peak_wins() {
             &sampling_parameters(temperature, 1.0, 19),
             None,
             false,
+            0.0,
         )
         .expect("a sampled program");
         (0..POSITIONS)
@@ -9302,7 +9307,7 @@ fn the_temperature_value_decides_how_often_the_peak_wins() {
 #[test]
 fn the_identity_pair_is_the_greedy_program_and_leaves_the_row_alone() {
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false, 0.0)
             .expect("the identity pair");
     assert_eq!(greedy.program_name(), "greedy");
     assert!(greedy.stages().is_empty(), "no stage is installed");
@@ -9332,14 +9337,14 @@ fn the_identity_pair_is_the_greedy_program_and_leaves_the_row_alone() {
 fn the_device_draw_answers_the_one_definition_and_refuses_a_foreign_pick() {
     let request = tenta_core_types::RequestId::new(11).expect("a request identifier");
     let parameters = sampling_parameters(0.8, 0.9, 77);
-    let host = OrderedSampling::for_request_drawing(&parameters, None, false).expect("host");
+    let host = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("host");
     assert_eq!(host.program_name(), "sampled");
     let greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 0.9, 1), None, true)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.0, 0.9, 1), None, true, 0.0)
             .expect("greedy");
     assert_eq!(greedy.program_name(), "greedy");
     let mut device =
-        OrderedSampling::for_request_drawing(&parameters, None, true).expect("device draw");
+        OrderedSampling::for_request_drawing(&parameters, None, true, 0.0).expect("device draw");
     assert_eq!(device.program_name(), "device-sampled");
     let draw = device.device_draw().expect("the draw is declared");
     assert_eq!(
@@ -9437,7 +9442,7 @@ fn the_two_greedy_programs_select_the_same_token() {
     rows.push(vec![-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
 
     let mut greedy =
-        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(1.0, 1.0, 0), None, false, 0.0)
             .expect("the identity pair");
     for (index, row) in rows.iter().enumerate() {
         let (token, _, _) = apply_at(&mut greedy, index as u64, row.clone());
@@ -9554,7 +9559,7 @@ fn a_temperature_of_zero_is_greedy_and_so_is_the_identity_pair() {
 #[test]
 fn the_sampling_stages_are_installed_in_chapter_21_order() {
     let sampled =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 0.9, 0), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 0.9, 0), None, false, 0.0)
             .expect("a temperature and a nucleus");
     let phases: Vec<&'static str> = sampled
         .stages()
@@ -9588,9 +9593,13 @@ fn the_sampling_stages_are_installed_in_chapter_21_order() {
 #[test]
 fn the_seed_decides_the_answer_and_the_same_seed_repeats_it() {
     let run = |seed: u64| -> Vec<u32> {
-        let mut step =
-            OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, seed), None, false)
-                .expect("a sampled program");
+        let mut step = OrderedSampling::for_request_drawing(
+            &sampling_parameters(0.5, 1.0, seed),
+            None,
+            false,
+            0.0,
+        )
+        .expect("a sampled program");
         (0..16)
             .map(|position| apply_at(&mut step, position, sampling_row(8, 3)).0)
             .collect()
@@ -9619,7 +9628,7 @@ fn the_seed_decides_the_answer_and_the_same_seed_repeats_it() {
 fn a_resumed_position_draws_what_the_first_pass_drew() {
     const AT: u64 = 15;
     let mut whole =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 42), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 42), None, false, 0.0)
             .expect("a sampled program");
     let mut walked = Vec::new();
     for position in 0..=AT {
@@ -9629,7 +9638,7 @@ fn a_resumed_position_draws_what_the_first_pass_drew() {
     // A program that has decided nothing, asked for position 15 directly. This is what a request
     // resumed from a `CommittedSafePoint` holds: the seed, and the position it stopped at.
     let mut resumed =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 42), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 42), None, false, 0.0)
             .expect("a sampled program");
     let (resumed_token, _, _) = apply_at(&mut resumed, AT, sampling_row(8, 3));
     assert_eq!(
@@ -9647,13 +9656,13 @@ fn a_resumed_position_draws_what_the_first_pass_drew() {
 #[test]
 fn a_nucleus_narrows_the_candidate_set() {
     let mut whole =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 3), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 1.0, 3), None, false, 0.0)
             .expect("a program with no nucleus stage");
     let (_, all, _) = apply_at(&mut whole, 0, sampling_row(8, 3));
     assert_eq!(all, 8, "with no nucleus every token is a candidate");
 
     let mut narrowed =
-        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 0.5, 3), None, false)
+        OrderedSampling::for_request_drawing(&sampling_parameters(0.5, 0.5, 3), None, false, 0.0)
             .expect("a program with a nucleus stage");
     let (token, kept, _) = apply_at(&mut narrowed, 0, sampling_row(8, 3));
     assert!(
@@ -9677,7 +9686,7 @@ fn a_sampling_configuration_that_cannot_be_built_is_refused() {
         ("temperature", sampling_parameters(-0.5, 1.0, 0)),
         ("top_p", sampling_parameters(0.5, 1.5, 0)),
     ] {
-        let refused = OrderedSampling::for_request_drawing(&parameters, None, false)
+        let refused = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
             .expect_err("this is not a program any build can run");
         assert!(
             matches!(refused, ServingRefusal::SamplingProgramRefused { .. }),
@@ -9800,7 +9809,9 @@ impl ConcurrentWorld {
             clock(),
             Box::new(|parameters| {
                 Ok(Box::new(
-                    crate::sampling::OrderedSampling::for_request_drawing(parameters, None, false)?,
+                    crate::sampling::OrderedSampling::for_request_drawing(
+                        parameters, None, false, 0.0,
+                    )?,
                 ))
             }),
         )?
@@ -16715,8 +16726,9 @@ fn the_moved_row_answers_what_the_copied_row_answered() {
                     let parameters = sampling_parameters(temperature, mass, seed);
                     let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters)
                         .expect("a sampled program");
-                    let mut short = OrderedSampling::for_request_drawing(&parameters, None, false)
-                        .expect("a sampled program");
+                    let mut short =
+                        OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
+                            .expect("a sampled program");
                     assert_eq!(short.program_name(), "sampled");
 
                     let mut by_the_long_road = StepLogits::of(row.clone()).expect("a row");
@@ -16787,7 +16799,7 @@ fn a_row_the_layer_refuses_is_refused_by_both_roads() {
     ] {
         let mut long = the_row_by_the_long_road::TheLongRoad::for_request(&parameters)
             .expect("a sampled program");
-        let mut short = OrderedSampling::for_request_drawing(&parameters, None, false)
+        let mut short = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
             .expect("a sampled program");
         let mut by_the_long_road = StepLogits::of(row.clone()).expect("a row");
         let mut by_the_move = StepLogits::of(row).expect("a row");
@@ -16805,8 +16817,8 @@ fn a_row_the_layer_refuses_is_refused_by_both_roads() {
 
     // And a row carrying `-inf` — the one non-finite value a logit may be — is not refused by
     // either, so the rule is a rule and not a blanket.
-    let mut short =
-        OrderedSampling::for_request_drawing(&parameters, None, false).expect("a sampled program");
+    let mut short = OrderedSampling::for_request_drawing(&parameters, None, false, 0.0)
+        .expect("a sampled program");
     let mut logits = StepLogits::of(vec![f32::NEG_INFINITY, 1.0, 0.5, 0.25]).expect("a row");
     let input = SelectionInput::new(request, 3, &[0, 1], &[], &[]);
     let selection = short
@@ -30402,9 +30414,9 @@ fn a_device_pick_selects_what_the_greedy_program_selects_from_its_row() {
     let parameters = sampling_parameters(1.0, 1.0, 5);
     for values in &rows {
         let mut from_row =
-            OrderedSampling::for_request_drawing(&parameters, None, false).expect("a program");
+            OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("a program");
         let mut from_pick =
-            OrderedSampling::for_request_drawing(&parameters, None, false).expect("a program");
+            OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("a program");
         assert!(from_pick.selects_row_argmax());
         let mut row = StepLogits::of(values.clone()).expect("a row");
         let mut pick = pick_of(values);
@@ -30426,7 +30438,7 @@ fn a_device_pick_selects_what_the_greedy_program_selects_from_its_row() {
     for (temperature, top_p) in [(0.7, 0.9), (0.0, 0.5)] {
         let parameters = sampling_parameters(temperature, top_p, 5);
         let mut program =
-            OrderedSampling::for_request_drawing(&parameters, None, false).expect("a program");
+            OrderedSampling::for_request_drawing(&parameters, None, false, 0.0).expect("a program");
         if program.selects_row_argmax() {
             continue;
         }
@@ -32332,7 +32344,7 @@ fn a_request_drawing_on_the_device_speculates_and_commits_the_same_tokens() {
             clock(),
             Box::new(|parameters| {
                 Ok(Box::new(OrderedSampling::for_request_drawing(
-                    parameters, None, true,
+                    parameters, None, true, 0.0,
                 )?) as Box<dyn OutputTransformStep>)
             }),
         )
@@ -32398,6 +32410,7 @@ fn a_backend_without_sampled_rows_draws_by_the_device_definition_on_the_host() {
                     &parameters,
                     None,
                     true,
+                    0.0,
                 )?) as Box<dyn OutputTransformStep>)
             }),
         )

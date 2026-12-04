@@ -295,7 +295,7 @@ pub fn device_draw_params(
         temperature: draw.temperature,
         top_p: draw.top_p,
         top_k: draw.top_k,
-        reserved: 0,
+        soft_cap: draw.soft_cap,
         seed: draw.seed,
         position,
     }
@@ -317,6 +317,11 @@ pub struct OrderedSampling {
     /// unconstrained answer because it happened not to be sampled would be a constraint that meant
     /// nothing half the time.
     constrained: Option<Constrained>,
+    /// **The model's final logit soft-cap** (ABI 71, ADR-0016 amendment of 2026-12-02, decision 8), zero for none: the
+    /// first stage of the sampled pipeline and a field of the device draw, so every road draws from the capped row. The
+    /// greedy program takes the row's own largest logit: the cap is monotone, so it moves no argmax but where it rounds
+    /// two of the largest logits to one value.
+    soft_cap: f32,
 }
 
 impl fmt::Debug for OrderedSampling {
@@ -342,20 +347,24 @@ impl OrderedSampling {
     pub fn for_request(
         parameters: &GenerationParameters,
         vocabulary: Option<&SharedVocabulary>,
+        soft_cap: f32,
     ) -> ServingResult<Self> {
         Self::for_request_drawing(
             parameters,
             vocabulary,
             DRAW_ON_DEVICE.load(std::sync::atomic::Ordering::Relaxed),
+            soft_cap,
         )
     }
 
     /// **[`Self::for_request`] with the sampler named** rather than read from the process's
     /// `--sampler` choice: `device` installs the device draw for an unconstrained sampled request.
+    /// `soft_cap` is the model's final logit soft-cap (zero for none), read by every sampled road.
     pub fn for_request_drawing(
         parameters: &GenerationParameters,
         vocabulary: Option<&SharedVocabulary>,
         device: bool,
+        soft_cap: f32,
     ) -> ServingResult<Self> {
         let limits = GrammarLimits::strict();
         let constrained = constrained_for(parameters, vocabulary, &limits)?;
@@ -366,6 +375,7 @@ impl OrderedSampling {
                 program: Program::Greedy,
                 limits,
                 constrained,
+                soft_cap,
             });
         }
         // The order the stages are appended in is chapter 21's order, and it is checked a second
@@ -373,6 +383,11 @@ impl OrderedSampling {
         // rather than sorted into shape. `sampling_stages_are_installed_in_chapter_21_order` is the
         // test that fails when these two lines are swapped.
         let mut builder = SamplingPipelineBuilder::current().map_err(program_refusal)?;
+        // **The model's soft-cap is the first stage** (ABI 71): the row the model answers is the capped row, so it is
+        // capped before any request's stage reads it, as the device draw's definition reads it.
+        if soft_cap.to_bits() != 0 {
+            builder = builder.then(SamplingStage::soft_cap(soft_cap).map_err(program_refusal)?);
+        }
         // **The constraint stage comes first, and it is not optional when a constraint exists.**
         // Chapter 21's order is `logit bias -> penalties -> constraints -> temperature`, and
         // `SamplingPipeline::sample` refuses both halves of the mismatch: a pipeline carrying a
@@ -401,6 +416,7 @@ impl OrderedSampling {
                 temperature: parameters.temperature,
                 top_p: parameters.top_p,
                 top_k: parameters.top_k,
+                soft_cap,
                 seed: parameters.seed,
             };
             device_draw_params(draw, 0)
@@ -413,6 +429,7 @@ impl OrderedSampling {
                 program: Program::Device { draw },
                 limits,
                 constrained,
+                soft_cap,
             });
         }
         let pipeline = builder
@@ -426,6 +443,7 @@ impl OrderedSampling {
             },
             limits,
             constrained,
+            soft_cap,
         })
     }
 
@@ -472,9 +490,10 @@ impl OrderedSampling {
     ///
     /// A function rather than a value, because the runtime needs a fresh program per request and a
     /// shared one would carry a generator across a tenant boundary.
-    pub fn factory() -> OutputTransformFactory {
-        Box::new(|parameters| {
-            Ok(Box::new(Self::for_request(parameters, None)?) as Box<dyn OutputTransformStep>)
+    pub fn factory(soft_cap: f32) -> OutputTransformFactory {
+        Box::new(move |parameters| {
+            Ok(Box::new(Self::for_request(parameters, None, soft_cap)?)
+                as Box<dyn OutputTransformStep>)
         })
     }
 
@@ -486,10 +505,12 @@ impl OrderedSampling {
     /// with that sentence rather than being answered without the shape it asked for.
     /// [`Self::factory`] is what a stack with no admitted tokenizer installs — the fixture runtimes
     /// of this crate's tests, and nothing that ships.
-    pub fn factory_over(vocabulary: SharedVocabulary) -> OutputTransformFactory {
+    pub fn factory_over(vocabulary: SharedVocabulary, soft_cap: f32) -> OutputTransformFactory {
         Box::new(move |parameters| {
-            Ok(Box::new(Self::for_request(parameters, Some(&vocabulary))?)
-                as Box<dyn OutputTransformStep>)
+            Ok(
+                Box::new(Self::for_request(parameters, Some(&vocabulary), soft_cap)?)
+                    as Box<dyn OutputTransformStep>,
+            )
         })
     }
 
@@ -577,6 +598,10 @@ impl OutputTransformStep for OrderedSampling {
         }
     }
 
+    fn soft_cap(&self) -> f32 {
+        self.soft_cap
+    }
+
     fn apply(
         &mut self,
         input: SelectionInput<'_>,
@@ -625,6 +650,7 @@ impl OutputTransformStep for OrderedSampling {
             program,
             limits,
             constrained,
+            soft_cap: _,
         } = self;
         // **The constraint is advanced before anything reads it.** The prefix a cursor has to have
         // eaten is everything committed plus everything this step already selected ahead of this

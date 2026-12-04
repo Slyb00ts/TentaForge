@@ -3076,6 +3076,10 @@ pub struct AdapterModelStepExecutor {
     /// as [`Self::chained_offered`] is at the first round with a sampled seat, or `false` from a `BUSY` that carries
     /// the record `CHAINED_PICKS_ABSENT` (a model whose engine draws no chained sampled pick).
     chained_sampled_offered: Option<bool>,
+    /// **Whether the backend's picks apply a model's soft-cap** (ABI 71, `sampled-soft-cap`): read from its declaration.
+    /// Where it does not, a draw under a cap is never handed to the device: its seat takes the row and the host draws
+    /// by the one definition, which caps the row ([`ModelStepExecutor::select_sampled_picks`]).
+    soft_cap_offered: bool,
     /// Whether this executor chains at all: always, except where a test turns it off to compare with the unchained road.
     chained_greedy: bool,
     /// **The slots whose request does not draft** ([`ModelStepExecutor::open_request`]): on a model
@@ -3438,6 +3442,7 @@ impl AdapterModelStepExecutor {
             chained: None,
             chained_offered: None,
             chained_sampled_offered: None,
+            soft_cap_offered: false,
             chained_greedy: true,
             plain_seats: Vec::new(),
             parked_ahead: Vec::new(),
@@ -3560,6 +3565,10 @@ impl AdapterModelStepExecutor {
             )
         {
             built.sampled_offered = None;
+            built.soft_cap_offered = declares_predicate(
+                predicates,
+                tenta_device::plugin::groups::CapabilityPredicate::SampledSoftCap,
+            );
             // **ABI 46's words where their predicate is declared beside group 42's**, and a drafter
             // to draw with
             if declares_predicate(
@@ -8288,10 +8297,15 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn select_sampled_picks(&mut self, slot: RequestSlotId, seat: Option<SampledSeat>) {
         // a bound past the vocabulary keeps every token: it is the vocabulary
         let vocabulary = self.vocabulary;
-        let seat = seat.map(|mut drawing| {
-            drawing.draw.top_k = drawing.draw.top_k.min(vocabulary);
-            drawing
-        });
+        // **A capped draw goes to a device whose picks apply the cap** (ABI 71): elsewhere the seat takes its row and
+        // the host draws it by the one definition, which reads the capped row; nothing is refused
+        let soft_cap_offered = self.soft_cap_offered;
+        let seat = seat
+            .filter(|drawing| soft_cap_offered || drawing.draw.soft_cap.to_bits() == 0)
+            .map(|mut drawing| {
+                drawing.draw.top_k = drawing.draw.top_k.min(vocabulary);
+                drawing
+            });
         let index = slot.get() as usize;
         if self.sampled_seats.len() <= index {
             self.sampled_seats.resize(index + 1, None);
@@ -23118,6 +23132,7 @@ impl ExecutorFlowRuntime {
                 parameters,
                 None,
                 transforms.device_draw().is_some(),
+                transforms.soft_cap(),
             )
             .ok()
         };

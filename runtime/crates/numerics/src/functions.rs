@@ -426,11 +426,69 @@ pub fn tenta_softplus(x: f64) -> f64 {
     ln_of_normal(1.0 + y, 0, TENTA_LN_COEFFICIENTS.len())
 }
 
+/// **`tenta-soft-cap` v1** a model's final logit soft-cap, `cap · tanh(x / cap)`, rounded once to `f32`.
+///
+/// 1. `cap == 0` (no cap), NaN and both infinities return `x` (a masked `-inf` stays masked, a `+inf` or NaN keeps
+///    the no-token rule of the pick that reads it).
+/// 2. Otherwise `c = f64(cap)`, `t = tenta_tanh(f64(x) / c)` (one binary64 division), and the answer is
+///    `f32(c * t)`: one binary64 product, one rounding to `f32`.
+///
+/// The pick definitions read a capped row through this function (ADR-0016 amendment of 2026-12-02, decision 8; ABI 71's
+/// `SamplingParamsRepr::soft_cap`); a device that draws on the card computes these bits.
+#[must_use]
+pub fn tenta_soft_cap(x: f32, cap: f32) -> f32 {
+    if cap == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let c = f64::from(cap);
+    (c * tenta_tanh(f64::from(x) / c)) as f32
+}
+
 /// The version of `tenta-exp` these functions are built on: a change there is a change here.
 pub const BUILT_ON_EXP_VERSION: u32 = TENTA_EXP_VERSION;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_soft_cap_is_tanh_scaled_once_and_leaves_what_it_must() {
+        assert_eq!(tenta_soft_cap(12.5, 0.0).to_bits(), 12.5_f32.to_bits());
+        assert_eq!(tenta_soft_cap(f32::NEG_INFINITY, 30.0), f32::NEG_INFINITY);
+        assert_eq!(tenta_soft_cap(f32::INFINITY, 30.0), f32::INFINITY);
+        assert!(tenta_soft_cap(f32::NAN, 30.0).is_nan());
+        assert_eq!(tenta_soft_cap(0.0, 30.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(tenta_soft_cap(-0.0, 30.0).to_bits(), (-0.0_f32).to_bits());
+        for x in [
+            -1000.0_f32,
+            -45.5,
+            -3.25,
+            1e-3,
+            0.7,
+            7.0,
+            29.9,
+            30.0,
+            61.0,
+            600.0,
+            3.0e38,
+        ] {
+            let want = (30.0 * tenta_tanh(f64::from(x) / 30.0)) as f32;
+            assert_eq!(tenta_soft_cap(x, 30.0).to_bits(), want.to_bits(), "{x}");
+            assert!(tenta_soft_cap(x, 30.0).abs() <= 30.0, "{x}");
+            // within a few f32 ulps of the libm form
+            let libm = (30.0 * (f64::from(x) / 30.0).tanh()) as f32;
+            assert!(
+                (tenta_soft_cap(x, 30.0) - libm).abs() <= 4.0 * f32::EPSILON * 30.0,
+                "{x}"
+            );
+        }
+        // monotone over a sweep
+        let mut last = f32::NEG_INFINITY;
+        for step in -4000..4000 {
+            let value = tenta_soft_cap(step as f32 * 0.05, 30.0);
+            assert!(value >= last, "{step}");
+            last = value;
+        }
+    }
+
     use super::*;
 
     fn close(got: f64, want: f64, relative: f64) -> bool {

@@ -1224,7 +1224,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b10_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1262,6 +1262,8 @@ impl ConformanceWorld {
             // `WhenAllDeclared` over the pair: the fixture keeps the directory a load was set.
             // Bit fifty-seven is ABI 70's chained sampled picks, declared beside bits forty-three and forty-four: the
             // fixture answers a chained step's greedy or sampled pick over its synchronous step.
+            // Bit fifty-eight is ABI 71's soft-cap in the picks, declared beside bit forty-four: the fixture draws by
+            // `SampledPickRepr::of_row`, which reads a capped row.
             // Discovery, memory-and-copy and some core-inference profile: bits zero, one and three
             // of `ComplianceScopeFlags`.
             expected_scopes: 0b0000_1011,
@@ -4385,12 +4387,12 @@ pub fn chained_sampled_host_rules_hold() -> bool {
         temperature: 0.8,
         top_p: 0.9,
         top_k: 0,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 7,
         position,
     };
     let refused = |kinds: &[u8], params: &[SamplingParamsRepr]| {
-        admit_enqueue_step_picks_request(&steps, kinds, params, word)
+        admit_enqueue_step_picks_request(&steps, kinds, params, true, word)
             == Err(PluginRefusal::MalformedBuffer { function: word })
     };
     let cold = SamplingParamsRepr {
@@ -4410,7 +4412,7 @@ pub fn chained_sampled_host_rules_hold() -> bool {
         refused(&[1, 2, 1], &[zero, draw(9)]),
     ];
     let well_formed =
-        admit_enqueue_step_picks_request(&steps, &[1, 2, 2], &[zero, draw(9), draw(3)], word)
+        admit_enqueue_step_picks_request(&steps, &[1, 2, 2], &[zero, draw(9), draw(3)], true, word)
             == Ok((1, 2));
     let row = [1.0_f32, 2.0, 3.0, 4.0];
     let greedy = [GreedyPickRepr::of_row(&row)];
@@ -4593,7 +4595,7 @@ pub(super) fn sampled_rows_host_rules_hold() -> bool {
         temperature: 0.8,
         top_p: 0.9,
         top_k: 0,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 7,
         position: 3,
     };
@@ -4619,7 +4621,7 @@ pub(super) fn sampled_rows_host_rules_hold() -> bool {
             .collect();
         let presence = [0_u8; 3];
         admit_step_sampled_request(
-            &steps, kinds, params, &rows, greedy, sampled, &presence, step_word,
+            &steps, kinds, params, &rows, greedy, sampled, &presence, true, step_word,
         )
     };
     let run = |slot: u32, tokens: &'static [u32]| VerifyRunInput {
@@ -4639,7 +4641,16 @@ pub(super) fn sampled_rows_host_rules_hold() -> bool {
             .take(row_count)
             .map(|row| row.as_mut_slice())
             .collect();
-        admit_verify_sampled_request(&runs, kinds, params, &rows, greedy, sampled, verify_word)
+        admit_verify_sampled_request(
+            &runs,
+            kinds,
+            params,
+            &rows,
+            greedy,
+            sampled,
+            true,
+            verify_word,
+        )
     };
     let step_refused = |result: crate::plugin::error::PluginResult<u32>| {
         result
@@ -4757,7 +4768,7 @@ pub(super) fn speculative_sampling_host_rules_hold() -> bool {
         temperature: 0.8,
         top_p: 0.9,
         top_k: 0,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 7,
         position: 3,
     };
@@ -4783,6 +4794,7 @@ pub(super) fn speculative_sampling_host_rules_hold() -> bool {
             &[],
             &picks,
             &records,
+            true,
             word,
         )
     };
@@ -8670,7 +8682,7 @@ fn run_held<B>(
             temperature: 1.0,
             top_p: 0.95,
             top_k: 0,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 1,
             position: 0,
         };
@@ -8776,7 +8788,7 @@ fn run_held<B>(
             temperature: 1.0,
             top_p: 0.95,
             top_k: 0,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 1,
             position: 0,
         };
@@ -9372,7 +9384,7 @@ fn run_held<B>(
             temperature: 1.0,
             top_p: 0.95,
             top_k: 0,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 1,
             position: 0,
         };

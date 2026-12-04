@@ -3074,7 +3074,7 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed,
             position,
         };

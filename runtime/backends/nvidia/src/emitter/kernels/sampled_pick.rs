@@ -692,7 +692,7 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 20,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 0x0102_0304_0506_0708,
             position: 41,
         };

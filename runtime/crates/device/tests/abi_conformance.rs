@@ -69,11 +69,11 @@ fn declared() -> PredicateSet {
         GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
         ModelEncode, ModelEncodeMean, ModelExecutionState, ModelStepRows, PersistentTier,
         PlacementCapabilities, PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots,
-        RefusalReason, SampledRows, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
-        SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis,
-        SpeechWindow, StageWorkingSet, StateBinding, StateTiering, TensorComposition,
-        TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers,
-        WeightStreaming,
+        RefusalReason, SampledRows, SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport,
+        SharedGraphWeights, SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch,
+        SpeechSynthesis, SpeechWindow, StageWorkingSet, StateBinding, StateTiering,
+        TensorComposition, TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan,
+        TowerAttachment, UnitTiers, WeightStreaming,
     };
     let set = PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -117,6 +117,7 @@ fn declared() -> PredicateSet {
         .with(ChainedGreedy)
         .with(SampledRows)
         .with(ChainedSampled)
+        .with(SampledSoftCap)
         .with(SpeculativeSampling)
         .with(UnitTiers)
         .with(SeatImage)
@@ -126,7 +127,7 @@ fn declared() -> PredicateSet {
         .with(TensorGraphAsync);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 58);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 59);
     set
 }
 

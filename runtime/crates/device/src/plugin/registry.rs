@@ -206,6 +206,10 @@ fn declares(
         CapabilityPredicate::ChainedSampled => {
             capabilities.chained_sampled && capabilities.chained_greedy && capabilities.sampled_rows
         }
+        // A capped pick is a sampled pick: declared only beside it (ABI 71).
+        CapabilityPredicate::SampledSoftCap => {
+            capabilities.sampled_soft_cap && capabilities.sampled_rows
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

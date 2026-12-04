@@ -578,6 +578,11 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // its first sampled round `BUSY` with the record `CHAINED_PICKS_ABSENT`, which the host latches
     // for that model, and a round that cannot chain now answers `BUSY` with no effect.
     capabilities.chained_sampled = true;
+    // ABI 71 (ADR-0013 amendment of 2026-12-04 on the sampled soft-cap): a pick under a soft-cap reads its capped
+    // row. Gemma 4's program caps the row on the card before its pick (`Gemma4Kernel::SoftCap`, `tenta_soft_cap`'s
+    // bits); every other engine takes such a row on the host road (`LoadedModel::sampled_picks_on_card`), where the
+    // one definition caps it.
+    capabilities.sampled_soft_cap = true;
     // ABI 38 group 36 (ADR-0065 Amendment A): `attach_tower` pairs a vision tower (profile kind 10)
     // with a Qwen 3.5-family text model on the mixed engine, one whole model on one card, slot for
     // slot; its prefill substitutes the tower seat's half rows for the image pads. Offered together

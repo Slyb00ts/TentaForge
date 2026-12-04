@@ -49,34 +49,6 @@ pub const fn is_gemma4_text(profile: FrozenModelProfile) -> bool {
     profile.is_gemma4_text()
 }
 
-/// **Why a sampled Gemma 4 request is refused today** (decision 8 of the ADR-0016 amendment of 2026-12-02): the
-/// soft-cap `30·tanh(z/30)` belongs in the one sampled pick definition, and no definition carries it yet, so a draw
-/// from the raw head would answer another distribution. The greedy pick is the same under the cap and is served. The
-/// file's own `general.sampling.*` defaults are sampled ones and are kept: a request that names nothing is refused too.
-pub const GEMMA4_SAMPLED_NOT_LANDED: &str = "a Gemma 4 text model's sampled draw needs its final soft-cap in the \
-     sampled pick definition (ADR-0016 amendment of 2026-12-02, decision 8, slice 8), which has not landed; the file \
-     declares sampled defaults (temperature 1.0, top_k 64, top_p 0.95), so a request that names no sampling draws \
-     and is refused: a request with temperature 0 is served greedily";
-
-/// **Admits a request's draw for a Gemma 4 text model**: the greedy program only ([`crate::OrderedSampling::is_greedy`]);
-/// a sampled one is refused by name ([`GEMMA4_SAMPLED_NOT_LANDED`]) before its flow opens.
-///
-/// # Errors
-///
-/// A request that installs a sampled program.
-pub fn gemma4_admits_draw(
-    parameters: &tenta_request_runtime::intake::GenerationParameters,
-) -> ServingResult<()> {
-    if crate::OrderedSampling::is_greedy(parameters) {
-        Ok(())
-    } else {
-        Err(ServingRefusal::ExecutorRefused {
-            subject: "a sampled request",
-            reason: GEMMA4_SAMPLED_NOT_LANDED.to_owned(),
-        })
-    }
-}
-
 /// The registered `gemma4-text` profile, version 1.
 ///
 /// # Errors
@@ -365,39 +337,6 @@ pub fn gemma4_load_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn parameters(
-        temperature: f32,
-        top_k: u32,
-    ) -> tenta_request_runtime::intake::GenerationParameters {
-        tenta_request_runtime::intake::GenerationParameters {
-            max_tokens: 8,
-            temperature,
-            top_p: 1.0,
-            top_k,
-            stop: Vec::new(),
-            stop_tokens: Vec::new(),
-            seed: 7,
-            max_time_seconds: None,
-            response_format: tenta_request_runtime::intake::ResponseFormat::Text,
-        }
-    }
-
-    /// **A Gemma 4 text model answers greedy requests and refuses sampled ones by name** (decision 8 not landed):
-    /// temperature 0, `top_k` 1 and the identity pair are greedy; a temperature of 0.7 is refused with the sentence.
-    ///
-    /// **Mutation caught:** the check answering `Ok` for every request (a raw-head draw served).
-    #[test]
-    fn a_gemma4_text_model_refuses_a_sampled_request_by_name() {
-        for greedy in [parameters(0.0, 0), parameters(0.7, 1), parameters(1.0, 0)] {
-            assert_eq!(gemma4_admits_draw(&greedy), Ok(()));
-        }
-        let refusal = gemma4_admits_draw(&parameters(0.7, 0)).expect_err("a sampled request");
-        assert!(
-            refusal.to_string().contains(GEMMA4_SAMPLED_NOT_LANDED),
-            "{refusal}"
-        );
-    }
 
     #[test]
     fn only_gemma4_e2b_is_a_gemma4_text_file() {

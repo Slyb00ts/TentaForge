@@ -8031,6 +8031,7 @@ fn greedy_and_sampled_seats_chain_as_one_round_and_answer_the_unchained_picks() 
                 temperature: 0.8,
                 top_p: 0.95,
                 top_k: 0,
+                soft_cap: 0.0,
                 seed: 7,
             },
             offset: 0,
@@ -8040,6 +8041,7 @@ fn greedy_and_sampled_seats_chain_as_one_round_and_answer_the_unchained_picks() 
                 temperature: 1.3,
                 top_p: 1.0,
                 top_k: 5,
+                soft_cap: 0.0,
                 seed: 11,
             },
             offset: 3,
@@ -8174,6 +8176,7 @@ fn a_model_that_draws_no_chained_sampled_pick_is_asked_once_and_answers_the_unch
             temperature: 0.8,
             top_p: 0.95,
             top_k: 0,
+            soft_cap: 0.0,
             seed: 7,
         },
         offset: 0,
@@ -9102,3 +9105,108 @@ mod chained_non_rewinding;
 
 /// ABI 49 group 43 seat images through the adapter: export, import, a miss and a dry pool.
 mod seat_images;
+
+/// **A capped draw is the device's where its picks apply the cap, and the host's from the row where they do not**
+/// (ABI 71, `sampled-soft-cap`; ADR-0016 amendment of 2026-12-02, decision 8): over a fixture that declares the
+/// predicate, a seat drawing under a soft-cap is answered the device's sampled pick, `SampledPickRepr::of_row` of the
+/// row under the capped parameters; over one that declares it absent (and refuses a capped record), the same seat is
+/// answered its row, which the request's program draws from by the same definition, and nothing is refused. The two
+/// roads answer the same tokens, and the cap moves some of them.
+///
+/// **Mutation caught.** Handing a capped draw to a device that declares no cap refuses the step; dropping the cap from
+/// the device draw's record (`device_draw_params`) moves the device road's picks off `of_row` of the capped parameters.
+#[test]
+fn a_capped_draw_is_the_devices_where_its_picks_cap_and_the_hosts_from_the_row_elsewhere() {
+    use crate::execute::{DecodedRow, SampledSeat};
+    use tenta_device::plugin::repr::SampledPickRepr;
+    use tenta_request_runtime::sample::DeviceDraw;
+    let vocab = 16_u32;
+    let slot = RequestSlotId::new(0);
+    let drawing = SampledSeat {
+        draw: DeviceDraw {
+            temperature: 1.0,
+            top_p: 0.9,
+            top_k: 0,
+            soft_cap: 0.5,
+            seed: 23,
+        },
+        offset: 2,
+    };
+    // the expectation's parameters name the cap themselves, so a road that drops it cannot move them
+    let capped = |position: u64| tenta_device::plugin::repr::SamplingParamsRepr {
+        soft_cap: 0.5,
+        ..drawing.params(position)
+    };
+    // the fixture's rows are arbitrary bytes, some of them a NaN (a row with no token): the walk starts at a token
+    // whose capped draws meet finite rows only
+    let walk = |start: u32| -> Option<Vec<u32>> {
+        let mut token = start;
+        let mut tokens = Vec::new();
+        for position in 0..24_u64 {
+            let row = expected_row(vocab, slot.get(), token, position);
+            if !row.iter().all(|value| value.is_finite()) {
+                return None;
+            }
+            token = SampledPickRepr::of_row(&row, &capped(position)).token;
+            tokens.push(token);
+        }
+        Some(tokens)
+    };
+    let start = (0..vocab)
+        .find(|start| walk(*start).is_some())
+        .expect("a start whose walk meets finite rows");
+    let mut roads: Vec<Vec<u32>> = Vec::new();
+    let mut moved = 0;
+    for absent in [false, true] {
+        let mut behaviour = Behaviour::conforming();
+        behaviour.soft_cap_absent = absent;
+        let (mut fixture, mut executor, _binding, port, workspace) =
+            create_model_bound_parts_seated(vocab, behaviour, conforming_tables(), 4, &|_| {});
+        executor.reserve_seat(slot, 64).expect("seat reserved");
+        executor.select_sampled_picks(slot, Some(drawing));
+        let mut tokens = Vec::new();
+        let mut token = start;
+        for position in 0..24_u64 {
+            let row = expected_row(vocab, slot.get(), token, position);
+            let want = SampledPickRepr::of_row(&row, &capped(position));
+            let plain = SampledPickRepr::of_row(
+                &row,
+                &tenta_device::plugin::repr::SamplingParamsRepr {
+                    soft_cap: 0.0,
+                    ..drawing.params(position)
+                },
+            );
+            let answered = executor
+                .decode_sampled(slot, token, position)
+                .expect("a capped step is never refused");
+            let drawn = match (absent, answered) {
+                (false, DecodedRow::Sampled(pick)) => pick.token,
+                (true, DecodedRow::Row(values)) => {
+                    assert_eq!(values, row, "position {position}: the row crossed as it is");
+                    crate::sampling::device_definition_pick(
+                        &values,
+                        drawing.draw,
+                        position.wrapping_add(drawing.offset),
+                    )
+                    .token
+                }
+                (absent, other) => panic!("declared absent {absent}: answered {other:?}"),
+            };
+            assert_eq!(drawn, want.token, "absent {absent}, position {position}");
+            if want.token != plain.token {
+                moved += 1;
+            }
+            tokens.push(drawn);
+            token = drawn;
+        }
+        roads.push(tokens);
+        std::mem::forget((port, workspace));
+        fixture.shutdown();
+    }
+    assert_eq!(
+        roads[0], roads[1],
+        "both roads draw the capped row's tokens"
+    );
+    assert_eq!(Some(roads[0].clone()), walk(start));
+    assert!(moved > 0, "the cap moved no pick");
+}

@@ -131,6 +131,7 @@ mod gemma4_gelu_gate;
 mod gemma4_norm;
 pub(crate) mod gemma4_program;
 mod gemma4_scale_add;
+mod gemma4_soft_cap;
 mod graph_add;
 mod graph_batchnorm;
 mod graph_chain;
@@ -683,6 +684,7 @@ pub enum Instruction {
     Gemma4AttentionTiledFullProgram,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
+    Gemma4SoftCapProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7568,6 +7570,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_scale_add::program());
                 return Ok(());
             }
+            Instruction::Gemma4SoftCapProgram => {
+                output.extend_from_slice(&gemma4_soft_cap::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -9021,6 +9027,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::ScaleAdd)
     }
 
+    /// **Gemma 4: the final logit soft-cap of a sampled row** (ABI 71), `tenta_numerics::tenta_soft_cap` in place.
+    pub fn emit_gemma4_soft_cap(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::SoftCap)
+    }
+
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
     }
@@ -10367,6 +10378,10 @@ fn gemma4_gather_program() -> [Instruction; 1] {
 
 fn gemma4_scale_add_program() -> [Instruction; 1] {
     [Instruction::Gemma4ScaleAddProgram]
+}
+
+fn gemma4_soft_cap_program() -> [Instruction; 1] {
+    [Instruction::Gemma4SoftCapProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

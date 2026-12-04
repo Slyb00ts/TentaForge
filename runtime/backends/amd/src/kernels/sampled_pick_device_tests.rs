@@ -109,7 +109,7 @@ fn parameters() -> Vec<SamplingParamsRepr> {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 0x1234_5678_9abc_def0 ^ u64::from(top_k),
             position: 8_191 + list.len() as u64,
         });
@@ -215,7 +215,7 @@ fn a_rows_sampled_pick_is_the_same_alone_and_beside_other_rows() {
             temperature: [1.0, 0.6, 1.3, 0.9][row % 4],
             top_p: [0.95, 0.9, 1.0, 0.5][row % 4],
             top_k: [0, 0, 20, 0][row % 4],
-            reserved: 0,
+            soft_cap: 0.0,
             seed: row as u64 * 1_000_003,
             position: 100 + row as u64,
         })

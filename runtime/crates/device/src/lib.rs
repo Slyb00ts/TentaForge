@@ -161,6 +161,9 @@ mod tests {
         // `tenta-rng` entered with ABI 45 (group 42): `SampledPickRepr::of_row`, the one definition
         // of the device-side draw, takes its bits from the same counter generator the host sampler
         // draws with, so the two cannot drift.
+        //
+        // `tenta-numerics` entered with ABI 71: a capped row is read through `tenta_soft_cap`, the one definition of
+        // the soft-cap the host sampler and every card that draws compute. It has no dependency of its own.
         let names = dependencies
             .iter()
             .map(|(name, _)| name.as_str())
@@ -171,6 +174,7 @@ mod tests {
             vec![
                 "tenta-core-types",
                 "tenta-rng",
+                "tenta-numerics",
                 "sha2",
                 "tenta-execution-artifact"
             ],

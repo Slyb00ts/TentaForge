@@ -6425,7 +6425,7 @@ pub(crate) fn step_sampled_unlocked(
             let seats = model.admit_batch(&triples)?;
             let vocabulary = model.vocabulary;
             let mut answers = sampled_answers(kinds, params, rows, greedy, sampled, vocabulary)?;
-            let written = if model.decode_picks_on_card(answers.len()) {
+            let written = if model.sampled_picks_on_card(answers.len(), params) {
                 model.step_answers(&triples, &seats, &mut answers)?
             } else {
                 resident::with_rows_for_picks(&mut answers, vocabulary, |rows| {
@@ -6492,7 +6492,7 @@ pub(crate) fn verify_sampled_unlocked(
                 sampled,
                 vocabulary,
             )?;
-            let written = if model.decode_picks_on_card(answers.len()) {
+            let written = if model.sampled_picks_on_card(answers.len(), &per_row_params) {
                 model.verify_answers(runs, &mut answers)?
             } else {
                 resident::with_rows_for_picks(&mut answers, vocabulary, |rows| {
@@ -6556,7 +6556,8 @@ pub(crate) fn verify_speculative_unlocked(
             // the definition judges as none, by `F32SampledPick`), so only its sixteen-byte record
             // crosses and the draft runs ahead from the words the request keeps. The acceptance
             // instrument reads every row, so it keeps the host road.
-            if model.decode_picks_on_card(total) && !crate::diagnostics::speculative_acceptance_on()
+            if model.sampled_picks_on_card(total, params)
+                && !crate::diagnostics::speculative_acceptance_on()
             {
                 let mut answers = speculative_answers(
                     runs,

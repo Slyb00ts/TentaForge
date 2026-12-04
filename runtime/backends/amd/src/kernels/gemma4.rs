@@ -40,8 +40,8 @@ use super::selection::{
 use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GEMMA4_SPREAD_REGION_BYTES, GatherArguments,
-    GeluArguments, Gemma4Kernel, NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord,
-    gemma4_row_entry, tiled_attention_arguments, tiled_attention_workgroups,
+    GeluArguments, Gemma4Kernel, NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments,
+    TiledAttentionRecord, gemma4_row_entry, tiled_attention_arguments, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -1828,6 +1828,34 @@ impl Gemma4Engine {
             self.selection.arm_records(read)?;
         }
         let row_bytes = (vocabulary * 4) as u64;
+        // **A sampled row under a soft-cap reads its capped row** (ABI 71, ADR-0016 amendment of 2026-12-02 decision
+        // 8): `tenta_soft_cap` over the row in place, the caps beside one another behind the head, every pick behind
+        // them all. A greedy row and a row answered whole keep the head's values.
+        let mut capped = false;
+        for (row, draw) in draws.iter().enumerate() {
+            let RowDraw::Sampled(params) = draw else {
+                continue;
+            };
+            if params.soft_cap.to_bits() == 0 {
+                continue;
+            }
+            let args = SoftCapArguments::new(
+                head + row as u64 * row_bytes,
+                vocabulary as u64,
+                params.soft_cap,
+            )
+            .map_err(argument)?;
+            if capped {
+                self.runner.push_beside(
+                    Gemma4Kernel::SoftCap,
+                    args.workgroups(),
+                    &args.kernarg(),
+                )?;
+            } else {
+                self.push(Gemma4Kernel::SoftCap, args.workgroups(), &args.kernarg())?;
+            }
+            capped = true;
+        }
         let mut first = true;
         for (row, draw) in draws.iter().enumerate() {
             if *draw == RowDraw::Row {

@@ -3060,7 +3060,7 @@ extern "C" fn step_sampled(
                 with_out_sampled(sampled, |drawn| {
                     ffi::with_out_slice(presence, |marks| {
                         if tenta_device::plugin::hosting::admit_step_sampled_request(
-                            &steps, &kinds, &params, words, records, drawn, marks, function,
+                            &steps, &kinds, &params, words, records, drawn, marks, true, function,
                         )
                         .is_err()
                         {
@@ -3160,7 +3160,7 @@ extern "C" fn verify_sampled(
             with_out_picks(greedy, |records| {
                 with_out_sampled(sampled, |drawn| {
                     if tenta_device::plugin::hosting::admit_verify_sampled_request(
-                        &inputs, &kinds, &params, words, records, drawn, function,
+                        &inputs, &kinds, &params, words, records, drawn, true, function,
                     )
                     .is_err()
                     {
@@ -3279,7 +3279,7 @@ extern "C" fn verify_speculative(
                     with_out_list(speculative, |judged| {
                         if tenta_device::plugin::hosting::admit_verify_speculative_request(
                             &inputs, &kinds, &params, &proposals, words, records, drawn, judged,
-                            function,
+                            true, function,
                         )
                         .is_err()
                         {
@@ -4666,7 +4666,7 @@ extern "C" fn enqueue_step_picks(
             return Status::INVALID;
         };
         if tenta_device::plugin::hosting::admit_enqueue_step_picks_request(
-            &steps, &kinds, &params, function,
+            &steps, &kinds, &params, true, function,
         )
         .is_err()
         {

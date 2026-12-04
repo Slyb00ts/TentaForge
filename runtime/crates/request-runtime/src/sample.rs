@@ -78,14 +78,16 @@ impl SampledRowPick {
 }
 
 /// **A request's draw on the device** (ABI 45 group 42): the temperature, the nucleus mass, the
-/// top-k bound (zero for none) and the seed a program that declares it selects with
-/// ([`OutputTransformStep::device_draw`]). A step may then be answered with the device's sampled
-/// pick ([`StepLogits::sampled_only`]) and no row.
+/// top-k bound (zero for none), the model's final logit soft-cap (ABI 71; zero for none) and the
+/// seed a program that declares it selects with ([`OutputTransformStep::device_draw`]). A step may
+/// then be answered with the device's sampled pick ([`StepLogits::sampled_only`]) and no row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeviceDraw {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
+    /// The model's soft-cap, never a request's: every pick reads its row through it.
+    pub soft_cap: f32,
     pub seed: u64,
 }
 
@@ -416,6 +418,12 @@ pub trait OutputTransformStep: fmt::Debug {
     /// ([`StepLogits::sampled_only`]) and no row, and the program answers that pick's token.
     fn device_draw(&self) -> Option<DeviceDraw> {
         None
+    }
+
+    /// **The model's final logit soft-cap this program reads its rows through** (ABI 71), zero for none: a copy of the
+    /// program built for the same request (speculation's shadow) is built with it.
+    fn soft_cap(&self) -> f32 {
+        0.0
     }
 
     /// Applies the ordered output transforms to `logits` in place and selects one token.

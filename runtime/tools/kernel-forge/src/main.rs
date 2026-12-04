@@ -550,6 +550,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemma4::scale_add(),
             "gemma4_scale_add_gfx1201_v1.s",
         ),
+        "gemma4-soft-cap" => (
+            kernels::graph_transcend::soft_cap(),
+            "gemma4_soft_cap_gfx1201_v1.s",
+        ),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),
         "w4a8-down" => (kernels::w4a8::down(), "w4a8_down_gfx1201_v1.s"),
@@ -1372,6 +1376,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-attention-tiled-full", "gemma4_attention_tiled_full"),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
+    ("gemma4-soft-cap", "gemma4_soft_cap"),
     ("w4a8-quantize", "w4a8_quantize"),
     ("w4a8-gate-up", "w4a8_gate_up"),
     ("w4a8-down", "w4a8_down"),

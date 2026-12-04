@@ -1124,7 +1124,7 @@ mod tests {
             temperature: *temperature,
             top_p: *top_p,
             top_k: *top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 0x1234_5678_9abc_def0 ^ (at as u64 * 0x9e37),
             position: 8_191 + at as u64,
         })

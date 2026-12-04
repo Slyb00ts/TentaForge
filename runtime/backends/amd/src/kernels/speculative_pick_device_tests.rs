@@ -125,7 +125,7 @@ fn parameters() -> Vec<SamplingParamsRepr> {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 0x1234_5678_9abc_def0 ^ u64::from(top_k) ^ (list.len() as u64) << 40,
             position: 8_191 + list.len() as u64,
         });
@@ -306,7 +306,7 @@ fn a_rows_speculative_pick_is_the_same_alone_and_beside_other_rows() {
             temperature: [1.0, 0.7, 1.3, 0.9][row % 4],
             top_p: [0.95, 0.8, 1.0, 0.5][row % 4],
             top_k: [20, 20, 0, 40][row % 4],
-            reserved: 0,
+            soft_cap: 0.0,
             seed: row as u64 * 1_000_003,
             position: 100 + row as u64,
         };
@@ -397,7 +397,7 @@ fn the_answered_tokens_follow_the_targets_nucleus() {
         temperature: 1.0,
         top_p: 0.95,
         top_k: 20,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 0xdead_beef,
         position: 0,
     };

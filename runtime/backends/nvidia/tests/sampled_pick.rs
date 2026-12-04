@@ -140,7 +140,7 @@ fn parameter_sets(rng: &mut Xorshift) -> Vec<SamplingParamsRepr> {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: rng.next(),
             position: rng.next() >> (rng.next() % 40),
         })
@@ -327,7 +327,7 @@ fn the_answered_tokens_follow_the_nucleus() {
         temperature: 1.0,
         top_p: 0.9,
         top_k: 0,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 77,
         position: 0,
     };

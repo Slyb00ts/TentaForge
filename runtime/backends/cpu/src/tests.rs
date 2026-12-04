@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 58] = [
+    let expectations: [PredicateCase; 59] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -421,6 +421,12 @@ fn probe_reports_no_false_support() {
             CapabilityPredicate::ChainedSampled,
             false,
             "no chained greedy step, so no chained sampled pick beside it (ABI 70, ADR-0013 amendment of 2026-12-04)",
+        ),
+        (
+            CapabilityPredicate::SampledSoftCap,
+            false,
+            "it draws no sampled pick of its own, so none applies a soft-cap: the host draws its rows by the one \
+             definition, which caps them (ABI 71, ADR-0013 amendment of 2026-12-04 on the soft-cap)",
         ),
         (
             CapabilityPredicate::SeatLifecycle,

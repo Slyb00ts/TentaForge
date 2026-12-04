@@ -4442,15 +4442,15 @@ impl GreedyPickRepr {
 /// of 2026-11-10).**
 ///
 /// What [`SampledPickRepr::of_row`] draws a row's token with: the temperature, the nucleus mass,
-/// the top-k bound, the request's seed and the generator counter of the entry's first row (a verify
-/// run's row `r` draws at `position + r`).
+/// the top-k bound, the model's final logit soft-cap (ABI 71; zero: none), the request's seed and
+/// the generator counter of the entry's first row (a verify run's row `r` draws at `position + r`).
 ///
 /// ```text
 /// offset  width  field
 /// 0       4      temperature  (f32, finite and above zero)
 /// 4       4      top_p        (f32, in (0, 1])
 /// 8       4      top_k        (0: no bound)
-/// 12      4      reserved     (zero)
+/// 12      4      soft_cap     (f32: zero, no cap; otherwise finite and above zero, ABI 71)
 /// 16      8      seed
 /// 24      8      position     (the generator counter of the entry's first row)
 /// ```
@@ -4460,17 +4460,26 @@ pub struct SamplingParamsRepr {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// **The model's final logit soft-cap** (ABI 71, ADR-0016 amendment of 2026-12-02, decision 8):
+    /// every element of the row is read as [`tenta_numerics::tenta_soft_cap`]`(x, soft_cap)` before
+    /// the draw. Zero (positive zero) is no cap. A model parameter, never a caller's.
+    pub soft_cap: f32,
     pub seed: u64,
     pub position: u64,
+}
+
+/// **Whether any record of a word carries a soft-cap** (ABI 71): what a plugin that declares `sampled-soft-cap`
+/// absent refuses before any effect, and what the host never hands it.
+#[must_use]
+pub fn any_soft_cap(params: &[SamplingParamsRepr]) -> bool {
+    params.iter().any(|entry| entry.soft_cap.to_bits() != 0)
 }
 
 /// **Which rule of [`SamplingParamsRepr::admit`] a record breaks.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingParamsDefect {
-    /// The reserved word is not zero.
-    Reserved,
+    /// A soft-cap that is neither positive zero nor a finite number above zero (ABI 71).
+    SoftCap,
     /// A temperature that is not a finite number above zero, or one so small that its scale
     /// ([`SamplingParamsRepr::scale`]) is not finite.
     Temperature,
@@ -4504,7 +4513,7 @@ impl SamplingParamsRepr {
         self.temperature.to_bits() == 0
             && self.top_p.to_bits() == 0
             && self.top_k == 0
-            && self.reserved == 0
+            && self.soft_cap.to_bits() == 0
             && self.seed == 0
             && self.position == 0
     }
@@ -4533,12 +4542,26 @@ impl SamplingParamsRepr {
         moved
     }
 
-    /// **A record held to its rules**, on both sides of the boundary: a zero reserved word, a
-    /// finite temperature above zero whose scale is finite, a nucleus mass in `(0, 1]`, a top-k
-    /// bound no larger than `vocabulary`.
+    /// **The row the pick definitions read** (ABI 71): `row` itself where there is no soft-cap,
+    /// otherwise each element through [`tenta_numerics::tenta_soft_cap`].
+    #[must_use]
+    pub fn capped<'a>(&self, row: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        if self.soft_cap.to_bits() == 0 {
+            return std::borrow::Cow::Borrowed(row);
+        }
+        std::borrow::Cow::Owned(
+            row.iter()
+                .map(|&value| tenta_numerics::tenta_soft_cap(value, self.soft_cap))
+                .collect(),
+        )
+    }
+
+    /// **A record held to its rules**, on both sides of the boundary: a soft-cap of positive zero
+    /// or a finite number above zero, a finite temperature above zero whose scale is finite, a
+    /// nucleus mass in `(0, 1]`, a top-k bound no larger than `vocabulary`.
     pub fn admit(&self, vocabulary: u32) -> Result<(), SamplingParamsDefect> {
-        if self.reserved != 0 {
-            return Err(SamplingParamsDefect::Reserved);
+        if !(self.soft_cap.to_bits() == 0 || (self.soft_cap.is_finite() && self.soft_cap > 0.0)) {
+            return Err(SamplingParamsDefect::SoftCap);
         }
         let scale = self.scale();
         if !(self.temperature.is_finite() && self.temperature > 0.0 && scale.is_finite()) {
@@ -4659,6 +4682,9 @@ impl SampledPickRepr {
 
     /// **The draw of `row` under `params`: the one definition of a sampled pick.**
     ///
+    /// 0. Under a soft-cap (ABI 71) the row read below is [`SamplingParamsRepr::capped`]: every
+    ///    element through [`tenta_numerics::tenta_soft_cap`], which keeps a `NaN` and both
+    ///    infinities, so step 1 answers as it would on the raw row.
     /// 1. A row holding a `NaN` or positive infinity, or nothing above negative infinity, answers
     ///    [`Self::NONE_TOKEN`] with no candidate and no draw.
     /// 2. `peak` is the largest element; every element's weight is [`sampled_weight`] under
@@ -4679,6 +4705,8 @@ impl SampledPickRepr {
     ///    the peak, the first element of the ranking, which is always in the nucleus.
     #[must_use]
     pub fn of_row(row: &[f32], params: &SamplingParamsRepr) -> Self {
+        let capped = params.capped(row);
+        let row = capped.as_ref();
         let none = Self {
             token: Self::NONE_TOKEN,
             candidates: 0,
@@ -5103,9 +5131,10 @@ pub enum SpeculativePickDefect {
 
 /// **The target's distribution `p_t = W_t / M_t`** of [`SampledPickRepr::of_row`]: every
 /// element's weight inside the nucleus (zero outside it), `M_t` their sum and the count of weights
-/// above zero. `None` for a row the definition answers no token for.
+/// above zero, read under the soft-cap as the draw reads it. `None` for a row the definition
+/// answers no token for.
 fn target_weights(row: &[f32], params: &SamplingParamsRepr) -> Option<(Vec<u32>, u64, u32)> {
-    nucleus_weights(row, params)
+    nucleus_weights(&params.capped(row), params)
 }
 
 /// **The acceptance a judged row offers each scheme** (a diagnostic, `--diagnostics spec-accept`):
@@ -5346,7 +5375,7 @@ mod speculative_pick_tests {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed,
             position: 7,
         }
@@ -5636,10 +5665,61 @@ mod sampled_pick_tests {
             temperature,
             top_p,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed,
             position,
         }
+    }
+
+    /// **The soft-cap is read before everything else** (ABI 71): a capped pick is the uncapped pick
+    /// of the row through `tenta_soft_cap`, the cap changes picks on rows of large logits, and a
+    /// masked element stays masked.
+    #[test]
+    fn a_capped_draw_reads_the_capped_row() {
+        let wide: Vec<f32> = (0..4096)
+            .map(|i| {
+                let hash = (i as u32).wrapping_mul(0x9e37_79b9).rotate_left(11);
+                (hash % 4000) as f32 / 10.0 - 200.0
+            })
+            .collect();
+        let mut changed = 0;
+        for position in 0..400 {
+            let plain = params(0.8, 0.95, 0, 0x5eed, position);
+            let capped = SamplingParamsRepr {
+                soft_cap: 30.0,
+                ..plain
+            };
+            let read: Vec<f32> = wide
+                .iter()
+                .map(|&x| tenta_numerics::tenta_soft_cap(x, 30.0))
+                .collect();
+            assert_eq!(
+                SampledPickRepr::of_row(&wide, &capped),
+                SampledPickRepr::of_row(&read, &plain),
+                "{position}"
+            );
+            if SampledPickRepr::of_row(&wide, &capped) != SampledPickRepr::of_row(&wide, &plain) {
+                changed += 1;
+            }
+        }
+        assert!(changed > 300, "the cap changed {changed} of 400 picks");
+        // A zero cap is no cap.
+        let zero = params(1.0, 1.0, 0, 3, 4);
+        assert_eq!(zero.capped(&wide).as_ref(), wide.as_slice());
+        // A masked element keeps no weight; a NaN keeps the no-token answer.
+        let mut masked = vec![f32::NEG_INFINITY; 64];
+        masked[9] = 500.0;
+        let capped = SamplingParamsRepr {
+            soft_cap: 30.0,
+            ..params(1.0, 1.0, 0, 3, 4)
+        };
+        let pick = SampledPickRepr::of_row(&masked, &capped);
+        assert_eq!((pick.token, pick.candidates), (9, 1));
+        masked[20] = f32::NAN;
+        assert_eq!(
+            SampledPickRepr::of_row(&masked, &capped).token,
+            SampledPickRepr::NONE_TOKEN
+        );
     }
 
     /// A row shaped like a model's: a few peaked tokens over a long tail.
@@ -5834,10 +5914,31 @@ mod sampled_pick_tests {
         for (bad, defect) in [
             (
                 SamplingParamsRepr {
-                    reserved: 1,
+                    soft_cap: -0.0,
                     ..good
                 },
-                SamplingParamsDefect::Reserved,
+                SamplingParamsDefect::SoftCap,
+            ),
+            (
+                SamplingParamsRepr {
+                    soft_cap: -30.0,
+                    ..good
+                },
+                SamplingParamsDefect::SoftCap,
+            ),
+            (
+                SamplingParamsRepr {
+                    soft_cap: f32::INFINITY,
+                    ..good
+                },
+                SamplingParamsDefect::SoftCap,
+            ),
+            (
+                SamplingParamsRepr {
+                    soft_cap: f32::NAN,
+                    ..good
+                },
+                SamplingParamsDefect::SoftCap,
             ),
             (
                 params(0.0, 0.95, 0, 1, 2),

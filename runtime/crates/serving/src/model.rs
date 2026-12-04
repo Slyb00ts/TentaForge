@@ -897,6 +897,18 @@ impl AdmittedModel {
         })
     }
 
+    /// **The model's final logit soft-cap** (ABI 71, ADR-0016 amendment of 2026-12-02, decision 8): Gemma 4's
+    /// `final_logit_softcapping` (30), zero for every other model. A parameter of the model that every sampled pick reads
+    /// its row through (`tenta_numerics::tenta_soft_cap`), never a request's.
+    pub fn final_logit_soft_cap(&self) -> ServingResult<f32> {
+        if crate::gemma4_artifact::is_gemma4_text(self.profile) {
+            return Ok(f32::from_bits(
+                crate::gemma4_artifact::gemma4_block(self.source().document())?.soft_cap_bits,
+            ));
+        }
+        Ok(0.0)
+    }
+
     /// **Every width this file declares, in the one form an engine takes.**
     ///
     /// `TF-P02-055`: the accessors above answer one question each and were read one at a time by

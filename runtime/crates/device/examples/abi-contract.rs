@@ -40,9 +40,9 @@ fn declared() -> PredicateSet {
         GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
         ModelEncode, ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities,
         PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows,
-        SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft,
-        SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow,
-        StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
+        SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
+        SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis,
+        SpeechWindow, StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
         TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
     };
     PredicateSet::empty()
@@ -86,6 +86,7 @@ fn declared() -> PredicateSet {
         .with(ChainedGreedy)
         .with(SampledRows)
         .with(ChainedSampled)
+        .with(SampledSoftCap)
         .with(SpeculativeSampling)
         .with(UnitTiers)
         .with(SeatImage)

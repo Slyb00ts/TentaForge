@@ -2191,6 +2191,9 @@ struct WorkspaceOwner {
 struct DeviceContext {
     physical_device: u64,
     security: SecurityEnvelope,
+    /// The predicates the device's `get_capabilities` last answered through this adapter, none before it was asked:
+    /// what a sampled word's records are held to (ABI 71's `sampled-soft-cap`).
+    predicates: u64,
 }
 pub(crate) const MAX_PROBE_ENTRIES: usize = 64;
 const MAX_HOST_DEVICE_RECORDS: usize = 64;
@@ -3403,6 +3406,19 @@ impl InProcessAdapter {
     }
 
     /// The whole preamble of a group-15 call: admission, struct admission and ownership.
+    /// **Whether the device a workspace lives on declared `sampled-soft-cap`** (ABI 71), as its `get_capabilities`
+    /// answered through this adapter; a device never asked declared nothing.
+    fn soft_cap_declared(&self, workspace: crate::plugin::repr::WorkspaceHandle) -> bool {
+        self.workspaces
+            .get(&(workspace.0.raw, workspace.0.generation))
+            .and_then(|owner| self.device_contexts.get(&owner.device))
+            .is_some_and(|context| {
+                context.predicates
+                    & (1_u64 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit())
+                    != 0
+            })
+    }
+
     fn admit_seat_call(
         &self,
         seat: &SeatContextRepr,
@@ -4984,6 +5000,7 @@ impl BackendAdapter for InProcessAdapter {
             DeviceContext {
                 physical_device,
                 security,
+                predicates: 0,
             },
         );
         if let Err(error) = self
@@ -5278,9 +5295,16 @@ impl BackendAdapter for InProcessAdapter {
             compliance_scopes: u32::MAX,
             reserved: u32::MAX,
         };
-        ffi::call_out(GroupFunction::GetCapabilities, witness, |out| {
+        let blob = ffi::call_out(GroupFunction::GetCapabilities, witness, |out| {
             get(device, out)
-        })
+        })?;
+        if let Some(context) = self
+            .device_contexts
+            .get_mut(&(device.0.raw, device.0.generation))
+        {
+            context.predicates = blob.predicates;
+        }
+        Ok(blob)
     }
 
     fn health(&mut self, device: DeviceHandle) -> PluginResult<HealthRepr> {
@@ -10374,7 +10398,13 @@ impl TrustedModelTransport for InProcessAdapter {
             seat.device_incarnation,
             function,
         )?;
-        let (greedy, sampled) = admit_enqueue_step_picks_request(steps, kinds, params, function)?;
+        let (greedy, sampled) = admit_enqueue_step_picks_request(
+            steps,
+            kinds,
+            params,
+            self.soft_cap_declared(seat.workspace),
+            function,
+        )?;
         // **The per-seat rule of ABI 44**, the tickets of both chained words counted alike: two live a seat, the second
         // a `PREVIOUS_PICK` step behind the first.
         for step in steps {
@@ -10985,7 +11015,14 @@ impl InProcessAdapter {
                 self.refuse_live_slots(seat.workspace, runs.iter().map(|run| run.slot), function)?;
                 let lost = self.loss_scope(seat);
                 let (total, vocabulary) = admit_verify_sampled_request(
-                    runs, kinds, params, rows, greedy, sampled, function,
+                    runs,
+                    kinds,
+                    params,
+                    rows,
+                    greedy,
+                    sampled,
+                    self.soft_cap_declared(seat.workspace),
+                    function,
                 )?;
                 let call = self
                     .sampled_rows_table()?
@@ -11041,6 +11078,7 @@ impl InProcessAdapter {
                     greedy,
                     sampled,
                     speculative,
+                    self.soft_cap_declared(seat.workspace),
                     function,
                 )?;
                 let call = self.sampled_rows_table()?.verify_speculative.ok_or(
@@ -11132,7 +11170,15 @@ impl InProcessAdapter {
                 )?;
                 let lost = self.loss_scope(seat);
                 let vocabulary = admit_step_sampled_request(
-                    steps, kinds, params, rows, greedy, sampled, presence, function,
+                    steps,
+                    kinds,
+                    params,
+                    rows,
+                    greedy,
+                    sampled,
+                    presence,
+                    self.soft_cap_declared(seat.workspace),
+                    function,
                 )?;
                 let call = self
                     .sampled_rows_table()?
@@ -12078,6 +12124,28 @@ pub(crate) fn admit_prefill_greedy_answer(
     clippy::too_many_arguments,
     reason = "the word's own buffers, as the C table spells them"
 )]
+/// **A capped draw goes only to a device whose picks apply the cap** (ABI 71): where `declared` (the device's
+/// `sampled-soft-cap`) is false, a sampled record with a soft-cap is refused before the call, so a backend that never
+/// declared the cap is never handed one it would draw from the raw row.
+pub fn admit_soft_cap_declared(
+    kinds: &[u8],
+    params: &[crate::plugin::repr::SamplingParamsRepr],
+    declared: bool,
+    function: GroupFunction,
+) -> PluginResult<()> {
+    let capped = kinds.iter().zip(params).any(|(kind, entry)| {
+        *kind == crate::plugin::repr::SAMPLED_KIND_SAMPLED && entry.soft_cap.to_bits() != 0
+    });
+    if capped && !declared {
+        return Err(PluginRefusal::MalformedBuffer { function });
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the word's own arguments, as the C table spells them, and the device's declaration"
+)]
 fn admit_sampled_destinations(
     kinds: &[u8],
     params: &[crate::plugin::repr::SamplingParamsRepr],
@@ -12085,6 +12153,7 @@ fn admit_sampled_destinations(
     rows: &[&mut [f32]],
     greedy: &[crate::plugin::repr::GreedyPickRepr],
     sampled: &[crate::plugin::repr::SampledPickRepr],
+    soft_cap_declared: bool,
     function: GroupFunction,
 ) -> PluginResult<u32> {
     use crate::plugin::repr::{SAMPLED_KIND_GREEDY, SAMPLED_KIND_ROW, SAMPLED_KIND_SAMPLED};
@@ -12119,6 +12188,7 @@ fn admit_sampled_destinations(
             return Err(malformed());
         }
     }
+    admit_soft_cap_declared(kinds, params, soft_cap_declared, function)?;
     Ok(vocabulary)
 }
 
@@ -12142,6 +12212,7 @@ pub fn admit_step_sampled_request(
     greedy: &[crate::plugin::repr::GreedyPickRepr],
     sampled: &[crate::plugin::repr::SampledPickRepr],
     presence: &[u8],
+    soft_cap_declared: bool,
     function: GroupFunction,
 ) -> PluginResult<u32> {
     admit_batched_request(steps, presence, function)?;
@@ -12155,6 +12226,7 @@ pub fn admit_step_sampled_request(
         rows,
         greedy,
         sampled,
+        soft_cap_declared,
         function,
     )
 }
@@ -12176,6 +12248,7 @@ pub fn admit_verify_sampled_request(
     rows: &[&mut [f32]],
     greedy: &[crate::plugin::repr::GreedyPickRepr],
     sampled: &[crate::plugin::repr::SampledPickRepr],
+    soft_cap_declared: bool,
     function: GroupFunction,
 ) -> PluginResult<(usize, u32)> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
@@ -12208,6 +12281,7 @@ pub fn admit_verify_sampled_request(
         rows,
         greedy,
         sampled,
+        soft_cap_declared,
         function,
     )?;
     Ok((total, vocabulary))
@@ -12294,12 +12368,14 @@ pub fn admit_verify_speculative_request(
     greedy: &[crate::plugin::repr::GreedyPickRepr],
     sampled: &[crate::plugin::repr::SampledPickRepr],
     speculative: &[crate::plugin::repr::SpeculativePickRepr],
+    soft_cap_declared: bool,
     function: GroupFunction,
 ) -> PluginResult<(usize, u32)> {
     let malformed = || PluginRefusal::MalformedBuffer { function };
     if kinds.len() != runs.len() {
         return Err(malformed());
     }
+    admit_soft_cap_declared(kinds, params, soft_cap_declared, function)?;
     for (index, run) in runs.iter().enumerate() {
         if run.tokens.is_empty()
             || run.tokens.len() as u64 > crate::plugin::repr::SPECULATIVE_VERIFY_MAX_TOKENS
@@ -12449,6 +12525,7 @@ pub fn admit_enqueue_step_picks_request(
     steps: &[crate::plugin::repr::ChainedStepRepr],
     kinds: &[u8],
     params: &[crate::plugin::repr::SamplingParamsRepr],
+    soft_cap_declared: bool,
     function: GroupFunction,
 ) -> PluginResult<(usize, usize)> {
     use crate::plugin::repr::{SAMPLED_KIND_GREEDY, SAMPLED_KIND_SAMPLED};
@@ -12457,6 +12534,7 @@ pub fn admit_enqueue_step_picks_request(
     if kinds.len() != steps.len() || params.len() != steps.len() {
         return Err(malformed());
     }
+    admit_soft_cap_declared(kinds, params, soft_cap_declared, function)?;
     let (mut greedy, mut sampled) = (0_usize, 0_usize);
     for (kind, entry) in kinds.iter().zip(params) {
         match *kind {

@@ -2054,6 +2054,22 @@ impl LoadedModel {
                 && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.answers_picks_in(streams))
     }
 
+    /// **Whether a sampled word's picks are drawn on the card** (ABI 45/46 group 42, ABI 71): where
+    /// [`Self::decode_picks_on_card`] answers so, and a record under a soft-cap only on Gemma 4's program, which caps
+    /// the row on the card (`Gemma4Kernel::SoftCap`); every other engine draws a capped row from the row on the host,
+    /// by the one definition.
+    #[must_use]
+    pub fn sampled_picks_on_card(
+        &self,
+        streams: usize,
+        params: &[tenta_device::plugin::repr::SamplingParamsRepr],
+    ) -> bool {
+        let caps_on_card = !self.spanned()
+            && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
+        self.decode_picks_on_card(streams)
+            && (caps_on_card || !tenta_device::plugin::repr::any_soft_cap(params))
+    }
+
     /// **The blocks this model's one staged seat reaches below its host store** (decision 8 of
     /// ADR-0069's amendment of 2026-11-23): the pool's stage window on a model whole on one card
     /// (either engine's), zero for every other model (a spanned one, a member of a tensor group).

@@ -120,6 +120,15 @@ impl Logits {
         self.set(token, value)
     }
 
+    /// **The model's final logit soft-cap over the whole row** (ABI 71): every value through
+    /// `tenta_numerics::tenta_soft_cap`, which keeps `-inf` (a suppressed token stays suppressed) and never makes a
+    /// finite value infinite.
+    pub fn soft_cap(&mut self, cap: f32) {
+        for slot in &mut self.values {
+            *slot = tenta_numerics::tenta_soft_cap(*slot, cap);
+        }
+    }
+
     /// Suppresses one token: it can never be selected again, whatever a later stage does.
     pub fn suppress(&mut self, token: TokenId) -> ProcessorResult<()> {
         self.set(token, f32::NEG_INFINITY)

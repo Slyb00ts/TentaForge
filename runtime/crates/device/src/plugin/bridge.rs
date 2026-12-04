@@ -2728,7 +2728,7 @@ wire_struct!(crate::plugin::repr::SamplingParamsRepr {
     temperature: f32,
     top_p: f32,
     top_k: u32,
-    reserved: u32,
+    soft_cap: f32,
     seed: u64,
     position: u64,
 });
@@ -5696,6 +5696,9 @@ struct WorkspaceOwner {
 struct DeviceContext {
     physical_device: u64,
     security: SecurityEnvelope,
+    /// The predicates the device's `get_capabilities` last answered through this client (masked as the bridge
+    /// masks them), none before it was asked: what a sampled word's records are held to (ABI 71).
+    predicates: u64,
 }
 const MAX_HOST_DEVICE_RECORDS: usize = 64;
 /// The most records of each kind the client holds, live or released and not yet reclaimed (see the in-process adapter's constant).
@@ -7079,6 +7082,7 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
             DeviceContext {
                 physical_device,
                 security,
+                predicates: 0,
             },
         );
         if let Err(error) = self
@@ -7314,6 +7318,12 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // and chained sampled picks: the bridge carries the chained greedy words only (ABI 70)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::ChainedSampled.bit());
+        if let Some(context) = self
+            .device_contexts
+            .get_mut(&(device.0.raw, device.0.generation))
+        {
+            context.predicates = blob.predicates;
+        }
         Ok(blob)
     }
 
@@ -10458,7 +10468,15 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         let function = GroupFunction::StepSampled;
         self.admit_seat(seat, function)?;
         let vocabulary = crate::plugin::hosting::admit_step_sampled_request(
-            steps, kinds, params, rows, greedy, sampled, presence, function,
+            steps,
+            kinds,
+            params,
+            rows,
+            greedy,
+            sampled,
+            presence,
+            self.soft_cap_declared(seat.workspace),
+            function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
         // **Bounded before the call, not after it** (ADR-0012), as `step_greedy` is.
@@ -10553,7 +10571,14 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         let function = GroupFunction::VerifySampled;
         self.admit_seat(seat, function)?;
         let (total, vocabulary) = crate::plugin::hosting::admit_verify_sampled_request(
-            runs, kinds, params, rows, greedy, sampled, function,
+            runs,
+            kinds,
+            params,
+            rows,
+            greedy,
+            sampled,
+            self.soft_cap_declared(seat.workspace),
+            function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
         // **Bounded before the call, not after it** (ADR-0012), as `verify_greedy` is.
@@ -10626,6 +10651,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             greedy,
             sampled,
             speculative,
+            self.soft_cap_declared(seat.workspace),
             function,
         )?;
         let width = rows.first().map_or(0, |row| row.len());
@@ -11452,6 +11478,19 @@ impl<S: Read + Write> BridgeClient<S> {
             });
         }
         Ok(())
+    }
+
+    /// **Whether the device a workspace lives on declared `sampled-soft-cap`** (ABI 71), as its `get_capabilities`
+    /// answered through this client; a device never asked declared nothing.
+    fn soft_cap_declared(&self, workspace: WorkspaceHandle) -> bool {
+        self.workspaces
+            .get(&(workspace.0.raw, workspace.0.generation))
+            .and_then(|owner| self.device_contexts.get(&owner.device))
+            .is_some_and(|context| {
+                context.predicates
+                    & (1_u64 << crate::plugin::groups::CapabilityPredicate::SampledSoftCap.bit())
+                    != 0
+            })
     }
 
     fn admit_seat(&self, seat: &SeatContextRepr, function: GroupFunction) -> PluginResult<()> {

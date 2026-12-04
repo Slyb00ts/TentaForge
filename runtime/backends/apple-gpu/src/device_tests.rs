@@ -1537,7 +1537,7 @@ fn sample_rows_answer_the_sampled_pick_definition_bit_for_bit() {
                     temperature,
                     top_p,
                     top_k,
-                    reserved: 0,
+                    soft_cap: 0.0,
                     seed: numbers.next(),
                     position: (case * 8 + set) as u64 * 3 + row,
                 })
@@ -1598,7 +1598,7 @@ fn sample_rows_time_against_pick_rows() {
                 temperature: 1.0,
                 top_p: 0.95,
                 top_k: 20,
-                reserved: 0,
+                soft_cap: 0.0,
                 seed: numbers.next(),
                 position: u64::from(row),
             })

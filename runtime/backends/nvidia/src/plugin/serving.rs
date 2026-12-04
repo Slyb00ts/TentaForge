@@ -12628,7 +12628,7 @@ mod tests {
             temperature: 1.0,
             top_p: 0.9,
             top_k,
-            reserved: 0,
+            soft_cap: 0.0,
             seed,
             position: 3,
         }

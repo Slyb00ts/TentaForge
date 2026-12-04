@@ -26,6 +26,9 @@ tenta-structured-output = { path = "../structured-output" }
 # sampling crate. What stays here is chapter 21's logical resource — branches, the consumption
 # counter, the checkpoint — and what moved out is the multiplication two other crates also needed.
 tenta-rng = { path = "../rng" }
+# The model's final logit soft-cap (`tenta_soft_cap`, ABI 71): the one definition the device draw reads a capped row
+# through, so the pipeline's first stage and every card compute the same bits. A leaf with no dependencies.
+tenta-numerics = { path = "../numerics" }
 
 [dev-dependencies]
 # The model fingerprint the output transform order is part of. A dev dependency because this crate

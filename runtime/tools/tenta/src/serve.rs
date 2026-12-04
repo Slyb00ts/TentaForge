@@ -557,10 +557,11 @@ impl OrderedTransforms {
         parameters: &GenerationParameters,
         peaks: Rc<RefCell<Vec<(u64, u32, f32)>>>,
         vocabulary: Option<&SharedVocabulary>,
+        soft_cap: f32,
     ) -> ServingResult<Self> {
         Ok(Self {
             program,
-            sampling: OrderedSampling::for_request(parameters, vocabulary)?,
+            sampling: OrderedSampling::for_request(parameters, vocabulary, soft_cap)?,
             last_row_peak: peaks,
         })
     }
@@ -603,6 +604,10 @@ impl OutputTransformStep for OrderedTransforms {
         } else {
             None
         }
+    }
+
+    fn soft_cap(&self) -> f32 {
+        self.sampling.soft_cap()
     }
 
     fn apply(
@@ -3249,9 +3254,9 @@ pub struct ServingPorts {
     /// that declares a response format on one of those is refused with that sentence rather than
     /// answered without the shape it asked for.
     vocabulary: Option<SharedVocabulary>,
-    /// **Whether the admitted model answers greedy requests only**: a Gemma 4 text model, whose soft-cap no sampled
-    /// pick definition carries yet (`tenta_serving::gemma4_artifact::gemma4_admits_draw`).
-    greedy_only: bool,
+    /// **The admitted model's final logit soft-cap** (ABI 71, ADR-0016 amendment of 2026-12-02, decision 8): Gemma 4's
+    /// 30, zero for every other model; every sampled pick of every request reads its row through it.
+    soft_cap: f32,
     /// What an encoder request is answered with. [`EncoderDeclaration::None`] unless the admitted
     /// model is an encoder (TF-P02-079).
     encoder: EncoderDeclaration,
@@ -3581,7 +3586,7 @@ impl ServingPorts {
                 SharedVocabulary::of_model(model)
                     .map_err(|cause| io::Error::other(cause.to_string()))?,
             ),
-            greedy_only: tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()),
+            soft_cap: model.final_logit_soft_cap().map_err(refusal_as_io)?,
             encoder,
             embedding_projection: if encoder == EncoderDeclaration::ProjectedMeanPooling {
                 Some(
@@ -3715,7 +3720,7 @@ impl ServingPorts {
             // response format on this composition is refused, and that is the honest answer: there
             // is nothing here whose bytes a constraint could be a statement about.
             vocabulary: None,
-            greedy_only: false,
+            soft_cap: 0.0,
             encoder: EncoderDeclaration::None,
             embedding_projection: None,
             listwise_projector: None,
@@ -4242,19 +4247,17 @@ fn assemble_runtime(
     // The vocabulary a constrained request is compiled against, taken once here and shared by every
     // request the composition answers. `None` on a composition with no model file.
     let vocabulary = ports_bag.vocabulary.clone();
-    let greedy_only = ports_bag.greedy_only;
+    let soft_cap = ports_bag.soft_cap;
     let runtime = ExecutorFlowRuntime::over(
         executor,
         ports_bag.clock,
         Box::new(move |parameters| {
-            if greedy_only {
-                tenta_serving::gemma4_artifact::gemma4_admits_draw(parameters)?;
-            }
             let transforms = OrderedTransforms::for_request(
                 program,
                 parameters,
                 Rc::clone(&transform_peaks),
                 vocabulary.as_ref(),
+                soft_cap,
             )?;
             if let Ok(mut slot) = transform_installed.try_borrow_mut() {
                 *slot = Some(transforms.program_name());
@@ -10514,30 +10517,30 @@ pub(crate) mod tests {
         );
     }
 
-    /// **A greedy-only model (Gemma 4 text) refuses its file's sampled defaults by name through the binary's own wiring**
-    /// (decision 8 of the ADR-0016 amendment of 2026-12-02 not landed): over the same `serve_through_entry`, with the
-    /// file's declared `general.sampling.*` (temperature 1.0, top_k 64, top_p 0.95, Gemma 4 E2B's) merged under the
-    /// request, a request naming no sampling is refused with the sentence; one asking temperature 0 is served; and a
-    /// model that is not greedy-only, under the same declared defaults, is served (sampled).
+    /// **A capped model (Gemma 4 text) serves its file's sampled defaults through the binary's own wiring** (decision 8
+    /// of the ADR-0016 amendment of 2026-12-02, ABI 71): over the same `serve_through_entry`, with the file's declared
+    /// `general.sampling.*` (temperature 1.0, top_k 64, top_p 0.95, Gemma 4 E2B's) merged under the request, a request
+    /// naming no sampling is drawn under the model's soft-cap, the request's program carries the cap, and one asking
+    /// temperature 0 is served greedily.
     ///
-    /// **Mutation caught:** the composition's check dropped (the plain request drawn from the raw head), the check run
-    /// before the declared defaults merge (the plain request served greedily).
+    /// **Mutation caught:** a capped model's sampled request refused again; the composition's cap not handed to the
+    /// request's program.
     #[test]
-    fn a_greedy_only_model_refuses_its_files_sampled_defaults_through_the_wiring() {
+    fn a_capped_model_serves_its_files_sampled_defaults_through_the_wiring() {
         let declared = tenta_serving::DeclaredSampling {
             temperature: Some(1.0),
             top_p: Some(0.95),
             top_k: Some(64),
             ..tenta_serving::DeclaredSampling::default()
         };
-        let run = |greedy_only: bool, sampling: RequestedSampling| {
+        let run = |soft_cap: f32, sampling: RequestedSampling| {
             let executor = Rc::new(RefCell::new(
                 ScriptedExecutor::over(SPELLINGS, END_OF_SEQUENCE, vec![0, 1, 2, 3, 4])
                     .expect("a scripted executor"),
             ));
             let mut bag = ports();
             bag.sampling = declared;
-            bag.greedy_only = greedy_only;
+            bag.soft_cap = soft_cap;
             serve_through_entry(
                 &bag,
                 executor as tenta_serving::SharedExecutor,
@@ -10555,16 +10558,10 @@ pub(crate) mod tests {
             )
             .map(|mut served| served.remove(0))
         };
-        let refused =
-            run(true, RequestedSampling::none()).expect_err("the file's sampled defaults");
-        assert!(
-            refused
-                .to_string()
-                .contains(tenta_serving::gemma4_artifact::GEMMA4_SAMPLED_NOT_LANDED),
-            "{refused}"
-        );
+        let capped = run(30.0, RequestedSampling::none()).expect("the file's sampled defaults");
+        assert_ne!(capped.sampling_program, "greedy");
         let greedy = run(
-            true,
+            30.0,
             RequestedSampling {
                 temperature_milli: Some(0),
                 ..RequestedSampling::none()
@@ -10572,9 +10569,29 @@ pub(crate) mod tests {
         )
         .expect("a request with temperature 0 is served");
         assert_eq!(greedy.sampling_program, "greedy");
-        let other =
-            run(false, RequestedSampling::none()).expect("another model's sampled defaults");
+        let other = run(0.0, RequestedSampling::none()).expect("another model's sampled defaults");
         assert_ne!(other.sampling_program, "greedy");
+        // the request's program is built with the composition's cap
+        let parameters = GenerationParameters {
+            max_tokens: 4,
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 64,
+            stop: Vec::new(),
+            stop_tokens: Vec::new(),
+            seed: 7,
+            max_time_seconds: None,
+            response_format: tenta_serving::ResponseFormat::Text,
+        };
+        let transforms = OrderedTransforms::for_request(
+            Selection::Greedy,
+            &parameters,
+            Rc::new(RefCell::new(Vec::new())),
+            None,
+            30.0,
+        )
+        .expect("a capped sampled program");
+        assert_eq!(transforms.soft_cap(), 30.0);
     }
 
     /// **A character spelled across two committed tokens comes out of the binary's own wiring.**
@@ -10954,9 +10971,14 @@ pub(crate) mod tests {
             max_time_seconds: None,
             response_format: tenta_serving::ResponseFormat::Text,
         };
-        let greedy =
-            OrderedTransforms::for_request(Selection::Greedy, &identity, Rc::clone(&peaks), None)
-                .expect("the identity pair is the greedy program");
+        let greedy = OrderedTransforms::for_request(
+            Selection::Greedy,
+            &identity,
+            Rc::clone(&peaks),
+            None,
+            0.0,
+        )
+        .expect("the identity pair is the greedy program");
         assert_eq!(greedy.program_name(), "greedy");
 
         for (field, parameters, stages) in [
@@ -10993,6 +11015,7 @@ pub(crate) mod tests {
                 &parameters,
                 Rc::clone(&peaks),
                 None,
+                0.0,
             )
             .unwrap_or_else(|refusal| panic!("{field}: {refusal}"));
             // the default sampler is the device draw (owner decision of 2026-11-10): one definition,
@@ -11044,6 +11067,7 @@ pub(crate) mod tests {
                 &parameters,
                 Rc::clone(&peaks),
                 None,
+                0.0,
             )
             .expect_err("this is not a program any build can run");
             assert!(

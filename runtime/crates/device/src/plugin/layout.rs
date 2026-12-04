@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(offset_of!(SamplingParamsRepr, temperature), 0);
         assert_eq!(offset_of!(SamplingParamsRepr, top_p), 4);
         assert_eq!(offset_of!(SamplingParamsRepr, top_k), 8);
-        assert_eq!(offset_of!(SamplingParamsRepr, reserved), 12);
+        assert_eq!(offset_of!(SamplingParamsRepr, soft_cap), 12);
         assert_eq!(offset_of!(SamplingParamsRepr, seed), 16);
         assert_eq!(offset_of!(SamplingParamsRepr, position), 24);
         assert_eq!(size_of::<SampledPickRepr>(), 16);

@@ -33,6 +33,8 @@ pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
 pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
+/// The soft-cap's argument block: the row, the count and the cap's bits.
+const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's argument: the address of its seats' records.
 /// The tiled attention's arguments: its seat records, then the spread region ([`GEMMA4_SPREAD_REGION_BYTES`]).
 const TILED_KERNARG_BYTES: u16 = 16;
@@ -81,10 +83,13 @@ pub(crate) enum Gemma4Kernel {
     ScaleAdd,
     AttentionTiledSliding,
     AttentionTiledFull,
+    /// The final logit soft-cap of a sampled row (ABI 71, ADR-0016 amendment of 2026-12-02 decision 8):
+    /// `tenta_numerics::tenta_soft_cap` in place, before the row's sampled pick.
+    SoftCap,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -105,6 +110,7 @@ impl Gemma4Kernel {
         Self::ScaleAdd,
         Self::AttentionTiledSliding,
         Self::AttentionTiledFull,
+        Self::SoftCap,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -146,7 +152,7 @@ impl Gemma4Kernel {
         match self {
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
-            Self::Gather | Self::ScaleAdd => GEMMA4_ELEMENT_THREADS as u16,
+            Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
             Self::AttentionTiledSliding => {
@@ -178,6 +184,7 @@ impl Gemma4Kernel {
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
+            Self::SoftCap => SOFT_CAP_KERNARG_BYTES,
             Self::AttentionTiledSliding | Self::AttentionTiledFull => TILED_KERNARG_BYTES,
         }
     }
@@ -207,6 +214,7 @@ impl Gemma4Kernel {
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
+            Self::SoftCap => b"tf.gemma4.soft_cap",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
             _ => unreachable!("a dense program's record is its own module's"),
@@ -231,6 +239,7 @@ impl Gemma4Kernel {
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
+            Self::SoftCap => emitter.emit_gemma4_soft_cap(),
             Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
             _ => unreachable!("a dense program is built above"),
@@ -756,6 +765,48 @@ impl ScaleAddArguments {
         put_u32(&mut block, 0x18, self.count);
         put_u32(&mut block, 0x1c, self.scale_bits);
         put_u32(&mut block, 0x20, u32::from(self.y.is_some()));
+        block
+    }
+
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.count.div_ceil(GEMMA4_ELEMENT_THREADS as u32)
+    }
+}
+
+/// **One soft-cap's arguments** (ABI 71): `tenta_numerics::tenta_soft_cap(x, cap)` in place over the `count` values
+/// of a sampled row, under a cap that is finite and above zero (a cap of zero is no dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SoftCapArguments {
+    row: u64,
+    count: u32,
+    cap_bits: u32,
+}
+
+impl SoftCapArguments {
+    /// # Errors
+    /// No value, values past 32-bit offsets, or a cap that is not finite and above zero.
+    pub(crate) fn new(row: u64, count: u64, cap: f32) -> Result<Self, Gemma4ArgumentError> {
+        if count == 0 {
+            return Err(Gemma4ArgumentError("a Gemma 4 soft-cap of no value"));
+        }
+        if !(cap.is_finite() && cap > 0.0) {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 soft-cap that is not finite and above zero",
+            ));
+        }
+        below_offsets(count * 4, "a Gemma 4 soft-cap past 32-bit offsets")?;
+        Ok(Self {
+            row,
+            count: size(count)?,
+            cap_bits: cap.to_bits(),
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(SOFT_CAP_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.row);
+        put_u32(&mut block, 0x08, self.count);
+        put_u32(&mut block, 0x0c, self.cap_bits);
         block
     }
 

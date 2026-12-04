@@ -509,6 +509,12 @@ capability_predicates! {
     /// answers its greedy or its sampled pick, each bit for bit `step_sampled`'s. A plugin that declares it absent chains
     /// greedy steps only and a sampled step takes the unchained road; a worker-hosted plugin declares it absent.
     ChainedSampled = 57 => "chained-sampled",
+    /// The model's final logit soft-cap in the device's picks (ABI 71, ADR-0013 amendment of 2026-12-04 on the sampled
+    /// soft-cap): a sampled or speculative pick whose `SamplingParamsRepr::soft_cap` is above zero reads its row through
+    /// `tenta_numerics::tenta_soft_cap`, bit for bit `SampledPickRepr::of_row`'s. Declared only beside `sampled-rows`;
+    /// it gates no group. A plugin that declares it absent refuses a capped record, and the host hands it no such record:
+    /// it takes the row and draws on the host.
+    SampledSoftCap = 58 => "sampled-soft-cap",
 }
 
 impl fmt::Display for CapabilityPredicate {

@@ -469,6 +469,67 @@ fn run(pipeline: &SamplingPipeline, values: &[f32], seed: u64) -> crate::samplin
         .expect("the pipeline selects")
 }
 
+/// **The model's soft-cap is the first stage** (ABI 71): it reads the row before a temperature does, the stage after
+/// a temperature is refused, it rounds the same bits as `tenta_soft_cap`, it keeps a suppressed token suppressed and it
+/// reads back from a recorded body.
+///
+/// **Mutation.** Apply the cap after the temperature, or skip the stage: the capped row's draws or the bits differ.
+#[test]
+fn the_soft_cap_is_the_first_stage_and_reads_back() {
+    let values = [80.0_f32, 75.0, 31.0, -2.5, f32::NEG_INFINITY];
+    let capped = SamplingPipelineBuilder::current()
+        .expect("current")
+        .then(SamplingStage::soft_cap(30.0).expect("legal"))
+        .then(SamplingStage::temperature(0.8).expect("legal"))
+        .then(selection(SelectionMethod::Seeded))
+        .finish()
+        .expect("a legal pipeline");
+    assert!(
+        SamplingPipelineBuilder::current()
+            .expect("current")
+            .then(SamplingStage::temperature(0.8).expect("legal"))
+            .then(SamplingStage::soft_cap(30.0).expect("legal"))
+            .then(selection(SelectionMethod::Seeded))
+            .finish()
+            .is_err(),
+        "a soft-cap after the temperature was admitted"
+    );
+    for refused in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(SamplingStage::soft_cap(refused).is_err(), "{refused}");
+    }
+    // the stage's row is `tenta_soft_cap`'s, and a suppressed token stays suppressed
+    let mut row = logits_of(&values);
+    row.soft_cap(30.0);
+    for (value, read) in values.iter().zip(row.values()) {
+        assert_eq!(
+            read.to_bits(),
+            tenta_numerics::tenta_soft_cap(*value, 30.0).to_bits()
+        );
+    }
+    assert_eq!(row.values()[4], f32::NEG_INFINITY);
+    // the capped draw is the uncapped pipeline's draw of the capped row; the two large logits come close together
+    let plain = SamplingPipelineBuilder::current()
+        .expect("current")
+        .then(SamplingStage::temperature(0.8).expect("legal"))
+        .then(selection(SelectionMethod::Seeded))
+        .finish()
+        .expect("a legal pipeline");
+    let mut second = 0;
+    for seed in 0..256_u64 {
+        let draw = run(&capped, &values, seed);
+        assert_eq!(draw.token(), run(&plain, row.values(), seed).token());
+        if draw.token().get() == 1 {
+            second += 1;
+        }
+        assert_eq!(run(&plain, &values, seed).token().get(), 0);
+    }
+    assert!(second > 20, "the cap left token 1 {second} draws of 256");
+    let resumed =
+        SamplingPipeline::from_checkpoint_body(&capped.checkpoint_body().expect("a body"))
+            .expect("it reads back");
+    assert_eq!(resumed.stages(), capped.stages());
+}
+
 #[test]
 fn sampling_order_round_trips_through_request_state() {
     let values = [5.0_f32, 1.0, 0.9, 0.8, 0.7];

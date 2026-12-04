@@ -19,6 +19,9 @@ tenta-core-types = { path = "../core-types" }
 # The generator a sampled pick draws with (ABI 45 group 42): `SampledPickRepr::of_row`, the one
 # definition of the device-side draw, takes its bits from the same `counter_draw` the host sampler does.
 tenta-rng = { path = "../rng" }
+# The soft-cap a sampled pick reads a capped row through (ABI 71): `tenta_numerics::tenta_soft_cap`, the bits the
+# host sampler and every card that draws compute.
+tenta-numerics = { path = "../numerics" }
 sha2 = { workspace = true }
 # The `onnx-graph` head codec, for the fixture only (TF-P02-080 S3, decision S3-7): the fixture
 # parses a real head to accept it, including the cap head of S2-C20. The shipped library does not

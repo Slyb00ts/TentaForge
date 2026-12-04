@@ -804,6 +804,54 @@ pub fn write() -> String {
     out.finish()
 }
 
+/// `v[42:43]`: the soft-cap widened; `v[44:45]`: the element widened; `v46`, `v47` the answer and the finiteness test.
+const CAP: u32 = 42;
+const WIDE: u32 = 44;
+
+/// **The final logit soft-cap of a sampled row** (`gemma4-soft-cap`, ABI 71, ADR-0016 amendment of 2026-12-02 decision
+/// 8): `tenta_numerics::tenta_soft_cap`, in place over `count` contiguous f32 elements, one a thread. A finite `x`
+/// becomes `f32(c · tenta_tanh(x / c))`, `c` the binary64 widening of the cap, the quotient correctly rounded, the tanh
+/// the transcendental program's own sequence, the product one `v_mul_f64` and the answer rounded once; a NaN and both
+/// infinities are stored as they were. The caller dispatches it only under a cap above zero.
+///
+/// Kernarg block (16 bytes): the row (8), the count (4), the cap's binary32 bits (4).
+pub fn soft_cap() -> String {
+    let mut out = Source::new(
+        "gemma4_soft_cap_gfx1201_v1.s",
+        "Project-owned gfx1201 final logit soft-cap of a sampled row (tenta-soft-cap v1, ABI 71): in place, one f32 element a thread, x finite becomes f32(c * tenta_tanh(x / c)) in IEEE binary64 (the correctly rounded quotient, the transcendental program's tanh, one product, one rounding), a NaN and both infinities kept, denormals kept.",
+    );
+    let mut constants = Constants { next: 0 };
+    out.comment("s[4:5] row, s6 count, s7 cap (binary32 bits, finite and above zero)");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_waitcnt lgkmcnt(0)");
+    flat_prologue(&mut out, 1, 6, 12, 13);
+    out.line("v_lshlrev_b32 v2, 2, v1");
+    out.line("global_load_dword v3, v2, s[4:5]");
+    out.line("s_waitcnt vmcnt(0)");
+    out.comment("c and x widened exactly; X = x / c, correctly rounded");
+    out.line(&format!("v_cvt_f64_f32 {}, s7", pair(CAP)));
+    out.line(&format!("v_cvt_f64_f32 {}, v3", pair(WIDE)));
+    divide_f64(&mut out, X, WIDE, CAP);
+    tanh(&mut out, &mut constants);
+    out.comment("y = c * tanh(x / c), rounded once to binary32");
+    out.line(&format!(
+        "v_mul_f64 {}, {}, {}",
+        pair(Y),
+        pair(CAP),
+        pair(Y)
+    ));
+    out.line(&format!("v_cvt_f32_f64 v46, {}", pair(Y)));
+    out.comment("a NaN and both infinities stored as they were");
+    out.line("v_and_b32 v47, 0x7fffffff, v3");
+    out.line("v_cmp_gt_u32 vcc_lo, 0x7f800000, v47");
+    out.line("v_cndmask_b32 v3, v3, v46, vcc_lo");
+    out.line("global_store_dword v2, v3, s[4:5]");
+    out.label(".Ldone");
+    out.line("s_endpgm");
+    const { assert!(WORK + 14 <= CAP && WIDE + 4 <= DIVIDE_SCRATCH) };
+    out.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

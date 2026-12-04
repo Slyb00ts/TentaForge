@@ -104,7 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for shape in SHAPES {
             let template = row(shape, *vocabulary);
             for (program, temperature, top_p) in [("greedy", 1.0, 1.0), ("sampled", 0.7, 0.9)] {
-                let mut step = OrderedSampling::for_request(&parameters(temperature, top_p), None)?;
+                let mut step =
+                    OrderedSampling::for_request(&parameters(temperature, top_p), None, 0.0)?;
                 // One untimed pass, so an allocator warming up is not counted as the program's
                 // cost.
                 let mut warm = StepLogits::of(template.clone())?;

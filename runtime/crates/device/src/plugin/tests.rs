@@ -460,6 +460,7 @@ fn full_predicates() -> PredicateSet {
         .with(CapabilityPredicate::ChainedGreedy)
         .with(CapabilityPredicate::SampledRows)
         .with(CapabilityPredicate::ChainedSampled)
+        .with(CapabilityPredicate::SampledSoftCap)
         .with(CapabilityPredicate::SpeculativeSampling)
         .with(CapabilityPredicate::UnitTiers)
         .with(CapabilityPredicate::SeatImage)
@@ -2910,6 +2911,39 @@ fn chained_sampled_is_declared_only_beside_chained_greedy_and_sampled_rows() {
     );
 }
 
+/// **ABI 71: `sampled-soft-cap` is declared only beside `sampled-rows`** and gates no function (ADR-0013 amendment of
+/// 2026-12-04 on the sampled soft-cap).
+///
+/// **Mutation.** Drop the registry's `sampled_rows` conjunct, or read another flag: a row fails.
+#[test]
+fn sampled_soft_cap_is_declared_only_beside_sampled_rows() {
+    let scopes = crate::compliance::ConfirmedScopes::new();
+    let class = crate::descriptor::AdapterClass::Programmable;
+    for (sampled_rows, sampled_soft_cap, held) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let mut capabilities = crate::DeviceCapabilities::minimal();
+        capabilities.sampled_rows = sampled_rows;
+        capabilities.sampled_soft_cap = sampled_soft_cap;
+        assert_eq!(
+            predicates_of(&capabilities, &scopes, &class, &[])
+                .holds(CapabilityPredicate::SampledSoftCap),
+            held,
+            "sampled {sampled_rows} declared {sampled_soft_cap}"
+        );
+    }
+    assert!(!crate::DeviceCapabilities::minimal().sampled_soft_cap);
+    assert!(
+        crate::plugin::groups::PLUGIN_FUNCTION_GROUPS
+            .iter()
+            .flat_map(|entry| entry.functions())
+            .all(|function| function.required_when() != Some(CapabilityPredicate::SampledSoftCap))
+    );
+    assert_eq!(CapabilityPredicate::SampledSoftCap.bit(), 58);
+}
+
 #[test]
 fn opened_identity_capability_is_read_off_its_own_flag() {
     // W07.
@@ -2954,10 +2988,10 @@ fn opened_identity_capability_is_read_off_its_own_flag() {
         Ok(u64::from(u32::MAX))
     );
     assert_eq!(
-        PredicateSet::from_bits((1 << 58) - 1).map(PredicateSet::bits),
-        Ok((1 << 58) - 1)
+        PredicateSet::from_bits((1 << 59) - 1).map(PredicateSet::bits),
+        Ok((1 << 59) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 58).is_err());
+    assert!(PredicateSet::from_bits(1 << 59).is_err());
     assert_eq!(
         PredicateSet::from_bits((1 << 31) - 1).map(PredicateSet::bits),
         Ok((1 << 31) - 1)
@@ -3211,7 +3245,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(70),
+        supported: AbiVersion(71),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3359,9 +3393,10 @@ fn abi33_refuses_other_versions() {
         // and ABI 69 (`set_precision_plan`'s arena) change no table size: an ABI 68 table of 2352 bytes is refused by its
         // version. ABI 70 appends two words inside group 41's table (`PluginTables` 2352 -> 2368 bytes): an ABI 69 table of
         // 2352 bytes is refused by its version, an ABI 70 table of 2352 by its size. (The array stays at its length: the
-        // test's frame holds every case's tables.)
-        ("v69, 2352 bytes", with(69, 2352), mismatch(69)),
-        ("v70, 2352 bytes", with(70, 2352), size_mismatch(2352)),
+        // test's frame holds every case's tables.) ABI 71 (the soft-cap word) changes no table size: an ABI 70 table of
+        // 2368 bytes is refused by its version, an ABI 71 table of ABI 69's 2352 by its size.
+        ("v70, 2368 bytes", with(70, 2368), mismatch(70)),
+        ("v71, 2352 bytes", with(71, 2352), size_mismatch(2352)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3397,18 +3432,18 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(70, 2368).admit(), Ok(()));
+    assert_eq!(with(71, 2368).admit(), Ok(()));
 }
 
 #[test]
 fn the_conformance_world_does_not_declare_opened_identity() {
     // W12, device-crate part. `tests/abi_conformance.rs` pins 19 predicates and the CPU backend's
     // `probe_reports_no_false_support` names bit 13 as false.
-    assert_eq!(CAPABILITY_PREDICATES.len(), 58);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 59);
     let world = ConformanceWorld::fixed();
     assert_eq!(
         world.expected_predicates,
-        0b10_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
+        0b110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
     );
     assert_eq!(world.expected_predicates, full_predicates().bits());
     assert_eq!(
@@ -4773,8 +4808,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 70);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(70));
+    assert_eq!(PLUGIN_ABI_VERSION, 71);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(71));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -5646,7 +5681,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::OpenedDeviceIdentity;
     assert_eq!(predicate.bit(), 13);
     assert_eq!(predicate.name(), "opened-device-identity");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[13], predicate);
     assert_eq!(
         CapabilityPredicate::ALL[12],
@@ -5756,7 +5791,7 @@ fn model_execution_state_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelExecutionState;
     assert_eq!(predicate.bit(), 14);
     assert_eq!(predicate.name(), "model-execution-state");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[14], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -5844,7 +5879,7 @@ fn serving_support_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ServingSupport;
     assert_eq!(predicate.bit(), 15);
     assert_eq!(predicate.name(), "serving-support");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[15], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -5913,7 +5948,7 @@ fn model_step_rows_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelStepRows;
     assert_eq!(predicate.bit(), 16);
     assert_eq!(predicate.name(), "model-step-rows");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[16], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -6010,7 +6045,7 @@ fn placement_capabilities_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::PlacementCapabilities;
     assert_eq!(predicate.bit(), 17);
     assert_eq!(predicate.name(), "placement-capabilities");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[17], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -6104,7 +6139,7 @@ fn weight_streaming_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::WeightStreaming;
     assert_eq!(predicate.bit(), 18);
     assert_eq!(predicate.name(), "weight-streaming");
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(CapabilityPredicate::ALL[18], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -7957,12 +7992,12 @@ fn the_predicate_list_the_enum_and_the_derivation_are_one_set() {
     }
     // Since ABI 30 the mask is a `u64` and the list runs to bit 32 (the batched prefill): a mask of
     // the first thirty-three bits reads back whole, and any bit above it is refused.
-    assert_eq!(CapabilityPredicate::ALL.len(), 58);
+    assert_eq!(CapabilityPredicate::ALL.len(), 59);
     assert_eq!(
-        PredicateSet::from_bits((1 << 58) - 1).map(PredicateSet::bits),
-        Ok((1 << 58) - 1)
+        PredicateSet::from_bits((1 << 59) - 1).map(PredicateSet::bits),
+        Ok((1 << 59) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 58).is_err());
+    assert!(PredicateSet::from_bits(1 << 59).is_err());
 }
 
 #[test]
@@ -20581,7 +20616,7 @@ fn sampled_params_of(kinds: &[u8], index: usize) -> super::repr::SamplingParamsR
             temperature: 0.6 + 0.2 * index as f32,
             top_p: 0.9,
             top_k: [0_u32, 40, 7][index % 3],
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 0x5eed_0000 + index as u64,
             position: 100 + 10 * index as u64,
         }
@@ -20840,7 +20875,7 @@ fn drive_sampled_rows(adapter: &mut dyn WorkerTransport) -> Vec<String> {
             ))
         ));
         answers.push(format!(
-            "verify_reserved_word={:?}",
+            "verify_negative_soft_cap={:?}",
             code(adapter.verify_sampled(
                 executable,
                 &seat,
@@ -20849,7 +20884,7 @@ fn drive_sampled_rows(adapter: &mut dyn WorkerTransport) -> Vec<String> {
                 &[
                     draw,
                     SamplingParamsRepr {
-                        reserved: 1,
+                        soft_cap: -1.0,
                         ..draw
                     },
                     draw
@@ -21021,7 +21056,7 @@ fn sampled_rows_expected() -> Vec<String> {
         "step_sampled_short",
         "verify_kind_three",
         "verify_params_beside_greedy",
-        "verify_reserved_word",
+        "verify_negative_soft_cap",
         "verify_greedy_short",
         "verify_top_k_past_width",
         "verify_rows_for_picks",
@@ -21302,7 +21337,7 @@ fn drive_speculative_rows(adapter: &mut dyn WorkerTransport) -> Vec<String> {
         temperature: 0.7 + 0.3 * index as f32,
         top_p: [0.95_f32, 1.0, 0.8][index % 3],
         top_k: [0_u32, 20, 3][index % 3],
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 0x5eed_0000 + index as u64,
         position: 100 + 10 * index as u64,
     };
@@ -34197,4 +34232,118 @@ fn the_decode_row_mark_is_admitted_on_its_shape_alone_and_reads_as_deciding() {
             Err(PluginRefusal::MalformedBuffer { function })
         );
     }
+}
+
+/// Drives one capped sampled step three ways on a sealed seat: before the device's capabilities were asked, after
+/// they were, and an uncapped draw. Answers each call as `host-refused` (`MalformedBuffer` of `step_sampled`, the host's
+/// own refusal before the call), `ok` or the other refusal, and whether the fixture saw the capped calls at all.
+#[cfg(test)]
+fn drive_soft_cap_admission(adapter: &mut dyn WorkerTransport) -> Vec<String> {
+    use super::repr::{SampledPickRepr, SamplingParamsRepr};
+    let (model, workspace, context, device) = seal_with_seats(adapter, 4);
+    let seat = seat_and_prefix(model, workspace, &context, 0, 0, 0).0;
+    let executable = bound_step_executable(adapter, device, &context, &seat);
+    assert_eq!(
+        adapter.reserve_seat(&seat, 64).map(|answer| answer.granted),
+        Ok(1)
+    );
+    let draw = sampled_params_of(&[2], 0);
+    let capped = SamplingParamsRepr {
+        soft_cap: 30.0,
+        ..draw
+    };
+    let step = |adapter: &mut dyn WorkerTransport, params: SamplingParamsRepr, position| {
+        let mut sampled = [SampledPickRepr::default(); 1];
+        let mut presence = [0_u8; 1];
+        let mut none: Vec<&mut [f32]> = Vec::new();
+        match adapter.step_sampled(
+            executable,
+            &seat,
+            &[greedy_step(0, 40, position)],
+            &[2],
+            &[params],
+            &mut none,
+            &mut [],
+            &mut sampled,
+            &mut presence,
+        ) {
+            Ok(answered) => format!("ok({answered})"),
+            Err(super::error::PluginRefusal::MalformedBuffer {
+                function: GroupFunction::StepSampled,
+            }) => "host-refused".to_owned(),
+            Err(other) => format!("refused({:?})", other.code()),
+        }
+    };
+    let before = fixture::greedy_calls().len();
+    let mut answers = vec![format!("never-asked={}", step(adapter, capped, 0))];
+    let declared = adapter
+        .capabilities(device)
+        .expect("the capabilities")
+        .predicates
+        & (1 << super::groups::CapabilityPredicate::SampledSoftCap.bit())
+        != 0;
+    answers.push(format!("declared={declared}"));
+    answers.push(format!("asked={}", step(adapter, capped, 0)));
+    answers.push(format!(
+        "capped-calls-seen={}",
+        fixture::greedy_calls().len() - before
+    ));
+    answers.push(format!("uncapped={}", step(adapter, draw, 0)));
+    answers
+}
+
+/// **A capped sampled record reaches only a device that declared `sampled-soft-cap`** (ABI 71, the review of
+/// `6c2a26e24`): over the fixture declaring the predicate absent, a `step_sampled` whose record carries a soft-cap is
+/// refused by the host before the call (`MalformedBuffer`, the fixture never sees it), in both hosting modes, while
+/// an uncapped draw is served; over the fixture declaring it, the capped step is served once the device's capabilities
+/// were asked, and refused before (a device never asked declared nothing).
+///
+/// **Mutation caught.** `admit_sampled_destinations` admitting a capped record whatever the declaration (the fixture
+/// is reached and refuses it itself, so the answer is no longer the host's), or the adapter not keeping the answered
+/// predicates (the declared device's capped step refused).
+#[cfg(unix)]
+#[test]
+fn a_capped_record_reaches_only_a_device_that_declared_the_soft_cap() {
+    let _lock = fixture::behaviour_lock();
+    for absent in [true, false] {
+        let behaviour = || {
+            let mut behaviour = Behaviour::conforming();
+            behaviour.soft_cap_absent = absent;
+            behaviour
+        };
+        fixture::configure(behaviour());
+        let mut here = fresh_adapter(1);
+        let here_answers = drive_soft_cap_admission(&mut here);
+        fixture::configure(behaviour());
+        let (core_stream, worker) = spawn_worker(1, || {
+            InProcessAdapter::new(fixture::conforming_tables(), 1).expect("worker tables")
+        });
+        let mut client = BridgeClient::new(core_stream, 1);
+        let there_answers = drive_soft_cap_admission(&mut client);
+        drop(client);
+        worker.finish(
+            ExpectedExit::PeerClosed,
+            "the worker ended after the soft-cap drive",
+        );
+        let expected = if absent {
+            [
+                "never-asked=host-refused",
+                "declared=false",
+                "asked=host-refused",
+                "capped-calls-seen=0",
+                "uncapped=ok(1)",
+            ]
+        } else {
+            [
+                "never-asked=host-refused",
+                "declared=true",
+                "asked=ok(1)",
+                "capped-calls-seen=1",
+                "uncapped=ok(1)",
+            ]
+        };
+        assert_eq!(here_answers, expected, "in process, absent {absent}");
+        assert_eq!(there_answers, expected, "over the bridge, absent {absent}");
+    }
+    fixture::configure(Behaviour::conforming());
 }

@@ -584,7 +584,7 @@ pub fn through_adapter<A: WorkerTransport>(
         temperature: 1.0,
         top_p: 0.95,
         top_k: 0,
-        reserved: 0,
+        soft_cap: 0.0,
         seed: 1,
         position: 0,
     };

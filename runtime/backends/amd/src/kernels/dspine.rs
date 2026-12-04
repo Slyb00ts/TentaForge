@@ -3610,7 +3610,7 @@ mod tests {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 20,
-            reserved: 0,
+            soft_cap: 0.0,
             seed: 7,
             position: 3,
         };

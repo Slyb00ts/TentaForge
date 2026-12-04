@@ -64,7 +64,11 @@ pub const SAMPLING_ORDER_SCHEMA_VERSION: u32 = 1;
 
 // ---- phases -------------------------------------------------------------------------------------
 
-/// The six phases of chapter 21's pipeline.
+/// The phases of chapter 21's pipeline, after the model's own soft-cap.
+///
+/// **The soft-cap is the model's, so it comes first** (ADR-0016 amendment of 2026-12-02, decision 8; ABI 71): it is
+/// part of the row the model answers, `cap · tanh(x / cap)`, before any request's bias, penalty or temperature reads
+/// it. A recorded body without the stage reads as it did, so the order's version is unchanged.
 ///
 /// **Declaration order is the canonical order.** [`Self::ALL`] is that one table and
 /// [`SamplingOrderVersion::canonical_order`] returns it; a second array spelling the same sequence
@@ -72,6 +76,7 @@ pub const SAMPLING_ORDER_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum SamplingPhase {
+    SoftCap,
     LogitBias,
     Penalties,
     Constraints,
@@ -83,6 +88,7 @@ pub enum SamplingPhase {
 impl SamplingPhase {
     /// Every phase, in the order chapter 21 puts them.
     pub const ALL: &'static [Self] = &[
+        Self::SoftCap,
         Self::LogitBias,
         Self::Penalties,
         Self::Constraints,
@@ -94,6 +100,7 @@ impl SamplingPhase {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SoftCap => "soft-cap",
             Self::LogitBias => "logit bias",
             Self::Penalties => "penalties",
             Self::Constraints => "constraints",
@@ -112,13 +119,14 @@ impl SamplingPhase {
             Self::Temperature => 3,
             Self::Truncation => 4,
             Self::Selection => 5,
+            Self::SoftCap => 6,
         }
     }
 
     /// The phase a wire code names, or nothing. Never a default.
     #[must_use]
     pub fn from_code(code: u32) -> Option<Self> {
-        Self::ALL.get(code as usize).copied()
+        Self::ALL.iter().copied().find(|phase| phase.code() == code)
     }
 
     /// Where this phase sits in a version's order, or nothing if the version does not have it.
@@ -269,6 +277,9 @@ const MULTI_HYPOTHESIS_FORK: &str =
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SamplingStage {
+    /// The model's final logit soft-cap, `cap · tanh(x / cap)` over the whole row
+    /// (`tenta_numerics::tenta_soft_cap`, ABI 71).
+    SoftCap { cap: f32 },
     /// A per-token additive bias.
     LogitBias { entries: Vec<(TokenId, f32)> },
     /// Divides a positive logit and multiplies a negative one, for tokens already produced.
@@ -299,6 +310,7 @@ impl SamplingStage {
     #[must_use]
     pub const fn phase(&self) -> SamplingPhase {
         match self {
+            Self::SoftCap { .. } => SamplingPhase::SoftCap,
             Self::LogitBias { .. } => SamplingPhase::LogitBias,
             Self::RepetitionPenalty { .. }
             | Self::FrequencyPenalty { .. }
@@ -315,6 +327,7 @@ impl SamplingStage {
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
+            Self::SoftCap { .. } => "the soft-cap",
             Self::LogitBias { .. } => "logit bias",
             Self::RepetitionPenalty { .. } => "the repetition penalty",
             Self::FrequencyPenalty { .. } => "the frequency penalty",
@@ -344,7 +357,20 @@ impl SamplingStage {
             Self::MinP { .. } => 8,
             Self::Typical { .. } => 9,
             Self::Selection { .. } => 10,
+            Self::SoftCap { .. } => 11,
         }
+    }
+
+    /// The model's final logit soft-cap, refusing a cap that is not a finite number above zero (a model with no cap
+    /// installs no stage).
+    pub fn soft_cap(cap: f32) -> ProcessorResult<Self> {
+        if !cap.is_finite() || cap <= 0.0 {
+            return Err(ProcessorRefusal::SamplingParameterRefused {
+                parameter: "soft_cap",
+                reason: "is not a finite number above zero",
+            });
+        }
+        Ok(Self::SoftCap { cap })
     }
 
     /// A per-token bias, refusing a non-finite value and a token named twice.
@@ -709,6 +735,7 @@ impl SamplingPipeline {
         let mut selected: Option<(TokenId, Vec<(TokenId, f64)>)> = None;
         for stage in &self.stages {
             match stage {
+                SamplingStage::SoftCap { cap } => logits.soft_cap(*cap),
                 SamplingStage::LogitBias { entries } => {
                     for (token, bias) in entries {
                         logits.add(*token, *bias)?;
@@ -826,6 +853,7 @@ impl SamplingPipeline {
         for stage in &self.stages {
             writer.u32(stage.code());
             match stage {
+                SamplingStage::SoftCap { cap } => writer.u32(cap.to_bits()),
                 SamplingStage::LogitBias { entries } => {
                     writer.list(entries.len());
                     for (token, bias) in entries {
@@ -909,6 +937,7 @@ impl SamplingPipeline {
                 7 => SamplingStage::top_p(read_f32(&mut reader)?)?,
                 8 => SamplingStage::min_p(read_f32(&mut reader)?)?,
                 9 => SamplingStage::typical(read_f32(&mut reader)?)?,
+                11 => SamplingStage::soft_cap(read_f32(&mut reader)?)?,
                 10 => {
                     let method = reader
                         .u32()
