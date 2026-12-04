@@ -1386,7 +1386,8 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
 /// thirty-two seats, each seat past a 2,048-token prompt (the cells' decode ladder). The stamped run prices every dispatch on the card's clock (a
 /// stamp before each one keeps every dispatch behind the one before it, as every Gemma 4 dispatch already is) and
 /// splits each flush into the host's build, publish and wait; the unstamped run gives each phase's wall time without
-/// the stamps' own cost. `model` is E2B's file or E4B's.
+/// the stamps' own cost. `model` is E2B's, E4B's or the 12B's file. The 12B's pool is 4,200 blocks (about 23 GB at its
+/// 344,064 bytes a position): 32 seats of 2,080 positions, or the 32K prompt alone, the phases running one after another.
 fn profile_the_phases(model: &str, stamped: bool) {
     if stamped {
         crate::diagnostics::gpu_stamps();
@@ -1396,7 +1397,11 @@ fn profile_the_phases(model: &str, stamped: bool) {
     let mut engine = image.engine(
         &context,
         PoolSize {
-            blocks: 2_200 + 32 * 140,
+            blocks: if model == TWELVE {
+                4_200
+            } else {
+                2_200 + 32 * 140
+            },
             seats: 33,
             positions: 32_768 + 64,
         },
@@ -1493,6 +1498,93 @@ fn gemma4_e4b_phases_priced_by_the_device_stamps() {
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E4B file; a diagnostic profile"]
 fn gemma4_e4b_phases_wall_time_without_stamps() {
     profile_the_phases(E4B, false);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic profile"]
+fn gemma4_12b_phases_priced_by_the_device_stamps() {
+    profile_the_phases(TWELVE, true);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic profile"]
+fn gemma4_12b_phases_wall_time_without_stamps() {
+    profile_the_phases(TWELVE, false);
+}
+
+/// **A decode step of 32 seats over a pool whose blocks lie in order, and over one whose blocks are scattered**
+/// (diagnostic, never a gate): 32 seats each past a 2,048-token prompt, then 32 decode steps of all 32, timed on the
+/// wall, the pool's free list handed out ascending or in a fixed scatter (block `i` taken `i * 7919` modulo the pool's
+/// blocks, a stride coprime with them). Served, a seat's blocks come from a free list that many seats draw on.
+fn decode_over_a_scattered_pool(model: &str, scattered: bool) {
+    let context = card();
+    let image = Image::read(model);
+    let mut engine = image.engine(
+        &context,
+        PoolSize {
+            blocks: 4_200,
+            seats: 33,
+            positions: 2_048 + 64,
+        },
+    );
+    if scattered {
+        let blocks = engine.pool.free.len();
+        assert_eq!(gcd(7_919, blocks), 1, "the stride is coprime with the pool");
+        engine.pool.free = (0..blocks)
+            .map(|index| ((index * 7_919) % blocks) as u32)
+            .rev()
+            .collect();
+    }
+    let seats: Vec<usize> = (0..32_usize)
+        .map(|index| {
+            let seat = engine.open_seat().expect("a seat");
+            let prompt = tokens(2_048, 7 + index as u64);
+            engine
+                .step(&[Ask {
+                    seat,
+                    tokens: &prompt,
+                    first: 0,
+                    logits: true,
+                }])
+                .expect("a prompt");
+            seat
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    let steps = 32;
+    for step in 0..steps {
+        let held: Vec<[u32; 1]> = seats
+            .iter()
+            .map(|seat| [tokens(1, (step * 31 + seat) as u64)[0]])
+            .collect();
+        let asks: Vec<Ask<'_>> = seats
+            .iter()
+            .zip(&held)
+            .map(|(seat, token)| Ask {
+                seat: *seat,
+                tokens: token,
+                first: 2_048 + step,
+                logits: true,
+            })
+            .collect();
+        engine.step(&asks).expect("a decode step");
+    }
+    let seconds = began.elapsed().as_secs_f64();
+    eprintln!(
+        "tenta decode_pool model={model} scattered={scattered} seats=32 steps={steps} ms_a_step={:.2}",
+        seconds * 1_000.0 / steps as f64
+    );
+}
+
+const fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+fn gemma4_12b_decode_over_a_pool_in_order_and_scattered() {
+    decode_over_a_scattered_pool(TWELVE, false);
+    decode_over_a_scattered_pool(TWELVE, true);
 }
 
 /// **A pick made on the card is the one definition of the row it picks from** (ADR-0063, ABI 45 group 42): three
