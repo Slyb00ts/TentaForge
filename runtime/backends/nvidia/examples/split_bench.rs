@@ -3,7 +3,9 @@
 // Description: Times the prompt split attention (`paged_flash_split_f16`) and its combine on a 256-row chunk at a given context
 //              position (default 15,360 of a 32-head, 8-key-head, 128-wide model: the 16k-token prefill's last chunks), with the
 //              TFLOP/s of the causal work and an FNV digest of the output rows, so a kernel variant is checked bit for bit against the original; a split other than the decode attention's 256 is a numerics experiment (timing only).
-// Example: cargo run --release -p tenta-backend-nvidia --example split_bench -- [position] [split positions]
+//              The third argument is the most splits a block walks (1 by default; the launch walks them where it admits a
+//              walk, `paged_flash_split_walk`, and prints the walk it took; any walk keeps the digest).
+// Example: cargo run --release -p tenta-backend-nvidia --example split_bench -- [position] [split positions] [walk]
 // =============================================================================
 
 #[cfg(target_os = "linux")]
@@ -12,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::{
         driver::{Arg, Driver},
         emitter::kernels::paged_flash_split::{
-            paged_flash_combine_f32, paged_flash_combine_launch_config,
+            PromptSplitSpan, paged_flash_combine_f32, paged_flash_combine_launch_config,
             paged_flash_prompt_split_f16, paged_flash_split_launch_config,
         },
         kernel::Target,
@@ -20,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let position: u32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(15360);
     let base: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(256);
+    let most: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1);
     let env = |n: &str, d: u32| -> u32 {
         std::env::var(n)
             .ok()
@@ -96,9 +99,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let q_d = upload(&q)?;
     let splits = length.div_ceil(base);
-    let work = card.alloc((rows * q_heads * splits * (d + 4) * 4) as usize)?;
+    let work =
+        card.alloc(rows as usize * q_heads as usize * splits as usize * (d as usize + 4) * 4)?;
     let out = card.alloc((rows * q_heads * d * 4) as usize)?;
-    let fc = paged_flash_split_launch_config(rows, rows, heads, d, splits).ok_or("launch")?;
+    let span = PromptSplitSpan {
+        first: 0,
+        count: splits,
+        splits,
+        split: base,
+    };
+    let launch =
+        paged_flash_split_launch_config(rows, rows, heads, d, span, most).ok_or("launch")?;
+    let (fc, walk) = (launch.config, launch.walk);
     let cc = paged_flash_combine_launch_config(rows, heads, d).ok_or("combine launch")?;
     let run = |split_only: bool| -> Result<(), Box<dyn std::error::Error>> {
         split.launch(
@@ -124,6 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arg::U32(0),
                 Arg::U32(heads),
                 Arg::U32(0),
+                Arg::U32(walk),
             ],
             None,
         )?;
@@ -172,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pairs: f64 = (0..rows).map(|r| f64::from(position + r + 1)).sum();
     let flops = pairs * f64::from(heads) * f64::from(d) * 4.0;
     println!(
-        "position {position} split of {base}: split {:.1} us ({:.1} TFLOP/s), combine {:.1} us, digest {digest:016x}",
+        "position {position} split of {base} walk {walk}: split {:.1} us ({:.1} TFLOP/s), combine {:.1} us, digest {digest:016x}",
         only * 1e6,
         flops / only / 1e12,
         (both - only) * 1e6

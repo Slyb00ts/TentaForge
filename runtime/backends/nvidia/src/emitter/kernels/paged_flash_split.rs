@@ -13,6 +13,8 @@
 //! `M = max m_z`, `w_z = ex2(m_z - M)`, `out = (sum w_z o_z) * rcp(sum w_z l_z)`. A row with one split gives the
 //! bits of the unsplit kernel; with more, its bits are a function of its own length, `split`, its query, keys and
 //! values, nothing else (the splits are absolute, not the pass's), so a row's bits do not depend on the chunk it sits in.
+//! A block of heads of 512 may walk several consecutive splits ([`prompt_walk`]), each split's state set at its start and
+//! its record written at its end: the records, their slots and the combine are those of a block a split.
 //!
 //! **Workspace.** `[row][head][split]` records of [`split_record_floats`] floats (`m`, `l`, two spare, the output's
 //! columns, `f32` or half by the accumulation's [`RecordColumns`]), `splits` records a (row, head).
@@ -82,24 +84,77 @@ pub const fn paged_flash_split_threads(head_dim: u32) -> u32 {
     }
 }
 
-/// The launch of `paged_flash_split_f16` for `m` rows of `per_seat` a seat, `q_heads` heads of `head_dim` and `splits`
-/// splits: grid `(q_heads, seats * ceil(per_seat / 64), splits)`, block `(paged_flash_split_threads(head_dim), 1, 1)`.
+/// The splits one launch of `paged_flash_split_f16` covers: `first..first + count` of the rows' `splits` records,
+/// `split` positions a split (the kernel's `first_split`, its grid's splits, its `splits` and its `split`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptSplitSpan {
+    pub first: u32,
+    pub count: u32,
+    pub splits: u32,
+    pub split: u32,
+}
+
+/// A launch of `paged_flash_split_f16`: its grid and block, and its `walk` word, the splits a block walks
+/// ([`paged_flash_split_walk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptSplitLaunch {
+    pub config: LaunchConfig,
+    pub walk: u32,
+}
+
+/// The splits a block of `paged_flash_split_f16` walks over `span` at heads of `head_dim`, where at most `most` may be
+/// walked (the architecture's [`prompt_walk`], or a measurement's figure): `most` where the heads are 512 wide, the span
+/// runs to the rows' last split and a split is a whole number of key tiles; one elsewhere. The kernel ends a walk at the
+/// rows' last split (`splits`), never at the span's end, so a span that stops before it would let a block's walk run into
+/// splits past the span; and a walk's next split starts at the tile its last one's loop ended at, which is the split's
+/// first position only where the split is a whole number of tiles.
+#[must_use]
+pub fn paged_flash_split_walk(head_dim: u32, span: PromptSplitSpan, most: u32) -> u32 {
+    let to_the_last = span.first.checked_add(span.count) == Some(span.splits);
+    let whole_tiles = span.split > 0 && span.split.is_multiple_of(key_tile(head_dim));
+    if most > 1 && head_dim == PAGED_FLASH_WIDE_HEAD && to_the_last && whole_tiles {
+        most
+    } else {
+        1
+    }
+}
+
+/// The launch of `paged_flash_split_f16` for `m` rows of `per_seat` a seat, `q_heads` heads of `head_dim` over `span`,
+/// at most `most` splits a block: grid `(q_heads, seats * ceil(per_seat / 64), ceil(span.count / walk))`, block
+/// `(paged_flash_split_threads(head_dim), 1, 1)`, the walk [`paged_flash_split_walk`]'s (every caller's `walk` word is
+/// the one this answers). `None` for an empty span, a span past the rows' splits or a `most` of zero.
 #[must_use]
 pub fn paged_flash_split_launch_config(
     m: u32,
     per_seat: u32,
     q_heads: u32,
     head_dim: u32,
-    splits: u32,
-) -> Option<LaunchConfig> {
-    if m == 0 || per_seat == 0 || q_heads == 0 || splits == 0 || !m.is_multiple_of(per_seat) {
+    span: PromptSplitSpan,
+    most: u32,
+) -> Option<PromptSplitLaunch> {
+    if m == 0
+        || per_seat == 0
+        || q_heads == 0
+        || span.count == 0
+        || most == 0
+        || span.first.checked_add(span.count)? > span.splits
+        || !m.is_multiple_of(per_seat)
+    {
         return None;
     }
+    let walk = paged_flash_split_walk(head_dim, span, most);
     let tiles = u64::from(m / per_seat) * u64::from(per_seat.div_ceil(PAGED_FLASH_ROWS));
-    (tiles <= 65_535).then_some(LaunchConfig {
-        grid: [q_heads, u32::try_from(tiles).ok()?, splits],
-        block: [paged_flash_split_threads(head_dim), 1, 1],
-        dynamic_shared_bytes: 0,
+    (tiles <= 65_535).then_some(PromptSplitLaunch {
+        config: LaunchConfig {
+            grid: [
+                q_heads,
+                u32::try_from(tiles).ok()?,
+                span.count.div_ceil(walk),
+            ],
+            block: [paged_flash_split_threads(head_dim), 1, 1],
+            dynamic_shared_bytes: 0,
+        },
+        walk,
     })
 }
 
@@ -229,6 +284,21 @@ pub(crate) fn prompt_head_group(
     u32::try_from(prompt_launch_floats(target, workspace_floats) / per_head)
         .unwrap_or(q_heads)
         .clamp(1, q_heads)
+}
+
+/// The most splits a block of the prompt tile kernel walks on `target` over heads of `head_dim`: the architecture's row for
+/// heads of 512 ([`super::paged_flash_decode::FlashSplitRule::wide_prompt_walk`], at least one), one below them (a walk's
+/// loop moves a narrower kernel's registers past what its blocks an SM leave). A launch walks it only over a span
+/// [`paged_flash_split_walk`] admits. A function of the architecture and the head width alone, never of the batch, and it
+/// moves no bit: every split's record is the one a block of that split alone writes.
+#[must_use]
+pub(crate) const fn prompt_walk(target: Target, head_dim: u32) -> u32 {
+    let walk = flash_split_rule(target).wide_prompt_walk;
+    if head_dim == PAGED_FLASH_WIDE_HEAD && walk > 1 {
+        walk
+    } else {
+        1
+    }
 }
 
 /// The first position a row of `len` positions sees through a sliding window of `window` positions (every position
@@ -420,7 +490,13 @@ pub(super) fn emit_effective_split(
 /// `kv_heads`, `max_blocks`, `per_seat`, `splits` (records a (row, head) of `partial`), `split` (positions a split), `row_base` (added, wrapping, to a
 /// row's index to give its record row: the launch's records start at its first row when this is the negated index of it),
 /// `scale` (`f32`), `tile_first` (the pass's tile the grid's first row of blocks takes), `head_first`, `heads`,
-/// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows). Under
+/// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows), `walk`
+/// (the splits a block walks at heads of 512: block `z` of the grid's third axis takes the splits from `first_split + z *
+/// walk`, at most `walk` of them, to `splits` and to its longest row's length, its query fragments loaded once and each
+/// split's state and record its own, as a block of that split alone would write it; the kernel bounds a walk by `splits`,
+/// not by the launch's span, so the word is [`paged_flash_split_launch_config`]'s, which walks one over a span that ends
+/// before `splits` or over splits that are not whole key tiles; below heads of 512 a block takes one split whatever `walk`
+/// says, [`prompt_walk`]). Under
 /// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
 /// saturate an infinite score (`emit_half_to_f32`), but at heads of 512 (eight warps, two a 16 rows,
 /// [`paged_flash_split_threads`]) they widen exactly and take the rule as well. A key or value at or past the length of
@@ -604,6 +680,7 @@ fn paged_flash_split(
     k.param("head_first", ArgKind::U32)?;
     k.param("heads", ArgKind::U32)?;
     k.param("first_split", ArgKind::U32)?;
+    k.param("walk", ArgKind::U32)?;
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
@@ -629,6 +706,15 @@ fn paged_flash_split(
     let tile_first = k.ld_param("tile_first")?;
     let (head_first, heads) = (k.ld_param("head_first")?, k.ld_param("heads")?);
     let first_split = k.ld_param("first_split")?;
+    // a block of heads of 512 walks `walk` consecutive splits (one such block holds an SM, so its fixed cost is worth
+    // amortising); a narrower kernel's block keeps one split, whatever the word says (a walk's loop around the tiles moves
+    // its registers past what its blocks an SM leave), and the launch refuses any other walk for it
+    let walks = wide_head;
+    let walk = if walks {
+        Some(k.ld_param("walk")?)
+    } else {
+        None
+    };
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -711,18 +797,25 @@ fn paged_flash_split(
     k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
     k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
     k.line(format!("ld.global.u32 {kmax}, [{la}];"));
-    // the split's positions: a block whose split starts past its longest row has nothing to add
+    // the split's positions: a block whose (first) split starts past its longest row has nothing to add
     let (z, start, end) = (r(&mut k), r(&mut k), r(&mut k));
     let idle = p(&mut k);
     // a launch may cover a span of the rows' splits: its first block is split `first_split`, so every record lands in its
-    // own slot and the combine folds them all in ascending order
+    // own slot and the combine folds them all in ascending order; a walking block `b` starts at split `first_split + b *
+    // walk` and walks at most to the rows' last record (`splits`)
     k.line(format!("mov.u32 {z}, %ctaid.z;"));
-    k.line(format!("add.u32 {z}, {z}, {first_split};"));
+    if let Some(walk) = walk {
+        k.line(format!("mad.lo.u32 {z}, {z}, {walk}, {first_split};"));
+    } else {
+        k.line(format!("add.u32 {z}, {z}, {first_split};"));
+    }
     k.line(format!("mul.lo.u32 {start}, {z}, {split};"));
     k.line(format!("setp.ge.u32 {idle}, {start}, {kmax};"));
     k.line(format!("@{idle} ret;"));
-    k.line(format!("add.u32 {end}, {start}, {split};"));
-    k.line(format!("min.u32 {end}, {end}, {kmax};"));
+    if !walks {
+        k.line(format!("add.u32 {end}, {start}, {split};"));
+        k.line(format!("min.u32 {end}, {end}, {kmax};"));
+    }
     // under a window: each of this lane's rows' first visible position (`len - window` where the window is shorter
     // than the row, else 0) and the block's least, its first row's; a split that ends at or below the least has nothing
     // to add
@@ -788,7 +881,7 @@ fn paged_flash_split(
     k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {max_blocks};"));
     k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
 
-    // state
+    // state (a walking block sets it again at each split's start)
     let half = accumulate == AttentionAccumulate::F16;
     let o: Vec<[Reg; 4]> = (0..ntiles_d)
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
@@ -798,21 +891,26 @@ fn paged_flash_split(
     } else {
         Vec::new()
     };
-    for h in &o16 {
-        emit_half_zero(&mut k, *h);
-    }
-    if !half {
-        for c in &o {
-            for reg in c {
-                k.line(format!("mov.b32 {reg}, 0f00000000;"));
+    let (m0, m1, l0, l1) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
+    let zero_state = |k: &mut KernelBuilder| {
+        for h in &o16 {
+            emit_half_zero(k, *h);
+        }
+        if !half {
+            for c in &o {
+                for reg in c {
+                    k.line(format!("mov.b32 {reg}, 0f00000000;"));
+                }
             }
         }
+        k.line(format!("mov.b32 {m0}, 0fFF800000;"));
+        k.line(format!("mov.b32 {m1}, 0fFF800000;"));
+        k.line(format!("mov.b32 {l0}, 0f00000000;"));
+        k.line(format!("mov.b32 {l1}, 0f00000000;"));
+    };
+    if !walks {
+        zero_state(&mut k);
     }
-    let (m0, m1, l0, l1) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
-    k.line(format!("mov.b32 {m0}, 0fFF800000;"));
-    k.line(format!("mov.b32 {m1}, 0fFF800000;"));
-    k.line(format!("mov.b32 {l0}, 0f00000000;"));
-    k.line(format!("mov.b32 {l1}, 0f00000000;"));
     let (sbase, vbase) = (r(&mut k), r(&mut k));
     k.line(format!("mov.u32 {sbase}, smem;"));
     k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
@@ -961,6 +1059,15 @@ fn paged_flash_split(
         copy_f16(&mut k, ts, false, &cur);
     }
     let next_ts = r(&mut k);
+
+    // ---- a split of the walk: its positions to the longest row's length, and its state from the start; its first tile
+    // is `ts` (the walk's first, or the tile the split before it ended at, whose keys are on their way) ----
+    if walks {
+        k.label("SPLIT")?;
+        k.line(format!("mad.lo.u32 {end}, {z}, {split}, {split};"));
+        k.line(format!("min.u32 {end}, {end}, {kmax};"));
+        zero_state(&mut k);
+    }
 
     k.label("TILES")?;
     k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
@@ -1329,9 +1436,9 @@ fn paged_flash_split(
     k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
     k.line("bra TILES;");
 
-    // ---- the sums over the quad, the output divided, stored for the rows the tile holds ----
+    // ---- the split's sums over the quad, stored with its maximum and output for the rows the tile holds ----
     k.label("FINISH")?;
-    if !e4m3 {
+    if !e4m3 && !walks {
         // the copy of the keys past the last tile, never read
         k.line("cp.async.wait_all;");
     }
@@ -1402,6 +1509,24 @@ fn paged_flash_split(
             k.line(format!("@{both} st.global.v2.f32 [{a}], {{{m},{l}}};"));
         }
         emit_record_columns(&mut k, record, (&o, &o16), [(ok0, o0), (ok1, o1)]);
+    }
+    if let Some(walk) = walk {
+        // the walk's next split, while the block has one and it starts before the longest row's length: its first tile
+        // is the one the last tile ended at (a split is a whole number of key tiles, `paged_flash_split_walk`), its keys
+        // already on their way. The walk's end is formed again here from `%ctaid.z` and the launch's words rather than
+        // kept in a register of its own; `walk`, `first_split` and `splits` are parameter registers loaded at the start
+        // and live across the tiles. The end is `splits`, not the span's: the launch walks one over a span short of it.
+        k.line(format!("add.u32 {z}, {z}, 1;"));
+        k.line(format!("mov.u32 {tmp}, %ctaid.z;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, {walk}, {first_split};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {walk};"));
+        k.line(format!("min.u32 {tmp}, {tmp}, {splits};"));
+        k.line(format!("setp.lt.u32 {more}, {z}, {tmp};"));
+        k.line(format!("mul.lo.u32 {tmp}, {z}, {split};"));
+        k.line(format!("setp.lt.and.u32 {more}, {tmp}, {kmax}, {more};"));
+        k.line(format!("@{more} bra SPLIT;"));
+        // the copy of the keys past the last tile, never read
+        k.line("cp.async.wait_all;");
     }
     k.line("ret;");
     k.finish()
@@ -2255,8 +2380,9 @@ mod tests {
         assert_eq!(paged_flash_split_threads(d), 256);
         assert_eq!(paged_flash_split_threads(256), 128);
         assert_eq!(
-            paged_flash_split_launch_config(130, 130, 8, d, 4)
+            paged_flash_split_launch_config(130, 130, 8, d, every(4, 64), 1)
                 .expect("a launch")
+                .config
                 .block,
             [256, 1, 1]
         );
@@ -2264,15 +2390,48 @@ mod tests {
         assert!(paged_flash_prompt_split_f16(Target::Sm86, 288, AttentionAccumulate::F32).is_err());
     }
 
+    /// The span of every split of rows of `splits` splits of `split` positions.
+    fn every(splits: u32, split: u32) -> PromptSplitSpan {
+        PromptSplitSpan {
+            first: 0,
+            count: splits,
+            splits,
+            split,
+        }
+    }
+
     #[test]
     fn the_launch_covers_every_tile_and_split() {
-        assert_eq!(
-            paged_flash_split_launch_config(256, 256, 6, 128, 16)
-                .expect("a launch")
-                .grid,
-            [6, 4, 16]
-        );
-        assert!(paged_flash_split_launch_config(10, 4, 6, 128, 2).is_none());
+        let launch =
+            paged_flash_split_launch_config(256, 256, 6, 128, every(16, 256), 1).expect("a launch");
+        assert_eq!((launch.config.grid, launch.walk), ([6, 4, 16], 1));
+        // a block of heads of 512 walking three splits: the last block of the run walks the one left; a narrower
+        // kernel's block keeps one split whatever the most says
+        let launch =
+            paged_flash_split_launch_config(256, 256, 8, PAGED_FLASH_WIDE_HEAD, every(16, 64), 3)
+                .expect("a launch");
+        assert_eq!((launch.config.grid, launch.walk), ([8, 4, 6], 3));
+        let launch =
+            paged_flash_split_launch_config(256, 256, 6, 128, every(16, 256), 3).expect("a launch");
+        assert_eq!((launch.config.grid, launch.walk), ([6, 4, 16], 1));
+        assert!(paged_flash_split_launch_config(256, 256, 6, 128, every(16, 256), 0).is_none());
+        assert!(paged_flash_split_launch_config(10, 4, 6, 128, every(2, 256), 1).is_none());
+        // an empty span, and a span past the rows' splits
+        let span = PromptSplitSpan {
+            count: 0,
+            ..every(16, 256)
+        };
+        assert!(paged_flash_split_launch_config(256, 256, 6, 128, span, 1).is_none());
+        let span = PromptSplitSpan {
+            first: 4,
+            ..every(16, 256)
+        };
+        assert!(paged_flash_split_launch_config(256, 256, 6, 128, span, 1).is_none());
+        let span = PromptSplitSpan {
+            first: u32::MAX,
+            ..every(16, 256)
+        };
+        assert!(paged_flash_split_launch_config(256, 256, 6, 128, span, 1).is_none());
         assert_eq!(split_count(131_072, PAGED_FLASH_SPLIT_POSITIONS), 32);
         assert_eq!(split_count(1, PAGED_FLASH_SPLIT_POSITIONS), 1);
         assert_eq!(
@@ -2281,6 +2440,49 @@ mod tests {
                 .grid,
             [6, 256, 1]
         );
+    }
+
+    /// **A block walks splits only over a span that runs to the rows' last split, of whole key tiles, at heads of 512**:
+    /// the kernel ends a walk at `splits`, so a span that stops before it walks one; a walk's next split starts where the
+    /// last one's tile loop ended, so a split that is not a whole number of key tiles (16 at heads of 512) walks one; a
+    /// narrower head walks one; and the architecture's most is sm_86's 3 at heads of 512 alone.
+    #[test]
+    fn a_walk_runs_to_the_last_split_over_whole_key_tiles_only() {
+        let d = PAGED_FLASH_WIDE_HEAD;
+        assert_eq!(key_tile(d), 16);
+        let walk = |first: u32, count: u32, splits: u32, split: u32, most: u32| {
+            let span = PromptSplitSpan {
+                first,
+                count,
+                splits,
+                split,
+            };
+            let launch =
+                paged_flash_split_launch_config(128, 128, 8, d, span, most).expect("a launch");
+            assert_eq!(launch.config.grid[2], count.div_ceil(launch.walk));
+            assert_eq!(launch.walk, paged_flash_split_walk(d, span, most));
+            launch.walk
+        };
+        // every effective split of heads of 512 (64 to 512 positions) is whole tiles, from the first split or a later one
+        for split in [64, 128, 256, 512] {
+            assert_eq!(walk(0, 18, 18, split, 3), 3);
+            assert_eq!(walk(5, 13, 18, split, 3), 3);
+        }
+        // a span short of the last split
+        assert_eq!(walk(0, 10, 18, 64, 3), 1);
+        assert_eq!(walk(4, 10, 18, 64, 3), 1);
+        // splits that end inside a key tile, and none
+        for split in [8, 40, 72, 100, 4_095] {
+            assert_eq!(walk(0, 18, 18, split, 3), 1, "split {split}");
+        }
+        assert_eq!(paged_flash_split_walk(d, every(18, 0), 3), 1);
+        // a most of one, and a narrower head
+        assert_eq!(walk(0, 18, 18, 64, 1), 1);
+        assert_eq!(paged_flash_split_walk(256, every(18, 64), 3), 1);
+        assert_eq!(prompt_walk(Target::Sm86, d), 3);
+        assert_eq!(prompt_walk(Target::Sm86, 256), 1);
+        assert_eq!(prompt_walk(Target::Sm89, d), 1);
+        assert_eq!(prompt_walk(Target::Sm121a, d), 1);
     }
 
     /// **A record's columns follow the accumulation alone**: half accumulators keep half columns (a record of heads of
@@ -3317,9 +3519,22 @@ mod flash_order {
                     ..
                 } => {
                     tiled += rows;
-                    let mut fc =
-                        paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, splits)
-                            .unwrap();
+                    let span = PromptSplitSpan {
+                        first: 0,
+                        count: splits,
+                        splits,
+                        split,
+                    };
+                    let launch = paged_flash_split_launch_config(
+                        m,
+                        per_seat,
+                        q_heads,
+                        head_dim,
+                        span,
+                        prompt_walk(t, head_dim),
+                    )
+                    .unwrap();
+                    let mut fc = launch.config;
                     fc.grid[1] = count;
                     let group =
                         prompt_head_group(t, rows, splits, q_heads, head_dim, a, work_floats);
@@ -3350,6 +3565,7 @@ mod flash_order {
                                     Arg::U32(head_first),
                                     Arg::U32(heads),
                                     Arg::U32(0),
+                                    Arg::U32(launch.walk),
                                 ],
                                 None,
                             )
@@ -3582,12 +3798,15 @@ mod flash_order {
     /// `records` names the records' columns the kernels are built with in place of the accumulation's own
     /// ([`RecordColumns::of`]), and then the fixture also runs the gated and the quantised combine over the decode
     /// attention's records where they are built (no window, no E4M3 pool, heads below 512).
+    /// `splits_a_block` names the most splits a block of the tile kernel walks in place of the architecture's rule
+    /// ([`prompt_walk`]), and then the fixture keeps every tile launch's records ([`Windowed::records`]).
     #[derive(Clone, Copy)]
     struct Layout {
         firsts: &'static [u32],
         per_seat: u32,
         walk: Walk,
         records: Option<RecordColumns>,
+        splits_a_block: Option<u32>,
     }
 
     /// Three seats of 128 prompt rows from positions 0, 300 and 2,000, the engine's walk.
@@ -3596,6 +3815,7 @@ mod flash_order {
         per_seat: 128,
         walk: Walk::Bounded,
         records: None,
+        splits_a_block: None,
     };
 
     /// The outputs of the windowed fixture and what the reference needs of it.
@@ -3603,7 +3823,8 @@ mod flash_order {
         batch: Vec<f32>,
         solo: Vec<f32>,
         tile: Vec<f32>,
-        /// The first split of each tile run as launched, the blocks the tile launches held and each tile launch's grid.
+        /// The first split of each tile run as launched, the blocks the tile launches held and each tile launch's heads,
+        /// tiles and splits (its grid's third axis is the splits over the splits a block walks).
         first_splits: Vec<u32>,
         tile_blocks: u64,
         launches: Vec<[u32; 3]>,
@@ -3615,6 +3836,13 @@ mod flash_order {
         quantised: Vec<u8>,
         /// Rows of the prompt pass that ran through the tile kernel.
         tiled: u32,
+        /// Where [`Layout::splits_a_block`] names the walk, each tile launch's records as it wrote them, in launch order:
+        /// the workspace is set to `0xff` before the launch and read back after it, before its combine and the next
+        /// launch. The bytes of the launch's records (its rows, heads and records a (row, head), a record no block wrote
+        /// keeping `0xff`), and whether every byte of the workspace past them kept `0xff`. Empty otherwise.
+        records: Vec<(Vec<u8>, bool)>,
+        /// Bytes of one record (`m`, `l`, two spare and the output's columns).
+        record_bytes: usize,
         lens: Vec<u32>,
         q: Vec<f32>,
         keys: Vec<u16>,
@@ -4050,7 +4278,7 @@ mod flash_order {
         decode_rows(&outs[0], 0, m, plan.rows);
         decode_rows(&outs[1], 0, m, 1);
         let (mut tiled, mut first_splits, mut tile_blocks) = (0, Vec::new(), 0u64);
-        let mut launches = Vec::new();
+        let (mut launches, mut records) = (Vec::new(), Vec::new());
         let cut_by = match layout.walk {
             Walk::Whole => 0,
             Walk::Bounded | Walk::Late | Walk::Apart => window.unwrap_or(0),
@@ -4085,9 +4313,17 @@ mod flash_order {
                     };
                     first_splits.push(first_split);
                     let held = splits - first_split;
-                    let mut fc =
-                        paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, held)
+                    let span = PromptSplitSpan {
+                        first: first_split,
+                        count: held,
+                        splits,
+                        split,
+                    };
+                    let most = layout.splits_a_block.unwrap_or(prompt_walk(t, head_dim));
+                    let launch =
+                        paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, span, most)
                             .unwrap();
+                    let mut fc = launch.config;
                     // the run's launches of tiles (first tile, tiles, first row, rows): the run, or a tile apiece
                     let (parts, group) = if layout.walk == Walk::Apart {
                         let parts = (first_tile..first_tile + count)
@@ -4109,7 +4345,7 @@ mod flash_order {
                             let heads = group.min(q_heads - head_first);
                             fc.grid[0] = heads;
                             tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
-                            launches.push(fc.grid);
+                            launches.push([fc.grid[0], fc.grid[1], held]);
                             let mut args = vec![
                                 Arg::Ptr(&q_buffer),
                                 Arg::View(&k_layer),
@@ -4129,11 +4365,31 @@ mod flash_order {
                                 Arg::U32(head_first),
                                 Arg::U32(heads),
                                 Arg::U32(first_split),
+                                Arg::U32(launch.walk),
                             ];
                             args.extend(pool_tail.iter().cloned());
+                            if layout.splits_a_block.is_some() {
+                                work.fill(0xff).unwrap();
+                            }
                             tiles
                                 .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
                                 .unwrap();
+                            if layout.splits_a_block.is_some() {
+                                // the launch's records: `[row][head][slot]` from its first row and head, a (row,
+                                // head) holding `splits - first_split` slots under a window and `splits` without
+                                card.synchronize().unwrap();
+                                let mut bytes = vec![0u8; work.len()];
+                                work.read(&mut bytes).unwrap();
+                                let slots = if windowed_pool { held } else { splits };
+                                let written = rows as usize
+                                    * heads as usize
+                                    * slots as usize
+                                    * record_floats(head_dim, columns) as usize
+                                    * 4;
+                                let rest_kept = bytes[written..].iter().all(|&b| b == 0xff);
+                                bytes.truncate(written);
+                                records.push((bytes, rest_kept));
+                            }
                             let v_len = lens_buffer
                                 .view(first_row as usize * 4, rows as usize * 4)
                                 .unwrap();
@@ -4223,6 +4479,8 @@ mod flash_order {
                 _ => Vec::new(),
             },
             tiled,
+            records,
+            record_bytes: record_floats(head_dim, columns) as usize * 4,
             first_splits,
             tile_blocks,
             launches,
@@ -4434,6 +4692,7 @@ mod flash_order {
             per_seat: 256,
             walk: Walk::Bounded,
             records: None,
+            splits_a_block: None,
         };
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [100, 512] {
@@ -4780,6 +5039,7 @@ mod flash_order {
             per_seat: 128,
             walk: Walk::Bounded,
             records: None,
+            splits_a_block: None,
         };
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -4844,6 +5104,105 @@ mod flash_order {
             together.launches,
             apart.launches.len()
         );
+    }
+
+    /// **A block of heads of 512 walking several splits writes the records of one split a block** (ignored: a card):
+    /// Gemma 4's full width (eight query heads over one key head, no window), under the architecture's accumulation and
+    /// under single precision (records of half and of `f32` columns), three seats of two tiles whose rows end inside a key
+    /// tile: from 250 (five and six splits of 64, the last of 58 positions), from 1,013 (17 and 18 splits of 64, the last
+    /// of 53) and from 7,941 (63 and 64 splits of 128, the last of 69 and of 5 positions). The tile kernel's blocks walk 2,
+    /// 3, 4 and 8 splits (a run's last block walking the splits left, a block's walk ending at its longest row), in fewer
+    /// blocks, against one split a block, bit for bit: every output, and every tile launch's records launch by launch
+    /// (every run and every group of heads; the workspace set to `0xff` before each launch and read back after it, before
+    /// its combine and the next launch, so no launch's records are overwritten before they are compared): the bytes of
+    /// the launch's rows, heads and records a (row, head) (a record one walk leaves unwritten keeps `0xff` and differs),
+    /// and every byte of the workspace past them still `0xff` under both walks. One split a block answers the decode
+    /// attention's bits.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_block_walking_splits_of_heads_of_512_writes_the_records_of_one_split_a_block() {
+        const SEATS: Layout = Layout {
+            firsts: &[250, 1_013, 7_941],
+            per_seat: 128,
+            walk: Walk::Bounded,
+            records: None,
+            splits_a_block: Some(1),
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for accumulate in [None, Some(AttentionAccumulate::F32)] {
+            let run = |walk: u32| {
+                windowed(
+                    PAGED_FLASH_WIDE_HEAD,
+                    8,
+                    1,
+                    None,
+                    accumulate,
+                    false,
+                    Poison::Clean,
+                    Layout {
+                        splits_a_block: Some(walk),
+                        ..SEATS
+                    },
+                )
+            };
+            let one = run(1);
+            let what = format!("d512 q8 kv1 {accumulate:?}");
+            assert_eq!(one.tiled, 384, "{what}: a row missed the tile kernel");
+            same_bits(
+                &one.tile,
+                &one.batch,
+                &format!("{what}: one split a block against the decode row"),
+            );
+            assert!(
+                one.tile.iter().all(|v| v.is_finite()),
+                "{what}: an output is not finite"
+            );
+            for walk in [2, 3, 4, 8] {
+                let walked = run(walk);
+                identical(
+                    &bits(&walked.tile),
+                    &bits(&one.tile),
+                    &format!("{what}: {walk} splits a block against one, the outputs"),
+                );
+                assert_eq!(
+                    walked.records.len(),
+                    one.records.len(),
+                    "{what}: {walk} splits a block against one, the tile launches"
+                );
+                let (mut compared, mut written) = (0usize, 0usize);
+                assert_eq!(walked.record_bytes, one.record_bytes);
+                let walked_record_bytes = walked.record_bytes;
+                for (launch, ((walked, walked_rest), (one, one_rest))) in
+                    walked.records.iter().zip(&one.records).enumerate()
+                {
+                    let at = format!("{what}: {walk} splits a block against one, launch {launch}");
+                    identical(walked, one, &format!("{at}, the records"));
+                    assert!(
+                        *walked_rest && *one_rest,
+                        "{at}: a byte of the workspace past the launch's records was written"
+                    );
+                    compared += one.len();
+                    written += one
+                        .chunks(walked_record_bytes)
+                        .filter(|r| r[..4] != [0xff; 4])
+                        .count();
+                }
+                assert!(written > 0, "{what}: no launch wrote a record");
+                assert!(
+                    walked.tile_blocks < one.tile_blocks,
+                    "{what}: {walk} splits a block launched {} blocks, one split a block {}",
+                    walked.tile_blocks,
+                    one.tile_blocks
+                );
+                eprintln!(
+                    "WALK {what}: {walk} splits a block, {} blocks against {}, {} tile launches, {compared} record \
+                     bytes equal ({written} records written), every byte past them unwritten",
+                    walked.tile_blocks,
+                    one.tile_blocks,
+                    one.records.len()
+                );
+            }
+        }
     }
 
     /// Element for element the same bits, NaN payloads included; the first that differs is named.

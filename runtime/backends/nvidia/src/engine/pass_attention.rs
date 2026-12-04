@@ -511,11 +511,23 @@ impl PassAttention<'_> {
                     let tile_row = |tile: u32| {
                         tile / tps * tokens_per + tile % tps * paged_flash::PAGED_FLASH_ROWS
                     };
-                    let mut fc = paged_flash_split::paged_flash_split_launch_config(
-                        m, tokens_per, q_heads, head_dim, splits,
-                    )
-                    .ok_or("paged flash split launch")?;
-                    fc.grid[1] = count;
+                    // the launch of the run's splits from `first` to `first + count`: grid, block and walk
+                    let launch_of = |first: u32, count: u32, most: u32| {
+                        paged_flash_split::paged_flash_split_launch_config(
+                            m,
+                            tokens_per,
+                            q_heads,
+                            head_dim,
+                            paged_flash_split::PromptSplitSpan {
+                                first,
+                                count,
+                                splits,
+                                split,
+                            },
+                            most,
+                        )
+                        .ok_or("paged flash split launch")
+                    };
                     // a part of a seat past the ring: every head's records of the part's splits into the
                     // rows' own records (the first part the resident span's too), the last part the one
                     // combine of them all
@@ -553,9 +565,6 @@ impl PassAttention<'_> {
                             .filter(|tile| (from..to).contains(&tile_row(*tile)))
                             .count() as u32;
                         let zr = (ring.ring_from[from as usize] / split).min(splits);
-                        let mut grid = fc.grid;
-                        grid[0] = q_heads;
-                        grid[1] = tiles_count;
                         let launch = |keys: &DeviceBuffer,
                                       values: &DeviceBuffer,
                                       (table, table_blocks): (&DeviceBuffer, u32),
@@ -565,12 +574,15 @@ impl PassAttention<'_> {
                             if splits_to <= splits_from {
                                 return Ok(());
                             }
-                            let mut grid = grid;
-                            grid[2] = splits_to - splits_from;
+                            // a block a split: no streamed road serves heads of 512, so no card test holds a walk here
+                            let fc = launch_of(splits_from, splits_to - splits_from, 1)?;
+                            let mut grid = fc.config.grid;
+                            grid[0] = q_heads;
+                            grid[1] = tiles_count;
                             tiles.launch(
                                 grid,
-                                fc.block,
-                                fc.dynamic_shared_bytes,
+                                fc.config.block,
+                                fc.config.dynamic_shared_bytes,
                                 &[
                                     Arg::Ptr(&qrow),
                                     Arg::Ptr(keys),
@@ -590,6 +602,7 @@ impl PassAttention<'_> {
                                     Arg::U32(0),
                                     Arg::U32(q_heads),
                                     Arg::U32(splits_from),
+                                    Arg::U32(fc.walk),
                                 ],
                                 Some(stream),
                             )?;
@@ -721,16 +734,23 @@ impl PassAttention<'_> {
                     };
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
-                        fc.grid[0] = heads;
                         let span = |(keys, values): (Arg<'_>, Arg<'_>),
                                     (table, table_blocks): (&DeviceBuffer, u32),
                                     (tile_first, tiles_count): (u32, u32),
                                     first_split: u32,
                                     splits_count: u32|
                          -> R<()> {
-                            let mut grid = fc.grid;
+                            // the rule's walk where the launch admits it: a span that ends at the rows' last
+                            // split, of whole key tiles (a span of a streamed step that ends before it walks
+                            // one, so no block reaches past its span's pools)
+                            let fc = launch_of(
+                                first_split,
+                                splits_count,
+                                paged_flash_split::prompt_walk(target, head_dim),
+                            )?;
+                            let mut grid = fc.config.grid;
+                            grid[0] = heads;
                             grid[1] = tiles_count;
-                            grid[2] = splits_count;
                             let mut args = vec![
                                 Arg::Ptr(&qrow),
                                 keys,
@@ -750,12 +770,13 @@ impl PassAttention<'_> {
                                 Arg::U32(head_first),
                                 Arg::U32(heads),
                                 Arg::U32(first_split),
+                                Arg::U32(fc.walk),
                             ];
                             args.extend(self.attention_tail());
                             tiles.launch(
                                 grid,
-                                fc.block,
-                                fc.dynamic_shared_bytes,
+                                fc.config.block,
+                                fc.config.dynamic_shared_bytes,
                                 &args,
                                 Some(stream),
                             )?;

@@ -1,8 +1,11 @@
 // =============================================================================
 // File: attention_ptx_hash.rs
 // Description: Prints a hash of the PTX text of every split attention kernel (decode, prompt tile, f16 and E4M3 pools, head widths 64 to 256) for one target and one accumulation width, and the split
-//              rule's figures for it, so two trees (or two targets) can be compared byte for byte.
+//              rule's figures for it, so two trees (or two targets) can be compared byte for byte. A third argument names a
+//              directory the prompt tile kernels' PTX is written to (every width, heads of 512 and the windowed kernels
+//              too, outside the hash), for `ptxas -v` to count their registers.
 // Example: attention_ptx_hash sm121a | attention_ptx_hash sm89 | attention_ptx_hash sm86 f32 | attention_ptx_hash sm86 f16
+//          attention_ptx_hash sm86 f16 <dir>
 // =============================================================================
 use tenta_backend_nvidia::{
     emitter::kernels::{
@@ -11,7 +14,10 @@ use tenta_backend_nvidia::{
             paged_flash_decode_effective_split, paged_flash_decode_max_splits,
             paged_flash_decode_split_e4m3, paged_flash_decode_split_f16,
         },
-        paged_flash_split::{paged_flash_prompt_split_e4m3, paged_flash_prompt_split_f16},
+        paged_flash_split::{
+            paged_flash_prompt_split_e4m3, paged_flash_prompt_split_f16,
+            paged_flash_prompt_split_windowed_f16,
+        },
     },
     kernel::Target,
 };
@@ -54,4 +60,19 @@ fn main() {
         feed(&v.to_le_bytes());
     }
     println!("ptx_and_rule_hash {hash:016x}");
+    if let Some(dir) = args.get(3) {
+        let mut kernels = Vec::new();
+        for d in [64_u32, 80, 96, 112, 128, 144, 160, 192, 224, 256, 512] {
+            kernels.push(paged_flash_prompt_split_f16(target, d, accumulate));
+            if d != 512 {
+                kernels.push(paged_flash_prompt_split_e4m3(target, d, accumulate));
+                kernels.push(paged_flash_prompt_split_windowed_f16(target, d, accumulate));
+            }
+        }
+        for kernel in kernels {
+            let kernel = kernel.expect("builds");
+            let path = std::path::Path::new(dir).join(format!("{}.ptx", kernel.descriptor.name));
+            std::fs::write(&path, kernel.image.text()).expect("writes");
+        }
+    }
 }

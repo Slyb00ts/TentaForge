@@ -8834,14 +8834,26 @@ impl Engine {
                                     paged_flash_split::PAGED_FLASH_SPLIT_POSITIONS,
                                 )
                                 .clamp(1, split.splits);
+                                // a block a split: this kernel is built below heads of 512
+                                // (`set_half_prompt_attention`), where no block walks
                                 let fc = paged_flash_split::paged_flash_split_launch_config(
-                                    m, tokens_per, q_heads, head_dim, splits,
+                                    m,
+                                    tokens_per,
+                                    q_heads,
+                                    head_dim,
+                                    paged_flash_split::PromptSplitSpan {
+                                        first: 0,
+                                        count: splits,
+                                        splits,
+                                        split: paged_flash_split::PAGED_FLASH_SPLIT_POSITIONS,
+                                    },
+                                    1,
                                 )
                                 .ok_or("paged flash split launch")?;
                                 flash.launch(
-                                    fc.grid,
-                                    fc.block,
-                                    fc.dynamic_shared_bytes,
+                                    fc.config.grid,
+                                    fc.config.block,
+                                    fc.config.dynamic_shared_bytes,
                                     &[
                                         Arg::Ptr(&qrow),
                                         Arg::Ptr(k_pool),
@@ -8861,6 +8873,7 @@ impl Engine {
                                         Arg::U32(0),
                                         Arg::U32(q_heads),
                                         Arg::U32(0),
+                                        Arg::U32(fc.walk),
                                     ],
                                     Some(stream),
                                 )?;

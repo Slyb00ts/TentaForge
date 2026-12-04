@@ -84,6 +84,10 @@ pub(crate) struct FlashSplitRule {
     /// one head-tile reads them again a launch; the bound moves no bit (every record lands in its own slot and every
     /// row folds its records in the one order).
     pub prompt_records_in_flight: u64,
+    /// Consecutive splits a block of the prompt tile kernel walks at heads of 512 (one block of them holds an SM). A block
+    /// loads its query tile once and writes each split's record as a block of that split alone would, so the walk moves
+    /// no bit; it amortises the block's fixed cost against fewer blocks a launch.
+    pub wide_prompt_walk: u32,
 }
 
 /// The rule of `target`. sm_121a (the GB10, 273 GB/s of memory): at most 8 splits of 256 positions a row whatever the key
@@ -100,7 +104,12 @@ pub(crate) struct FlashSplitRule {
 /// its launches take what the workspace holds: a launch of one head-tile of Gemma 4's full layers at 32,768 positions
 /// read the 64 MB of its key head's keys and values from memory, every launch again (96 us a launch, about 660 GB/s),
 /// where a launch of sixteen head-tiles reads them once for all sixteen (69 us a head-tile;
-/// evidence/TF-P02-104/nvidia-gemma4-full-attention-20261204.md).
+/// evidence/TF-P02-104/nvidia-gemma4-full-attention-20261204.md). sm_86's blocks of heads of 512 walk three splits a
+/// block: Gemma 4's full layers' split kernel takes 18 % less card time over a 2K prompt, 15 % over 8K and 4.5 % over 32K
+/// than a block a split, against 16, 14 and 2.6 % at four splits and 16, 12 and 4.1 % at two (a walk of more splits
+/// amortises a block's fixed cost further, but leaves fewer blocks to fill the SMs' waves; a launch of one head over 64
+/// splits of 512 positions is 6.4 % slower at three, 7.7 % served; evidence/TF-P02-104/nvidia-gemma4-split-walk-20261204.md); the GB10
+/// and sm_89 keep a block a split (not measured).
 #[must_use]
 pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
     match target {
@@ -113,6 +122,7 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             decode_blocks_per_sm: 3,
             tile_blocks_per_sm: [3, 2],
             prompt_records_in_flight: 12 << 20,
+            wide_prompt_walk: 1,
         },
         Target::Sm89 => FlashSplitRule {
             base: PAGED_FLASH_DECODE_SPLIT,
@@ -127,6 +137,7 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             decode_blocks_per_sm: 0,
             tile_blocks_per_sm: [0, 0],
             prompt_records_in_flight: 12 << 20,
+            wide_prompt_walk: 1,
         },
         Target::Sm86 => FlashSplitRule {
             base: PAGED_FLASH_DECODE_SPLIT,
@@ -141,6 +152,7 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             decode_blocks_per_sm: 0,
             tile_blocks_per_sm: [0, 0],
             prompt_records_in_flight: 0,
+            wide_prompt_walk: 3,
         },
     }
 }
@@ -1359,6 +1371,15 @@ mod tests {
             12 << 20
         );
         assert_eq!(sm86.prompt_records_in_flight, 0);
+        // sm_86's blocks of heads of 512 walk three splits; the GB10 and sm_89 keep one a block
+        assert_eq!(sm86.wide_prompt_walk, 3);
+        assert_eq!(
+            (
+                gb10.wide_prompt_walk,
+                flash_split_rule(Target::Sm89).wide_prompt_walk
+            ),
+            (1, 1)
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 paged_flash_launch_config, paged_flash_prompt_f16, paged_flash_supports,
             },
             paged_flash_split::{
-                PAGED_FLASH_SPLIT_POSITIONS, paged_flash_combine_f32,
+                PAGED_FLASH_SPLIT_POSITIONS, PromptSplitSpan, paged_flash_combine_f32,
                 paged_flash_combine_launch_config, paged_flash_prompt_split_f16,
                 paged_flash_split_launch_config, split_count, split_workspace_floats,
             },
@@ -337,6 +337,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) * 4,
         )?;
         let so = card.alloc(m * q_heads * d * 4)?;
+        let sc = paged_flash_split_launch_config(
+            m as u32,
+            rows as u32,
+            q_heads as u32,
+            d as u32,
+            PromptSplitSpan {
+                first: 0,
+                count: splits,
+                splits,
+                split,
+            },
+            1,
+        )
+        .ok_or("split launch")?;
         let sa = vec![
             Arg::Ptr(&qd),
             Arg::Ptr(&kd),
@@ -356,6 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::U32(0),
             Arg::U32(q_heads as u32),
             Arg::U32(0),
+            Arg::U32(sc.walk),
         ];
         let ca = vec![
             Arg::Ptr(&ws),
@@ -368,18 +383,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::U32(0),
             Arg::U32(q_heads as u32),
         ];
-        let sc = paged_flash_split_launch_config(
-            m as u32,
-            rows as u32,
-            q_heads as u32,
-            d as u32,
-            splits,
-        )
-        .ok_or("split launch")?;
         let cc = paged_flash_combine_launch_config(m as u32, q_heads as u32, d as u32)
             .ok_or("combine launch")?;
         let run = || -> Result<(), Box<dyn std::error::Error>> {
-            sk.launch(sc.grid, sc.block, sc.dynamic_shared_bytes, &sa, None)?;
+            sk.launch(
+                sc.config.grid,
+                sc.config.block,
+                sc.config.dynamic_shared_bytes,
+                &sa,
+                None,
+            )?;
             ck.launch(cc.grid, cc.block, cc.dynamic_shared_bytes, &ca, None)?;
             Ok(())
         };
