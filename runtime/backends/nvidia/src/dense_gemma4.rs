@@ -20,7 +20,10 @@
 //! **The prefill skip (decision 7).** From the first layer past the last owning one a pass carries only the rows whose
 //! output is read ([`RowsRead`]): each seat's last row of a prompt pass, every row of a decode step or a verify
 //! segment, none of a chunk before a prompt's last. The rows kept are gathered once; every operation of a row is its
-//! own, so a row read answers the bits a pass carrying every row answers.
+//! own, so a row read answers the bits a pass carrying every row answers. The per-layer inputs of the layers past the
+//! skip are projected and normed only for the rows that reach them: none of a chunk before a prompt's last, each seat's
+//! last row of the last (a second launch of the projection and of the inputs over those rows alone, pitched a seat
+//! apart).
 //!
 //! **Launches a pass**: the word gather, the entry norm, the per-layer projection (the matrix-vector product in
 //! launches of at most eight tokens below 17 tokens, one launch of the tiled product from 17, the same bits), the
@@ -28,8 +31,9 @@
 //! key and value products), the head preparation, the key/value write (an owning layer), the attention (the split
 //! kernels and their combine), the quantiser and the output product, the sandwich, the gate and up products, the
 //! `GeGLU`, the down product, the plain sandwich, the per-layer gate product, its `GeGLU`, the projection product and
-//! the scaled sandwich. **The cut** (a prompt pass reading each seat's last row): five row gathers, two angle gathers
-//! and the cut rows' norm. **The head**: the output norm and the `Q6_K` product in launches of at most eight rows.
+//! the scaled sandwich. **The cut** (a prompt pass reading each seat's last row): five row gathers, two angle gathers,
+//! the cut rows' norm, and the second per-layer projection and inputs over the layers past the skip (more than one row
+//! a seat). **The head**: the output norm and the `Q6_K` product in launches of at most eight rows.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -283,6 +287,104 @@ impl Gemma4Part {
         )
     }
 
+    /// **The per-layer projection of `shape`**: the weight rows from byte `w_at` of the projection, the tokens'
+    /// activations from byte `x_at` of the pass's rows and their outputs from byte `out_at` of the projected rows. The
+    /// tiled product from [`gemma4_projection::TILED_FROM_TOKENS`] tokens, launches of at most [`ROWS_A_LAUNCH`] of the
+    /// matrix-vector product below: the module's arithmetic either way, so the same bits.
+    fn project(
+        &self,
+        shape: gemma4_projection::ProjectionShape,
+        [w_at, x_at, out_at]: [usize; 3],
+        stream: &Stream,
+    ) -> R<()> {
+        let (k, b) = (&self.kernels, &self.buffers);
+        let w = view_from(&self.per_layer_projection, w_at)?;
+        let launch_on = |function: &Function,
+                         config: Option<LaunchConfig>,
+                         m: u32,
+                         (x_at, out_at): (usize, usize)| {
+            let (x, out) = (view_from(&b.x, x_at)?, view_from(&b.projected, out_at)?);
+            launch(
+                function,
+                config.ok_or("the per-layer projection's launch")?,
+                &[
+                    Arg::View(&w),
+                    Arg::View(&x),
+                    Arg::View(&out),
+                    Arg::U32(shape.k),
+                    Arg::U32(shape.n),
+                    Arg::U32(m),
+                    Arg::U32(shape.x_pitch),
+                    Arg::U32(shape.out_pitch),
+                ],
+                stream,
+            )
+        };
+        if shape.m >= gemma4_projection::TILED_FROM_TOKENS {
+            return launch_on(
+                &k.projection_tiled,
+                gemma4_projection::tiled_launch_config(shape),
+                shape.m,
+                (x_at, out_at),
+            );
+        }
+        for from in (0..shape.m).step_by(ROWS_A_LAUNCH as usize) {
+            let count = (shape.m - from).min(ROWS_A_LAUNCH);
+            let (lanes, rows, function) = &k.projection[count as usize - 1];
+            launch_on(
+                function,
+                gemma4_projection::gemv_launch_config(
+                    gemma4_projection::ProjectionShape { m: count, ..shape },
+                    count,
+                    *lanes,
+                    *rows,
+                ),
+                count,
+                (
+                    x_at + from as usize * shape.x_pitch as usize * 4,
+                    out_at + from as usize * shape.out_pitch as usize * 4,
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The per-layer inputs of `slices` layers from layer `first` of `rows` rows, `pitch` rows of the pass apart from
+    /// row `row`: the projection's slices normed and summed with the table's.
+    fn per_layer_inputs(
+        &self,
+        rows: u32,
+        [row, pitch]: [u32; 2],
+        [first, slices]: [u32; 2],
+        stream: &Stream,
+    ) -> R<()> {
+        let b = &self.buffers;
+        let layers = self.layers.len() as u32;
+        let at = (row as usize * layers as usize + first as usize) * self.per_layer as usize * 4;
+        let (projected, table, inputs) = (
+            view_from(&b.projected, at)?,
+            view_from(&b.table_rows, at)?,
+            view_from(&b.inputs, at)?,
+        );
+        launch(
+            &self.kernels.per_layer_inputs,
+            gemma4_kernels::per_layer_launch_config(rows, slices, self.per_layer, pitch * layers)
+                .ok_or("the per-layer inputs' launch")?,
+            &[
+                Arg::View(&projected),
+                Arg::View(&table),
+                Arg::Ptr(&self.per_layer_norm),
+                Arg::View(&inputs),
+                f(self.epsilon),
+                f(self.scales.projection),
+                f(self.scales.table),
+                f(self.scales.sum),
+                Arg::U32(pitch * layers),
+            ],
+            stream,
+        )
+    }
+
     /// The `Q4_0` activation blocks of `m` rows of `k` values of `x` into the step's codes.
     fn quantize(&self, x: &DeviceBuffer, k: u32, m: u32, stream: &Stream) -> R<()> {
         let b = &self.buffers;
@@ -361,6 +463,11 @@ const fn elementwise_config(n: u32) -> LaunchConfig {
 /// The bytes `[at, at + len)` of `buffer`.
 fn view(buffer: &DeviceBuffer, at: usize, len: usize) -> R<DeviceView<'_>> {
     buffer.view(at, len).map_err(fail)
+}
+
+/// The bytes of `buffer` from byte `at` to its end.
+fn view_from(buffer: &DeviceBuffer, at: usize) -> R<DeviceView<'_>> {
+    view(buffer, at, buffer.len().saturating_sub(at))
 }
 
 /// The rows `[from, from + count)` of `buffer`, `row_bytes` bytes a row.
@@ -790,46 +897,47 @@ impl DenseEngine {
             ],
             stream,
         )?;
-        if m >= gemma4_projection::TILED_FROM_TOKENS {
-            launch(
-                &k.projection_tiled,
-                gemma4_projection::tiled_launch_config(hidden, width, m)
-                    .ok_or("the per-layer projection's launch")?,
-                &[
-                    Arg::Ptr(&gemma.per_layer_projection),
-                    Arg::Ptr(&b.x),
-                    Arg::Ptr(&b.projected),
-                    Arg::U32(hidden),
-                    Arg::U32(width),
-                    Arg::U32(m),
+        // the layers whose per-layer inputs every row takes, and those only a seat's last row takes: no other row reaches
+        // a layer past the cut (decision 7), so its slices of those layers are neither projected nor normed
+        let layers = gemma.layers.len() as u32;
+        let skip = u32::try_from(gemma.skip_from.min(gemma.layers.len())).map_err(fail)?;
+        let per = u32::try_from(per_seat).map_err(fail)?;
+        let (every_row, last_row) = match self.read {
+            RowsRead::None => (skip, 0),
+            RowsRead::Last if per > 1 => (skip, layers - skip),
+            RowsRead::Last | RowsRead::Every => (layers, 0),
+        };
+        let row_bytes = |values: u32| values as usize * 4;
+        if every_row > 0 {
+            gemma.project(
+                gemma4_projection::ProjectionShape {
+                    k: hidden,
+                    n: every_row * gemma.per_layer,
+                    m,
+                    x_pitch: hidden,
+                    out_pitch: width,
+                },
+                [0, 0, 0],
+                stream,
+            )?;
+        }
+        if last_row > 0 {
+            let first = skip * gemma.per_layer;
+            gemma.project(
+                gemma4_projection::ProjectionShape {
+                    k: hidden,
+                    n: last_row * gemma.per_layer,
+                    m: m / per,
+                    x_pitch: per * hidden,
+                    out_pitch: per * width,
+                },
+                [
+                    first as usize * hidden as usize * 2,
+                    row_bytes((per - 1) * hidden),
+                    row_bytes((per - 1) * width + first),
                 ],
                 stream,
             )?;
-        } else {
-            for from in (0..m).step_by(ROWS_A_LAUNCH as usize) {
-                let count = (m - from).min(ROWS_A_LAUNCH);
-                let (lanes, rows, function) = &k.projection[count as usize - 1];
-                let (x, out) = (
-                    rows_view(&b.x, hidden * 4, from, count)?,
-                    rows_view(&b.projected, width * 4, from, count)?,
-                );
-                launch(
-                    function,
-                    gemma4_projection::gemv_launch_config(
-                        hidden, width, count, count, *lanes, *rows,
-                    )
-                    .ok_or("the per-layer projection's launch")?,
-                    &[
-                        Arg::Ptr(&gemma.per_layer_projection),
-                        Arg::View(&x),
-                        Arg::View(&out),
-                        Arg::U32(hidden),
-                        Arg::U32(width),
-                        Arg::U32(count),
-                    ],
-                    stream,
-                )?;
-            }
         }
         launch(
             &k.table_gather,
@@ -843,25 +951,15 @@ impl DenseEngine {
             ],
             stream,
         )?;
-        launch(
-            &k.per_layer_inputs,
-            gemma4_kernels::per_layer_launch_config(m, gemma.layers.len() as u32, gemma.per_layer)
-                .ok_or("the per-layer inputs' launch")?,
-            &[
-                Arg::Ptr(&b.projected),
-                Arg::Ptr(&b.table_rows),
-                Arg::Ptr(&gemma.per_layer_norm),
-                Arg::Ptr(&b.inputs),
-                f(eps),
-                f(gemma.scales.projection),
-                f(gemma.scales.table),
-                f(gemma.scales.sum),
-            ],
-            stream,
-        )?;
+        if every_row > 0 {
+            gemma.per_layer_inputs(m, [0, 1], [0, every_row], stream)?;
+        }
+        if last_row > 0 {
+            gemma.per_layer_inputs(m / per, [per - 1, per], [skip, last_row], stream)?;
+        }
         let mut rows = Rows {
             m,
-            per_seat: u32::try_from(per_seat).map_err(fail)?,
+            per_seat: per,
             x: &b.x,
             inputs: &b.inputs,
             positions: &io.pos,

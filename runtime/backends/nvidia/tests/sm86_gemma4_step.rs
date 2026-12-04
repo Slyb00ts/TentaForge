@@ -581,6 +581,8 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
         decodes[0].len(),
         Some(&decodes[0]),
     );
+    // seats 1 and 2's last prompt rows alone (their batched rows are stepped again over the same positions below)
+    let mut alone = Vec::new();
     for (seat, tokens) in prompts.iter().enumerate().skip(1) {
         let before = tokens.len() - BATCHED;
         engine
@@ -590,6 +592,10 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
                 RowsRead::None,
             )
             .expect("a seat's prompt before the batch");
+        engine
+            .step_prompt(&rows_of(seat as u32, &tokens[before..], before), BATCHED)
+            .expect("a seat's last rows alone");
+        alone.push(engine.logits(BATCHED - 1).expect("a seat's last row alone"));
     }
     let rows: Vec<StepRow> = (0..SEATS)
         .flat_map(|seat| {
@@ -605,6 +611,17 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
         bits(&solo[0]),
         "seat 0's prompt row in a batch of three"
     );
+    for (seat, row) in alone.iter().enumerate().map(|(at, row)| (at + 1, row)) {
+        assert_eq!(
+            bits(
+                &engine
+                    .logits((seat + 1) * BATCHED - 1)
+                    .expect("a seat's row")
+            ),
+            bits(row),
+            "seat {seat}'s last prompt row in a batch of three"
+        );
+    }
     for step in 0..decodes[0].len() {
         let rows: Vec<StepRow> = (0..SEATS)
             .map(|seat| StepRow {

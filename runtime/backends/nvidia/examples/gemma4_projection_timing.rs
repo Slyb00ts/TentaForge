@@ -16,8 +16,8 @@ const PROMPT_TOKENS: u32 = 256;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::gemma4_projection::{
-        GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, gemma4_f16_gemm_tiled, gemma4_f16_gemv,
-        gemv_build, gemv_launch_config, tiled_launch_config,
+        GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, ProjectionShape, gemma4_f16_gemm_tiled,
+        gemma4_f16_gemv, gemv_build, gemv_launch_config, tiled_launch_config,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -61,7 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ptx = gemma4_f16_gemv(target, tokens, lanes, rows).map_err(e)?;
         let module = card.load_ptx(ptx.image.text())?;
         let function = module.function(&ptx.descriptor.name)?;
-        let config = gemv_launch_config(k, n, tokens, tokens, lanes, rows).ok_or("a launch")?;
+        let config = gemv_launch_config(ProjectionShape::packed(k, n, tokens), tokens, lanes, rows)
+            .ok_or("a launch")?;
         let mut samples = Vec::new();
         for _ in 0..5 {
             for round in 0..2 {
@@ -80,6 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Arg::U32(k),
                             Arg::U32(n),
                             Arg::U32(tokens),
+                            Arg::U32(k),
+                            Arg::U32(n),
                         ],
                         None,
                     )?;
@@ -137,7 +140,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             samples.sort_by(f64::total_cmp);
             Ok::<f64, Box<dyn std::error::Error>>(samples[2])
         };
-        let config = tiled_launch_config(k, n, m).ok_or("a tiled launch")?;
+        let config =
+            tiled_launch_config(ProjectionShape::packed(k, n, m)).ok_or("a tiled launch")?;
         let tiled_micros = timed(&mut |launch| {
             tiled.launch(
                 config.grid,
@@ -150,6 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Arg::U32(k),
                     Arg::U32(n),
                     Arg::U32(m),
+                    Arg::U32(k),
+                    Arg::U32(n),
                 ],
                 None,
             )?;
@@ -160,7 +166,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let count = (m - from).min(PROJECTION_MOST_TOKENS);
                 let (lanes, rows, function, _) = &builds[count as usize - 1];
                 let config =
-                    gemv_launch_config(k, n, count, count, *lanes, *rows).ok_or("a launch")?;
+                    gemv_launch_config(ProjectionShape::packed(k, n, count), count, *lanes, *rows)
+                        .ok_or("a launch")?;
                 let (x, o) = (
                     xb.view(
                         from as usize * k as usize * 4,
@@ -182,6 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Arg::U32(k),
                         Arg::U32(n),
                         Arg::U32(count),
+                        Arg::U32(k),
+                        Arg::U32(n),
                     ],
                     None,
                 )?;

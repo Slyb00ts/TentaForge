@@ -681,11 +681,12 @@ pub fn per_layer_constants(hidden: usize, per_layer: usize) -> [f32; 3] {
     ]
 }
 
-/// Builds `gemma4_per_layer_inputs_f32(projected, table, gain, out, eps, scale, token_scale, half)`: for each slice of
-/// [`PER_LAYER_WIDTH`] values (a row's layers one after another), `out = (rms(projected * scale) * gain + T *
+/// Builds `gemma4_per_layer_inputs_f32(projected, table, gain, out, eps, scale, token_scale, half, pitch)`: for each
+/// slice of [`PER_LAYER_WIDTH`] values (a row's layers one after another), `out = (rms(projected * scale) * gain + T *
 /// token_scale) * half`, `projected` the per-layer projection's output and `T` the row's table row as
 /// `kquant_q6k_gather_f32` gathers it, both laid out as `out`. Block `(256, 1, 1)` a slice, grid
-/// [`per_layer_launch_config`].
+/// [`per_layer_launch_config`]: block `(s, r)` answers slice `r * pitch + s`, so a launch answers the same slices of
+/// rows `pitch` slices apart.
 ///
 /// # Errors
 /// Only a builder error.
@@ -699,6 +700,7 @@ pub fn gemma4_per_layer_inputs_f32(target: Target) -> Result<PtxKernel, EmitErro
     for name in ["eps", "scale", "token_scale", "half"] {
         k.param(name, ArgKind::F32)?;
     }
+    k.param("pitch", ArgKind::U32)?;
     let (projected, table, gain, out) = (
         k.ld_param("projected")?,
         k.ld_param("table")?,
@@ -711,6 +713,7 @@ pub fn gemma4_per_layer_inputs_f32(target: Target) -> Result<PtxKernel, EmitErro
         k.ld_param("token_scale")?,
         k.ld_param("half")?,
     );
+    let pitch = k.ld_param("pitch")?;
     let (tid, lane, wid) = emit_thread(&mut k);
     let r = regs(&mut k, RegClass::B32, 2);
     let (slice, index) = (r[0], r[1]);
@@ -718,8 +721,10 @@ pub fn gemma4_per_layer_inputs_f32(target: Target) -> Result<PtxKernel, EmitErro
     let f = regs(&mut k, RegClass::F32, 4);
     let (value, partial, g, entry) = (f[0], f[1], f[2], f[3]);
     let count = k.reg(RegClass::B32);
-    // slice `b`'s values at `256 b`
-    k.line(format!("mov.u32 {slice}, %ctaid.x;"));
+    // slice `b = r * pitch + s`'s values at `256 b`
+    k.line(format!("mov.u32 {slice}, %ctaid.y;"));
+    k.line(format!("mov.u32 {index}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {slice}, {slice}, {pitch}, {index};"));
     k.line(format!(
         "mad.lo.u32 {index}, {slice}, {PER_LAYER_WIDTH}, {tid};"
     ));
@@ -913,16 +918,24 @@ pub fn kv_write_launch_config(m: u32, width: u32) -> Option<LaunchConfig> {
         })
 }
 
-/// The launch of [`gemma4_per_layer_inputs_f32`] for `m` rows of `layers` slices of `per_layer` values; `None` unless
-/// a slice is [`PER_LAYER_WIDTH`] values, one a thread.
+/// The launch of [`gemma4_per_layer_inputs_f32`] for `slices` slices of `per_layer` values of each of `rows` rows,
+/// `pitch` slices apart; `None` unless a slice is [`PER_LAYER_WIDTH`] values, one a thread, and the rows' slices do not
+/// overlap.
 #[must_use]
-pub fn per_layer_launch_config(m: u32, layers: u32, per_layer: u32) -> Option<LaunchConfig> {
-    let slices = u64::from(m) * u64::from(layers);
+pub fn per_layer_launch_config(
+    rows: u32,
+    slices: u32,
+    per_layer: u32,
+    pitch: u32,
+) -> Option<LaunchConfig> {
+    let last = u64::from(rows.max(1) - 1) * u64::from(pitch) + u64::from(slices);
     (per_layer == PER_LAYER_WIDTH
+        && (1..=65_535).contains(&rows)
         && slices > 0
-        && slices * u64::from(PER_LAYER_WIDTH) <= u64::from(u32::MAX) / 4)
+        && slices <= pitch
+        && last * u64::from(PER_LAYER_WIDTH) <= u64::from(u32::MAX) / 4)
         .then_some(LaunchConfig {
-            grid: [slices as u32, 1, 1],
+            grid: [slices, rows, 1],
             block: [ROW_THREADS, 1, 1],
             dynamic_shared_bytes: 0,
         })
@@ -1009,9 +1022,19 @@ mod tests {
             [24, 1, 1]
         );
         assert_eq!(
-            per_layer_launch_config(2, 35, 256).expect("slices").grid,
-            [70, 1, 1]
+            per_layer_launch_config(2, 35, 256, 35)
+                .expect("slices")
+                .grid,
+            [35, 2, 1]
         );
-        assert!(per_layer_launch_config(2, 35, 128).is_none());
+        assert_eq!(
+            per_layer_launch_config(3, 20, 256, 1024 * 35)
+                .expect("a seat's last row")
+                .grid,
+            [20, 3, 1]
+        );
+        assert!(per_layer_launch_config(2, 35, 128, 35).is_none());
+        assert!(per_layer_launch_config(2, 36, 256, 35).is_none());
+        assert!(per_layer_launch_config(0, 35, 256, 35).is_none());
     }
 }

@@ -450,7 +450,9 @@ fn the_head_preparation_answers_its_reference_bit_for_bit() {
 }
 
 /// **The per-layer inputs answer their reference** (ignored: a card): E2B's 35 slices a row, the projection scaled
-/// and normed, the gathered table row scaled, summed and halved by the CPU's constants.
+/// and normed, the gathered table row scaled, summed and halved by the CPU's constants; and a launch of the last 20
+/// slices of every other row (each seat's last row of two-row seats, the slices past the cut) answers the same bits
+/// there and writes no other slice.
 #[test]
 #[ignore = "a card"]
 fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
@@ -470,7 +472,7 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
             bench.floats(&gain),
         );
         let out = bench.zeros(projected.len() * 4);
-        let config = per_layer_launch_config(m as u32, layers as u32, width as u32)
+        let config = per_layer_launch_config(m as u32, layers as u32, width as u32, layers as u32)
             .expect("per-layer launch");
         bench.run(
             &function,
@@ -484,6 +486,7 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
                 bits(constants[0]),
                 bits(constants[1]),
                 bits(constants[2]),
+                Arg::U32(layers as u32),
             ],
         );
         let want: Vec<f32> = projected
@@ -498,6 +501,56 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
             &read_floats(&out, projected.len()),
             &want,
         );
+        // each seat's last row of two-row seats, the slices past a cut after 15 layers
+        let (per, first) = (2_usize, 15_usize);
+        if m >= per {
+            let at = ((per - 1) * layers + first) * width * 4;
+            let sentinel = f32::from_bits(0x7fbf_0001);
+            let some = bench.floats(&vec![sentinel; projected.len()]);
+            let (pv, tv, sv) = (
+                pb.view(at, pb.len() - at).expect("view"),
+                tb.view(at, tb.len() - at).expect("view"),
+                some.view(at, some.len() - at).expect("view"),
+            );
+            let config = per_layer_launch_config(
+                (m / per) as u32,
+                (layers - first) as u32,
+                width as u32,
+                (per * layers) as u32,
+            )
+            .expect("a launch of each seat's last row");
+            bench.run(
+                &function,
+                config,
+                &[
+                    Arg::View(&pv),
+                    Arg::View(&tv),
+                    Arg::Ptr(&gb),
+                    Arg::View(&sv),
+                    bits(EPS),
+                    bits(constants[0]),
+                    bits(constants[1]),
+                    bits(constants[2]),
+                    Arg::U32((per * layers) as u32),
+                ],
+            );
+            let got = read_floats(&some, projected.len());
+            for (slice, (got, want)) in got
+                .chunks_exact(width)
+                .zip(want.chunks_exact(width))
+                .enumerate()
+            {
+                let (row, layer) = (slice / layers, slice % layers);
+                if row % per == per - 1 && layer >= first {
+                    assert_floats(&format!("per-layer {m}, slice {slice}"), got, want);
+                } else {
+                    assert!(
+                        got.iter().all(|v| v.to_bits() == sentinel.to_bits()),
+                        "per-layer {m}: slice {slice} of row {row} was written"
+                    );
+                }
+            }
+        }
         println!("{m} rows of {layers} slices: the reference's per-layer inputs");
     }
 }

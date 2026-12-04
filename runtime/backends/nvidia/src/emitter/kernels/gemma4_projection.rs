@@ -18,7 +18,9 @@
 //! Every operation is `.rn` and none is fused, so an output is a function of its weight row and its token alone,
 //! whatever the kernel, the tile or the batch: [`gemma4_f16_gemv`] and [`gemma4_f16_gemm_tiled`] answer the same bits.
 //!
-//! **Layouts.** Weights the file's, row-major `f16`, `K` a row; activations and outputs row-major `f32`.
+//! **Layouts.** Weights the file's, row-major `f16`, `K` a row; activations and outputs `f32`, a token's row `x_pitch`
+//! and `out_pitch` elements after the one before it ([`ProjectionShape`]), so a launch can answer some of a matrix's
+//! rows for some of a pass's tokens in place.
 
 use super::gemma4_kernels::regs;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -66,8 +68,55 @@ pub fn gemv_build(target: Target, tokens: u32) -> Option<(u32, u32)> {
         .copied()
 }
 
-/// Builds `gemma4_f16_gemv_t{tokens}_l{lanes}_r{rows}(w, x, out, k, n, m)`: the product of `n` rows of `f16` weights by
-/// `m <= tokens` tokens of `k` columns (a multiple of 64), `out[token][row]`, the module's arithmetic.
+/// The extents of one launch of the projection, in elements: `n` weight rows of `k` columns by `m` tokens, a token's
+/// activations `x_pitch` after the one before it and its outputs `out_pitch` after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectionShape {
+    /// Columns: a weight row's and a token's activations.
+    pub k: u32,
+    /// Weight rows: a token's outputs.
+    pub n: u32,
+    /// Tokens.
+    pub m: u32,
+    /// Elements from a token's first activation to the next token's (`k` or more).
+    pub x_pitch: u32,
+    /// Elements from a token's first output to the next token's (`n` or more).
+    pub out_pitch: u32,
+}
+
+impl ProjectionShape {
+    /// `m` tokens of `k` columns into `m` rows of `n` outputs, each laid out whole after the one before.
+    #[must_use]
+    pub fn packed(k: u32, n: u32, m: u32) -> Self {
+        Self {
+            k,
+            n,
+            m,
+            x_pitch: k,
+            out_pitch: n,
+        }
+    }
+
+    /// Whether every index a launch forms fits its 32 bits: `k` a whole number of `step` columns, the pitches at least
+    /// a row, the weights' last element, a token's last activation and (a quarter of the range, as bytes) its last
+    /// output.
+    fn holds(self, step: u32) -> bool {
+        let last = |pitch: u32, row: u32| u64::from(self.m - 1) * u64::from(pitch) + u64::from(row);
+        self.k > 0
+            && self.k.is_multiple_of(step)
+            && self.n > 0
+            && self.m > 0
+            && self.x_pitch >= self.k
+            && self.out_pitch >= self.n
+            && u64::from(self.n) * u64::from(self.k) <= u64::from(u32::MAX)
+            && last(self.x_pitch, self.k) <= u64::from(u32::MAX)
+            && last(self.out_pitch, self.n) <= u64::from(u32::MAX) / 4
+    }
+}
+
+/// Builds `gemma4_f16_gemv_t{tokens}_l{lanes}_r{rows}(w, x, out, k, n, m, x_pitch, out_pitch)`: the product of `n` rows
+/// of `f16` weights by `m <= tokens` tokens of `k` columns (a multiple of 64), `out[token * out_pitch + row]`, token `t`'s
+/// activations at `x[t * x_pitch]`, the module's arithmetic.
 ///
 /// `16 / lanes` threads answer a row: thread `j` of them holds lanes `lanes * j ..`, the `lanes` consecutive columns it
 /// loads as one word a step. A thread answers `rows` rows, `128 * lanes / 16` apart, and uses each token's activation
@@ -108,11 +157,12 @@ pub fn gemma4_f16_gemv(
     for name in ["w", "x", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["k", "n", "m"] {
+    for name in ["k", "n", "m", "x_pitch", "out_pitch"] {
         k.param(name, ArgKind::U32)?;
     }
     let (weights, x, out) = (k.ld_param("w")?, k.ld_param("x")?, k.ld_param("out")?);
     let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let (x_pitch, out_pitch) = (k.ld_param("x_pitch")?, k.ld_param("out_pitch")?);
     let r = regs(&mut k, RegClass::B32, 7);
     let (tid, side, slot, turns, c, tmp, last) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
     let p = regs(&mut k, RegClass::Pred, 4);
@@ -155,7 +205,7 @@ pub fn gemma4_f16_gemv(
     for t in 0..tokens {
         let xt = k.reg(RegClass::B64);
         k.line(format!("min.u32 {tmp}, {last}, {t};"));
-        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {kk};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {x_pitch};"));
         k.line(format!("mad.lo.u32 {tmp}, {side}, {lanes}, {tmp};"));
         k.line(format!("mad.wide.u32 {xt}, {tmp}, 4, {x};"));
         token_rows.push(xt);
@@ -306,7 +356,10 @@ pub fn gemma4_f16_gemv(
                 }
             }
             k.line(format!("setp.lt.and.u32 {done}, {t}, {m}, {ok};"));
-            k.line(format!("mad.lo.u32 {tmp}, {t}, {n}, {};", row_index[j]));
+            k.line(format!(
+                "mad.lo.u32 {tmp}, {t}, {out_pitch}, {};",
+                row_index[j]
+            ));
             k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {out};"));
             k.line(format!("@{done} st.global.f32 [{at}], {};", sums[0]));
         }
@@ -349,7 +402,7 @@ const TILED_STAGE_BYTES: u32 = W_STAGE_BYTES + TILED_COLUMNS * X_PITCH * 4;
 
 const _: () = assert!(2 * TILED_STAGE_BYTES <= 48 * 1024);
 
-/// Builds `gemma4_f16_gemm_tiled(w, x, out, k, n, m)`: the product of [`gemma4_f16_gemv`] for passes of
+/// Builds `gemma4_f16_gemm_tiled(w, x, out, k, n, m, x_pitch, out_pitch)`: the product of [`gemma4_f16_gemv`] for passes of
 /// [`TILED_FROM_TOKENS`] tokens or more, every output the module's arithmetic in the same order, so the same bits.
 ///
 /// A block answers [`TILED_ROWS`] weight rows by [`TILED_TOKENS`] tokens, so a pass reads the weights once a 32-token
@@ -372,11 +425,12 @@ pub fn gemma4_f16_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
     for name in ["w", "x", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["k", "n", "m"] {
+    for name in ["k", "n", "m", "x_pitch", "out_pitch"] {
         k.param(name, ArgKind::U32)?;
     }
     let (weights, x, out) = (k.ld_param("w")?, k.ld_param("x")?, k.ld_param("out")?);
     let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let (x_pitch, out_pitch) = (k.ld_param("x_pitch")?, k.ld_param("out_pitch")?);
     let r = regs(&mut k, RegClass::B32, 12);
     let (tid, q, group, warp, row_base, tok_base, turns, c, tmp, last, read_w, read_x) = (
         r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
@@ -438,7 +492,7 @@ pub fn gemma4_f16_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.lo.u32 {store_x}, {tmp}, 4, {store_x};"));
     k.line(format!("add.u32 {tmp}, {tmp}, {tok_base};"));
     k.line(format!("min.u32 {tmp}, {tmp}, {last};"));
-    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {kk};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {x_pitch};"));
     k.line(format!("shr.u32 {c}, {tid}, 5;"));
     k.line(format!(
         "mad.lo.u32 {store_x}, {c}, {}, {store_x};",
@@ -574,7 +628,7 @@ pub fn gemma4_f16_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("mad.lo.u32 {token}, {group}, 8, {tok_base};"));
             k.line(format!("add.u32 {token}, {token}, {t};"));
             k.line(format!("setp.lt.and.u32 {done}, {token}, {m}, {ok};"));
-            k.line(format!("mad.lo.u32 {index}, {token}, {n}, {row};"));
+            k.line(format!("mad.lo.u32 {index}, {token}, {out_pitch}, {row};"));
             k.line(format!("mad.wide.u32 {at}, {index}, 4, {out};"));
             k.line(format!("@{done} st.global.f32 [{at}], {sum};"));
         }
@@ -583,51 +637,37 @@ pub fn gemma4_f16_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// The launch of [`gemma4_f16_gemm_tiled`] for `n` rows of `k` columns (a multiple of 64) and `m` tokens.
+/// The launch of [`gemma4_f16_gemm_tiled`] for `shape` (`k` a multiple of 64).
 #[must_use]
-pub fn tiled_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
-    (k > 0
-        && k.is_multiple_of(2 * TILED_COLUMNS)
-        && n > 0
-        && m > 0
-        && u64::from(n) * u64::from(k) <= u64::from(u32::MAX)
-        && u64::from(m) * u64::from(k) <= u64::from(u32::MAX)
-        && u64::from(m) * u64::from(n) <= u64::from(u32::MAX) / 4
-        && n.div_ceil(TILED_ROWS) <= 65_535)
-        .then(|| LaunchConfig {
-            grid: [m.div_ceil(TILED_TOKENS), n.div_ceil(TILED_ROWS), 1],
-            block: [TILED_THREADS, 1, 1],
-            dynamic_shared_bytes: 0,
-        })
+pub fn tiled_launch_config(shape: ProjectionShape) -> Option<LaunchConfig> {
+    let ProjectionShape { n, m, .. } = shape;
+    (shape.holds(2 * TILED_COLUMNS) && n.div_ceil(TILED_ROWS) <= 65_535).then(|| LaunchConfig {
+        grid: [m.div_ceil(TILED_TOKENS), n.div_ceil(TILED_ROWS), 1],
+        block: [TILED_THREADS, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
 }
 
-/// The launch of [`gemma4_f16_gemv`] built for `tokens`, `lanes` and `rows` for `n` rows of `k` columns and
-/// `m <= tokens` tokens.
+/// The launch of [`gemma4_f16_gemv`] built for `tokens`, `lanes` and `rows` for `shape`, `shape.m <= tokens`.
 #[must_use]
 pub fn gemv_launch_config(
-    k: u32,
-    n: u32,
-    m: u32,
+    shape: ProjectionShape,
     tokens: u32,
     lanes: u32,
     rows: u32,
 ) -> Option<LaunchConfig> {
+    let ProjectionShape { n, m, .. } = shape;
     (GEMV_LANES.contains(&lanes)
         && (1..=GEMV_MOST_ROWS).contains(&rows)
-        && k > 0
-        && k.is_multiple_of(16 * GEMV_STEPS_A_TURN)
-        && n > 0
+        && shape.holds(16 * GEMV_STEPS_A_TURN)
         && (1..=tokens).contains(&m)
         && tokens <= PROJECTION_MOST_TOKENS
-        && u64::from(n) * u64::from(k) <= u64::from(u32::MAX)
-        && u64::from(n) + u64::from(GEMV_THREADS * rows) <= u64::from(u32::MAX)
-        && u64::from(m) * u64::from(k) <= u64::from(u32::MAX)
-        && u64::from(m) * u64::from(n) <= u64::from(u32::MAX) / 4)
-        .then(|| LaunchConfig {
-            grid: [n.div_ceil(GEMV_THREADS * lanes / 16 * rows), 1, 1],
-            block: [GEMV_THREADS, 1, 1],
-            dynamic_shared_bytes: 0,
-        })
+        && u64::from(n) + u64::from(GEMV_THREADS * rows) <= u64::from(u32::MAX))
+    .then(|| LaunchConfig {
+        grid: [n.div_ceil(GEMV_THREADS * lanes / 16 * rows), 1, 1],
+        block: [GEMV_THREADS, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
 }
 
 #[cfg(test)]
@@ -651,15 +691,15 @@ mod tests {
         assert!(gemma4_f16_gemv(Target::Sm86, 1, 2, 5).is_err());
         for (lanes, rows, blocks) in [(2, 1, 560), (4, 1, 280), (4, 3, 94), (2, 4, 140)] {
             assert_eq!(
-                gemv_launch_config(1536, 8960, 1, 1, lanes, rows)
+                gemv_launch_config(ProjectionShape::packed(1536, 8960, 1), 1, lanes, rows)
                     .expect("E2B")
                     .grid,
                 [blocks, 1, 1]
             );
         }
-        assert!(gemv_launch_config(1520, 8960, 1, 1, 4, 1).is_none());
-        assert!(gemv_launch_config(1536, 8960, 2, 1, 4, 1).is_none());
-        assert!(gemv_launch_config(1536, 8960, 1, 1, 8, 1).is_none());
+        assert!(gemv_launch_config(ProjectionShape::packed(1520, 8960, 1), 1, 4, 1).is_none());
+        assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 2), 1, 4, 1).is_none());
+        assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 1), 1, 8, 1).is_none());
         for tokens in 1..=PROJECTION_MOST_TOKENS {
             let (lanes, rows) = gemv_build(Target::Sm86, tokens).expect("a build");
             assert!(GEMV_LANES.contains(&lanes) && (1..=GEMV_MOST_ROWS).contains(&rows));
@@ -667,7 +707,7 @@ mod tests {
         assert_eq!(gemv_build(Target::Sm86, 0), None);
         assert_eq!(gemv_build(Target::Sm86, 9), None);
         assert_eq!(gemv_build(Target::Sm121a, 1), None);
-        assert!(gemv_launch_config(1536, 8960, 1, 1, 1, 1).is_none());
+        assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 1), 1, 1, 1).is_none());
     }
 
     #[test]
@@ -676,19 +716,47 @@ mod tests {
         let text = tiled.image.text();
         assert!(!text.contains("fma."), "no fused step");
         assert_eq!(
-            tiled_launch_config(1536, 8960, 256).expect("E2B").grid,
+            tiled_launch_config(ProjectionShape::packed(1536, 8960, 256))
+                .expect("E2B")
+                .grid,
             [8, 140, 1]
         );
         assert_eq!(
-            tiled_launch_config(1536, 8960, 9).expect("E2B").grid,
+            tiled_launch_config(ProjectionShape::packed(1536, 8960, 9))
+                .expect("E2B")
+                .grid,
             [1, 140, 1]
         );
         assert_eq!(
-            tiled_launch_config(1600, 515, 33).expect("short").grid,
+            tiled_launch_config(ProjectionShape::packed(1600, 515, 33))
+                .expect("short")
+                .grid,
             [2, 9, 1]
         );
-        assert!(tiled_launch_config(1520, 8960, 256).is_none());
-        assert!(tiled_launch_config(1536, 8960, 0).is_none());
-        assert!(tiled_launch_config(1536, 0, 256).is_none());
+        assert!(tiled_launch_config(ProjectionShape::packed(1520, 8960, 256)).is_none());
+        assert!(tiled_launch_config(ProjectionShape::packed(1536, 8960, 0)).is_none());
+        assert!(tiled_launch_config(ProjectionShape::packed(1536, 0, 256)).is_none());
+        let tail = ProjectionShape {
+            k: 1536,
+            n: 5120,
+            m: 3,
+            x_pitch: 1024 * 1536,
+            out_pitch: 1024 * 8960,
+        };
+        assert_eq!(tiled_launch_config(tail).expect("a tail").grid, [1, 80, 1]);
+        assert!(gemv_launch_config(tail, 3, 4, 2).is_some());
+        for short in [
+            ProjectionShape {
+                x_pitch: 1535,
+                ..tail
+            },
+            ProjectionShape {
+                out_pitch: 5119,
+                ..tail
+            },
+            ProjectionShape { m: 1024, ..tail },
+        ] {
+            assert!(tiled_launch_config(short).is_none(), "{short:?}");
+        }
     }
 }

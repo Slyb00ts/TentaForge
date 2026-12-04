@@ -3,8 +3,9 @@
 // Description: Prints a hash of the PTX text of each family of product kernels for one target, so two trees are compared byte
 //              for byte family by family: the K-quant products, splits, chains, quantisers and gathers; the `Q4_0` tile
 //              products at every tiling; the `Q4_0` matrix-vector products and quantiser; Gemma 4's quantising norms and
-//              GeGLU; its Q6_K head and its F16 per-layer projection. A second argument names a directory the `Q4_0` tile
-//              products' PTX is written to (outside the hashes), for `ptxas -v` to count their registers.
+//              GeGLU; its Q6_K head and its F16 per-layer projection; its per-layer inputs. A second argument names a
+//              directory the `Q4_0` tile products', the per-layer projection's and the per-layer inputs' PTX is written
+//              to (outside the hashes), for `ptxas -v` to assemble them and count their registers.
 // Example: product_ptx_hash sm86 | product_ptx_hash sm121a | product_ptx_hash sm86 <dir>
 // =============================================================================
 use tenta_backend_nvidia::{
@@ -13,7 +14,8 @@ use tenta_backend_nvidia::{
         kernels::{
             gemma4_head::{gemma4_norm_q6_f32, gemma4_q6_k_gather_f32, gemma4_q6_k_gemv},
             gemma4_kernels::{
-                SandwichThen, gemma4_geglu_q8_f32, gemma4_norm_q8_f32, gemma4_sandwich_f32,
+                SandwichThen, gemma4_geglu_q8_f32, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32,
+                gemma4_sandwich_f32,
             },
             gemma4_projection::{gemma4_f16_gemm_tiled, gemma4_f16_gemv},
             kquant_gemm::{
@@ -132,21 +134,32 @@ fn main() {
     for tokens in 1..=8 {
         head.add(&gemma4_q6_k_gemv(target, tokens));
     }
-    head.add(&gemma4_f16_gemm_tiled(target));
+    let mut written = tile_texts;
+    let tiled = gemma4_f16_gemm_tiled(target);
+    head.add(&tiled);
+    written.push(tiled);
     for tokens in 1..=8 {
         for lanes in [2, 4] {
             for rows in 1..=4 {
-                head.add(&gemma4_f16_gemv(target, tokens, lanes, rows));
+                let gemv = gemma4_f16_gemv(target, tokens, lanes, rows);
+                head.add(&gemv);
+                written.push(gemv);
             }
         }
     }
     families.push(("gemma 4 head and per-layer projection", head));
 
+    let mut inputs = Family::new();
+    let per_layer = gemma4_per_layer_inputs_f32(target);
+    inputs.add(&per_layer);
+    written.push(per_layer);
+    families.push(("gemma 4 per-layer inputs", inputs));
+
     for (name, family) in &families {
         println!("{:016x} {:3} kernels  {name}", family.hash, family.kernels);
     }
     if let Some(dir) = args.get(2) {
-        for kernel in tile_texts.into_iter().flatten() {
+        for kernel in written.into_iter().flatten() {
             let path = std::path::Path::new(dir).join(format!("{}.ptx", kernel.descriptor.name));
             std::fs::write(&path, kernel.image.text()).expect("writes");
         }

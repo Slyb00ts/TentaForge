@@ -2,7 +2,9 @@
 // File: sm86_gemma4_projection.rs
 // Description: Gemma 4's F16 per-layer projection on a card answers the CPU Gemma 4 oracle's exact product bit for bit,
 //              at every token count of the matrix-vector product, and the tiled prompt product answers the
-//              matrix-vector product's bits at every token count, alone and in pieces of eight.
+//              matrix-vector product's bits at every token count, alone and in pieces of eight; a pass that projects
+//              every token's rows before the cut and only each seat's last token's past it answers the whole
+//              product's bits where it writes, and writes nowhere else.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_projection -- --ignored --test-threads=1
 // =============================================================================
 
@@ -11,11 +13,13 @@
 use std::sync::Arc;
 
 use tenta_backend_cpu::gemma4_oracle;
-use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
+use tenta_backend_nvidia::driver::{
+    Arg, Card, DeviceBuffer, DeviceView, Driver, Function, LoadedModule,
+};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::gemma4_projection::{
-    GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, gemma4_f16_gemm_tiled, gemma4_f16_gemv,
-    gemv_build, gemv_launch_config, tiled_launch_config,
+    GEMV_LANES, GEMV_MOST_ROWS, PROJECTION_MOST_TOKENS, ProjectionShape, TILED_FROM_TOKENS,
+    gemma4_f16_gemm_tiled, gemma4_f16_gemv, gemv_build, gemv_launch_config, tiled_launch_config,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -103,9 +107,13 @@ fn the_projection_answers_the_oracle_bit_for_bit() {
                         .collect::<Vec<u8>>(),
                 );
                 let out = upload(&vec![0xff_u8; tokens as usize * n * 4]);
-                let config =
-                    gemv_launch_config(columns as u32, n as u32, m as u32, tokens, lanes, rows)
-                        .expect("launch");
+                let config = gemv_launch_config(
+                    ProjectionShape::packed(columns as u32, n as u32, m as u32),
+                    tokens,
+                    lanes,
+                    rows,
+                )
+                .expect("launch");
                 function
                     .launch(
                         config.grid,
@@ -118,6 +126,8 @@ fn the_projection_answers_the_oracle_bit_for_bit() {
                             Arg::U32(columns as u32),
                             Arg::U32(n as u32),
                             Arg::U32(m as u32),
+                            Arg::U32(columns as u32),
+                            Arg::U32(n as u32),
                         ],
                         None,
                     )
@@ -182,6 +192,8 @@ fn product_of(
                 Arg::U32(columns as u32),
                 Arg::U32(n as u32),
                 Arg::U32(m as u32),
+                Arg::U32(columns as u32),
+                Arg::U32(n as u32),
             ],
             None,
         )
@@ -266,14 +278,13 @@ fn the_tiled_projection_answers_the_matrix_vector_bits() {
                 inputs[3 * columns - 3] = f32::INFINITY;
             }
             let config =
-                tiled_launch_config(columns as u32, n as u32, m as u32).expect("tiled launch");
+                tiled_launch_config(ProjectionShape::packed(columns as u32, n as u32, m as u32))
+                    .expect("tiled launch");
             let got = product_of(&card, &tiled, config, &wb, &inputs, (n, columns, m));
             let piece = |from: usize, count: usize| {
                 let (tokens, lanes, rows, function, _) = &gemv[count - 1];
                 let config = gemv_launch_config(
-                    columns as u32,
-                    n as u32,
-                    count as u32,
+                    ProjectionShape::packed(columns as u32, n as u32, count as u32),
                     *tokens,
                     *lanes,
                     *rows,
@@ -316,5 +327,200 @@ fn the_tiled_projection_answers_the_matrix_vector_bits() {
             }
         }
         println!("{n} rows of {columns}: the tiled product answers every road's bits");
+    }
+}
+
+/// The bytes of `buffer` from byte `at`.
+fn from(buffer: &DeviceBuffer, at: usize) -> DeviceView<'_> {
+    buffer.view(at, buffer.len() - at).expect("view")
+}
+
+/// One road of the engine's projection (`dense_gemma4`'s `project`) over `shape`: the tiled product from
+/// [`TILED_FROM_TOKENS`] tokens, the table's matrix-vector builds in launches of at most eight below;
+/// `w`, `x` and `out` from their byte offsets.
+fn project(
+    tiled: &Function,
+    gemv: &[(u32, u32, u32, Function, Arc<LoadedModule>)],
+    (w, w_at): (&DeviceBuffer, usize),
+    (x, x_at): (&DeviceBuffer, usize),
+    (out, out_at): (&DeviceBuffer, usize),
+    shape: ProjectionShape,
+) {
+    let run = |function: &Function, config: LaunchConfig, m: u32, x_at: usize, out_at: usize| {
+        let (wv, xv, ov) = (from(w, w_at), from(x, x_at), from(out, out_at));
+        function
+            .launch(
+                config.grid,
+                config.block,
+                config.dynamic_shared_bytes,
+                &[
+                    Arg::View(&wv),
+                    Arg::View(&xv),
+                    Arg::View(&ov),
+                    Arg::U32(shape.k),
+                    Arg::U32(shape.n),
+                    Arg::U32(m),
+                    Arg::U32(shape.x_pitch),
+                    Arg::U32(shape.out_pitch),
+                ],
+                None,
+            )
+            .expect("launch");
+    };
+    if shape.m >= TILED_FROM_TOKENS {
+        run(
+            tiled,
+            tiled_launch_config(shape).expect("tiled launch"),
+            shape.m,
+            x_at,
+            out_at,
+        );
+        return;
+    }
+    for first in (0..shape.m).step_by(8) {
+        let count = (shape.m - first).min(8);
+        let (tokens, lanes, rows, function, _) = &gemv[count as usize - 1];
+        let config = gemv_launch_config(
+            ProjectionShape { m: count, ..shape },
+            *tokens,
+            *lanes,
+            *rows,
+        )
+        .expect("launch");
+        run(
+            function,
+            config,
+            count,
+            x_at + first as usize * shape.x_pitch as usize * 4,
+            out_at + first as usize * shape.out_pitch as usize * 4,
+        );
+    }
+}
+
+/// **A pass projected up to the cut for every token and past it for each seat's last token answers the whole
+/// product's bits, and writes nothing else** (ignored: a card): E2B's 8,960 rows of 1,536, cut after 15 layers of 256
+/// rows (3,840 rows for every token, 5,120 for a seat's last), as `dense_gemma4` projects a prompt pass whose seats' last
+/// rows are read. Seats of 1 to 20 and 2 to 40 tokens a seat, so each part runs on the tiled product and on the
+/// matrix-vector launches (in one piece and in several), against the whole product of every row for every token; the
+/// tokens hold a NaN and an infinity, the weights a row of zeros, and a row of sentinels past the outputs.
+///
+/// **Mutation caught:** the tiled product's outputs stored a token `n` apart instead of `out_pitch`, or a seat's last
+/// token read at its first.
+#[test]
+#[ignore = "a card"]
+fn a_pass_cut_after_its_shared_layers_answers_the_whole_products_bits() {
+    let card = Driver::load().expect("driver").open(0).expect("card");
+    let target = Target::of_capability(card.info().compute_capability).expect("a known card");
+    let load = |ptx: PtxKernel| {
+        let module = card.load_ptx(ptx.image.text()).expect("module");
+        (
+            module.function(&ptx.descriptor.name).expect("function"),
+            module,
+        )
+    };
+    let (tiled, _tiled_module) = load(gemma4_f16_gemm_tiled(target).expect("tiled"));
+    let gemv: Vec<_> = (1..=PROJECTION_MOST_TOKENS)
+        .map(|tokens| {
+            let (lanes, rows) = gemv_build(target, tokens).expect("a build");
+            let (function, module) =
+                load(gemma4_f16_gemv(target, tokens, lanes, rows).expect("projection"));
+            (tokens, lanes, rows, function, module)
+        })
+        .collect();
+    let (n, columns, early) = (8_960_usize, 1536_usize, 3_840_usize);
+    let mut draw = Draw(0x0c0f_fee5);
+    let mut plane: Vec<u8> = (0..n * columns)
+        .flat_map(|_| draw.half().to_le_bytes())
+        .collect();
+    plane[4_000 * columns * 2..4_001 * columns * 2].fill(0);
+    let wb = card.alloc(plane.len()).expect("alloc");
+    wb.write(&plane).expect("write");
+    for (seats, per) in [
+        (1_usize, 40_usize),
+        (1, 16),
+        (3, 24),
+        (9, 2),
+        (17, 2),
+        (20, 3),
+    ] {
+        let m = seats * per;
+        let mut inputs: Vec<f32> = (0..m * columns).map(|_| draw.value()).collect();
+        inputs[(per - 1) * columns + 17] = f32::NAN;
+        inputs[columns + 3] = f32::INFINITY;
+        let xb = card.alloc(inputs.len() * 4).expect("alloc");
+        xb.write(
+            &inputs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .expect("write");
+        let outputs = |cut: bool| {
+            let out = card.alloc((m + 1) * n * 4).expect("alloc");
+            out.write(&vec![0xff_u8; (m + 1) * n * 4]).expect("write");
+            let packed = ProjectionShape::packed(columns as u32, n as u32, m as u32);
+            if cut {
+                project(
+                    &tiled,
+                    &gemv,
+                    (&wb, 0),
+                    (&xb, 0),
+                    (&out, 0),
+                    ProjectionShape {
+                        n: early as u32,
+                        ..packed
+                    },
+                );
+                project(
+                    &tiled,
+                    &gemv,
+                    (&wb, early * columns * 2),
+                    (&xb, (per - 1) * columns * 4),
+                    (&out, ((per - 1) * n + early) * 4),
+                    ProjectionShape {
+                        k: columns as u32,
+                        n: (n - early) as u32,
+                        m: seats as u32,
+                        x_pitch: (per * columns) as u32,
+                        out_pitch: (per * n) as u32,
+                    },
+                );
+            } else {
+                project(&tiled, &gemv, (&wb, 0), (&xb, 0), (&out, 0), packed);
+            }
+            card.synchronize().expect("sync");
+            let mut got = vec![0_u8; (m + 1) * n * 4];
+            out.read(&mut got).expect("read");
+            got.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect::<Vec<u32>>()
+        };
+        let (whole, cut) = (outputs(false), outputs(true));
+        let mut written = 0_usize;
+        for (index, (&got, &want)) in cut.iter().zip(&whole).enumerate() {
+            let (token, row) = (index / n, index % n);
+            let read = token < m && (row < early || token % per == per - 1);
+            if read {
+                written += 1;
+                assert!(
+                    same(f32::from_bits(got), f32::from_bits(want)),
+                    "{seats} seats of {per}: token {token}, row {row}: {} against the whole product's {}",
+                    f32::from_bits(got),
+                    f32::from_bits(want)
+                );
+            } else {
+                assert_eq!(
+                    got,
+                    u32::MAX,
+                    "{seats} seats of {per}: token {token}, row {row} was written"
+                );
+            }
+        }
+        assert_eq!(written, m * early + seats * (n - early));
+        println!(
+            "{seats} seats of {per} tokens: {written} outputs of the whole product's bits, the rest unwritten"
+        );
     }
 }
