@@ -124,9 +124,11 @@ fn shape_suffix(shape: CallShape, batch: usize) -> String {
     suffix
 }
 
-/// The rows the estimator is also loaded at, beside its one row: two rows are the most that pays (the graph is bound by its arithmetic from the second row on,
-/// `evidence/TF-P02-082/supertonic-graphs-4090-20261102/README.md`, and a third row would only meet the schedule's work cap earlier).
-const BATCH_ROWS: usize = 2;
+/// The rows the estimator is also loaded at, beside its one row, the most first: a round's calls of one shape are run as the most rows
+/// loaded that they fill, the rest the same way. Four rows serve English 1.06 to 1.07 times two pairs at eight and 32 clients on the GB10
+/// (`evidence/TF-P02-104/gb10-supertonic-four-rows-20261204.md`); the schedule's work cap (`tenta_schedule::graph::GRAPH_WORK_CAP`)
+/// admits them up to 128 frames, and a shape it refuses at some rows is served at fewer.
+const BATCH_ROWS: [usize; 2] = [4, 2];
 /// The requests a voice speaks at once; each has a thread that runs only the host half of its pipeline.
 const MAX_IN_FLIGHT: usize = 32;
 
@@ -527,7 +529,7 @@ impl SpeechModel for VoiceModel<'_, '_> {
 
     /// **Speaks several requests at once, their estimator steps sharing a call.** Each request has a thread that runs the host half of its pipeline
     /// and posts its graph calls here; this thread (the one that touches the plugin) waits until every thread is waiting for it, then runs what they
-    /// posted: two calls of the estimator at one bucket as one call of two rows, every other call as it is. A row of a batch is its own request's
+    /// posted: the estimator's calls at one bucket as one call of the most rows loaded that they fill ([`BATCH_ROWS`]), every other call as it is. A row of a batch is its own request's
     /// call, so its bits do not depend on who it was batched with.
     fn synthesize_stream(
         &mut self,
@@ -616,43 +618,60 @@ impl SpeechModel for VoiceModel<'_, '_> {
     }
 }
 
-/// **Runs the calls the request threads posted**: two estimator calls of one shape as one call of two rows where that is loaded (a batch that is
-/// refused is run as its calls one by one, which answer the same bits), every other call alone, in the order they were posted.
+/// **Runs the calls the request threads posted**: estimator calls of one shape as one call of the most rows loaded that they fill
+/// ([`BATCH_ROWS`]; a batch that is refused is run as its calls one by one, which answer the same bits), every other call alone, in the
+/// order they were posted.
 fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
     let mut calls: Vec<Option<Call>> = calls.into_iter().map(Some).collect();
     for at in 0..calls.len() {
         let Some(first) = calls.get_mut(at).and_then(Option::take) else {
             continue;
         };
-        let mate = (first.graph == Graph::VectorEstimator
-            && runner.has(first.graph, first.shape, BATCH_ROWS))
-        .then(|| {
-            (at + 1..calls.len()).find(|&other| {
-                calls
-                    .get(other)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|call| call.graph == first.graph && call.shape == first.shape)
-            })
-        })
-        .flatten()
-        .and_then(|other| calls.get_mut(other).and_then(Option::take));
-        let Some(second) = mate else {
+        let mates: Vec<usize> = if first.graph == Graph::VectorEstimator {
+            (at + 1..calls.len())
+                .filter(|&other| {
+                    calls
+                        .get(other)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|call| call.graph == first.graph && call.shape == first.shape)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows = BATCH_ROWS
+            .into_iter()
+            .find(|&rows| rows <= mates.len() + 1 && runner.has(first.graph, first.shape, rows))
+            .unwrap_or(1);
+        let mut group = vec![first];
+        group.extend(
+            mates
+                .into_iter()
+                .take(rows - 1)
+                .filter_map(|other| calls.get_mut(other).and_then(Option::take)),
+        );
+        if group.len() == 1 {
+            let first = group.remove(0);
             let answer = runner.call(first.graph, first.shape, 1, &first.inputs);
             drop(first.reply.send(answer));
             continue;
-        };
-        let stacked = stack(&[&first.inputs, &second.inputs]);
-        let rows = runner
-            .call(first.graph, first.shape, BATCH_ROWS, &stacked)
+        }
+        let (graph, shape) = (group[0].graph, group[0].shape);
+        let inputs: Vec<&[Tensor]> = group.iter().map(|call| call.inputs.as_slice()).collect();
+        let stacked = stack(&inputs);
+        let outputs = runner
+            .call(graph, shape, group.len(), &stacked)
             .ok()
-            .and_then(|output| unstack(&output, BATCH_ROWS));
-        match rows.as_deref() {
-            Some([one, two]) => {
-                drop(first.reply.send(Ok(one.clone())));
-                drop(second.reply.send(Ok(two.clone())));
+            .and_then(|output| unstack(&output, group.len()))
+            .filter(|outputs| outputs.len() == group.len());
+        match outputs {
+            Some(outputs) => {
+                for (call, output) in group.into_iter().zip(outputs) {
+                    drop(call.reply.send(Ok(output)));
+                }
             }
-            _ => {
-                for call in [first, second] {
+            None => {
+                for call in group {
                     let answer = runner.call(call.graph, call.shape, 1, &call.inputs);
                     drop(call.reply.send(answer));
                 }
@@ -830,7 +849,26 @@ pub(crate) fn execute_supertonic(
     // every shape of each graph (`CallShape::loads`), each later shape beside the first of its graph
     let mut slots: Vec<Slot<'_, '_>> = Vec::new();
     let mut loaded: io::Result<()> = Ok(());
+    // each file read once for all its shapes (`crate::GraphFile`); the estimator's is kept for its batched loads
+    let mut estimator_file: Option<crate::GraphFile> = None;
     'loads: for (graph, file) in FILES {
+        let read = crate::GraphFile::read(
+            &DeclaredModel {
+                name: format!("{}.{file}", declared.name),
+                path: bundle.join(format!("onnx/{file}.onnx")),
+                budget: None,
+                host_budget: None,
+                positions: 0,
+            },
+            arguments.backend.realization_id(),
+        );
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                loaded = Err(error);
+                break 'loads;
+            }
+        };
         for shape in CallShape::loads(graph) {
             let part = DeclaredModel {
                 name: format!("{}.{file}{}", declared.name, shape_suffix(shape, 1)),
@@ -849,6 +887,7 @@ pub(crate) fn execute_supertonic(
                 &loan,
                 &account,
                 &part,
+                &read,
                 arguments.backend.realization_id(),
                 owner,
                 &declaration,
@@ -875,17 +914,25 @@ pub(crate) fn execute_supertonic(
                 }
             }
         }
+        if graph == Graph::VectorEstimator {
+            estimator_file = Some(read);
+        }
     }
-    // **the estimator at two rows** for every shape the schedule's work cap lets it (a refusal is a shape that is served one row at a time, never a failed
-    // start), each beside the estimator's weights already loaded
+    // **the estimator at each of [`BATCH_ROWS`], the fewest first** (a smaller batch keeps its room under a tight account) for every shape the
+    // schedule's work cap lets it (a refusal is a shape that is served at fewer rows, never a failed start), each beside the estimator's weights
+    // already loaded
     let mut batch_variants = 0_usize;
-    if loaded.is_ok() {
-        for shape in CallShape::loads(Graph::VectorEstimator) {
+    if let (Ok(()), Some(file)) = (&loaded, &estimator_file) {
+        for (rows, shape) in BATCH_ROWS.into_iter().rev().flat_map(|rows| {
+            CallShape::loads(Graph::VectorEstimator)
+                .into_iter()
+                .map(move |shape| (rows, shape))
+        }) {
             let part = DeclaredModel {
                 name: format!(
                     "{}.vector_estimator{}",
                     declared.name,
-                    shape_suffix(shape, BATCH_ROWS)
+                    shape_suffix(shape, rows)
                 ),
                 path: bundle.join("onnx/vector_estimator.onnx"),
                 budget: None,
@@ -902,10 +949,11 @@ pub(crate) fn execute_supertonic(
                 &loan,
                 &account,
                 &part,
+                file,
                 arguments.backend.realization_id(),
                 owner,
                 &declaration,
-                shape_symbols(shape, BATCH_ROWS),
+                shape_symbols(shape, rows),
                 &donors,
                 &arguments.precision,
                 None,
@@ -918,17 +966,19 @@ pub(crate) fn execute_supertonic(
                     slots.push(Slot {
                         graph: Graph::VectorEstimator,
                         shape,
-                        batch: BATCH_ROWS,
+                        batch: rows,
                         served,
                     });
                 }
                 Err(error) => println!(
-                    "tenta voice batch_rows={BATCH_ROWS} text={} bucket={} loaded=no reason={error}",
+                    "tenta voice batch_rows={rows} text={} bucket={} loaded=no reason={error}",
                     shape.text, shape.latent
                 ),
             }
         }
     }
+    // the estimator's file is not held while the voice serves
+    drop(estimator_file);
     let answered = loaded.and_then(|()| {
         let pins = slots
             .iter()

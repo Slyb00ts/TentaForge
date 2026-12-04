@@ -997,7 +997,7 @@ type VoiceGraph = (&'static str, &'static [(&'static str, u64)], usize);
 ///
 /// **Mutation.** Choose the parts by the seats, let a seat's parts share another seat's region, or combine the parts in another order on
 /// one road: the requests differ from alone. (The parts chosen by the images of a launch are
-/// [`a_row_of_the_estimators_two_row_request_answers_its_one_row_request`]'s.)
+/// [`a_row_of_the_estimators_batched_request_answers_its_one_row_request`]'s.)
 #[test]
 #[ignore = "opens the card"]
 fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
@@ -1119,20 +1119,21 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
 /// held to the second Transpose's place grows the arena past the plan before the rule, so the planner keeps its three dispatches.
 const ESTIMATOR_CHANNEL_NORMS: usize = 35;
 
-/// **A row of the vector estimator's two-row request answers its own one-row request's bytes**: the host serves a voice's rows as one
-/// request of `batch_size` rows (`supertonic_road`, "a row of a batch is its own request's call"), so a split's parts must be a function of
-/// one image, not of the images of a launch. A two-row request of pseudo-random inputs is cut by its first axis into its two rows, each
-/// called alone on the one-row load; each answers its half of the two-row output, byte for byte, under the exact kernels, the pairs,
-/// one term and the pairs on the Convs and the MatMuls (whose MatMul choice is one batch's shape, `conv_mma::matmul_mma_applies`). The two-row load runs split launches on a target whose table splits: the exact kernels' pointwise split
+/// **A row of the vector estimator's batched request answers its own one-row request's bytes**: the host serves a voice's rows as one
+/// request of `batch_size` rows, two or four (`supertonic_road::BATCH_ROWS`, "a row of a batch is its own request's call"), so a split's
+/// parts must be a function of one image, not of the images of a launch. A request of two rows, and at 96 frames one of four, of
+/// pseudo-random inputs are each cut by their first axis into their rows, each called alone on the one-row load; each answers its share of the batched output,
+/// byte for byte, under the exact kernels, the pairs, one term and the pairs on the Convs and the MatMuls (whose MatMul choice is one
+/// batch's shape, `conv_mma::matmul_mma_applies`). A batched load runs split launches on a target whose table splits: the exact kernels' pointwise split
 /// (`kernels::pointwise_split`), and under either 16-bit mode the matrix unit's (`conv_mma::conv_mma_split_rule`); in every mode its 28
 /// border Pads are their Convs' padding. At a latent of 96 (below the columns kernel's gate, `kernels::LAYERNORM_COLUMNS_MIN_W`) no norm
 /// runs over the channels, at a latent of 160 [`ESTIMATOR_CHANNEL_NORMS`] of them do.
 ///
-/// **Mutation.** Choose the parts by the pixels of every image of the launch (`total / filters`): the one-row load splits where the two-row
+/// **Mutation.** Choose the parts by the pixels of every image of the launch (`total / filters`): the one-row load splits where a batched
 /// load does not, and a row differs.
 #[test]
 #[ignore = "opens the card"]
-fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
+fn a_row_of_the_estimators_batched_request_answers_its_one_row_request() {
     let path = "onnx/tts-supertonic-3/vector_estimator.onnx";
     let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
         skipped!("the voice's estimator is not under the test models");
@@ -1157,92 +1158,107 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
                 1,
             )
         };
-        let (one, two) = (load(1), load(2));
-        let mut rng = Rng(0x5eed_5917_c0de_0005);
-        let pair = two.port_frames(&mut rng);
-        for port in 0..two.program.input_count {
-            assert_eq!(
-                two.input_tensor(port).0.shape[0],
-                2,
-                "input {port} leads with the rows"
-            );
-        }
-        // the matrix unit's rows split the estimator's 2048 -> 512 at the latent's positions (k 2048, 16 tiles of one image) where the target has rows
-        let mma_splits_here = conv_mma::conv_mma_split_rule(target, 2048, 512, latent).is_some();
-        for operands in [
-            Operands(None, None),
-            conv_mma::ConvMmaOperands::HalfPair.into(),
-            conv_mma::ConvMmaOperands::Half.into(),
-            Operands::PAIRS_ON_BOTH,
-        ] {
-            let mut claim = two.claim(1, false, operands);
-            let together = two
-                .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
-                .remove(0);
-            let launches = &claim
-                .run
-                .as_ref()
-                .and_then(|run| run.prepared.as_ref())
-                .expect("prepared")
-                .launches;
-            let count = |which: fn(&Which) -> bool| {
-                launches
-                    .iter()
-                    .filter(|launch| which(&launch.kernel))
-                    .count()
-            };
-            let (pointwise_splits, mma_splits, edges, columns) = (
-                count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
-                count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
-                count(|kernel| matches!(kernel, Which::ConvEdge)),
-                count(|kernel| matches!(kernel, Which::LayerNormColumns(_))),
-            );
-            if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
-                assert!(
-                    pointwise_splits > 0,
-                    "the two-row estimator runs split launches"
+        let one = load(1);
+        // four rows of 160 frames pass the schedule's work cap (`tenta_schedule::graph::GRAPH_WORK_CAP`), so the voice loads its four-row
+        // estimator up to 128 frames and this test holds four rows at 96 frames only
+        let batches: &[usize] = if latent < kernels::LAYERNORM_COLUMNS_MIN_W {
+            &[2, 4]
+        } else {
+            &[2]
+        };
+        for &rows in batches {
+            let batched = load(rows as u64);
+            let mut rng = Rng(0x5eed_5917_c0de_0005);
+            let frames = batched.port_frames(&mut rng);
+            for port in 0..batched.program.input_count {
+                assert_eq!(
+                    batched.input_tensor(port).0.shape[0],
+                    rows as u64,
+                    "input {port} leads with the rows"
                 );
             }
-            assert!(
-                (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
-                "{:?}: {mma_splits} split matrix-unit launches",
-                operands
-            );
-            assert_eq!(
-                edges, 28,
-                "{:?}: the estimator's 28 border Pads are the padding of their Convs",
-                operands
-            );
-            assert_eq!(
-                columns, norms,
-                "latent {latent} {:?}: the estimator's norms between two swaps run over the channels",
-                operands
-            );
-            let mut alone_claim = one.claim(1, false, operands);
-            for row in 0..2 {
-                let half: Vec<Vec<u8>> = pair
-                    .iter()
-                    .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
-                    .collect();
-                let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
-                for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
-                    assert_eq!(
-                        whole.len(),
-                        own.len() * 2,
-                        "output {port} leads with the rows"
-                    );
+            // the matrix unit's rows split the estimator's 2048 -> 512 at the latent's positions (k 2048, 16 tiles of one image) where the target has rows
+            let mma_splits_here =
+                conv_mma::conv_mma_split_rule(target, 2048, 512, latent).is_some();
+            for operands in [
+                Operands(None, None),
+                conv_mma::ConvMmaOperands::HalfPair.into(),
+                conv_mma::ConvMmaOperands::Half.into(),
+                Operands::PAIRS_ON_BOTH,
+            ] {
+                let mut claim = batched.claim(1, false, operands);
+                let together = batched
+                    .call_ports(&mut claim, std::slice::from_ref(&frames), &[0])
+                    .remove(0);
+                let launches = &claim
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.prepared.as_ref())
+                    .expect("prepared")
+                    .launches;
+                let count = |which: fn(&Which) -> bool| {
+                    launches
+                        .iter()
+                        .filter(|launch| which(&launch.kernel))
+                        .count()
+                };
+                let (pointwise_splits, mma_splits, edges, columns) = (
+                    count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
+                    count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
+                    count(|kernel| matches!(kernel, Which::ConvEdge)),
+                    count(|kernel| matches!(kernel, Which::LayerNormColumns(_))),
+                );
+                if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
                     assert!(
-                        whole[row * own.len()..(row + 1) * own.len()] == own[..],
-                        "latent {latent} {:?}: row {row} of output {port} differs from its one-row request",
-                        operands
+                        pointwise_splits > 0,
+                        "the {rows}-row estimator runs split launches"
                     );
                 }
+                assert!(
+                    (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
+                    "{:?}: {mma_splits} split matrix-unit launches",
+                    operands
+                );
+                assert_eq!(
+                    edges, 28,
+                    "{:?}: the estimator's 28 border Pads are the padding of their Convs",
+                    operands
+                );
+                assert_eq!(
+                    columns, norms,
+                    "latent {latent} {:?}: the estimator's norms between two swaps run over the channels",
+                    operands
+                );
+                let mut alone_claim = one.claim(1, false, operands);
+                for row in 0..rows {
+                    let row_frames: Vec<Vec<u8>> = frames
+                        .iter()
+                        .map(|frame| {
+                            frame[row * frame.len() / rows..(row + 1) * frame.len() / rows].to_vec()
+                        })
+                        .collect();
+                    let alone = one
+                        .call_ports(&mut alone_claim, &[row_frames], &[0])
+                        .remove(0);
+                    for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
+                        assert_eq!(
+                            whole.len(),
+                            own.len() * rows,
+                            "output {port} leads with the rows"
+                        );
+                        assert!(
+                            whole[row * own.len()..(row + 1) * own.len()] == own[..],
+                            "latent {latent} {rows} rows {:?}: row {row} of output {port} differs from its one-row request",
+                            operands
+                        );
+                    }
+                }
+                eprintln!(
+                    "{path} latent {latent} {rows} rows {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads \
+                 folded, {columns} norms over the channels, every row equals its one-row request",
+                    operands
+                );
             }
-            eprintln!(
-                "{path} latent {latent} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads folded, {columns} \
-                 norms over the channels, both rows equal their one-row requests",
-                operands
-            );
         }
     }
 }

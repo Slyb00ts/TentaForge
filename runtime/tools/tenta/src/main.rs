@@ -20157,6 +20157,40 @@ fn graph_symbols() -> Vec<(String, u64)> {
     })
 }
 
+/// **A graph file as every load of it reads it**: the file as the backend is given it (`tenta_serving::graph::graph_file`: a profile's cut,
+/// a byte input or the recognizer's pick) and its family's seats and call width (`tenta_serving::graph::family_seats`). Each is a function
+/// of the file's bytes and the backend, read once for every shape a voice loads of one file (two SHA-256 passes and a read of the
+/// estimator's 257 MB were 0.33 s of each of its 36 loads on the GB10, `evidence/TF-P02-104/gb10-supertonic-four-rows-20261204.md`).
+pub(crate) struct GraphFile {
+    bytes: Vec<u8>,
+    picked: bool,
+    family: (u32, u32),
+}
+
+impl GraphFile {
+    /// Reads `declared`'s file for `realization`.
+    pub(crate) fn read(declared: &DeclaredModel, realization: &str) -> io::Result<Self> {
+        let bytes = std::fs::read(&declared.path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "graph model `{}`: {}: {error}",
+                    declared.name,
+                    declared.path.display()
+                ),
+            )
+        })?;
+        let (bytes, picked) =
+            tenta_serving::graph::graph_file(bytes, realization).map_err(serve::refusal_as_io)?;
+        let family = tenta_serving::graph::family_seats(&bytes, realization);
+        Ok(Self {
+            bytes,
+            picked,
+            family,
+        })
+    }
+}
+
 /// One declared graph model, read, loaded through its own `GraphSession` on the server's device and
 /// account, and served under its declared name.
 #[allow(clippy::too_many_arguments)]
@@ -20176,6 +20210,7 @@ fn load_graph<'d, 'l>(
         loan,
         account,
         declared,
+        &GraphFile::read(declared, realization)?,
         realization,
         owner,
         declaration,
@@ -20195,6 +20230,7 @@ fn load_graph_at<'d, 'l>(
     loan: &'l tenta_serving::plugin::SourceOperationLoan<()>,
     account: &std::sync::Arc<tenta_serving::graph_charges::GraphCharges>,
     declared: &DeclaredModel,
+    file: &GraphFile,
     realization: &str,
     owner: tenta_serving::TenantId,
     declaration: &tenta_serving::graph::GraphDeclaration,
@@ -20204,22 +20240,16 @@ fn load_graph_at<'d, 'l>(
     seat_written: Option<u32>,
     speech: bool,
 ) -> io::Result<tenta_serving::graph::ServedGraph<'d, 'l, ()>> {
-    let bytes = std::fs::read(&declared.path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "graph model `{}`: {}: {error}",
-                declared.name,
-                declared.path.display()
-            ),
-        )
-    })?;
-    let (bytes, picked) =
-        tenta_serving::graph::graph_file(bytes, realization).map_err(serve::refusal_as_io)?;
+    let GraphFile {
+        bytes,
+        picked,
+        family,
+    } = file;
+    let (bytes, picked) = (bytes.as_slice(), *picked);
     // **The seats and the call width of this graph's family** (G1), or what the operator wrote.
     let (seats, width) = match seat_written {
         Some(written) => (written, written),
-        None => tenta_serving::graph::family_seats(&bytes, realization),
+        None => *family,
     };
     let family_seats = seat_written.is_none();
     let symbols = if picked && symbols.is_empty() {
@@ -20257,7 +20287,7 @@ fn load_graph_at<'d, 'l>(
     } else {
         crate::backend::graph_target(realization, device.card())
     };
-    let plan = precision::graph_plan_sent(&bytes, speech, realization, target, precision)
+    let plan = precision::graph_plan_sent(bytes, speech, realization, target, precision)
         .map_err(|why| io::Error::other(format!("graph model `{}`: {why}", declared.name)))?;
     if let Some(plan) = plan {
         session.set_precision_plan(plan);
@@ -20267,7 +20297,7 @@ fn load_graph_at<'d, 'l>(
             .current()
             .map_err(|refusal| io::Error::other(format!("the graph source row: {refusal:?}")))?;
         session
-            .load_onnx_beside(&source, &bytes, symbols, seats, width, beside)
+            .load_onnx_beside(&source, bytes, symbols, seats, width, beside)
             .map_err(|failure| {
                 // the marker says which phase stopped; the construction's first cause says why (the
                 // operator and version a schema refusal names, the node an inference refusal stands at)
