@@ -75,20 +75,19 @@ pub(super) fn emit_q8_block(
     code_at: Reg,
     record_at: Reg,
 ) {
-    let r = regs(k, RegClass::B32, 5);
-    let (bits, field, q, sum, other) = (r[0], r[1], r[2], r[3], r[4]);
+    let r = regs(k, RegClass::B32, 4);
+    let (bits, field, q, sum) = (r[0], r[1], r[2], r[3]);
     let p = regs(k, RegClass::Pred, 3);
     let (nonfinite, zero, first) = (p[0], p[1], p[2]);
-    let f = regs(k, RegClass::F32, 4);
-    let (amax, peer, inverse, scale) = (f[0], f[1], f[2], f[3]);
+    let f = regs(k, RegClass::F32, 3);
+    let (amax, inverse, scale) = (f[0], f[1], f[2]);
+    // the block's largest magnitude as the largest bit pattern of the lanes' magnitudes, one warp reduction: a
+    // non-negative float's order is its bits' order, and a block with a NaN takes the NaN scale and zero codes below
+    // whatever the NaN's bits (the exponent field alone is read)
     k.line(format!("abs.f32 {amax}, {value};"));
-    for offset in [16, 8, 4, 2, 1] {
-        k.line(format!(
-            "shfl.sync.bfly.b32 {peer}, {amax}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        k.line(format!("max.NaN.f32 {amax}, {amax}, {peer};"));
-    }
     k.line(format!("mov.b32 {bits}, {amax};"));
+    k.line(format!("redux.sync.max.u32 {bits}, {bits}, 0xffffffff;"));
+    k.line(format!("mov.b32 {amax}, {bits};"));
     k.line(format!("shr.u32 {field}, {bits}, 23;"));
     k.line(format!("and.b32 {field}, {field}, 255;"));
     k.line(format!("setp.eq.u32 {nonfinite}, {field}, 255;"));
@@ -104,13 +103,7 @@ pub(super) fn emit_q8_block(
     k.line(format!("div.rn.f32 {scale}, {amax}, 0f42FE0000;"));
     k.line(format!("@{zero} mov.b32 {scale}, 0f00000000;"));
     k.line(format!("@{nonfinite} mov.b32 {scale}, 0f7FC00000;"));
-    k.line(format!("mov.u32 {sum}, {q};"));
-    for offset in [16, 8, 4, 2, 1] {
-        k.line(format!(
-            "shfl.sync.bfly.b32 {other}, {sum}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        k.line(format!("add.s32 {sum}, {sum}, {other};"));
-    }
+    k.line(format!("redux.sync.add.s32 {sum}, {q}, 0xffffffff;"));
     let h = k.reg(RegClass::B16);
     k.line(format!("cvt.u16.u32 {h}, {q};"));
     k.line(format!("st.global.u8 [{code_at}], {h};"));
