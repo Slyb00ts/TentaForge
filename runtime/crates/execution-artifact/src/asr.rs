@@ -1,7 +1,7 @@
 // =============================================================================
 // File: asr.rs
 // Description: The Qwen3-ASR resident profile's metadata (ADR-0016 amendment of 2026-11-05, TF-P02-104): the audio block of metadata version 7, the closed source table of the audio tower, the structural validation that holds a manifest to it and the decoder's dense `qwen3` table, and the builders of its metadata.
-// Example: let metadata = asr_resident_metadata(decoder, audio, &spans)?;
+// Example: let metadata = asr_resident_metadata(audio, decoder_shape, snapshot, &artifact, &spans)?;
 // =============================================================================
 
 //! **What this module is.** `qwen3-asr` (profile kind 12, schedule class 2, the schedule of the
@@ -240,8 +240,8 @@ impl AsrMetadata {
     }
 }
 
-/// **The decoder shapes the profile admits** (closed, one per pinned model): Qwen3-ASR 1.7B's text
-/// model, 28 layers of 2,048 with 16 query and 8 key-value heads of 128.
+/// **Qwen3-ASR 1.7B's decoder shape**: 28 layers of 2,048 with 16 query and 8 key-value heads of 128. The shape a
+/// pool is priced over and the tests' golden; a file is admitted by [`admit_asr_decoder`] over its own shape.
 #[must_use]
 pub fn asr_shapes() -> [ModelShape; 1] {
     [ModelShape {
@@ -262,6 +262,78 @@ pub fn asr_shapes() -> [ModelShape; 1] {
         vocabulary: 151_936,
         recurrence: None,
     }]
+}
+
+/// **A Qwen3-ASR decoder shape the kernels compute** (ADR-0070, 6c): the decoder is the dense `qwen3` block laid out as
+/// a converted `Q8_0` file, so any shape of that block whose widths the products and the attention take is admitted,
+/// whatever release it comes from: no recurrence, routed experts or residual stream; at most 256 layers; the model and
+/// feed-forward widths whole `Q8_0` blocks; a head width a multiple of 32 up to 256 rotated whole; the query heads a
+/// multiple of the key heads; a positive vocabulary and window; a finite positive rotary base and epsilon. Every
+/// refusal names the fact that failed. [`asr_shapes`] is the 1.7B release's shape, which a pool is priced over.
+///
+/// # Errors
+///
+/// A shape outside that rule, named.
+pub fn admit_asr_decoder(shape: &ModelShape) -> ExecutionArtifactResult<()> {
+    let fail = |fact: String| Err(refusal(&format!("a Qwen3-ASR decoder whose {fact}")));
+    if shape.recurrence.is_some() || shape.moe.is_some() || shape.stream.is_some() {
+        return fail("block declares a recurrence, routed experts or a residual stream".into());
+    }
+    if shape.kv_layout.is_some() {
+        return fail("key/value layout is not the dense block's".into());
+    }
+    if shape.layers == 0 || shape.layers > MAX_LAYERS as usize {
+        return fail(format!(
+            "layer count {} is not 1 to {MAX_LAYERS}",
+            shape.layers
+        ));
+    }
+    for (name, width) in [
+        ("model width", shape.hidden),
+        ("feed-forward width", shape.feed_forward),
+    ] {
+        if width == 0 || !width.is_multiple_of(32) || width > MAX_WIDTH as usize {
+            return fail(format!(
+                "{name} {width} is not a positive multiple of 32 up to {MAX_WIDTH}"
+            ));
+        }
+    }
+    if shape.head_dim == 0 || !shape.head_dim.is_multiple_of(32) || shape.head_dim > 256 {
+        return fail(format!(
+            "head width {} is not a multiple of 32 up to 256",
+            shape.head_dim
+        ));
+    }
+    if shape.rotary_dim != shape.head_dim {
+        return fail(format!(
+            "rotary width {} is not its head width {}",
+            shape.rotary_dim, shape.head_dim
+        ));
+    }
+    if shape.query_heads == 0
+        || shape.kv_heads == 0
+        || !shape.query_heads.is_multiple_of(shape.kv_heads)
+    {
+        return fail(format!(
+            "{} query heads are not a positive multiple of its {} key heads",
+            shape.query_heads, shape.kv_heads
+        ));
+    }
+    if shape.kv_heads.checked_mul(shape.head_dim) != Some(shape.kv_elements) {
+        return fail(format!(
+            "key/value width {} is not {} heads of {}",
+            shape.kv_elements, shape.kv_heads, shape.head_dim
+        ));
+    }
+    if shape.vocabulary == 0 || shape.context == 0 {
+        return fail("vocabulary or window is empty".into());
+    }
+    if !(shape.rope_base.is_finite() && shape.rope_base > 0.0)
+        || !(shape.epsilon.is_finite() && shape.epsilon > 0.0)
+    {
+        return fail("rotary base or epsilon is not finite and positive".into());
+    }
+    Ok(())
 }
 
 /// **Every tower source name the block determines**, in byte order.
@@ -420,7 +492,7 @@ pub(super) fn validate_structure(
         || metadata.per_layer_input != 0
         || metadata.architecture_name != ASR_ARCHITECTURE
         || metadata.schedule_class != ASR_SCHEDULE_CLASS
-        || !asr_shapes().contains(&metadata.shape)
+        || admit_asr_decoder(&metadata.shape).is_err()
         || metadata.shape.hidden != audio.projection as usize
         || formats.len() != 2
         || formats.first().is_none_or(|row| row.source_encoding != 9)
@@ -593,7 +665,11 @@ fn decoder_metadata(
         let span = spans
             .iter()
             .find(|span| &span.name == name)
-            .ok_or_else(|| refusal("the file lacks a decoder tensor the shape names"))?;
+            .ok_or_else(|| {
+                refusal(&format!(
+                    "the file lacks the decoder tensor `{name}` its shape names"
+                ))
+            })?;
         sources.push(ResidentMetadataSource {
             name: name.clone(),
             source_artifact_hash: artifact.clone(),
@@ -751,11 +827,19 @@ fn decoder_metadata(
 /// through [`ResidentMetadata::encode`], which checks every rule again.
 pub fn asr_resident_metadata(
     audio: AsrMetadata,
+    decoder_shape: ModelShape,
     model_snapshot_hash: ContentHash,
     source_artifact_hash: &ContentHash,
     spans: &[AsrSourceSpan],
 ) -> ExecutionArtifactResult<ResidentMetadata> {
     audio.admit()?;
+    admit_asr_decoder(&decoder_shape)?;
+    if decoder_shape.hidden != audio.projection as usize {
+        return Err(refusal(&format!(
+            "the audio block projects to {} and the decoder's width is {}",
+            audio.projection, decoder_shape.hidden
+        )));
+    }
     let names = asr_tower_source_names(&audio);
     let (tower_spans, decoder_spans): (Vec<&AsrSourceSpan>, Vec<&AsrSourceSpan>) = spans
         .iter()
@@ -766,7 +850,7 @@ pub fn asr_resident_metadata(
         ));
     }
     let (mut decoder, weights, constants) = decoder_metadata(
-        asr_shapes()[0],
+        decoder_shape,
         model_snapshot_hash,
         source_artifact_hash,
         &decoder_spans,
@@ -776,12 +860,17 @@ pub fn asr_resident_metadata(
         let span = tower_spans
             .iter()
             .find(|span| &span.name == name)
-            .ok_or_else(|| refusal("the file lacks a tensor the audio block names"))?;
+            .ok_or_else(|| {
+                refusal(&format!(
+                    "the file lacks the tower tensor `{name}` its audio block names"
+                ))
+            })?;
         let (dimensions, class) = asr_tower_source_dimensions(&audio, name)?;
         if span.dimensions != dimensions || span.encoding != class {
-            return Err(refusal(
-                "a tower tensor is not the block's dimensions or storage",
-            ));
+            return Err(refusal(&format!(
+                "the tower tensor `{name}` is {:?} in encoding {}, the audio block names {dimensions:?} in encoding {class}",
+                span.dimensions, span.encoding
+            )));
         }
         let (span_kind, rows, columns, block_bytes, alignment, length) =
             super::vision_destination(&dimensions, class)?;

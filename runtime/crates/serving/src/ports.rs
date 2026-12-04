@@ -1335,7 +1335,8 @@ pub trait GraphModel {
 
     /// **Puts one call of several requests on its way** on the seats `seat` leases: a graph that keeps calls in flight
     /// answers before the device has finished, any other runs the call ([`Self::run_many`]). Its answers are
-    /// [`Self::settle`]'s, which the caller owes it before any other word of this graph.
+    /// [`Self::settle`]'s, which the caller owes it before any other word of this graph but another submit on seats of
+    /// its own ([`Self::lease_call`]); calls in flight together may be settled in any order.
     fn submit_many(
         &mut self,
         seat: GraphSeatLease,

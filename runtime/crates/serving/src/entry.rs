@@ -1188,80 +1188,133 @@ impl ServingEntry {
             }
         }
         drop(ready);
-        let mut outcomes = Vec::with_capacity(staged.len());
-        for (_, staged, slot) in staged {
-            let staged = match staged {
-                Ok(staged) => staged,
-                Err(refusal) => {
-                    outcomes.push(Err(refusal));
-                    continue;
-                }
-            };
-            let StagedTensors {
-                context,
-                pinned,
-                configuration,
-                mut trace,
-                opened_at,
-                hold,
-                identifier,
-            } = staged;
-            let (run, width) = match slot {
-                RunSlot::Ran(run, width) => (run, width),
-                RunSlot::Stopped(refusal) => {
-                    // An ordinary contention refusal refunds the request; anything else keeps it counted.
-                    if is_contention(&refusal) {
-                        self.governor.refund(hold);
-                    } else {
-                        self.governor.settle(hold, 0);
-                    }
-                    outcomes.push(Err(refusal));
-                    continue;
-                }
-                RunSlot::Ready => {
-                    self.governor.settle(hold, 0);
-                    outcomes.push(Err(ServingRefusal::GraphRunFault {
-                        subject: "a request without an answer",
-                    }));
-                    continue;
-                }
-            };
-            let checked = (|| -> ServingResult<()> {
-                pinned.still_current(graph.current_versions())?;
-                self.gate.still_authorised(
-                    &context,
-                    clock,
-                    AuthorizedOperationKind::OutboxDispatch,
-                    audit,
-                )?;
-                Ok(())
-            })();
-            self.governor.settle(hold, 0);
-            if let Err(refusal) = checked {
-                outcomes.push(Err(refusal));
-                continue;
-            }
-            trace.entered(FlowStep::ReleaseResources);
-            trace.entered(FlowStep::Finalize);
-            // a raw answer leaves with its client: its storage is trimmed to its bytes and never given back
-            let run = run.trimmed();
-            outcomes.push(Ok(ServingOutcome::Graph(Box::new(TensorGraphAnswer {
-                request: identifier,
-                outputs: run.outputs,
-                alignment_copies: run.alignment_copies,
-                run_wall: run.run_wall,
-                run_width: width,
-                entry_wall: opened_at.elapsed(),
-                configuration,
-                trace,
-                detection: None,
-                pending: None,
-                raw_funding: None,
-                kept: None,
-                funding: run.funding,
-            }))));
-        }
+        let outcomes = staged
+            .into_iter()
+            .map(|(_, staged, slot)| {
+                staged.and_then(|staged| {
+                    self.finish_staged_tensors(staged, slot, graph, clock, audit)
+                })
+            })
+            .collect();
         (outcomes, taken)
+    }
+
+    /// **One raw tensor-graph request staged and its call put on its way** (ABI 67): opened, admitted and admitted by the
+    /// governor as [`Self::serve_tensors`] does, its frame submitted on the graph's own seats ([`GraphModel::submit_many`]).
+    /// On a graph that keeps calls in flight the call is still running on the device when this returns, so a caller may put
+    /// a call of another graph, or another call of this one where it holds a second set of seats, on its way beside it;
+    /// [`Self::finish_tensor`] collects it and finishes the request, and is owed before the graph's next word but a submit.
+    pub fn submit_tensor(
+        &mut self,
+        request: &ServingRequest,
+        ports: &InstalledPorts<'_>,
+        graph: &mut dyn GraphModel,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> HeldTensor {
+        let staged = self.stage_tensors(request, ports, Some(&*graph), clock, audit);
+        let pending = staged.is_ok().then(|| {
+            (|| {
+                let seat = graph.lease_call(1)?;
+                let frame = request.tensor_frame()?;
+                Ok(graph.submit_many(seat, &[frame], &[request.frame_funding()]))
+            })()
+            .unwrap_or_else(|refusal| crate::ports::PendingGraphRun::answered(Err(refusal)))
+        });
+        HeldTensor { staged, pending }
+    }
+
+    /// **The request [`Self::submit_tensor`] put on its way, finished**: its call collected ([`GraphModel::settle`]), checked
+    /// again, settled or refunded as [`Self::serve_tensors`] finishes a request. A call refused for contention (a busy seat or
+    /// run) answers that refusal, which refunds the request; the caller may serve it again once a call it holds is collected.
+    pub fn finish_tensor(
+        &mut self,
+        held: HeldTensor,
+        graph: &mut dyn GraphModel,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<ServingOutcome> {
+        let HeldTensor { staged, pending } = held;
+        let slot = match pending {
+            Some(pending) => match graph.settle(pending) {
+                Ok(mut runs) if runs.len() == 1 => RunSlot::Ran(runs.remove(0), 1),
+                Ok(_) => RunSlot::Stopped(ServingRefusal::GraphRunFault {
+                    subject: "answered count",
+                }),
+                Err(refusal) => RunSlot::Stopped(refusal),
+            },
+            None => RunSlot::Ready,
+        };
+        staged.and_then(|staged| self.finish_staged_tensors(staged, slot, graph, clock, audit))
+    }
+
+    /// One staged raw request after its call: checked again, settled or refunded, and answered.
+    fn finish_staged_tensors(
+        &mut self,
+        staged: StagedTensors,
+        slot: RunSlot,
+        graph: &mut dyn GraphModel,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<ServingOutcome> {
+        let StagedTensors {
+            context,
+            pinned,
+            configuration,
+            mut trace,
+            opened_at,
+            hold,
+            identifier,
+        } = staged;
+        let (run, width) = match slot {
+            RunSlot::Ran(run, width) => (run, width),
+            RunSlot::Stopped(refusal) => {
+                // An ordinary contention refusal refunds the request; anything else keeps it counted.
+                if is_contention(&refusal) {
+                    self.governor.refund(hold);
+                } else {
+                    self.governor.settle(hold, 0);
+                }
+                return Err(refusal);
+            }
+            RunSlot::Ready => {
+                self.governor.settle(hold, 0);
+                return Err(ServingRefusal::GraphRunFault {
+                    subject: "a request without an answer",
+                });
+            }
+        };
+        let checked = (|| -> ServingResult<()> {
+            pinned.still_current(graph.current_versions())?;
+            self.gate.still_authorised(
+                &context,
+                clock,
+                AuthorizedOperationKind::OutboxDispatch,
+                audit,
+            )?;
+            Ok(())
+        })();
+        self.governor.settle(hold, 0);
+        checked?;
+        trace.entered(FlowStep::ReleaseResources);
+        trace.entered(FlowStep::Finalize);
+        // a raw answer leaves with its client: its storage is trimmed to its bytes and never given back
+        let run = run.trimmed();
+        Ok(ServingOutcome::Graph(Box::new(TensorGraphAnswer {
+            request: identifier,
+            outputs: run.outputs,
+            alignment_copies: run.alignment_copies,
+            run_wall: run.run_wall,
+            run_width: width,
+            entry_wall: opened_at.elapsed(),
+            configuration,
+            trace,
+            detection: None,
+            pending: None,
+            raw_funding: None,
+            kept: None,
+            funding: run.funding,
+        })))
     }
 
     /// One raw request up to its run: opened, its frame admitted against the ports, authorised
@@ -3241,6 +3294,16 @@ struct GraphOpened {
 }
 
 /// A raw tensor request admitted and waiting for its run (G2).
+/// **A raw tensor-graph request on its way** ([`ServingEntry::submit_tensor`]): what staging it established (or its refusal) and
+/// its call, in flight or answered at its submit. Owed [`ServingEntry::finish_tensor`] on the same graph.
+/// No drop guard: a held request dropped unfinished keeps its governor hold, and its call stays the graph's until the
+/// graph's next submit collects it as stranded; every caller finishes what it holds (the voice loop on every path).
+#[must_use = "a submitted request is owed its finish"]
+pub struct HeldTensor {
+    staged: ServingResult<StagedTensors>,
+    pending: Option<crate::ports::PendingGraphRun>,
+}
+
 struct StagedTensors {
     context: SecurityContext,
     pinned: crate::ports::GraphPinnedVersions,

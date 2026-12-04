@@ -174,10 +174,21 @@ pub fn sinusoid_table(rows: usize, half: usize) -> Vec<f32> {
     table
 }
 
+/// **The converter's golden** (ADR-0070: a download and a conversion check it, admission never does). The
+/// converted release file's length: the identity of `Qwen/Qwen3-ASR-1.7B` at revision
+/// `7278e1e70fe206f11671096ffdd38061171dd6e5` converted by `convert_qwen3_asr` (decoder `Q8_0`,
+/// tower `BF16` as stored).
+pub const QWEN3_ASR_LENGTH: u64 = 2_470_107_744;
+/// The converted release file's SHA-256 (`dc520158…9f40`).
+pub const QWEN3_ASR_SHA256: [u8; 32] = [
+    0xdc, 0x52, 0x01, 0x58, 0xb2, 0x4d, 0x22, 0x0b, 0x1f, 0x64, 0xf2, 0x42, 0x44, 0x64, 0x87, 0x6f,
+    0x18, 0x2a, 0xb5, 0x7d, 0xd1, 0x4e, 0xa9, 0x63, 0x3d, 0xca, 0x20, 0x3e, 0xe7, 0xb1, 0x9f, 0x40,
+];
+
 /// **Converts the pinned release in `source` into `output`.** Every source file is proven against
 /// the lineage first; the file is written beside `output` and renamed into place when complete.
 /// The report's `matches_profile` says whether the written file is the identity
-/// [`crate::qwen3_asr_artifact::QWEN3_ASR_SHA256`] pins.
+/// [`QWEN3_ASR_SHA256`] pins (the converter's golden; admission compares no digest).
 ///
 /// # Errors
 ///
@@ -419,8 +430,7 @@ pub fn convert_qwen3_asr(source: &Path, output: &Path) -> ServingResult<Conversi
         (audio("layer_norm_epsilon"), WrittenValue::Float32(1.0e-5)),
     ]);
     let mut report = write_converted(output, &metadata, &planned, &used, &computed)?;
-    report.matches_profile = report.bytes == crate::qwen3_asr_artifact::QWEN3_ASR_LENGTH
-        && report.sha256 == crate::qwen3_asr_artifact::QWEN3_ASR_SHA256;
+    report.matches_profile = report.bytes == QWEN3_ASR_LENGTH && report.sha256 == QWEN3_ASR_SHA256;
     Ok(report)
 }
 

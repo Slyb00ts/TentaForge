@@ -1413,9 +1413,11 @@ fn detection_of(
 /// Four detections (three different photographs, one repeated) and four raw frames of different content run once each alone and then
 /// as one group through `run_detections` and `serve_tensors`: every group answer equals its solo answer (the detections as the profile's
 /// answer, the frames as their output bytes), the call carried all four (`run_width`), and the contents do differ from one another.
+/// Two raw frames put on their way one after the other (`submit_tensor`, ABI 67) and finished in the other order (`finish_tensor`)
+/// answer their solo bytes too, both calls holding their own seats in between where the graph keeps calls in flight.
 ///
 /// **Mutations.** Hand the outcome of a request to another request of the group (reversed, rotated), or stop a request's outputs
-/// reaching its own answer: an answer differs from its solo one.
+/// reaching its own answer, or finish a held request into the other's call: an answer differs from its solo one.
 #[test]
 fn a_group_of_different_requests_answers_each_what_it_answers_alone() {
     let bytes = yunet();
@@ -1579,6 +1581,43 @@ fn a_group_of_different_requests_answers_each_what_it_answers_alone() {
             );
         }
         drop(requests);
+        // two requests put on their way one after the other (ABI 67) and finished in the other order answer their solo bytes;
+        // in process both calls are in flight on their own seats between the submits and the finishes
+        let (early, late) = (raw(periods[0]), raw(periods[1]));
+        let early_held =
+            front
+                .entry
+                .submit_tensor(&early, &ports, &mut yunet, &clock(), &mut front.audit);
+        let late_held =
+            front
+                .entry
+                .submit_tensor(&late, &ports, &mut yunet, &clock(), &mut front.audit);
+        if yunet.keeps_calls_in_flight() {
+            assert_eq!(
+                yunet.seats().leased(),
+                2,
+                "{mode}: both calls hold their seats"
+            );
+        }
+        let late_answer = front
+            .entry
+            .finish_tensor(late_held, &mut yunet, &clock(), &mut front.audit)
+            .unwrap_or_else(|r| panic!("{mode} the later call: {r:?}"));
+        let early_answer = front
+            .entry
+            .finish_tensor(early_held, &mut yunet, &clock(), &mut front.audit)
+            .unwrap_or_else(|r| panic!("{mode} the earlier call: {r:?}"));
+        assert_eq!(
+            bytes_of(early_answer),
+            (1, solo[0].clone()),
+            "{mode}: the earlier call"
+        );
+        assert_eq!(
+            bytes_of(late_answer),
+            (1, solo[1].clone()),
+            "{mode}: the later call"
+        );
+        drop((early, late));
         assert_eq!(account.transient(), 0, "{mode}");
         assert_eq!(account.charged(), held, "{mode}");
         assert_eq!(yunet.seats().leased(), 0, "{mode}");

@@ -8919,6 +8919,37 @@ impl GraphFront {
             .map_err(refusal_as_io)
     }
 
+    /// **[`Self::serve`]'s first half for one raw tensor request** (ABI 67): staged and its call put on its way on `graph`
+    /// (`tenta_serving::ServingEntry::submit_tensor`); [`Self::finish`] is owed on the same graph.
+    pub fn submit(
+        &mut self,
+        request: &ServingRequest,
+        graph: &mut dyn tenta_serving::GraphModel,
+    ) -> io::Result<tenta_serving::entry::HeldTensor> {
+        crate::admits_a_serving_composition()?;
+        let ports = InstalledPorts {
+            verifier: Some(&self.operator),
+            template: None,
+            encoder: None,
+            catalog: Some(&self.catalog),
+        };
+        Ok(self
+            .entry
+            .submit_tensor(request, &ports, graph, &self.clock, &mut self.audit))
+    }
+
+    /// **[`Self::submit`]'s request finished**: its call collected and its answer checked
+    /// (`tenta_serving::ServingEntry::finish_tensor`); a contention refusal is the entry's own, so the caller may serve the
+    /// request again.
+    pub fn finish(
+        &mut self,
+        held: tenta_serving::entry::HeldTensor,
+        graph: &mut dyn tenta_serving::GraphModel,
+    ) -> tenta_serving::ServingResult<ServingOutcome> {
+        self.entry
+            .finish_tensor(held, graph, &self.clock, &mut self.audit)
+    }
+
     /// **`tenta serve` over graph models, receiving off the loop** (S4d2): this thread is the
     /// one serving loop and owns the entry and every graph; bodies, image decodes and answer
     /// writes run on the server's bounded reader threads. `requests` requests (`0`: until the

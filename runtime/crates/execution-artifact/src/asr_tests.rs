@@ -57,11 +57,16 @@ fn source_hash(value: u8) -> ContentHash {
 
 /// The decoder of the real shape as the dense `qwen3` table lays a converted file out.
 fn decoder() -> ResidentMetadata {
+    decoder_of(asr_shapes()[0])
+}
+
+/// A decoder of `shape` as the dense `qwen3` table lays a converted file out.
+fn decoder_of(shape: ModelShape) -> ResidentMetadata {
     typed_producer_metadata_with_dense_variants(
         ResidentProfileKind::Qwen3Dense,
         false,
         false,
-        Some(asr_shapes()[0]),
+        Some(shape),
     )
 }
 
@@ -99,8 +104,16 @@ fn encoded(metadata: &ResidentMetadata) -> ExecutionArtifactResult<Vec<u8>> {
 }
 
 fn small_model() -> ResidentMetadata {
-    let decoder = decoder();
-    let audio = small_audio();
+    small_model_of(asr_shapes()[0]).expect("the small model")
+}
+
+/// The small tower beside a decoder of `shape`, the tower projecting to the decoder's width.
+fn small_model_of(shape: ModelShape) -> ExecutionArtifactResult<ResidentMetadata> {
+    let decoder = decoder_of(shape);
+    let audio = AsrMetadata {
+        projection: u32::try_from(shape.hidden).expect("a width"),
+        ..small_audio()
+    };
     let mut spans: Vec<AsrSourceSpan> = decoder
         .sources
         .iter()
@@ -116,11 +129,11 @@ fn small_model() -> ResidentMetadata {
     spans.extend(tower_spans(&audio, &decoder));
     asr_resident_metadata(
         audio,
+        decoder.shape,
         decoder.model_snapshot_hash.clone(),
         &decoder.sources[0].source_artifact_hash,
         &spans,
     )
-    .expect("the small model")
 }
 
 /// The decoder half of the builder's metadata is the dense `qwen3` table's own layout of a converted file: every destination field,
@@ -349,9 +362,11 @@ fn every_rule_of_the_amendment_refuses_its_own_violation() {
         reason_of(&projection)
     );
 
-    // a decoder shape no model declares
+    // a decoder shape the kernels do not compute (a head width the attention does not take)
     let mut shape = good.clone();
-    shape.shape.layers = 27;
+    shape.shape.head_dim = 80;
+    shape.shape.rotary_dim = 80;
+    shape.shape.kv_elements = 8 * 80;
     assert!(
         reason_of(&shape).contains("header is not canonical"),
         "{}",
@@ -419,4 +434,106 @@ fn every_rule_of_the_amendment_refuses_its_own_violation() {
         "{}",
         reason_of(&missing)
     );
+}
+
+/// **Any decoder shape the kernels compute is admitted, another refused by the fact that failed** (ADR-0070, 6c): a
+/// smaller `qwen3` decoder beside the tower builds, encodes and decodes as the 1.7B's does; a head width the attention
+/// does not take, a rotary narrower than the head, grouped heads that do not divide and a routed block are each refused
+/// by name, before anything is laid out.
+#[test]
+fn any_decoder_shape_the_kernels_compute_is_admitted_and_another_is_refused_by_name() {
+    let smaller = ModelShape {
+        layers: 4,
+        hidden: 1_024,
+        feed_forward: 3_072,
+        query_heads: 16,
+        kv_heads: 8,
+        head_dim: 64,
+        kv_elements: 512,
+        rotary_dim: 64,
+        rope_base: 500_000.0,
+        ..asr_shapes()[0]
+    };
+    let metadata = small_model_of(smaller).expect("a smaller decoder is admitted");
+    let wire = encoded(&metadata).expect("and encodes");
+    let decoded = ResidentMetadata::decode(&wire, &context(&metadata, &wire, profile("qwen3-asr")))
+        .expect("and decodes against its manifest");
+    assert_eq!(decoded.shape, smaller);
+
+    // refused at the builder's first word, before a span is read
+    let refused = |shape: ModelShape| {
+        let metadata = small_model();
+        asr_resident_metadata(
+            AsrMetadata {
+                projection: u32::try_from(shape.hidden).expect("a width"),
+                ..small_audio()
+            },
+            shape,
+            metadata.model_snapshot_hash.clone(),
+            &metadata.sources[0].source_artifact_hash,
+            &[],
+        )
+        .expect_err("refused")
+        .to_string()
+    };
+    let reason = refused(ModelShape {
+        head_dim: 80,
+        kv_elements: 8 * 80,
+        rotary_dim: 80,
+        ..asr_shapes()[0]
+    });
+    assert!(reason.contains("head width 80"), "{reason}");
+    let reason = refused(ModelShape {
+        rotary_dim: 64,
+        ..asr_shapes()[0]
+    });
+    assert!(reason.contains("rotary width 64"), "{reason}");
+    let reason = refused(ModelShape {
+        query_heads: 12,
+        ..asr_shapes()[0]
+    });
+    assert!(reason.contains("12 query heads"), "{reason}");
+    let reason = refused(ModelShape {
+        feed_forward: 6_100,
+        ..asr_shapes()[0]
+    });
+    assert!(reason.contains("feed-forward width 6100"), "{reason}");
+    assert!(admit_asr_decoder(&asr_shapes()[0]).is_ok());
+}
+
+/// **A tower tensor of the wrong dimensions is refused by its name** and what the audio block names for it.
+#[test]
+fn a_tower_tensor_of_the_wrong_dimensions_is_refused_by_name() {
+    let decoder = decoder();
+    let audio = small_audio();
+    let mut spans: Vec<AsrSourceSpan> = decoder
+        .sources
+        .iter()
+        .map(|source| AsrSourceSpan {
+            name: source.name.clone(),
+            offset: source.source_byte_offset,
+            length: source.source_byte_length,
+            dimensions: source.source_dimensions.clone(),
+            encoding: source.source_encoding,
+            content_hash: source.source_content_hash.clone(),
+        })
+        .collect();
+    let mut tower = tower_spans(&audio, &decoder);
+    let wrong = tower
+        .iter_mut()
+        .find(|span| span.name.ends_with("blk.0.attn_q.weight"))
+        .expect("the query plane");
+    wrong.dimensions.reverse();
+    wrong.dimensions[0] += 1;
+    spans.extend(tower);
+    let reason = asr_resident_metadata(
+        audio,
+        decoder.shape,
+        decoder.model_snapshot_hash.clone(),
+        &decoder.sources[0].source_artifact_hash,
+        &spans,
+    )
+    .expect_err("refused")
+    .to_string();
+    assert!(reason.contains("blk.0.attn_q.weight"), "{reason}");
 }

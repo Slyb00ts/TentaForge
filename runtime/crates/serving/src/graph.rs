@@ -1186,8 +1186,10 @@ fn byte_input_profile(digest: &[u8; 32], realization: &str) -> Option<&'static P
 /// The most seats, and requests in one `run_graph` call, a graph load may name (the plugin ABI's bound).
 pub const MAX_GRAPH_SEATS: u32 = tenta_device::plugin::graph::GRAPH_MAX_REQUESTS;
 
-/// **The widest load the admission allows of `(seats, max_requests)`** (G1): both are cut to
-/// `GRAPH_WORK_CAP / work_per_request`, at least one. A graph the shared admission does not
+/// **The widest load the admission allows of `(seats, max_requests)`** (G1): the call width is cut to
+/// `GRAPH_WORK_CAP / work_per_request`, at least one; the seats to what the calls a device keeps in flight at that
+/// figure can hold (`GRAPH_MAX_IN_FLIGHT` times it), since a seat adds no work to a call (the cap bounds one call,
+/// and the seats are priced by their arenas; ADR-0047 amendment of 2026-12-04). A graph the shared admission does not
 /// plan (an operation outside its table) is left as asked and the backend admits or refuses it as
 /// before. A caller that asks for one seat and one request is never touched. The table is the
 /// backend's ([`tenta_schedule::graph::backend_realizations`]).
@@ -1210,7 +1212,11 @@ fn admitted_width(
     };
     let most = tenta_schedule::graph::GRAPH_WORK_CAP / program.work_per_request.max(1);
     let most = u32::try_from(most).unwrap_or(u32::MAX).max(1);
-    (seats.min(most), max_requests.min(most))
+    let in_flight = u32::try_from(tenta_device::plugin::graph::GRAPH_MAX_IN_FLIGHT).unwrap_or(1);
+    (
+        seats.min(most.saturating_mul(in_flight)),
+        max_requests.min(most),
+    )
 }
 
 /// **The seats a graph family is loaded with, and the width of its `run_graph` call** (ADR-0047,
@@ -4211,12 +4217,13 @@ mod tests {
     /// **A graph family loads with its table's seats and call width, cut to what the admission
     /// allows** (G1): NVIDIA, AMD and the Apple GPU take their rows of the measured table (and
     /// NVIDIA recognition at 8 seats); the CPU keeps one seat and widens only the recognition
-    /// call; a file no family lists keeps one of each. The table is an upper bound: a request for more seats than
-    /// `GRAPH_WORK_CAP / work_per_request` is cut to that figure, a request for one is left alone,
-    /// and a head the shared admission does not plan keeps what was asked.
+    /// call; a file no family lists keeps one of each. The table is an upper bound: a call wider than
+    /// `GRAPH_WORK_CAP / work_per_request` is cut to that figure and the seats to two calls in flight of that
+    /// figure (a seat adds no work to a call), a request for one is left alone, and a head the shared admission does not plan keeps
+    /// what was asked.
     ///
-    /// **Mutation.** Take the table for every backend, drop the cut, or cut a (1, 1) load: a figure
-    /// below changes.
+    /// **Mutation.** Take the table for every backend, drop the width's cut, cut the seats, or cut a (1, 1) load: a
+    /// figure below changes.
     #[test]
     fn a_family_loads_with_its_table_cut_to_what_the_admission_allows() {
         use tenta_tensor_processors::{PPOCR_REC_PICK_SOURCE, YUNET};
@@ -4341,12 +4348,17 @@ mod tests {
         );
         assert_eq!(
             super::admitted_width(&head, 4, 4, "any"),
-            (4.min(most), 4.min(most))
+            (4.min(2 * most), 4.min(most))
+        );
+        assert_eq!(
+            super::admitted_width(&head, 2 * most, u32::MAX, "any"),
+            (2 * most, most),
+            "the width is cut to the cap, the seats to two calls of it"
         );
         assert_eq!(
             super::admitted_width(&head, u32::MAX, 2, "any"),
-            (most, 2.min(most)),
-            "the seats and the width are cut separately"
+            (2 * most, 2.min(most)),
+            "the seats are cut to two calls at the cap"
         );
         assert!(
             u64::from(most) * work <= tenta_schedule::graph::GRAPH_WORK_CAP,

@@ -7,8 +7,8 @@
 //! **A Supertonic voice is a bundle of four ONNX graphs and a host pipeline** (TF-P02-082). The bundle is a directory in the public release's layout
 //! (`onnx/{duration_predictor,text_encoder,vector_estimator,vocoder}.onnx`, `onnx/unicode_indexer.json`, and the styles in `voice_styles/*.json`).
 //! There is **no new ABI group**: the graphs run through `TensorGraph` (group 21), each as a `ServedGraph`
-//! specialised at its shape, and every graph call is one request through the one entry (`GraphFront::serve`), funded from the graph account, exactly as
-//! `/v1/tensors` is. The pipeline between them is [`tenta_tts::supertonic`], the same on every backend.
+//! specialised at its shape, and every graph call is one request through the one entry (`GraphFront::submit` and `GraphFront::finish`), funded from the
+//! graph account, exactly as `/v1/tensors` is; up to two calls are on their way at once where the device keeps calls in flight (ABI 67). The pipeline between them is [`tenta_tts::supertonic`], the same on every backend.
 //!
 //! Loads (`design note of 2026-11-02`, the buckets of 2026-12-03): every [`CallShape::loads`] of each graph, from the shared table of
 //! [`tenta_tts::supertonic::TEXT_BUCKETS`] and [`tenta_tts::supertonic::LATENT_BUCKETS`]: the duration predictor and the text encoder at each text bucket,
@@ -147,7 +147,7 @@ impl ServedRunner<'_, '_, '_> {
             .any(|slot| slot.graph == graph && slot.shape == shape && slot.batch == batch)
     }
 
-    /// One call of `graph` at `shape` carrying `batch` rows: the first output, flat, rows one after another.
+    /// One call of `graph` at `shape` carrying `batch` rows, run to its end: the first output, flat, rows one after another.
     fn call(
         &mut self,
         graph: Graph,
@@ -155,16 +155,31 @@ impl ServedRunner<'_, '_, '_> {
         batch: usize,
         inputs: &[Tensor],
     ) -> Result<Vec<f32>, TtsRefusal> {
-        let slot = self
+        let flying = self.submit(graph, shape, batch, inputs)?;
+        self.finish(flying)
+            .map_err(|refusal| TtsRefusal(refusal.to_string()))
+    }
+
+    /// **One call put on its way** (ABI 67): its request built and submitted through the entry on its shape's graph, which
+    /// keeps it in flight where the device does; [`Self::finish`] is owed.
+    fn submit(
+        &mut self,
+        graph: Graph,
+        shape: CallShape,
+        batch: usize,
+        inputs: &[Tensor],
+    ) -> Result<Flying, TtsRefusal> {
+        let at = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.graph == graph && slot.shape == shape && slot.batch == batch)
+            .iter()
+            .position(|slot| slot.graph == graph && slot.shape == shape && slot.batch == batch)
             .ok_or_else(|| {
                 TtsRefusal(format!(
                     "the voice has no {graph:?} at {} ids, {} frames and {batch} rows",
                     shape.text, shape.latent
                 ))
             })?;
+        let slot = &mut self.slots[at];
         let body = tensor_frame(GraphModel::model(&slot.served), inputs);
         let funding = self
             .account
@@ -175,19 +190,35 @@ impl ServedRunner<'_, '_, '_> {
         let request =
             ServingRequest::received_tensor_graph(self.front.operator().presented(), body, funding)
                 .map_err(|refusal| TtsRefusal(refusal.to_string()))?;
-        let outcome = self
+        let held = self
             .front
-            .serve(&request, &mut slot.served)
+            .submit(&request, &mut slot.served)
             .map_err(|error| TtsRefusal(error.to_string()))?;
+        Ok(Flying { at, request, held })
+    }
+
+    /// **A call [`Self::submit`] put on its way, collected**: the first output, flat, rows one after another; a refusal is the
+    /// entry's own, so the caller can tell a busy seat or run (contention) from a fault.
+    fn finish(&mut self, flying: Flying) -> Result<Vec<f32>, ServingRefusal> {
+        let Flying { at, request, held } = flying;
+        let slot = self
+            .slots
+            .get_mut(at)
+            .ok_or(ServingRefusal::GraphRunFault { subject: "a slot" })?;
+        let outcome = self.front.finish(held, &mut slot.served);
+        drop(request);
+        let outcome = outcome?;
         let ServingOutcome::Graph(answer) = &outcome else {
-            return Err(TtsRefusal(
-                "a graph request was answered as text".to_owned(),
-            ));
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "a graph request answered as text",
+            });
         };
         let tensor = answer
             .outputs()
             .first()
-            .ok_or_else(|| TtsRefusal("a graph answered no tensor".to_owned()))?;
+            .ok_or(ServingRefusal::GraphRunFault {
+                subject: "a graph answered no tensor",
+            })?;
         Ok(tensor
             .bytes
             .as_chunks::<4>()
@@ -196,6 +227,13 @@ impl ServedRunner<'_, '_, '_> {
             .map(|word| f32::from_le_bytes(*word))
             .collect())
     }
+}
+
+/// **A call on its way**: the slot it runs on, its request (kept until the call is collected) and the entry's hold of it.
+struct Flying {
+    at: usize,
+    request: ServingRequest,
+    held: tenta_serving::entry::HeldTensor,
 }
 
 impl GraphRunner for ServedRunner<'_, '_, '_> {
@@ -529,7 +567,8 @@ impl SpeechModel for VoiceModel<'_, '_> {
 
     /// **Speaks several requests at once, their estimator steps sharing a call.** Each request has a thread that runs the host half of its pipeline
     /// and posts its graph calls here; this thread (the one that touches the plugin) waits until every thread is waiting for it, then runs what they
-    /// posted: the estimator's calls at one bucket as one call of the most rows loaded that they fill ([`BATCH_ROWS`]), every other call as it is. A row of a batch is its own request's
+    /// posted: the estimator's calls at one bucket as one call of the most rows loaded that they fill ([`BATCH_ROWS`]), every other call as it is,
+    /// two calls on their way at once ([`IN_FLIGHT`]). A row of a batch is its own request's
     /// call, so its bits do not depend on who it was batched with.
     fn synthesize_stream(
         &mut self,
@@ -618,11 +657,46 @@ impl SpeechModel for VoiceModel<'_, '_> {
     }
 }
 
+/// The calls the voice loop keeps on their way at once (ABI 67's two calls in flight a device): a round's next call is submitted
+/// while the one before it runs, so the device runs two calls' kernels side by side.
+const IN_FLIGHT: usize = 2;
+
 /// **Runs the calls the request threads posted**: estimator calls of one shape as one call of the most rows loaded that they fill
-/// ([`BATCH_ROWS`]; a batch that is refused is run as its calls one by one, which answer the same bits), every other call alone, in the
-/// order they were posted.
+/// ([`BATCH_ROWS`]), every other call alone, submitted in the order they were posted with up to [`IN_FLIGHT`] on their way at once
+/// (each call on its own seats, so its bits are those it has alone). A call refused for contention (its graph's seats or the
+/// device's calls all held) is run again once every call on its way is collected; a batch that is otherwise refused is run as its
+/// calls one by one, which answer the same bits.
 fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
+    let mut flying: std::collections::VecDeque<(Vec<Call>, Result<Flying, TtsRefusal>)> =
+        std::collections::VecDeque::new();
+    let mut again: Vec<Vec<Call>> = Vec::new();
+    for group in group_calls(runner, calls) {
+        if flying.len() == IN_FLIGHT
+            && let Some((landing, call)) = flying.pop_front()
+        {
+            land(runner, landing, call, &mut again);
+        }
+        let submitted = submit_group(runner, &group);
+        flying.push_back((group, submitted));
+    }
+    while let Some((landing, call)) = flying.pop_front() {
+        land(runner, landing, call, &mut again);
+    }
+    for group in again {
+        let answered = submit_group(runner, &group).and_then(|call| {
+            runner
+                .finish(call)
+                .map_err(|refusal| TtsRefusal(refusal.to_string()))
+        });
+        answer_group(runner, group, answered);
+    }
+}
+
+/// **A round's calls as the calls the loop submits**: estimator calls of one shape gathered into the most rows loaded that they
+/// fill, the rest the same way, every other call alone, in the order of each group's first call.
+fn group_calls(runner: &ServedRunner<'_, '_, '_>, calls: Vec<Call>) -> Vec<Vec<Call>> {
     let mut calls: Vec<Option<Call>> = calls.into_iter().map(Some).collect();
+    let mut groups = Vec::new();
     for at in 0..calls.len() {
         let Some(first) = calls.get_mut(at).and_then(Option::take) else {
             continue;
@@ -650,31 +724,85 @@ fn run_pending(runner: &mut ServedRunner<'_, '_, '_>, calls: Vec<Call>) {
                 .take(rows - 1)
                 .filter_map(|other| calls.get_mut(other).and_then(Option::take)),
         );
-        if group.len() == 1 {
-            let first = group.remove(0);
-            let answer = runner.call(first.graph, first.shape, 1, &first.inputs);
-            drop(first.reply.send(answer));
-            continue;
-        }
-        let (graph, shape) = (group[0].graph, group[0].shape);
-        let inputs: Vec<&[Tensor]> = group.iter().map(|call| call.inputs.as_slice()).collect();
-        let stacked = stack(&inputs);
-        let outputs = runner
-            .call(graph, shape, group.len(), &stacked)
-            .ok()
-            .and_then(|output| unstack(&output, group.len()))
-            .filter(|outputs| outputs.len() == group.len());
-        match outputs {
-            Some(outputs) => {
-                for (call, output) in group.into_iter().zip(outputs) {
-                    drop(call.reply.send(Ok(output)));
-                }
+        groups.push(group);
+    }
+    groups
+}
+
+/// One group's call put on its way: its calls' inputs stacked into one call of as many rows (one call is its own inputs).
+fn submit_group(
+    runner: &mut ServedRunner<'_, '_, '_>,
+    group: &[Call],
+) -> Result<Flying, TtsRefusal> {
+    let first = group
+        .first()
+        .ok_or_else(|| TtsRefusal("an empty group".to_owned()))?;
+    if group.len() == 1 {
+        return runner.submit(first.graph, first.shape, 1, &first.inputs);
+    }
+    let inputs: Vec<&[Tensor]> = group.iter().map(|call| call.inputs.as_slice()).collect();
+    runner.submit(first.graph, first.shape, group.len(), &stack(&inputs))
+}
+
+/// **A group's call collected and answered**: a contention refusal sends the group to be run again once nothing is on its way.
+fn land(
+    runner: &mut ServedRunner<'_, '_, '_>,
+    group: Vec<Call>,
+    call: Result<Flying, TtsRefusal>,
+    again: &mut Vec<Vec<Call>>,
+) {
+    let answered = match call {
+        Ok(call) => match runner.finish(call) {
+            Ok(output) => Ok(output),
+            Err(refusal) if is_contention(&refusal) => {
+                again.push(group);
+                return;
             }
-            None => {
-                for call in group {
-                    let answer = runner.call(call.graph, call.shape, 1, &call.inputs);
-                    drop(call.reply.send(answer));
-                }
+            Err(refusal) => Err(TtsRefusal(refusal.to_string())),
+        },
+        Err(refusal) => Err(refusal),
+    };
+    answer_group(runner, group, answered);
+}
+
+/// A busy seat, run or account growth: retryable, with no effect.
+fn is_contention(refusal: &ServingRefusal) -> bool {
+    matches!(
+        refusal,
+        ServingRefusal::GraphBusy(_)
+            | ServingRefusal::GraphMemoryBusy(_)
+            | ServingRefusal::GraphSeatsBusy { .. }
+    )
+}
+
+/// **A group's answer to its calls**: one call takes the output as it is; a batch's output is cut into its rows, each call taking
+/// its own, and a batch with no answer is run as its calls one by one.
+fn answer_group(
+    runner: &mut ServedRunner<'_, '_, '_>,
+    group: Vec<Call>,
+    answered: Result<Vec<f32>, TtsRefusal>,
+) {
+    let mut group = group;
+    if group.len() == 1
+        && let Some(call) = group.pop()
+    {
+        drop(call.reply.send(answered));
+        return;
+    }
+    let rows = answered
+        .ok()
+        .and_then(|output| unstack(&output, group.len()))
+        .filter(|rows| rows.len() == group.len());
+    match rows {
+        Some(rows) => {
+            for (call, row) in group.into_iter().zip(rows) {
+                drop(call.reply.send(Ok(row)));
+            }
+        }
+        None => {
+            for call in group {
+                let answer = runner.call(call.graph, call.shape, 1, &call.inputs);
+                drop(call.reply.send(answer));
             }
         }
     }

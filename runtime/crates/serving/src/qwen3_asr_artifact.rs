@@ -1,13 +1,13 @@
 // =============================================================================
 // File: qwen3_asr_artifact.rs
-// Description: The Qwen3-ASR resident artifact (ADR-0016 amendment of 2026-11-05, TF-P02-104): the audio block, the sources and the manifest of `qwen3-asr`, built from the workspace's one GGUF reader over the converted release file and the file's own payload bytes, after the file is checked against the length and SHA-256 pinned here.
+// Description: The Qwen3-ASR resident artifact (ADR-0016 amendment of 2026-11-05, TF-P02-104): the audio block, the sources and the manifest of `qwen3-asr`, built from the workspace's one GGUF reader over the converted release file and the file's own payload bytes, after the file is recognised by its own keys and tensors (ADR-0070).
 // Example: let (artifact, bytes) = qwen3_asr_artifact_from_path(path)?;
 // =============================================================================
 
 //! **What this is.** The host half of loading Qwen3-ASR through the one path, beside
 //! `whisper_artifact.rs` and `vision_artifact.rs`, not through the frozen-profile list (ADR-0016
 //! amendment of 2026-11-05, section 6). The GGUF reader admits the converted file; this module
-//! holds it to the pinned identity, reads the audio block from the `qwen3asr.audio.*` keys the
+//! recognises it by its own keys (a `qwen3` decoder of a shape the kernels compute), reads the audio block from the `qwen3asr.audio.*` keys the
 //! converter wrote, names every tensor as the profile names it, lets `tenta-execution-artifact`
 //! lay the decoder out as the dense `qwen3` table lays out a converted file and place the tower
 //! after it, and finalizes the manifest over the leaves of the resident bytes (the decoder's
@@ -35,15 +35,31 @@ pub const QWEN3_ASR_PROFILE: &str = "qwen3-asr";
 /// The subject a Qwen3-ASR artifact's refusals name.
 const SUBJECT: &str = "qwen3-asr artifact";
 
-/// The converted release file's length: the identity of `Qwen/Qwen3-ASR-1.7B` at revision
-/// `7278e1e70fe206f11671096ffdd38061171dd6e5` converted by `convert_qwen3_asr` (decoder `Q8_0`,
-/// tower `BF16` as stored).
-pub const QWEN3_ASR_LENGTH: u64 = 2_470_107_744;
-/// The converted release file's SHA-256 (`dc520158…9f40`).
-pub const QWEN3_ASR_SHA256: [u8; 32] = [
-    0xdc, 0x52, 0x01, 0x58, 0xb2, 0x4d, 0x22, 0x0b, 0x1f, 0x64, 0xf2, 0x42, 0x44, 0x64, 0x87, 0x6f,
-    0x18, 0x2a, 0xb5, 0x7d, 0xd1, 0x4e, 0xa9, 0x63, 0x3d, 0xca, 0x20, 0x3e, 0xe7, 0xb1, 0x9f, 0x40,
-];
+/// **The file is a Qwen3-ASR file by its own keys** (ADR-0070, 6c): `general.architecture` names the dense `qwen3`
+/// decoder, its `qwen3.*` keys give a shape, and that shape is the decoder this profile computes (layers, widths,
+/// heads, vocabulary, rotary base and epsilon). The audio block and every tensor's name, dimensions and encoding are
+/// held to the `qwen3asr.audio.*` keys and that shape after it. No length or digest is compared: a fine-tune of the
+/// same base is admitted, its content hash its own.
+fn recognise_decoder(document: &GgufDocument) -> ServingResult<tenta_core_types::ModelShape> {
+    let architecture = document
+        .metadata("general.architecture")
+        .and_then(|value| match value {
+            MetadataValue::String(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| refusal("the file names no general.architecture"))?;
+    if architecture != "qwen3" {
+        return Err(refusal(format!(
+            "general.architecture is `{architecture}`, a Qwen3-ASR decoder is `qwen3`"
+        )));
+    }
+    let shape =
+        tenta_model_formats::read_shape(document, tenta_core_types::ModelFamily::Qwen3Dense)
+            .map_err(|error| refusal(format!("the decoder's qwen3 keys: {error}")))?;
+    tenta_execution_artifact::admit_asr_decoder(&shape)
+        .map_err(|error| refusal(error.to_string()))?;
+    Ok(shape)
+}
 
 /// The element of the GGUF keys the audio block is read from.
 const KEY: &str = "qwen3asr.audio";
@@ -187,11 +203,11 @@ fn snapshot_hash(
 
 /// **The resident artifact of a read document**, its leaves read from `file` (the file the reader
 /// admitted, read again at every source's span and checked against the reader's SHA-256 of it, so
-/// a file changed underneath is refused). The file must be the pinned identity.
+/// a file changed underneath is refused). The file is recognised by its own keys and tensors, never by a pin.
 ///
 /// # Errors
 ///
-/// A document that is not the pinned converted file, a read that fails, or bytes that are not the
+/// A document whose keys are not a Qwen3-ASR decoder and tower the kernels compute, a read that fails, or bytes that are not the
 /// ones the reader admitted.
 pub fn qwen3_asr_artifact<F: Read + Seek>(
     document: &GgufDocument,
@@ -201,11 +217,7 @@ pub fn qwen3_asr_artifact<F: Read + Seek>(
     if document.byte_order() != GgufByteOrder::Little {
         return Err(refusal("the file is not little-endian"));
     }
-    if document.file_len() != QWEN3_ASR_LENGTH || document.sha256() != QWEN3_ASR_SHA256 {
-        return Err(refusal(
-            "the file is not the pinned converted Qwen3-ASR release",
-        ));
-    }
+    let decoder = recognise_decoder(document)?;
     let profile = qwen3_asr_profile()?;
     let admitted = AdmittedSourceDescriptor {
         identity: content_hash("gguf-artifact", document.sha256())?,
@@ -215,6 +227,7 @@ pub fn qwen3_asr_artifact<F: Read + Seek>(
     let snapshot = snapshot_hash(&admitted, profile, &audio)?;
     let metadata = asr_resident_metadata(
         audio,
+        decoder,
         snapshot.clone(),
         &admitted.identity,
         &source_spans(document)?,
@@ -369,16 +382,27 @@ pub fn qwen3_asr_artifact_from_path(
 mod tests {
     use super::*;
 
-    /// **The pinned converted file loads as the profile's artifact.** `TENTA_QWEN3ASR_GGUF=<the file
-    /// `convert-qwen3-asr` wrote>`; run by hand with `--ignored`. The decoder's sources lead, the
-    /// tower's follow, every source has its leaves, and the manifest decodes against the metadata.
+    /// **The converted file loads as the profile's artifact, recognised by its own keys** (ADR-0070, 6c): the file
+    /// `convert-qwen3-asr` wrote, under the test-models directory, skipped by name where the machine lacks it. The
+    /// decoder's sources lead, the tower's follow, every source has its leaves, the manifest decodes against the
+    /// metadata, and the bytes are the converter's golden.
     #[test]
-    #[ignore = "reads the converted Qwen3-ASR file named by TENTA_QWEN3ASR_GGUF (2.4 GB)"]
+    #[ignore = "reads the converted Qwen3-ASR file under the test-models directory (2.4 GB)"]
     fn the_converted_release_loads_as_the_profiles_artifact() {
-        let path = std::env::var("TENTA_QWEN3ASR_GGUF").expect("the converted file");
+        let path = tenta_test_models::path("qwen3-asr-tenta/Qwen3-ASR-1.7B-Q8_0-BF16.gguf");
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipped: {path} is absent");
+            return;
+        }
         let (artifact, bytes) =
-            qwen3_asr_artifact_from_path(std::path::Path::new(&path)).expect("the artifact");
-        assert_eq!(bytes.len() as u64, QWEN3_ASR_LENGTH);
+            qwen3_asr_artifact_from_path(std::path::Path::new(path)).expect("the artifact");
+        assert_eq!(bytes.len() as u64, crate::convert_asr::QWEN3_ASR_LENGTH);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(
+            digest,
+            crate::convert_asr::QWEN3_ASR_SHA256,
+            "the converter's golden"
+        );
         assert_eq!(artifact.metadata.sources.len(), 708);
         assert_eq!(artifact.manifest.tensors.len(), 708);
         let audio = artifact.audio().expect("the audio block");
@@ -390,14 +414,51 @@ mod tests {
                 Ok(())
             })
             .expect("every chunk");
-        assert!(chunks > QWEN3_ASR_LENGTH / 2);
+        assert!(chunks > crate::convert_asr::QWEN3_ASR_LENGTH / 2);
         artifact.load_snapshot().expect("the load snapshot");
     }
 
-    /// A file that is not the pinned one is refused whatever it holds.
+    /// The document of a GGUF holding `metadata` and no tensor, read from memory.
+    fn document_of(metadata: &[(String, tenta_model_formats::WrittenValue)]) -> GgufDocument {
+        let mut bytes = Vec::new();
+        tenta_model_formats::write_gguf(&mut bytes, metadata, &[], |_, _| Ok(())).expect("written");
+        let file_len = bytes.len() as u64;
+        let mut read = tenta_model_formats::GgufReadConstruction::holding(
+            tenta_model_formats::GgufReadInput::Reader {
+                reader: std::io::Cursor::new(bytes),
+                file_len,
+            },
+            tenta_model_formats::GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).expect("read");
+        let tenta_model_formats::GgufReadOutcome::Ready(ready) = read.into_ready() else {
+            panic!("the reader did not complete");
+        };
+        ready.document().clone()
+    }
+
+    /// **A file is a Qwen3-ASR decoder by its own keys or is refused by name** (ADR-0070, 6c): another architecture
+    /// is named, and a `qwen3` file whose keys do not give a shape names the key it lacks. No length or digest is read.
     #[test]
-    fn the_pin_is_set() {
-        assert_ne!(QWEN3_ASR_LENGTH, 0);
-        assert_ne!(QWEN3_ASR_SHA256, [0_u8; 32]);
+    fn a_decoder_is_recognised_by_its_own_keys_or_refused_by_name() {
+        use tenta_model_formats::WrittenValue;
+        let architecture = |name: &str| {
+            (
+                "general.architecture".to_owned(),
+                WrittenValue::String(name.to_owned()),
+            )
+        };
+        let reason = recognise_decoder(&document_of(&[architecture("llama")]))
+            .expect_err("another architecture")
+            .to_string();
+        assert!(reason.contains("`llama`"), "{reason}");
+        let reason = recognise_decoder(&document_of(&[]))
+            .expect_err("no architecture")
+            .to_string();
+        assert!(reason.contains("general.architecture"), "{reason}");
+        let reason = recognise_decoder(&document_of(&[architecture("qwen3")]))
+            .expect_err("no shape keys")
+            .to_string();
+        assert!(reason.contains("qwen3."), "{reason}");
     }
 }
