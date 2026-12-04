@@ -1479,16 +1479,20 @@ impl Stepping {
             Vec::new(),
         )
         .expect("a schema");
-        // the server's production for this backend: the encodings its encoders compute as released
-        // (`NativeEncodings::of_backend`), so a BF16 `qwen3` encoder is produced as the server produces it
+        // the server's production for this backend: its product table (the Apple GPU's bridges), so a BF16 `qwen3`
+        // encoder is produced as the server produces it
         let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
             tenta_serving::moe_artifact::RoutedEngine::Absent {
                 backend: "apple-gpu",
             },
-        )
-        .computing(tenta_serving::producer::NativeEncodings::of_backend(
-            tenta_serving::graph::APPLE_GPU_REALIZATION_ID,
-        ));
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::APPLE_GPU_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges {
+                    fp8_channel_to_q8_0: true,
+                    bf16_to_q8_0: true,
+                },
+            ),
+        );
         assert!(
             ManifestProducer::admit_and_produce(&mut original, model_path, &schema),
             "admitted and produced: {:?}",

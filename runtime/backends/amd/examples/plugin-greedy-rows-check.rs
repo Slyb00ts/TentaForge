@@ -756,6 +756,10 @@ fn main() -> std::process::ExitCode {
         for path in &models {
             let mut production = OriginalModelProduction::prepare(
                 tenta_serving::moe_artifact::RoutedEngine::Declared,
+                tenta_serving::products::ProductTable::of_backend(
+                    tenta_serving::graph::AMD_REALIZATION_ID,
+                    tenta_serving::producer::WeightBridges::NONE,
+                ),
             );
             if !ManifestProducer::admit_and_produce(&mut production, path, &schema) {
                 return Err(format!(

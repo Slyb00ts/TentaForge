@@ -68,6 +68,10 @@ fn argmax(row: &[f32]) -> u32 {
 fn open(path: &Path, context: usize) -> Result<(std::rc::Rc<AdmittedModel>, ScheduleEngine)> {
     let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
         tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
     );
     if !AdmittedModel::admit(original.admission_mut(), path) {
         return Err(original

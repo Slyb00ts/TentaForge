@@ -179,6 +179,7 @@ pub mod prefix_remote_tier;
 pub(crate) mod prefix_seal;
 pub mod prefix_tiers;
 pub mod producer;
+pub mod products;
 pub mod quota;
 pub mod qwen3_asr_artifact;
 pub mod rank_ledger;

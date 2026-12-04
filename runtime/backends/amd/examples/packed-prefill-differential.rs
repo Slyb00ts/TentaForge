@@ -161,6 +161,10 @@ fn open_on(
 ) -> Result<(std::rc::Rc<AdmittedModel>, Engine)> {
     let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
         tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
     );
     if !AdmittedModel::admit(original.admission_mut(), path) {
         return Err(original
@@ -545,6 +549,10 @@ fn main() -> Result<()> {
     let encoded = NativeContext::with_card(card, || -> Result<Vec<u32>> {
         let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
             tenta_serving::moe_artifact::RoutedEngine::Declared,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::AMD_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
         );
         if !AdmittedModel::admit(original.admission_mut(), &path) {
             return Err("admission did not complete".into());

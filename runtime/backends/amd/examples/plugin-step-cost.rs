@@ -1176,6 +1176,10 @@ fn main() -> std::process::ExitCode {
     let mut construction = tenta_device::plugin::registry::HostedBackendConstruction::prepare();
     let mut original = Some(tenta_serving::producer::OriginalModelProduction::prepare(
         tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
     ));
     let mut pending_ready = None;
     let mut ready = None;

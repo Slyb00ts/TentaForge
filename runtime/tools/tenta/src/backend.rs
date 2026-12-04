@@ -889,12 +889,15 @@ pub(crate) const fn rewinding_seats_take_the_disk_store(
         && (one_memory || !only_as_its_one_depth_store)
 }
 
-/// **The source encodings `backend`'s encoders compute as released** (owner rule of 2026-11-13: a backend advertises
-/// only what it computes): its rows of the producer's per-backend tables
-/// (`tenta_serving::producer::QWEN3_ENCODER_BF16_BACKENDS`), passed to the producer beside [`weight_bridges`]. A
-/// release a backend does not declare is refused by name, never bridged.
-pub(crate) fn native_encodings(backend: Backend) -> tenta_serving::producer::NativeEncodings {
-    tenta_serving::producer::NativeEncodings::of_backend(backend.realization_id())
+/// **`backend`'s product table on this card** (ADR-0070, item 7 of the decision): which encodings its kernels compute
+/// for each role of each resident kind (`tenta_serving::products`), and the bridges of [`weight_bridges`] its card
+/// crosses. The production checks every tensor of a file against it before any is read, and a type no kernel of the
+/// backend computes is refused by the tensor's name, its type and the types computed there.
+pub(crate) fn product_table(backend: Backend) -> tenta_serving::products::ProductTable {
+    tenta_serving::products::ProductTable::of_backend(
+        backend.realization_id(),
+        weight_bridges(backend),
+    )
 }
 
 /// **Whether `backend` runs the routed-experts engine** (schedule class 4, ADR-0066 amendment of
@@ -2547,19 +2550,19 @@ const APPLE_WIDE_PASS: usize = 512;
 ))]
 const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
     // Bielik 7B Q4_K_M
-    layout("1d438bc31177e4e45e179e97841b9446a988f9582f512bb56272273b39b5b138"),
+    layout("247edd5858432682ce1457535cd055b2e073ccb5b1ab61f09ce74dabdde33e2e"),
     // Bielik 11B Q4_K_M
-    layout("2d2f9e2d91102eeca1c2563eb05dd8f5be6fe1b3e727bd0a301b981cb55261ce"),
+    layout("87598b7bb1f11706fad122e694cec1ca54ef8031db976e525f4296a9e1b66884"),
     // Qwen3.5 4B Q4_K_M
-    layout("51e59107b71ff05324cdc73edeaafce533701b1e32de260c4e91d56faa57e468"),
+    layout("6e0b6b4a97056ab4e55b210af3bb9900c3a2e504a2ca94c2b7128ac9c4a39a8a"),
     // Qwen3.8 27B, the Quark W4A4 export
-    layout("4f32b3a54287578c87e122116405f12ce746a4a0d6fb944b3f373d790ac41ee6"),
+    layout("4cca87c8b6af976ed8de2f78eca53cd14f6b994a81ea83ad37c051547c70d4ec"),
     // Qwen3.8 27B, the stock Q4_K_M
-    layout("70fbe07196bbdc2194822f1921b8e5ab4e5446215b05e0e6d4d9d48d93055d07"),
+    layout("4618bc753558c311fde1293c5b66fd56c23f0deff10e9879cd1286d7bd0bdef7"),
     // Qwen 3.6 27B NVFP4
-    layout("ca6c94b95859b5276857b4f470f3a095b0cde59fbcb2dd4c231f208cda0e9197"),
+    layout("b2b7f65eb7dae32d2feaa128dad0bc54043ddd9b816c594d55f020a904c14bfd"),
     // Gemma 4 E2B QAT Q4_0
-    layout("65847d83446fe359b069530964894bf7f953f750ed883a330c34752cd3f058b8"),
+    layout("11310876d0e842cd5abd809850d9104b17516a7608e7f0d504f52913dac1260d"),
 ];
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the
@@ -6992,7 +6995,7 @@ pub(crate) mod release_classes {
             K::DenseNative,
             Q4K,
             (40, 4096),
-            layout("1d438bc31177e4e45e179e97841b9446a988f9582f512bb56272273b39b5b138"),
+            layout("247edd5858432682ce1457535cd055b2e073ccb5b1ab61f09ce74dabdde33e2e"),
         )
     };
     pub(crate) const BIELIK_11B: ModelClass = ModelClass {
@@ -7002,26 +7005,26 @@ pub(crate) mod release_classes {
             K::DenseNative,
             Q4K,
             (50, 4096),
-            layout("2d2f9e2d91102eeca1c2563eb05dd8f5be6fe1b3e727bd0a301b981cb55261ce"),
+            layout("87598b7bb1f11706fad122e694cec1ca54ef8031db976e525f4296a9e1b66884"),
         )
     };
     pub(crate) const QWEN35_08B: ModelClass = qwen(
         K::Qwen35Hybrid,
         Q6K,
         (24, 1024),
-        "67fbfa882af7df45f2d1c175b2b51ead0d2ea97e8aab58b7e2a3c0b4307d190d",
+        "2b0331a0db2429436b05c01075d16e213a004b7034b2bd3706e9ae55062d2230",
     );
     pub(crate) const QWEN35_4B: ModelClass = qwen(
         K::Qwen35Hybrid,
         Q4K,
         (32, 2560),
-        "51e59107b71ff05324cdc73edeaafce533701b1e32de260c4e91d56faa57e468",
+        "6e0b6b4a97056ab4e55b210af3bb9900c3a2e504a2ca94c2b7128ac9c4a39a8a",
     );
     pub(crate) const QWEN38_MIXED: ModelClass = qwen(
         K::Qwen38Mixed,
         Q4K,
         (64, 5120),
-        "fefea90434637a79daf1712411981b4c2a7bc90c66650550d2d65855c3043329",
+        "c19b63f663213d5ab4265065ed4636b8867377b3dc1f5002659e36937aa53029",
     );
     pub(crate) const QWEN38_STOCK: ModelClass = ModelClass {
         predicts: true,
@@ -7029,7 +7032,7 @@ pub(crate) mod release_classes {
             K::Qwen35Hybrid,
             Q4K,
             (64, 5120),
-            "70fbe07196bbdc2194822f1921b8e5ab4e5446215b05e0e6d4d9d48d93055d07",
+            "4618bc753558c311fde1293c5b66fd56c23f0deff10e9879cd1286d7bd0bdef7",
         )
     };
     pub(crate) const QWEN38_MXFP4: ModelClass = ModelClass {
@@ -7038,7 +7041,7 @@ pub(crate) mod release_classes {
             K::Qwen38Mxfp4,
             Mxfp4,
             (64, 5120),
-            "4f32b3a54287578c87e122116405f12ce746a4a0d6fb944b3f373d790ac41ee6",
+            "4cca87c8b6af976ed8de2f78eca53cd14f6b994a81ea83ad37c051547c70d4ec",
         )
     };
     pub(crate) const QWEN36_NVFP4: ModelClass = ModelClass {
@@ -7047,7 +7050,7 @@ pub(crate) mod release_classes {
             K::Qwen36Nvfp4Mixed,
             Nvfp4,
             (64, 5120),
-            "ca6c94b95859b5276857b4f470f3a095b0cde59fbcb2dd4c231f208cda0e9197",
+            "b2b7f65eb7dae32d2feaa128dad0bc54043ddd9b816c594d55f020a904c14bfd",
         )
     };
     pub(crate) const GEMMA4_E2B: ModelClass = class(
@@ -7055,14 +7058,14 @@ pub(crate) mod release_classes {
         K::Gemma4Text,
         Q6K,
         (35, 1536),
-        layout("65847d83446fe359b069530964894bf7f953f750ed883a330c34752cd3f058b8"),
+        layout("11310876d0e842cd5abd809850d9104b17516a7608e7f0d504f52913dac1260d"),
     );
     pub(crate) const JINA_V5_SMALL: ModelClass = class(
         Qwen3Dense,
         K::Qwen3Dense,
         Q5K,
         (28, 1024),
-        layout("f5e77e96712fb0790f53f5746bd9e6cc2c50632e7393dc9cf4667b5d0201e10c"),
+        layout("22c809cbbb7f6c191b57211c623c2c48f4efb0e8748a438d2cbb57d8b2ba2889"),
     );
     pub(crate) const QWEN3_RERANKER_06B_Q8: ModelClass =
         class(Qwen3Dense, K::Qwen3Dense, Q8_0, (28, 1024), [0; 32]);
@@ -7073,7 +7076,7 @@ pub(crate) mod release_classes {
         K::LlamaBidirectional,
         Q8_0,
         (16, 2048),
-        layout("4ba8a1dcedd17c62df41a80dee527ef3175433adbd8ccd5694f333a17e82b0eb"),
+        layout("80bb9bfe0b6c51b7adb046901abb88903b77c82fc1419fc8326e8602cb1da3f7"),
     );
 
     /// **What a file of `class` naming `names` says of itself for a drafter** (no declared base model).

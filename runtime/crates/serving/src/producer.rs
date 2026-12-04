@@ -16,6 +16,7 @@
 
 use crate::error::{ServingRefusal, ServingResult};
 use crate::model::{AdmittedModel, AdmittedModelSnapshot, TensorDescriptor};
+use crate::products::ProductTable;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -66,10 +67,9 @@ pub struct OriginalModelProduction {
     admission: crate::model::ModelAdmissionBody,
     /// Whether the backend the model is produced for runs the routed-experts engine.
     routed: crate::moe_artifact::RoutedEngine,
-    /// The temporary bridges of the backend the model is produced for ([`WeightBridges`]).
-    bridges: WeightBridges,
-    /// The source encodings the backend's encoder computes as released ([`NativeEncodings`]).
-    native: NativeEncodings,
+    /// The product table of the backend the model is produced for ([`ProductTable`]): what its kernels compute, the
+    /// bridges its card crosses and the encodings its encoders compute as released.
+    products: ProductTable,
     driver_entered: bool,
     driver_returned: bool,
     schema_digest: Option<[u8; 32]>,
@@ -94,15 +94,18 @@ pub enum OriginalProductionCause {
 }
 
 impl OriginalModelProduction {
-    /// A production for a backend whose routed-experts engine is `routed`: a routed identity is
-    /// produced under `decode-routed` where it is declared and refused by name where it is not.
+    /// A production for a backend whose routed-experts engine is `routed` and whose product table is `products`: a
+    /// routed model is produced under `decode-routed` where it is declared and refused by name where it is not, and a
+    /// file whose tensors the table does not compute is refused by tensor and type before any is read.
     #[must_use]
-    pub const fn prepare(routed: crate::moe_artifact::RoutedEngine) -> Self {
+    pub const fn prepare(
+        routed: crate::moe_artifact::RoutedEngine,
+        products: ProductTable,
+    ) -> Self {
         Self {
             admission: crate::model::ModelAdmissionBody::prepare(),
             routed,
-            bridges: WeightBridges::NONE,
-            native: NativeEncodings::NONE,
+            products,
             driver_entered: false,
             driver_returned: false,
             schema_digest: None,
@@ -116,22 +119,6 @@ impl OriginalModelProduction {
             first_cause: None,
             panic: None,
         }
-    }
-
-    /// This production for a backend that crosses `bridges` until its kernels land; without it
-    /// every matrix is resident in its release's own encoding ([`WeightBridges::NONE`]).
-    #[must_use]
-    pub const fn bridged(mut self, bridges: WeightBridges) -> Self {
-        self.bridges = bridges;
-        self
-    }
-
-    /// This production for a backend whose encoders compute `native` as released; without it a
-    /// release no backend declares is refused by name ([`NativeEncodings::NONE`]).
-    #[must_use]
-    pub const fn computing(mut self, native: NativeEncodings) -> Self {
-        self.native = native;
-        self
     }
 
     fn refuse(&mut self, cause: OriginalProductionCause) {
@@ -399,8 +386,7 @@ impl ManifestProducer {
                     SequentialCause::AdmissionRetainedForDefaultContext,
                 ));
             } else {
-                let bridges = body.bridges;
-                let native = body.native;
+                let products = body.products;
                 let admission = &mut body.admission;
                 let reply = overlap_admission(
                     |receiver, directory_body| {
@@ -418,7 +404,7 @@ impl ManifestProducer {
                         }
                     },
                     &move |file, tensors, data_offset, profile, trail| {
-                        early_pass(file, tensors, data_offset, profile, bridges, native, trail)
+                        early_pass(file, tensors, data_offset, profile, products, trail)
                     },
                     &mut body.overlap,
                 );
@@ -446,6 +432,14 @@ impl ManifestProducer {
                 body.refuse(OriginalProductionCause::Admission);
                 return false;
             };
+            if let Err(refusal) = body
+                .products
+                .check(model.resident_kind(), model.source().document().tensors())
+            {
+                body.first_refusal = Some(refusal);
+                body.refuse(OriginalProductionCause::Producer);
+                return false;
+            }
             let routed = match crate::moe_artifact::routed_admission(model.profile(), body.routed) {
                 Ok(routed) => routed,
                 Err(refusal) => {
@@ -466,8 +460,8 @@ impl ManifestProducer {
                     model,
                     binding_schema,
                     body.early.take(),
-                    body.bridges,
-                    body.native,
+                    body.products.bridges(),
+                    body.products.native(),
                 )
             };
             match produced {
@@ -1456,16 +1450,9 @@ impl WeightBridges {
     };
 }
 
-/// **The backends whose dense `qwen3` encoder computes `BF16` matrices as released** (owner rule of 2026-11-13: a
-/// backend advertises only what it computes). A `BF16` file of the dense `qwen3` profile (`Qwen3Reranker4BBf16`) is
-/// produced with its matrices and embedding resident as the `BF16` step for a backend named here, and refused by name
-/// on every other ([`QWEN3_BF16_ENCODER_NOT_LANDED`]); it never crosses a `Q8_0` bridge. A backend is written in when
-/// its encoder's `BF16` product lands and holds its bits on its device.
-pub const QWEN3_ENCODER_BF16_BACKENDS: [&str; 1] = [crate::graph::APPLE_GPU_REALIZATION_ID];
-
-/// **The source encodings a backend's encoders compute as released**, read from the per-backend tables
-/// ([`QWEN3_ENCODER_BF16_BACKENDS`]) and passed to the producer beside the [`WeightBridges`]: no bridge, the
-/// release's own encoding resident where the backend declares its product, and a refusal by name elsewhere.
+/// **The source encodings a backend's encoders compute as released**, read from its product table
+/// ([`ProductTable::native`]) and passed to the producer beside the [`WeightBridges`]: no bridge, the release's own
+/// encoding resident where the backend's row lists it, and a refusal by name elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeEncodings {
     /// The dense `qwen3` encoder's `BF16` matrices and embedding, resident as the `BF16` step.
@@ -1477,14 +1464,6 @@ impl NativeEncodings {
     pub const NONE: Self = Self {
         qwen3_encoder_bf16: false,
     };
-
-    /// The declaration of the backend `backend_id` (a realization id, `crate::graph`'s), read from the tables.
-    #[must_use]
-    pub fn of_backend(backend_id: &str) -> Self {
-        Self {
-            qwen3_encoder_bf16: QWEN3_ENCODER_BF16_BACKENDS.contains(&backend_id),
-        }
-    }
 }
 
 /// **The bridges applied to a profile's records**: each FP8 channel or BF16 matrix of the NVFP4
@@ -1852,7 +1831,7 @@ fn source_encoding(
         crate::QuantizationType::Bf16 if profile == ProducerProfile::Nvfp4 => Ok(1),
         // **A dense `qwen3` encoder kept as released** (`Qwen3Reranker4BBf16`, owner decision of 2026-12-02): its
         // matrices are the resident `BF16` step where the backend's encoder declares the product
-        // ([`QWEN3_ENCODER_BF16_BACKENDS`]); the file exists to compare identical weights, so it crosses no `Q8_0`
+        // (its product table's row, [`ProductTable::native`]); the file exists to compare identical weights, so it crosses no `Q8_0`
         // bridge, and elsewhere the load is refused by name.
         crate::QuantizationType::Bf16 if profile == ProducerProfile::Qwen3Dense => {
             if native.qwen3_encoder_bf16 {
@@ -1887,7 +1866,7 @@ fn source_encoding(
 
 /// **Why a dense `qwen3` encoder with `BF16` matrices is admitted and not loaded on this backend**: the file keeps
 /// every weight as released, and the backend does not declare the `BF16` product of the dense `qwen3` encoder
-/// ([`QWEN3_ENCODER_BF16_BACKENDS`]); a bridge to `Q8_0` would make it a different model from the one it is compared
+/// (its product table's row, [`ProductTable::native`]); a bridge to `Q8_0` would make it a different model from the one it is compared
 /// against.
 pub const QWEN3_BF16_ENCODER_NOT_LANDED: &str = "is BF16 as released, and this backend does not declare the dense \
      qwen3 encoder's BF16 product: the file is admitted by identity and tokenizer, and its load is refused rather than \
@@ -3548,14 +3527,15 @@ fn early_pass(
     tensors: &[TensorDescriptor],
     data_offset: u64,
     profile: tenta_model_formats::FrozenModelProfile,
-    bridges: WeightBridges,
-    native: NativeEncodings,
+    products: ProductTable,
     trail: Trail<'_>,
 ) -> ServingResult<EarlyPass> {
     use crate::osfs::FileExt;
-    let kind = profile_kind(&crate::model::resident_profile(
-        crate::model::resident_profile_kind(profile.family(), tensors),
-    )?)?;
+    let resident_kind = crate::model::resident_profile_kind(profile.family(), tensors);
+    // what no kernel of the backend computes is refused before the pool reads a tensor
+    products.check(resident_kind, tensors)?;
+    let (bridges, native) = (products.bridges(), products.native());
+    let kind = profile_kind(&crate::model::resident_profile(resident_kind)?)?;
     let placeholder = hash_digest("tentaforge-model-source", [0; 32])?;
     // The same tensors the sequential pass takes: the overlapped one converts nothing it leaves out.
     let mut sources = manifest_descriptors(tensors, kind)
@@ -4537,7 +4517,8 @@ mod tests {
             crate::graph::NVIDIA_REALIZATION_ID,
             crate::graph::CPU_REALIZATION_ID,
         ] {
-            let native = NativeEncodings::of_backend(backend);
+            let native =
+                crate::products::ProductTable::of_backend(backend, WeightBridges::NONE).native();
             assert_eq!(native, NativeEncodings::NONE, "{backend}");
             for bridges in [
                 WeightBridges::NONE,
@@ -4572,7 +4553,11 @@ mod tests {
             return;
         };
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
-        let native = NativeEncodings::of_backend(crate::graph::APPLE_GPU_REALIZATION_ID);
+        let native = crate::products::ProductTable::of_backend(
+            crate::graph::APPLE_GPU_REALIZATION_ID,
+            WeightBridges::NONE,
+        )
+        .native();
         assert!(native.qwen3_encoder_bf16);
         let produced =
             ManifestProducer::produce_with(model, &schema, None, WeightBridges::NONE, native)
@@ -4717,7 +4702,7 @@ mod tests {
 
     /// **The 4B reranker's `Q8_0` twin is produced as it always was** (ignored: it hashes the 4 GB converted file).
     /// Its manifest's content address, which covers every leaf of its resident bytes, and its metadata's address are
-    /// the ones pinned before the `BF16` encoder row was written into [`QWEN3_ENCODER_BF16_BACKENDS`], under no
+    /// the ones pinned before the `BF16` encoder row was written into the Apple GPU's product table, under no
     /// native encoding and under every backend's. Skipped, with a note, where the file is absent.
     #[test]
     #[ignore = "reads the converted 4 GB Qwen3-Reranker 4B Q8_0 file without a device"]
@@ -4760,7 +4745,7 @@ mod tests {
                 &schema,
                 None,
                 WeightBridges::NONE,
-                NativeEncodings::of_backend(backend),
+                crate::products::ProductTable::of_backend(backend, WeightBridges::NONE).native(),
             )
             .expect("the Q8_0 manifest");
             assert_eq!(
@@ -5101,8 +5086,13 @@ mod tests {
     #[ignore = "reads the read-only 4.2 GiB benchmark model"]
     fn admitting_and_producing_together_gives_the_same_manifest() {
         let path = Path::new(tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"));
-        let mut original =
-            OriginalModelProduction::prepare(crate::moe_artifact::RoutedEngine::Declared);
+        let mut original = OriginalModelProduction::prepare(
+            crate::moe_artifact::RoutedEngine::Declared,
+            crate::products::ProductTable::of_backend(
+                crate::graph::AMD_REALIZATION_ID,
+                crate::producer::WeightBridges::NONE,
+            ),
+        );
         assert!(ManifestProducer::admit_and_produce(
             &mut original,
             path,
@@ -5183,8 +5173,7 @@ mod tests {
                     tensors,
                     offset,
                     profile,
-                    WeightBridges::NONE,
-                    NativeEncodings::NONE,
+                    ProductTable::of_backend(crate::graph::AMD_REALIZATION_ID, WeightBridges::NONE),
                     trail,
                 )
             },
@@ -5226,8 +5215,7 @@ mod tests {
                     tensors,
                     offset,
                     profile,
-                    WeightBridges::NONE,
-                    NativeEncodings::NONE,
+                    ProductTable::of_backend(crate::graph::AMD_REALIZATION_ID, WeightBridges::NONE),
                     trail,
                 )
             },
@@ -6651,11 +6639,11 @@ mod tests {
             relative_offset: 0,
             byte_len: 512,
         };
-        assert_eq!(
-            QWEN3_ENCODER_BF16_BACKENDS,
-            [crate::graph::APPLE_GPU_REALIZATION_ID]
-        );
-        let apple = NativeEncodings::of_backend(crate::graph::APPLE_GPU_REALIZATION_ID);
+        let apple = crate::products::ProductTable::of_backend(
+            crate::graph::APPLE_GPU_REALIZATION_ID,
+            WeightBridges::NONE,
+        )
+        .native();
         assert_eq!(
             source_encoding(&descriptor, ProducerProfile::Qwen3Dense, apple),
             Ok(1)
@@ -6666,7 +6654,8 @@ mod tests {
             crate::graph::CPU_REALIZATION_ID,
             "",
         ] {
-            let native = NativeEncodings::of_backend(backend);
+            let native =
+                crate::products::ProductTable::of_backend(backend, WeightBridges::NONE).native();
             assert_eq!(native, NativeEncodings::NONE, "{backend}");
             let refusal = source_encoding(&descriptor, ProducerProfile::Qwen3Dense, native)
                 .expect_err("refused by name");
@@ -7743,8 +7732,13 @@ mod tests {
         let (produced, metadata) = run_real_producer(path, FrozenModelProfile::NemotronRerank1bQ8);
         check_nemotron_manifest(&produced, &metadata);
         // The overlapped pass leaves the same tensor out as the sequential one.
-        let mut original =
-            OriginalModelProduction::prepare(crate::moe_artifact::RoutedEngine::Declared);
+        let mut original = OriginalModelProduction::prepare(
+            crate::moe_artifact::RoutedEngine::Declared,
+            crate::products::ProductTable::of_backend(
+                crate::graph::AMD_REALIZATION_ID,
+                crate::producer::WeightBridges::NONE,
+            ),
+        );
         assert!(ManifestProducer::admit_and_produce(
             &mut original,
             path,

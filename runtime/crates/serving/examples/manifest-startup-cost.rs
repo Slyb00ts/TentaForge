@@ -44,6 +44,10 @@ fn host_peak_kib() -> u64 {
 fn main() -> std::process::ExitCode {
     let mut original = tenta_serving::producer::OriginalModelProduction::prepare(
         tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
     );
     let mut sequential_produced = None;
     let outcome = (|| -> Result<()> {

@@ -1595,10 +1595,13 @@ fn actual_resident_encoders_answer_identically_in_process_and_worker() {
     ] {
         let path = env::var_os(variable)
             .unwrap_or_else(|| panic!("set {variable} to the exact admitted model file"));
-        let mut production =
-            OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-                backend: "cpu",
-            });
+        let mut production = OriginalModelProduction::prepare(
+            tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::CPU_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
+        );
         assert!(
             ManifestProducer::admit_and_produce(
                 &mut production,
@@ -1673,10 +1676,13 @@ fn actual_gemma_native_seal_refuses_unassociated_snapshot_shapes() {
     )
     .expect("genuinely sealed alternate schema");
     let path = env::var_os("TF_CPU_GEMMA_Q8").expect("set TF_CPU_GEMMA_Q8 to the exact model file");
-    let mut production =
-        OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-            backend: "cpu",
-        });
+    let mut production = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::CPU_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
+    );
     assert!(ManifestProducer::admit_and_produce(
         &mut production,
         std::path::Path::new(&path),
@@ -1724,10 +1730,13 @@ fn actual_dense_qwen3_consumers_execute_or_refuse_policy_identically_in_both_hos
         Vec::new(),
     )
     .expect("genuine alternate binding");
-    let mut production =
-        OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-            backend: "cpu",
-        });
+    let mut production = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::CPU_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
+    );
     assert!(
         ManifestProducer::admit_and_produce(
             &mut production,
@@ -1839,10 +1848,13 @@ fn k_quant_answers(
         Vec::new(),
     )
     .expect("genuine alternate binding");
-    let mut production =
-        OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-            backend: "cpu",
-        });
+    let mut production = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::CPU_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
+    );
     assert!(
         ManifestProducer::admit_and_produce(&mut production, path, &canonical),
         "actual producer refusal {:?}",
@@ -2717,10 +2729,13 @@ fn actual_qwen35_hybrid_answers_identically_in_process_and_worker() {
         std::path::PathBuf::from,
     );
     let canonical = ManifestProducer::decoder_binding_schema().expect("canonical binding");
-    let mut production =
-        OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-            backend: "cpu",
-        });
+    let mut production = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::CPU_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
+    );
     assert!(
         ManifestProducer::admit_and_produce(&mut production, &path, &canonical),
         "actual production refused: {:?}",
@@ -3170,10 +3185,13 @@ fn actual_qwen35_hybrid_reads_image_rows_identically_in_process_and_worker() {
         std::path::PathBuf::from,
     );
     let canonical = ManifestProducer::decoder_binding_schema().expect("canonical binding");
-    let mut production =
-        OriginalModelProduction::prepare(tenta_serving::moe_artifact::RoutedEngine::Absent {
-            backend: "cpu",
-        });
+    let mut production = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Absent { backend: "cpu" },
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::CPU_REALIZATION_ID,
+            tenta_serving::producer::WeightBridges::NONE,
+        ),
+    );
     assert!(
         ManifestProducer::admit_and_produce(&mut production, &path, &canonical),
         "actual production refused: {:?}",

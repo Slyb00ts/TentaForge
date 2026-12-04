@@ -1499,7 +1499,7 @@ pub fn layout_digest(document: &dyn GgufMetadata) -> [u8; 32] {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    text(b"tentaforge-layout-1");
+    text(b"tentaforge-layout-2");
     let architecture = match document.metadata("general.architecture") {
         Some(MetadataValue::String(name)) => name.as_str(),
         _ => "",
@@ -1509,17 +1509,24 @@ pub fn layout_digest(document: &dyn GgufMetadata) -> [u8; 32] {
     let chooses_no_kernel = |suffix: &str| {
         suffix == "context_length" || suffix.starts_with("rope.") || suffix.contains("epsilon")
     };
-    for entry in document.metadata_entries() {
-        let Some(suffix) = entry.key.strip_prefix(&prefix) else {
-            continue;
-        };
-        if architecture.is_empty() || chooses_no_kernel(suffix) {
-            continue;
-        }
+    // sorted by key and by name, and every integer by its value, so another converter's order or integer width of
+    // the same recipe is the same layout
+    let mut entries: Vec<_> = document
+        .metadata_entries()
+        .iter()
+        .filter(|entry| {
+            entry
+                .key
+                .strip_prefix(&prefix)
+                .is_some_and(|suffix| !architecture.is_empty() && !chooses_no_kernel(suffix))
+        })
+        .collect();
+    entries.sort_by(|left, right| left.key.cmp(&right.key));
+    for entry in entries {
         text(entry.key.as_bytes());
         match &entry.value {
-            MetadataValue::Unsigned(value) => text(&value.to_le_bytes()),
-            MetadataValue::Signed(value) => text(&value.to_le_bytes()),
+            MetadataValue::Unsigned(value) => text(&i128::from(*value).to_le_bytes()),
+            MetadataValue::Signed(value) => text(&i128::from(*value).to_le_bytes()),
             MetadataValue::Float(value) => text(&value.to_bits().to_le_bytes()),
             MetadataValue::Float32Bits(bits) => text(&bits.to_le_bytes()),
             MetadataValue::Bool(value) => text(&[u8::from(*value)]),
@@ -1527,10 +1534,14 @@ pub fn layout_digest(document: &dyn GgufMetadata) -> [u8; 32] {
             MetadataValue::Bytes(value) => text(value),
             MetadataValue::Array { .. } => match document.array(&entry.key) {
                 Some(MetadataArray::Uint32(values)) => {
-                    values.iter().for_each(|value| text(&value.to_le_bytes()));
+                    values
+                        .iter()
+                        .for_each(|value| text(&i128::from(*value).to_le_bytes()));
                 }
                 Some(MetadataArray::Int32(values)) => {
-                    values.iter().for_each(|value| text(&value.to_le_bytes()));
+                    values
+                        .iter()
+                        .for_each(|value| text(&i128::from(*value).to_le_bytes()));
                 }
                 Some(MetadataArray::Bool(values)) => {
                     values.iter().for_each(|value| text(&[u8::from(*value)]));
@@ -1540,7 +1551,9 @@ pub fn layout_digest(document: &dyn GgufMetadata) -> [u8; 32] {
             },
         }
     }
-    for tensor in document.tensors() {
+    let mut tensors: Vec<_> = document.tensors().iter().collect();
+    tensors.sort_by(|left, right| left.name.cmp(&right.name));
+    for tensor in tensors {
         text(tensor.name.as_bytes());
         text(&(tensor.dimensions.len() as u64).to_le_bytes());
         for dimension in &tensor.dimensions {

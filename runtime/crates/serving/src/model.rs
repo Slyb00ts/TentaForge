@@ -81,7 +81,7 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     FrozenModelProfile::Qwen3Reranker4BQ8,
     // The same 4B release with every weight as released (owner decision of 2026-12-02): admitted by identity and
     // tokenizer under the dense `qwen3` kind; the producer keeps its BF16 matrices resident where the backend declares
-    // the product (`producer::QWEN3_ENCODER_BF16_BACKENDS`) and refuses them by name elsewhere
+    // the product (its row of `products::ProductTable`) and refuses them by name elsewhere
     // (`producer::QWEN3_BF16_ENCODER_NOT_LANDED`).
     FrozenModelProfile::Qwen3Reranker4BBf16,
     // NVIDIA's Llama bidirectional encoders converted to `Q8_0` (TF-P02-079, PM decision C).
@@ -1364,17 +1364,7 @@ impl ModelClass {
     ///
     /// A file that does not open or read as GGUF, or that its own metadata does not recognise, by name.
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
-        let mut original = GgufReadConstruction::<std::fs::File>::holding(
-            GgufReadInput::Path {
-                path: path.to_path_buf(),
-            },
-            GgufLimits::default(),
-        );
-        let header = GgufHeader::read(&mut original)
-            .map_err(|cause| format!("the file's header does not read: {cause:?}"))?;
-        let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
-        Ok(Self::of(&model, &header))
+        read_once(path).map(|(class, _)| class)
     }
 
     /// **The coarse class a drafter's match reads** (family-free: the architecture is matched beside it).
@@ -1396,17 +1386,7 @@ impl ModelClass {
     pub fn read_draft_target(
         path: &std::path::Path,
     ) -> Result<tenta_speculative::drafter::DraftTarget, String> {
-        use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
-        let mut original = GgufReadConstruction::<std::fs::File>::holding(
-            GgufReadInput::Path {
-                path: path.to_path_buf(),
-            },
-            GgufLimits::default(),
-        );
-        let header = GgufHeader::read(&mut original)
-            .map_err(|cause| format!("the file's header does not read: {cause:?}"))?;
-        let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
-        Ok(Self::of(&model, &header).draft_target(&model))
+        read_once(path).map(|(_, target)| target)
     }
 
     /// **The drafter's view of a file of this class recognised as `model`.**
@@ -1429,6 +1409,51 @@ impl ModelClass {
     pub const fn default_precision(&self) -> Option<&'static tenta_core_types::PrecisionLineage> {
         self.activation.default_precision()
     }
+}
+
+/// What one header read of a file answers: its class and its drafter's view of it.
+type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget), String>;
+
+/// **A file's class and drafter view, read from its header once a process** (the start's decisions ask several times):
+/// remembered by path, length and modification time, so a file replaced under the same name is read again.
+fn read_once(path: &std::path::Path) -> HeaderAnswer {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static READ: OnceLock<Mutex<HashMap<Stamp, HeaderAnswer>>> = OnceLock::new();
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| (path.to_path_buf(), metadata.len(), metadata.modified().ok()));
+    let remembered = READ.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(stamp) = &stamp
+        && let Some(answer) = remembered
+            .lock()
+            .ok()
+            .and_then(|read| read.get(stamp).cloned())
+    {
+        return answer;
+    }
+    let answer = read_header(path);
+    if let (Some(stamp), Ok(mut read)) = (stamp, remembered.lock()) {
+        read.insert(stamp, answer.clone());
+    }
+    answer
+}
+
+fn read_header(path: &std::path::Path) -> HeaderAnswer {
+    use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
+    let mut original = GgufReadConstruction::<std::fs::File>::holding(
+        GgufReadInput::Path {
+            path: path.to_path_buf(),
+        },
+        GgufLimits::default(),
+    );
+    let header = GgufHeader::read(&mut original)
+        .map_err(|cause| format!("the file's header does not read: {cause:?}"))?;
+    let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
+    let class = ModelClass::of(&model, &header);
+    let target = class.draft_target(&model);
+    Ok((class, target))
 }
 
 /// The hybrid's kind by its matrices' encodings ([`resident_profile_kind`]).
@@ -3104,6 +3129,20 @@ pub(crate) mod tests {
             assert_eq!(model.family, profile.family(), "{name}");
             let class = ModelClass::read(std::path::Path::new(path)).expect("the class");
             assert_eq!(class, ModelClass::of(&model, &header));
+            // every backend whose product table lists the kind computes every tensor of the release
+            for backend in [
+                crate::graph::AMD_REALIZATION_ID,
+                crate::graph::NVIDIA_REALIZATION_ID,
+                crate::graph::APPLE_GPU_REALIZATION_ID,
+                crate::graph::CPU_REALIZATION_ID,
+            ] {
+                crate::products::ProductTable::of_backend(
+                    backend,
+                    crate::producer::WeightBridges::NONE,
+                )
+                .check(class.kind, header.tensors())
+                .unwrap_or_else(|refusal| panic!("{name} on {backend}: {refusal}"));
+            }
             let hex = |bytes: &[u8; 32]| {
                 bytes
                     .iter()

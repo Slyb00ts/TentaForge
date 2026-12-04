@@ -1780,17 +1780,14 @@ pub(crate) struct PreparedModelConstruction {
 impl PreparedModelConstruction {
     pub(crate) const fn prepare(
         routed: tenta_serving::moe_artifact::RoutedEngine,
-        bridges: tenta_serving::producer::WeightBridges,
-        native: tenta_serving::producer::NativeEncodings,
+        products: tenta_serving::products::ProductTable,
     ) -> Self {
         Self {
             publication: OriginalPublicationBody::prepare(),
             pending_session: None,
-            production: Some(
-                tenta_serving::producer::OriginalModelProduction::prepare(routed)
-                    .bridged(bridges)
-                    .computing(native),
-            ),
+            production: Some(tenta_serving::producer::OriginalModelProduction::prepare(
+                routed, products,
+            )),
             pending_source: None,
             schema: None,
             schema_entered: false,
@@ -2248,13 +2245,10 @@ impl OriginalPreparedSourceSlot {
     fn prepare(
         expected_declaration: usize,
         routed: tenta_serving::moe_artifact::RoutedEngine,
-        bridges: tenta_serving::producer::WeightBridges,
-        native: tenta_serving::producer::NativeEncodings,
+        products: tenta_serving::products::ProductTable,
     ) -> Self {
         Self {
-            body: std::cell::RefCell::new(PreparedModelConstruction::prepare(
-                routed, bridges, native,
-            )),
+            body: std::cell::RefCell::new(PreparedModelConstruction::prepare(routed, products)),
             first_borrow_cause: std::cell::Cell::new(None),
             expected_declaration,
         }
@@ -2423,8 +2417,7 @@ impl OriginalCommandSources {
         };
         let count = arguments.models.len().max(replicas);
         let routed = super::backend::routed_engine(arguments.backend);
-        let bridges = super::backend::weight_bridges(arguments.backend);
-        let native = super::backend::native_encodings(arguments.backend);
+        let products = super::backend::product_table(arguments.backend);
         self.original_declarations = Some((arguments.models.as_ptr() as usize, count));
         self.entered = true;
         match std::alloc::Layout::array::<Rc<OriginalPreparedSourceSlot>>(count) {
@@ -2458,8 +2451,7 @@ impl OriginalCommandSources {
             self.slots.push(Rc::new(OriginalPreparedSourceSlot::prepare(
                 declared as *const super::DeclaredModel as usize,
                 routed,
-                bridges,
-                native,
+                products,
             )));
             self.slot_share_returned = index + 1;
         }
@@ -2473,9 +2465,7 @@ impl OriginalCommandSources {
             && self.drafters.try_reserve_exact(drafted.len()).is_ok()
         {
             for model in drafted {
-                let slot = Rc::new(OriginalPreparedSourceSlot::prepare(
-                    0, routed, bridges, native,
-                ));
+                let slot = Rc::new(OriginalPreparedSourceSlot::prepare(0, routed, products));
                 self.slots.push(Rc::clone(&slot));
                 self.drafters.push((model, slot));
             }
@@ -2487,9 +2477,7 @@ impl OriginalCommandSources {
             && replicas == 0
             && self.slots.try_reserve_exact(1).is_ok()
         {
-            let slot = Rc::new(OriginalPreparedSourceSlot::prepare(
-                0, routed, bridges, native,
-            ));
+            let slot = Rc::new(OriginalPreparedSourceSlot::prepare(0, routed, products));
             self.slots.push(Rc::clone(&slot));
             self.tower = Some(slot);
         }
@@ -6934,8 +6922,10 @@ impl PluginHost {
         let slot: SourceBody = Rc::new(OriginalPreparedSourceSlot::prepare(
             0,
             tenta_serving::moe_artifact::RoutedEngine::Declared,
-            tenta_serving::producer::WeightBridges::NONE,
-            tenta_serving::producer::NativeEncodings::NONE,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::AMD_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
         ));
         let startup = self
             .startup
@@ -7534,8 +7524,10 @@ impl PluginHost {
         let slot: SourceBody = Rc::new(OriginalPreparedSourceSlot::prepare(
             0,
             tenta_serving::moe_artifact::RoutedEngine::Declared,
-            tenta_serving::producer::WeightBridges::NONE,
-            tenta_serving::producer::NativeEncodings::NONE,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::AMD_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
         ));
         let startup = self
             .startup
@@ -10459,8 +10451,10 @@ mod tests {
         let slot = super::OriginalPreparedSourceSlot::prepare(
             0,
             tenta_serving::moe_artifact::RoutedEngine::Declared,
-            tenta_serving::producer::WeightBridges::NONE,
-            tenta_serving::producer::NativeEncodings::NONE,
+            tenta_serving::products::ProductTable::of_backend(
+                tenta_serving::graph::AMD_REALIZATION_ID,
+                tenta_serving::producer::WeightBridges::NONE,
+            ),
         );
         let missing = std::env::temp_dir().join(format!(
             "tf-original-profile-missing-{}-{}",
@@ -11362,8 +11356,10 @@ mod tests {
                 std::rc::Rc::new(super::OriginalPreparedSourceSlot::prepare(
                     index,
                     tenta_serving::moe_artifact::RoutedEngine::Declared,
-                    tenta_serving::producer::WeightBridges::NONE,
-                    tenta_serving::producer::NativeEncodings::NONE,
+                    tenta_serving::products::ProductTable::of_backend(
+                        tenta_serving::graph::AMD_REALIZATION_ID,
+                        tenta_serving::producer::WeightBridges::NONE,
+                    ),
                 ))
             })
             .collect();
@@ -12775,8 +12771,10 @@ mod tests {
                 std::rc::Rc::new(super::OriginalPreparedSourceSlot::prepare(
                     index,
                     tenta_serving::moe_artifact::RoutedEngine::Declared,
-                    tenta_serving::producer::WeightBridges::NONE,
-                    tenta_serving::producer::NativeEncodings::NONE,
+                    tenta_serving::products::ProductTable::of_backend(
+                        tenta_serving::graph::AMD_REALIZATION_ID,
+                        tenta_serving::producer::WeightBridges::NONE,
+                    ),
                 ))
             })
             .collect();

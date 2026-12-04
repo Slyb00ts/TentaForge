@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-04, ADR-0070 commit 5 (per-backend product tables).** `tenta-serving` 148 -> **151**: `products`'
+  `TensorRole` and `TensorProduct`, the role a refusal names and the answer `ProductTable::answer` gives, are named by
+  the serving crate alone until a backend reads an answer itself; the table (`ProductTable`) is the host's, and the
+  producer's `NativeEncodings` is now derived from it inside the crate, so the host no longer names it.
 - **2026-12-04, ADR-0070 commit 3 (the resident kind and the heads from the recognised model).** `tenta-model-formats`
   71 -> **70**: the serving host names `RecognisedModel`; the header-only `GgufHeader` and the `GgufMetadata` trait
   it shares with `GgufDocument` are named by `tenta-serving`'s `ModelClass::read`.
@@ -1215,7 +1219,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 6
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 148
+- `tenta-serving` — 151
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18
