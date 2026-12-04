@@ -3031,7 +3031,7 @@ pub(crate) fn drafter_group_device_bytes(
 
 /// **How much prefill padding the slot derivation counts a slot for on `backend`**
 /// (`slots::reference_blocks`' `padding_cap`). Admission promises a request the whole prefill padding
-/// where its backend's snapshot store does not snapshot inside a pass (`execute.rs::promised_padding`),
+/// where its backend's snapshot store does not snapshot inside a pass (`execute.rs::opening_padding`),
 /// and the AMD pair is the backend where that was measured to matter: counting 256 of a 2,048-token
 /// padding derived 79 slots for 49-block requests while admission promised each 128-160 blocks, and the
 /// drafter's rings left a pool of 3,973 blocks (TF-P02-104, 2026-11-06). **Every other backend keeps the

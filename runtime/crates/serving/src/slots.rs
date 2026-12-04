@@ -171,7 +171,7 @@ pub const REFERENCE_CHUNK: usize = 256;
 /// a multiple of [`REFERENCE_CHUNK`] is counted as `padding_cap`. With `padding_cap` =
 /// [`REFERENCE_CHUNK`] this is the rule the derivation has always had; `usize::MAX` counts the
 /// whole padding, which is what admission promises a backend whose snapshot store does not
-/// snapshot inside a pass (`execute.rs::promised_padding`): the AMD pair, whose drafter rings had
+/// snapshot inside a pass (`execute.rs::opening_padding`): the AMD pair, whose drafter rings had
 /// shrunk the pool to 3,973 blocks beside 79 slots derived for 49-block requests, while admission
 /// promised each 128-160 (one or two of 32 clients waited 13 s for blocks).
 #[must_use]

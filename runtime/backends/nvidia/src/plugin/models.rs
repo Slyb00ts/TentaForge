@@ -193,12 +193,10 @@ struct ModelRecord {
         crate::emitter::kernels::paged_flash::AttentionAccumulate,
         u32,
     )>,
-    /// The grid a reused prefix may end on, answered in the effective plan's `prompt-pass` (`parameters[1]`, ADR-0052
-    /// amendment): the engine's [`StepEngine::prompt_cut_grid`], zero (none) for every model but Gemma 4's program.
-    reuse_grid: u64,
-    /// The prefill chunk the workspace was cut for, answered as the effective plan's pass (`prompt-pass`'s
-    /// `parameters[0]`).
-    prompt_pass: u64,
+    /// What the effective plan's `prompt-pass` answers: the prefill chunk the workspace was cut for and the grid a reused
+    /// prefix may end on (ADR-0052 amendment), the engine's [`StepEngine::prompt_cut_grid`], zero (none) for every model but
+    /// Gemma 4's program.
+    prompt_pass: crate::plugin::precision::PromptPassAnswer,
 }
 
 /// A sealed DFlash drafter: its shape and its whole image, read out of the arena (which is given back) into host
@@ -1550,8 +1548,10 @@ impl Models {
                         }),
                     )
                 }),
-                reuse_grid,
-                prompt_pass,
+                prompt_pass: crate::plugin::precision::PromptPassAnswer {
+                    pass: prompt_pass,
+                    reuse_grid,
+                },
             },
         );
         if let Some(record) = self.loads.get_mut(&load.0.raw) {
@@ -1743,15 +1743,8 @@ impl Models {
             record.exchange_wire,
             record.activation,
             record.accumulate,
+            record.prompt_pass,
         );
-        // the pass is the chunk the workspace was cut for, beside the grid a reused prefix may end on
-        if let Some(entry) = plan
-            .iter_mut()
-            .find(|entry| entry.role == tenta_device::plugin::repr::precision_role::PROMPT_PASS)
-        {
-            entry.parameters[0] = record.prompt_pass;
-            entry.parameters[1] = record.reuse_grid;
-        }
         // a role the card does not list is no row of its plan (role 21 on a one-memory card)
         if !crate::plugin::precision::lists_kv_disk_store(
             record.dev.card.stream_wait_gate().is_ok(),

@@ -15500,6 +15500,26 @@ pub fn promise_for(prompt: usize, max_tokens: usize, padding: usize, restoring: 
         .max(restoring)
 }
 
+/// **The padding an opening request is promised past its prompt**: the backend's least prefill chunk where it states one,
+/// else `chunk_tokens` (the configured chunk); and where a store snapshots inside a pass (ABI 34) and its grid divides that
+/// padding, only the grid, since the engine writes a last pass of any row count. The one rule for an opening, a newcomer
+/// beside a swapped request and the pool's warm-up (`tenta`'s `warm_the_pool`), so a warm-up promises what an opening does.
+pub fn opening_padding(executor: &dyn ModelStepExecutor, chunk_tokens: usize) -> usize {
+    let padding = match executor.minimum_prefill_chunk() {
+        0 => chunk_tokens,
+        declared => declared,
+    };
+    executor
+        .snapshot_store()
+        .filter(|store| {
+            store.in_pass
+                && store.grid > 0
+                && store.grid < padding
+                && padding.is_multiple_of(store.grid)
+        })
+        .map_or(padding, |store| store.grid)
+}
+
 /// One refusal vocabulary rendered into the other, keeping the executor's own words.
 ///
 /// `StepCommitRefusal::Executor` carries text because the layer that produced the refusal is not a
@@ -23022,19 +23042,11 @@ impl ExecutorFlowRuntime {
         }
     }
 
-    /// **The padding an opening request is promised past its prompt**: the backend's least prefill chunk where it
-    /// states one, else the request's chunk, held to the store's grid ([`Self::promised_padding`]).
+    /// **The padding an opening request is promised past its prompt**: [`opening_padding`] of this model's executor.
     fn opening_padding(&self, chunk_tokens: usize) -> usize {
-        let padding = match self
-            .executor
-            .try_borrow()
-            .map(|executor| executor.minimum_prefill_chunk())
-            .unwrap_or(0)
-        {
-            0 => chunk_tokens,
-            declared => declared,
-        };
-        self.promised_padding(padding)
+        self.executor.try_borrow().map_or(chunk_tokens, |executor| {
+            opening_padding(&*executor, chunk_tokens)
+        })
     }
 
     /// Whether `slot`'s open request is staged from the disk tier (the `staged` mark).
@@ -23119,24 +23131,6 @@ impl ExecutorFlowRuntime {
         (promise, ceiling)
     }
 
-    /// **The padding a request is promised**: the prefill's, except that a store which snapshots
-    /// inside a pass (ABI 34) writes a last pass of any row count, so a request is promised only
-    /// the store's grid past its prompt, not a whole wide pass. The slot count is derived the same
-    /// way ([`crate::slots::reference_blocks`]).
-    fn promised_padding(&self, padding: usize) -> usize {
-        self.executor
-            .try_borrow()
-            .ok()
-            .and_then(|executor| executor.snapshot_store())
-            .filter(|store| {
-                store.in_pass
-                    && store.grid > 0
-                    && store.grid < padding
-                    && padding.is_multiple_of(store.grid)
-            })
-            .map_or(padding, |store| store.grid)
-    }
-
     /// Records (or clears) what an open-ended request on `slot` is promised and may grow to.
     fn set_growing(&self, slot: RequestSlotId, growing: Option<(usize, usize)>) {
         if let Ok(mut seats) = self.growing.try_borrow_mut() {
@@ -23218,19 +23212,7 @@ impl ExecutorFlowRuntime {
         };
         {
             let mut executor = self.executor.try_borrow_mut().ok()?;
-            let padding = match executor.minimum_prefill_chunk() {
-                0 => plan.prefill_chunk_tokens.max(1),
-                declared => declared,
-            };
-            let store = executor.snapshot_store();
-            let padding = store
-                .filter(|store| {
-                    store.in_pass
-                        && store.grid > 0
-                        && store.grid < padding
-                        && padding.is_multiple_of(store.grid)
-                })
-                .map_or(padding, |store| store.grid);
+            let padding = opening_padding(&*executor, plan.prefill_chunk_tokens.max(1));
             let opening = plan
                 .accepted
                 .tokens()

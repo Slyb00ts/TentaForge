@@ -1,8 +1,8 @@
 // =============================================================================
 // File: sm86_q4_0_product.rs
 // Description: The Q4_0 product on a card answers the CPU Gemma 4 oracle bit for bit: the activation quantiser's codes and
-//              scales, the matrix-vector product at every token count it is built for, and the tiled prompt product, on
-//              Gemma 4 E2B's shapes and ragged ones.
+//              scales, the matrix-vector product at every token count it is built for, and the dense engine's tile
+//              product (`kquant_gemm::q40_gemm`) at every tiling, on Gemma 4 E2B's shapes and ragged ones.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_q4_0_product -- --ignored --test-threads=1
 // =============================================================================
 
@@ -10,9 +10,10 @@
 
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::driver::{Arg, Driver};
+use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{product_launch_config, q40_gemm};
 use tenta_backend_nvidia::emitter::kernels::q4_0_gemm::{
-    GEMV_MOST_ROWS, GEMV_MOST_TOKENS, gemv_launch_config, gemv_width, q4_0_gemm_tiled, q4_0_gemv,
-    q4_0_quantize_f32, q4_0_split, quantize_launch_config, tiled_launch_config,
+    GEMV_MOST_ROWS, GEMV_MOST_TOKENS, gemv_launch_config, gemv_width, q4_0_gemv, q4_0_quantize_f32,
+    q4_0_split, quantize_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
@@ -57,12 +58,14 @@ fn same(got: f32, want: f32) -> bool {
 ///
 /// Every shape runs the quantiser and every product built for its token count: the matrix-vector product at each count
 /// from the tokens up to [`GEMV_MOST_TOKENS`] and each row count a warp may answer (whole row slots up to
-/// [`GEMV_MOST_ROWS`]), and the tiled product. Each answers the oracle's codes, scales and outputs bit for bit, and none
-/// writes past its outputs. A block of zeros (scale 0) and a block of subnormal values are in every input.
+/// [`GEMV_MOST_ROWS`]), and the tile product at every tiling `(row_tiles, groups)` of 1, 2, 4 or 8 each (on a shape of
+/// whole 16-row tiles, which the tile product requires). Each answers the oracle's codes, scales and outputs bit for
+/// bit, and none writes past its outputs. A block of zeros (scale 0) and a block of subnormal values are in every input.
 ///
 /// **Mutation caught.** A fused step, a step sum that starts from the first term, blocks added out of order or across
 /// steps, the high nibbles read as the low, a missing `- 8 sum x`, a quantiser that divides by the scale instead of
-/// multiplying by the inverse, or a token read from another row differs in some output.
+/// multiplying by the inverse, a token read from another row, or a tile product's step not folded into its total at a
+/// super-block's end differs in some output.
 #[test]
 #[ignore = "a card"]
 fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
@@ -76,7 +79,16 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
     let (_quantise_module, quantise) = load(q4_0_quantize_f32(target).expect("quantiser"));
     // the matrix-vector kernels, built as a shape first asks for one
     let mut gemv = std::collections::HashMap::new();
-    let (_tiled_module, tiled) = load(q4_0_gemm_tiled(target).expect("tiled"));
+    let tilings: Vec<(u32, usize)> = [1, 2, 4, 8]
+        .into_iter()
+        .flat_map(|row_tiles| [1, 2, 4, 8].map(|groups| (row_tiles, groups)))
+        .collect();
+    let tiles: Vec<_> = tilings
+        .iter()
+        .map(|&(row_tiles, groups)| {
+            load(q40_gemm(target, row_tiles, groups).expect("tile product"))
+        })
+        .collect();
     let mut draw = Draw(0x2545_f491);
     // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, and
     // ragged ones around the tiles
@@ -188,11 +200,15 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
                 ));
             }
         }
-        runs.push((
-            "tiled".to_string(),
-            &tiled,
-            tiled_launch_config(k32, n32, m32).expect("tiled launch"),
-        ));
+        if n % 16 == 0 {
+            for (&(row_tiles, groups), (_, function)) in tilings.iter().zip(&tiles) {
+                runs.push((
+                    format!("tile_r{row_tiles}_g{groups}"),
+                    function,
+                    product_launch_config(k32, n32, m32, row_tiles, groups).expect("tile launch"),
+                ));
+            }
+        }
         for (name, function, config) in runs {
             // a guard band of 256 bytes past the outputs, which no kernel may write
             let out = alloc(&vec![0xff_u8; m * n * 4 + 256]);

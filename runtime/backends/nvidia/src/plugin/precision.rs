@@ -711,10 +711,19 @@ pub(crate) fn exchange_wish(plan: &[Role], answers: &[Role]) -> Option<(Exchange
     })
 }
 
+/// **What a sealed model answers in its plan's `prompt-pass` entry**: the chunk its workspace was cut for (`parameters[0]`)
+/// and the grid a reused prefix may end on (`parameters[1]`, the engine's [`crate::plugin::placement::prompt_cut_grid`],
+/// ADR-0052 amendment), named so the two are never passed one for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PromptPassAnswer {
+    pub(crate) pass: u64,
+    pub(crate) reuse_grid: u64,
+}
+
 /// **A sealed model's effective plan**: one entry a capability row, as the load decided them (`half_prompt`: the
 /// engine runs the half-precision prompt attention; `verify_lanes`: the lanes it allocated; `exchange`: what the
 /// exchange of a tensor group carries, `None` for one card; `activation`: the format an encoder computes its products in,
-/// `None` for a model that computes its own).
+/// `None` for a model that computes its own; `prompt_pass`: what `prompt-pass` answers, [`PromptPassAnswer`]).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn effective(
@@ -730,6 +739,7 @@ pub(crate) fn effective(
         crate::emitter::kernels::paged_flash::AttentionAccumulate,
         u32,
     )>,
+    prompt_pass: PromptPassAnswer,
 ) -> Vec<Role> {
     capability_rows()
         .iter()
@@ -752,7 +762,11 @@ pub(crate) fn effective(
                     exchange.map_or(Role::NATIVE, ExchangeWire::plan_encoding),
                     [0; 4],
                 ),
-                role::PROMPT_PASS => (Role::NATIVE, [NVIDIA_PROMPT_PASS, 0, 0, 0]),
+                // the pass is the chunk the workspace was cut for, beside the grid a reused prefix may end on
+                role::PROMPT_PASS => (
+                    Role::NATIVE,
+                    [prompt_pass.pass, prompt_pass.reuse_grid, 0, 0],
+                ),
                 role::VERIFY_LANES => (Role::NATIVE, [verify_lanes as u64, 0, 0, 0]),
                 // the one-budget accounting is echoed `[1, 0, 0, 0]` where the plan named it
                 role::POOL_ACCOUNTING if one_budget => (Role::NATIVE, [1, 0, 0, 0]),
@@ -820,6 +834,39 @@ mod tests {
         Role::request(role, requirement, encoding, [0; 4])
     }
 
+    /// **The effective plan names the pass a workspace was cut for beside the grid its program's prompt may be cut on**:
+    /// Gemma 4's program a reuse grid of 256 rows, every other program none (`prompt-pass`'s `parameters[1]` zero, so the
+    /// host keeps its own grid).
+    ///
+    /// **Mutation.** Answer `prompt_cut_grid` zero for Gemma 4's program, or write `prompt-pass`'s `parameters[1]` as zero in
+    /// `effective`: the host reuses a Gemma 4 prefix on no grid of the engine's and this fails.
+    #[test]
+    fn the_plan_answers_gemma4s_reuse_grid_and_none_for_the_others() {
+        let prompt_pass = |gemma4: bool, pass: u64| {
+            effective(
+                StateFormat::F32,
+                false,
+                0,
+                false,
+                (false, None, None),
+                None,
+                None,
+                None,
+                None,
+                PromptPassAnswer {
+                    pass,
+                    reuse_grid: crate::plugin::placement::prompt_cut_grid(gemma4),
+                },
+            )
+            .into_iter()
+            .find(|r| r.role == role::PROMPT_PASS)
+            .expect("the row")
+        };
+        let gemma4 = prompt_pass(true, 1024);
+        assert!(gemma4.honoured());
+        assert_eq!(gemma4.parameters, [1024, 256, 0, 0]);
+        assert_eq!(prompt_pass(false, 256).parameters, [256, 0, 0, 0]);
+    }
     /// **The host KV store is listed, honoured as asked and echoed with its bytes**: the role is a capability row; a
     /// required `kv-host-store` of `n` bytes is honoured with `n` and read back as `n`; the effective plan names it
     /// REQUIRED with `n` where the plan granted it and leaves it unnamed where it did not. **Mutation.** Drop the row, the
@@ -853,6 +900,10 @@ mod tests {
                 None,
                 None,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
             .into_iter()
             .find(|r| r.role == role::KV_HOST_STORE)
@@ -909,6 +960,10 @@ mod tests {
                 None,
                 None,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
             .into_iter()
             .find(|r| r.role == role::HOST_REGISTRATIONS)
@@ -956,6 +1011,10 @@ mod tests {
                 None,
                 None,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
         };
         for (disk, requirement, parameters) in [
@@ -1039,6 +1098,10 @@ mod tests {
             None,
             None,
             None,
+            PromptPassAnswer {
+                pass: NVIDIA_PROMPT_PASS,
+                reuse_grid: 0,
+            },
         );
         let encoding = |which| {
             effective
@@ -1114,6 +1177,10 @@ mod tests {
                 None,
                 None,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
             .iter()
             .find(|r| r.role == role::ATTENTION_PV)
@@ -1239,6 +1306,10 @@ mod tests {
             None,
             None,
             None,
+            PromptPassAnswer {
+                pass: NVIDIA_PROMPT_PASS,
+                reuse_grid: 0,
+            },
         );
         assert_eq!(effective.len(), listed_rows(true).len());
         let state = effective
@@ -1395,6 +1466,10 @@ mod tests {
             None,
             None,
             None,
+            PromptPassAnswer {
+                pass: NVIDIA_PROMPT_PASS,
+                reuse_grid: 0,
+            },
         )
         .iter()
         .filter(|e| matches!(e.role, role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION))
@@ -1439,6 +1514,10 @@ mod tests {
                 None,
                 activation,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             );
             for which in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
                 let entry = plan.iter().find(|e| e.role == which).expect("an entry");
@@ -1676,6 +1755,10 @@ mod tests {
                 exchange,
                 None,
                 None,
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
             .iter()
             .find(|r| r.role == role::TENSOR_PARALLEL_EXCHANGE)
@@ -1737,6 +1820,10 @@ mod tests {
                 None,
                 None,
                 accumulate.map(|width| (width, 192)),
+                PromptPassAnswer {
+                    pass: NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
             .iter()
             .find(|entry| entry.role == role::ATTENTION_ACCUMULATE)

@@ -4604,9 +4604,9 @@ fn serve_pass(
 }
 
 /// **Warms one model's pool before its first request** (the memory plan's S3, its first stage): a scratch seat is promised
-/// one served window and one prefill chunk of padding, the promise is dropped and the seat given back, so a backend whose pool
-/// grows on demand maps the window now (NVIDIA maps a promise at `reserve_seat` and keeps a lone workspace's room mapped) and
-/// the first request finds it; a window the pool cannot promise is promised what it can. The device's free memory and the
+/// one served window and the padding an opening is promised (`tenta_serving::opening_padding`), the promise is dropped
+/// and the seat given back, so a backend whose pool grows on demand maps the window now (NVIDIA maps a promise at
+/// `reserve_seat` and keeps a lone workspace's room mapped) and the first request finds it; a window the pool cannot promise is promised what it can. The device's free memory and the
 /// pool's mapped bytes (`get_seat_capacity`'s placement report) are read before and after, and the start line names them with
 /// the warm-up's time: `tenta serve pool_warmup model=.. window=.. secs=.. card_free_before=.. card_free_after=..
 /// mapped_before=.. mapped_after=..`. Nothing is run through a pass yet (the widest prompt pass, the batched decode and a
@@ -4631,7 +4631,9 @@ fn warm_the_pool(
         tenta_serving::RequestSlotId::new(0)
     };
     let chunk = crate::backend::chunk_shape().prefill_chunk();
-    let mut promised = window.saturating_add(chunk);
+    // the padding an opening is promised past its prompt (the backend's least prefill chunk where it states one): a pool
+    // fitted to one window and that padding is not short of a window
+    let mut promised = window.saturating_add(tenta_serving::opening_padding(&*executor, chunk));
     // **A pool that cannot back one window is promised what it can** (AMD's two R9700s: the 27B MXFP4's 262,144 positions
     // against an 8.05 GB `P`): the shortfall's room in blocks, as positions in the proportion the answer gives
     let mut short_of_window = false;
@@ -10017,6 +10019,10 @@ pub(crate) mod tests {
         lost_from_the_start: bool,
         /// How many seat words reached this executor after its card was lost (TF-P02-121).
         asked_lost: Option<Rc<std::cell::Cell<usize>>>,
+        /// The narrowest prefill chunk this executor states (`minimum_prefill_chunk`): zero, none, by default.
+        least_chunk: usize,
+        /// Every position count `reserve_seat` was asked for, in order, where a test reads them.
+        asked_promises: Option<Rc<RefCell<Vec<usize>>>>,
     }
 
     impl ScriptedExecutor {
@@ -10053,6 +10059,8 @@ pub(crate) mod tests {
                 lose_device_at: None,
                 lost_from_the_start: false,
                 asked_lost: None,
+                least_chunk: 0,
+                asked_promises: None,
             })
         }
 
@@ -10093,6 +10101,14 @@ pub(crate) mod tests {
                 || self
                     .lose_device_at
                     .is_some_and(|step| self.decoded.len() > step)
+        }
+
+        /// The same executor, stating `least` as its narrowest prefill chunk and writing every
+        /// promise it is asked for into `asked`.
+        fn stating_a_least_chunk(mut self, least: usize, asked: &Rc<RefCell<Vec<usize>>>) -> Self {
+            self.least_chunk = least;
+            self.asked_promises = Some(Rc::clone(asked));
+            self
         }
 
         /// The same script over a pool that promises at most `positions` positions in all.
@@ -10222,6 +10238,9 @@ pub(crate) mod tests {
                     reason: "the scripted card was lost".to_owned(),
                 });
             }
+            if let Some(asked) = &self.asked_promises {
+                asked.borrow_mut().push(positions);
+            }
             let Some(budget) = self.budget else {
                 return Ok(None);
             };
@@ -10244,6 +10263,10 @@ pub(crate) mod tests {
 
         fn pool_blocks(&self) -> Option<usize> {
             self.budget
+        }
+
+        fn minimum_prefill_chunk(&self) -> usize {
+            self.least_chunk
         }
 
         fn vocabulary(&self) -> u32 {
@@ -10459,6 +10482,36 @@ pub(crate) mod tests {
         )?
         .remove(0);
         Ok((served, executor))
+    }
+
+    /// **The pool's warm-up promises what an opening promises**: its scratch seat is asked for the
+    /// window and the padding `tenta_serving::opening_padding` names (the backend's narrowest prefill
+    /// chunk where it states one), never the window and the whole prefill chunk, which a pool fitted
+    /// to its window cannot promise (a false `short_of_window`). The pool here holds exactly the
+    /// window and that padding.
+    ///
+    /// **Mutation.** Promise the window and the chunk in `warm_the_pool`: this fails.
+    #[test]
+    fn the_warm_up_promises_what_an_opening_promises() {
+        let chunk = crate::backend::chunk_shape().prefill_chunk();
+        let least = chunk / 2;
+        assert!(least > 0, "a chunk of {chunk}");
+        let window = 4_096;
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let executor = ScriptedExecutor::new(vec![0; 4])
+            .expect("a scripted executor")
+            .budgeted(window + least)
+            .stating_a_least_chunk(least, &asked);
+        let opening = window + tenta_serving::opening_padding(&executor, chunk);
+        assert_eq!(opening, window + least);
+        let executor: tenta_serving::SharedExecutor = Rc::new(RefCell::new(executor));
+        warm_the_pool("warmed", &executor, window).expect("the pool is warmed");
+        assert_eq!(
+            asked.borrow().first(),
+            Some(&opening),
+            "{:?}",
+            asked.borrow()
+        );
     }
 
     /// **A greedy-only model (Gemma 4 text) refuses its file's sampled defaults by name through the binary's own wiring**

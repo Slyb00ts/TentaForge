@@ -39,6 +39,13 @@ const _: () = assert!(NVIDIA_LONGEST_PROMPT_PASS.is_multiple_of(NVIDIA_PROMPT_PA
 pub(crate) const fn runs_prompt_pass(rows: u64) -> bool {
     rows > 0 && rows.is_multiple_of(NVIDIA_PROMPT_PASS) && rows <= NVIDIA_LONGEST_PROMPT_PASS
 }
+/// **The grid a program's prompt may be cut on with the same bits**, zero where it states none: Gemma 4's program
+/// [`NVIDIA_PROMPT_PASS`] (its rows are the same bits however its prompt is cut and wherever a row lies in its pass,
+/// `sm86_gemma4_step`'s pass tests), every other program none. The seat capacity's `minimum_prefill_chunk` and the
+/// effective plan's reuse grid (`prompt-pass`'s `parameters[1]`).
+pub(crate) const fn prompt_cut_grid(gemma4: bool) -> u64 {
+    if gemma4 { NVIDIA_PROMPT_PASS } else { 0 }
+}
 /// The rows of a packed prompt pass (ABI 30 group 31): chunks of several seats share one read of every layer's
 /// weights, which a lone 256-row chunk is bound by.
 pub(crate) const PACKED_PROMPT_ROWS: u64 = 1024;

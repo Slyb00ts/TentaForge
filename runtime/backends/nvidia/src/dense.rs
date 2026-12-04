@@ -80,6 +80,31 @@ const GB10_Q4_PROMPT_TILING: (u32, usize) = (8, 8);
 /// The prompt product's token count above which a card that loaded [`GB10_Q4_PROMPT_TILING`] uses it.
 const GB10_PROMPT_ROWS: u32 = 128;
 
+/// The `Q4_0` prompt tiling (Gemma 4's products, [`kquant_gemm::q40_gemm`]) above [`Q40_PROMPT_ROWS`] tokens: four row
+/// tiles and eight token groups a block. At 1,024 tokens on an RTX 3090 it runs E2B's six product shapes at 71.7 to 80.5
+/// TOPS against 63.3 to 71.0 for the default tiling (`evidence/TF-P02-104/nvidia-gemma4-q40-tiles-20261203.md`); at
+/// 512 the two are even. Every tiling answers the same bits (`tests/sm86_q4_0_product.rs`).
+const Q40_PROMPT_TILING: (u32, usize) = (4, 8);
+
+/// The `Q4_0` product's token count above which it takes [`Q40_PROMPT_TILING`].
+const Q40_PROMPT_ROWS: u32 = 512;
+
+/// Every tiling [`q40_tiling`] answers, the `Q4_0` tiles Gemma 4's program loads: the rule's past eight tokens (the one-warp
+/// tiling is a product of eight tokens or fewer, which the matrix-vector build runs) and [`Q40_PROMPT_TILING`].
+pub(crate) const Q40_TILINGS: [(u32, usize); 4] = [(2, 1), (4, 2), (4, 4), Q40_PROMPT_TILING];
+
+/// **The tiling a `Q4_0` tile product of `n` rows for `m` tokens (more than eight) takes on `target`**: [`dense_tiling`]'s,
+/// and [`Q40_PROMPT_TILING`] above [`Q40_PROMPT_ROWS`] tokens. Gemma 4's program launches it, and the timing example marks
+/// it.
+#[must_use]
+pub const fn q40_tiling(target: Target, n: u32, m: u32) -> (u32, usize) {
+    if m > Q40_PROMPT_ROWS {
+        Q40_PROMPT_TILING
+    } else {
+        dense_tiling(target, n, m, DENSE_MIN_BLOCKS)
+    }
+}
+
 /// Blocks of two warps a decode product's grid should have at least before it takes one warp a block (4096 rows
 /// take two: Q4_K 4096 -> 4096 one row 15.9 -> 14.8 us, 8 rows 18.4 -> 15.8 us on an RTX 3090).
 const DENSE_MIN_BLOCKS: u32 = 128;
@@ -3190,5 +3215,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **Every tiling a `Q4_0` tile product takes is one Gemma 4's program loads, and the program loads none it never
+    /// takes**: [`q40_tiling`] past eight tokens on E2B's product widths, on every target, answers only tilings of
+    /// [`Q40_TILINGS`] and every one of them; above [`Q40_PROMPT_ROWS`] tokens it answers [`Q40_PROMPT_TILING`].
+    ///
+    /// **Mutation.** Leave a tiling out of [`Q40_TILINGS`], add the one-warp tiling to it, or answer the default tiling above
+    /// 512 tokens: this fails.
+    #[test]
+    fn every_q40_tiling_is_one_the_program_loads_and_none_is_loaded_unused() {
+        let mut taken = std::collections::BTreeSet::new();
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for n in [256, 1536, 2048, 4096, 6144, 12_288] {
+                for m in 9..=2048 {
+                    let tiling = q40_tiling(target, n, m);
+                    assert!(
+                        Q40_TILINGS.contains(&tiling),
+                        "{target:?} n={n} m={m}: {tiling:?}"
+                    );
+                    taken.insert(tiling);
+                }
+            }
+        }
+        assert_eq!(taken, Q40_TILINGS.into_iter().collect());
+        assert_eq!(q40_tiling(Target::Sm86, 1536, 513), Q40_PROMPT_TILING);
+        assert_eq!(q40_tiling(Target::Sm86, 1536, 512), (4, 4));
     }
 }

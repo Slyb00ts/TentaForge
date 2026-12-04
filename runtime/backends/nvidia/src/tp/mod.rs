@@ -4385,6 +4385,10 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::plugin::PromptPassAnswer {
+                    pass: 256,
+                    reuse_grid: 0,
+                },
             )
             .into_iter()
             .find(|entry| entry.role == tenta_device::plugin::repr::precision_role::KV_HOST_STORE)

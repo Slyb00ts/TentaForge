@@ -1,9 +1,9 @@
 // =============================================================================
 // File: q4_0_gemm.rs
 // Description: The file's Q4_0 weights against activations quantised to Q8 blocks of 32, bit for bit the CPU Gemma 4
-//              oracle's product: the activation quantiser, a matrix-vector product for passes of few tokens (`dp4a`)
-//              and a tiled product on the integer matrix unit (`mma.m16n8k32 u8 x s8`) for prompt passes.
-// Example: q4_0_gemm_tiled(Target::Sm86)?
+//              oracle's product: the activation quantiser and a matrix-vector product for passes of few tokens (`dp4a`);
+//              prompt passes take the dense engine's tile product of the same definition (`kquant_gemm::q40_gemm`).
+// Example: q4_0_gemv(Target::Sm86, 1, 16, 2)?
 // =============================================================================
 
 //! **Arithmetic** (the CPU oracle's, `tenta_backend_cpu::gemma4_oracle`, ADR-0016 amendment of 2026-12-02):
@@ -37,26 +37,6 @@ pub const BLOCK_RECORD_BYTES: u32 = 8;
 
 /// The most tokens [`q4_0_gemv`] is built for.
 pub const GEMV_MOST_TOKENS: u32 = 8;
-
-/// Weight rows of a block of [`q4_0_gemm_tiled`] (eight warps of 16).
-pub const TILED_ROWS: u32 = 128;
-/// Tokens of a block of [`q4_0_gemm_tiled`].
-pub const TILED_TOKENS: u32 = 64;
-/// Stages of the `cp.async` ring of [`q4_0_gemm_tiled`].
-pub const TILED_STAGES: u32 = 3;
-
-// a stage of the tiled product: 64 columns (two blocks) of 128 weight rows and 64 tokens
-const A_ROW: u32 = 48;
-const A_BYTES: u32 = TILED_ROWS * A_ROW;
-const A_SCALES: u32 = A_BYTES;
-const B_CODES: u32 = A_SCALES + TILED_ROWS * 4;
-const B_ROW: u32 = 80;
-const B_RECORDS: u32 = B_CODES + TILED_TOKENS * B_ROW;
-const STAGE_BYTES: u32 = B_RECORDS + TILED_TOKENS * 16;
-const THREADS: u32 = TILED_ROWS * 2;
-
-const _: () = assert!(TILED_STAGES * STAGE_BYTES <= 48 * 1024);
-const _: () = assert!(STAGE_BYTES.is_multiple_of(16));
 
 /// **The weights of a `Q4_0` plane as the products read them**: `rows` rows of `columns` columns (a multiple of 256) in
 /// the file's blocks, row-major, split into the nibbles (`columns / 2` bytes a row) and the `f16` scales (`columns / 32`
@@ -574,352 +554,6 @@ pub fn gemv_launch_config(
     })
 }
 
-/// Builds `q4_0_gemm_tiled(w_nibbles, w_scales, x_codes, x_blocks, out, k, n, m)`: the product of [`q4_0_gemv`] for
-/// prompt passes, on the integer matrix unit.
-///
-/// A block covers [`TILED_ROWS`] weight rows by [`TILED_TOKENS`] tokens through a ring of [`TILED_STAGES`] stages of 64
-/// columns (`cp.async`); eight warps of 16 rows by 64 tokens. A block's dot is one `mma.m16n8k32` of the unsigned
-/// nibbles by the signed codes, less eight times the codes' sum. Each output keeps its step and its total in registers
-/// and adds the terms in block order, so the same bits as [`q4_0_gemv`]. Block `(256, 1, 1)`, grid
-/// [`tiled_launch_config`]; `w_nibbles`, `x_codes` and `x_blocks` 16-byte aligned, `w_scales` 4-byte.
-///
-/// # Errors
-/// Only a builder error.
-#[allow(clippy::too_many_lines)]
-pub fn q4_0_gemm_tiled(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "q4_0_gemm_tiled")?;
-    k.exact_block([THREADS, 1, 1])?;
-    k.shared(TILED_STAGES * STAGE_BYTES, 0);
-    for name in ["w_nibbles", "w_scales", "x_codes", "x_blocks", "out"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    for name in ["k", "n", "m"] {
-        k.param(name, ArgKind::U32)?;
-    }
-    let (w_nibbles, w_scales) = (k.ld_param("w_nibbles")?, k.ld_param("w_scales")?);
-    let (x_codes, x_blocks, out) = (
-        k.ld_param("x_codes")?,
-        k.ld_param("x_blocks")?,
-        k.ld_param("out")?,
-    );
-    let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
-    let r = regs(&mut k, RegClass::B32, 14);
-    let (tid, wid, g, t, row_base, tok_base, chunks, n_less, tmp, tmp2, sbase, s, half_k, row) = (
-        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13],
-    );
-    let pr = regs(&mut k, RegClass::Pred, 6);
-    let (empty, scale_duty, record_duty, more, again, fold) =
-        (pr[0], pr[1], pr[2], pr[3], pr[4], pr[5]);
-    k.line(format!("setp.eq.u32 {empty}, {m}, 0;"));
-    k.line(format!("@{empty} ret;"));
-    k.line(format!("shr.u32 {chunks}, {kk}, 6;"));
-    k.line(format!("shr.u32 {s}, {kk}, 5;"));
-    k.line(format!("shr.u32 {half_k}, {kk}, 1;"));
-    k.line(format!("sub.u32 {n_less}, {n}, 1;"));
-    k.line(format!("mov.u32 {tid}, %tid.x;"));
-    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
-    k.line(format!("shr.u32 {g}, {tid}, 2;"));
-    k.line(format!("and.b32 {g}, {g}, 7;"));
-    k.line(format!("and.b32 {t}, {tid}, 3;"));
-    // token tiles vary fastest across the grid: the blocks that share a weight tile run together and meet it in L2
-    k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {row_base}, {tmp}, {TILED_ROWS};"));
-    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
-    k.line(format!("mul.lo.u32 {tok_base}, {tmp}, {TILED_TOKENS};"));
-    k.line(format!("mov.u32 {sbase}, smem;"));
-
-    // the copies of this thread a stage: a 16-byte half of a weight row's 32 bytes, a quarter of a token's 64 codes,
-    // a weight row's two scales (threads 0..128) and a token's two records (threads 128..192)
-    let d = regs(&mut k, RegClass::B64, 4);
-    let (ga, gs, gb, gr) = (d[0], d[1], d[2], d[3]);
-    let sd = regs(&mut k, RegClass::B32, 4);
-    let (da, ds, db, dr) = (sd[0], sd[1], sd[2], sd[3]);
-    // weights: row `tid / 2`, half `tid % 2`
-    k.line(format!("shr.u32 {row}, {tid}, 1;"));
-    k.line(format!("mad.lo.u32 {da}, {row}, {A_ROW}, 0;"));
-    k.line(format!("and.b32 {tmp}, {tid}, 1;"));
-    k.line(format!("mad.lo.u32 {da}, {tmp}, 16, {da};"));
-    k.line(format!("add.u32 {tmp2}, {row_base}, {row};"));
-    k.line(format!("min.u32 {tmp2}, {tmp2}, {n_less};"));
-    k.line(format!("mul.wide.u32 {ga}, {tmp2}, {half_k};"));
-    k.line(format!("add.u64 {ga}, {ga}, {w_nibbles};"));
-    let wide = k.reg(RegClass::B64);
-    k.line(format!("mul.wide.u32 {wide}, {tmp}, 16;"));
-    k.line(format!("add.u64 {ga}, {ga}, {wide};"));
-    // weight scales: row `tid`
-    k.line(format!("setp.lt.u32 {scale_duty}, {tid}, {TILED_ROWS};"));
-    k.line(format!("min.u32 {tmp}, {tid}, {};", TILED_ROWS - 1));
-    k.line(format!("mad.lo.u32 {ds}, {tmp}, 4, {A_SCALES};"));
-    k.line(format!("add.u32 {tmp2}, {row_base}, {tmp};"));
-    k.line(format!("min.u32 {tmp2}, {tmp2}, {n_less};"));
-    k.line(format!("mul.lo.u32 {tmp2}, {tmp2}, {s};"));
-    k.line(format!("mad.wide.u32 {gs}, {tmp2}, 2, {w_scales};"));
-    // codes: token `tid / 4`, quarter `tid % 4` (a token past `m` reads a live one, never stored)
-    k.line(format!("shr.u32 {row}, {tid}, 2;"));
-    k.line(format!("mad.lo.u32 {db}, {row}, {B_ROW}, {B_CODES};"));
-    k.line(format!("and.b32 {tmp}, {tid}, 3;"));
-    k.line(format!("mad.lo.u32 {db}, {tmp}, 16, {db};"));
-    k.line(format!("add.u32 {tmp2}, {tok_base}, {row};"));
-    k.line(format!("rem.u32 {tmp2}, {tmp2}, {m};"));
-    k.line(format!("mul.wide.u32 {gb}, {tmp2}, {kk};"));
-    k.line(format!("add.u64 {gb}, {gb}, {x_codes};"));
-    k.line(format!("mul.wide.u32 {wide}, {tmp}, 16;"));
-    k.line(format!("add.u64 {gb}, {gb}, {wide};"));
-    // records: token `tid - 128`
-    k.line(format!("setp.ge.u32 {record_duty}, {tid}, {TILED_ROWS};"));
-    k.line(format!(
-        "setp.lt.and.u32 {record_duty}, {tid}, {}, {record_duty};",
-        TILED_ROWS + TILED_TOKENS
-    ));
-    k.line(format!("sub.u32 {tmp}, {tid}, {TILED_ROWS};"));
-    k.line(format!("and.b32 {tmp}, {tmp}, {};", TILED_TOKENS - 1));
-    k.line(format!("mad.lo.u32 {dr}, {tmp}, 16, {B_RECORDS};"));
-    k.line(format!("add.u32 {tmp2}, {tok_base}, {tmp};"));
-    k.line(format!("rem.u32 {tmp2}, {tmp2}, {m};"));
-    k.line(format!("mul.lo.u32 {tmp2}, {tmp2}, {s};"));
-    k.line(format!(
-        "mad.wide.u32 {gr}, {tmp2}, {BLOCK_RECORD_BYTES}, {x_blocks};"
-    ));
-
-    let issue = |k: &mut KernelBuilder, stage: Reg, dst: Reg| {
-        for (da, ga, advance, size, guard) in [
-            (da, ga, 32, 16, String::new()),
-            (db, gb, 64, 16, String::new()),
-            (ds, gs, 4, 4, format!("@{scale_duty} ")),
-            (dr, gr, 16, 16, format!("@{record_duty} ")),
-        ] {
-            let cache = if size == 16 { "cg" } else { "ca" };
-            k.line(format!("add.u32 {dst}, {da}, {stage};"));
-            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
-            k.line(format!(
-                "{guard}cp.async.{cache}.shared.global [{dst}], [{ga}], {size};"
-            ));
-            k.line(format!("add.u64 {ga}, {ga}, {advance};"));
-        }
-        k.line("cp.async.commit_group;");
-    };
-    let (stage_reg, dst, issued) = (
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-    );
-    k.line(format!("mov.u32 {issued}, 0;"));
-    for stage in 0..TILED_STAGES - 1 {
-        // a chunk past the end copies nothing but still commits a group, so the waits count the same
-        k.line(format!("setp.lt.u32 {more}, {issued}, {chunks};"));
-        k.line(format!("@!{more} bra SKIP{stage};"));
-        k.line(format!("mov.u32 {stage_reg}, {};", stage * STAGE_BYTES));
-        issue(&mut k, stage_reg, dst);
-        k.line(format!("bra DONE{stage};"));
-        k.label(&format!("SKIP{stage}"))?;
-        k.line("cp.async.commit_group;");
-        k.label(&format!("DONE{stage}"))?;
-        k.line(format!("add.u32 {issued}, {issued}, 1;"));
-    }
-
-    let tiles = (TILED_TOKENS / 8) as usize;
-    let steps: Vec<Vec<Reg>> = (0..tiles).map(|_| regs(&mut k, RegClass::F32, 4)).collect();
-    let totals: Vec<Vec<Reg>> = (0..tiles).map(|_| regs(&mut k, RegClass::F32, 4)).collect();
-    for reg in steps.iter().chain(&totals).flatten() {
-        k.line(format!("mov.b32 {reg}, 0f00000000;"));
-    }
-    let a: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let (word0, word8) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
-    let b: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let zero: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    for reg in zero {
-        k.line(format!("mov.u32 {reg}, 0;"));
-    }
-    let dots: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let records: [Reg; 4] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let (h0, h8) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
-    let (ws0, ws8, xs, product, fd) = (
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-    );
-    // this thread's fragment addresses inside a stage: weight rows `16 wid + g` and `+ 8`, word `t`; tokens `8 j + g`
-    // (B) and `8 j + 2 t`, `+ 1` (C)
-    let (fa, fs, fb, fr) = (
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-    );
-    k.line(format!("mad.lo.u32 {tmp}, {wid}, 16, {g};"));
-    k.line(format!("mad.lo.u32 {fa}, {tmp}, {A_ROW}, {sbase};"));
-    k.line(format!("mad.lo.u32 {fa}, {t}, 4, {fa};"));
-    k.line(format!("mad.lo.u32 {fs}, {tmp}, 4, {A_SCALES};"));
-    k.line(format!("add.u32 {fs}, {fs}, {sbase};"));
-    k.line(format!("mad.lo.u32 {fb}, {g}, {B_ROW}, {B_CODES};"));
-    k.line(format!("mad.lo.u32 {fb}, {t}, 4, {fb};"));
-    k.line(format!("add.u32 {fb}, {fb}, {sbase};"));
-    k.line(format!("mad.lo.u32 {fr}, {t}, 32, {B_RECORDS};"));
-    k.line(format!("add.u32 {fr}, {fr}, {sbase};"));
-    let (read_off, write_off, count) = (
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-    );
-    let ring = TILED_STAGES * STAGE_BYTES;
-    k.line(format!("mov.u32 {read_off}, 0;"));
-    k.line(format!(
-        "mov.u32 {write_off}, {};",
-        (TILED_STAGES - 1) * STAGE_BYTES
-    ));
-    k.line(format!("mov.u32 {count}, 0;"));
-    let wrap = k.reg(RegClass::Pred);
-    k.label("LOOP")?;
-    k.line(format!("cp.async.wait_group {};", TILED_STAGES - 2));
-    k.line("bar.sync 0;");
-    k.line(format!("setp.lt.u32 {more}, {issued}, {chunks};"));
-    k.line(format!("@!{more} bra SKIPL;"));
-    issue(&mut k, write_off, dst);
-    k.line("bra DONEL;");
-    k.label("SKIPL")?;
-    k.line("cp.async.commit_group;");
-    k.label("DONEL")?;
-    k.line(format!("add.u32 {issued}, {issued}, 1;"));
-    for u in 0..2u32 {
-        // the two weight rows' code word `t` of block `u`: its low nibbles are codes `4 t..`, its high `16 + 4 t..`
-        k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
-        k.line(format!("ld.shared.u32 {word0}, [{tmp}+{}];", 16 * u));
-        k.line(format!(
-            "ld.shared.u32 {word8}, [{tmp}+{}];",
-            16 * u + 8 * A_ROW
-        ));
-        k.line(format!("and.b32 {}, {word0}, 0x0f0f0f0f;", a[0]));
-        k.line(format!("and.b32 {}, {word8}, 0x0f0f0f0f;", a[1]));
-        k.line(format!("shr.u32 {}, {word0}, 4;", a[2]));
-        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[2]));
-        k.line(format!("shr.u32 {}, {word8}, 4;", a[3]));
-        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[3]));
-        k.line(format!("add.u32 {tmp}, {fs}, {read_off};"));
-        k.line(format!("ld.shared.u16 {h0}, [{tmp}+{}];", 2 * u));
-        k.line(format!("ld.shared.u16 {h8}, [{tmp}+{}];", 2 * u + 32));
-        k.line(format!("cvt.f32.f16 {ws0}, {h0};"));
-        k.line(format!("cvt.f32.f16 {ws8}, {h8};"));
-        k.line(format!("add.u32 {tmp}, {fb}, {read_off};"));
-        k.line(format!("add.u32 {tmp2}, {fr}, {read_off};"));
-        for (j, step) in steps.iter().enumerate() {
-            let tile = j as u32 * 8;
-            k.line(format!(
-                "ld.shared.u32 {}, [{tmp}+{}];",
-                b[0],
-                tile * B_ROW + 32 * u
-            ));
-            k.line(format!(
-                "ld.shared.u32 {}, [{tmp}+{}];",
-                b[1],
-                tile * B_ROW + 32 * u + 16
-            ));
-            k.mma_u8s8_m16n8k32_to(dots, a, b, zero)?;
-            // tokens `8 j + 2 t` and `+ 1`: each record's scale and code sum
-            k.line(format!(
-                "ld.shared.v2.u32 {{{},{}}}, [{tmp2}+{}];",
-                records[0],
-                records[1],
-                tile * 16 + 8 * u
-            ));
-            k.line(format!(
-                "ld.shared.v2.u32 {{{},{}}}, [{tmp2}+{}];",
-                records[2],
-                records[3],
-                tile * 16 + 16 + 8 * u
-            ));
-            // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
-            for (i, (weight, token)) in [(ws0, 0usize), (ws0, 1), (ws8, 0), (ws8, 1)]
-                .into_iter()
-                .enumerate()
-            {
-                let (scale, sum) = (records[2 * token], records[2 * token + 1]);
-                k.line(format!("mad.lo.s32 {0}, {sum}, -8, {0};", dots[i]));
-                k.line(format!("cvt.rn.f32.s32 {fd}, {};", dots[i]));
-                k.line(format!("mov.b32 {xs}, {scale};"));
-                k.line(format!("mul.rn.f32 {product}, {weight}, {xs};"));
-                k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
-                k.line(format!("add.rn.f32 {0}, {0}, {product};", step[i]));
-            }
-        }
-    }
-    // a step is four chunks: at its end each total takes its step and the step starts again from +0
-    k.line(format!("and.b32 {tmp}, {count}, 3;"));
-    k.line(format!("setp.eq.u32 {fold}, {tmp}, 3;"));
-    for (step, total) in steps.iter().flatten().zip(totals.iter().flatten()) {
-        k.line(format!("@{fold} add.rn.f32 {total}, {total}, {step};"));
-        k.line(format!("@{fold} mov.b32 {step}, 0f00000000;"));
-    }
-    k.line(format!("add.u32 {read_off}, {read_off}, {STAGE_BYTES};"));
-    k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring};"));
-    k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
-    k.line(format!("add.u32 {write_off}, {write_off}, {STAGE_BYTES};"));
-    k.line(format!("setp.eq.u32 {wrap}, {write_off}, {ring};"));
-    k.line(format!("@{wrap} mov.u32 {write_off}, 0;"));
-    k.line(format!("add.u32 {count}, {count}, 1;"));
-    k.line(format!("setp.lt.u32 {again}, {count}, {chunks};"));
-    k.line(format!("@{again} bra LOOP;"));
-    k.line("cp.async.wait_group 0;");
-
-    // out[token][row]
-    let (row0, row8, tok, idx) = (
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-    );
-    let (ok_row0, ok_row8, ok) = (
-        k.reg(RegClass::Pred),
-        k.reg(RegClass::Pred),
-        k.reg(RegClass::Pred),
-    );
-    let addr = k.reg(RegClass::B64);
-    k.line(format!("mad.lo.u32 {row0}, {wid}, 16, {g};"));
-    k.line(format!("add.u32 {row0}, {row0}, {row_base};"));
-    k.line(format!("add.u32 {row8}, {row0}, 8;"));
-    k.line(format!("setp.lt.u32 {ok_row0}, {row0}, {n};"));
-    k.line(format!("setp.lt.u32 {ok_row8}, {row8}, {n};"));
-    for (j, total) in totals.iter().enumerate() {
-        for (i, (row, ok_row, token)) in [
-            (row0, ok_row0, 0u32),
-            (row0, ok_row0, 1),
-            (row8, ok_row8, 0),
-            (row8, ok_row8, 1),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            k.line(format!("mad.lo.u32 {tok}, {t}, 2, {tok_base};"));
-            k.line(format!("add.u32 {tok}, {tok}, {};", 8 * j as u32 + token));
-            k.line(format!("setp.lt.and.u32 {ok}, {tok}, {m}, {ok_row};"));
-            k.line(format!("mad.lo.u32 {idx}, {tok}, {n}, {row};"));
-            k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
-            k.line(format!("@{ok} st.global.f32 [{addr}], {};", total[i]));
-        }
-    }
-    k.line("ret;");
-    k.finish()
-}
-
-/// The launch of [`q4_0_gemm_tiled`] for `n` rows of `k` columns and `m` tokens.
-#[must_use]
-pub fn tiled_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
-    (k > 0
-        && k.is_multiple_of(256)
-        && n > 0
-        && m > 0
-        && u64::from(m) * u64::from(k) <= u64::from(u32::MAX)
-        && u64::from(m) * u64::from(n) <= u64::from(u32::MAX)
-        && u64::from(n) * u64::from(k / 2) <= u64::from(u32::MAX)
-        && n.div_ceil(TILED_ROWS) <= 65_535)
-        .then(|| LaunchConfig {
-            grid: [m.div_ceil(TILED_TOKENS), n.div_ceil(TILED_ROWS), 1],
-            block: [THREADS, 1, 1],
-            dynamic_shared_bytes: 0,
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,14 +625,13 @@ mod tests {
         assert!(q4_0_gemv(Target::Sm86, 1, 16, 1).is_err());
         assert!(q4_0_gemv(Target::Sm86, 1, 24, 4).is_err());
         assert!(q4_0_gemv(Target::Sm86, 1, 32, GEMV_MOST_ROWS + 1).is_err());
-        let tiled = q4_0_gemm_tiled(Target::Sm86).expect("tiled");
+        let tile = super::super::kquant_gemm::q40_gemm(Target::Sm86, 4, 8).expect("tile product");
         assert!(
-            tiled
-                .image
+            tile.image
                 .text()
                 .contains("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32")
         );
-        assert!(!tiled.image.text().contains("fma.rn.f32"), "no fused step");
+        assert!(!tile.image.text().contains("fma.rn.f32"), "no fused step");
         let gemv = q4_0_gemv(Target::Sm86, 3, 16, 4).expect("gemv");
         assert!(!gemv.image.text().contains("fma.rn.f32"), "no fused step");
         assert_eq!(
@@ -1011,11 +644,6 @@ mod tests {
         assert!(gemv_launch_config(1536, 2048, 1, 1, 32, 2).is_none());
         assert!(gemv_launch_config(1536, 2048, 1, 1, 16, 1).is_none());
         assert!(gemv_launch_config(1000, 2048, 1, 1, 8, 4).is_none());
-        assert_eq!(
-            tiled_launch_config(1536, 6144, 523).expect("prompt").grid,
-            [9, 48, 1]
-        );
-        assert!(tiled_launch_config(1536, 6144, 0).is_none());
         assert_eq!(
             quantize_launch_config(1536, 3).expect("quantise").grid,
             [36, 1, 1]

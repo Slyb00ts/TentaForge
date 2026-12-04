@@ -53,7 +53,7 @@ pub use placement::{
 #[cfg(test)]
 pub(crate) use placement::{StreamedCut, shape_repr_of, working_set_in_mode};
 #[cfg(test)]
-pub(crate) use precision::effective;
+pub(crate) use precision::{PromptPassAnswer, effective};
 pub use runtime_overhead::runtime_overhead_bytes;
 #[cfg(test)]
 pub(crate) use seats::{MapSpilled, NvidiaSeatPool, SpillRule};

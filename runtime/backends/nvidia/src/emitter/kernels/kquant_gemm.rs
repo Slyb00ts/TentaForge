@@ -3,7 +3,8 @@
 // Description: The GGUF K-quant weight products of the dense (llama) engine on sm_86 integer tensor cores:
 //              the activation quantiser (int8 per 32-element block, its f32 scale and exact integer sum), the
 //              Q4_K, Q5_K and Q6_K products over host-repacked tile-major weights (one `mma` per 32- or 16-element
-//              sub-block, the block's exact integer sum scaled into one strictly ordered f32 chain), their
+//              sub-block, the block's exact integer sum scaled into one strictly ordered f32 chain), the same tiles
+//              over Gemma 4's `Q4_0` weights and activation blocks (`q4_0_gemm`'s definition), their
 //              chained form for narrow decode products (a tile's stages spread over a block's warps, the chain
 //              handed from warp to warp), and the dequantising Q4_K and Q5_K embedding gathers.
 // Example: let (rt, groups) = product_tiling(Target::Sm86, m); q4k_gemm(Target::Sm86, rt, groups)?
@@ -26,6 +27,13 @@
 //! *Q6_K* (ggml `block_q6_K`): for every super-block and sub-block `k = 0..16` of 16 in order: `S` the exact sum
 //! of the 16 products `(q - 32) * qa` (the activation block the 32-wide block holding them), `w1 = (d *
 //! scales[k]) * da`, `acc = fma(w1, S, acc)`.
+//!
+//! *Q4_0* ([`q40_gemm`], Gemma 4's products): `q4_0_gemm`'s definition, the CPU Gemma 4 oracle's, over that module's
+//! activation codes and records: for every 32-element block in order `s` the exact integer `sum (q - 8) x`, and a step of
+//! eight blocks `step = step + ((d * x_scale) * f32(s))` from `+0`, each super-block's step added to the output's total
+//! (`.rn` throughout, nothing fused). Its tiles compute `s` as one `mma.m16n8k32.u8.s8` of the nibbles by the codes less
+//! eight times the codes' sum, so every tiling answers that definition's bits, which the matrix-vector product
+//! (`q4_0_gemm::q4_0_gemv`) answers too.
 //!
 //! The chain over a row's sub-blocks is one sequence from zero, never cut, so an output depends on its own row and
 //! token only: a token's outputs are the same bits alone, in any batch and at any position (nothing is atomic and
@@ -69,7 +77,14 @@
 //! eight scale bytes of the half (each XOR 0x80); and in half 0 the rows' `d` (1696 and 1664 bytes). A lane builds
 //! a byte `4 (q - 32)` from one shift of each word, one mask and one `lop3`.
 //!
-//! **Products** (`kquant_{q4k,q5k,q6k}_gemm_r{rt}_g{groups}`): a block is `rt` warps, a warp one 16-row tile of `8 *
+//! *Q4_0* reads the weights where the load split them (`q4_0_gemm::q4_0_split`: the nibbles row-major, the `f16` scales
+//! row-major) and the activations as `q4_0_gemm`'s quantisers write them (the codes row-major, a block's eight-byte record
+//! its `f32` scale and `i32` code sum): a stage copies each warp's 16 rows of 64 code bytes and four scales into rows of
+//! [`Q40_ROW`] bytes, each token's 128 codes into [`Q40_TOKEN_CODES`] bytes (so the fragment words of a warp's rows and
+//! tokens fall in distinct banks), and the records two tokens a lane quad. A code word's low nibbles are a block's codes
+//! `4t..`, its high ones `16 + 4t..`: one word is two registers of the A fragment.
+//!
+//! **Products** (`kquant_{q4k,q5k,q6k,q40}_gemm_r{rt}_g{groups}`): a block is `rt` warps, a warp one 16-row tile of `8 *
 //! groups` tokens, the block's tokens shared; the contraction walks the super-blocks in order, a stage half a
 //! super-block: its activation fragments (only those of tokens below `M`) and every warp's raw tile arrive by
 //! `cp.async` into a ring of stages (two for four or more token groups, otherwise as many as fit 48 KiB, up to four;
@@ -94,6 +109,7 @@
 //! does: `rn(d * sc * q - dmin * m)` with both products exact, so one rounding; an id at or above `vocab` writes a
 //! NaN row.
 
+use super::q4_0_gemm::BLOCK_RECORD_BYTES;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
@@ -116,12 +132,13 @@ const KQ_Q4K_HALF0: u32 = 256 + 1024;
 const KQ_Q5K_HALF0: u32 = 256 + 256 + 1024;
 const KQ_Q6K_HALF0: u32 = 1024 + 512 + 128 + 32;
 
-/// The K-quant formats of the products.
+/// The formats of the products: the K-quants, and `Q4_0` over Gemma 4's activation blocks ([`q40_gemm`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
     Q4K,
     Q5K,
     Q6K,
+    Q40,
 }
 
 impl Format {
@@ -129,12 +146,14 @@ impl Format {
         matches!(self, Format::Q6K)
     }
 
-    /// The bytes of a tile's super-block and of its half 0.
+    /// The bytes of a tile's super-block and of its half 0 (`Q4_0`: a warp's tile of a stage in shared memory, 16 rows
+    /// of [`Q40_ROW`] bytes, the same for both halves).
     const fn tile(self) -> (u32, u32) {
         match self {
             Format::Q4K => (KQ_Q4K_TILE, KQ_Q4K_HALF0),
             Format::Q5K => (KQ_Q5K_TILE, KQ_Q5K_HALF0),
             Format::Q6K => (KQ_Q6K_TILE, KQ_Q6K_HALF0),
+            Format::Q40 => (32 * Q40_ROW, 16 * Q40_ROW),
         }
     }
 
@@ -143,9 +162,35 @@ impl Format {
             Format::Q4K => "q4k",
             Format::Q5K => "q5k",
             Format::Q6K => "q6k",
+            Format::Q40 => "q40",
+        }
+    }
+
+    /// The bytes of a warp's factor area (`Q4_0` turns no scale bytes into factors: none).
+    const fn factor_bytes(self) -> u32 {
+        if matches!(self, Format::Q40) {
+            0
+        } else {
+            KQ_FACTOR_BYTES
+        }
+    }
+
+    /// The bytes a token's activation codes of a stage take in shared memory: 128, and `Q4_0`'s row-major codes 144
+    /// (padded so a warp's eight tokens' fragment words fall in distinct banks).
+    const fn token_codes(self) -> u32 {
+        if matches!(self, Format::Q40) {
+            Q40_TOKEN_CODES
+        } else {
+            128
         }
     }
 }
+
+/// Bytes of a weight row of a `Q4_0` stage in shared memory: its 64 code bytes (four blocks), its four `f16` scales,
+/// and padding, so the eight rows a warp's fragment words read fall in distinct banks.
+const Q40_ROW: u32 = 80;
+/// Bytes of a token's codes of a `Q4_0` stage in shared memory (128, padded).
+const Q40_TOKEN_CODES: u32 = 144;
 /// `prmt` source whose bytes 1..3 make `2^23 + byte` of byte 0.
 const KQ_EXP23: &str = "0x4b000000";
 
@@ -777,8 +822,24 @@ pub fn q6k_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKern
     product(target, Format::Q6K, row_tiles, groups, false)
 }
 
-/// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments,
-/// activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]` a block, group and quad lane), raw tiles;
+/// Builds `kquant_q40_gemm_r{row_tiles}_g{groups}` for `target`: the file's `Q4_0` weights against Gemma 4's activation
+/// blocks, the bits of `q4_0_gemm`'s definition (the CPU Gemma 4 oracle's) at every tiling. Parameters `w, ws, xq, xr,
+/// out, k, n, m`: `w` and `ws` the nibbles and the scales of [`super::q4_0_gemm::q4_0_split`], `xq` and `xr` the codes
+/// and the records of `q4_0_gemm`'s quantisers, `out` `[M][N]` f32; `w`, `xq` and `xr` 16-byte aligned, `ws` 8-byte.
+/// The launch of [`product_launch_config`].
+///
+/// # Panics
+/// As [`q4k_gemm`].
+///
+/// # Errors
+/// A builder error.
+pub fn q40_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKernel, EmitError> {
+    product(target, Format::Q40, row_tiles, groups, false)
+}
+
+/// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments (`Q4_0`:
+/// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` the two tokens'
+/// records `[x_scale0, sum0, x_scale1, sum1]` a block, group and quad lane), raw tiles;
 /// then the buffer's size and the ring's depth (a prompt tile is compute-bound and takes two stages, so that
 /// more blocks share a multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight). A tile
 /// whose two stages do not fit 48 KiB (Q6_K at eight row tiles and eight token groups) takes two stages of
@@ -787,9 +848,10 @@ const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5]
     let tokens = 8 * groups as u32;
     let scales = tokens * 4 * if format.q6() { 4 } else { 8 };
     let tile = format.tile().1;
-    let weights = tokens * 128 + scales;
+    let codes = tokens * format.token_codes();
+    let weights = codes + scales;
     let size = weights + row_tiles * tile;
-    let room = (KQ_SHARED_LIMIT - row_tiles * KQ_FACTOR_BYTES) / size;
+    let room = (KQ_SHARED_LIMIT - row_tiles * format.factor_bytes()) / size;
     let cap = if groups >= 4 { 2 } else { 4 };
     let depth = if room > cap {
         cap
@@ -798,7 +860,7 @@ const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5]
     } else {
         room
     };
-    [0, tokens * 128, weights, size, depth]
+    [0, codes, weights, size, depth]
 }
 
 #[allow(clippy::too_many_lines)]
@@ -810,6 +872,8 @@ fn product(
     split: bool,
 ) -> Result<PtxKernel, EmitError> {
     let q6 = fmt.q6();
+    let q40 = fmt == Format::Q40;
+    assert!(!(q40 && split), "no split Q4_0 product");
     assert!(matches!(rt, 1 | 2 | 4 | 8), "1, 2, 4 or 8 row tiles");
     assert!(matches!(groups, 1 | 2 | 4 | 8), "1, 2, 4 or 8 token groups");
     let g_count = groups as u32;
@@ -827,7 +891,7 @@ fn product(
         &format!("kquant_{format}_gemm{kind}_r{rt}_g{groups}"),
     )?;
     k.exact_block([threads, 1, 1])?;
-    let shared = fact_base + rt * KQ_FACTOR_BYTES;
+    let shared = fact_base + rt * fmt.factor_bytes();
     if shared > KQ_SHARED_LIMIT {
         k.shared(0, shared);
     } else {
@@ -838,7 +902,15 @@ fn product(
     } else {
         &["out"]
     };
-    for name in ["w", "xq", "xd", "xa"].iter().chain(outputs) {
+    // `Q4_0` reads its weights' scales (`ws`) where the K-quants read the activation scales (`xd`), and its activations'
+    // records (`xr`) where they read the code sums (`xa`)
+    let inputs = if q40 {
+        ["w", "ws", "xq", "xr"]
+    } else {
+        ["w", "xq", "xd", "xa"]
+    };
+    let (scales_in, sums_in) = if q40 { ("ws", "xr") } else { ("xd", "xa") };
+    for name in inputs.iter().chain(outputs) {
         k.param(name, ArgKind::Ptr)?;
     }
     let sizes: &[&str] = if split {
@@ -850,7 +922,11 @@ fn product(
         k.param(name, ArgKind::U32)?;
     }
     let (w, xq) = (k.ld_param("w")?, k.ld_param("xq")?);
-    let (xd, xa, out) = (k.ld_param("xd")?, k.ld_param("xa")?, k.ld_param("out")?);
+    let (xd, xa, out) = (
+        k.ld_param(scales_in)?,
+        k.ld_param(sums_in)?,
+        k.ld_param("out")?,
+    );
     let split_outputs = if split {
         Some((
             k.ld_param("out1")?,
@@ -905,16 +981,53 @@ fn product(
     // The copies a thread queues for a stage, with their sources advanced a stage at a time: the warp's own
     // tile (chunk `lane + 32 i` of the half), and its share of the token tile's activation fragments.
     let w_src = rd(&mut k);
-    k.line(format!("mul.lo.u32 {tmp}, {tilec}, {nb};"));
-    k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tile_bytes};"));
-    k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
+    if q40 {
+        // `Q4_0`: the lane's 16 bytes `lane % 4` of the codes of row `lane / 4` of the tile (and of row `lane / 4 + 8`)
+        k.line(format!("mad.lo.u32 {tmp}, {tilec}, 16, 0;"));
+        k.line(format!("shr.u32 {tmp2}, {lane}, 2;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+        k.line(format!("shr.u32 {tmp2}, {kk}, 1;"));
+        k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tmp2};"));
+        k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
+    } else {
+        k.line(format!("mul.lo.u32 {tmp}, {tilec}, {nb};"));
+        k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tile_bytes};"));
+        k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
+    }
     let off64 = rd(&mut k);
-    k.line(format!("mul.wide.u32 {off64}, {lane}, 16;"));
+    if q40 {
+        k.line(format!("and.b32 {tmp}, {lane}, 3;"));
+        k.line(format!("mul.wide.u32 {off64}, {tmp}, 16;"));
+    } else {
+        k.line(format!("mul.wide.u32 {off64}, {lane}, 16;"));
+    }
     k.line(format!("add.u64 {w_src}, {w_src}, {off64};"));
     let w_dst = r(&mut k);
     k.line(format!("mad.lo.u32 {w_dst}, {warp}, {half0}, {w_off};"));
-    k.line(format!("mad.lo.u32 {w_dst}, {lane}, 16, {w_dst};"));
+    if q40 {
+        k.line(format!("shr.u32 {tmp}, {lane}, 2;"));
+        k.line(format!("mad.lo.u32 {w_dst}, {tmp}, {Q40_ROW}, {w_dst};"));
+        k.line(format!("and.b32 {tmp}, {lane}, 3;"));
+        k.line(format!("mad.lo.u32 {w_dst}, {tmp}, 16, {w_dst};"));
+    } else {
+        k.line(format!("mad.lo.u32 {w_dst}, {lane}, 16, {w_dst};"));
+    }
     let w_rounds = (half0 / 16).div_ceil(32);
+    // `Q4_0`'s other copies of a warp's tile: row `lane / 4 + 8`'s codes (eight rows' codes past the lane's), and the
+    // four `f16` scales of row `lane` of the stage (lanes 0..15), at its row's byte 64
+    let q40_copies = q40.then(|| {
+        let (row8, s_src, s_dst, s_ok) = (rd(&mut k), rd(&mut k), r(&mut k), pr(&mut k));
+        k.line(format!("mul.wide.u32 {row8}, {kk}, 4;"));
+        k.line(format!("setp.lt.u32 {s_ok}, {lane}, 16;"));
+        k.line(format!("min.u32 {tmp}, {lane}, 15;"));
+        k.line(format!("mad.lo.u32 {tmp2}, {tilec}, 16, {tmp};"));
+        k.line(format!("mul.lo.u32 {tmp2}, {tmp2}, {kb};"));
+        k.line(format!("mad.wide.u32 {s_src}, {tmp2}, 2, {xd};"));
+        k.line(format!("mad.lo.u32 {s_dst}, {warp}, {half0}, {w_off};"));
+        k.line(format!("mad.lo.u32 {s_dst}, {tmp}, {Q40_ROW}, {s_dst};"));
+        k.line(format!("add.u32 {s_dst}, {s_dst}, 64;"));
+        (row8, s_src, s_dst, s_ok)
+    });
     let mut act = Vec::new();
     for h in 0..(tokens * 8).div_ceil(threads) {
         let (ch, tok, piece, tokc, dst) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
@@ -931,16 +1044,24 @@ fn product(
         k.line(format!("add.u64 {src}, {src}, {xq};"));
         k.line(format!("mul.wide.u32 {off64}, {piece}, 16;"));
         k.line(format!("add.u64 {src}, {src}, {off64};"));
-        k.line(format!("shr.u32 {tmp}, {piece}, 2;"));
-        k.line(format!("mad.lo.u32 {tmp}, {tmp}, {tokens}, {tok};"));
-        k.line(format!("shl.b32 {dst}, {tmp}, 6;"));
-        k.line(format!("and.b32 {tmp}, {piece}, 3;"));
-        k.line(format!("mad.lo.u32 {dst}, {tmp}, 16, {dst};"));
+        if q40 {
+            // `Q4_0`'s codes row-major: token `tok`'s piece at `tok * 144 + 16 piece`
+            k.line(format!("mul.lo.u32 {dst}, {tok}, {Q40_TOKEN_CODES};"));
+            k.line(format!("mad.lo.u32 {dst}, {piece}, 16, {dst};"));
+        } else {
+            k.line(format!("shr.u32 {tmp}, {piece}, 2;"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {tokens}, {tok};"));
+            k.line(format!("shl.b32 {dst}, {tmp}, 6;"));
+            k.line(format!("and.b32 {tmp}, {piece}, 3;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp}, 16, {dst};"));
+        }
         k.line(format!("add.u32 {dst}, {dst}, {act_off};"));
         act.push((src, dst, ok));
     }
-    // The activation scales a thread loads, converts and stores for a stage: value v = (token, block j).
+    // The activation scales a thread loads, converts and stores for a stage: value v = (token, block j). `Q4_0`'s are the
+    // blocks' records of eight bytes, which the stage's copies place: `[x_scale0, sum0, x_scale1, sum1]`.
     let scale_words = if q6 { 8 } else { 16 };
+    let record = if q40 { BLOCK_RECORD_BYTES } else { 4 };
     let mut scales = Vec::new();
     for h in 0..(tokens * 4).div_ceil(threads) {
         let (v, tok, j, tokc, dst) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
@@ -953,8 +1074,8 @@ fn product(
         k.line(format!("add.u32 {tokc}, {tok_base}, {tok};"));
         k.line(format!("min.u32 {tokc}, {tokc}, {one_less};"));
         k.line(format!("mad.lo.u32 {tmp}, {tokc}, {kb}, {j};"));
-        k.line(format!("mul.wide.u32 {src}, {tmp}, 4;"));
-        // shared: ((j * groups + tok / 8) * 4 + (tok % 8) / 2) * words + (tok % 2) * 4
+        k.line(format!("mul.wide.u32 {src}, {tmp}, {record};"));
+        // shared: ((j * groups + tok / 8) * 4 + (tok % 8) / 2) * words + (tok % 2) * record
         k.line(format!("shr.u32 {tmp}, {tok}, 3;"));
         k.line(format!("mad.lo.u32 {tmp}, {j}, {g_count}, {tmp};"));
         k.line(format!("and.b32 {tmp2}, {tok}, 7;"));
@@ -962,7 +1083,7 @@ fn product(
         k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {tmp2};"));
         k.line(format!("mul.lo.u32 {dst}, {tmp}, {scale_words};"));
         k.line(format!("and.b32 {tmp2}, {tok}, 1;"));
-        k.line(format!("mad.lo.u32 {dst}, {tmp2}, 4, {dst};"));
+        k.line(format!("mad.lo.u32 {dst}, {tmp2}, {record}, {dst};"));
         k.line(format!("add.u32 {dst}, {dst}, {scale_off};"));
         let (dv, av) = (fr(&mut k), r(&mut k));
         scales.push((src, dst, ok, dv, av));
@@ -976,36 +1097,66 @@ fn product(
     k.line(format!("mov.u32 {chh}, 0;"));
     // Queues the stage the pointers stand at into the buffer at `buf` (under `guard`) and advances the pointers.
     let issue = |k: &mut KernelBuilder, guard: Reg, buf: Reg| {
-        let (first, count, step, chunk) = (
-            k.reg(RegClass::Pred),
-            k.reg(RegClass::B32),
-            k.reg(RegClass::B32),
-            k.reg(RegClass::B32),
-        );
-        k.line(format!("setp.eq.u32 {first}, {ih}, 0;"));
-        k.line(format!(
-            "selp.b32 {count}, {}, {}, {first};",
-            half0 / 16,
-            half1 / 16
-        ));
-        k.line(format!("add.u32 {at}, {buf}, {w_dst};"));
-        for i in 0..w_rounds {
-            let both = k.reg(RegClass::Pred);
-            k.line(format!("add.u32 {chunk}, {lane}, {};", 32 * i));
+        if let Some((row8, s_src, s_dst, s_ok)) = q40_copies {
+            // `Q4_0`: the lane's two code pieces and a scale row of the warp's tile, and the blocks' records
+            let (p, both) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
+            k.line(format!("add.u32 {at}, {buf}, {w_dst};"));
             k.line(format!(
-                "setp.lt.and.u32 {both}, {chunk}, {count}, {guard};"
+                "@{guard} cp.async.cg.shared.global [{at}], [{w_src}], 16;"
             ));
+            k.line(format!("add.u64 {p}, {w_src}, {row8};"));
             k.line(format!(
-                "@{both} cp.async.cg.shared.global [{at}+{}], [{w_src}+{}], 16;",
-                512 * i,
-                512 * i
+                "@{guard} cp.async.cg.shared.global [{at}+{}], [{p}], 16;",
+                8 * Q40_ROW
             ));
+            k.line(format!("and.pred {both}, {guard}, {s_ok};"));
+            k.line(format!("add.u32 {at}, {buf}, {s_dst};"));
+            k.line(format!(
+                "@{both} cp.async.ca.shared.global [{at}], [{s_src}], 8;"
+            ));
+            k.line(format!("add.u64 {w_src}, {w_src}, 64;"));
+            k.line(format!("add.u64 {s_src}, {s_src}, 8;"));
+            for &(src, dst, ok, _, _) in &scales {
+                k.line(format!("and.pred {both}, {guard}, {ok};"));
+                k.line(format!("add.u32 {at}, {buf}, {dst};"));
+                k.line(format!("add.u64 {p}, {src}, {xa};"));
+                k.line(format!(
+                    "@{both} cp.async.ca.shared.global [{at}], [{p}], 8;"
+                ));
+                k.line(format!("add.u64 {src}, {src}, {};", 4 * BLOCK_RECORD_BYTES));
+            }
+        } else {
+            let (first, count, step, chunk) = (
+                k.reg(RegClass::Pred),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+            );
+            k.line(format!("setp.eq.u32 {first}, {ih}, 0;"));
+            k.line(format!(
+                "selp.b32 {count}, {}, {}, {first};",
+                half0 / 16,
+                half1 / 16
+            ));
+            k.line(format!("add.u32 {at}, {buf}, {w_dst};"));
+            for i in 0..w_rounds {
+                let both = k.reg(RegClass::Pred);
+                k.line(format!("add.u32 {chunk}, {lane}, {};", 32 * i));
+                k.line(format!(
+                    "setp.lt.and.u32 {both}, {chunk}, {count}, {guard};"
+                ));
+                k.line(format!(
+                    "@{both} cp.async.cg.shared.global [{at}+{}], [{w_src}+{}], 16;",
+                    512 * i,
+                    512 * i
+                ));
+            }
+            let step64 = k.reg(RegClass::B64);
+            k.line(format!("selp.b32 {step}, {half0}, {half1}, {first};"));
+            k.line(format!("cvt.u64.u32 {step64}, {step};"));
+            k.line(format!("add.u64 {w_src}, {w_src}, {step64};"));
+            k.line(format!("xor.b32 {ih}, {ih}, 1;"));
         }
-        let step64 = k.reg(RegClass::B64);
-        k.line(format!("selp.b32 {step}, {half0}, {half1}, {first};"));
-        k.line(format!("cvt.u64.u32 {step64}, {step};"));
-        k.line(format!("add.u64 {w_src}, {w_src}, {step64};"));
-        k.line(format!("xor.b32 {ih}, {ih}, 1;"));
         for &(src, dst, ok) in &act {
             let both = k.reg(RegClass::Pred);
             k.line(format!("and.pred {both}, {guard}, {ok};"));
@@ -1017,8 +1168,11 @@ fn product(
         }
         k.line("cp.async.commit_group;");
     };
-    // Loads the activation scales of the stage the scale pointers stand at (under `guard`).
+    // Loads the activation scales of the stage the scale pointers stand at (under `guard`; `Q4_0`'s records are copied).
     let load_scales = |k: &mut KernelBuilder, guard: Reg| {
+        if q40 {
+            return;
+        }
         for &(src, _, _, dv, av) in &scales {
             let p = k.reg(RegClass::B64);
             k.line(format!("add.u64 {p}, {src}, {xd};"));
@@ -1032,6 +1186,9 @@ fn product(
     };
     // Stores the loaded scales (asum as its exact f32) into the buffer at `buf`.
     let store_scales = |k: &mut KernelBuilder, guard: Reg, buf: Reg| {
+        if q40 {
+            return;
+        }
         for &(_, dst, ok, dv, av) in &scales {
             let both = k.reg(RegClass::Pred);
             k.line(format!("and.pred {both}, {guard}, {ok};"));
@@ -1062,7 +1219,15 @@ fn product(
     let acc: Vec<[Reg; 4]> = (0..groups)
         .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
         .collect();
-    for a in &acc {
+    // `Q4_0`: `acc` holds each output's total, `steps` the sum of its current super-block's blocks
+    let steps: Vec<[Reg; 4]> = if q40 {
+        (0..groups)
+            .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for a in acc.iter().chain(&steps) {
         for reg in a {
             k.line(format!("mov.b32 {reg}, 0f00000000;"));
         }
@@ -1107,18 +1272,29 @@ fn product(
     // where a lane reads its tile, its B fragments and its activation scales within a buffer
     let (w_rd, b_rd, s_rd, row_rd, d_rd) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     k.line(format!("mad.lo.u32 {w_rd}, {warp}, {half0}, {w_off};"));
-    k.line(format!("mad.lo.u32 {d_rd}, {rho}, 2, {w_rd};"));
-    if q6 {
-        // row rho's scale bytes of the half, then (half 0) its d
-        k.line(format!("mad.lo.u32 {row_rd}, {rho}, 8, {w_rd};"));
-        k.line(format!("mad.lo.u32 {row_rd}, {s}, 4, {row_rd};"));
+    if q40 {
+        // `Q4_0`: row g's code word t (row g + 8's eight rows on), row g's scales, token g's code word t of a group
+        k.line(format!("mad.lo.u32 {w_rd}, {g}, {Q40_ROW}, {w_rd};"));
+        k.line(format!("add.u32 {row_rd}, {w_rd}, 64;"));
+        k.line(format!("mad.lo.u32 {w_rd}, {t}, 4, {w_rd};"));
+        k.line(format!(
+            "mad.lo.u32 {b_rd}, {g}, {Q40_TOKEN_CODES}, {act_off};"
+        ));
+        k.line(format!("mad.lo.u32 {b_rd}, {t}, 4, {b_rd};"));
     } else {
-        // row rho's header (half 0)
-        k.line(format!("mad.lo.u32 {row_rd}, {rho}, 16, {w_rd};"));
+        k.line(format!("mad.lo.u32 {d_rd}, {rho}, 2, {w_rd};"));
+        if q6 {
+            // row rho's scale bytes of the half, then (half 0) its d
+            k.line(format!("mad.lo.u32 {row_rd}, {rho}, 8, {w_rd};"));
+            k.line(format!("mad.lo.u32 {row_rd}, {s}, 4, {row_rd};"));
+        } else {
+            // row rho's header (half 0)
+            k.line(format!("mad.lo.u32 {row_rd}, {rho}, 16, {w_rd};"));
+        }
+        k.line(format!("mad.lo.u32 {w_rd}, {lane}, 16, {w_rd};"));
+        k.line(format!("mad.lo.u32 {b_rd}, {g}, 64, {act_off};"));
+        k.line(format!("mad.lo.u32 {b_rd}, {t}, 16, {b_rd};"));
     }
-    k.line(format!("mad.lo.u32 {w_rd}, {lane}, 16, {w_rd};"));
-    k.line(format!("mad.lo.u32 {b_rd}, {g}, 64, {act_off};"));
-    k.line(format!("mad.lo.u32 {b_rd}, {t}, 16, {b_rd};"));
     k.line(format!(
         "mad.lo.u32 {s_rd}, {t}, {scale_words}, {scale_off};"
     ));
@@ -1145,17 +1321,24 @@ fn product(
     k.line(format!("add.u32 {ba}, {cb}, {b_rd};"));
     k.line(format!("add.u32 {sa}, {cb}, {s_rd};"));
     k.line(format!("add.u32 {ra}, {cb}, {row_rd};"));
-    k.line("bar.warp.sync 0xffffffff;");
-    emit_factors(
-        &mut k,
-        q6,
-        Some(first),
-        [first, odd],
-        [ra, cb, d_rd, fa_w, exp23, tmp],
-        hdr,
-        d16,
-    );
-    if q6 {
+    if q40 {
+        q40_half(&mut k, [wa, ra, ba, sa], &steps, &zero)?;
+        // a super-block's last half: each total takes its step, and the step starts again from +0
+        for (step, total) in steps.iter().flatten().zip(acc.iter().flatten()) {
+            k.line(format!("@!{first} add.rn.f32 {total}, {total}, {step};"));
+            k.line(format!("@!{first} mov.b32 {step}, 0f00000000;"));
+        }
+    } else if q6 {
+        k.line("bar.warp.sync 0xffffffff;");
+        emit_factors(
+            &mut k,
+            q6,
+            Some(first),
+            [first, odd],
+            [ra, cb, d_rd, fa_w, exp23, tmp],
+            hdr,
+            d16,
+        );
         q6_half(
             &mut k,
             wa,
@@ -1168,6 +1351,16 @@ fn product(
             tokens,
         )?;
     } else {
+        k.line("bar.warp.sync 0xffffffff;");
+        emit_factors(
+            &mut k,
+            q6,
+            Some(first),
+            [first, odd],
+            [ra, cb, d_rd, fa_w, exp23, tmp],
+            hdr,
+            d16,
+        );
         // half 0 of a tile starts with the sixteen headers
         let wsel = r(&mut k);
         k.line(format!("selp.b32 {wsel}, 256, 0, {first};"));
@@ -1930,6 +2123,102 @@ fn q4_half(
     Ok(())
 }
 
+/// A `Q4_0` stage (half a super-block: four blocks of 32) of a warp's tile for every token group (a group past `M`
+/// computes what its stale fragments give and stores nothing): `[wa, ra, ba, sa]` the lane's code word `t` of row `g`,
+/// row `g`'s four `f16` scales, token `g`'s code word `t` and its quad's records in the stage. A block's dot `s` is one
+/// `mma.m16n8k32` of the unsigned nibbles by the signed codes, less eight times the codes' sum, and each output's step
+/// takes `(d * x_scale) * f32(s)` in block order, every operation `.rn` and none fused: the definition in
+/// `q4_0_gemm.rs`.
+fn q40_half(
+    k: &mut KernelBuilder,
+    [wa, ra, ba, sa]: [Reg; 4],
+    steps: &[[Reg; 4]],
+    zero: &[Reg; 4],
+) -> Result<(), EmitError> {
+    let groups = steps.len() as u32;
+    let row8 = 8 * Q40_ROW;
+    // rows g and g + 8's scales of the four blocks, two a word
+    let sc = [0; 4].map(|_| k.reg(RegClass::B32));
+    k.line(format!(
+        "ld.shared.v2.u32 {{{}, {}}}, [{ra}];",
+        sc[0], sc[1]
+    ));
+    k.line(format!(
+        "ld.shared.v2.u32 {{{}, {}}}, [{ra}+{row8}];",
+        sc[2], sc[3]
+    ));
+    let (word0, word8) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    let halves = [0; 4].map(|_| k.reg(RegClass::B16));
+    let (d0, d8) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+    let (xs, product, fd) = (
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+        k.reg(RegClass::F32),
+    );
+    for block in 0..4u32 {
+        // the two rows' code word t of the block: its low nibbles are codes `4 t..`, its high `16 + 4 t..`
+        k.line(format!("ld.shared.u32 {word0}, [{wa}+{}];", 16 * block));
+        k.line(format!(
+            "ld.shared.u32 {word8}, [{wa}+{}];",
+            16 * block + row8
+        ));
+        let a = [0; 4].map(|_| k.reg(RegClass::B32));
+        k.line(format!("and.b32 {}, {word0}, 0x0f0f0f0f;", a[0]));
+        k.line(format!("and.b32 {}, {word8}, 0x0f0f0f0f;", a[1]));
+        k.line(format!("shr.u32 {}, {word0}, 4;", a[2]));
+        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[2]));
+        k.line(format!("shr.u32 {}, {word8}, 4;", a[3]));
+        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[3]));
+        // block b's scale is half b % 2 of word b / 2
+        let word = (block / 2) as usize;
+        k.line(format!(
+            "mov.b32 {{{}, {}}}, {};",
+            halves[0], halves[1], sc[word]
+        ));
+        k.line(format!(
+            "mov.b32 {{{}, {}}}, {};",
+            halves[2],
+            halves[3],
+            sc[2 + word]
+        ));
+        let high = (block % 2) as usize;
+        k.line(format!("cvt.f32.f16 {d0}, {};", halves[high]));
+        k.line(format!("cvt.f32.f16 {d8}, {};", halves[2 + high]));
+        for (q, step) in steps.iter().enumerate() {
+            let b = [0; 2].map(|_| k.reg(RegClass::B32));
+            let at = 8 * q as u32 * Q40_TOKEN_CODES + 32 * block;
+            k.line(format!("ld.shared.u32 {}, [{ba}+{at}];", b[0]));
+            k.line(format!("ld.shared.u32 {}, [{ba}+{}];", b[1], at + 16));
+            let dots = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.mma_u8s8_m16n8k32_to(dots, a, b, *zero)?;
+            // tokens 2t and 2t + 1: each record's scale and code sum
+            let records = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{sa}+{}];",
+                records[0],
+                records[1],
+                records[2],
+                records[3],
+                64 * (block * groups + q as u32)
+            ));
+            // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
+            for (i, (weight, token)) in [(d0, 0usize), (d0, 1), (d8, 0), (d8, 1)]
+                .into_iter()
+                .enumerate()
+            {
+                let (scale, sum) = (records[2 * token], records[2 * token + 1]);
+                k.line(format!("mad.lo.s32 {0}, {sum}, -8, {0};", dots[i]));
+                k.line(format!("cvt.rn.f32.s32 {fd}, {};", dots[i]));
+                k.line(format!("mov.b32 {xs}, {scale};"));
+                k.line(format!("mul.rn.f32 {product}, {weight}, {xs};"));
+                k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
+                k.line(format!("add.rn.f32 {0}, {0}, {product};", step[i]));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A Q5_K stage (half a super-block): its two code chunks at `wa + 256` (sub-blocks `0..3` of the half, `wa` the
 /// lane's 16 bytes of the half's data) and its high-bit words, eight bytes a lane at `wa - 8 lane`, for every token
 /// group (a group past `M` computes what its stale fragments give and stores nothing). The bytes `q` (0..31) are a
@@ -2562,46 +2851,52 @@ mod tests {
         }
     }
 
-    /// The SHA-256 of the PTX text of every Q4_K and Q6_K kernel (every tiling whose two stages fit 48 KiB of static
-    /// shared memory, split and chained form, the quantisers and the gather) for `target`, in a fixed order.
-    fn q4k_q6k_text_digest(target: Target) -> String {
+    /// The SHA-256 of the PTX text of every Q4_K, Q5_K and Q6_K kernel for `target`, in a fixed order: the plain and split
+    /// products at every tiling of one to eight row tiles and token groups, the chained products of two and four warps, the
+    /// two activation quantisers and the three gathers.
+    fn kquant_text_digest(target: Target) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        let mut add = |kernel: PtxKernel| {
-            if kernel.descriptor.bounds.max_dynamic_shared_bytes == 0 {
-                hash.update(kernel.image.text().as_bytes());
-            }
+        let mut add = |kernel: Result<PtxKernel, EmitError>| {
+            hash.update(kernel.expect("the kernel builds").image.text().as_bytes());
         };
         for rt in [1, 2, 4, 8] {
             for groups in [1, 2, 4, 8] {
-                add(q4k_gemm(target, rt, groups).unwrap());
-                add(q4k_gemm_split(target, rt, groups).unwrap());
-                add(q6k_gemm(target, rt, groups).unwrap());
-                add(q6k_gemm_split(target, rt, groups).unwrap());
+                add(q4k_gemm(target, rt, groups));
+                add(q4k_gemm_split(target, rt, groups));
+                add(q5k_gemm(target, rt, groups));
+                add(q5k_gemm_split(target, rt, groups));
+                add(q6k_gemm(target, rt, groups));
+                add(q6k_gemm_split(target, rt, groups));
             }
         }
         for warps in [2, 4] {
-            add(q4k_gemm_chain(target, warps).unwrap());
-            add(q6k_gemm_chain(target, warps).unwrap());
+            add(q4k_gemm_chain(target, warps));
+            add(q5k_gemm_chain(target, warps));
+            add(q6k_gemm_chain(target, warps));
         }
-        add(kquant_quantize_activations(target).unwrap());
-        add(kquant_silu_quantize_activations(target).unwrap());
-        add(q4k_embedding_gather(target).unwrap());
+        add(kquant_quantize_activations(target));
+        add(kquant_silu_quantize_activations(target));
+        add(q4k_embedding_gather(target));
+        add(q5k_embedding_gather(target));
+        add(q6k_embedding_gather(target));
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Adding the Q5_K kernels leaves the text of every Q4_K and Q6_K kernel as it was (the digests of
-    /// `origin/main` 7539aabc, before the Q5_K format: sm_86 `1402b171...`, sm_121a `ef034b4c...`), but for the activation quantiser's block maximum,
-    /// which keeps a NaN (`max.NaN.f32`) since 2026-12-02.
+    /// **Adding the `Q4_0` format left the text of every Q4_K, Q5_K and Q6_K kernel as it was**: the digests are those of
+    /// `9d8562d9b`'s tree, before the format, so the K-quant models (Bielik, Qwen) run the kernels their card tests and texts
+    /// were measured on. A change to one of those kernels changes a digest and is measured before the digests move.
     #[test]
-    fn the_q4k_and_q6k_kernels_are_the_same_text() {
+    fn the_kquant_kernels_are_the_same_text() {
         assert_eq!(
-            q4k_q6k_text_digest(Target::Sm86),
-            "22b4827a226c576a64ef1225bcfc47bcb003358b3e9808e9e1e8d18ee9b4a4a3"
-        );
-        assert_eq!(
-            q4k_q6k_text_digest(Target::Sm121a),
-            "eb727e545f219c1b1187c5588a494cae65e694f9309efbcaec5f4a33f41aadfd"
+            (
+                kquant_text_digest(Target::Sm86),
+                kquant_text_digest(Target::Sm121a)
+            ),
+            (
+                "1f1ac2573e1e5f6f96835452b40065132ae6d81682f28a5599a7384bafc33e09".to_owned(),
+                "d26d967f39225d3b66bd5e846edf9094bf2745dc3f1fc795105f17b434339519".to_owned()
+            )
         );
     }
 

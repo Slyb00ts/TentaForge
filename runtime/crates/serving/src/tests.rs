@@ -21565,7 +21565,7 @@ fn a_standing_snapshot_grid_ends_the_prompts_last_chunk_at_its_last_point() {
 /// pass** (ABI 34): the engine writes a last pass of any row count, so a wide pass must not make a
 /// 600-token prompt promise (and hold back the pool for) 1,024 more positions.
 ///
-/// **Mutation.** Return `padding` unchanged from `promised_padding` and the opening promise is the
+/// **Mutation.** Return the padding before the store's grid from `opening_padding` and the opening promise is the
 /// same in both worlds, so this fails.
 #[test]
 fn a_store_that_snapshots_inside_a_pass_promises_the_grid_past_the_prompt() {

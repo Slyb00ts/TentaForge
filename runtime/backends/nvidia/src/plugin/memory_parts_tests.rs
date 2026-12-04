@@ -271,8 +271,9 @@ struct Sealed {
 }
 
 /// **`model`'s manifest `produced` planned, uploaded through group 13 and sealed on `device`** as the host loads it: the
-/// working set priced beside the manifest and its resident metadata, a workspace of [`SEATS`] ids over `positions` under
-/// one byte budget `P` (the plan's `pool-accounting` role), every chunk written and the model sealed.
+/// working set priced beside the manifest and its resident metadata, a workspace of [`SEATS`] ids over `positions` and
+/// prompt passes of `chunk` rows under one byte budget `P` (the plan's `pool-accounting` role, and its `prompt-pass` as the
+/// host writes it), every chunk written and the model sealed.
 fn load_through_the_words(
     adapter: &mut tenta_device::plugin::hosting::InProcessAdapter,
     device: tenta_device::plugin::repr::DeviceHandle,
@@ -280,13 +281,23 @@ fn load_through_the_words(
     produced: &tenta_serving::producer::ProducedManifest,
     snapshot: &ModelSnapshotRepr,
     positions: u64,
+    chunk: u64,
 ) -> Sealed {
-    let plan = [Role::request(
-        role::POOL_ACCOUNTING,
-        Role::REQUIRED,
-        Role::NATIVE,
-        [1, 0, 0, 0],
-    )];
+    // roles strictly increasing, as a plan is admitted
+    let plan = [
+        Role::request(
+            role::PROMPT_PASS,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [chunk, 0, 0, 0],
+        ),
+        Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        ),
+    ];
     let manifest_bytes = produced.manifest().encode().expect("encoded");
     let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
     let metadata_hash =
@@ -339,7 +350,7 @@ fn load_through_the_words(
         seats: SEATS as u32,
         seats_reserved: 0,
         selected_context: positions,
-        prefill_chunk_tokens: CHUNK,
+        prefill_chunk_tokens: chunk,
     };
     let mut reply: Option<SourceModelBeginReply> = None;
     let pair = adapter
@@ -511,8 +522,15 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
     let device = adapter
         .open_device(backend, 1, SECURITY)
         .expect("card 0 opens");
-    let Sealed { seat, context, .. } =
-        load_through_the_words(&mut adapter, device, model, &produced, &snapshot, WINDOW);
+    let Sealed { seat, context, .. } = load_through_the_words(
+        &mut adapter,
+        device,
+        model,
+        &produced,
+        &snapshot,
+        WINDOW,
+        CHUNK,
+    );
     let slot = adapter.acquire_seat(&seat).expect("a seat").seat;
     let at = SeatContextRepr { slot, ..seat };
     assert!(
@@ -668,6 +686,83 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
     );
 }
 
+/// **The effective plan's `prompt-pass` answers each program's pass and the grid a reused prefix may end on**, through the
+/// words as the host loads a model ([`load_through_the_words`], the host's `prompt-pass` request) and read back by
+/// `get_precision_plan`: Gemma 4's program, cut for passes of 1,024 rows, answers `[1024, 256]`; Bielik 7B, the dense
+/// engine's llama program cut for 256, answers `[256, 0]` (no grid of its own, so the host keeps its own). The engines are
+/// the sealed ones, so the decision ([`crate::plugin::span::NvidiaResidentEngine`]'s `prompt_cut_grid`) and its way into the
+/// record and the plan are what is read.
+///
+/// **Mutation.** Answer `prompt_cut_grid` zero for every engine, take the grid as zero at the seal, or answer the pass as the
+/// grid and the grid as the pass: Gemma 4's entry differs and this fails.
+#[test]
+#[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Gemma 4 E2B Q4_0 and Bielik 7B Q4_K_M files"]
+fn the_plan_answers_each_programs_pass_and_reuse_grid() {
+    const WINDOW: u64 = 4_096;
+    let _lock = executor::plugin_lock();
+    for (file, chunk, answered) in [
+        (GEMMA4_E2B, 1_024, [1_024, 256]),
+        ("bench/bielik-7b-Q4_K_M.gguf", CHUNK, [CHUNK, 0]),
+    ] {
+        executor::reset();
+        let mut admission = ModelAdmissionBody::prepare();
+        assert!(
+            AdmittedModel::admit(
+                &mut admission,
+                std::path::Path::new(tenta_test_models::path(file))
+            ),
+            "{file} admitted"
+        );
+        let model = admission.model().expect("the admitted model");
+        let schema = ManifestProducer::decoder_binding_schema().expect("the binding schema");
+        let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
+        let snapshot = snapshot_of(model);
+        let mut adapter = hosting::in_process_adapter(1).expect("the adapter builds");
+        let backend = adapter
+            .create(BackendCreateInfo {
+                struct_size: std::mem::size_of::<BackendCreateInfo>(),
+                abi_version: PLUGIN_ABI_VERSION,
+                generation: u32::try_from(adapter.generation()).expect("small"),
+                security: SECURITY,
+            })
+            .expect("created");
+        let device = adapter
+            .open_device(backend, 1, SECURITY)
+            .expect("card 0 opens");
+        let Sealed { seat, context, .. } = load_through_the_words(
+            &mut adapter,
+            device,
+            model,
+            &produced,
+            &snapshot,
+            WINDOW,
+            chunk,
+        );
+        let mut plan = vec![Role::UNWRITTEN; tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES];
+        let count = adapter
+            .get_precision_plan(&seat, &mut plan)
+            .expect("the effective plan");
+        let entry = plan[..usize::try_from(count).expect("a count")]
+            .iter()
+            .find(|entry| entry.role == role::PROMPT_PASS)
+            .expect("the prompt-pass entry");
+        assert_eq!(
+            entry.parameters[..2],
+            answered,
+            "{file}: the pass and the reuse grid"
+        );
+        adapter
+            .release_workspace(seat.workspace, &context)
+            .expect("the workspace");
+        adapter
+            .release_model(seat.model, &context)
+            .expect("released");
+        adapter.close_device(device).expect("the device closes");
+        adapter.destroy(backend).expect("the backend goes");
+    }
+    executor::reset();
+}
+
 /// **[`what_the_card_holds_after_the_seal_is_what_the_words_price`] for the whole-input encoder a server holds beside the
 /// 27B** (EmbeddingGemma 2 Q8_0, `amd-gemma-embedding2`): no pool blocks, no graphs, no drafter.
 #[test]
@@ -786,7 +881,15 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
         context,
         policy,
         working,
-    } = load_through_the_words(&mut adapter, device, model, &produced, &snapshot, positions);
+    } = load_through_the_words(
+        &mut adapter,
+        device,
+        model,
+        &produced,
+        &snapshot,
+        positions,
+        CHUNK,
+    );
     let ledger = adapter.get_stage_ledger(&seat, 0).expect("the ledger");
     let (_, report) = adapter.get_seat_capacity(&seat).expect("the figures");
 

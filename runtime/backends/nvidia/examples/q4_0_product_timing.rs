@@ -1,7 +1,8 @@
 // =============================================================================
 // File: q4_0_product_timing.rs
 // Description: Times the Q4_0 products on Gemma 4 E2B's weight shapes: the matrix-vector product at 1 to 8 tokens, as
-//              the rate it reads the weights at, and the tiled product at prompt passes, as integer operations a second.
+//              the rate it reads the weights at, and the dense engine's tile product (`kquant_gemm::q40_gemm`) at
+//              prompt passes in several tilings (the engine's choice, `dense::q40_tiling`, marked), as integer operations a second.
 //              Diagnostic: one launch at a time, the weights rotated over copies past the card's L2; a kernel's time is
 //              the median of five rounds of 20 launches.
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example q4_0_product_timing
@@ -21,9 +22,9 @@ const SHAPES: [(&str, u32, u32); 6] = [
 #[cfg(any(target_os = "linux", windows))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
+    use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{product_launch_config, q40_gemm};
     use tenta_backend_nvidia::emitter::kernels::q4_0_gemm::{
-        GEMV_MOST_ROWS, gemv_launch_config, gemv_rows, gemv_width, q4_0_gemm_tiled, q4_0_gemv,
-        tiled_launch_config,
+        GEMV_MOST_ROWS, gemv_launch_config, gemv_rows, gemv_width, q4_0_gemv,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -31,9 +32,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let card = Driver::load()?.open(0)?;
     let target = Target::of_capability(card.info().compute_capability).ok_or("an unknown card")?;
     let mut built = std::collections::HashMap::new();
-    let ptx = q4_0_gemm_tiled(target).map_err(e)?;
-    let tiled_module = card.load_ptx(ptx.image.text())?;
-    let tiled = tiled_module.function(&ptx.descriptor.name)?;
+    let tilings = [
+        (2_u32, 1_usize),
+        (2, 4),
+        (4, 2),
+        (4, 4),
+        (4, 8),
+        (8, 4),
+        (8, 8),
+    ];
+    let mut tiles = Vec::new();
+    for &(row_tiles, groups) in &tilings {
+        let ptx = q40_gemm(target, row_tiles, groups).map_err(e)?;
+        let module = card.load_ptx(ptx.image.text())?;
+        let function = module.function(&ptx.descriptor.name)?;
+        tiles.push((module, function));
+    }
     let (start, stop) = (card.create_event()?, card.create_event()?);
     let mut seed = 0x2545_f491_u32;
     let mut byte = || {
@@ -133,11 +147,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         line += "\n ";
-        for m in [8_u32, 64, 512, 2048] {
-            let config = tiled_launch_config(k, n, m).ok_or("tiled launch")?;
-            let us = time(&tiled, config, m)?;
-            let ops = 2.0 * f64::from(n) * f64::from(k) * f64::from(m);
-            line += &format!(" tiled m={m} {us:.1} us {:.1} TOPS;", ops / us / 1e6);
+        for m in [16_u32, 64, 512, 1024, 2048] {
+            line += &format!("\n  m={m}:");
+            let chosen = tenta_backend_nvidia::dense::q40_tiling(target, n, m);
+            for (&(row_tiles, groups), (_, function)) in tilings.iter().zip(&tiles) {
+                let config = product_launch_config(k, n, m, row_tiles, groups)
+                    .map_err(|refusal| format!("{refusal:?}"))?;
+                let us = time(function, config, m)?;
+                let ops = 2.0 * f64::from(n) * f64::from(k) * f64::from(m);
+                let mark = if (row_tiles, groups) == chosen {
+                    "*"
+                } else {
+                    ""
+                };
+                line += &format!(
+                    " r{row_tiles}_g{groups}{mark} {us:.1} us {:.1} TOPS;",
+                    ops / us / 1e6
+                );
+            }
         }
         println!("{line}");
     }

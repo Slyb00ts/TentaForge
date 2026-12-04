@@ -5403,6 +5403,8 @@ mod tests {
         one_verify_record: u64,
         /// The fake card's staging banks and its stream through them (groups 30 and 43).
         image_banks: FakeBanks,
+        /// The grid its prompt may be cut on (`StepEngine::prompt_cut_grid`; zero: none).
+        cut_grid: u64,
     }
 
     /// The bytes of one of the fake's staging banks: a few blocks', so a short image crosses several slots.
@@ -5740,6 +5742,9 @@ mod tests {
     impl StepEngine for FakeEngine {
         fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
             self.card_steps.as_deref()
+        }
+        fn prompt_cut_grid(&self) -> u64 {
+            self.cut_grid
         }
         fn staged_pass_refusal(&self) -> Option<&'static str> {
             self.staged_refused
@@ -10540,6 +10545,35 @@ mod tests {
         served.set_prefix_store_budget(0, 4096).expect("set");
         assert_eq!(served.prefix_store_budget(), 4096);
         assert_eq!(served.last_step_occupancy(1).expect("seat"), u64::MAX);
+    }
+
+    /// **A seat's capacity names the least prefill chunk its program states** (the host pads an opening by it): Gemma 4's
+    /// program 256 rows ([`crate::plugin::placement::prompt_cut_grid`]), every other program none (zero, so the host keeps
+    /// its configured chunk).
+    ///
+    /// **Mutation.** Leave `minimum_prefill_chunk` as the seats' figures answer it in `seat_capacity`: Gemma 4's capacity
+    /// states no least chunk and this fails.
+    #[test]
+    fn the_capacity_names_the_least_prefill_chunk_of_its_program() {
+        for (gemma4, chunk) in [(true, 256), (false, 0)] {
+            let mut served = served(2, 8, 16);
+            served.engine.cut_grid = crate::plugin::placement::prompt_cut_grid(gemma4);
+            let policy = WorkspacePolicyRepr {
+                struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+                pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
+                pool_reserved: 0,
+                pool_value: 128,
+                weights_on_card_kind: 0,
+                weights_on_card_value: 0,
+                kv_in_host: 0,
+                seats: 2,
+                seats_reserved: 0,
+                selected_context: 64,
+                prefill_chunk_tokens: 1024,
+            };
+            let (capacity, _) = served.seat_capacity(0, &policy).expect("figures");
+            assert_eq!(capacity.minimum_prefill_chunk, chunk, "gemma4={gemma4}");
+        }
     }
 
     /// **The binding decides the framing and the pair**; a payload is exactly its header and
@@ -16299,6 +16333,10 @@ mod tests {
                 None,
                 None,
                 None,
+                crate::plugin::precision::PromptPassAnswer {
+                    pass: crate::plugin::placement::NVIDIA_PROMPT_PASS,
+                    reuse_grid: 0,
+                },
             )
         };
         let named = |taken, which| {

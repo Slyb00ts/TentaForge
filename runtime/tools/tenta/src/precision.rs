@@ -2389,6 +2389,32 @@ pub(crate) fn effective_fields(
 
 #[cfg(test)]
 mod tests {
+    /// **A model's reuse grid is its plan's `prompt-pass` `parameters[1]`**, zero where the plan has no such entry or there is
+    /// no plan.
+    ///
+    /// **Mutation.** Read `parameters[0]` (the pass) in `reuse_grid_of`, or answer the pass where the entry is absent: this
+    /// fails.
+    #[test]
+    fn the_reuse_grid_is_the_prompt_pass_entrys_second_parameter() {
+        use super::{Role, role};
+        let pass = Role::request(
+            role::PROMPT_PASS,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [1024, 256, 0, 0],
+        );
+        let other = Role::request(
+            role::VERIFY_LANES,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [8, 7, 0, 0],
+        );
+        assert_eq!(super::reuse_grid_of(Some(&[other, pass])), 256);
+        assert_eq!(super::reuse_grid_of(Some(&[other])), 0);
+        assert_eq!(super::reuse_grid_of(Some(&[])), 0);
+        assert_eq!(super::reuse_grid_of(None), 0);
+    }
+
     /// **The `kv-disk-store` entry carries the operator's seal** (ADR-0050 amendment of 2026-11-23): the bytes and
     /// `KV_DISK_SEAL_NONE` by default, `KV_DISK_SEAL_AES_256_GCM` under `--nvme-seal on`, REQUIRED and `NATIVE`, and
     /// both spellings pass the one admission the two sides share.
