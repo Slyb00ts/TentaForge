@@ -1785,28 +1785,32 @@ impl CachePositions {
     /// `--predict` more). The engine's padding is not known before the load: the CPU's least
     /// prefill chunk is one position, below the output's term, and a GPU's chunk is added under a
     /// budget ([`budgeted_dense_extent`]). The pool rounds the reach up to its block.
-    /// **A reusing `bench` adds the prompt** ([`one_shot_snapshot_points`]: `--prefix-reuse on` with the prefix cache):
-    /// its first pass publishes the prompt's prefix, whose blocks the cache keeps between passes beside the next pass's
-    /// own reach (the Mac's `bench --prompt 512 --predict 64` of 2026-12-04, Gemma 4 E2B and Bielik 7B: the second pass
-    /// asked 13 blocks of a pool that had 5 free, the cached prefix holding the prompt's 8). A prefix is published at a
-    /// grid point no deeper than the prompt, a whole number of blocks, so the prompt bounds what it holds. The term rides
-    /// the seat's window (the one figure a one-shot plan reads), so a reusing bench's window and its start lines are the
-    /// larger figure; for several clients, who share one prefix, it would be counted once a seat, so they keep `run`'s.
+    /// **A reusing `bench` of one client holds two padded opens** ([`one_shot_snapshot_points`]: `--prefix-reuse on`
+    /// with the prefix cache): after a pass its seat stays warm in the cache with nearly the whole open it was promised
+    /// (the prompt, the pass's padding and the output), and the next pass opens beside it (the Mac's `bench --prompt 512
+    /// --predict 64` of 2026-12-04: Gemma 4 E2B's second pass found 5 of the 13 blocks it asked; Bielik 7B, whose Apple
+    /// prompt pass is 512 rows, held 65 of 86 blocks at `--prompt 256` with a 16-block prefix). Each open is
+    /// [`tenta_serving::promise_for`] at the padding of the backend's own prompt pass
+    /// ([`backend::prefill_chunk_tokens`], decided at start-up before the load): no open is padded past it (a backend's
+    /// least chunk is at most its pass), so it is an upper bound (NVIDIA's Gemma 4 pass of 1,024 pads at 256). The term
+    /// rides the seat's window (the one figure a one-shot plan reads), on every backend, so a reusing bench's window and
+    /// its start lines are the larger figure; several clients, who share one prefix, would count it once a seat, so they
+    /// keep `run`'s reach. An unnamed window shorter than the two opens still cuts them (a reusing bench of a prompt
+    /// near half the window): `--prefix-reuse off` or a named `--positions` serves it.
     /// See [`Self::gate_pass`] on why the prompt is read rather than taken.
     fn one_shot(arguments: &Arguments) -> Self {
+        Self::one_shot_at(arguments, crate::backend::prefill_chunk_tokens())
+    }
+
+    /// [`Self::one_shot`] where the backend's prompt pass is `pass` rows.
+    fn one_shot_at(arguments: &Arguments, pass: usize) -> Self {
         let prompt = arguments.prompt.tokens().len();
-        let cached_prefix = if one_shot_snapshot_points(arguments) > 0 && arguments.clients == 1 {
-            prompt
+        let asked = serve::one_shot_output_tokens(arguments.predict);
+        let reach = if one_shot_snapshot_points(arguments) > 0 && arguments.clients == 1 {
+            tenta_serving::promise_for(prompt, asked, pass, 0).saturating_mul(2)
         } else {
-            0
+            tenta_serving::promise_for(prompt, asked, 0, 0)
         };
-        let reach = tenta_serving::promise_for(
-            prompt,
-            serve::one_shot_output_tokens(arguments.predict),
-            0,
-            0,
-        )
-        .saturating_add(cached_prefix);
         Self(if arguments.positions_named {
             arguments.positions.max(reach)
         } else {
@@ -21296,15 +21300,17 @@ mod tests {
         assert!(!offered_a_store_below(Backend::Cpu, false, true, &drifted));
     }
 
-    /// **A reusing bench's cut holds its cached prefix beside a pass** (the Mac's `bench --prompt 512 --predict 64` of
-    /// 2026-12-04: the warm-up pass published the prompt's prefix, and the next pass found 5 free blocks of the 13 it
-    /// asked): with the prefix cache and `--prefix-reuse on`, the reach of one client is `run`'s plus the prompt; with
-    /// either off, for `run`, or for several clients (one shared prefix, which a seat's window would count once a seat),
-    /// it is `run`'s.
+    /// **A reusing bench's cut holds two padded opens** (the Mac's `bench --prompt 512 --predict 64` of 2026-12-04: the
+    /// warm-up pass's seat stayed warm in the prefix cache with nearly its whole open, and the next pass found 5 free
+    /// blocks of the 13 it asked; Bielik 7B's 512-row Apple pass asked 1,024 positions an open): with the prefix cache and
+    /// `--prefix-reuse on`, one client's reach is twice the open at the backend's own pass, 2 × 1,024 for a 512-row pass
+    /// and 2 × 768 for a 256-row one; with either off, for `run`, or for several clients (one shared prefix, which a
+    /// seat's window would count once a seat), it is `run`'s.
     ///
-    /// **Mutation caught:** the cached prefix left out of the reach (the bench's equal to `run`'s).
+    /// **Mutation caught:** the warm seat left out (one open), the open taken without the pass's padding, or `one_shot`
+    /// taking a fixed pass instead of the backend's.
     #[test]
-    fn a_reusing_bench_cuts_room_for_its_cached_prefix_beside_a_pass() {
+    fn a_reusing_bench_cuts_room_for_its_warm_seat_beside_a_pass() {
         let arguments_of = |words_given: &[&str]| {
             let mut arguments =
                 parsed_arguments(words(words_given)).expect("a command line parses");
@@ -21312,50 +21318,73 @@ mod tests {
             arguments.positions = 1 << 20;
             arguments
         };
-        let reach =
-            |words_given: &[&str]| one_shot_cache_positions(&arguments_of(words_given)).get();
-        let run = reach(&["--model", "/dev/null", "run", "--prompt", "512"]);
-        let bench = reach(&["--model", "/dev/null", "bench", "--prompt", "512"]);
+        let reach = |words_given: &[&str], pass: usize| {
+            CachePositions::one_shot_at(&arguments_of(words_given), pass).get()
+        };
+        let run = reach(&["--model", "/dev/null", "run", "--prompt", "512"], 512);
         assert_eq!(
-            bench,
-            run + 512,
-            "a reusing bench holds the prompt's prefix beside a pass"
+            run,
+            512 + 65 + 1,
+            "run's reach: the prompt and the pass's tokens"
         );
-        for cold in [
-            &[
-                "--model",
-                "/dev/null",
-                "bench",
-                "--prompt",
-                "512",
-                "--prefix-reuse",
-                "off",
-            ][..],
-            &[
-                "--model",
-                "/dev/null",
-                "bench",
-                "--prompt",
-                "512",
-                "--prefix-cache",
-                "off",
-            ][..],
-            &[
-                "--model",
-                "/dev/null",
-                "bench",
-                "--prompt",
-                "512",
-                "--clients",
-                "4",
-            ][..],
-        ] {
+        for (pass, open) in [(512, 1_024), (256, 768)] {
             assert_eq!(
-                reach(cold),
-                run,
-                "{cold:?}: no cached prefix in a seat's window"
+                reach(&["--model", "/dev/null", "bench", "--prompt", "512"], pass),
+                2 * open,
+                "a reusing bench of a {pass}-row pass holds its warm seat's open beside the next"
             );
+            for cold in [
+                &["--model", "/dev/null", "run", "--prompt", "512"][..],
+                &[
+                    "--model",
+                    "/dev/null",
+                    "bench",
+                    "--prompt",
+                    "512",
+                    "--prefix-reuse",
+                    "off",
+                ][..],
+                &[
+                    "--model",
+                    "/dev/null",
+                    "bench",
+                    "--prompt",
+                    "512",
+                    "--prefix-cache",
+                    "off",
+                ][..],
+                &[
+                    "--model",
+                    "/dev/null",
+                    "bench",
+                    "--prompt",
+                    "512",
+                    "--clients",
+                    "4",
+                ][..],
+            ] {
+                assert_eq!(
+                    reach(cold, pass),
+                    run,
+                    "{cold:?}: no warm seat in a seat's window"
+                );
+            }
         }
+        // and the command's reach is taken at the backend's own pass (the review of this change: a reach taken at a
+        // fixed pass passed every host test, the start-up pass answering 256 under a test)
+        let source = include_str!("main.rs");
+        let one_shot = source
+            .split_once("    fn one_shot(arguments: &Arguments) -> Self {")
+            .expect("CachePositions::one_shot")
+            .1
+            .split_once("\n    }")
+            .expect("its end")
+            .0;
+        assert!(
+            one_shot
+                .contains("Self::one_shot_at(arguments, crate::backend::prefill_chunk_tokens())"),
+            "a one-shot reach not taken at the backend's own pass: {one_shot}"
+        );
     }
 
     /// **A one-shot pass asks what its composition admits and its cache holds** (the 3090's Gemma 4 runs of 2026-12-03):
