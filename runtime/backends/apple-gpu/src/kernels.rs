@@ -3382,8 +3382,9 @@ impl KernelSet {
     }
 
     /// **Gemma 4's prompt attention** (ADR-0016 amendment of 2026-12-02, slice 7): the rows of one seat at positions
-    /// `history ..`, a SIMD group walking sixteen rows of one head over the chunks from the one that holds its first
-    /// row's lowest visible position, reading the layer's place in the pool's rows. A row has the bits
+    /// `history ..`, a threadgroup walking sixteen rows of one head over the chunks from the one that holds its first
+    /// row's lowest visible position, reading the layer's place in the pool's rows: its four SIMD groups compute a chunk
+    /// pair's scores a sub-block each and accumulate a quarter of the columns each. A row has the bits
     /// [`Self::gemma4_attention_partials`] and [`Self::gemma4_attention_combine`] give it.
     ///
     /// # Errors
@@ -3423,9 +3424,10 @@ impl KernelSet {
                 ])),
                 MetalBinding::Inline(words(&shape.reading_words())),
             ],
+            // a threadgroup a head's sixteen rows, its four SIMD groups sharing them
             [
                 shape.query_heads() as usize,
-                (shape.tokens() as usize).div_ceil(64),
+                (shape.tokens() as usize).div_ceil(16),
                 1,
             ],
             [fixed_threads(&entry.prompt, 4 * SIMD_WIDTH)?, 1, 1],

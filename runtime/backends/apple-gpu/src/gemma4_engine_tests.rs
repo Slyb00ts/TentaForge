@@ -883,3 +883,52 @@ fn a_gemma4_verify_answers_a_steps_rows_and_its_partial_commit_rewinds() {
         others.len()
     );
 }
+
+/// **Where a long Gemma 4 prompt spends its device time** (`--diagnostics apple-profile`, diagnostic, never a gate): one
+/// seat steps a random prompt of 8,192 and then 32,768 tokens from position 0 in passes of 256 and of 512 rows, and the
+/// table of device time by kernel prints after each. Every dispatch is its own command buffer under the instrument, so
+/// the sum is not a served time. The instruments are fixed once a process: run it alone.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib gemma4_prompt_profile_by_kernel -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_prompt_profile_by_kernel() {
+    if let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        profile: Some(None),
+        ..crate::diagnostics::AppleDiagnostics::default()
+    }) {
+        eprintln!(
+            "SKIPPED gemma4_prompt_profile_by_kernel: run alone: the process's diagnostics are fixed ({fixed})"
+        );
+        return;
+    }
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    for tokens in [8_192, 32_768] {
+        for pass in [256, PASS] {
+            let (mut engine, weights) = load(device, image, 1, tokens + 1);
+            let arena = arena(&weights);
+            let started = std::time::Instant::now();
+            let (rows, _) = run(
+                &mut engine,
+                device,
+                &arena,
+                0,
+                &prompt(7, tokens),
+                pass,
+                0,
+                None,
+            );
+            let wall = started.elapsed().as_secs_f64();
+            assert!(
+                rows[0].iter().all(|v| v.is_finite()),
+                "the prompt's row is not finite"
+            );
+            println!(
+                "GEMMA4PROFILE prompt of {tokens} tokens in passes of {pass}: wall {wall:.3} s under the instrument"
+            );
+            crate::device::profile_report(&format!(
+                "Gemma 4 prompt of {tokens} tokens in passes of {pass}"
+            ));
+        }
+    }
+}

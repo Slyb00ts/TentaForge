@@ -923,6 +923,215 @@ inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread c
     }
 }
 
+// **One 32-position sub-block's scores** of the sixteen rows of a fragment, from `first_position`: this lane's sixteen
+// scaled and masked scores (fragment row ri, sixteen-block nn, column j at nn * 8 + ri * 4 + j), a position a row does
+// not see `CHUNK_NEG`. Each score is the ops of its own row and position alone, so the sub-blocks of a chunk may be
+// computed by different SIMD groups ([`chunk_probabilities`] then gives every group the same bits). These two are
+// `chunk_scores_within`'s sub-block and reduction written apart for Gemma 4's shared prompt walk; `chunk_scores_within`
+// keeps its own body, since `chunk_scores_within` written over these two moved the bits of other kernels' decode partials
+// (the compiler fuses a product into the sum after it in one shape of the code and not in the other, 2026-12-04). The
+// Gemma 4 goldens hold the walk to the bits the whole-width walk over `chunk_scores_within` gave.
+template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
+          bool InfiniteIsNan = false>
+inline void chunk_score_block(thread const half (&q_frag)[D / 16][8], thread const Rows &rows, uint kv_head,
+                              uint first_position, uint total_positions, thread const uint (&low)[2],
+                              thread const uint (&visible)[2], float scale2, uint fm, uint fn, Exchange exchange,
+                              thread float (&s)[16], thread const Stage &stage = Stage()) {
+#if MATRIX_WIDE_STEPS
+    constexpr auto descriptor_wide = matmul2d_descriptor(
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor_wide, execution_simdgroup> op_wide;
+#else
+    constexpr auto descriptor_s = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor_s, execution_simdgroup> op_s;
+#endif
+    stage.keys(first_position);
+    typename Rows::KeyRef key_ref[4];
+    #pragma unroll
+    for (uint nn = 0; nn < 2; ++nn) {
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
+            key_ref[nn * 2 + ri] = rows.key(position, kv_head);
+        }
+    }
+#if MATRIX_WIDE_STEPS
+    auto wide_a = op_wide.get_left_input_cooperative_tensor<half, half, float>();
+    auto wide_b = op_wide.get_right_input_cooperative_tensor<half, half, float>();
+    auto wide_c = op_wide.get_destination_cooperative_tensor<decltype(wide_a), decltype(wide_b), float>();
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        wide_c[i] = 0.0f;
+    }
+#else
+    auto ct_a = op_s.get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op_s.get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = op_s.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        ct_c[i] = 0.0f;
+    }
+#endif
+#if MATRIX_WIDE_STEPS
+    // Thirty-two dimensions an op: the fragments of the two sixteen-wide steps id = 2 * w, 2 * w + 1 side by side
+    // (`hand_place`: A32 element 8 * h + e is A16 element e of step h, B32 element 8 * (2 * h + nn) + e is B16
+    // element 8 * nn + e of step h), which this unit sums as it sums the two steps (the open-time probe).
+    // Under `KeysAhead` the keys of op w + 1 are loaded before op w runs; otherwise each op's keys
+    // just before it. The same loads either way.
+    half4 key_next[8];
+    if (KeysAhead) {
+        #pragma unroll
+        for (uint at = 0; at < 8; ++at) {
+            key_next[at] = chunk_key4(key_ref, 0, at, fn);
+        }
+    }
+    // **A count of four in the decode partials, not the plain whole unroll** (2026-11-20,
+    // `evidence/TF-P02-104/apple-unmapped-graphics-pool-20261120.md`): under a plain `#pragma unroll` with
+    // `KeysAhead`, the one-row kernel at width 256 and the verify kernel at widths 128 and 256 made the driver back
+    // their frame with a pool of about 1.2 GB of unmapped graphics memory a process (150 regions of 8 MiB in
+    // `footprint`, outside `currentAllocatedSize`), taken at the first dispatch. With the count they do not: at
+    // width 256 the loop's eight ops run four at a time; at width 128 four is the loop's every trip and it is the
+    // counted form itself that compiles to a kernel the driver does not pool (measured, not explained). The same
+    // ops in the same order either way: no bit moves. The partials are faster up to 8K positions and within 1 % at
+    // 64K. The prompt rows and the DSpine block attention (not `KeysAhead`) never took the pool and keep the plain
+    // unroll's code, written as a count past the loop's most trips (8 at width 256): a count equal to the trips,
+    // `D / 32`, left the prompt attention 20 to 40 % slower.
+    #pragma unroll(KeysAhead ? 4 : 64)
+    for (uint w = 0; w < D / 32; ++w) {
+        half query_hand[16];
+        half key_hand[32];
+        half4 key_now[8];
+        if (KeysAhead) {
+            #pragma unroll
+            for (uint at = 0; at < 8; ++at) {
+                key_now[at] = key_next[at];
+            }
+            if (w + 1 < D / 32) {
+                #pragma unroll
+                for (uint at = 0; at < 8; ++at) {
+                    key_next[at] = chunk_key4(key_ref, w + 1, at, fn);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint at = 0; at < 8; ++at) {
+                key_now[at] = chunk_key4(key_ref, w, at, fn);
+            }
+        }
+        #pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+            #pragma unroll
+            for (uint e = 0; e < 8; ++e) {
+                query_hand[8 * h + e] = q_frag[2 * w + h][e];
+            }
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint ri = 0; ri < 2; ++ri) {
+                    half4 k = key_now[h * 4 + nn * 2 + ri];
+                    key_hand[(2 * h + nn) * 8 + ri * 4 + 0] = k.x;
+                    key_hand[(2 * h + nn) * 8 + ri * 4 + 1] = k.y;
+                    key_hand[(2 * h + nn) * 8 + ri * 4 + 2] = k.z;
+                    key_hand[(2 * h + nn) * 8 + ri * 4 + 3] = k.w;
+                }
+            }
+        }
+        operand_in<OPERAND_A32>(wide_a, query_hand, exchange, fm, fn);
+        operand_in<OPERAND_B32>(wide_b, key_hand, exchange, fm, fn);
+#ifndef ATTENTION_PROBE_NO_SCORE_OPS
+        op_wide.run(wide_a, wide_b, wide_c);
+#else
+        wide_c[0] += float(wide_b[0]) + float(wide_a[0]);
+#endif
+    }
+    float c_hand[16];
+    result_out(wide_c, c_hand, exchange, fm, fn);
+#else
+    #pragma unroll
+    for (uint id = 0; id < D / 16; ++id) {
+        operand_in<OPERAND_A16>(ct_a, q_frag[id], exchange, fm, fn);
+        half key_hand[16];
+        #pragma unroll
+        for (uint nn = 0; nn < 2; ++nn) {
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+                half4 k = chunk_load4(key_ref[nn * 2 + ri], id * 16 + fn);
+                key_hand[nn * 8 + ri * 4 + 0] = k.x;
+                key_hand[nn * 8 + ri * 4 + 1] = k.y;
+                key_hand[nn * 8 + ri * 4 + 2] = k.z;
+                key_hand[nn * 8 + ri * 4 + 3] = k.w;
+            }
+        }
+        operand_in<OPERAND_B16>(ct_b, key_hand, exchange, fm, fn);
+        op_s.run(ct_a, ct_b, ct_c);
+    }
+    float c_hand[16];
+    result_out(ct_c, c_hand, exchange, fm, fn);
+#endif
+    #pragma unroll
+    for (uint nn = 0; nn < 2; ++nn) {
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint position = first_position + nn * 16 + fn + j;
+                const bool seen =
+                    position < visible[ri] && (!Windowed || position >= low[ri]);
+                const float score = c_hand[nn * 8 + ri * 4 + j];
+                float value = seen ? (InfiniteIsNan && isinf(score) ? as_type<float>(0x7fc00000u)
+                                                                     : score * scale2)
+                                   : CHUNK_NEG;
+                s[nn * 8 + ri * 4 + j] = value;
+            }
+        }
+    }
+}
+
+// **A chunk's probabilities from its two sub-blocks' scores**: the half probabilities p[2][16], and the chunk maximum m
+// and denominator l of this lane's two rows (all four lanes of a row hold the same values), the maximum taken over the
+// sub-blocks, the sixteen-blocks and the columns in that order, and the sum in that order too.
+inline void chunk_probabilities(thread const float (&s)[2][16], thread half (&p)[2][16], thread float (&m)[2],
+                                thread float (&l)[2]) {
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        float local_max = CHUNK_NEG;
+        #pragma unroll
+        for (uint sb = 0; sb < 2; ++sb) {
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    local_max = max(local_max, s[sb][nn * 8 + ri * 4 + j]);
+                }
+            }
+        }
+        float row_max = local_max;
+        row_max = max(row_max, simd_shuffle_xor(row_max, ushort(1)));
+        row_max = max(row_max, simd_shuffle_xor(row_max, ushort(8)));
+        m[ri] = row_max;
+        // This lane's elements of row ri: for each sub-block, each 16-block nn, columns j.
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint sb = 0; sb < 2; ++sb) {
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint e = nn * 8 + ri * 4 + j;
+                    float value = s[sb][e];
+                    float probability = value <= -1.0e29f ? 0.0f : exp2(value - row_max);
+                    p[sb][e] = half(probability);
+                    sum += probability;
+                }
+            }
+        }
+        sum += simd_shuffle_xor(sum, ushort(1));
+        sum += simd_shuffle_xor(sum, ushort(8));
+        l[ri] = sum;
+    }
+}
+
 template <uint D, typename Rows, bool KeysAhead = false>
 inline void chunk_scores(thread const half (&q_frag)[D / 16][8], thread const Rows &rows,
                          uint kv_head, uint chunk_first, uint total_positions,
@@ -1949,7 +2158,14 @@ inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, devic
                                          PagedCache{table, block_positions}, ulong(reading.row_elements), width};
 }
 
-// The prompt: sixteen query rows (consecutive positions of one seat) of one head per SIMD group, four a threadgroup.
+// **The prompt: sixteen query rows (consecutive positions of one seat) of one head a threadgroup, its four SIMD groups
+// sharing them** (2026-12-04). The walk takes the chunks two at a time: each SIMD group computes the scores of one
+// 32-position sub-block of the pair (`chunk_score_block`) into threadgroup memory, then every group reads all four and
+// takes each chunk's probabilities, maximum and denominator (`chunk_probabilities`), merges the chunk and accumulates the
+// values of its own quarter of the columns. A score is the ops of its own row and position wherever it is computed, every
+// group reduces the same scores in the same order, and a column group's values are independent of every other's, so
+// each element has the bits a SIMD group walking all the columns gave it, and a row's prompt bits stay its decode's.
+// A lane holds a quarter of the accumulators (64 floats at width 512, where the whole width held 256 and spilled).
 template <uint D>
 kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     device const uchar *keys [[buffer(1)]],
@@ -1962,10 +2178,14 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
     EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
-    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
+    threadgroup float shared_scores[NAX_SIMD_GROUPS][32][16];
+    // a threadgroup's tile: uniform over its groups, so every barrier below is reached by all of them
+    const uint first_token = group.y * 16;
     if (first_token >= params.tokens) {
         return;
     }
+    constexpr uint OWN_GROUPS = D / 32 / NAX_SIMD_GROUPS;
+    const uint own_first = simd_group * OWN_GROUPS;
     const Exchange exchange = EXCHANGE_FOR(simd_group);
     const uint head = group.x;
     const uint qid = lane >> 2;
@@ -1991,9 +2211,9 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     half q_frag[D / 16][8];
     chunk_query<D>(row_pointer, fn, q_frag);
 
-    float accumulated[D / 32][16];
+    float accumulated[OWN_GROUPS][16];
     #pragma unroll
-    for (uint c = 0; c < D / 32; ++c) {
+    for (uint c = 0; c < OWN_GROUPS; ++c) {
         #pragma unroll
         for (uint e = 0; e < 16; ++e) {
             accumulated[c][e] = 0.0f;
@@ -2005,43 +2225,71 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     // the walk's first chunk: the one that holds the lowest position its first row sees
     const uint walk_first =
         gemma4_low(params.history + first_token + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS;
-    for (uint chunk_first = walk_first; chunk_first < own_limit; chunk_first += CHUNK_POSITIONS) {
-        half p[2][16];
-        float m[2];
-        float l[2];
-        chunk_scores_within<D, decltype(rows), true, false, NoStage, true>(
-            q_frag, rows, kv_head, chunk_first, total_positions, low, visible, scale2, fm, fn, exchange, p, m, l);
-        float keep[2];
-        float take[2];
-        // a chunk wholly below a row's window is not that row's: its decode never computes it either
-        bool merged[2];
-        #pragma unroll
-        for (uint ri = 0; ri < 2; ++ri) {
-            merged[ri] = chunk_first + CHUNK_POSITIONS > low[ri];
-            if (merged[ri]) {
-                merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
+    for (uint pair_first = walk_first; pair_first < own_limit; pair_first += 2 * CHUNK_POSITIONS) {
+        // this group's sub-block of the pair: chunk simd_group / 2, sub-block simd_group % 2
+        const uint job_chunk = pair_first + (simd_group >> 1) * CHUNK_POSITIONS;
+        if (job_chunk < own_limit) {
+            float s[16];
+            chunk_score_block<D, decltype(rows), true, false, NoStage, true>(
+                q_frag, rows, kv_head, job_chunk + 32 * (simd_group & 1), total_positions, low, visible, scale2, fm,
+                fn, exchange, s);
+            #pragma unroll
+            for (uint e = 0; e < 16; ++e) {
+                shared_scores[simd_group][lane][e] = s[e];
             }
         }
-        typename decltype(rows)::ValueRef value_refs[2][2][2];
-        chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
-        #pragma unroll
-        for (uint c = 0; c < D / 32; ++c) {
-            float o[16];
-            chunk_values_at<D>(p, value_refs, fm, fn, c, exchange, o);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint taken = 0; taken < 2; ++taken) {
+            const uint chunk_first = pair_first + taken * CHUNK_POSITIONS;
+            if (chunk_first >= own_limit) {
+                break;
+            }
+            float s[2][16];
             #pragma unroll
-            for (uint nn = 0; nn < 2; ++nn) {
+            for (uint sb = 0; sb < 2; ++sb) {
                 #pragma unroll
-                for (uint ri = 0; ri < 2; ++ri) {
-                    if (merged[ri]) {
-                        #pragma unroll
-                        for (uint j = 0; j < 4; ++j) {
-                            const uint e = nn * 8 + ri * 4 + j;
-                            accumulated[c][e] = fma(o[e], take[ri], accumulated[c][e] * keep[ri]);
+                for (uint e = 0; e < 16; ++e) {
+                    s[sb][e] = shared_scores[taken * 2 + sb][lane][e];
+                }
+            }
+            half p[2][16];
+            float m[2];
+            float l[2];
+            chunk_probabilities(s, p, m, l);
+            float keep[2];
+            float take[2];
+            // a chunk wholly below a row's window is not that row's: its decode never computes it either
+            bool merged[2];
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+                merged[ri] = chunk_first + CHUNK_POSITIONS > low[ri];
+                if (merged[ri]) {
+                    merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
+                }
+            }
+            typename decltype(rows)::ValueRef value_refs[2][2][2];
+            chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
+            #pragma unroll
+            for (uint c = 0; c < OWN_GROUPS; ++c) {
+                float o[16];
+                chunk_values_at<D>(p, value_refs, fm, fn, own_first + c, exchange, o);
+                #pragma unroll
+                for (uint nn = 0; nn < 2; ++nn) {
+                    #pragma unroll
+                    for (uint ri = 0; ri < 2; ++ri) {
+                        if (merged[ri]) {
+                            #pragma unroll
+                            for (uint j = 0; j < 4; ++j) {
+                                const uint e = nn * 8 + ri * 4 + j;
+                                accumulated[c][e] = fma(o[e], take[ri], accumulated[c][e] * keep[ri]);
+                            }
                         }
                     }
                 }
             }
         }
+        // the next pair's scores overwrite these only after every group has read them
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
@@ -2049,12 +2297,12 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
             const float inverse = row_sum[ri] > 0.0f ? 1.0f / row_sum[ri] : 0.0f;
             device float *destination = output + (ulong(row_token[ri]) * query_heads + head) * D;
             #pragma unroll
-            for (uint c = 0; c < D / 32; ++c) {
+            for (uint c = 0; c < OWN_GROUPS; ++c) {
                 #pragma unroll
                 for (uint nn = 0; nn < 2; ++nn) {
                     float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0], accumulated[c][nn * 8 + ri * 4 + 1],
                                       accumulated[c][nn * 8 + ri * 4 + 2], accumulated[c][nn * 8 + ri * 4 + 3]);
-                    *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
+                    *(device float4 *)(destination + (own_first + c) * 32 + nn * 16 + fn) = v * inverse;
                 }
             }
         }
