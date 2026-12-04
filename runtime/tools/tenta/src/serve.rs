@@ -2782,10 +2782,16 @@ impl ResidentServing {
         };
         // **Mixed rounds, as this backend declares them for this model** (TF-P02-128). A leading
         // member's words mirror no mixed call, and its executor offers none.
-        let (seats_rewind, drafter_attached) =
-            executor.try_borrow().map_or((false, true), |executor| {
-                (executor.seats_rewind(), executor.drafts())
-            });
+        let (seats_rewind, drafter_attached, chunk_run) =
+            executor
+                .try_borrow()
+                .map_or((false, true, false), |executor| {
+                    (
+                        executor.seats_rewind(),
+                        executor.drafts(),
+                        executor.runs_chunk_runs(),
+                    )
+                });
         // **The pass rules, built in one place** (ADR-0069 step 6 S6-1a): the driver reads its batched prefill call
         // and mixed rounds from them ([`seat_pool`]), the executor its drafter's verify widths and whether a mixed pass
         // feeds the drafter, here, before any request.
@@ -2799,6 +2805,7 @@ impl ResidentServing {
                 drafter_attached,
                 drafter_table,
                 tower: tower.is_some(),
+                chunk_run,
             },
         );
         if let Ok(mut executor) = executor.try_borrow_mut() {
@@ -8290,6 +8297,14 @@ impl ServingHost {
             let after = group.last().copied().unwrap_or(index);
             self.turn.set((after + 1) % models);
             let turned = Instant::now();
+            // **what waits to be seated is told to the drivers about to turn** (ABI 72): a prompt chunk run is planned only
+            // where no request waits behind it
+            for model in &group {
+                if let (Some(driver), Some(queue)) = (drivers.get_mut(*model), waiting.get(*model))
+                {
+                    driver.note_queued(queue.len());
+                }
+            }
             let driven = if group.len() < 2 {
                 let Assembly { runtime, audit, .. } = &mut *assemblies[index];
                 // **The scheduler decides.** Every seat this model holds is a candidate this

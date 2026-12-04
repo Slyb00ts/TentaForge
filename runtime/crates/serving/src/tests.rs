@@ -3227,6 +3227,14 @@ struct ScriptedSteps {
     prefill_prepared: Vec<crate::execute::PrefillChunk>,
     /// Whether every batched call is refused, as a backend that admits none of it does.
     refuse_prefill_calls: bool,
+    /// **Whether it writes one seat's consecutive prompt chunks in one word** (ABI 72, group 48), every such word as
+    /// `(slot, first position, tokens, decides)` a chunk it was handed, and the chunk it stops a run at, if any (an
+    /// ordinary refusal there, the chunks before it written whole).
+    runs_chunks: bool,
+    chunk_run_calls: Vec<Vec<(u32, u64, usize, bool)>>,
+    chunk_run_stop: Option<usize>,
+    /// Chunks a run's answer counts past what it held (a hostile executor's count, ABI 72).
+    chunk_run_overcount: usize,
     /// The slot whose own prefill step is refused, after any chunk a batched call held for it was taken.
     failing_prefill_slot: Option<u32>,
     /// **Whether decode rows may ride a batched prefill call** (TF-P02-128): a one-token deciding
@@ -3551,6 +3559,10 @@ impl ScriptedSteps {
             prefill_calls: Vec::new(),
             prefill_prepared: Vec::new(),
             refuse_prefill_calls: false,
+            runs_chunks: false,
+            chunk_run_calls: Vec::new(),
+            chunk_run_stop: None,
+            chunk_run_overcount: 0,
             failing_prefill_slot: None,
             mixes_rows: false,
             mixed_calls: Vec::new(),
@@ -3634,6 +3646,13 @@ impl ScriptedSteps {
     /// Refuses every batched prefill call, before anything moves.
     fn refusing_prefill_calls(mut self) -> Self {
         self.refuse_prefill_calls = true;
+        self
+    }
+
+    /// Writes one seat's consecutive prompt chunks in one word (ABI 72, group 48), stopping a run at chunk `stop`.
+    fn running_chunks(mut self, stop: Option<usize>) -> Self {
+        self.runs_chunks = true;
+        self.chunk_run_stop = stop;
         self
     }
 
@@ -6129,7 +6148,8 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .position(|chunk| chunk.slot == slot)
         {
             held = true;
-            let chunk = self.prefill_prepared.swap_remove(index);
+            // in position order: a prompt chunk run holds several of a seat's (ABI 72)
+            let chunk = self.prefill_prepared.remove(index);
             if chunk.tokens != tokens
                 || chunk.first_position != first_position
                 || chunk.decides != decide_next_token
@@ -6216,6 +6236,48 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         }
         self.prefill_prepared.extend(chunks.iter().cloned());
         Ok(chunks.len())
+    }
+
+    fn prepare_chunk_run(
+        &mut self,
+        chunks: &[crate::execute::PrefillChunk],
+    ) -> crate::error::ServingResult<usize> {
+        if !self.runs_chunks || chunks.len() < 2 {
+            return Ok(0);
+        }
+        self.chunk_run_calls.push(
+            chunks
+                .iter()
+                .map(|chunk| {
+                    (
+                        chunk.slot.get(),
+                        chunk.first_position,
+                        chunk.tokens.len(),
+                        chunk.decides,
+                    )
+                })
+                .collect(),
+        );
+        let written = self
+            .chunk_run_stop
+            .map_or(chunks.len(), |stop| stop.min(chunks.len()));
+        if written == 0 {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "a prompt chunk run",
+                reason: "the scripted backend stops the run at its first chunk".to_owned(),
+            });
+        }
+        let pause = chunks
+            .iter()
+            .take(written)
+            .map(|chunk| self.prefill_pause_of(chunk.tokens.len()))
+            .sum::<Duration>();
+        if !pause.is_zero() {
+            self.spend(pause);
+        }
+        self.prefill_prepared
+            .extend(chunks.iter().take(written).cloned());
+        Ok(written + self.chunk_run_overcount)
     }
 
     fn prepare_mixed_prefill_batch(
@@ -17229,6 +17291,7 @@ mod device_lost;
 mod mixed_rounds;
 mod prefill_slices;
 mod prefix_leaders;
+mod prompt_chunk_runs;
 mod reasoning;
 mod round_host_cost;
 mod speculation_gate;

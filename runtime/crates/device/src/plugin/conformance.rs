@@ -332,11 +332,21 @@ pub enum ConformanceCheck {
     /// inadmissible parameters beside a sampled pick and kind or parameter counts that are not the steps', and admits the well-formed mix; and its answer admission refuses
     /// another count and a record that breaks its own rule.
     ChainedSampledFollowsDeclaration,
+    /// **Check 60 (ABI 72): the prompt chunk run follows its declaration.** With `model-artifact-load`,
+    /// `model-execution-state`, `batched-prefill` and `prompt-chunk-run` declared (in process; the bridge declares the
+    /// group absent), `prefill_chunk_run` of a well-formed run refuses a seat context naming no workspace, never fencing;
+    /// with any undeclared the host refuses it as an undeclared capability.
+    PromptChunkRunFollowsDeclaration,
+    /// **Check 61 (ABI 72): the host holds a run and its answer to the chunks.** Its admission refuses, before anything
+    /// crosses, a run of two slots, a gap or an overlap between chunks, a deciding chunk before the last, a decode-row
+    /// mark, `prompt_end`s that differ, 65 chunks, a token total past the bound and a missing or extra destination, and
+    /// admits the well-formed run; its answer admission refuses a count past the run and, on `OK`, one short of it.
+    PromptChunkRunAnswersTheChunks,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 61] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -437,6 +447,9 @@ impl ConformanceCheck {
         Self::TensorGraphAsyncAnswersTheRun,
         // Check 59, appended in its turn (ABI 70).
         Self::ChainedSampledFollowsDeclaration,
+        // Checks 60 and 61, appended in their turn (ABI 72).
+        Self::PromptChunkRunFollowsDeclaration,
+        Self::PromptChunkRunAnswersTheChunks,
     ];
 
     #[must_use]
@@ -517,6 +530,8 @@ impl ConformanceCheck {
             Self::TensorGraphAsyncFollowsDeclaration => "tensor-graph-async-follows-declaration",
             Self::TensorGraphAsyncAnswersTheRun => "tensor-graph-async-answers-the-run",
             Self::ChainedSampledFollowsDeclaration => "chained-sampled-follows-declaration",
+            Self::PromptChunkRunFollowsDeclaration => "prompt-chunk-run-follows-declaration",
+            Self::PromptChunkRunAnswersTheChunks => "prompt-chunk-run-answers-the-chunks",
         }
     }
 
@@ -861,6 +876,17 @@ impl ConformanceCheck {
                  round of greedy and sampled seats chained behind itself against the unchained `step_sampled` is asked of \
                  the fixture by the device crate's own tests in both hosting modes, and of each backend that declares the \
                  predicate by its own card test (ADR-0013 amendment of 2026-12-04 on chained sampled picks).",
+            ),
+            Self::PromptChunkRunFollowsDeclaration => Some(
+                "that a run's chunks are written. The suite loads no model, so the word is refused for its seat before the \
+                 backend is reached. What IS checked: that it follows the declaration and that nothing fences (ADR-0013 \
+                 amendment of 2026-12-04 on the prompt chunk run).",
+            ),
+            Self::PromptChunkRunAnswersTheChunks => Some(
+                "that each chunk of a run is, bit for bit, the `prefill_rows` call of that one chunk, and that a failure \
+                 leaves the seat at the chunks written whole. The suite holds no seat; the device crate's own tests ask \
+                 both of the fixture, and each backend that declares the predicate keeps a permanent card test of the run \
+                 against one chunk a word (ADR-0013 amendment of 2026-12-04 on the prompt chunk run).",
             ),
             Self::TensorGraphAsyncAnswersTheRun => Some(
                 "that the device ran the two calls at once, or that a backend's own seats hold every graph's bits in either \
@@ -1224,7 +1250,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1264,6 +1290,8 @@ impl ConformanceWorld {
             // fixture answers a chained step's greedy or sampled pick over its synchronous step.
             // Bit fifty-eight is ABI 71's soft-cap in the picks, declared beside bit forty-four: the fixture draws by
             // `SampledPickRepr::of_row`, which reads a capped row.
+            // Bit fifty-nine is ABI 72's prompt chunk run, declared beside bit thirty-two: the fixture writes a seat's
+            // consecutive chunks as its `prefill_rows` would, one after another, stopping at the first that fails.
             // Discovery, memory-and-copy and some core-inference profile: bits zero, one and three
             // of `ComplianceScopeFlags`.
             expected_scopes: 0b0000_1011,
@@ -4355,6 +4383,96 @@ pub fn chained_sampled_follows_declaration(
         return CheckOutcome::Unrefused;
     }
     CheckOutcome::Held
+}
+
+/// **The host's rules for a prompt chunk run and its answer, asked with hostile runs (check 61, ABI 72)**: every run the
+/// list holds must be refused `MalformedBuffer` naming the word before a plugin is reached, the well-formed run (three
+/// chunks, the last deciding) admitted owing one row, and the answer admission must refuse a count past the run and, on
+/// `OK`, one short of it. Answers whether every one held.
+pub fn prompt_chunk_run_host_rules_hold() -> bool {
+    use crate::plugin::groups::GroupFunction;
+    use crate::plugin::hosting::admit_prefill_chunk_run_request;
+    use crate::plugin::repr::{PrefillChunkInput, admit_chunk_run_answer};
+    let word = GroupFunction::PrefillChunkRun;
+    let tokens = [7_u32; 8];
+    let chunk = |slot: u32, first: u64, len: usize, decides: bool| PrefillChunkInput {
+        slot,
+        decides,
+        decode_row: false,
+        first_position: first,
+        tokens: tokens.get(..len).unwrap_or(&tokens),
+        prompt_end: 12,
+    };
+    let refused = |chunks: &[PrefillChunkInput<'_>], rows: usize| {
+        let mut storage = vec![vec![0.0_f32; 4]; rows];
+        let rows: Vec<&mut [f32]> = storage.iter_mut().map(Vec::as_mut_slice).collect();
+        admit_prefill_chunk_run_request(chunks, &rows)
+            == Err(PluginRefusal::MalformedBuffer { function: word })
+    };
+    let marked = PrefillChunkInput {
+        decode_row: true,
+        ..chunk(0, 11, 1, true)
+    };
+    let other_end = PrefillChunkInput {
+        prompt_end: 13,
+        ..chunk(0, 4, 4, false)
+    };
+    let many: Vec<PrefillChunkInput<'_>> = (0..65_u64)
+        .map(|at| PrefillChunkInput {
+            prompt_end: 65,
+            ..chunk(0, at, 1, false)
+        })
+        .collect();
+    let wide = [0_u32; 8_192];
+    let too_wide: Vec<PrefillChunkInput<'_>> = (0..17_u64)
+        .map(|at| PrefillChunkInput {
+            slot: 0,
+            decides: false,
+            decode_row: false,
+            first_position: at * 8_192,
+            tokens: &wide,
+            prompt_end: 17 * 8_192,
+        })
+        .collect();
+    let hostile = [
+        // An empty run, and two slots.
+        refused(&[], 0),
+        refused(&[chunk(0, 0, 4, false), chunk(1, 4, 4, false)], 0),
+        // A gap and an overlap between two chunks.
+        refused(&[chunk(0, 0, 4, false), chunk(0, 5, 4, false)], 0),
+        refused(&[chunk(0, 0, 4, false), chunk(0, 3, 4, false)], 0),
+        // A deciding chunk before the last.
+        refused(&[chunk(0, 8, 2, true), chunk(0, 10, 2, false)], 1),
+        // A decode-row mark.
+        refused(&[chunk(0, 7, 4, false), marked], 1),
+        // `prompt_end`s that differ.
+        refused(&[chunk(0, 0, 4, false), other_end], 0),
+        // 65 chunks, and a token total past the bound.
+        refused(&many, 0),
+        refused(&too_wide, 0),
+        // A missing destination, and one where the run decides nothing.
+        refused(&[chunk(0, 4, 4, false), chunk(0, 8, 4, true)], 0),
+        refused(&[chunk(0, 0, 4, false), chunk(0, 4, 4, false)], 1),
+    ];
+    let well_formed = {
+        let mut storage = [0.0_f32; 4];
+        let rows: [&mut [f32]; 1] = [&mut storage];
+        admit_prefill_chunk_run_request(
+            &[
+                chunk(0, 0, 4, false),
+                chunk(0, 4, 4, false),
+                chunk(0, 8, 4, true),
+            ],
+            &rows,
+        ) == Ok(1)
+    };
+    let answers = admit_chunk_run_answer(3, 4, false).is_none()
+        && admit_chunk_run_answer(3, 2, true).is_none()
+        && admit_chunk_run_answer(3, 3, true).is_some()
+        && admit_chunk_run_answer(3, 1, false).is_some()
+        // a refusal never counts the whole run: its deciding chunk answers only on `OK`
+        && admit_chunk_run_answer(3, 3, false).is_none();
+    hostile.iter().all(|held| *held) && well_formed && answers
 }
 
 /// **The host's rules for `enqueue_step_picks` and `collect_step_picks`, asked with hostile calls (check 59)**: every
@@ -7597,6 +7715,7 @@ fn run_held<B>(
                 & !(1 << CapabilityPredicate::PrefixTransferAsync.bit())
                 & !(1 << CapabilityPredicate::TensorGraphAsync.bit())
                 & !(1 << CapabilityPredicate::ChainedSampled.bit())
+                & !(1 << CapabilityPredicate::PromptChunkRun.bit())
         }
     };
     record(
@@ -9408,6 +9527,62 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::ChainedSampledFollowsDeclaration,
         outcome: chained_sampled_outcome,
+        not_applicable: None,
+    });
+    // **Checks 60 and 61 (ABI 72)**: a well-formed run on a seat context naming no workspace, absent over the bridge
+    // whatever the plugin declares; then the host's own rules for a run and its answer.
+    let chunk_run_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let tokens = [1_u32, 2, 3, 4];
+        let chunk = |first: u64| crate::plugin::repr::PrefillChunkInput {
+            slot: 0,
+            decides: false,
+            decode_row: false,
+            first_position: first,
+            tokens: &tokens[..2],
+            prompt_end: 8,
+        };
+        let mut completed = 0_u64;
+        let answer = adapter.prefill_chunk_run(
+            crate::plugin::repr::ExecutableHandle::NULL,
+            &seat,
+            &[chunk(0), chunk(2)],
+            &mut [],
+            &mut completed,
+        );
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::BatchedPrefill.bit())
+            | (1 << CapabilityPredicate::PromptChunkRun.bit());
+        match serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        ) {
+            CheckOutcome::Held if completed != 0 => CheckOutcome::Unrefused,
+            outcome => outcome,
+        }
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::PromptChunkRunFollowsDeclaration,
+        outcome: chunk_run_outcome,
+        not_applicable: None,
+    });
+    results.push(CheckResult {
+        check: ConformanceCheck::PromptChunkRunAnswersTheChunks,
+        outcome: if prompt_chunk_run_host_rules_hold() {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        },
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

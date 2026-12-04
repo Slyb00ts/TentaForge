@@ -2475,6 +2475,22 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(0)
     }
 
+    /// **Runs one seat's consecutive prompt chunks in one word, and holds each result for that seat's own
+    /// [`Self::prefill`]** (ABI 72, group 48 `PromptChunkRun`), answering how many chunks it holds, in order.
+    ///
+    /// Advisory as [`Self::prepare_prefill_batch`] is: zero, or a refusal, holds nothing, and each chunk then runs the
+    /// ordinary way. A run the backend stopped short holds the chunks it wrote whole, and the seat stands at their end;
+    /// the next chunk runs on its own. Each chunk is bit for bit its ordinary prefill. The default runs nothing.
+    fn prepare_chunk_run(&mut self, _chunks: &[PrefillChunk]) -> ServingResult<usize> {
+        Ok(0)
+    }
+
+    /// **Whether [`Self::prepare_chunk_run`] can run anything** (ABI 72): the backend declares group 48 beside group
+    /// 31. The composition root rules a run in only where this holds. The default runs none.
+    fn runs_chunk_runs(&self) -> bool {
+        false
+    }
+
     /// **[`Self::prepare_prefill_batch`] with decode rows riding the same call** (TF-P02-128,
     /// ADR-0062 slice S2, option C1, no ABI change): each of `steps` crosses as a one-token
     /// deciding chunk of the same `prefill_rows` call, after `chunks`, and its row is held for the
@@ -3189,9 +3205,12 @@ pub struct AdapterModelStepExecutor {
     /// **Whether the backend declares ABI 30 group 31 `BatchedPrefill`** (ADR-0058), read once at
     /// construction with a model binding.
     prefill_rows_offered: bool,
-    /// **The chunks a batched prefill ran and the rows of those that decide**, held until each
-    /// seat's own [`ModelStepExecutor::prefill`] takes its own. One a slot: a slot's next chunk is
-    /// the one its prompt cuts next, and the device has already written it.
+    /// **Whether the backend declares ABI 72 group 48 `PromptChunkRun`**, read once at construction beside
+    /// [`Self::prefill_rows_offered`].
+    chunk_run_offered: bool,
+    /// **The chunks a batched prefill or a prompt chunk run ran and the rows of those that decide**, held until each
+    /// seat's own [`ModelStepExecutor::prefill`] takes its own, in position order. One a slot from a batched call; a
+    /// run's several, the first the one its prompt cuts next (the device has already written them all).
     prepared_prefill: Vec<(PrefillChunk, Option<Vec<f32>>)>,
     /// **The recurrent snapshot store this executor shares prefixes through** (ABI 27 group 29,
     /// ADR-0053): set by [`AdapterModelStepExecutor::set_snapshot_budget`] for a model whose seats
@@ -3488,6 +3507,7 @@ impl AdapterModelStepExecutor {
             commit_owed: Vec::new(),
             committed_ahead: Vec::new(),
             prefill_rows_offered: false,
+            chunk_run_offered: false,
             prepared_prefill: Vec::new(),
             poisoned: RefCell::new(Vec::new()),
             poison_causes: RefCell::new(std::collections::BTreeMap::new()),
@@ -3656,6 +3676,12 @@ impl AdapterModelStepExecutor {
             ]
             .into_iter()
             .all(|predicate| declares_predicate(predicates, predicate));
+        // **Group 48 the same way** (ABI 72), only beside group 31.
+        built.chunk_run_offered = built.prefill_rows_offered
+            && declares_predicate(
+                predicates,
+                tenta_device::plugin::groups::CapabilityPredicate::PromptChunkRun,
+            );
         built.tell(&ExecutorEvent::RecyclesBlocks {
             recycles: built.pool_blocks().is_some(),
         });
@@ -10748,6 +10774,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.prefill_rows_call("a batched prefill", chunks, &[])
     }
 
+    fn runs_chunk_runs(&self) -> bool {
+        self.chunk_run_offered
+    }
+
+    fn prepare_chunk_run(&mut self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+        if !self.chunk_run_offered || chunks.len() < 2 {
+            return Ok(0);
+        }
+        self.chunk_run_call(chunks)
+    }
+
     fn prepare_mixed_prefill_batch(
         &mut self,
         chunks: &[PrefillChunk],
@@ -11139,7 +11176,8 @@ impl AdapterModelStepExecutor {
         else {
             return Ok(None);
         };
-        let (chunk, row) = self.prepared_prefill.swap_remove(index);
+        // the first held is the next in position order: a run's later chunks stay behind it
+        let (chunk, row) = self.prepared_prefill.remove(index);
         if chunk.first_position == first_position
             && chunk.decides == decides
             && chunk.tokens == tokens
@@ -11169,16 +11207,186 @@ impl AdapterModelStepExecutor {
     /// Drops what a batched prefill prepared for `slot`: a truncation or a release decides where
     /// the seat stands from now on.
     fn drop_prepared_prefill(&mut self, slot: RequestSlotId) {
-        if let Some(index) = self
+        while let Some(index) = self
             .prepared_prefill
             .iter()
             .position(|(chunk, _)| chunk.slot == slot)
         {
-            let (_, row) = self.prepared_prefill.swap_remove(index);
+            let (_, row) = self.prepared_prefill.remove(index);
             if let Some(row) = row {
                 self.prepared.give_back(row);
             }
         }
+    }
+
+    /// **One `prefill_chunk_run` word over one seat's consecutive chunks** (ABI 72, group 48), the last chunk's row
+    /// (where it decides) into a buffer of its own, each chunk written held for the seat's own prefill in order.
+    ///
+    /// A run the backend stopped with an ordinary refusal holds the chunks it wrote whole (the seat stands at their
+    /// end) and answers their count; the next chunk is the caller's to run on its own. A `PARTIAL` stop leaves the seat
+    /// where nothing can say, so it is poisoned as a batched call's `PARTIAL` poisons its seats. A refusal before any
+    /// chunk was written holds nothing and is the caller's to fall back from.
+    fn chunk_run_call(&mut self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+        const SUBJECT: &str = "a prompt chunk run";
+        let _prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
+        self.flush_commits();
+        self.admit_vocabulary_head()?;
+        let slot =
+            chunks
+                .first()
+                .map(|chunk| chunk.slot)
+                .ok_or(ServingRefusal::ExecutorRefused {
+                    subject: SUBJECT,
+                    reason: "was handed no chunk".to_owned(),
+                })?;
+        self.validate_slot(slot)?;
+        self.admit_unpoisoned(slot)?;
+        if chunks.iter().any(|chunk| chunk.slot != slot)
+            || self
+                .prepared_prefill
+                .iter()
+                .any(|(held, _)| held.slot == slot)
+        {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: SUBJECT,
+                reason: format!(
+                    "names a seat other than slot {}, or the slot still holds a prepared chunk",
+                    slot.get()
+                ),
+            });
+        }
+        let seat = self.seat_context(slot)?;
+        let inputs: Vec<tenta_device::plugin::repr::PrefillChunkInput<'_>> = chunks
+            .iter()
+            .map(|chunk| tenta_device::plugin::repr::PrefillChunkInput {
+                slot: chunk.slot.get(),
+                decides: chunk.decides,
+                decode_row: false,
+                first_position: chunk.first_position,
+                tokens: &chunk.tokens,
+                prompt_end: chunk.prompt_end,
+            })
+            .collect();
+        let deciding = chunks.iter().filter(|chunk| chunk.decides).count();
+        let vocabulary = self.vocabulary as usize;
+        let mut buffers: Vec<Vec<f32>> = (0..deciding)
+            .map(|_| {
+                let mut row = self.row_buffer();
+                row.resize(vocabulary, 0.0);
+                row
+            })
+            .collect();
+        guard_row_tails(&mut buffers);
+        let started = std::time::Instant::now();
+        let span = hot_trace::Span::start();
+        let answer = {
+            let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+            self.resources.execution().prefill_chunk_run(
+                self.resources.executable(),
+                &seat,
+                &inputs,
+                &mut rows,
+            )
+        };
+        span.stop(hot_trace::Point::AbiPrefillRows);
+        if hot_trace::round_trace() {
+            hot_trace::round_line(
+                "prefill-run",
+                chunks.len(),
+                chunks.iter().map(|chunk| chunk.tokens.len()).sum::<usize>(),
+                started.elapsed(),
+            );
+        }
+        self.forget_slot(slot);
+        let partial = |refusal: &tenta_device::plugin::PluginRefusal| {
+            matches!(
+                refusal,
+                tenta_device::plugin::PluginRefusal::PluginRefused {
+                    function: tenta_device::plugin::groups::GroupFunction::PrefillChunkRun,
+                    status: tenta_device::plugin::Status::PARTIAL,
+                }
+            )
+        };
+        let (completed, stopped) = match answer {
+            Ok(answer) => (answer.completed as usize, answer.stopped),
+            Err(refusal) => (0, Some(refusal)),
+        };
+        if let Some(refusal) = stopped {
+            for row in buffers {
+                self.prepared.give_back(row);
+            }
+            let refused = self.plugin_step_refusal(SUBJECT, &refusal);
+            if partial(&refusal) {
+                // **a run cut short after it began leaves its seat where nothing can say**, as a batched call's
+                // `PARTIAL` does: the seat does not step again until it is released
+                self.poisoned.borrow_mut().push(slot);
+                self.poison_causes
+                    .borrow_mut()
+                    .insert(slot.get(), (refused.to_string(), PoisonedBy::Word));
+                return Err(refused);
+            }
+            if completed == 0 {
+                return Err(refused);
+            }
+            // **a refusal counts fewer chunks than the run** (the transport holds it so; held here too): the run's last
+            // chunk, the only one that may decide, is committed only on `OK`
+            if completed >= chunks.len() {
+                self.poisoned.borrow_mut().push(slot);
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: SUBJECT,
+                    reason: "a refused run counted every chunk it was asked".to_owned(),
+                });
+            }
+            // the chunks written whole are held; none of them decides (only the run's last may, and it was not written)
+            for chunk in chunks.iter().take(completed) {
+                self.prepared_prefill.push((chunk.clone(), None));
+            }
+            self.last_occupancy = Some(started.elapsed());
+            self.last_slot = Some(slot);
+            return Ok(completed);
+        }
+        if completed != chunks.len() || buffers.iter_mut().any(|row| row_tail_unwritten(row)) {
+            for row in buffers {
+                self.prepared.give_back(row);
+            }
+            self.poisoned.borrow_mut().push(slot);
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: SUBJECT,
+                reason: "the backend answered another run than it was asked, or left a row it declared written"
+                    .to_owned(),
+            });
+        }
+        for row in &mut buffers {
+            words_from_le(row);
+        }
+        if let (Some(row), Some(last)) = (buffers.first(), chunks.last()) {
+            crate::no_number_rows::row(
+                "prefill_chunk_run",
+                0,
+                row,
+                |_| {
+                    (
+                        slot.get(),
+                        last.first_position + last.tokens.len() as u64 - 1,
+                    )
+                },
+                || {
+                    crate::no_number_rows::chunks(
+                        chunks
+                            .iter()
+                            .map(|chunk| (slot.get(), chunk.first_position, chunk.tokens.len())),
+                    )
+                },
+            );
+        }
+        let mut rows = buffers.into_iter();
+        for chunk in chunks {
+            let row = if chunk.decides { rows.next() } else { None };
+            self.prepared_prefill.push((chunk.clone(), row));
+        }
+        self.last_occupancy = Some(started.elapsed());
+        self.last_slot = Some(slot);
+        Ok(chunks.len())
     }
 
     /// **One `prefill_rows` call over `chunks`** (ABI 30 group 31), every deciding chunk's row into
@@ -16017,14 +16225,15 @@ impl FlowBackend for ExecutorBackend {
 
     /// **The chunk [`Self::prefill_chunk`] would run for prompt positions `from..to`** (ADR-0058):
     /// the prompt's own tokens there, at the device position `from`, deciding when `to` ends the
-    /// prompt — exactly what that step hands the executor. `None` for a range that does not
-    /// continue the prompt, which that step would refuse.
+    /// prompt — exactly what that step hands the executor. `None` for a range that does not lie
+    /// in the prompt's unwritten rest; a range past the next chunk names a later chunk of a prompt
+    /// chunk run (ABI 72), which its step takes once the chunks before it are written.
     fn pending_prefill(
         &self,
         from: u64,
         to: u64,
     ) -> Option<tenta_request_runtime::stub::PendingPrefill> {
-        if to <= from || from != self.prefilled_through || to > self.prompt_tokens {
+        if to <= from || from < self.prefilled_through || to > self.prompt_tokens {
             return None;
         }
         let tokens = self
@@ -27281,6 +27490,29 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 reason: "was running a step when a batched prefill was prepared".to_owned(),
             })?
             .prepare_prefill_batch(chunks)
+    }
+
+    /// Offers one seat's consecutive chunks to the executor (ABI 72), which runs them in one word and holds each
+    /// result for the seat's own prefill, in order.
+    fn prepare_chunk_run(&self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+        if chunks.len() < 2 {
+            return Ok(0);
+        }
+        self.executor
+            .try_borrow_mut()
+            .map_err(|_| ServingRefusal::ExecutorRefused {
+                subject: "the executor",
+                reason: "was running a step when a prompt chunk run was prepared".to_owned(),
+            })?
+            .prepare_chunk_run(chunks)
+    }
+
+    /// A run's end on the card (ABI 72): the card holds every position through it, so no block of the run is staged
+    /// or spilled inside the word.
+    fn chunk_run_room(&self, slot: RequestSlotId, through: usize) -> bool {
+        self.executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.card_gap(slot, through) == 0)
     }
 
     /// Offers the chunks and the riding steps to the executor in one call (TF-P02-128), which

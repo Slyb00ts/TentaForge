@@ -187,7 +187,9 @@ pub trait FlowBackend {
     /// device for**, so a driver can write the chunks of several requests in one call
     /// (TF-P02-100). As advisory as [`Self::pending_decode`]: the chunk that follows still calls
     /// [`Self::prefill_chunk`] in the ordinary way, and a backend holding a result prepared for
-    /// another chunk must not hand it out. `None` from any backend with no such notion.
+    /// another chunk must not hand it out. `None` from any backend with no such notion. A range
+    /// past the next chunk (`from` beyond what is written) names a later chunk of the same prompt,
+    /// as a prompt chunk run asks for it (ABI 72).
     fn pending_prefill(&self, _from: u64, _to: u64) -> Option<PendingPrefill> {
         None
     }

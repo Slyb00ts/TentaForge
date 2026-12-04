@@ -1614,6 +1614,24 @@ pub trait TrustedModelTransport {
         rows: &mut [&mut [f32]],
     ) -> PluginResult<u64>;
 
+    // ---- one seat's consecutive prompt chunks in one word (ABI 72 group 48) ---------------------
+
+    /// **Runs one seat's consecutive prompt chunks in one word**, each bit for bit the `prefill_rows` call of that one
+    /// chunk after the ones before it, and answers the chunks written whole: every one on `Ok`.
+    ///
+    /// `completed` is the word's out parameter, written on every answer past admission: on a refusal it says how many
+    /// chunks were written whole before the one that failed (an ordinary code leaves the seat exactly at their end,
+    /// `PARTIAL` where nothing can say). Everything [`admit_prefill_chunk_run_request`] refuses is `MalformedBuffer`
+    /// before the plugin is reached, with `completed` left at zero; a count past the run fences.
+    fn prefill_chunk_run(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        completed: &mut u64,
+    ) -> PluginResult<u64>;
+
     // ---- a speech encoder window and its cross region (ADR-0060, ABI 31 group 32) --------------
 
     /// **Runs the model's speech encoder on one feature window and keeps its product in the seat**,
@@ -2531,6 +2549,53 @@ impl InProcessAdapter {
                 group: crate::plugin::groups::FunctionGroup::BatchedPrefill,
                 capability: "model-artifact-load and model-execution-state and batched-prefill",
             })
+    }
+
+    fn prompt_chunk_run_table(&self) -> PluginResult<&crate::plugin::api::PromptChunkRunApi> {
+        self.tables
+            .prompt_chunk_run
+            .as_ref()?
+            .ok_or(PluginRefusal::CapabilityWithoutGroup {
+                group: crate::plugin::groups::FunctionGroup::PromptChunkRun,
+                capability: "model-artifact-load and model-execution-state and batched-prefill and prompt-chunk-run",
+            })
+    }
+
+    /// **A chunk run's count against its answer** (ABI 72): on `OK` the crossing's check already held it to the run; on a
+    /// refusal the count the backend wrote is at most the run's, and a count past it is a backend that broke the word's
+    /// bound, which fences. The answer itself is returned as it came.
+    /// **A run's count after its answer** (ABI 72): a refusal's count must be short of the run (an `OK` answer's was held to
+    /// the run by the answer check). A count that breaks that fences, and on every fenced or malformed answer the count is
+    /// zero: nothing of the run is the host's to commit. Only a plugin's own refusal (its status, `PARTIAL` included)
+    /// carries a count past it.
+    fn settle_chunk_run_count(
+        &mut self,
+        chunks: usize,
+        completed: &mut u64,
+        answer: PluginResult<u64>,
+    ) -> PluginResult<u64> {
+        let Err(refusal) = answer else {
+            return answer;
+        };
+        if crate::plugin::repr::admit_chunk_run_answer(chunks as u64, *completed, false).is_none() {
+            *completed = 0;
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer {
+                function: GroupFunction::PrefillChunkRun,
+            });
+        }
+        if self.terminally_fenced()
+            || !matches!(
+                refusal,
+                PluginRefusal::PluginRefused {
+                    function: GroupFunction::PrefillChunkRun,
+                    ..
+                }
+            )
+        {
+            *completed = 0;
+        }
+        Err(refusal)
     }
 
     fn speech_window_table(&self) -> PluginResult<&crate::plugin::api::SpeechWindowApi> {
@@ -10020,6 +10085,26 @@ impl TrustedModelTransport for InProcessAdapter {
         self.settle_crossed(crossing.cross())
     }
 
+    fn prefill_chunk_run(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        completed: &mut u64,
+    ) -> PluginResult<u64> {
+        *completed = 0;
+        let crossing = self.prepare_step(crate::plugin::overlap::StepWord::PrefillChunkRun {
+            executable,
+            seat,
+            chunks,
+            rows,
+            completed: &mut *completed,
+        })?;
+        let answer = self.settle_crossed(crossing.cross());
+        self.settle_chunk_run_count(chunks.len(), completed, answer)
+    }
+
     fn encode_features(
         &mut self,
         executable: ExecutableHandle,
@@ -11246,6 +11331,51 @@ impl InProcessAdapter {
                     lost,
                 ))
             }
+            StepWord::PrefillChunkRun {
+                executable,
+                seat,
+                chunks,
+                rows,
+                completed,
+            } => {
+                self.admit_seat_call(seat, function, false)?;
+                self.refuse_live_slots(
+                    seat.workspace,
+                    chunks.iter().map(|chunk| chunk.slot),
+                    function,
+                )?;
+                let lost = self.loss_scope(seat);
+                admit_prefill_chunk_run_request(chunks, rows)?;
+                let call = self
+                    .prompt_chunk_run_table()?
+                    .prefill_chunk_run
+                    .ok_or(PluginRefusal::MissingOutput { function })?;
+                let mut representations: Vec<crate::plugin::repr::PrefillChunkRepr> = Vec::new();
+                representations
+                    .try_reserve_exact(chunks.len())
+                    .map_err(|_| PluginRefusal::MalformedBuffer { function })?;
+                // Every pointer below borrows `chunks`, which outlives the call.
+                representations.extend(
+                    chunks
+                        .iter()
+                        .map(crate::plugin::repr::PrefillChunkInput::repr),
+                );
+                let destinations = destinations_of(rows, function)?;
+                Ok(StepCrossing::prepared(
+                    PreparedCall::PrefillChunkRun {
+                        call,
+                        executable,
+                        seat,
+                        chunks: representations,
+                        destinations,
+                    },
+                    AnswerCheck::ChunkRun {
+                        chunks: chunks.len() as u64,
+                        completed,
+                    },
+                    lost,
+                ))
+            }
             StepWord::StepGreedy {
                 executable,
                 seat,
@@ -11850,6 +11980,26 @@ pub fn admit_verify_rows_request(
 /// [`admit_row_destinations`] holds a step word's rows to. A call none of whose chunks decides
 /// carries no destination. The width against the vocabulary, the seats' positions, a pending
 /// verify and the reservations are the backend's to check.
+/// **What both hosting modes hold a `prefill_chunk_run` call to before it crosses** (ABI 72, group 48):
+/// [`crate::plugin::repr::admit_prefill_chunk_run`]'s rules over the borrowed chunks and the destinations' widths (all
+/// of one non-zero width, the plugin knowing the vocabulary). Answers the rows the run owes, zero or one.
+///
+/// # Errors
+///
+/// `MalformedBuffer` naming the word, before any work.
+pub fn admit_prefill_chunk_run_request(
+    chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+    rows: &[&mut [f32]],
+) -> PluginResult<usize> {
+    let representations: Vec<crate::plugin::repr::PrefillChunkRepr> = chunks
+        .iter()
+        .map(crate::plugin::repr::PrefillChunkInput::repr)
+        .collect();
+    let widths: Vec<usize> = rows.iter().map(|row| row.len()).collect();
+    let owed = crate::plugin::repr::admit_prefill_chunk_run(&representations, &widths, None)?;
+    Ok(usize::from(owed == 1))
+}
+
 pub fn admit_prefill_rows_request(
     chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
     rows: &[&mut [f32]],

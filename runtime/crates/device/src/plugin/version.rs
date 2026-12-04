@@ -603,7 +603,15 @@ use std::fmt;
 /// gating no group) says the device's picks apply it; a plugin that declares it absent refuses a capped record and the
 /// host hands it none. No table size, group, opcode or check changes (`PluginTables` 2368 bytes, 59 checks, 136
 /// opcodes); the worker bridge carries the field as it carried the word; ABI 70 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 71;
+///
+/// Version 72 (ADR-0013 amendment of 2026-12-04 on the prompt chunk run) appends the optional group 48 `PromptChunkRun`
+/// (predicate `prompt-chunk-run`, bit 59, declared only beside `batched-prefill`) with one word, `prefill_chunk_run`
+/// (id 640): one seat's consecutive prompt chunks in group 31's representation, each bit for bit the `prefill_rows` call
+/// of that one chunk after the ones before it; its out parameter is the chunks written whole, on every answer past
+/// admission. Group 45 stays reserved for the layer-cut prompt pass. No bridge opcode: a worker-hosted plugin declares
+/// the group absent. `PluginTables` grows 2368 -> 2392; conformance checks 60 `prompt-chunk-run-follows-declaration`
+/// and 61 `prompt-chunk-run-answers-the-chunks` (61 checks), 136 opcodes; ABI 71 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 72;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

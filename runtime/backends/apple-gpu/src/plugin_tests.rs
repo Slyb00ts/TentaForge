@@ -36,7 +36,7 @@ const M4: DeviceFacts = DeviceFacts {
 /// table and with the ABI's own evaluator: for a unified-memory device exactly core, telemetry,
 /// memory, queues/events, the executable group (PM answer Q4: `CoreInference` confirmed), the model
 /// artifact load group, placement capabilities, weight streaming, the seat group (15) and serving
-/// support (16, both TF-P02-077 slice S2) and speculative verification (22, TF-P02-096), cache sharing (28, ADR-0052) the speech window (32, ADR-0060), greedy rows (33, ADR-0063) and speech synthesis (34, ADR-0013 amendment of 2026-11-01) and tower attachment (36, ADR-0065) and the refusal reason (39, ABI 42) and the chained greedy rounds (41, ABI 44) and the sampled rows (42, ABI 45) and the seat images (43, ABI 49) and the asynchronous transfers (44, ABI 54) and the disk directory (46, ABI 66) and the graph calls in flight (47, ABI 67) are all
+/// support (16, both TF-P02-077 slice S2) and speculative verification (22, TF-P02-096), cache sharing (28, ADR-0052) the speech window (32, ADR-0060), greedy rows (33, ADR-0063) and speech synthesis (34, ADR-0013 amendment of 2026-11-01) and tower attachment (36, ADR-0065) and the refusal reason (39, ABI 42) and the chained greedy rounds (41, ABI 44) and the sampled rows (42, ABI 45) and the seat images (43, ABI 49) and the asynchronous transfers (44, ABI 54) and the disk directory (46, ABI 66) and the graph calls in flight (47, ABI 67) and the prompt chunk run (48, ABI 72) are all
 /// admitted and offered.
 ///
 /// **Mutation.** Offer the shared-graph-weights group, withdraw the seat group, or stop confirming
@@ -98,6 +98,7 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
             FunctionGroup::PrefixTransferAsync,
             FunctionGroup::DiskDirectory,
             FunctionGroup::TensorGraphAsync,
+            FunctionGroup::PromptChunkRun,
         ]
     );
 }

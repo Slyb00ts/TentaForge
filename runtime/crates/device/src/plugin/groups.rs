@@ -199,6 +199,11 @@ pub enum FunctionGroup {
     /// enqueued on its own set of seats under a ticket, polled, and collected after the next call was committed, so the
     /// device does not wait on the host between two calls.
     TensorGraphAsync = 47,
+    /// **One seat's consecutive prompt chunks in one word (ABI 72, ADR-0013 amendment of 2026-12-04 on the prompt chunk
+    /// run).** `prefill_chunk_run` carries a run of a seat's next pinned chunks, each bit for bit the `prefill_rows` call of
+    /// that one chunk after the ones before it, so a backend may keep its prompt passes on the device behind one another.
+    /// Group 45 stays reserved for the layer-cut prompt pass the owner approved on 2026-11-21.
+    PromptChunkRun = 48,
 }
 
 /// What makes a group present.
@@ -515,6 +520,10 @@ capability_predicates! {
     /// it gates no group. A plugin that declares it absent refuses a capped record, and the host hands it no such record:
     /// it takes the row and draws on the host.
     SampledSoftCap = 58 => "sampled-soft-cap",
+    /// One seat's consecutive prompt chunks in one word (ABI 72, ADR-0013 amendment of 2026-12-04 on the prompt chunk
+    /// run): `prefill_chunk_run` in group 48, mandatory under it and declared only beside `batched-prefill`. A plugin
+    /// that declares it absent is handed one chunk a `prefill_rows` word; a worker-hosted plugin declares it absent.
+    PromptChunkRun = 59 => "prompt-chunk-run",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -874,6 +883,8 @@ pub enum GroupFunction {
     EnqueueGraph = 630,
     PollGraph = 631,
     CollectGraph = 632,
+    // The prompt chunk run's decade (ABI 72; the 610s stay group 45's).
+    PrefillChunkRun = 640,
 }
 
 impl GroupFunction {
@@ -1099,6 +1110,7 @@ impl GroupFunction {
             Self::EnqueueGraph => "enqueue_graph",
             Self::PollGraph => "poll_graph",
             Self::CollectGraph => "collect_graph",
+            Self::PrefillChunkRun => "prefill_chunk_run",
         }
     }
 
@@ -1450,6 +1462,8 @@ impl GroupFunction {
             Self::EnqueueGraph => DrainingAdmission::NewWork,
             Self::PollGraph => DrainingAdmission::Observation,
             Self::CollectGraph => DrainingAdmission::Drain,
+            // A run of prompt chunks is new work, as `prefill_rows` is.
+            Self::PrefillChunkRun => DrainingAdmission::NewWork,
         }
     }
 
@@ -1579,7 +1593,7 @@ const CORE_ENTRY: GroupEntry = PLUGIN_FUNCTION_GROUPS[0];
 /// this to decide what a declaration must contain, the bridge reads it to decide what may be
 /// called, the conformance suite reads it to decide what to exercise, and the ABI contract artifact
 /// is printed from it. There is no second copy to drift.
-pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
+pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 48] = [
     GroupEntry {
         group: FunctionGroup::Core,
         name: "core",
@@ -2430,5 +2444,21 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
             GroupFunction::PollGraph,
             GroupFunction::CollectGraph,
         ],
+    },
+    GroupEntry {
+        group: FunctionGroup::PromptChunkRun,
+        name: "prompt-chunk-run",
+        scope: "prefill_chunk_run: one seat's consecutive prompt chunks in one word, each bit for bit the prefill_rows call of that one chunk after the ones before it; a failure answers the chunks written whole before it (ADR-0013 amendment of 2026-12-04 on the prompt chunk run)",
+        // **Group 31's three predicates and its own**: every chunk of a run is a group 31 chunk.
+        presence: GroupPresence::WhenAllDeclared {
+            predicates: &[
+                CapabilityPredicate::ModelArtifactLoad,
+                CapabilityPredicate::ModelExecutionState,
+                CapabilityPredicate::BatchedPrefill,
+                CapabilityPredicate::PromptChunkRun,
+            ],
+            label: "model-artifact-load and model-execution-state and batched-prefill and prompt-chunk-run",
+        },
+        functions: &[GroupFunction::PrefillChunkRun],
     },
 ];

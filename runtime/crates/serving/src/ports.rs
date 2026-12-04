@@ -745,6 +745,20 @@ pub trait FlowRuntime {
         Ok(0)
     }
 
+    /// **Runs one seat's next prompt chunks in one word** (ABI 72, group 48 `PromptChunkRun`): `chunks` are one seat's
+    /// consecutive pinned chunks in order ([`crate::entry::InFlightGeneration::pending_prefill_run`]); what comes back is
+    /// how many were run and held, each then taken by the seat's own prefill in order. As advisory as
+    /// [`Self::prepare_batched_prefill`]: zero, or a refusal, holds nothing. The default runs nothing.
+    fn prepare_chunk_run(&self, _chunks: &[crate::execute::PrefillChunk]) -> ServingResult<usize> {
+        Ok(0)
+    }
+
+    /// **Whether the card holds `slot`'s positions through `through`** (ABI 72): a prompt chunk run is offered only
+    /// where it does, so no block of the run is staged or spilled inside the word. The default holds.
+    fn chunk_run_room(&self, _slot: RequestSlotId, _through: usize) -> bool {
+        true
+    }
+
     /// **[`Self::prepare_batched_prefill`] with every ready seat's next decode step riding the same
     /// call** (TF-P02-128, ADR-0062 slice S2, option C1): each step crosses as a one-token deciding
     /// chunk after `chunks`, and its row is held for that seat's own decode step, exactly as

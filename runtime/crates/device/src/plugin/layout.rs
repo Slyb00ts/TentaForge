@@ -26,8 +26,8 @@ use crate::plugin::api::{
     MemoryApi, ModelArtifactLoadApi, ModelEncodeApi, ModelExecutionStateApi, ModelStepRowsApi,
     OpenedDeviceIdentityApi, OpenedDeviceIdentityReport, OptionalApiTable, PersistentStateApi,
     PlacementCapabilitiesApi, PluginTables, PrefixTransferApi, PrefixTransferAsyncApi,
-    QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, SampledRowsApi, SeatImageApi,
-    SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi, SpeculativeVerifyApi,
+    PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, SampledRowsApi,
+    SeatImageApi, SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi, SpeculativeVerifyApi,
     SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi, StateEncodingApi,
     StateTieringApi, StateTransitionRepr, TelemetryHealthApi, TensorCompositionApi,
     TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi, TowerAttachmentApi,
@@ -307,6 +307,8 @@ abi_types!(
     DiskDirectoryApi,
     OptionalApiTable<TensorGraphAsyncApi>,
     TensorGraphAsyncApi,
+    OptionalApiTable<PromptChunkRunApi>,
+    PromptChunkRunApi,
 );
 
 const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout {
@@ -318,7 +320,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -377,7 +379,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2368, 8),
+    pinned("PluginTables", 2392, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -523,6 +525,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
     pinned("DiskDirectoryApi", 16, 8),
     pinned("OptionalApiTable<TensorGraphAsyncApi>", 40, 8),
     pinned("TensorGraphAsyncApi", 32, 8),
+    pinned("OptionalApiTable<PromptChunkRunApi>", 24, 8),
+    pinned("PromptChunkRunApi", 16, 8),
 ];
 
 #[cfg(test)]
@@ -832,7 +836,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -963,6 +967,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2304);
         // ABI 67 appends group 47's wrapper at the old end, 2312; the structure grows by its 40 bytes to 2352.
         assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2328);
+        // ABI 72 appends group 48's wrapper at the old end, 2368; the structure grows by its 24 bytes to 2392.
+        assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2368);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1303,6 +1309,17 @@ mod tests {
         assert_eq!(offset_of!(DiskDirectoryApi, set_disk_directory), 8);
         assert_eq!(size_of::<OptionalApiTable<DiskDirectoryApi>>(), 24);
         assert_eq!(offset_of!(OptionalApiTable<DiskDirectoryApi>, table), 8);
+    }
+
+    /// Group 48's table, by size, alignment and every field offset (ABI 72).
+    #[test]
+    fn prompt_chunk_run_table_is_laid_out_as_the_contract_states() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<PromptChunkRunApi>(), 16);
+        assert_eq!(align_of::<PromptChunkRunApi>(), 8);
+        assert_eq!(offset_of!(PromptChunkRunApi, prefill_chunk_run), 8);
+        assert_eq!(size_of::<OptionalApiTable<PromptChunkRunApi>>(), 24);
+        assert_eq!(offset_of!(OptionalApiTable<PromptChunkRunApi>, table), 8);
     }
 
     /// Group 47's table, by size, alignment and every field offset (ABI 67).

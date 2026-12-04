@@ -39,8 +39,8 @@ fn declared() -> PredicateSet {
         ComputePrecision, DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery,
         GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
         ModelEncode, ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities,
-        PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows,
-        SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
+        PrefixTransfer, PrefixTransferAsync, PromptChunkRun, RecurrentSnapshots, RefusalReason,
+        SampledRows, SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
         SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis,
         SpeechWindow, StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
         TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
@@ -93,6 +93,7 @@ fn declared() -> PredicateSet {
         .with(PrefixTransferAsync)
         .with(DiskDirectory)
         .with(TensorGraphAsync)
+        .with(PromptChunkRun)
 }
 
 fn generation() -> u64 {

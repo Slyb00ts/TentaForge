@@ -1852,6 +1852,37 @@ api_table! {
 }
 
 api_table! {
+    /// **One seat's consecutive prompt chunks in one word (ABI 72, ADR-0013 amendment of 2026-12-04 on the prompt chunk
+    /// run).**
+    ///
+    /// Present with `model-artifact-load and model-execution-state and batched-prefill and prompt-chunk-run`; the word is
+    /// mandatory under it.
+    ///
+    /// `prefill_chunk_run` takes group 31's representation: one to
+    /// [`crate::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS`] [`PrefillChunkRepr`]s of **one seat**, each beginning where the
+    /// one before it ends, all of one `prompt_end`, none but the last deciding and none marked a decode row, at most
+    /// [`crate::plugin::repr::BATCHED_PREFILL_MAX_TOKENS`] tokens in all; `rows` holds one destination, one vocabulary
+    /// wide, exactly when the last chunk decides. Both sides admit the run with
+    /// [`crate::plugin::repr::admit_prefill_chunk_run`] before it crosses, and a refusal there has no effect.
+    ///
+    /// **Chunk `i` is, bit for bit, the `prefill_rows` call of that one chunk issued after chunks `0..i`**: a backend that
+    /// cuts a prompt on its own pass grid cuts each chunk from its own first position, and joins chunks into one run of
+    /// passes only where the cut is the same.
+    ///
+    /// **The out parameter is the number of chunks written whole**, written on every answer past admission. The run is
+    /// the sequence of one-chunk calls stopped at the first one that does not answer `OK`:
+    /// * `OK`: every chunk, and the deciding row;
+    /// * an ordinary refusal code: chunks `0..completed` written whole and the seat standing exactly at their end; the
+    ///   failing chunk and every one after it had no effect, and no row is written;
+    /// * [`Status::PARTIAL`]: chunks `0..completed` written whole, the seat where nothing can say; the host abandons it.
+    ///
+    /// **Complete on return**, as groups 17 and 31 are: no event is minted and no ticket is taken.
+    PromptChunkRunApi, "PromptChunkRunApi", FunctionGroup::PromptChunkRun, {
+        prefill_chunk_run: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<PrefillChunkRepr>, SliceRepr<MutSliceRepr<f32>>, *mut u64) -> Status => GroupFunction::PrefillChunkRun,
+    }
+}
+
+api_table! {
     /// **The load's own disk directory (ABI 66, ADR-0013 amendment of 2026-11-22 on the disk directory).**
     ///
     /// Present with `model-artifact-load` and `disk-directory` together: the word names a loading handle, which group 13
@@ -1929,6 +1960,8 @@ pub struct PluginTables {
     pub disk_directory: OptionalApiTable<DiskDirectoryApi>,
     /// ABI 67 group 47: two graph calls in flight.
     pub tensor_graph_async: OptionalApiTable<TensorGraphAsyncApi>,
+    /// ABI 72 group 48: one seat's consecutive prompt chunks in one word.
+    pub prompt_chunk_run: OptionalApiTable<PromptChunkRunApi>,
 }
 
 impl PluginTables {
@@ -1987,6 +2020,7 @@ impl PluginTables {
             prefix_transfer_async: OptionalApiTable::absent(PrefixTransferAsyncApi::empty()),
             disk_directory: OptionalApiTable::absent(DiskDirectoryApi::empty()),
             tensor_graph_async: OptionalApiTable::absent(TensorGraphAsyncApi::empty()),
+            prompt_chunk_run: OptionalApiTable::absent(PromptChunkRunApi::empty()),
         }
     }
 
@@ -2040,6 +2074,7 @@ impl PluginTables {
             FunctionGroup::PrefixTransferAsync => self.prefix_transfer_async.is_some()?,
             FunctionGroup::DiskDirectory => self.disk_directory.is_some()?,
             FunctionGroup::TensorGraphAsync => self.tensor_graph_async.is_some()?,
+            FunctionGroup::PromptChunkRun => self.prompt_chunk_run.is_some()?,
         })
     }
 
@@ -2378,6 +2413,13 @@ impl PluginTables {
                     None
                 }
             }
+            FunctionGroup::PromptChunkRun => {
+                if self.prompt_chunk_run.present != 0 {
+                    self.prompt_chunk_run.table.present(function)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2436,6 +2478,7 @@ impl PluginTables {
         self.prefix_transfer_async.admit()?;
         self.disk_directory.admit()?;
         self.tensor_graph_async.admit()?;
+        self.prompt_chunk_run.admit()?;
         Ok(())
     }
 

@@ -7318,6 +7318,9 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // and chained sampled picks: the bridge carries the chained greedy words only (ABI 70)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::ChainedSampled.bit());
+        // and prompt chunk runs: a run's count crosses on a refusal, which a reply frame does not carry (ABI 72)
+        blob.predicates &=
+            !(1_u64 << crate::plugin::groups::CapabilityPredicate::PromptChunkRun.bit());
         if let Some(context) = self
             .device_contexts
             .get_mut(&(device.0.raw, device.0.generation))
@@ -9945,6 +9948,20 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             destination.copy_from_slice(row);
         }
         Ok(answer.written)
+    }
+
+    fn prefill_chunk_run(
+        &mut self,
+        _executable: ExecutableHandle,
+        _seat: &SeatContextRepr,
+        _chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        _rows: &mut [&mut [f32]],
+        completed: &mut u64,
+    ) -> PluginResult<u64> {
+        *completed = 0;
+        // a lost worker answers as itself, an alive one that the group is absent
+        self.admit_local(GroupFunction::PrefillChunkRun)?;
+        Err(prompt_chunk_run_absent())
     }
 
     fn prefill_rows(
@@ -16944,6 +16961,16 @@ fn graph_async_absent(function: GroupFunction) -> PluginRefusal {
         group: crate::plugin::groups::FunctionGroup::TensorGraphAsync,
         function,
         capability: "tensor-graph-async (never over the worker bridge)",
+    }
+}
+
+/// **Group 48's chunk run over the bridge** (ABI 72): absent by name, as groups 44 and 47; the refusal an undeclared word
+/// gets.
+fn prompt_chunk_run_absent() -> PluginRefusal {
+    PluginRefusal::CapabilityWithoutFunction {
+        group: crate::plugin::groups::FunctionGroup::PromptChunkRun,
+        function: GroupFunction::PrefillChunkRun,
+        capability: "prompt-chunk-run (never over the worker bridge)",
     }
 }
 

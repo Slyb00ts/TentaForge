@@ -83,6 +83,12 @@ pub enum GraphMisanswer {
 /// One rule, broken on purpose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Behaviour {
+    /// **A prompt chunk run stops at this chunk with this status** (ABI 72, group 48), the chunks before it written whole
+    /// and their seat standing at their end: the host's partial-failure tests read it.
+    pub chunk_run_fault: Option<(u64, Status)>,
+    /// **A hostile run's answer** (ABI 72): the run is written as asked, then this count is written out and this status
+    /// answered, whatever was written; what the host's count bounds are held against.
+    pub chunk_run_lie: Option<(u64, Status)>,
     /// `create` unwinds.
     pub panic_on_create: bool,
     /// `submit` unwinds.
@@ -397,6 +403,8 @@ impl Behaviour {
     #[must_use]
     pub const fn conforming() -> Self {
         Self {
+            chunk_run_fault: None,
+            chunk_run_lie: None,
             panic_on_create: false,
             panic_on_submit: false,
             panic_in_callback: false,
@@ -802,6 +810,9 @@ struct FixtureState {
     commit_log: Vec<Vec<(u32, u64)>>,
     /// Every `prefill_rows` call accepted, as `(slot, first_position, tokens, decides)` a chunk.
     prefill_log: Vec<Vec<(u32, u64, usize, bool)>>,
+    /// Every `prefill_chunk_run` call that wrote a chunk (ABI 72), as `(slot, first_position, tokens, decides)` a chunk
+    /// it wrote whole.
+    chunk_run_log: Vec<Vec<(u32, u64, usize, bool)>>,
     /// Every `step_greedy` and `prefill_greedy` call accepted (ABI 32), as its word and its flags.
     greedy_log: Vec<(GroupFunction, Vec<u8>)>,
     /// The cross region each seat holds (ABI 31): the digest of the window `encode_features` read.
@@ -1296,6 +1307,7 @@ impl FixtureState {
             batched_log: Vec::new(),
             commit_log: Vec::new(),
             prefill_log: Vec::new(),
+            chunk_run_log: Vec::new(),
             greedy_log: Vec::new(),
             cross: BTreeMap::new(),
             encode_log: Vec::new(),
@@ -9590,6 +9602,16 @@ fn fixture_prefill_commit(
     chunks: &[crate::plugin::repr::PrefillChunkRepr],
     tokens_of: &[Vec<u32>],
 ) {
+    let logged = fixture_prefill_moves(seat, chunks, tokens_of);
+    state().prefill_log.push(logged);
+}
+
+/// Moves every chunk's seat to `first_position + len`, answering the log entry of the chunks moved.
+fn fixture_prefill_moves(
+    seat: &SeatContextRepr,
+    chunks: &[crate::plugin::repr::PrefillChunkRepr],
+    tokens_of: &[Vec<u32>],
+) -> Vec<(u32, u64, usize, bool)> {
     let mut state = self::state();
     let mut logged = Vec::with_capacity(chunks.len());
     for (chunk, tokens) in chunks.iter().zip(tokens_of) {
@@ -9610,7 +9632,105 @@ fn fixture_prefill_commit(
             chunk.deciding(),
         ));
     }
-    state.prefill_log.push(logged);
+    logged
+}
+
+/// Every `prefill_chunk_run` call that wrote a chunk since the fixture was last configured (ABI 72), as the chunks it
+/// wrote whole: what a test reads to prove a run reached the backend as one word.
+#[must_use]
+pub fn chunk_runs() -> Vec<Vec<(u32, u64, usize, bool)>> {
+    state().chunk_run_log.clone()
+}
+
+/// **ABI 72 `prefill_chunk_run`** (group 48): the run admitted whole ([`crate::plugin::repr::admit_prefill_chunk_run`]),
+/// then each chunk written exactly as a `prefill_rows` call of that one chunk writes it ([`fixture_prefill_rows`], the
+/// same row and the same seat), one after another; the first chunk that fails stops the run with its own status, the
+/// chunks before it written whole and the seat at their end. The count of chunks written is the out parameter on every
+/// answer past admission. [`Behaviour::chunk_run_fault`] stops it on purpose.
+extern "C" fn prefill_chunk_run(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    chunks: SliceRepr<crate::plugin::repr::PrefillChunkRepr>,
+    rows: SliceRepr<MutSliceRepr<f32>>,
+    out: *mut u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::PrefillChunkRun;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if !can_write(out) || chunks.ptr.is_null() {
+            return Status::INVALID;
+        }
+        let seat = match seat_context(seat, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Ok(chunks) = ffi::with_slice_bounded(
+            function,
+            chunks,
+            crate::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS as usize,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        let destinations = if rows.len == 0 {
+            Vec::new()
+        } else {
+            let Ok(destinations) = ffi::read_slice(function, rows) else {
+                return Status::INVALID;
+            };
+            destinations
+        };
+        let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
+        if crate::plugin::repr::admit_prefill_chunk_run(&chunks, &widths, None).is_err() {
+            return Status::INVALID;
+        }
+        let fault = state().behaviour.chunk_run_fault;
+        let mut written: Vec<(u32, u64, usize, bool)> = Vec::new();
+        let mut stopped = Status::OK;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if let Some((at, status)) = fault
+                && at == index as u64
+            {
+                stopped = status;
+                break;
+            }
+            let one = std::slice::from_ref(chunk);
+            let (answers, tokens_of) =
+                match fixture_prefill_rows(&seat, executable, one, |row_words| {
+                    destinations.iter().all(|row| row.len == row_words)
+                }) {
+                    Ok(value) => value,
+                    Err(status) => {
+                        stopped = status;
+                        break;
+                    }
+                };
+            for (destination, words) in destinations.iter().zip(&answers) {
+                if ffi::write_slice_within_call(function, *destination, words).is_err() {
+                    stopped = Status::INVALID;
+                    break;
+                }
+            }
+            if stopped != Status::OK {
+                break;
+            }
+            written.extend(fixture_prefill_moves(&seat, one, &tokens_of));
+        }
+        let mut completed = written.len() as u64;
+        if !written.is_empty() {
+            state().chunk_run_log.push(written);
+        }
+        if let Some((count, status)) = state().behaviour.chunk_run_lie {
+            completed = count;
+            stopped = status;
+        }
+        match ffi::write_out_within_call(function, out, completed) {
+            Ok(()) => stopped,
+            Err(_) => Status::INVALID,
+        }
+    })
 }
 
 // ---- greedy picks in place of logits rows (ABI 32 group 33, ADR-0063) --------------------------
@@ -10462,6 +10582,13 @@ pub fn greedy_rows_table() -> crate::plugin::api::GreedyRowsApi {
 
 /// The ABI 30 batched-prefill word (group 31).
 #[must_use]
+pub fn prompt_chunk_run_table() -> crate::plugin::api::PromptChunkRunApi {
+    crate::plugin::api::PromptChunkRunApi {
+        struct_size: std::mem::size_of::<crate::plugin::api::PromptChunkRunApi>(),
+        prefill_chunk_run: Some(prefill_chunk_run),
+    }
+}
+
 pub fn batched_prefill_table() -> crate::plugin::api::BatchedPrefillApi {
     crate::plugin::api::BatchedPrefillApi {
         struct_size: std::mem::size_of::<crate::plugin::api::BatchedPrefillApi>(),
@@ -13719,6 +13846,7 @@ pub fn conforming_tables() -> PluginTables {
         recurrent_snapshots: OptionalApiTable::present(recurrent_snapshots_table()),
         prefix_transfer: OptionalApiTable::present(prefix_transfer_table()),
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
+        prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
         speech_window: OptionalApiTable::present(speech_window_table()),
         greedy_rows: OptionalApiTable::present(greedy_rows_table()),
         speech_synthesis: OptionalApiTable::present(speech_synthesis_table()),

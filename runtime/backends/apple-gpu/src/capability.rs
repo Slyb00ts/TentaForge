@@ -384,6 +384,10 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // ABI 30 group 31 (ADR-0058 section 7): `prefill_rows` runs the chunks one after another through
     // the engine's own prompt passes; no pass packs several chunks.
     capabilities.batched_prefill = facts.unified_memory;
+    // ABI 72 group 48 (ADR-0013 amendment of 2026-12-04): one seat's consecutive prompt chunks in one word, joined into
+    // one call of the engine's prompt passes where the chunks are whole passes (Gemma 4's passes then run behind one
+    // another on the device), else one chunk after another; bit for bit the chunks one a word either way.
+    capabilities.prompt_chunk_run = capabilities.batched_prefill;
     // ABI 32/33 group 33 (ADR-0063): a flagged step, chunk or verify run answers the pick of its row
     // (`GreedyPickRepr::of_row`), computed on the device by `pick_rows_f32` in the pass's command
     // buffer on the dense and the hybrid engine, so the row never reaches the host (the Whisper

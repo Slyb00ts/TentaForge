@@ -116,6 +116,12 @@ pub struct ObservedCost {
 }
 
 impl ObservedCost {
+    /// **Whether a chunk has been observed** (a slice's first call has none).
+    #[must_use]
+    pub const fn observed_any(&self) -> bool {
+        self.fastest.is_some()
+    }
+
     /// One chunk of `tokens` prompt tokens took `took`.
     pub fn observe(&mut self, tokens: usize, took: Duration) {
         self.longest = self.longest.max(took);
@@ -796,6 +802,75 @@ pub struct BackendRules {
     /// beside a DSpine drafter), the one figure (its twin, a `drafter_verify_cost` field
     /// of this row, is deleted).
     pub pass_cost: Option<PassCostRow>,
+    /// **Whether one seat's consecutive prompt chunks may cross as one word** (ABI 72, group 48 `PromptChunkRun`):
+    /// set by the composition root only where the plugin declares `prompt-chunk-run` and the model's seats rewind
+    /// ([`plan_chunk_run`]).
+    pub chunk_run: bool,
+}
+
+/// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
+pub const CHUNK_RUN_MOST_CHUNKS: usize = 64;
+
+/// **The most tokens one prompt chunk run carries** (ABI 72; group 31's token bound).
+pub const CHUNK_RUN_MOST_TOKENS: usize = 1 << 17;
+
+/// **The most tokens a run carries before anything prices it** (ABI 72, the review of eda176125): no stated cost row
+/// and no chunk observed yet. The measured case, a 2K prompt (four Gemma 4 chunks of 512 on the Apple GPU); past it the
+/// slice's observed cost against its hold sets the run, so a request that arrives during a run waits about one hold.
+pub const CHUNK_RUN_UNPRICED_TOKENS: usize = 2_048;
+
+/// **How many of a seat's next prompt chunks one word carries** (ABI 72, group 48; the ADR-0013 amendment of 2026-12-04
+/// on the prompt chunk run, its section 4). One, the ordinary word, unless every one of these holds:
+/// - the backend's rules allow a run ([`BackendRules::chunk_run`]);
+/// - the packed call carries the head's chunk alone (`alone`: no other prompt's chunk rides it, and the round does not
+///   mix);
+/// - nothing else is live beside the prompt (`beside` false: no other seat is seated and no request is queued), so no
+///   decode step waits behind the run and the decode gap never grows;
+/// - the prompt has two chunks or more left.
+///
+/// Then the run is the longest prefix of the chunks left, at most [`CHUNK_RUN_MOST_CHUNKS`] and
+/// [`CHUNK_RUN_MOST_TOKENS`], whose cost [`prompt_fits`] admits in `hold_left`. Where nothing prices it (no stated row
+/// that prices prompts, no chunk observed), it is at most [`CHUNK_RUN_UNPRICED_TOKENS`]. What a chunk computes never
+/// changes: each is its prompt's own pinned chunk.
+#[must_use]
+pub fn plan_chunk_run(
+    rules: &BackendRules,
+    left: PromptLeft,
+    (alone, beside): (bool, bool),
+    stated: Option<&PassCostRow>,
+    observed: &ObservedCost,
+    hold_left: Duration,
+) -> usize {
+    if !rules.chunk_run || !alone || beside || left.chunks < 2 {
+        return 1;
+    }
+    let start = left.end.saturating_sub(left.tokens as u64);
+    let priced = observed.observed_any() || stated.is_some_and(|row| row.prices_prompts());
+    let most_tokens = if priced {
+        CHUNK_RUN_MOST_TOKENS
+    } else {
+        CHUNK_RUN_UNPRICED_TOKENS
+    };
+    let mut taken = 1_usize;
+    let mut tokens = 0_usize;
+    for (index, (width, end)) in left.chunks().enumerate().take(CHUNK_RUN_MOST_CHUNKS) {
+        tokens = tokens.saturating_add(width);
+        if tokens > most_tokens {
+            break;
+        }
+        debug_assert_eq!(end, start.saturating_add(tokens as u64));
+        let prefix = PromptLeft {
+            chunks: index + 1,
+            tokens,
+            grid: left.grid,
+            end,
+        };
+        if index > 0 && !prompt_fits(stated, observed, prefix, hold_left) {
+            break;
+        }
+        taken = index + 1;
+    }
+    taken
 }
 
 /// The entries of a drafter's verify width table: one a live request, one to eight
@@ -812,6 +887,7 @@ impl BackendRules {
         mixed_feeds_drafter: false,
         drafter_verify_rows: None,
         pass_cost: None,
+        chunk_run: false,
     };
 }
 
@@ -1199,13 +1275,13 @@ pub fn plan_verify<S: Copy>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendRules, ChainAsk, Chunk, ChunkReady, Declined, DraftReady, DraftedRun, HOLD,
-        MixedRounds, ObservedCost, PROMPT_PASS_ROWS, PassCost, PassCostRow, PromptLeft,
-        PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice, StepReady, VerifyBounds,
-        VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides, lane_prefix,
-        multi_token_runs, offer_stands, pack_mixed, pack_prompts, packed_width, plan_prompt_call,
-        plan_steps, plan_verify, plan_verify_lanes, prompt_fits, reads_picks, stated_prompt_cost,
-        verify_calls, verify_gate_inputs, verify_width,
+        BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
+        DraftedRun, HOLD, MixedRounds, ObservedCost, PROMPT_PASS_ROWS, PassCost, PassCostRow,
+        PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice, StepReady,
+        VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides, lane_prefix,
+        multi_token_runs, offer_stands, pack_mixed, pack_prompts, packed_width, plan_chunk_run,
+        plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes, prompt_fits, reads_picks,
+        stated_prompt_cost, verify_calls, verify_gate_inputs, verify_width,
     };
     use std::time::{Duration, Instant};
 
@@ -2307,6 +2383,173 @@ mod tests {
                 1.0
             ),
             None
+        );
+    }
+
+    /// **A lone Gemma-shaped prompt is one word, and beside a decoding seat it stays one chunk a word** (ABI 72, the
+    /// coordinator's test of 2026-12-04): a 2,048-token prompt cut at 512 crosses as one run of four chunks when nothing
+    /// else is live, and as one chunk a word when a seat decodes or another prompt waits, so the decode gap never grows.
+    ///
+    /// **Mutation.** Dropping the `beside` clause, or the `alone` one: this fails.
+    #[test]
+    fn a_lone_gemma_prompt_is_one_word_and_beside_a_decode_one_chunk() {
+        let rules = BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        };
+        let prompt = PromptLeft {
+            chunks: 4,
+            tokens: 2_048,
+            grid: 512,
+            end: 2_048,
+        };
+        let fresh = ObservedCost::default();
+        let hold = Duration::from_millis(50);
+        assert_eq!(
+            plan_chunk_run(&rules, prompt, (true, false), None, &fresh, hold),
+            4
+        );
+        // beside a decoding seat, or another prompt waiting
+        assert_eq!(
+            plan_chunk_run(&rules, prompt, (true, true), None, &fresh, hold),
+            1
+        );
+        // another prompt's chunk rides the call, or the round mixes
+        assert_eq!(
+            plan_chunk_run(&rules, prompt, (false, false), None, &fresh, hold),
+            1
+        );
+        // a backend that declares no run
+        assert_eq!(
+            plan_chunk_run(
+                &BackendRules::UNBATCHED,
+                prompt,
+                (true, false),
+                None,
+                &fresh,
+                hold
+            ),
+            1
+        );
+        // one chunk left
+        let last = PromptLeft {
+            chunks: 1,
+            tokens: 300,
+            grid: 512,
+            end: 2_348,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, last, (true, false), None, &fresh, hold),
+            1
+        );
+    }
+
+    /// **A lone 32K prompt with nothing priced runs at most 2,048 tokens first** (ABI 72, the review of eda176125): no
+    /// stated row and no chunk observed, a 32,768-token prompt cut at 512 plans a first run of four chunks; once a chunk is
+    /// observed, the hold sets the run.
+    ///
+    /// **Mutation.** Drop [`CHUNK_RUN_UNPRICED_TOKENS`]'s cap: the first run is 64 chunks and this fails.
+    #[test]
+    fn a_lone_32k_prompt_with_nothing_priced_runs_at_most_2k_first() {
+        let rules = BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        };
+        let prompt = PromptLeft {
+            chunks: 64,
+            tokens: 32_768,
+            grid: 512,
+            end: 32_768,
+        };
+        let first = plan_chunk_run(
+            &rules,
+            prompt,
+            (true, false),
+            None,
+            &ObservedCost::default(),
+            Duration::from_millis(50),
+        );
+        assert!(first * 512 <= 2_048, "{first} chunks");
+        assert_eq!(first, 4);
+        // a chunk of 512 observed at 10 ms against a hold of 50 ms: five chunks
+        let mut observed = ObservedCost::default();
+        observed.observe(512, Duration::from_millis(10));
+        assert_eq!(
+            plan_chunk_run(
+                &rules,
+                prompt,
+                (true, false),
+                None,
+                &observed,
+                Duration::from_millis(50)
+            ),
+            5
+        );
+    }
+
+    /// **A run is held to the word's bounds and to the slice's hold** (ABI 72): 65 chunks left run 64; 17 chunks of
+    /// 8,192 tokens run 16 (2^17 tokens); and once the slice has observed a chunk's cost, the run is the prefix whose
+    /// cost fits what the hold has left, at least one chunk.
+    #[test]
+    fn a_chunk_run_is_held_to_its_bounds_and_the_hold() {
+        let rules = BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        };
+        // a chunk observed so cheap that the hold admits every prefix: only the word's bounds cut the run
+        let mut fresh = ObservedCost::default();
+        fresh.observe(512, Duration::from_nanos(1));
+        let hold = Duration::from_secs(10);
+        let many = PromptLeft {
+            chunks: 65,
+            tokens: 65 * 512,
+            grid: 512,
+            end: 65 * 512,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, many, (true, false), None, &fresh, hold),
+            CHUNK_RUN_MOST_CHUNKS
+        );
+        let wide = PromptLeft {
+            chunks: 17,
+            tokens: 17 * 8_192,
+            grid: 8_192,
+            end: 17 * 8_192,
+        };
+        assert_eq!(
+            plan_chunk_run(&rules, wide, (true, false), None, &fresh, hold),
+            16
+        );
+        // a chunk of 512 observed at 10 ms: a hold of 25 ms left takes two chunks, one of 5 ms still one
+        let mut observed = ObservedCost::default();
+        observed.observe(512, Duration::from_millis(10));
+        let prompt = PromptLeft {
+            chunks: 8,
+            tokens: 8 * 512,
+            grid: 512,
+            end: 8 * 512,
+        };
+        assert_eq!(
+            plan_chunk_run(
+                &rules,
+                prompt,
+                (true, false),
+                None,
+                &observed,
+                Duration::from_millis(25)
+            ),
+            2
+        );
+        assert_eq!(
+            plan_chunk_run(
+                &rules,
+                prompt,
+                (true, false),
+                None,
+                &observed,
+                Duration::from_millis(5)
+            ),
+            1
         );
     }
 }

@@ -3905,6 +3905,17 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         self.flow.pending_prefill()
     }
 
+    /// **What this request's next `most` prefill chunks would ask the device for** (ABI 72, group 48): its own next
+    /// pinned chunks in order, as the backend spells them, for one prompt chunk run
+    /// ([`crate::ports::FlowRuntime::prepare_chunk_run`]); each is then taken by [`Self::prefill_slice`] as before.
+    #[must_use]
+    pub fn pending_prefill_run(
+        &self,
+        most: usize,
+    ) -> Vec<tenta_request_runtime::stub::PendingPrefill> {
+        self.flow.pending_prefill_run(most)
+    }
+
     /// **Steps 11 and 12 for at most `most` chunks**, resuming where the last slice stopped.
     ///
     /// The chunks are the plan's, cut at the same boundaries and run in the same order whatever

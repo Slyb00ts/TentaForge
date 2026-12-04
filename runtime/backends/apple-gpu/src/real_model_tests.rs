@@ -2583,6 +2583,47 @@ impl Stepping {
             .collect())
     }
 
+    /// **One prompt chunk run** (ABI 72 group 48) over one seat's consecutive `chunks` of `(first, tokens)`, the last
+    /// deciding, the prompt ending at the last chunk's end: the chunks written and the deciding row as the bytes the
+    /// engine wrote.
+    fn prefill_chunk_run(
+        &mut self,
+        slot: u32,
+        chunks: &[(u64, Vec<u32>)],
+    ) -> PluginResult<(u64, Vec<u8>)> {
+        let end = chunks
+            .last()
+            .map_or(0, |(first, tokens)| first + tokens.len() as u64);
+        let inputs: Vec<tenta_device::plugin::repr::PrefillChunkInput<'_>> = chunks
+            .iter()
+            .enumerate()
+            .map(
+                |(index, (first, tokens))| tenta_device::plugin::repr::PrefillChunkInput {
+                    slot,
+                    decides: index + 1 == chunks.len(),
+                    decode_row: false,
+                    first_position: *first,
+                    tokens,
+                    prompt_end: end,
+                },
+            )
+            .collect();
+        let mut row = vec![0_f32; self.row_bytes / 4];
+        let seat = self.seat(slot);
+        let mut completed = 0_u64;
+        self.adapter.prefill_chunk_run(
+            self.executable,
+            &seat,
+            &inputs,
+            &mut [row.as_mut_slice()],
+            &mut completed,
+        )?;
+        Ok((
+            completed,
+            row.iter().flat_map(|value| value.to_le_bytes()).collect(),
+        ))
+    }
+
     /// Ends the pending verify of every `(slot, kept)`.
     fn commit(&mut self, commits: &[(u32, u64)]) -> PluginResult<u64> {
         let reprs: Vec<tenta_device::plugin::repr::CommitVerifiedRepr> = commits
@@ -6537,11 +6578,12 @@ fn qwen35_a_marked_chunk_answers_its_decode_step() {
 /// its own `execute` prefill does** (ABI 30 group 31, ADR-0058 section 7): Bielik 7B, a prompt cut
 /// in chunks on two seats at once (one chunk not deciding), a call whose chunks decide nothing (no row lent, as the host
 /// sends one for every chunk of a prompt but its last), a greedy continuation after each, the refusals that leave every
-/// seat where it was.
+/// seat where it was; and a seat's two chunks as one `prefill_chunk_run` word (ABI 72 group 48), its row the lone
+/// prefill's, a run with a gap refused.
 ///
 /// **Mutation.** Answer a non-deciding chunk's row, skip a chunk, run the chunks from the wrong
-/// first position, take a refusal's seats as moved, or refuse a call that lends no row (`with_out_rows` of an empty
-/// list): this fails.
+/// first position, take a refusal's seats as moved, refuse a call that lends no row (`with_out_rows` of an empty
+/// list), or join a run's chunks off their own pass boundaries: this fails.
 #[test]
 #[ignore = "reads a 4.5 GB model file; run with --ignored"]
 fn bielik_7b_prefill_rows_are_the_rows_the_lone_prefill_answers() {
@@ -6617,6 +6659,35 @@ fn run_bielik_7b_prefill_rows_are_the_rows_the_lone_prefill_answers(fp8: bool) {
         last[0] == rows_a[0],
         "seat 2's prompt row after a call that decided nothing"
     );
+    // **one word of seat 2's chunks** (ABI 72 group 48): released, seat 2 takes prompt A again as one run of its two
+    // chunks, whose deciding row is the lone prefill's; a run with a gap between its chunks is refused, nothing moved
+    stepping
+        .adapter
+        .release_seat(&stepping.seat(2))
+        .expect("seat 2 released");
+    assert!(
+        stepping
+            .prefill_chunk_run(
+                2,
+                &[
+                    (0, prompt_a[..100].to_vec()),
+                    (128, prompt_a[128..].to_vec())
+                ]
+            )
+            .is_err(),
+        "a run with a gap"
+    );
+    let (completed, run_row) = stepping
+        .prefill_chunk_run(
+            2,
+            &[
+                (0, prompt_a[..128].to_vec()),
+                (128, prompt_a[128..].to_vec()),
+            ],
+        )
+        .expect("the run of seat 2");
+    assert_eq!(completed, 2, "both chunks written");
+    assert!(run_row == rows_a[0], "seat 2's prompt row from one run");
     // submission intents rise within a call's domain (ADR-0036), so the two seats share one run
     for step in 0..4_usize {
         let (event, token, row) = stepping

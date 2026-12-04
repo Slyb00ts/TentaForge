@@ -468,6 +468,7 @@ fn full_predicates() -> PredicateSet {
         .with(CapabilityPredicate::StageWorkingSet)
         .with(CapabilityPredicate::DiskDirectory)
         .with(CapabilityPredicate::TensorGraphAsync)
+        .with(CapabilityPredicate::PromptChunkRun)
 }
 
 fn full_predicates_without(dropped: CapabilityPredicate) -> PredicateSet {
@@ -2988,10 +2989,10 @@ fn opened_identity_capability_is_read_off_its_own_flag() {
         Ok(u64::from(u32::MAX))
     );
     assert_eq!(
-        PredicateSet::from_bits((1 << 59) - 1).map(PredicateSet::bits),
-        Ok((1 << 59) - 1)
+        PredicateSet::from_bits((1 << 60) - 1).map(PredicateSet::bits),
+        Ok((1 << 60) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 59).is_err());
+    assert!(PredicateSet::from_bits(1 << 60).is_err());
     assert_eq!(
         PredicateSet::from_bits((1 << 31) - 1).map(PredicateSet::bits),
         Ok((1 << 31) - 1)
@@ -3245,12 +3246,12 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(71),
+        supported: AbiVersion(72),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
         table: "PluginTables",
-        expected: 2368,
+        expected: 2392,
         declared,
     };
     let mut malformed_group = with(18, 1360);
@@ -3393,10 +3394,11 @@ fn abi33_refuses_other_versions() {
         // and ABI 69 (`set_precision_plan`'s arena) change no table size: an ABI 68 table of 2352 bytes is refused by its
         // version. ABI 70 appends two words inside group 41's table (`PluginTables` 2352 -> 2368 bytes): an ABI 69 table of
         // 2352 bytes is refused by its version, an ABI 70 table of 2352 by its size. (The array stays at its length: the
-        // test's frame holds every case's tables.) ABI 71 (the soft-cap word) changes no table size: an ABI 70 table of
-        // 2368 bytes is refused by its version, an ABI 71 table of ABI 69's 2352 by its size.
-        ("v70, 2368 bytes", with(70, 2368), mismatch(70)),
-        ("v71, 2352 bytes", with(71, 2352), size_mismatch(2352)),
+        // test's frame holds every case's tables.) ABI 71 (the soft-cap word) changes no table size. ABI 72 appends group
+        // 48's wrapper (`PluginTables` 2368 -> 2392 bytes): an ABI 71 table of 2368 bytes is refused by its version, an ABI
+        // 72 table of 2368 by its size.
+        ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
+        ("v72, 2368 bytes", with(72, 2368), size_mismatch(2368)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3432,18 +3434,18 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(71, 2368).admit(), Ok(()));
+    assert_eq!(with(72, 2392).admit(), Ok(()));
 }
 
 #[test]
 fn the_conformance_world_does_not_declare_opened_identity() {
     // W12, device-crate part. `tests/abi_conformance.rs` pins 19 predicates and the CPU backend's
     // `probe_reports_no_false_support` names bit 13 as false.
-    assert_eq!(CAPABILITY_PREDICATES.len(), 59);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 60);
     let world = ConformanceWorld::fixed();
     assert_eq!(
         world.expected_predicates,
-        0b110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
+        0b1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
     );
     assert_eq!(world.expected_predicates, full_predicates().bits());
     assert_eq!(
@@ -3562,7 +3564,7 @@ fn optional_group_wrappers_have_c_offsets() {
         std::mem::size_of::<OptionalApiTable<ModelArtifactLoadApi>>(),
         96
     );
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     assert_eq!(std::mem::offset_of!(PluginTables, struct_size), 0);
     assert_eq!(std::mem::offset_of!(PluginTables, abi_version), 8);
@@ -3710,7 +3712,7 @@ fn plugin_tables_append_the_identity_wrapper_at_1016() {
     // W03. Appended as the thirteenth optional table; every earlier offset is unchanged. The name
     // and the 1016 offset stay at ABI 11 to 16 because that is exactly what this test's subject
     // is: the fourteenth to eighteenth wrappers were appended after it and moved nothing.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     for (field, offset, expected) in [
         (
@@ -3823,7 +3825,7 @@ fn plugin_tables_append_the_identity_wrapper_at_1016() {
 fn plugin_tables_append_the_model_execution_state_wrapper_at_1040() {
     // W03 at ABI 11. The fourteenth optional table, appended, with the thirteen function pointers
     // of its payload at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_execution_state),
         1040
@@ -3928,7 +3930,7 @@ fn plugin_tables_append_the_model_execution_state_wrapper_at_1040() {
 fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
     // W03 at ABI 12 (ADR-0037). The fifteenth optional table, appended, with its three function
     // pointers at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, serving_support), 1160);
     assert_eq!(
         std::mem::offset_of!(PluginTables, serving_support.present),
@@ -3974,7 +3976,7 @@ fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
 /// pointer at the wrapper's own offset, and every earlier offset unchanged.
 #[test]
 fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, model_step_rows), 1200);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_step_rows.present),
@@ -4005,7 +4007,7 @@ fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
 /// pointers at the wrapper's own offsets, and every earlier offset unchanged.
 #[test]
 fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, placement_capabilities),
         1224
@@ -4069,7 +4071,7 @@ fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
 #[test]
 fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
     // ABI 19 moved it from 1264 by the eight bytes group 18's table grew.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, weight_streaming), 1272);
     assert_eq!(
         std::mem::offset_of!(PluginTables, weight_streaming.present),
@@ -4131,7 +4133,7 @@ fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
 #[test]
 fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
     // ADR-0043: group 20 is a pure append after group 19; ABI 19 moved it 1328 -> 1336.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, model_encode), 1336);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_encode.present),
@@ -4158,7 +4160,7 @@ fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
 #[test]
 fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
     // ADR-0045: group 21 is a pure append after group 20; ABI 19 moved it 1352 -> 1360.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph), 1360);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_graph.present),
@@ -4189,7 +4191,7 @@ fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
 #[test]
 fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
     // ABI 20: group 22 is a pure append after group 21; the structure grows 1392 -> 1440.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, speculative_verify), 1392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speculative_verify.reserved),
@@ -4234,7 +4236,7 @@ fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
 #[test]
 fn plugin_tables_append_the_device_span_wrapper_at_1440() {
     // ABI 21: group 23 is a pure append after group 22; the structure grows 1440 -> 1472.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1440);
     assert_eq!(
         std::mem::offset_of!(PluginTables, device_span.reserved),
@@ -4272,7 +4274,7 @@ fn plugin_tables_append_the_device_span_wrapper_at_1440() {
 #[test]
 fn plugin_tables_append_the_compute_precision_wrapper_at_1472() {
     // ABI 22: group 24 is a pure append after group 23; the structure grows 1472 -> 1520.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1480);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1528);
     assert_eq!(
@@ -4808,8 +4810,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 71);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(71));
+    assert_eq!(PLUGIN_ABI_VERSION, 72);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(72));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4870,7 +4872,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
         ("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
         ("NegotiationOfferRepr", 272, 8),
-        ("PluginTables", 2368, 8),
+        ("PluginTables", 2392, 8),
         ("BackendApi", 80, 8),
         ("MemoryApi", 64, 8),
         ("QueuesEventsApi", 72, 8),
@@ -5016,9 +5018,11 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("DiskDirectoryApi", 16, 8),
         ("OptionalApiTable<TensorGraphAsyncApi>", 40, 8),
         ("TensorGraphAsyncApi", 32, 8),
+        ("OptionalApiTable<PromptChunkRunApi>", 24, 8),
+        ("PromptChunkRunApi", 16, 8),
     ];
     assert_eq!(pinned.map(|row| (row.name, row.size, row.align)), expected);
-    assert_eq!(pinned.len(), 204);
+    assert_eq!(pinned.len(), 206);
     assert_eq!(crate::plugin::layout::measured_layout(), pinned.to_vec());
     let position = |name: &str| {
         pinned
@@ -5181,7 +5185,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         (mutable.size, mutable.align)
     );
     let tables = pinned[position("PluginTables")];
-    assert_eq!((tables.size, tables.align), (2368, 8));
+    assert_eq!((tables.size, tables.align), (2392, 8));
 }
 
 // ABI 10, the opened device identity report's admission (W13-W18).
@@ -5468,7 +5472,7 @@ fn group_table_matches_capability_constant() {
     // One list, read three ways. The groups' functions, the tables' fields and the presence
     // predicates all come from `PLUGIN_FUNCTION_GROUPS` and `CAPABILITY_PREDICATES`; this is what
     // fails when a second copy appears.
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
 
     // Every function belongs to exactly one group, and every group's functions report that group.
     let mut seen = Vec::new();
@@ -5681,7 +5685,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::OpenedDeviceIdentity;
     assert_eq!(predicate.bit(), 13);
     assert_eq!(predicate.name(), "opened-device-identity");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[13], predicate);
     assert_eq!(
         CapabilityPredicate::ALL[12],
@@ -5692,7 +5696,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
         CapabilityPredicate::ModelExecutionState
     );
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     let row = FunctionGroup::OpenedDeviceIdentity.entry();
     assert_eq!(row.group(), FunctionGroup::OpenedDeviceIdentity);
     assert_eq!(row.name(), "opened-device-identity");
@@ -5791,10 +5795,10 @@ fn model_execution_state_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelExecutionState;
     assert_eq!(predicate.bit(), 14);
     assert_eq!(predicate.name(), "model-execution-state");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[14], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     // No longer the last row since ABI 12: fetched by its own group, like the identity row.
     let row = FunctionGroup::ModelExecutionState.entry();
     assert_eq!(row.group(), FunctionGroup::ModelExecutionState);
@@ -5879,10 +5883,10 @@ fn serving_support_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ServingSupport;
     assert_eq!(predicate.bit(), 15);
     assert_eq!(predicate.name(), "serving-support");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[15], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     // No longer the last row since ABI 13: fetched by its own group, like the two rows before it.
     let row = FunctionGroup::ServingSupport.entry();
     assert_eq!(row.name(), "serving-support");
@@ -5948,10 +5952,10 @@ fn model_step_rows_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelStepRows;
     assert_eq!(predicate.bit(), 16);
     assert_eq!(predicate.name(), "model-step-rows");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[16], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     // No longer the last row since ABI 14: fetched by its own group, like the rows before it.
     let row = FunctionGroup::ModelStepRows.entry();
     assert_eq!(row.name(), "model-step-rows");
@@ -6045,10 +6049,10 @@ fn placement_capabilities_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::PlacementCapabilities;
     assert_eq!(predicate.bit(), 17);
     assert_eq!(predicate.name(), "placement-capabilities");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[17], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     // No longer the last row since ABI 15: fetched by its own group, like the rows before it.
     let row = FunctionGroup::PlacementCapabilities.entry();
     assert_eq!(row.name(), "placement-capabilities");
@@ -6139,14 +6143,14 @@ fn weight_streaming_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::WeightStreaming;
     assert_eq!(predicate.bit(), 18);
     assert_eq!(predicate.name(), "weight-streaming");
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(CapabilityPredicate::ALL[18], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
     // Last until ABI 17 appended group 20 after it (ADR-0043), ABI 18 group 21 (ADR-0045),
     // ABI 20 group 22, ABI 21 group 23, ABI 22 group 24, ABI 23 group 25, ABI 24 group 26 and
     // ABI 25 group 27, ABI 26 group 28, ABI 27 group 29 and ABI 28 group 30.
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 28];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 29];
     assert_eq!(row, FunctionGroup::WeightStreaming.entry());
     assert_eq!(row.name(), "weight-streaming");
     // **Both predicates**: the tiers word names a load group 13 mints.
@@ -7678,7 +7682,7 @@ fn every_abi_function_declares_what_a_draining_backend_owes_it() {
     }
     assert_eq!(
         new_work.len() + drain.len() + observation.len(),
-        202,
+        203,
         "the ABI's function count moved without this table moving with it"
     );
 
@@ -7770,7 +7774,7 @@ fn opened_identity_is_an_observation_and_the_function_count_is_126() {
         .iter()
         .map(|entry| entry.functions().len())
         .sum();
-    assert_eq!(count, 202);
+    assert_eq!(count, 203);
 }
 
 // ---- generations ---------------------------------------------------------------------------------------
@@ -7992,12 +7996,12 @@ fn the_predicate_list_the_enum_and_the_derivation_are_one_set() {
     }
     // Since ABI 30 the mask is a `u64` and the list runs to bit 32 (the batched prefill): a mask of
     // the first thirty-three bits reads back whole, and any bit above it is refused.
-    assert_eq!(CapabilityPredicate::ALL.len(), 59);
+    assert_eq!(CapabilityPredicate::ALL.len(), 60);
     assert_eq!(
-        PredicateSet::from_bits((1 << 59) - 1).map(PredicateSet::bits),
-        Ok((1 << 59) - 1)
+        PredicateSet::from_bits((1 << 60) - 1).map(PredicateSet::bits),
+        Ok((1 << 60) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 59).is_err());
+    assert!(PredicateSet::from_bits(1 << 60).is_err());
 }
 
 #[test]
@@ -16563,6 +16567,18 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
         self.inner.prefill_rows(executable, seat, chunks, rows)
     }
 
+    fn prefill_chunk_run(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[super::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        completed: &mut u64,
+    ) -> Result<u64, PluginRefusal> {
+        self.inner
+            .prefill_chunk_run(executable, seat, chunks, rows, completed)
+    }
+
     fn encode_features(
         &mut self,
         executable: ExecutableHandle,
@@ -19611,6 +19627,318 @@ fn greedy_rows_answer_the_same_in_both_hosting_modes() {
     );
 }
 
+/// The three chunks of one ten-token prompt on `slot`, the last deciding (ABI 72's drive).
+#[cfg(test)]
+fn chunk_run_prompt(tokens: &[u32]) -> Vec<super::repr::PrefillChunkInput<'_>> {
+    use super::repr::PrefillChunkInput;
+    let end = tokens.len() as u64;
+    [(0_usize, 4_usize), (4, 8), (8, tokens.len())]
+        .into_iter()
+        .map(|(from, to)| PrefillChunkInput {
+            slot: 0,
+            decides: to == tokens.len(),
+            decode_row: false,
+            first_position: from as u64,
+            tokens: &tokens[from..to],
+            prompt_end: end,
+        })
+        .collect()
+}
+
+/// Drives group 48 on one bound seat against `prefill_rows` of the same chunks one a word, and answers what each call
+/// said with the count of chunks it wrote. Every row the run answers is asserted bit for bit the last per-chunk call's.
+#[cfg(test)]
+fn drive_prompt_chunk_run(adapter: &mut dyn WorkerTransport) -> Vec<String> {
+    let (model, workspace, context, device) = seal_a_fixture_model(adapter);
+    let (seat, _) = seat_and_prefix(model, workspace, &context, 0, 5, 16);
+    let executable = bound_step_executable(adapter, device, &context, &seat);
+    assert_eq!(
+        adapter.reserve_seat(&seat, 32).map(|answer| answer.granted),
+        Ok(1)
+    );
+    let code = |refusal: PluginRefusal| refusal.code();
+    let tokens: Vec<u32> = (1..=10).collect();
+    let chunks = chunk_run_prompt(&tokens);
+    let mut answers = Vec::new();
+
+    // The reference: one chunk a word.
+    let mut reference = vec![0.0_f32; FIXTURE_ROW_WORDS];
+    for chunk in &chunks {
+        let answer = if chunk.decides {
+            adapter.prefill_rows(
+                executable,
+                &seat,
+                std::slice::from_ref(chunk),
+                &mut [reference.as_mut_slice()],
+            )
+        } else {
+            adapter.prefill_rows(executable, &seat, std::slice::from_ref(chunk), &mut [])
+        };
+        answers.push(format!("prefill_rows={answer:?}"));
+    }
+
+    // The same chunks as one run: the same row, bit for bit.
+    let mut row = vec![0.0_f32; FIXTURE_ROW_WORDS];
+    let mut completed = 99_u64;
+    let answer = adapter.prefill_chunk_run(
+        executable,
+        &seat,
+        &chunks,
+        &mut [row.as_mut_slice()],
+        &mut completed,
+    );
+    answers.push(format!("run={answer:?} completed={completed}"));
+    if answer.is_ok() {
+        assert_eq!(row_bits(&row), row_bits(&reference), "the run's row");
+    }
+
+    // Refusals before anything crosses, each `MalformedBuffer` naming the word, the count left at zero.
+    let gap = [chunks[0], chunks[2]];
+    let early = [
+        super::repr::PrefillChunkInput {
+            decides: true,
+            ..chunks[0]
+        },
+        chunks[1],
+    ];
+    for (name, run, rows) in [
+        ("gap", &gap[..], 1_usize),
+        ("early_decider", &early[..], 1),
+        ("missing_row", &chunks[..], 0),
+        ("empty", &chunks[..0], 0),
+    ] {
+        let mut storage = vec![vec![0.0_f32; FIXTURE_ROW_WORDS]; rows];
+        let mut destinations: Vec<&mut [f32]> = storage.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut completed = 99_u64;
+        let answer = adapter
+            .prefill_chunk_run(executable, &seat, run, &mut destinations, &mut completed)
+            .map_err(code);
+        answers.push(format!("{name}={answer:?} completed={completed}"));
+    }
+    answers.push(format!("release_seat={:?}", adapter.release_seat(&seat)));
+    answers
+}
+
+/// What [`drive_prompt_chunk_run`] answers in process on the conforming fixture.
+#[cfg(test)]
+fn prompt_chunk_run_expected() -> Vec<String> {
+    let malformed = format!("Err({:?})", RefusalCode::MALFORMED_BUFFER);
+    let mut expected = vec![
+        "prefill_rows=Ok(0)".to_owned(),
+        "prefill_rows=Ok(0)".to_owned(),
+        "prefill_rows=Ok(1)".to_owned(),
+        "run=Ok(3) completed=3".to_owned(),
+    ];
+    for name in ["gap", "early_decider", "missing_row", "empty"] {
+        expected.push(format!("{name}={malformed} completed=0"));
+    }
+    expected.push("release_seat=Ok(())".to_owned());
+    expected
+}
+
+/// **A run of chunks is the chunks one a word, in process** (ABI 72, group 48): the deciding row bit for bit the last
+/// per-chunk call's, the backend reached once with the three chunks in order, and every malformed run refused before the
+/// plugin with its count at zero.
+///
+/// **Mutation.** The fixture writing a chunk's row from the run's first position, `admit_prefill_chunk_run` taking a gap
+/// or an early decider, or the host leaving the count as the caller handed it: this fails.
+#[test]
+fn a_prompt_chunk_run_answers_what_one_chunk_a_word_answers() {
+    let _lock = fixture::behaviour_lock();
+    fixture::configure(Behaviour::conforming());
+    let mut adapter = fresh_adapter(1);
+    let answers = drive_prompt_chunk_run(&mut adapter);
+    assert_eq!(answers, prompt_chunk_run_expected());
+    assert_eq!(
+        fixture::chunk_runs(),
+        vec![vec![(0, 0, 4, false), (0, 4, 4, false), (0, 8, 2, true)]]
+    );
+    // The run's chunks are the per-chunk calls' chunks, each where that call wrote it.
+    let one_a_word: Vec<(u32, u64, usize, bool)> =
+        fixture::prefill_batches().into_iter().flatten().collect();
+    assert_eq!(one_a_word, fixture::chunk_runs()[0]);
+    assert!(!adapter.terminally_fenced());
+}
+
+/// **A run stopped by a chunk answers the chunks written before it** (ABI 72): an ordinary refusal at the second chunk
+/// answers the first written and the count one; the seat holds that chunk alone; and a `PARTIAL` answer reaches the host
+/// with its own count, never fencing. A stop at the first chunk answers zero.
+///
+/// **Mutation.** The host dropping the count on a refusal, or the fixture moving the seat past the chunk that failed:
+/// this fails.
+#[test]
+fn a_stopped_prompt_chunk_run_answers_the_chunks_before_the_stop() {
+    use super::repr::PrefillChunkInput;
+    let _lock = fixture::behaviour_lock();
+    for (at, status, written) in [
+        (1_u64, Status::BUSY, 1_u64),
+        (2, Status::PARTIAL, 2),
+        (0, Status::BUSY, 0),
+    ] {
+        fixture::configure(Behaviour {
+            chunk_run_fault: Some((at, status)),
+            ..Behaviour::conforming()
+        });
+        let mut adapter = fresh_adapter(1);
+        let (model, workspace, context, device) = seal_a_fixture_model(&mut adapter);
+        let (seat, _) = seat_and_prefix(model, workspace, &context, 0, 5, 16);
+        let executable = bound_step_executable(&mut adapter, device, &context, &seat);
+        assert_eq!(
+            adapter.reserve_seat(&seat, 32).map(|answer| answer.granted),
+            Ok(1)
+        );
+        let tokens: Vec<u32> = (1..=10).collect();
+        let chunks: Vec<PrefillChunkInput<'_>> = chunk_run_prompt(&tokens);
+        let mut row = vec![0.0_f32; FIXTURE_ROW_WORDS];
+        let mut completed = 99_u64;
+        let answer = adapter.prefill_chunk_run(
+            executable,
+            &seat,
+            &chunks,
+            &mut [row.as_mut_slice()],
+            &mut completed,
+        );
+        assert_eq!(
+            answer.map_err(|refusal| refusal.status()),
+            Err(status),
+            "a stop at {at}"
+        );
+        assert_eq!(completed, written, "a stop at {at}");
+        let logged = fixture::chunk_runs();
+        let expected: Vec<(u32, u64, usize, bool)> = [(0, 0, 4, false), (0, 4, 4, false)]
+            .into_iter()
+            .take(written as usize)
+            .collect();
+        if written == 0 {
+            assert!(logged.is_empty(), "a stop at {at}");
+        } else {
+            assert_eq!(logged, vec![expected], "a stop at {at}");
+        }
+        assert!(!adapter.terminally_fenced(), "a stop at {at}");
+    }
+}
+
+/// **A hostile run's count fences and commits nothing** (ABI 72, the review of eda176125): over a three-chunk run, a
+/// refusal counting the whole run (its deciding chunk included), an `OK` counting short of it, and a count past the run
+/// on either answer each fence the adapter and leave the count at zero, so the host commits no chunk.
+///
+/// **Mutation.** Bound a refusal's count by `completed <= chunks`, or let a fenced answer keep its count: this fails.
+#[test]
+fn a_hostile_chunk_run_count_fences_and_commits_nothing() {
+    use super::repr::PrefillChunkInput;
+    let _lock = fixture::behaviour_lock();
+    for (count, status) in [
+        (3_u64, Status::BUSY),
+        (3, Status::PARTIAL),
+        (2, Status::OK),
+        (4, Status::BUSY),
+        (4, Status::OK),
+    ] {
+        fixture::configure(Behaviour {
+            chunk_run_lie: Some((count, status)),
+            ..Behaviour::conforming()
+        });
+        let mut adapter = fresh_adapter(1);
+        let (model, workspace, context, device) = seal_a_fixture_model(&mut adapter);
+        let (seat, _) = seat_and_prefix(model, workspace, &context, 0, 5, 16);
+        let executable = bound_step_executable(&mut adapter, device, &context, &seat);
+        assert_eq!(
+            adapter.reserve_seat(&seat, 32).map(|answer| answer.granted),
+            Ok(1)
+        );
+        let tokens: Vec<u32> = (1..=10).collect();
+        let chunks: Vec<PrefillChunkInput<'_>> = chunk_run_prompt(&tokens);
+        let mut row = vec![0.0_f32; FIXTURE_ROW_WORDS];
+        let mut completed = 99_u64;
+        let answer = adapter.prefill_chunk_run(
+            executable,
+            &seat,
+            &chunks,
+            &mut [row.as_mut_slice()],
+            &mut completed,
+        );
+        assert!(answer.is_err(), "{count} {status:?}: answered {answer:?}");
+        assert_eq!(completed, 0, "{count} {status:?}: a count survived");
+        assert!(
+            adapter.terminally_fenced(),
+            "{count} {status:?}: the adapter was not fenced"
+        );
+    }
+}
+
+/// **Over the worker bridge the run is absent** (ABI 72): the word is refused `CapabilityWithoutFunction` before the
+/// socket is written, its count at zero, a malformed run as absent as a well-formed one, and the reference calls answer
+/// as in process. (That the worker's capability
+/// blob carries no `prompt-chunk-run` is check 1's, under the worker expectation.)
+///
+/// **Mutation.** An opcode for the word: this fails.
+#[cfg(unix)]
+#[test]
+fn a_prompt_chunk_run_is_absent_over_the_worker_bridge() {
+    let _lock = fixture::behaviour_lock();
+    fixture::configure(Behaviour::conforming());
+    let (core_stream, worker) = spawn_worker(1, || {
+        InProcessAdapter::new(fixture::conforming_tables(), 1).expect("worker tables")
+    });
+    let mut client = BridgeClient::new(core_stream, 1);
+    let answers = drive_prompt_chunk_run(&mut client);
+    drop(client);
+    worker.finish(
+        ExpectedExit::PeerClosed,
+        "the worker ended after the group-48 drive",
+    );
+    let mut expected = prompt_chunk_run_expected();
+    expected[3] = format!(
+        "run=Err({:?}) completed=0",
+        PluginRefusal::CapabilityWithoutFunction {
+            group: super::groups::FunctionGroup::PromptChunkRun,
+            function: GroupFunction::PrefillChunkRun,
+            capability: "prompt-chunk-run (never over the worker bridge)",
+        }
+    );
+    // an absent word is refused as absent whatever it carries
+    for line in &mut expected[4..8] {
+        *line = line.replace(
+            &format!("{:?}", RefusalCode::MALFORMED_BUFFER),
+            &format!("{:?}", RefusalCode::CAPABILITY_WITHOUT_FUNCTION),
+        );
+    }
+    assert_eq!(answers, expected);
+    assert!(fixture::chunk_runs().is_empty());
+}
+
+/// **The group is declared beside its predicates and nowhere else** (ABI 72): tables that carry group 48 under a
+/// declaration without `prompt-chunk-run` are refused, and a declaration of `prompt-chunk-run` alone does not make the
+/// group present without `batched-prefill`.
+#[test]
+fn a_prompt_chunk_run_follows_its_predicates() {
+    let _lock = fixture::behaviour_lock();
+    let tables = fixture::conforming_tables();
+    assert_eq!(
+        register(
+            &tables,
+            full_predicates_without(CapabilityPredicate::PromptChunkRun)
+        )
+        .map(|_| ()),
+        Err(PluginRefusal::GroupWithoutCapability {
+            group: super::groups::FunctionGroup::PromptChunkRun
+        })
+    );
+    let row = PLUGIN_FUNCTION_GROUPS
+        .iter()
+        .find(|entry| entry.group() == super::groups::FunctionGroup::PromptChunkRun)
+        .expect("group 48's row");
+    let without_batched = full_predicates_without(CapabilityPredicate::BatchedPrefill);
+    assert!(!row.presence().holds_for(|held| without_batched.holds(held)));
+    assert!(
+        row.presence()
+            .holds_for(|held| full_predicates().holds(held))
+    );
+    assert_eq!(super::groups::FunctionGroup::PromptChunkRun as u32, 48);
+    assert_eq!(CapabilityPredicate::PromptChunkRun.bit(), 59);
+    assert_eq!(GroupFunction::PrefillChunkRun as u32, 640);
+}
+
 /// Seals a model, binds an executable to its two seats, reserves both, and answers one flagged
 /// `step_greedy` and one flagged `prefill_greedy` of a deciding chunk.
 #[cfg(test)]
@@ -21705,7 +22033,7 @@ fn sampled_rows_group_functions_and_predicates_are_one_row() {
     assert_eq!(FunctionGroup::SampledRows as u32, 42);
     assert_eq!(CapabilityPredicate::SampledRows.bit(), 44);
     assert_eq!(CapabilityPredicate::SampledRows.name(), "sampled-rows");
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 5];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 6];
     assert_eq!(row.group(), FunctionGroup::SampledRows);
     assert_eq!(row.name(), "sampled-rows");
     assert_eq!(
@@ -25489,7 +25817,7 @@ fn a_plan_frame_is_bounded_by_the_role_limit_and_the_frame() {
 #[test]
 fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
     // ABI 23: group 25 is a pure append after group 24; the structure grows 1520 -> 1560.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1528);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_span.reserved),
@@ -25526,7 +25854,7 @@ fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
 #[test]
 fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
     // ABI 24: group 26 is a pure append after group 25; the structure grows 1560 -> 1584.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1568);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_composition.reserved),
@@ -25554,7 +25882,7 @@ fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
 #[test]
 fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
     // ABI 25: group 27 is a pure append after group 26; the structure grows 1584 -> 1608.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1592);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_exchange.reserved),
@@ -25579,7 +25907,7 @@ fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
 #[test]
 fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
     // ABI 26: group 28 is a pure append after group 27; the structure grows 1608 -> 1656.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1616);
     assert_eq!(
         std::mem::offset_of!(PluginTables, cache_sharing.reserved),
@@ -25621,7 +25949,7 @@ fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
 #[test]
 fn plugin_tables_append_the_recurrent_snapshots_wrapper_at_1656() {
     // ABI 27: group 29 is a pure append after group 28; the structure grows 1656 -> 1688.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, recurrent_snapshots),
         1672
@@ -25654,7 +25982,7 @@ fn plugin_tables_append_the_recurrent_snapshots_wrapper_at_1656() {
 fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
     // ABI 28: group 30 is a pure append after group 29; the structure grew 1688 -> 1720, and ABI 30
     // appended group 31 after it (1744).
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1704);
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer.reserved),
@@ -25683,7 +26011,7 @@ fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
 #[test]
 fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
     // ABI 32: group 33 is a pure append after group 32; the structure grows 1784 -> 1816.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1800);
     assert_eq!(
         std::mem::offset_of!(PluginTables, greedy_rows.reserved),
@@ -25708,7 +26036,7 @@ fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
 
 #[test]
 fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1840);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_synthesis.table.get_voice),
@@ -25728,7 +26056,7 @@ fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
 
 #[test]
 fn plugin_tables_append_the_async_step_wrapper_at_1856() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1872);
     assert_eq!(
         std::mem::offset_of!(PluginTables, async_step.table.enqueue_step_rows),
@@ -25756,7 +26084,7 @@ fn plugin_tables_append_the_async_step_wrapper_at_1856() {
 
 #[test]
 fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1920);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tower_attachment.table.attach_tower),
@@ -25772,7 +26100,7 @@ fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
 
 #[test]
 fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, shared_graph_weights),
         1944
@@ -25791,7 +26119,7 @@ fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
 
 #[test]
 fn plugin_tables_append_the_seat_lifecycle_wrapper_at_1952() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1968);
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_lifecycle.table.acquire_seat),
@@ -25984,7 +26312,7 @@ fn a_refusal_record_is_admitted_only_within_its_bounds() {
 #[test]
 fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
     // ABI 53's `pin_seat` grows group 38's wrapper by 8, so this wrapper and every one after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2024);
     assert_eq!(
         std::mem::offset_of!(PluginTables, refusal_reason.table.get_refusal_reason),
@@ -26042,6 +26370,12 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_graph_async)
             + std::mem::size_of::<OptionalApiTable<super::api::TensorGraphAsyncApi>>(),
+        std::mem::offset_of!(PluginTables, prompt_chunk_run)
+    );
+    // ABI 72's group 48 wrapper ends the structure exactly: no tail padding and no field after it.
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, prompt_chunk_run)
+            + std::mem::size_of::<OptionalApiTable<super::api::PromptChunkRunApi>>(),
         std::mem::size_of::<PluginTables>()
     );
 }
@@ -26049,7 +26383,7 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
 #[test]
 fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
     // ABI 31: group 32 is a pure append after group 31; the structure grows 1744 -> 1784.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1760);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_window.reserved),
@@ -26088,7 +26422,7 @@ fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
 #[test]
 fn plugin_tables_append_the_batched_prefill_wrapper_at_1720() {
     // ABI 30: group 31 is a pure append after group 30; the structure grows 1720 -> 1744.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
     assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1736);
     assert_eq!(
         std::mem::offset_of!(PluginTables, batched_prefill.reserved),
@@ -26160,7 +26494,7 @@ fn recurrent_snapshots_group_functions_and_predicates_are_one_row() {
     // Group 29 was the last row until ABI 28 appended group 30: group 28's predicates alone do not
     // make it present, nor 30 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 18].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 19].group(),
         FunctionGroup::RecurrentSnapshots
     );
     let sharing = PredicateSet::empty()
@@ -27075,7 +27409,7 @@ fn prefix_transfer_group_functions_and_predicates_are_one_row() {
     );
     // Group 30 is the last row: group 28's predicates alone do not make it present, nor 31 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 17].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 18].group(),
         FunctionGroup::PrefixTransfer
     );
     let sharing = PredicateSet::empty()
@@ -27777,7 +28111,7 @@ fn seat_image_group_functions_and_predicates_are_one_row() {
     assert_eq!(CapabilityPredicate::SeatImage.bit(), 47);
     assert_eq!(CapabilityPredicate::SeatImage.name(), "seat-image");
     // Group 43 is the last row.
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 4];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 5];
     assert_eq!(row.group(), FunctionGroup::SeatImage);
     assert_eq!(row.name(), "seat-image");
     assert_eq!(
@@ -30076,7 +30410,7 @@ fn cache_sharing_group_functions_and_predicates_are_one_row() {
     // Group 28 was the last row until ABI 27 appended group 29: group 15's predicates alone do not
     // make it present, nor 29 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 19].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 20].group(),
         FunctionGroup::CacheSharing
     );
     let seats = PredicateSet::empty()
@@ -30227,7 +30561,7 @@ fn tensor_composition_group_function_and_predicates_are_one_row() {
     // Group 26 was the last row until ABI 25 appended group 27 (and ABI 26 group 28, ABI 27 group
     // 29): group 25's predicates alone do not make it present, nor 26 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 21].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 22].group(),
         FunctionGroup::TensorComposition
     );
     let span = PredicateSet::empty()
@@ -30438,7 +30772,7 @@ fn tensor_span_group_functions_and_predicates_are_one_row() {
     // Group 25 was the last row until ABI 24 appended group 26 (and ABI 25 group 27, ABI 26 group
     // 28, ABI 27 group 29): groups 13, 15 and 23 alone do not make it present, nor 25 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 22].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 23].group(),
         FunctionGroup::TensorSpan
     );
     let without = PredicateSet::empty()
@@ -31472,7 +31806,7 @@ fn tensor_exchange_group_function_and_predicates_are_one_row() {
     // Group 27 was the last row until ABI 26 appended group 28 (and ABI 27 group 29): group 26's
     // predicates alone do not make it present, nor 28 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 20].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 21].group(),
         FunctionGroup::TensorExchange
     );
     let composed = PredicateSet::empty()

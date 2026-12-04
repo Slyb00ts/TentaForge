@@ -1245,6 +1245,110 @@ impl AppleBackend {
         self.prefill_answers(executable, seat, chunks, &mut row_answers(rows))
     }
 
+    /// **One seat's consecutive prompt chunks in one word** (ABI 72 group 48 `PromptChunkRun`, the ADR-0013 amendment
+    /// of 2026-12-04): the run, admitted whole by the plugin's entry, answers the chunks written whole and, where it
+    /// stopped short, the failure that stopped it.
+    ///
+    /// **Joined** where every chunk but the last is a whole number of the engine's prompt passes and no chunk carries
+    /// image rows: the run is one `prefill_rows` chunk of all its tokens, so its passes are cut at exactly the chunks'
+    /// own pass boundaries and run behind one another on the device where the engine pipelines them
+    /// ([`crate::engine::DenseEngine::prompt_pipelines`]). Bit for bit the chunks one a word: the same passes in the same
+    /// order (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`). A refusal before the seat moved answers
+    /// zero chunks and its own code; a fault after a pass began answers `PARTIAL` (where the seat stands is the passes
+    /// that completed, which the host does not read: it abandons the seat), the count zero.
+    ///
+    /// **Otherwise one chunk after another**, each a `prefill_rows` call of that chunk: the first that fails stops the
+    /// run with its own failure, the chunks before it written whole and the seat at their end.
+    pub(crate) fn prefill_chunk_run(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        chunks: &[PlannedChunk],
+        rows: &mut [&mut [f32]],
+    ) -> (u64, Result<(), PrefillRowsFailure>) {
+        if self.chunk_run_joins(seat, chunks) {
+            let (Some(head), Some(last)) = (chunks.first(), chunks.last()) else {
+                return (
+                    0,
+                    Err(PrefillRowsFailure::Refused(
+                        AppleRefusal::MalformedStepPayload("an empty prompt chunk run"),
+                    )),
+                );
+            };
+            let joined = PlannedChunk {
+                slot: head.slot,
+                decides: last.decides,
+                decode_row: false,
+                first: head.first,
+                tokens: chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.tokens.iter().copied())
+                    .collect(),
+                prompt_end: last.prompt_end,
+            };
+            return match self.prefill_answers(
+                executable,
+                seat,
+                std::slice::from_ref(&joined),
+                &mut row_answers(rows),
+            ) {
+                Ok(_) => (chunks.len() as u64, Ok(())),
+                Err(failure) => (0, Err(failure)),
+            };
+        }
+        let mut rows = rows.iter_mut();
+        for (written, chunk) in chunks.iter().enumerate() {
+            let one = std::slice::from_ref(chunk);
+            let answer = if chunk.decides {
+                let Some(row) = rows.next() else {
+                    return (
+                        written as u64,
+                        Err(PrefillRowsFailure::Refused(AppleRefusal::OutOfRange)),
+                    );
+                };
+                self.prefill_answers(
+                    executable,
+                    seat,
+                    one,
+                    &mut row_answers(std::slice::from_mut(row)),
+                )
+            } else {
+                self.prefill_answers(executable, seat, one, &mut [])
+            };
+            if let Err(failure) = answer {
+                return (written as u64, Err(failure));
+            }
+        }
+        (chunks.len() as u64, Ok(()))
+    }
+
+    /// **Whether a prompt chunk run is joined into one chunk** ([`Self::prefill_chunk_run`]): every chunk but the last
+    /// a whole number of the engine's prompt passes, and no chunk carrying image rows. Anything this cannot read
+    /// answers `false`, and the run goes one chunk after another, which refuses it by its own rules.
+    fn chunk_run_joins(&mut self, seat: &SeatContextRepr, chunks: &[PlannedChunk]) -> bool {
+        let Ok(model) = self.admit_seat(seat, GroupFunction::PrefillChunkRun) else {
+            return false;
+        };
+        let Some(pass) = self.engines.get(&model).map(|record| record.chunk) else {
+            return false;
+        };
+        let Some((_, ahead)) = chunks.split_last() else {
+            return false;
+        };
+        if pass == 0 || ahead.iter().any(|chunk| chunk.tokens.len() % pass != 0) {
+            return false;
+        }
+        chunks.iter().all(|chunk| {
+            let (Ok(index), Ok(first)) = (slot(chunk.slot), usize::try_from(chunk.first)) else {
+                return false;
+            };
+            matches!(
+                self.image_call(model, index, &chunk.tokens, first),
+                Ok(None)
+            )
+        })
+    }
+
     /// **`prefill_rows` with a flag a chunk** (group 33): a flagged deciding chunk answers the pick
     /// of its row.
     pub(crate) fn prefill_greedy(

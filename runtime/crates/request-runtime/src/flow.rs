@@ -732,6 +732,28 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         self.backend.pending_prefill(from as u64, to as u64)
     }
 
+    /// **What this flow's next `most` prefill chunks would ask the device for** (ABI 72, group 48): the prompt's next
+    /// pinned chunks in order, each cut where [`Self::prefill_chunks`] would cut it, as the backend spells them; fewer
+    /// where the prompt ends first or the backend cannot name one, empty where [`Self::pending_prefill`] is `None`.
+    #[must_use]
+    pub fn pending_prefill_run(&self, most: usize) -> Vec<crate::stub::PendingPrefill> {
+        let mut run = Vec::new();
+        if self.cancelled || self.outcome.is_some() {
+            return run;
+        }
+        let total = self.accepted.tokens().len();
+        let mut from = self.prefilled_through;
+        while run.len() < most && from < total {
+            let to = chunk_end_cut(from, self.prefill_chunk_tokens, total, self.prefill_end_cut);
+            let Some(chunk) = self.backend.pending_prefill(from as u64, to as u64) else {
+                break;
+            };
+            run.push(chunk);
+            from = to;
+        }
+        run
+    }
+
     /// The draft the next step would propose, under the same conditions as
     /// [`Self::pending_decode`]; empty when none.
     #[must_use]

@@ -553,6 +553,9 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     offer_refused: std::cell::RefCell<Option<(Instant, std::time::Duration, Vec<RequestSlotId>)>>,
     /// How long one prefill slice runs at most ([`tenta_schedule::planner::HOLD`]).
     prefill_slice: std::time::Duration,
+    /// **The requests queued for this driver and not seated yet** ([`Self::note_queued`]): a prompt chunk run (ABI 72)
+    /// is planned only with none.
+    queued: usize,
     /// [`LONE_BUSY_PATIENCE`], or a test's.
     lone_busy_patience: std::time::Duration,
     /// **The backend's pass rules** ([`Self::set_rules`]): the rows one batched prefill call may carry (at most one
@@ -669,6 +672,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             seated: Vec::new(),
             round_waiting: Vec::new(),
             round_stepped: Vec::new(),
+            queued: 0,
             offer_refused: std::cell::RefCell::new(None),
             prefill_slice: tenta_schedule::planner::HOLD,
             lone_busy_patience: LONE_BUSY_PATIENCE,
@@ -705,6 +709,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// slice runs exactly one chunk per slice, which is how a test pins the interleaving.
     pub const fn set_prefill_slice(&mut self, slice: std::time::Duration) {
         self.prefill_slice = slice;
+    }
+
+    /// **How many requests wait to be seated on this driver**, told by the serving loop before each turn: a prompt chunk
+    /// run (ABI 72, [`tenta_schedule::planner::plan_chunk_run`]) is planned only where none waits, so a request queued
+    /// during a run is not held behind it.
+    pub const fn note_queued(&mut self, queued: usize) {
+        self.queued = queued;
     }
 
     /// [`LONE_BUSY_PATIENCE`] from now on, for a test of the wait nothing can lift.
@@ -2555,6 +2566,34 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if call.is_empty() {
                 break;
             }
+            // **One seat's next chunks as one word where the planner runs them so** (ABI 72, group 48): the call's
+            // head alone, nothing else live; each chunk is still taken through its flow below, one commit a chunk.
+            let run = self.chunk_run_of(runtime, &call, slice);
+            if run.len() > 1 {
+                let call_started = slice_now(runtime);
+                let offered = tenta_device::hot_trace::Span::start();
+                let chunks: Vec<crate::execute::PrefillChunk> =
+                    run.iter().map(|(_, chunk)| chunk.clone()).collect();
+                // A refused run is not a refused slice: the head's chunk then runs on the packed road below.
+                let ran = runtime.prepare_chunk_run(&chunks).unwrap_or(0);
+                offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
+                // never more than the run: an executor's count past it holds nothing more to take
+                if let Some(taken) = run
+                    .get(..ran.min(run.len()))
+                    .filter(|taken| !taken.is_empty())
+                {
+                    self.open_prefill_spans(taken, call_started);
+                    let claimed = self.claim_call(runtime, taken, &mut slice.written)?;
+                    match self.after_call(slice, taken, claimed, (call_started, slice_now(runtime)))
+                    {
+                        SliceStep::Failed(turn) => return Ok(Some(turn)),
+                        SliceStep::Stop => break,
+                        SliceStep::Carry(_) if end_after => break,
+                        SliceStep::Carry(next) => carrying = next,
+                    }
+                    continue;
+                }
+            }
             // The call's price includes the offer: the device runs the chunks there, and each
             // seat below only takes its held result (the review's M1).
             let call_started = slice_now(runtime);
@@ -2577,6 +2616,67 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.count_passed_over_slots(&slice.written);
         Ok(slice.last)
+    }
+
+    /// **The chunks of one prompt chunk run** (ABI 72, group 48; [`tenta_schedule::planner::plan_chunk_run`]): where
+    /// `call` carries one seat's chunk alone and no other seat is seated, that seat's next chunks up to the planner's
+    /// count, each its prompt's own pinned chunk ([`InFlightGeneration::pending_prefill_run`]), the run cut back to
+    /// the chunks the card holds through ([`FlowRuntime::chunk_run_room`]). Empty, or one chunk, where the call runs as
+    /// it is.
+    fn chunk_run_of(
+        &self,
+        runtime: &R,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        slice: &PackedSlice,
+    ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
+        let [(slot, _)] = call else {
+            return Vec::new();
+        };
+        let Some(seat) = self.seated.iter().find(|seat| seat.flight.slot() == *slot) else {
+            return Vec::new();
+        };
+        // another seat seated, or a request queued for a seat: either would wait behind the run
+        let beside = self.seated.len() > 1 || self.queued > 0;
+        let most = tenta_schedule::planner::plan_chunk_run(
+            &self.rules,
+            prompt_left(seat),
+            (true, beside),
+            self.rules.pass_cost.as_ref(),
+            &slice.price,
+            slice.hold.left(slice_now(runtime)),
+        );
+        if most < 2 {
+            return Vec::new();
+        }
+        let mut run: Vec<(RequestSlotId, crate::execute::PrefillChunk)> = seat
+            .flight
+            .pending_prefill_run(most)
+            .into_iter()
+            .map(|pending| {
+                (
+                    *slot,
+                    crate::execute::PrefillChunk {
+                        slot: *slot,
+                        first_position: pending.first_position,
+                        tokens: pending.tokens,
+                        decides: pending.decides,
+                        prompt_end: pending.prompt_end,
+                    },
+                )
+            })
+            .collect();
+        // the run's end on the card: cut back to the longest prefix the card holds
+        while run.len() > 1
+            && run.last().is_some_and(|(_, last)| {
+                let through = usize::try_from(last.first_position)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(last.tokens.len());
+                !runtime.chunk_run_room(*slot, through)
+            })
+        {
+            run.pop();
+        }
+        run
     }
 
     /// **Opens the prefill span of every seat of a call at the instant the call began**
@@ -2616,7 +2716,26 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return SliceStep::Failed(turn);
         }
         let took = now.saturating_duration_since(call_started);
-        slice.price.observe(claimed.tokens, took);
+        // **a prompt chunk run is priced a chunk at a time** (ABI 72): its time shared by its chunks' tokens, so the next
+        // run is cut by what one chunk costs, not by the run's whole time
+        let run_tokens: usize = call.iter().map(|(_, chunk)| chunk.tokens.len()).sum();
+        if call.len() > 1
+            && call
+                .iter()
+                .all(|(slot, _)| Some(slot) == call.first().map(|(head, _)| head))
+            && run_tokens > 0
+        {
+            for (_, chunk) in call {
+                let share =
+                    took.as_nanos().saturating_mul(chunk.tokens.len() as u128) / run_tokens as u128;
+                slice.price.observe(
+                    chunk.tokens.len(),
+                    std::time::Duration::from_nanos(u64::try_from(share).unwrap_or(u64::MAX)),
+                );
+            }
+        } else {
+            slice.price.observe(claimed.tokens, took);
+        }
         if let Some(row) = self
             .rules
             .pass_cost
@@ -2673,7 +2792,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         written: &mut Vec<RequestSlotId>,
     ) -> ServingResult<ClaimedCall> {
         let mut claimed = ClaimedCall::default();
+        // a seat refused once takes no later chunk of the call (a prompt chunk run's, ABI 72): its next prefill decides
+        let mut refused: Vec<RequestSlotId> = Vec::new();
         for (position, (slot, chunk)) in call.iter().enumerate() {
+            if refused.contains(slot) {
+                continue;
+            }
             let Some(index) = self
                 .seated
                 .iter()
@@ -2698,6 +2822,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     remaining
                 }
                 Err(refusal) => {
+                    refused.push(*slot);
                     if self.refused_or_waits(index, request, refusal, runtime)? {
                         claimed.failed.get_or_insert(Turn::Failed {
                             request,
@@ -2708,7 +2833,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 }
             };
             claimed.tokens += chunk.tokens.len();
-            if position == 0 {
+            // the head's last chunk of the call answers (a prompt chunk run carries several of the head's, ABI 72)
+            if position == 0 || call.first().is_some_and(|(head, _)| head == slot) {
                 claimed.head_remaining = Some(remaining);
             }
             claimed.last = Some(Turn::Prefilled {

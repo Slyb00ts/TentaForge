@@ -1195,7 +1195,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-conformance` — 3
 - `tenta-core-types` — 2
 - `tenta-cpu-simd` — 9
-- `tenta-device` — 184
+- `tenta-device` — 185
 - `tenta-distributed` — 53
 - `tenta-execution-artifact` — 15
 - `tenta-executor` — 75
@@ -1424,3 +1424,6 @@ are implemented and verified. No scanner or gate assertion changes.
   `emitter::kernels::paged_flash_split::PromptSplitSpan` and `PromptSplitLaunch` are the span and the answer of the public
   `paged_flash_split_launch_config`, which derives a block's walk from the span; named by the backend's engine, tests and
   examples and by no other crate. The scanner is unchanged.
+- **TF-P02-104, 2026-12-04 (ABI 72, group 48 `PromptChunkRun`):** `tenta-device` 184 -> 185. `session::ChunkRunAnswer` is
+  what `ExecutionFront::prefill_chunk_run` answers: the chunks a run wrote and the refusal that stopped it. `tenta-serving`
+  reads its fields without naming the type. The scanner is unchanged.

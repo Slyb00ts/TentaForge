@@ -2222,6 +2222,8 @@ pub(crate) struct PassFacts<'a> {
     pub(crate) drafter_table: DrafterTable,
     /// A vision tower is attached (`--mmproj`).
     pub(crate) tower: bool,
+    /// The plugin declares ABI 72's group 48 `PromptChunkRun` for this model's executor.
+    pub(crate) chunk_run: bool,
 }
 
 /// **`backend`'s pass rules for one served model, and the start-up line's words for its mixed rounds** (ADR-0069
@@ -2301,6 +2303,9 @@ pub(crate) fn compose_pass_rules(
         mixed_feeds_drafter: mixed_pass_feeds_drafter(backend),
         drafter_verify_rows,
         pass_cost: card_pass_cost(backend, &facts, compute_capability),
+        // one seat's chunks in one word (ABI 72): where the plugin declares it, on seats that rewind, with no drafter
+        // attached (a drafter's context is fed by the chunk words it knows)
+        chunk_run: facts.chunk_run && facts.seats_rewind && !facts.drafter_attached,
     };
     (rules, line)
 }
@@ -6534,6 +6539,33 @@ mod pass_rules_tests {
             drafter_attached: !matches!(drafter_table, DrafterTable::None),
             drafter_table,
             tower: false,
+            chunk_run: false,
+        }
+    }
+
+    /// **A prompt chunk run is ruled in only where the plugin declares it, the seats rewind and no drafter is
+    /// attached** (ABI 72, group 48).
+    #[test]
+    fn a_chunk_run_follows_the_declaration_rewinding_seats_and_no_drafter() {
+        let shape = qwen38_27b();
+        for (declared, rewinds, drafter, ruled) in [
+            (true, true, false, true),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+        ] {
+            let table = if drafter {
+                DrafterTable::DFlash { devices: 1 }
+            } else {
+                DrafterTable::None
+            };
+            let facts = PassFacts {
+                seats_rewind: rewinds,
+                chunk_run: declared,
+                ..hybrid(&shape, table)
+            };
+            let (rules, _) = compose_pass_rules(Backend::Amd, facts, fixed());
+            assert_eq!(rules.chunk_run, ruled, "{declared} {rewinds} {drafter}");
         }
     }
 
@@ -6841,6 +6873,7 @@ mod pass_rules_tests {
                 mixed_feeds_drafter: true,
                 drafter_verify_rows: None,
                 pass_cost: None,
+                chunk_run: false,
             }
         );
         assert_eq!(

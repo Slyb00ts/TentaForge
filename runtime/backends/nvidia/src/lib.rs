@@ -8,8 +8,8 @@
 /// **Says a card test skipped, by name, where a plain test run shows it**: `SKIPPED: <test>: <what it lacks>`, the test
 /// named by its thread (libtest names each test's thread after it). libtest captures what the print macros write for a
 /// passing test, but not what is written to the standard error handle itself, so `cargo test -- --ignored` without
-/// `--nocapture` still prints every such line.
-#[cfg(test)]
+/// `--nocapture` still prints every such line. Compiled where its card tests are.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 macro_rules! skipped {
     ($($argument:tt)*) => {{
         use std::io::Write as _;

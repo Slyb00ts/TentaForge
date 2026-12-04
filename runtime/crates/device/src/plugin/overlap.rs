@@ -206,6 +206,15 @@ pub enum StepWord<'a, 'b> {
         chunks: &'a [PrefillChunkInput<'a>],
         rows: &'a mut [&'b mut [f32]],
     },
+    /// One seat's consecutive prompt chunks (ABI 72 group 48): `completed` is the run's out parameter, the chunks
+    /// written whole, which the backend writes on every answer past admission, a refusal included.
+    PrefillChunkRun {
+        executable: ExecutableHandle,
+        seat: &'a SeatContextRepr,
+        chunks: &'a [PrefillChunkInput<'a>],
+        rows: &'a mut [&'b mut [f32]],
+        completed: &'a mut u64,
+    },
     Draft {
         executable: ExecutableHandle,
         seat: &'a SeatContextRepr,
@@ -297,6 +306,7 @@ impl StepWord<'_, '_> {
             Self::StepRows { .. } => GroupFunction::StepRows,
             Self::VerifyRows { .. } => GroupFunction::VerifyRows,
             Self::PrefillRows { .. } => GroupFunction::PrefillRows,
+            Self::PrefillChunkRun { .. } => GroupFunction::PrefillChunkRun,
             Self::Draft { .. } => GroupFunction::Draft,
             Self::StepGreedy { .. } => GroupFunction::StepGreedy,
             Self::PrefillGreedy { .. } => GroupFunction::PrefillGreedy,
@@ -335,6 +345,13 @@ impl StepWord<'_, '_> {
                 chunks,
                 rows,
             } => adapter.prefill_rows(executable, seat, chunks, rows),
+            Self::PrefillChunkRun {
+                executable,
+                seat,
+                chunks,
+                rows,
+                completed,
+            } => adapter.prefill_chunk_run(executable, seat, chunks, rows, completed),
             Self::Draft {
                 executable,
                 seat,
@@ -491,6 +508,8 @@ pub(crate) struct Lent<'x> {
     sampled: Option<&'x mut [SampledPickRepr]>,
     speculative: Option<&'x mut [SpeculativePickRepr]>,
     proposals: Option<&'x mut [DraftProposalRepr]>,
+    /// A chunk run's out parameter (ABI 72), written by the backend on a refusal too.
+    completed: Option<&'x mut u64>,
 }
 
 /// The C function of a word that crosses, with the argument storage it reads.
@@ -523,6 +542,19 @@ pub(crate) enum PreparedCall {
         destinations: Vec<MutSliceRepr<f32>>,
     },
     PrefillRows {
+        call: extern "C" fn(
+            ExecutableHandle,
+            *const SeatContextRepr,
+            SliceRepr<PrefillChunkRepr>,
+            SliceRepr<MutSliceRepr<f32>>,
+            *mut u64,
+        ) -> Status,
+        executable: ExecutableHandle,
+        seat: *const SeatContextRepr,
+        chunks: Vec<PrefillChunkRepr>,
+        destinations: Vec<MutSliceRepr<f32>>,
+    },
+    PrefillChunkRun {
         call: extern "C" fn(
             ExecutableHandle,
             *const SeatContextRepr,
@@ -652,6 +684,7 @@ impl PreparedCall {
             Self::StepRows { .. } => GroupFunction::StepRows,
             Self::VerifyRows { .. } => GroupFunction::VerifyRows,
             Self::PrefillRows { .. } => GroupFunction::PrefillRows,
+            Self::PrefillChunkRun { .. } => GroupFunction::PrefillChunkRun,
             Self::Draft { .. } => GroupFunction::Draft,
             Self::StepGreedy { .. } => GroupFunction::StepGreedy,
             Self::PrefillGreedy { .. } => GroupFunction::PrefillGreedy,
@@ -683,6 +716,9 @@ impl PreparedCall {
         let proposals = lent
             .proposals
             .map_or_else(MutSliceRepr::empty, MutSliceRepr::of);
+        // **a chunk run writes its count into storage the check holds**, read after a refusal as after an answer: the
+        // ordinary out slot below is dropped on a refusal
+        let completed: Option<*mut u64> = lent.completed.map(std::ptr::from_mut);
         crate::plugin::ffi::call_out_unwitnessed(self.function(), 0_u64, |out| match self {
             Self::StepRows {
                 call,
@@ -723,6 +759,19 @@ impl PreparedCall {
                 SliceRepr::of(chunks),
                 SliceRepr::of(destinations),
                 out,
+            ),
+            Self::PrefillChunkRun {
+                call,
+                executable,
+                seat,
+                chunks,
+                destinations,
+            } => call(
+                *executable,
+                *seat,
+                SliceRepr::of(chunks),
+                SliceRepr::of(destinations),
+                completed.unwrap_or(out),
             ),
             Self::Draft {
                 call,
@@ -876,6 +925,9 @@ pub(crate) enum AnswerCheck<'a> {
     Counted(usize),
     /// At most this many tokens (`draft`).
     AtMost(u64),
+    /// A chunk run (ABI 72): on `OK` `completed` is every one of `chunks`; on a refusal it is at most `chunks` (the
+    /// transport holds that before it reads the count). The count is lent to the C call and read here once it returned.
+    ChunkRun { chunks: u64, completed: &'a mut u64 },
     /// `step_rows`' rule beside a record a flagged step (`step_greedy`), every answered record
     /// admitted against `vocabulary`; the presence buffer and the records are lent to the C call
     /// and read here once it returned.
@@ -1055,6 +1107,10 @@ impl<'a> StepCrossing<'a> {
                         proposals: Some(&mut **proposals),
                         ..Lent::default()
                     },
+                    AnswerCheck::ChunkRun { completed, .. } => Lent {
+                        completed: Some(&mut **completed),
+                        ..Lent::default()
+                    },
                     AnswerCheck::Counted(_) | AnswerCheck::AtMost(_) => Lent::default(),
                 };
                 let answer = released(|| call.run(lent));
@@ -1120,6 +1176,12 @@ impl AnswerCheck<'_> {
             Self::Counted(total) => {
                 crate::plugin::hosting::admit_counted_answer(answer, *total, function)
                     .map(|()| answer)
+            }
+            // the ordinary slot answered nothing: the count is the lent one
+            Self::ChunkRun { chunks, completed } => {
+                crate::plugin::repr::admit_chunk_run_answer(*chunks, **completed, true)
+                    .ok_or(PluginRefusal::MalformedBuffer { function })?;
+                Ok(**completed)
             }
             Self::AtMost(capacity) => {
                 if answer > *capacity {

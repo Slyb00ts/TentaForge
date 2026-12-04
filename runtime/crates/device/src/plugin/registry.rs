@@ -210,6 +210,10 @@ fn declares(
         CapabilityPredicate::SampledSoftCap => {
             capabilities.sampled_soft_cap && capabilities.sampled_rows
         }
+        // A run of prompt chunks is group 31's chunks of one seat: declared only beside it (ABI 72).
+        CapabilityPredicate::PromptChunkRun => {
+            capabilities.prompt_chunk_run && capabilities.batched_prefill
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

@@ -188,6 +188,14 @@ impl TrustedSessionTransport for InProcessAdapter {
 /// boxed closure and names no type).
 pub(crate) type FenceObserver = Box<dyn Fn(GroupFunction, Option<&PluginRefusal>)>;
 
+/// **What a prompt chunk run wrote** (ABI 72, group 48, [`ExecutionFront::prefill_chunk_run`]): the chunks written
+/// whole, and the refusal that stopped the run short of its end, `None` where every chunk was written.
+#[derive(Debug)]
+pub struct ChunkRunAnswer {
+    pub completed: u64,
+    pub stopped: Option<PluginRefusal>,
+}
+
 pub(crate) struct SessionInner {
     adapter: RefCell<Box<dyn TrustedSessionTransport>>,
     generation: u64,
@@ -2981,6 +2989,64 @@ impl ExecutionFront {
                 chunks,
                 rows,
             })
+    }
+
+    /// **One seat's consecutive prompt chunks in one word (ABI 72, group 48, the ADR-0013 amendment of 2026-12-04 on the
+    /// prompt chunk run).**
+    ///
+    /// Each chunk is, bit for bit, the [`Self::prefill_rows`] call of that one chunk after the ones before it; the last
+    /// chunk's row, where it decides, goes to `rows`. `Err` is a refusal that wrote no chunk: a refusal before any
+    /// effect, or one at the first chunk (`PARTIAL` among them, which leaves the seat where nothing can say). Otherwise
+    /// the answer says how many chunks were written whole and, where the run stopped short, the refusal that stopped it:
+    /// an ordinary code leaves the seat exactly at the end of the chunks written, `PARTIAL` where nothing can say.
+    pub fn prefill_chunk_run(
+        &self,
+        executable: &ExecutableFront,
+        seat: &crate::plugin::repr::SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+    ) -> PluginResult<ChunkRunAnswer> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::PrefillChunkRun,
+        )?;
+        executable.check(GroupFunction::PrefillChunkRun)?;
+        let mut completed = 0_u64;
+        let answer =
+            self.session
+                .call_crossing(crate::plugin::overlap::StepWord::PrefillChunkRun {
+                    executable: executable.handle,
+                    seat,
+                    chunks,
+                    rows,
+                    completed: &mut completed,
+                });
+        match answer {
+            Ok(written) => Ok(ChunkRunAnswer {
+                completed: written,
+                stopped: None,
+            }),
+            // a fenced or malformed answer, or one before admission, commits nothing: only the plugin's own refusal past
+            // admission carries a count (the transport zeroes every other)
+            Err(refusal)
+                if completed == 0
+                    || !matches!(
+                        refusal,
+                        PluginRefusal::PluginRefused {
+                            function: GroupFunction::PrefillChunkRun,
+                            ..
+                        }
+                    )
+                    || completed >= chunks.len() as u64 =>
+            {
+                Err(refusal)
+            }
+            Err(refusal) => Ok(ChunkRunAnswer {
+                completed,
+                stopped: Some(refusal),
+            }),
+        }
     }
 
     /// **[`Self::step_rows`] with a flag a step (ABI 32, group 33, ADR-0063).**

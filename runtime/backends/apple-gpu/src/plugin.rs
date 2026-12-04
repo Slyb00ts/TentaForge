@@ -23,8 +23,8 @@ use tenta_device::plugin::api::{
     ExecuteInfoRepr, ExecuteResultRepr, HealthRepr, MemoryApi, ModelArtifactLoadApi,
     ModelEncodeApi, ModelExecutionStateApi, ModelStepRowsApi, OpenedDeviceIdentityApi,
     OpenedDeviceIdentityReport, OptionalApiTable, PlacementCapabilitiesApi, PluginTables,
-    PrefixTransferApi, QueuesEventsApi, RecurrentSnapshotsApi, ServingSupportApi,
-    SpeculativeVerifyApi, TelemetryHealthApi, WrongAnswerDeclarationRepr,
+    PrefixTransferApi, PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi,
+    ServingSupportApi, SpeculativeVerifyApi, TelemetryHealthApi, WrongAnswerDeclarationRepr,
 };
 use tenta_device::plugin::ffi as core_ffi;
 use tenta_device::plugin::groups::GroupFunction;
@@ -1932,6 +1932,85 @@ extern "C" fn prefill_rows(
     })
 }
 
+/// **ABI 72 group 48 `prefill_chunk_run`** (the ADR-0013 amendment of 2026-12-04): one seat's consecutive prompt chunks
+/// in one word, each bit for bit the `prefill_rows` call of that one chunk after the ones before it. The run is
+/// admitted whole before any chunk moves; past admission the count of chunks written whole is written on every answer,
+/// the first failure's own status beside it (`PARTIAL` where the seat stands where nothing can say).
+extern "C" fn prefill_chunk_run(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    chunks: SliceRepr<PrefillChunkRepr>,
+    rows: SliceRepr<MutSliceRepr<f32>>,
+    out: *mut u64,
+) -> Status {
+    guard(|| {
+        let function = GroupFunction::PrefillChunkRun;
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        const MOST_CHUNKS: usize = tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS as usize;
+        let Ok(chunks) = core_ffi::with_slice_bounded(function, chunks, MOST_CHUNKS, |borrowed| {
+            Ok(borrowed.to_vec())
+        }) else {
+            return Status::INVALID;
+        };
+        let destinations = if rows.len == 0 {
+            Vec::new()
+        } else {
+            let Ok(destinations) =
+                core_ffi::with_slice_bounded(function, rows, MOST_CHUNKS, |borrowed| {
+                    Ok(borrowed.to_vec())
+                })
+            else {
+                return Status::INVALID;
+            };
+            destinations
+        };
+        let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
+        if tenta_device::plugin::repr::admit_prefill_chunk_run(&chunks, &widths, None).is_err() {
+            return Status::INVALID;
+        }
+        let mut planned = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let Ok(tokens) = core_ffi::read_slice(function, chunk.tokens) else {
+                return Status::INVALID;
+            };
+            planned.push(PlannedChunk {
+                slot: chunk.slot,
+                decides: chunk.deciding(),
+                decode_row: false,
+                first: chunk.first_position,
+                tokens,
+                prompt_end: chunk.prompt_end,
+            });
+        }
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        match with_rows_or_none(&destinations, |words| {
+            executor::backend().prefill_chunk_run(executable, &seat, &planned, words)
+        }) {
+            Some((written, Ok(()))) => answer(out, written),
+            Some((written, Err(failure))) => {
+                if !ffi::write_out(out, written) {
+                    return Status::INVALID;
+                }
+                failure.refused()
+            }
+            None => Status::INVALID,
+        }
+    })
+}
+
+/// The prompt chunk run group (ABI 72 group 48): one seat's chunks in one word, joined where the engine's passes cut
+/// them where the chunks do.
+fn prompt_chunk_run_table() -> PromptChunkRunApi {
+    PromptChunkRunApi {
+        struct_size: std::mem::size_of::<PromptChunkRunApi>(),
+        prefill_chunk_run: Some(prefill_chunk_run),
+    }
+}
+
 /// The batched-prefill group (ABI 30 group 31, ADR-0058): the chunks run one after another through
 /// the engine's own prompt passes; the host saves its per-chunk round trips.
 fn batched_prefill_table() -> BatchedPrefillApi {
@@ -3527,6 +3606,7 @@ pub fn tables() -> PluginTables {
         model_step_rows: OptionalApiTable::present(model_step_rows_table()),
         model_encode: OptionalApiTable::present(model_encode_table()),
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
+        prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
         greedy_rows: OptionalApiTable::present(greedy_rows_table()),
         sampled_rows: OptionalApiTable::present(sampled_rows_table()),
         speculative_verify: OptionalApiTable::present(speculative_verify_table()),

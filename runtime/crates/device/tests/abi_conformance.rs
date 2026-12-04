@@ -68,12 +68,12 @@ fn declared() -> PredicateSet {
         ComputePrecision, DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery,
         GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
         ModelEncode, ModelEncodeMean, ModelExecutionState, ModelStepRows, PersistentTier,
-        PlacementCapabilities, PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots,
-        RefusalReason, SampledRows, SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport,
-        SharedGraphWeights, SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch,
-        SpeechSynthesis, SpeechWindow, StageWorkingSet, StateBinding, StateTiering,
-        TensorComposition, TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan,
-        TowerAttachment, UnitTiers, WeightStreaming,
+        PlacementCapabilities, PrefixTransfer, PrefixTransferAsync, PromptChunkRun,
+        RecurrentSnapshots, RefusalReason, SampledRows, SampledSoftCap, SeatImage, SeatLifecycle,
+        ServingSupport, SharedGraphWeights, SpeculativeDraft, SpeculativeSampling,
+        SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow, StageWorkingSet,
+        StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
+        TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
     };
     let set = PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -124,10 +124,11 @@ fn declared() -> PredicateSet {
         .with(PrefixTransferAsync)
         .with(StageWorkingSet)
         .with(DiskDirectory)
-        .with(TensorGraphAsync);
+        .with(TensorGraphAsync)
+        .with(PromptChunkRun);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 59);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 60);
     set
 }
 

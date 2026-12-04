@@ -310,6 +310,7 @@ pub(crate) fn prompt_head_group(
 /// [`paged_flash_split_walk`] admits. A function of the architecture and the head width alone, never of the batch, and it
 /// moves no bit: every split's record is the one a block of that split alone writes.
 #[must_use]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) const fn prompt_walk(target: Target, head_dim: u32) -> u32 {
     let walk = flash_split_rule(target).wide_prompt_walk;
     if head_dim == PAGED_FLASH_WIDE_HEAD && walk > 1 {

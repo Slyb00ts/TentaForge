@@ -3086,6 +3086,75 @@ pub fn admit_prefill_rows(
     Ok(deciding)
 }
 
+/// **What both sides of the boundary hold a `prefill_chunk_run` call to before it crosses** (ABI 72, group 48): one to
+/// [`BATCHED_PREFILL_MAX_CHUNKS`] chunks, each admitted ([`PrefillChunkRepr::admit`]), all of **one slot**, each
+/// beginning where the one before it ends, all of one `prompt_end`, none but the last deciding, none marked a decode row,
+/// at most [`BATCHED_PREFILL_MAX_TOKENS`] tokens in all, and one destination, `vocabulary` wide when given, exactly when
+/// the last chunk decides. Answers the number of rows the run owes (zero or one). Every refusal is `MalformedBuffer`
+/// naming the word, before any work.
+pub fn admit_prefill_chunk_run(
+    chunks: &[PrefillChunkRepr],
+    rows: &[usize],
+    vocabulary: Option<usize>,
+) -> PluginResult<u64> {
+    let malformed = || PluginRefusal::MalformedBuffer {
+        function: GroupFunction::PrefillChunkRun,
+    };
+    let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else {
+        return Err(malformed());
+    };
+    if chunks.len() as u64 > BATCHED_PREFILL_MAX_CHUNKS {
+        return Err(malformed());
+    }
+    let mut total = 0_u64;
+    let mut next = first.first_position;
+    for (index, chunk) in chunks.iter().enumerate() {
+        chunk.admit().map_err(|_| malformed())?;
+        let is_last = index + 1 == chunks.len();
+        if chunk.slot != first.slot
+            || chunk.first_position != next
+            || chunk.prompt_end != first.prompt_end
+            || chunk.decode_row()
+            || (chunk.deciding() && !is_last)
+        {
+            return Err(malformed());
+        }
+        let len = chunk.tokens.len as u64;
+        next = next.checked_add(len).ok_or_else(malformed)?;
+        total = total.checked_add(len).ok_or_else(malformed)?;
+    }
+    if total > BATCHED_PREFILL_MAX_TOKENS {
+        return Err(malformed());
+    }
+    let deciding = u64::from(last.deciding());
+    if rows.len() as u64 != deciding {
+        return Err(malformed());
+    }
+    if let Some(width) = vocabulary
+        && rows.iter().any(|row| *row != width)
+    {
+        return Err(malformed());
+    }
+    if rows.contains(&0) {
+        return Err(malformed());
+    }
+    Ok(deciding)
+}
+
+/// **A run's answer against the run** (ABI 72, group 48): on `OK` every chunk was written (`completed == chunks`); on
+/// any refusal fewer than the run (`completed < chunks`), so a run stopped short never counts its deciding chunk, which
+/// answers its row only on `OK`. `None` where the answer breaks that bound (the in-process adapter fences and the count is
+/// read as zero).
+#[must_use]
+pub const fn admit_chunk_run_answer(chunks: u64, completed: u64, ok: bool) -> Option<()> {
+    let holds = if ok {
+        completed == chunks
+    } else {
+        completed < chunks
+    };
+    if holds { Some(()) } else { None }
+}
+
 /// [`admit_prefill_rows`]'s rules for the chunks alone, refused as `function`'s; answers how many
 /// decide.
 fn admit_prefill_chunk_reprs(
