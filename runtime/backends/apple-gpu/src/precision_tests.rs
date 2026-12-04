@@ -767,3 +767,41 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
         Role::REASON_UNKNOWN_ROLE
     );
 }
+
+/// **Gemma 4's plan refuses what its program does not compute, in the plan word**: a required W8A8 prompt product and a
+/// key/value disk tier are refused by name on every closed Gemma 4 text shape, before the load places anything (the
+/// engine's own refusals at the cut stay the backstop); a plan naming neither resolves.
+///
+/// **Mutation.** Drop either Gemma check from `resolve_plan_of`: the plan answers honoured and this fails.
+#[test]
+fn gemma4_refuses_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
+    use crate::precision::resolve_plan;
+    use tenta_core_types::encoding_code::PLAN_INT8;
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes") {
+        let repr = crate::placement::shape_repr(&shape);
+        let int8 = resolve_plan(
+            &[Role::request(
+                role::PROMPT_ACTIVATION,
+                Role::REQUIRED,
+                PLAN_INT8,
+                [0; 4],
+            )],
+            Some(&repr),
+        )
+        .expect_err("Gemma 4 computes no W8A8 prompt product");
+        assert!(int8.contains("Gemma 4"), "{int8}");
+        let disk = resolve_plan(
+            &[Role::request(
+                role::KV_DISK_STORE,
+                Role::REQUIRED,
+                Role::NATIVE,
+                [64 << 30, 0, 0, 0],
+            )],
+            Some(&repr),
+        )
+        .expect_err("Gemma 4 reads no disk tier");
+        assert!(disk.contains("Gemma 4"), "{disk}");
+        resolve_plan(&[], Some(&repr)).expect("a plan naming neither");
+    }
+}

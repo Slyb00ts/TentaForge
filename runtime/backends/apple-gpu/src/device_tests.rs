@@ -3098,6 +3098,8 @@ mod fp_weight;
 mod gemma4_attention;
 #[path = "gemma4_block_tests.rs"]
 mod gemma4_block;
+#[path = "gemma4_engine_tests.rs"]
+mod gemma4_engine;
 #[path = "gemma4_product_tests.rs"]
 mod gemma4_product;
 

@@ -94,14 +94,23 @@ impl DrafterHost for DenseEngine {
     }
 
     fn drafter_widths(&self) -> DrafterWidths {
-        DrafterWidths {
-            hidden: self.plan.shape.hidden,
-            vocabulary: self.plan.vocabulary,
+        match &self.program {
+            EngineProgram::Dense(plan) => DrafterWidths {
+                hidden: plan.shape.hidden,
+                vocabulary: plan.vocabulary,
+            },
+            EngineProgram::Gemma4(program) => DrafterWidths {
+                hidden: program.figures().hidden,
+                vocabulary: program.figures().vocabulary,
+            },
         }
     }
 
     fn drafter_target_layers(&self) -> usize {
-        self.plan.layers.len()
+        match &self.program {
+            EngineProgram::Dense(plan) => plan.layers.len(),
+            EngineProgram::Gemma4(program) => program.figures().layers,
+        }
     }
 
     fn drafter_seats(&self) -> usize {
@@ -144,10 +153,14 @@ impl DrafterHost for DenseEngine {
     }
 
     fn drafter_blocked(&self) -> Option<&'static str> {
-        // nothing blocks it: a streamed run's pass leaves the captured rows in its set as a resident
-        // one's does (the layers a drafter reads may lie in different command buffers of one pass),
-        // and the drafter's own weights are its image, never the target's streamed layers
-        None
+        // nothing blocks it on the Llama-family program: a streamed run's pass leaves the captured rows in its set as a
+        // resident one's does (the layers a drafter reads may lie in different command buffers of one pass), and the
+        // drafter's own weights are its image, never the target's streamed layers; Gemma 4's program captures no rows
+        // and runs no verify, so it is served without a drafter
+        match self.program {
+            EngineProgram::Dense(_) => None,
+            EngineProgram::Gemma4(_) => Some(super::gemma4::GEMMA4_DRAFTER_REFUSED),
+        }
     }
 
     fn drafter_product_view<'s>(
@@ -234,7 +247,7 @@ impl DrafterHost for DenseEngine {
             batch,
             arena,
             LayerSource::Arena,
-            self.plan.head,
+            self.dense_plan()?.head,
             rows,
             input,
             output,
@@ -247,27 +260,26 @@ impl DrafterHost for DenseEngine {
         arena: &ArenaView<'a>,
         rows: usize,
     ) -> AppleResult<(GatherShape, MetalView<'a>)> {
-        let hidden = self.plan.shape.hidden;
-        let format = if self.plan.embedding_row_bytes
-            == hidden / 256 * BlockFormat::Q4K.block_bytes()
-        {
+        let plan = self.dense_plan()?;
+        let hidden = plan.shape.hidden;
+        let format = if plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q4K.block_bytes() {
             BlockFormat::Q4K
-        } else if self.plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
+        } else if plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
             BlockFormat::Q6K
         } else {
             return Err(AppleRefusal::NotComputed(format!(
                 "an embedding row of {} bytes is neither Q4_K nor Q6_K at width {hidden}",
-                self.plan.embedding_row_bytes
+                plan.embedding_row_bytes
             )));
         };
         let gather = GatherShape::new(
             format,
-            narrow(self.plan.vocabulary, "vocabulary")?,
+            narrow(plan.vocabulary, "vocabulary")?,
             narrow(hidden, "width")?,
             narrow(rows, "rows")?,
         )?;
         let offset = self.weights_base
-            + usize::try_from(self.plan.embedding_offset).map_err(|_| AppleRefusal::OutOfRange)?;
+            + usize::try_from(plan.embedding_offset).map_err(|_| AppleRefusal::OutOfRange)?;
         let table = arena.view(offset, gather.table_bytes())?;
         Ok((gather, table))
     }

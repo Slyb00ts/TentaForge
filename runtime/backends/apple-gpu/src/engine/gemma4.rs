@@ -1,0 +1,1273 @@
+// =============================================================================
+// File: engine/gemma4.rs
+// Description: Gemma 4's text decoder as a program of the Apple GPU's dense engine (ADR-0016 amendment of 2026-12-02,
+//              slice 7): the dense engine's seats, pool, chunking, batching and picks over Gemma 4's walk of its layers,
+//              in the CPU oracle's order (`tenta_backend_cpu::gemma4_oracle`), its pool a `KvRows` row a buffer pair.
+// Example: let (program, output_norm) = Gemma4Program::new(&device, &metadata, &constants)?;
+// =============================================================================
+
+//! **What a pass computes**, row by row (each operation a row's own; the products are the only ones that see several
+//! rows, and their reduction order does not depend on how many):
+//! - `h = E[tok] · s` (the `Q6_K` word table gathered, times the block's embedding scale), and the per-layer inputs
+//!   `P = (rms(W·h · hidden^−½)·w_n + T[tok] · √per_layer) · 2^−½` (`W` the `F16` projection, `T` the `Q6_K` per-layer
+//!   token table).
+//! - Each layer: `x = rms(h)·w_attn`; `q = Q·x`, each head `rms(q)·w_q` then rotated; on an owning layer `k = K·x`
+//!   (`rms(k)·w_k`, rotated) and `v = V·x` (`rms(v)`, no weight) written to the pool at the layer's place; the
+//!   attention over the producer's place (a sliding layer its last `window` positions), scale one, a run of
+//!   [`ATTENTION_PROMPT_MIN_ROWS`] rows or more by the prompt walk, a shorter one by the partials and their combine;
+//!   `h += rms(O·a)·w_post_attn`; `h += rms(D·(gelu(G·x') ⊙ U·x'))·w_post_ffn` with `x' = rms(h)·w_ffn`;
+//!   `h = (h + rms(Pr·(gelu(Gi·h) ⊙ P[l]))·w_post) · layer_output_scale`.
+//! - **The prefill skip** (decision 7): from the first layer past the last owning one only the last row of each run goes
+//!   on (those layers write no state); a pass that answers nothing stops there.
+//! - The last rows' `rms(h)·w_out`, the tied `Q6_K` head and the engine's picks. The engine answers the raw head: the
+//!   soft cap is the pick definition's (decision 8), never the engine's.
+
+use super::{
+    ATTENTION_PROMPT_MIN_ROWS, ArenaView, DenseEngine, EngineProgram, LayerSource, PassAnswers,
+    Pick, PickBuffers, encode_picks, floats, kernel_block_bytes, narrow, read_answers, stage_picks,
+    uploaded,
+};
+use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
+use crate::hybrid::{FLUSH_LAYERS, FLUSH_MAX_ROWS};
+use crate::refusal::{AppleRefusal, AppleResult};
+use crate::shape::{
+    ElementwiseShape, GatherShape, Gemma4AttentionShape, RmsNormShape, RotaryPairing, RotaryShape,
+};
+use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_execution_artifact::{
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
+};
+use tenta_pool_runtime::{KvRows, RowPlace};
+use tenta_schedule::plane::{Kind, Plane};
+use tenta_schedule::rotary::{PerLayerScales, divided_frequencies, half_frequencies};
+
+/// The pass's scratch roles under Gemma 4's program (`crate::placement::GEMMA4_PASS_SCRATCH_ROLES`).
+pub(crate) const GEMMA4_PASS_ROLES: usize = crate::placement::GEMMA4_PASS_SCRATCH_ROLES.len();
+
+/// What only the Llama-family program runs (its plan's W8A8 copies, its drafter's widths, its embedding).
+pub(crate) const GEMMA4_LLAMA_ONLY_REFUSED: &str = "an operation of the Llama-family program, which Gemma 4's program of the Metal dense engine does not run";
+/// The W8A8 prompt product is the Llama-family program's.
+pub(crate) const GEMMA4_W8A8_REFUSED: &str = "Gemma 4's program of the Metal dense engine has no W8A8 prompt product (int8 prompt activations)";
+/// The disk tier's stream window is the Llama-family walk's.
+pub(crate) const GEMMA4_DISK_TIER_REFUSED: &str =
+    "Gemma 4's program of the Metal dense engine reads no key/value disk tier (no stream window)";
+/// No verify pass: Gemma 4 is served without a drafter.
+pub(crate) const GEMMA4_VERIFY_REFUSED: &str = "Gemma 4's program of the Metal dense engine runs no verify pass (it is served without a drafter)";
+/// The pool's cache is half precision: Gemma 4's attention reads half rows (`--kv-cache fp8` is refused by the block word
+/// first).
+pub(crate) const GEMMA4_FP8_CACHE_REFUSED: &str =
+    "Gemma 4's program of the Metal dense engine reads a half-precision key/value cache alone";
+/// No DFlash drafter: the walk captures no target rows.
+pub(crate) const GEMMA4_DRAFTER_REFUSED: &str =
+    "Gemma 4's program of the Metal dense engine captures no rows for a DFlash drafter";
+
+/// The figures the engine reads of the program.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Figures {
+    pub(crate) hidden: usize,
+    pub(crate) query_heads: u32,
+    pub(crate) kv_heads: u32,
+    pub(crate) widest_head: u32,
+    /// Elements a position holds in one pool row, one side.
+    pub(crate) row_elements: u32,
+    /// The pool's rows (`KvRows::rows`).
+    pub(crate) pool_rows: usize,
+    pub(crate) vocabulary: usize,
+    pub(crate) layers: usize,
+    pub(crate) per_layer: usize,
+}
+
+/// One layer of the program: its planes, its norms on the device and where it reads and writes the pool.
+struct Layer {
+    sliding: bool,
+    place: RowPlace,
+    head: u32,
+    feed_forward: usize,
+    query: Plane,
+    /// An owning layer's key and value planes and its key head norm.
+    key_value: Option<(Plane, Plane, MetalBuffer)>,
+    output: Plane,
+    gate: Plane,
+    up: Plane,
+    down: Plane,
+    input_gate: Plane,
+    projection: Plane,
+    attention_norm: MetalBuffer,
+    query_norm: MetalBuffer,
+    post_attention_norm: MetalBuffer,
+    feed_forward_norm: MetalBuffer,
+    post_feed_forward_norm: MetalBuffer,
+    post_norm: MetalBuffer,
+    output_scale: f32,
+}
+
+/// **Gemma 4's text decoder as the dense engine runs it**: the planes in the weights span as the file stores them, the
+/// vectors uploaded once, the rotary frequencies and the skip.
+pub(crate) struct Gemma4Program {
+    block: Gemma4Metadata,
+    figures: Figures,
+    layers: Vec<Layer>,
+    /// The `Q6_K` word table: the gather and the tied head.
+    embedding: Plane,
+    /// The `Q6_K` per-layer token table (`vocabulary` rows of `layers · per_layer`).
+    table: Plane,
+    /// The `F16` per-layer projection (`layers · per_layer` rows of `hidden`).
+    per_layer_projection: Plane,
+    per_layer_norm: MetalBuffer,
+    /// A widest head's worth of ones: the value norm, which has no weight.
+    ones: MetalBuffer,
+    epsilon: f32,
+    embedding_scale: f32,
+    window: u32,
+    sliding_frequencies: Vec<f64>,
+    full_frequencies: Vec<f64>,
+    scales: PerLayerScales,
+    /// The first layer past the last owning one (`tenta_schedule::shared_kv::skip_from`).
+    skip_from: Option<usize>,
+    /// **Whether a pass carries only the last rows through the shared layers** (decision 7). Always on; a test turns it
+    /// off to hold the rows read to the bits of a pass that carries every row.
+    skip: bool,
+}
+
+/// Reads an image's sources by name, each held to its span, encoding and dimensions.
+struct Sources<'a> {
+    metadata: &'a ResidentMetadata,
+    constants: &'a [u8],
+}
+
+fn refused(reason: impl Into<String>) -> AppleRefusal {
+    AppleRefusal::ModelManifest(reason.into())
+}
+
+impl Sources<'_> {
+    fn source(&self, name: &str) -> AppleResult<&tenta_execution_artifact::ResidentMetadataSource> {
+        self.metadata
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or_else(|| refused(format!("the Gemma 4 image has no `{name}`")))
+    }
+
+    /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in whole steps of the weights span.
+    fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> AppleResult<Plane> {
+        let source = self.source(name)?;
+        let kind = match encoding {
+            Q4_0_SOURCE => Kind::Q40,
+            GEMMA4_Q6_K => Kind::Q6,
+            GEMMA4_F16 => Kind::F16,
+            _ => {
+                return Err(refused(format!(
+                    "`{name}`: a Gemma 4 matrix encoding the Metal engine does not read"
+                )));
+            }
+        };
+        let plane = Plane::row_major(
+            source.destination_offset,
+            rows,
+            columns,
+            kind,
+            kernel_block_bytes(kind),
+        );
+        if source.destination_span != 0
+            || source.destination_encoding != encoding
+            || source.destination_rows as usize != rows
+            || source.destination_columns as usize != columns
+            || source.destination_row_padding != 0
+            || !columns.is_multiple_of(256)
+            || source.destination_length != plane.bytes as u64
+        {
+            return Err(refused(format!(
+                "`{name}` is not {rows} rows of {columns} columns in encoding {encoding}, row-major in whole steps"
+            )));
+        }
+        Ok(plane)
+    }
+
+    /// The `F32` vector `name` of `count` values in the constants span.
+    fn vector(&self, name: &str, count: usize) -> AppleResult<Vec<f32>> {
+        let source = self.source(name)?;
+        let start = usize::try_from(source.destination_offset)
+            .map_err(|_| refused(format!("`{name}` lies past this host's addresses")))?;
+        if source.destination_span != 1
+            || source.destination_encoding != GEMMA4_F32
+            || source.destination_length != (count * 4) as u64
+        {
+            return Err(refused(format!(
+                "`{name}` is not {count} F32 values in the constants span"
+            )));
+        }
+        let bytes = self
+            .constants
+            .get(start..start + count * 4)
+            .ok_or_else(|| refused(format!("`{name}` lies past the constants span")))?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect())
+    }
+
+    /// [`Self::vector`] uploaded to the device.
+    fn uploaded(&self, device: &MetalDevice, name: &str, count: usize) -> AppleResult<MetalBuffer> {
+        uploaded(device, &floats(&self.vector(name, count)?))
+    }
+}
+
+impl Gemma4Program {
+    /// **The program of the Gemma 4 text image `metadata`** over its constants span, and the output norm the engine
+    /// holds. The vectors are uploaded in `crate::placement::gemma4_vectors`'s order, the output norm last.
+    ///
+    /// # Errors
+    /// [`AppleRefusal::ModelManifest`] for an image whose block, pool rows or sources are not Gemma 4's as this program
+    /// reads them; a device refusal while uploading.
+    pub(crate) fn new(
+        device: &MetalDevice,
+        metadata: &ResidentMetadata,
+        constants: &[u8],
+    ) -> AppleResult<(Self, MetalBuffer)> {
+        let block = metadata
+            .gemma4
+            .clone()
+            .ok_or_else(|| refused("a Gemma 4 image carries the Gemma 4 text block"))?;
+        block
+            .admit()
+            .map_err(|error| refused(format!("the Gemma 4 block: {error}")))?;
+        let size = |value: u32| value as usize;
+        let (hidden, vocabulary, per_layer) = (
+            size(block.hidden),
+            size(block.vocabulary),
+            size(block.per_layer_input),
+        );
+        let (query_heads, kv_heads) = (block.query_heads, block.kv_heads);
+        let all = block.layers.len();
+        let widest_head = block
+            .layers
+            .iter()
+            .map(|layer| layer.head_width)
+            .max()
+            .unwrap_or(0);
+        if !hidden.is_multiple_of(256) || !per_layer.is_multiple_of(256) || widest_head == 0 {
+            return Err(refused(
+                "the Metal Gemma 4 program runs widths of whole 256-column steps",
+            ));
+        }
+        let rows = KvRows::of(&metadata.shape)
+            .ok_or_else(|| refused("the Gemma 4 shape states no key/value rows"))?;
+        let sources = Sources {
+            metadata,
+            constants,
+        };
+        let mut layers = Vec::with_capacity(all);
+        let (mut sliding_head, mut full_head) = (None, None);
+        for (index, row) in block.layers.iter().enumerate() {
+            let name = |suffix: &str| format!("blk.{index}.{suffix}");
+            let head = size(row.head_width);
+            let feed_forward = size(row.feed_forward);
+            let sliding = row.attention != GEMMA4_FULL_ATTENTION;
+            // one angle table a kind of attention: every layer of a kind rotates heads of one width
+            let kind_head = if sliding {
+                &mut sliding_head
+            } else {
+                &mut full_head
+            };
+            if kind_head.is_some_and(|seen| seen != head) {
+                return Err(refused(
+                    "the Metal Gemma 4 program reads one head width a kind of attention (sliding or full)",
+                ));
+            }
+            *kind_head = Some(head);
+            let owns = size(row.producer) == index;
+            let (queries, keys) = (size(query_heads) * head, size(kv_heads) * head);
+            let key_value = if owns {
+                Some((
+                    sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    sources.uploaded(device, &name("attn_k_norm.weight"), head)?,
+                ))
+            } else {
+                None
+            };
+            let place = rows
+                .place(index)
+                .filter(|place| place.width == keys)
+                .ok_or_else(|| {
+                    refused("a Gemma 4 layer has no place of its width in the pool's rows")
+                })?;
+            let matrix = |suffix: &str, rows: usize, columns: usize| {
+                sources.matrix(&name(suffix), Q4_0_SOURCE, rows, columns)
+            };
+            // the upload order of `crate::placement::gemma4_vectors`
+            let attention_norm = sources.uploaded(device, &name("attn_norm.weight"), hidden)?;
+            let query_norm = sources.uploaded(device, &name("attn_q_norm.weight"), head)?;
+            layers.push(Layer {
+                sliding,
+                place,
+                head: row.head_width,
+                feed_forward,
+                query: matrix("attn_q.weight", queries, hidden)?,
+                key_value,
+                output: matrix("attn_output.weight", hidden, queries)?,
+                gate: matrix("ffn_gate.weight", feed_forward, hidden)?,
+                up: matrix("ffn_up.weight", feed_forward, hidden)?,
+                down: matrix("ffn_down.weight", hidden, feed_forward)?,
+                input_gate: matrix("inp_gate.weight", per_layer, hidden)?,
+                projection: matrix("proj.weight", hidden, per_layer)?,
+                attention_norm,
+                query_norm,
+                post_attention_norm: sources.uploaded(
+                    device,
+                    &name("post_attention_norm.weight"),
+                    hidden,
+                )?,
+                feed_forward_norm: sources.uploaded(device, &name("ffn_norm.weight"), hidden)?,
+                post_feed_forward_norm: sources.uploaded(
+                    device,
+                    &name("post_ffw_norm.weight"),
+                    hidden,
+                )?,
+                post_norm: sources.uploaded(device, &name("post_norm.weight"), hidden)?,
+                output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?[0],
+            });
+        }
+        // the shared layers read an owning layer's place, and a kernel instance exists for every head
+        if layers.iter().any(|layer| {
+            !crate::shape::GEMMA4_ATTENTION_WIDTHS.contains(&layer.head)
+                || !(size(query_heads) * size(layer.head)).is_multiple_of(256)
+        }) {
+            return Err(refused(
+                "a Gemma 4 layer's head width is not one the Metal program reads",
+            ));
+        }
+        let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
+        let table = sources.matrix(
+            tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
+            GEMMA4_Q6_K,
+            vocabulary,
+            all * per_layer,
+        )?;
+        let per_layer_projection = sources.matrix(
+            "per_layer_model_proj.weight",
+            GEMMA4_F16,
+            all * per_layer,
+            hidden,
+        )?;
+        let per_layer_norm = sources.uploaded(device, "per_layer_proj_norm.weight", per_layer)?;
+        let ones = uploaded(device, &floats(&vec![1.0_f32; size(widest_head)]))?;
+        let output_norm = sources.uploaded(device, "output_norm.weight", hidden)?;
+        let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
+            half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
+        });
+        let full_frequencies = match full_head {
+            Some(head) => divided_frequencies(
+                head,
+                f32::from_bits(block.full_rope_base_bits),
+                &sources.vector("rope_freqs.weight", head / 2)?,
+            ),
+            None => Vec::new(),
+        };
+        let figures = Figures {
+            hidden,
+            query_heads,
+            kv_heads,
+            widest_head,
+            row_elements: narrow(rows.row_elements(), "key-value elements")?,
+            pool_rows: rows.rows(),
+            vocabulary,
+            layers: all,
+            per_layer,
+        };
+        Ok((
+            Self {
+                figures,
+                layers,
+                embedding,
+                table,
+                per_layer_projection,
+                per_layer_norm,
+                ones,
+                epsilon: f32::from_bits(block.epsilon_bits),
+                embedding_scale: f32::from_bits(block.embedding_scale_bits),
+                window: block.sliding_window,
+                sliding_frequencies,
+                full_frequencies,
+                scales: PerLayerScales::of(hidden, per_layer),
+                skip_from: tenta_schedule::shared_kv::skip_from(&metadata.shape),
+                skip: true,
+                block,
+            },
+            output_norm,
+        ))
+    }
+
+    pub(crate) const fn figures(&self) -> Figures {
+        self.figures
+    }
+
+    /// The image's Gemma 4 block, which the pass's scratch is priced from.
+    pub(crate) const fn block(&self) -> &Gemma4Metadata {
+        &self.block
+    }
+
+    /// The widest feed-forward of any layer.
+    fn widest_feed_forward(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| layer.feed_forward)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The kept bound of a Gemma 4 pass role: the decode attention's partials up to theirs, every other whatever it asked.
+const fn kept_bound(role: usize) -> u64 {
+    if role == 15 {
+        crate::placement::PASS_PARTIALS_KEPT_BYTES
+    } else {
+        u64::MAX
+    }
+}
+
+/// One run's attention in a layer: the prompt walk in pieces, or the decode partials and their combine.
+#[derive(Clone, Copy)]
+enum RunAttention {
+    /// A piece of the walk: its run, its shape, its rows' bytes in the query and output roles, and whether it follows an
+    /// earlier piece of its run.
+    Piece {
+        run: usize,
+        shape: Gemma4AttentionShape,
+        at: usize,
+        length: usize,
+        follows: bool,
+    },
+    Decode {
+        run: usize,
+        shape: Gemma4AttentionShape,
+        at: usize,
+        length: usize,
+        partials_at: usize,
+    },
+}
+
+/// A run of a phase of the pass: where its rows start among the rows the pass holds, how many, and the position of the
+/// first.
+#[derive(Clone, Copy)]
+struct Span {
+    offset: usize,
+    count: usize,
+    first: usize,
+}
+
+/// **Every run's attention of a layer** of heads of `width` at the pool place `offset` (a sliding layer's `window`):
+/// the shapes and the partials' places, and the partials' bytes the layer asks.
+fn layer_attention(
+    paging: crate::shape::KvPaging,
+    (query_heads, kv_heads): (u32, u32),
+    (width, offset, window): (u32, u32, Option<u32>),
+    spans: &[Span],
+) -> AppleResult<(Vec<RunAttention>, usize)> {
+    let row_bytes = query_heads as usize * width as usize * 4;
+    let bound = crate::capability::prompt_attention_bound();
+    let mut out = Vec::with_capacity(spans.len());
+    let mut partials_end = 0_usize;
+    for (run, span) in spans.iter().enumerate() {
+        let (tokens, history) = (
+            narrow(span.count, "tokens")?,
+            narrow(span.first, "position")?,
+        );
+        let shape = |tokens: u32, history: u32| {
+            Gemma4AttentionShape::new(
+                paging,
+                (query_heads, kv_heads, width),
+                tokens,
+                history,
+                offset,
+                window,
+            )
+        };
+        if span.count >= ATTENTION_PROMPT_MIN_ROWS {
+            let piece_rows =
+                crate::kv_stream::prompt_attention_pieces(tokens, query_heads, width, bound);
+            let mut done = 0_u32;
+            while done < tokens {
+                let piece = (tokens - done).min(piece_rows);
+                out.push(RunAttention::Piece {
+                    run,
+                    shape: shape(piece, history + done)?,
+                    at: (span.offset + done as usize) * row_bytes,
+                    length: piece as usize * row_bytes,
+                    follows: done > 0,
+                });
+                done += piece;
+            }
+        } else {
+            let decode = shape(tokens, history)?;
+            out.push(RunAttention::Decode {
+                run,
+                shape: decode,
+                at: span.offset * row_bytes,
+                length: span.count * row_bytes,
+                partials_at: partials_end,
+            });
+            partials_end += decode.partials_bytes().next_multiple_of(256);
+        }
+    }
+    Ok((out, partials_end))
+}
+
+/// Encodes `build` ordered where it is the first of its group, beside the group's others after.
+fn grouped<'s, F>(batch: &mut MetalBatch<'s>, first: &mut bool, build: F) -> AppleResult<()>
+where
+    F: for<'c> FnOnce(
+            crate::device::BatchSet<'c, 's>,
+        )
+            -> Result<crate::device::MetalDispatch<'c>, crate::error::MetalError>
+        + 's,
+{
+    if std::mem::take(first) {
+        batch.encode(build)?;
+    } else {
+        batch.encode_unordered(build)?;
+    }
+    Ok(())
+}
+
+impl DenseEngine {
+    /// **One pass of Gemma 4's program over several runs at once** (tests: the engine's own roads run one multi-row run a
+    /// pass, or one row a seat), each `(seat, first, tokens)` from position `first`, at or before what its seat holds.
+    #[cfg(test)]
+    pub(crate) fn gemma4_runs(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, usize, &[u32])],
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        for &(seat, first, _) in runs {
+            self.pool.admit(seat)?;
+            if first > self.pool.held(seat) {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a run from position {first} of a seat that holds {}",
+                    self.pool.held(seat)
+                )));
+            }
+        }
+        for &(seat, first, _) in runs {
+            self.pool.set_held(seat, first);
+        }
+        let runs: Vec<(usize, &[u32])> = runs
+            .iter()
+            .map(|&(seat, _, tokens)| (seat, tokens))
+            .collect();
+        self.run_gemma4_pass(device, arena, &runs, picked)
+    }
+
+    /// Turns the prefill skip off or on (tests: the rows read answer the same bits either way).
+    #[cfg(test)]
+    pub(crate) fn set_gemma4_skip(&mut self, on: bool) {
+        if let EngineProgram::Gemma4(program) = &mut self.program {
+            program.skip = on;
+        }
+    }
+
+    /// **Gemma 4's program**, or the refusal of an operation that program alone runs.
+    pub(crate) fn gemma4(&self) -> AppleResult<&Gemma4Program> {
+        match &self.program {
+            EngineProgram::Gemma4(program) => Ok(program),
+            EngineProgram::Dense(_) => Err(AppleRefusal::NotComputed(
+                "Gemma 4's walk on an engine cut for the Llama-family program".to_owned(),
+            )),
+        }
+    }
+
+    /// **One pass of Gemma 4's program over one run per seat** (`run_pass`'s, never a verify): the shared admission and
+    /// commit around Gemma 4's walk ([`Gemma4Program`]'s order), the last row of each run answered by the engine's
+    /// picks; a pass whose picks answer nothing runs no head and stops at the skip.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn run_gemma4_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, &[u32])],
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        let (infos, tokens) = self.admit_pass(device, runs)?;
+        let count = tokens.len();
+        // a product's half copy is never one an earlier pass left
+        self.half_ready.set(false);
+        self.half_given.set(false);
+        self.i8_ready.set(false);
+        self.rows_mode = runs.len() > 1;
+        let figures = self.gemma4()?.figures();
+        let Figures {
+            hidden,
+            query_heads,
+            kv_heads,
+            widest_head,
+            vocabulary,
+            per_layer,
+            layers: layer_count,
+            ..
+        } = figures;
+        let wide = layer_count * per_layer;
+        let answered = runs.len();
+        let picked = picked.get(..answered.min(picked.len())).unwrap_or(&[]);
+        let headless = Pick::none_answered(picked);
+        crate::platform::count_headless(headless);
+        let paging = self.pool.paging();
+        // the runs before the skip, and after it (each run's last row alone, one after another)
+        let full_spans: Vec<Span> = infos
+            .iter()
+            .map(|info| Span {
+                offset: info.offset,
+                count: info.count,
+                first: info.first,
+            })
+            .collect();
+        let last_spans: Vec<Span> = infos
+            .iter()
+            .enumerate()
+            .map(|(run, info)| Span {
+                offset: run,
+                count: 1,
+                first: info.first + info.count - 1,
+            })
+            .collect();
+        let (plans, partials_bytes, skip_at, sliding_table, full_table, widest_ff) = {
+            let program = self.gemma4()?;
+            // where the skip compacts the rows: a pass of one row a run has nothing to compact
+            let skip_at = program
+                .skip_from
+                .filter(|_| program.skip && (count > answered || headless));
+            let mut plans = Vec::with_capacity(layer_count);
+            let mut partials_bytes = 0_usize;
+            for (index, layer) in program.layers.iter().enumerate() {
+                if headless && skip_at.is_some_and(|skip| index >= skip) {
+                    break;
+                }
+                let spans = if skip_at.is_some_and(|skip| index >= skip) {
+                    &last_spans
+                } else {
+                    &full_spans
+                };
+                let (plan, bytes) = layer_attention(
+                    paging,
+                    (query_heads, kv_heads),
+                    (
+                        layer.head,
+                        narrow(layer.place.offset, "place")?,
+                        layer.sliding.then_some(program.window),
+                    ),
+                    spans,
+                )?;
+                partials_bytes = partials_bytes.max(bytes);
+                plans.push(plan);
+            }
+            let positions: Vec<u32> = infos
+                .iter()
+                .flat_map(|info| info.first..info.first + info.count)
+                .map(|position| narrow(position, "position"))
+                .collect::<AppleResult<_>>()?;
+            let table_of = |frequencies: &[f64]| -> AppleResult<Vec<u8>> {
+                if frequencies.is_empty() {
+                    return Ok(vec![0; 4]);
+                }
+                let head = narrow(2 * frequencies.len(), "head")?;
+                let shape = RotaryShape::new(
+                    narrow(count, "tokens")?,
+                    1,
+                    head,
+                    head,
+                    RotaryPairing::Split,
+                )?;
+                Ok(floats(&shape.table_of(frequencies, &positions)?))
+            };
+            (
+                plans,
+                partials_bytes,
+                skip_at,
+                table_of(&program.sliding_frequencies)?,
+                table_of(&program.full_frequencies)?,
+                program.widest_feed_forward(),
+            )
+        };
+        let sliding_width = self.gemma4()?.sliding_frequencies.len() * 2;
+        let full_width = self.gemma4()?.full_frequencies.len() * 2;
+        let queries = query_heads as usize * widest_head as usize;
+        let key_values = kv_heads as usize * widest_head as usize;
+        let pick_list = stage_picks(picked)?;
+        let picks = PickBuffers::staged(self.picks.take(), device, self.pool.seats(), &pick_list)?;
+        let pick_params = picks.params_offset();
+
+        // the set: the pool's rows (keys of row `r` at `2r`, values at `2r + 1`), the pick buffers, the pass's roles
+        let mut set = std::mem::take(&mut self.caches);
+        let pick_capacity = picks.lend(&mut set);
+        let base = set.len();
+        let (pick_indices, pick_records) = (base - 2, base - 1);
+        let slot = |offset: usize| base + offset;
+        let (mut hidden_slot, mut spare_slot, normed) = (slot(0), slot(1), slot(2));
+        let (query, key, value, attended, projected) =
+            (slot(3), slot(4), slot(5), slot(6), slot(7));
+        let (gate, up, activated, last_normed, logits) =
+            (slot(8), slot(9), slot(10), slot(11), slot(12));
+        let (token_slot, sliding_slot, partials_slot, half_slot, full_slot) =
+            (slot(13), slot(14), slot(15), slot(16), slot(17));
+        let (inputs_slot, wide_a, wide_b) = (slot(18), slot(19), slot(20));
+        let outcome = (|| -> AppleResult<(PassAnswers, f64)> {
+            let rows_of = |elements: usize| (elements * count * 4).max(4);
+            for (role, bytes) in [
+                (0, rows_of(hidden)),
+                (1, rows_of(hidden)),
+                (2, rows_of(hidden)),
+                (3, rows_of(queries)),
+                (4, rows_of(key_values)),
+                (5, rows_of(key_values)),
+                (6, rows_of(queries)),
+                (7, rows_of(hidden)),
+                (8, rows_of(widest_ff.max(key_values).max(per_layer))),
+                (9, rows_of(widest_ff.max(key_values))),
+                (10, rows_of(widest_ff.max(per_layer))),
+                (11, (hidden * answered * 4).max(4)),
+                (12, (vocabulary * answered * 4).max(4)),
+            ] {
+                set.push(self.scratch.take(device, role, bytes)?);
+            }
+            set.push(
+                self.scratch.upload(
+                    device,
+                    13,
+                    &tokens
+                        .iter()
+                        .flat_map(|token| token.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?,
+            );
+            set.push(self.scratch.upload(device, 14, &sliding_table)?);
+            set.push(self.scratch.take_within(
+                device,
+                15,
+                partials_bytes.max(4),
+                kept_bound(15),
+            )?);
+            set.push(self.scratch.take(
+                device,
+                16,
+                (hidden.max(queries).max(widest_ff) * count * 2).max(4),
+            )?);
+            set.push(self.scratch.upload(device, 17, &full_table)?);
+            for role in 18..21 {
+                set.push(self.scratch.take(device, role, rows_of(wide))?);
+            }
+
+            let this: &Self = self;
+            let program = this.gemma4()?;
+            let kernels = &this.kernels;
+            let tables: Vec<MetalView<'_>> = infos
+                .iter()
+                .map(|info| this.pool.row(info.seat))
+                .collect::<AppleResult<_>>()?;
+            let epsilon = program.epsilon;
+            let rows = narrow(count, "tokens")?;
+            let mut batch = device.batch_with(&mut set, true)?;
+
+            // **The embedding and the per-layer inputs**
+            let gather = GatherShape::new(
+                crate::shape::BlockFormat::Q6K,
+                narrow(vocabulary, "vocabulary")?,
+                narrow(hidden, "width")?,
+                rows,
+            )?;
+            let embedding = this.weights(arena, program.embedding)?;
+            let embedding_scale = program.embedding_scale;
+            let hidden_values = narrow(hidden * count, "hidden values")?;
+            batch.encode(move |set| {
+                let ([tokens], [output]) = set.slots([token_slot], [hidden_slot])?;
+                kernels.gather_rows_f32(gather, embedding, tokens, output)
+            })?;
+            batch.encode(move |set| {
+                let ([], [output]) = set.slots([], [hidden_slot])?;
+                kernels.scale_in_place(hidden_values, embedding_scale, output)
+            })?;
+            this.encode_product(
+                &mut batch,
+                arena,
+                LayerSource::Arena,
+                program.per_layer_projection,
+                rows,
+                hidden_slot,
+                wide_a,
+                (half_slot, true),
+            )?;
+            let wide_values = narrow(wide * count, "per-layer values")?;
+            let wide_shape = ElementwiseShape::new(wide_values)?;
+            let scales = program.scales;
+            batch.encode(move |set| {
+                let ([x], [out]) = set.slots([wide_a], [wide_b])?;
+                kernels.encoder_elementwise_f32(wide_shape, 0, scales.projection, x, x, out)
+            })?;
+            let per_layer_norm = &program.per_layer_norm;
+            let segments = RmsNormShape::new(
+                narrow(layer_count * count, "per-layer segments")?,
+                narrow(per_layer, "per-layer width")?,
+                epsilon,
+            )?;
+            batch.encode(move |set| {
+                let ([input], [output]) = set.slots([wide_b], [wide_a])?;
+                kernels.rms_norm_f32(segments, input, per_layer_norm, output)
+            })?;
+            let table_gather = GatherShape::new(
+                crate::shape::BlockFormat::Q6K,
+                narrow(vocabulary, "vocabulary")?,
+                narrow(wide, "per-layer width")?,
+                rows,
+            )?;
+            let table = this.weights(arena, program.table)?;
+            batch.encode(move |set| {
+                let ([tokens], [output]) = set.slots([token_slot], [wide_b])?;
+                kernels.gather_rows_f32(table_gather, table, tokens, output)
+            })?;
+            batch.encode(move |set| {
+                let ([], [output]) = set.slots([], [wide_b])?;
+                kernels.scale_in_place(wide_values, scales.table, output)
+            })?;
+            batch.encode(move |set| {
+                let ([left, right], [output]) = set.slots([wide_a, wide_b], [inputs_slot])?;
+                kernels.residual_add_f32(wide_shape, left, right, output)
+            })?;
+            batch.encode(move |set| {
+                let ([], [output]) = set.slots([], [inputs_slot])?;
+                kernels.scale_in_place(wide_values, scales.sum, output)
+            })?;
+
+            // **The layers**: `n` rows held, the per-layer inputs and the angle tables where they stand now
+            let mut n = count;
+            let mut held_inputs = inputs_slot;
+            let (mut sliding_at, mut full_at, mut angles_slot) = (sliding_slot, full_slot, None);
+            let mut stopped = false;
+            for (index, (layer, plan)) in program.layers.iter().zip(&plans).enumerate() {
+                if skip_at == Some(index) {
+                    if headless {
+                        stopped = true;
+                        break;
+                    }
+                    // **the prefill skip**: each run's last row of the state, its per-layer inputs and its angles go on
+                    let mut first_dispatch = true;
+                    for (run, info) in infos.iter().enumerate() {
+                        let last = info.offset + info.count - 1;
+                        for (from, to, width) in [
+                            (hidden_slot, spare_slot, hidden),
+                            (inputs_slot, wide_a, wide),
+                        ] {
+                            let words = narrow(width, "row")?;
+                            grouped(&mut batch, &mut first_dispatch, move |set| {
+                                let ([source], [target]) = set.slots([from], [to])?;
+                                kernels.copy_f32(
+                                    words,
+                                    MetalView::new(source, last * width * 4, width * 4)?,
+                                    MetalViewMut::new(target, run * width * 4, width * 4)?,
+                                )
+                            })?;
+                        }
+                        for (from, width, start) in [
+                            (sliding_slot, sliding_width, 0),
+                            (full_slot, full_width, answered * sliding_width),
+                        ] {
+                            if width == 0 {
+                                continue;
+                            }
+                            let words = narrow(width, "angles")?;
+                            grouped(&mut batch, &mut first_dispatch, move |set| {
+                                let ([source], [target]) = set.slots([from], [wide_b])?;
+                                kernels.copy_f32(
+                                    words,
+                                    MetalView::new(source, last * width * 4, width * 4)?,
+                                    MetalViewMut::new(
+                                        target,
+                                        (start + run * width) * 4,
+                                        width * 4,
+                                    )?,
+                                )
+                            })?;
+                        }
+                    }
+                    std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                    held_inputs = wide_a;
+                    sliding_at = wide_b;
+                    full_at = wide_b;
+                    angles_slot = Some(answered * sliding_width * 4);
+                    n = answered;
+                }
+                if count <= FLUSH_MAX_ROWS && index > 0 && index.is_multiple_of(FLUSH_LAYERS) {
+                    batch.flush()?;
+                }
+                let n_rows = narrow(n, "rows")?;
+                let head = layer.head;
+                let head_usize = head as usize;
+                let norm_shape = RmsNormShape::new(n_rows, narrow(hidden, "width")?, epsilon)?;
+                let residual = ElementwiseShape::new(narrow(hidden * n, "residual")?)?;
+                // the angle table this layer reads, and where its rows start
+                let (angles, angles_at) = if layer.sliding {
+                    (sliding_at, 0)
+                } else {
+                    (full_at, angles_slot.unwrap_or(0))
+                };
+                let angles_length = n * head_usize * 4;
+                let attention_norm = &layer.attention_norm;
+                batch.encode(move |set| {
+                    let ([input], [output]) = set.slots([hidden_slot], [normed])?;
+                    kernels.rms_norm_f32(norm_shape, input, attention_norm, output)
+                })?;
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    layer.query,
+                    n_rows,
+                    normed,
+                    attended,
+                    (half_slot, true),
+                )?;
+                if let Some((key_plane, value_plane, _)) = &layer.key_value {
+                    for (plane, output) in [(*key_plane, gate), (*value_plane, up)] {
+                        this.encode_product(
+                            &mut batch,
+                            arena,
+                            LayerSource::Arena,
+                            plane,
+                            n_rows,
+                            normed,
+                            output,
+                            (half_slot, false),
+                        )?;
+                    }
+                }
+                let query_heads_norm = RmsNormShape::new(n_rows * query_heads, head, epsilon)?;
+                let query_norm = &layer.query_norm;
+                batch.encode(move |set| {
+                    let ([input], [output]) = set.slots([attended], [query])?;
+                    kernels.rms_norm_f32(query_heads_norm, input, query_norm, output)
+                })?;
+                let query_rotary =
+                    RotaryShape::new(n_rows, query_heads, head, head, RotaryPairing::Split)?;
+                batch.encode(move |set| {
+                    let ([table], [values]) = set.slots([angles], [query])?;
+                    kernels.gemma4_rotary_f32(
+                        query_rotary,
+                        values,
+                        MetalView::new(table, angles_at, angles_length)?,
+                    )
+                })?;
+                if let Some((_, _, key_norm)) = &layer.key_value {
+                    let key_heads_norm = RmsNormShape::new(n_rows * kv_heads, head, epsilon)?;
+                    let ones = &program.ones;
+                    batch.encode(move |set| {
+                        let ([input], [output]) = set.slots([gate], [key])?;
+                        kernels.rms_norm_f32(key_heads_norm, input, key_norm, output)
+                    })?;
+                    batch.encode_unordered(move |set| {
+                        let ([input], [output]) = set.slots([up], [value])?;
+                        kernels.rms_norm_f32(
+                            key_heads_norm,
+                            input,
+                            MetalView::new(ones, 0, head_usize * 4)?,
+                            output,
+                        )
+                    })?;
+                    let key_rotary =
+                        RotaryShape::new(n_rows, kv_heads, head, head, RotaryPairing::Split)?;
+                    batch.encode(move |set| {
+                        let ([table], [values]) = set.slots([angles], [key])?;
+                        kernels.gemma4_rotary_f32(
+                            key_rotary,
+                            values,
+                            MetalView::new(table, angles_at, angles_length)?,
+                        )
+                    })?;
+                    // the rows' keys and values at the layer's place of their seats' blocks (an owning layer runs
+                    // before the skip, so every row of every run)
+                    let kv_row_bytes = kv_heads as usize * head_usize * 4;
+                    let mut first_dispatch = true;
+                    for (run, info) in infos.iter().enumerate() {
+                        let append = Gemma4AttentionShape::new(
+                            paging,
+                            (query_heads, kv_heads, head),
+                            narrow(info.count, "tokens")?,
+                            narrow(info.first, "position")?,
+                            narrow(layer.place.offset, "place")?,
+                            None,
+                        )?;
+                        let table = tables[run];
+                        let (at, length) = (info.offset * kv_row_bytes, info.count * kv_row_bytes);
+                        for (source_slot, cache) in
+                            [(key, 2 * layer.place.row), (value, 2 * layer.place.row + 1)]
+                        {
+                            grouped(&mut batch, &mut first_dispatch, move |set| {
+                                let ([source], [plane]) = set.slots([source_slot], [cache])?;
+                                kernels.gemma4_kv_append(
+                                    append,
+                                    MetalView::new(source, at, length)?,
+                                    table,
+                                    plane,
+                                )
+                            })?;
+                        }
+                    }
+                }
+                // the attention over the producer's place: the walks and the partials, then the combines
+                let (keys, values) = (2 * layer.place.row, 2 * layer.place.row + 1);
+                let mut first_dispatch = true;
+                for attention in plan {
+                    match *attention {
+                        RunAttention::Piece {
+                            run,
+                            shape,
+                            at,
+                            length,
+                            follows,
+                        } => {
+                            // a run's pieces each wait for the one before; the runs' first pieces stand side by side
+                            let table = tables[run];
+                            macro_rules! walk {
+                                ($encode:ident) => {
+                                    batch.$encode(move |set| {
+                                        let ([query, keys, values], [output]) =
+                                            set.slots([query, keys, values], [attended])?;
+                                        kernels.gemma4_attention_prompt(
+                                            shape,
+                                            (MetalView::new(query, at, length)?, table),
+                                            (keys, values),
+                                            MetalViewMut::new(output, at, length)?,
+                                        )
+                                    })?
+                                };
+                            }
+                            if follows || std::mem::take(&mut first_dispatch) {
+                                walk!(encode);
+                            } else {
+                                walk!(encode_unordered);
+                            }
+                        }
+                        RunAttention::Decode {
+                            run,
+                            shape,
+                            at,
+                            length,
+                            partials_at,
+                        } => {
+                            let table = tables[run];
+                            let partials_length = shape.partials_bytes();
+                            grouped(&mut batch, &mut first_dispatch, move |set| {
+                                let ([query, keys, values], [partials]) =
+                                    set.slots([query, keys, values], [partials_slot])?;
+                                kernels.gemma4_attention_partials(
+                                    shape,
+                                    (MetalView::new(query, at, length)?, table),
+                                    (keys, values),
+                                    MetalViewMut::new(partials, partials_at, partials_length)?,
+                                )
+                            })?;
+                        }
+                    }
+                }
+                let mut first_dispatch = true;
+                for attention in plan {
+                    if let RunAttention::Decode {
+                        shape,
+                        at,
+                        length,
+                        partials_at,
+                        ..
+                    } = *attention
+                    {
+                        let partials_length = shape.partials_bytes();
+                        grouped(&mut batch, &mut first_dispatch, move |set| {
+                            let ([partials], [output]) = set.slots([partials_slot], [attended])?;
+                            kernels.gemma4_attention_combine(
+                                shape,
+                                MetalView::new(partials, partials_at, partials_length)?,
+                                MetalViewMut::new(output, at, length)?,
+                            )
+                        })?;
+                    }
+                }
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    layer.output,
+                    n_rows,
+                    attended,
+                    projected,
+                    (half_slot, true),
+                )?;
+                // `h += rms(·)·w` after each of the attention, the feed-forward and the per-layer input
+                macro_rules! add_normed {
+                    ($weight:expr) => {{
+                        let weight: &MetalBuffer = $weight;
+                        let (sum_from, sum_to) = (hidden_slot, spare_slot);
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([projected], [normed])?;
+                            kernels.rms_norm_f32(norm_shape, input, weight, output)
+                        })?;
+                        batch.encode(move |set| {
+                            let ([left, right], [output]) =
+                                set.slots([sum_from, normed], [sum_to])?;
+                            kernels.residual_add_f32(residual, left, right, output)
+                        })?;
+                    }};
+                }
+                add_normed!(&layer.post_attention_norm);
+                std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                let feed_forward_norm = &layer.feed_forward_norm;
+                batch.encode(move |set| {
+                    let ([input], [output]) = set.slots([hidden_slot], [normed])?;
+                    kernels.rms_norm_f32(norm_shape, input, feed_forward_norm, output)
+                })?;
+                for (plane, output, convert) in [(layer.gate, gate, true), (layer.up, up, false)] {
+                    this.encode_product(
+                        &mut batch,
+                        arena,
+                        LayerSource::Arena,
+                        plane,
+                        n_rows,
+                        normed,
+                        output,
+                        (half_slot, convert),
+                    )?;
+                }
+                let gated = ElementwiseShape::new(narrow(layer.feed_forward * n, "gated")?)?;
+                batch.encode(move |set| {
+                    let ([gate, up], [output]) = set.slots([gate, up], [activated])?;
+                    kernels.gemma4_gelu_gate_f32(gated, None, gate, up, output)
+                })?;
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    layer.down,
+                    n_rows,
+                    activated,
+                    projected,
+                    (half_slot, true),
+                )?;
+                add_normed!(&layer.post_feed_forward_norm);
+                std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added, then the layer's scale
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    layer.input_gate,
+                    n_rows,
+                    hidden_slot,
+                    gate,
+                    (half_slot, true),
+                )?;
+                let per_layer_gated = ElementwiseShape::new(narrow(per_layer * n, "per-layer")?)?;
+                let (layer_at, layer_length) =
+                    (index * per_layer * 4, (n * wide - index * per_layer) * 4);
+                let strides = (
+                    narrow(per_layer, "per-layer")?,
+                    narrow(wide, "per-layer rows")?,
+                );
+                batch.encode(move |set| {
+                    let ([gate, inputs], [output]) = set.slots([gate, held_inputs], [activated])?;
+                    kernels.gemma4_gelu_gate_f32(
+                        per_layer_gated,
+                        Some(strides),
+                        gate,
+                        MetalView::new(inputs, layer_at, layer_length)?,
+                        output,
+                    )
+                })?;
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    layer.projection,
+                    n_rows,
+                    activated,
+                    projected,
+                    (half_slot, true),
+                )?;
+                add_normed!(&layer.post_norm);
+                let (output_scale, scaled) = (layer.output_scale, narrow(hidden * n, "hidden")?);
+                batch.encode(move |set| {
+                    let ([], [output]) = set.slots([], [spare_slot])?;
+                    kernels.scale_in_place(scaled, output_scale, output)
+                })?;
+                std::mem::swap(&mut hidden_slot, &mut spare_slot);
+            }
+            if !stopped && !headless {
+                // the last row of each run: compacted by the skip to row `run`, else where its run ends
+                let compacted = skip_at.is_some();
+                let last_norm = RmsNormShape::new(1, narrow(hidden, "width")?, epsilon)?;
+                let output_norm = &this.output_norm;
+                let mut first_dispatch = true;
+                for (run, info) in infos.iter().enumerate() {
+                    let last = if compacted {
+                        run
+                    } else {
+                        info.offset + info.count - 1
+                    };
+                    grouped(&mut batch, &mut first_dispatch, move |set| {
+                        let ([input], [output]) = set.slots([hidden_slot], [last_normed])?;
+                        kernels.rms_norm_f32(
+                            last_norm,
+                            MetalView::new(input, last * hidden * 4, hidden * 4)?,
+                            output_norm,
+                            MetalViewMut::new(output, run * hidden * 4, hidden * 4)?,
+                        )
+                    })?;
+                }
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    program.embedding,
+                    narrow(answered, "answered rows")?,
+                    last_normed,
+                    logits,
+                    (half_slot, true),
+                )?;
+                encode_picks(
+                    &mut batch,
+                    kernels,
+                    (pick_list.greedy.len(), pick_list.sampled.len()),
+                    vocabulary,
+                    pick_params,
+                    (logits, pick_indices, pick_records),
+                )?;
+            }
+            let gpu_seconds = batch.finish()?.gpu_seconds;
+            if headless {
+                return Ok((
+                    PassAnswers {
+                        vocabulary,
+                        ..PassAnswers::default()
+                    },
+                    gpu_seconds,
+                ));
+            }
+            Ok((
+                read_answers(
+                    &set[logits],
+                    &set[pick_records],
+                    vocabulary,
+                    answered,
+                    picked,
+                )?,
+                gpu_seconds,
+            ))
+        })();
+        for (role, buffer) in set.drain(base..).enumerate() {
+            self.scratch.keep_within(role, buffer, kept_bound(role));
+        }
+        self.picks = PickBuffers::take_back(&mut set, pick_capacity);
+        self.caches = set;
+        self.rows_mode = false;
+        let (answer, gpu_seconds) = outcome?;
+        self.commit_pass(&infos, gpu_seconds);
+        Ok(answer)
+    }
+}

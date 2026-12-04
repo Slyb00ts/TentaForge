@@ -9,8 +9,8 @@
 //! module reads the Gemma 4 text block from the `gemma4.*` keys (the per-layer table derived from the layer pattern and
 //! the shared key/value count), names every tensor as a source in its own encoding, and lets `tenta-execution-artifact`
 //! place them and encode the metadata. `ManifestProducer::produce_gemma4` cuts the leaves of the payloads, which the
-//! profile keeps unchanged, and finalizes the manifest. No backend has the engine yet: each refuses the profile at its
-//! load with [`tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED`].
+//! profile keeps unchanged, and finalizes the manifest. A backend whose engine runs the profile admits it at its load
+//! (the Apple GPU's dense engine, ADR-0016 amendment of 2026-12-02, slice 7); every other refuses it by name.
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::{ContentHash, FrozenModelProfile, SchemaId};

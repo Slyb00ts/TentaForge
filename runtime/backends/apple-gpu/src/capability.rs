@@ -121,6 +121,28 @@ pub(crate) fn note_opened_probe(hand_layout: bool, ordered: bool, working_set: u
     );
 }
 
+/// **The class of the device this process opened, by what its open-time probes answered** (tests: the key of a golden
+/// file, as NVIDIA's goldens are keyed by architecture): the matrix unit's operand layout (`hand` mapped, or `plain`)
+/// and its accumulation (`ordered`, or `unordered`), or `None` before a device with matrix units is opened.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn opened_device_class() -> Option<&'static str> {
+    let probe = OPENED_PROBE.load(std::sync::atomic::Ordering::Relaxed);
+    if probe & 1 == 0 {
+        return None;
+    }
+    Some(match (probe & 2 != 0, probe & 4 != 0) {
+        (true, true) => "hand-ordered",
+        (true, false) => "hand-unordered",
+        (false, true) => "plain-ordered",
+        (false, false) => "plain-unordered",
+    })
+}
+
 /// **The read rates measured on one device, by what it answers at its open** (`(hand-mapped layout, ordered
 /// accumulation, the working set it recommends, drive bytes a second, device bytes a second)`), never by a family
 /// name. The two probes name the matrix unit's class and the working set the memory the device was built with, so a

@@ -891,6 +891,19 @@ mod imp {
                     streaming,
                 )
                 .map(|engine| Self::Dense(Box::new(engine))),
+                // **Gemma 4's text decoder runs its program of the dense engine** (ADR-0016 amendment of 2026-12-02,
+                // slice 7): its class is the mixed schedule's, its seats, pool and words the dense engine's
+                tenta_schedule::mixed::SCHEDULE_MIXED if metadata.gemma4.is_some() => {
+                    crate::engine::DenseEngine::new(
+                        device.metal(),
+                        metadata,
+                        constants,
+                        weights_base,
+                        seats,
+                        streaming,
+                    )
+                    .map(|engine| Self::Dense(Box::new(engine)))
+                }
                 tenta_schedule::mixed::SCHEDULE_MIXED
                     if crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
                         &metadata.shape,
@@ -1313,6 +1326,8 @@ mod imp {
                 // a pool whose seats rewind holds the tier too (ADR-0069's amendment of 2026-11-25): its steps ask the
                 // shared write word before each pass (`crate::pool_spill::write_ready`)
                 Self::Dense(engine) => {
+                    // Gemma 4's program reads no stage window: refused before the store is attached
+                    engine.admit_disk_tier()?;
                     crate::pool_spill::attach_disk_store(
                         &mut **engine,
                         directory,
@@ -3094,7 +3109,9 @@ mod imp {
         metadata: &tenta_execution_artifact::ResidentMetadata,
         page: u64,
     ) -> crate::refusal::AppleResult<Option<u64>> {
+        // Gemma 4's program has no W8A8 prompt product (`DenseEngine::set_prompt_int8` refuses it by name)
         if metadata.vision.is_some()
+            || metadata.gemma4.is_some()
             || crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
                 &metadata.shape,
             ))

@@ -207,19 +207,173 @@ pub const fn cache_encodings() -> CacheEncodingRowRepr {
     }
 }
 
-/// **A Gemma 4 text shape's working set waits for its program** (ADR-0016 amendment of 2026-12-02, slice 7):
-/// `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
-/// layers hold), never a price, and the working set is the program's own buffers, which land with Gemma as a program
-/// of the dense engine; until then the working set refuses the shape by the engine's sentence. The block word prices it
-/// by its rows ([`gemma4_block_bytes`]). The shape is recognised by the one recognition,
-/// `tenta_pool_runtime::closed_gemma4`.
-fn refuse_gemma4_text(shape: &ModelShapeRepr) -> AppleResult<()> {
-    if tenta_pool_runtime::closed_gemma4(shape).is_some() {
-        return Err(AppleRefusal::PlacementUnanswered(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
-        ));
+/// **Gemma 4's pass widths** (profile kind 16, ADR-0016 amendment of 2026-12-02, slice 7): the elements a row of each
+/// of the dense engine's Gemma 4 pass roles holds (`crate::engine` `gemma4`), read from the block alone, so the working
+/// set the host is answered before a load and the scratch the engine cuts after it are one figure. The query, key/value
+/// and feed-forward roles hold the widest layer's; the per-layer inputs every layer's; the two angle tables a cosine and
+/// a sine of every pair of a sliding and of a full head. `None` for a block of no layer or sizes past sixty-four bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gemma4PassWidths {
+    pub(crate) hidden: u64,
+    pub(crate) queries: u64,
+    pub(crate) key_values: u64,
+    pub(crate) feed_forward: u64,
+    pub(crate) per_layer: u64,
+    pub(crate) per_layer_inputs: u64,
+    pub(crate) sliding_angles: u64,
+    pub(crate) full_angles: u64,
+    pub(crate) widest_head: u64,
+    pub(crate) vocabulary: u64,
+}
+
+impl Gemma4PassWidths {
+    pub(crate) fn of(block: &tenta_execution_artifact::Gemma4Metadata) -> Option<Self> {
+        let head_of = |full: bool| {
+            block
+                .layers
+                .iter()
+                .filter(|layer| {
+                    (layer.attention == tenta_execution_artifact::GEMMA4_FULL_ATTENTION) == full
+                })
+                .map(|layer| u64::from(layer.head_width))
+                .max()
+        };
+        let widest_head = block
+            .layers
+            .iter()
+            .map(|layer| u64::from(layer.head_width))
+            .max()?;
+        let feed_forward = block
+            .layers
+            .iter()
+            .map(|layer| u64::from(layer.feed_forward))
+            .max()?;
+        let per_layer = u64::from(block.per_layer_input);
+        Some(Self {
+            hidden: u64::from(block.hidden),
+            queries: u64::from(block.query_heads).checked_mul(widest_head)?,
+            key_values: u64::from(block.kv_heads).checked_mul(widest_head)?,
+            feed_forward,
+            per_layer,
+            per_layer_inputs: per_layer.checked_mul(block.layers.len() as u64)?,
+            sliding_angles: head_of(false).unwrap_or(0),
+            full_angles: head_of(true).unwrap_or(0),
+            widest_head,
+            vocabulary: u64::from(block.vocabulary),
+        })
     }
-    Ok(())
+
+    /// The widest input a product of the pass reads (the half copy's row): the hidden row, the attended heads or the
+    /// gated feed-forward.
+    pub(crate) fn widest_input(self) -> u64 {
+        self.hidden.max(self.queries).max(self.feed_forward)
+    }
+}
+
+/// **The dense engine's Gemma 4 pass scratch, kept from pass to pass** (the memory contract's C1.3), each role at the
+/// widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`]), in bytes before page rounding, in
+/// role order ([`GEMMA4_PASS_SCRATCH_ROLES`]): the hidden row, its spare and the normed rows; the queries, keys and values
+/// (the widest layer's); the attended heads (the raw queries first); the projected row; the gate (the raw keys and the
+/// per-layer gate too), the up (the raw values too) and the activated feed-forward (the gated per-layer input too); the last normed
+/// rows and the logits at the widest answer ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the
+/// decode attention's partials at their kept bound; the half copy of the widest product input; the full layers' angle
+/// table; the per-layer inputs and the two per-layer rows they are made in. `None` past sixty-four bits.
+pub(crate) fn gemma4_pass_scratch_buffers(
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    chunk: u64,
+) -> Option<Vec<u64>> {
+    let widths = Gemma4PassWidths::of(block)?;
+    let pass = pass_rows(chunk);
+    let rows = |elements: u64| elements.checked_mul(pass)?.checked_mul(4);
+    let buffers = vec![
+        rows(widths.hidden)?,
+        rows(widths.hidden)?,
+        rows(widths.hidden)?,
+        rows(widths.queries)?,
+        rows(widths.key_values)?,
+        rows(widths.key_values)?,
+        rows(widths.queries)?,
+        rows(widths.hidden)?,
+        rows(
+            widths
+                .feed_forward
+                .max(widths.key_values)
+                .max(widths.per_layer),
+        )?,
+        rows(widths.feed_forward.max(widths.key_values))?,
+        rows(widths.feed_forward.max(widths.per_layer))?,
+        widths
+            .hidden
+            .checked_mul(PASS_ANSWER_ROWS)?
+            .checked_mul(4)?,
+        widths
+            .vocabulary
+            .checked_mul(PASS_ANSWER_ROWS)?
+            .checked_mul(4)?,
+        pass.checked_mul(4)?,
+        rows(widths.sliding_angles)?.max(4),
+        PASS_PARTIALS_KEPT_BYTES,
+        widths.widest_input().checked_mul(pass)?.checked_mul(2)?,
+        rows(widths.full_angles)?.max(4),
+        rows(widths.per_layer_inputs)?,
+        rows(widths.per_layer_inputs)?,
+        rows(widths.per_layer_inputs)?,
+    ];
+    debug_assert_eq!(buffers.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
+    Some(buffers)
+}
+
+/// **The Gemma 4 pass's role of each entry of [`gemma4_pass_scratch_buffers`]**: in the set's order, the decode
+/// attention's partials (role `15`) kept up to their bound, every other role whatever a pass asked.
+pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+];
+
+/// **The vectors the dense engine uploads for Gemma 4's program**, in elements, in the order it uploads them: each
+/// layer's attention norm, query head norm, an owning layer's key head norm, its post-attention, feed-forward,
+/// post-feed-forward and post norms; the per-layer projection's norm, the value norm's weight of ones (the widest head)
+/// and the output norm. `None` for a block of no layer.
+pub(crate) fn gemma4_vectors(block: &tenta_execution_artifact::Gemma4Metadata) -> Option<Vec<u64>> {
+    let widths = Gemma4PassWidths::of(block)?;
+    let mut vectors = Vec::with_capacity(7 * block.layers.len() + 3);
+    for (index, layer) in block.layers.iter().enumerate() {
+        let head = u64::from(layer.head_width);
+        vectors.extend([widths.hidden, head]);
+        if layer.producer as usize == index {
+            vectors.push(head);
+        }
+        vectors.extend([widths.hidden; 4]);
+    }
+    vectors.extend([widths.per_layer, widths.widest_head, widths.hidden]);
+    Some(vectors)
+}
+
+/// **Every buffer the dense engine allocates for Gemma 4's program**, for `seats` seats of `positions` positions and
+/// passes of at most `chunk` tokens, in bytes before page rounding: the pool cut whole (a keys and a values buffer a
+/// `KvRows` row, first, as the engine's caches stand), the uploaded vectors ([`gemma4_vectors`]), the block table, the
+/// two pick buffers and the pass's kept scratch ([`gemma4_pass_scratch_buffers`]). `None` past sixty-four bits.
+fn gemma4_engine_buffers(
+    shape: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::Gemma4Metadata,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+) -> Option<Vec<u64>> {
+    let rows = tenta_pool_runtime::KvRows::of(shape)?;
+    let blocks = positions.div_ceil(METAL_BLOCK_POSITIONS).max(1);
+    let cache = (rows.row_elements() as u64)
+        .checked_mul(METAL_BLOCK_POSITIONS)?
+        .checked_mul(blocks)?
+        .checked_mul(seats)?
+        .checked_mul(2)?;
+    let mut buffers = vec![cache; 2 * rows.rows()];
+    for elements in gemma4_vectors(block)? {
+        buffers.push(elements.checked_mul(4)?);
+    }
+    buffers.push(block_table_bytes(seats, positions)?);
+    buffers.extend(pick_buffers(seats)?);
+    buffers.extend(gemma4_pass_scratch_buffers(block, chunk)?);
+    Some(buffers)
 }
 
 /// **A Gemma 4 pool's block** (profile kind 16, ADR-0016 amendment of 2026-12-02, slice 7): the
@@ -544,6 +698,12 @@ pub(crate) fn engine_buffers(
     }
     if seats == 0 {
         return Err(unanswered());
+    }
+    // **A Gemma 4 text shape runs Gemma 4's program of the dense engine**: its own list, priced from its honest shape
+    // and block (`tenta_pool_runtime::closed_gemma4`, the one recognition)
+    if let Some((honest, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+        return gemma4_engine_buffers(&honest, &block, seats, positions, chunk)
+            .ok_or_else(unanswered);
     }
     if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
         return crate::encoder_layout::encoder_buffers(shape, seats, positions)
@@ -1414,7 +1574,6 @@ fn working_set_and_parts(
     chunk: u64,
     page: u64,
 ) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
-    refuse_gemma4_text(shape)?;
     let past_sixty_four =
         || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
     let buffers = engine_buffers(shape, seats, positions, chunk)?;
@@ -1424,9 +1583,11 @@ fn working_set_and_parts(
         KvBlockBytesRepr::ENCODING_FP16,
     )?
     .cache_layers;
+    // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a pool row
+    let gemma = tenta_pool_runtime::closed_gemma4(shape).map(|(_, block)| block);
     let encoder = crate::encoder_layout::EncoderFamily::of(shape);
     let hybrid = shape.recurrence_present != 0 && encoder.is_none();
-    let dense = shape.recurrence_present == 0 && encoder.is_none();
+    let dense = shape.recurrence_present == 0 && encoder.is_none() && gemma.is_none();
     let hybrid_widths = if hybrid {
         Some(hybrid_widths_of(shape).ok_or_else(past_sixty_four)?)
     } else {
@@ -1478,6 +1639,7 @@ fn working_set_and_parts(
             )
             .ok_or_else(past_sixty_four)?
             .len(),
+        (None, None) if gemma.is_some() => GEMMA4_PASS_SCRATCH_ROLES.len(),
         (None, None) => DENSE_PASS_SCRATCH_ROLES.len(),
     };
     let tables_from = if mode == PoolMode::Seats && hybrid {
@@ -1762,19 +1924,14 @@ mod gemma4_text_tests {
     /// **A Gemma 4 text shape's pool block is its rows'** (ADR-0016 amendment of 2026-12-02, slice 7): the block word
     /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`), 16 positions a block (294,912 bytes a block, the
     /// figure NVIDIA's word answers), never the wire shape's 35 layers of 512, and refuses the narrow pair by name; the
-    /// working set, the program's own buffers, refuses the shape by the engine's sentence until the program lands;
-    /// Bielik's shape still answers as it did.
+    /// working set is the program's own list: its caches first (a keys and a values buffer a row, each the pool cut whole),
+    /// then the vectors, the table, the picks and Gemma 4's pass scratch, of which the working set holds everything but
+    /// the caches; Bielik's shape still answers as it did.
     ///
-    /// **Mutation caught:** the block word reading the wire shape's figures (35 cache layers), a narrow pair answered, or
-    /// the working set's call of `refuse_gemma4_text` dropped (it sizes the wire shape's buffers).
+    /// **Mutation caught:** the block word reading the wire shape's figures (35 cache layers), a narrow pair answered, the
+    /// list priced as the Llama-family engine's (four buffers a layer), or the caches counted in the working set.
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
-        let refused = |outcome: AppleResult<()>| match outcome {
-            Err(AppleRefusal::PlacementUnanswered(why)) => {
-                assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
-            }
-            other => panic!("{other:?}"),
-        };
         for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {
             let repr = shape_repr(&shape);
@@ -1809,7 +1966,24 @@ mod gemma4_text_tests {
                 ),
                 Err(AppleRefusal::PlacementUnanswered(why)) if why.contains("half precision alone")
             ));
-            refused(working_set(PoolMode::Seats, &repr, 1, 4096, 256, 16_384).map(|_| ()));
+            let buffers = engine_buffers(&repr, 1, 4096, 256).expect("the program's buffers");
+            let cache = rows.row_elements() as u64 * 4096 * 2;
+            assert!(
+                buffers[..2 * rows.rows()]
+                    .iter()
+                    .all(|bytes| *bytes == cache)
+            );
+            let (_, block) = tenta_pool_runtime::closed_gemma4(&repr).expect("a Gemma 4 shape");
+            let scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
+            assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
+            assert_eq!(buffers[buffers.len() - scratch.len()..], scratch[..]);
+            let held: u64 = buffers[2 * rows.rows()..]
+                .iter()
+                .map(|bytes| charged(*bytes, 16_384))
+                .sum();
+            let priced =
+                working_set(PoolMode::Seats, &repr, 1, 4096, 256, 16_384).expect("the working set");
+            assert_eq!(priced.budgeted, held, "{priced:?}");
         }
         let bielik = shape_repr(&tenta_execution_artifact::dense_native_shapes()[0]);
         kv_block_bytes(

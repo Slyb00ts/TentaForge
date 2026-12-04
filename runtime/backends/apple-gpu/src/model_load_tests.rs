@@ -246,6 +246,31 @@ fn the_capability_row_is_what_the_metal_kernels_read() {
         .expect("a row the host admits");
 }
 
+/// **Gemma 4's text decoder is computed** (ADR-0016 amendment of 2026-12-02, slice 7): `computed_profile`, which both the
+/// capability row and a load's begin ask, admits profile `gemma4-text`; its row advertises the F16 (2) and `Q4_0` (108)
+/// codes the file stores, on the mixed schedule's class 1, and the host admits the row; no other profile may name those
+/// two codes.
+///
+/// **Mutation caught:** the profile left out of `RUN_PROFILES` (refused as not run), `Q4_0` or F16 admitted for every
+/// profile (`computes` answers them), or the row cut on the dense class.
+#[test]
+fn the_gemma4_text_profile_is_computed() {
+    let reference = reference(tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME);
+    model_load::computed_profile(&reference).expect("the Gemma 4 text profile is computed");
+    let row = capability_row(&reference).expect("its row");
+    row.validate(&reference).expect("a row the host admits");
+    assert!(row.advertises(tenta_core_types::encoding_code::Q4_0_SOURCE));
+    assert!(row.advertises(tenta_execution_artifact::GEMMA4_F16));
+    assert_eq!(
+        row.supported_schedule_classes,
+        1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
+    );
+    assert!(
+        !model_load::computes(tenta_core_types::encoding_code::Q4_0_SOURCE)
+            && !model_load::computes(tenta_execution_artifact::GEMMA4_F16)
+    );
+}
+
 /// **A profile this backend has no run of is refused**: every registered profile has a run
 /// recorded in `RUN_PROFILES` (the 27B's `amd-qwen38-mixed` since its frozen sequence ran on Metal),
 /// so the refusal is shown on a reference that names no registered profile, and the list is shown
@@ -256,7 +281,7 @@ fn the_capability_row_is_what_the_metal_kernels_read() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 4] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
@@ -266,7 +291,6 @@ fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
             "qwen4-exp",
             "no Metal engine for the routed-stream schedule class",
         ),
-        ("gemma4-text", "no Metal engine for Gemma 4's text decoder"),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES

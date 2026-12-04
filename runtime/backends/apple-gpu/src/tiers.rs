@@ -176,6 +176,7 @@ pub(crate) fn streaming_window(
     page: u64,
 ) -> AppleResult<StreamingWindowRepr> {
     refuse_streaming_a_resident_engine(manifest.schedule_class)?;
+    refuse_streaming_a_resident_profile(&manifest.profile.name)?;
     if slots != STAGING_SLOTS as u64 {
         return Err(AppleRefusal::NotComputed(format!(
             "this backend stages streamed layers through {STAGING_SLOTS} slots and answers for no \
@@ -211,17 +212,24 @@ pub(crate) fn refuse_streaming_an_encoder(
     ))
 }
 
-/// **The post-norm encoder reads its planes in place and streams none** (kind 15, `crate::post_norm`): a host that set
-/// a disk tier on it is refused by name before the arena is placed, as an encoder is.
-pub(crate) fn refuse_streaming_a_post_norm_encoder(profile: &str) -> AppleResult<()> {
-    if profile != tenta_execution_artifact::POST_NORM_PROFILE_NAME {
-        return Ok(());
+/// **A profile whose engine reads its planes in place streams none**: the post-norm encoder (kind 15,
+/// `crate::post_norm`) and Gemma 4's program of the dense engine (kind 16, whose walk reads no staging slot yet). A host
+/// that asked the window or set a disk tier on one is refused by name before the arena is placed, as an encoder is.
+pub(crate) fn refuse_streaming_a_resident_profile(profile: &str) -> AppleResult<()> {
+    if profile == tenta_execution_artifact::POST_NORM_PROFILE_NAME {
+        return Err(AppleRefusal::NotComputed(
+            "a post-norm encoder reads its planes in place and streams none: one past the device's memory is not run \
+             by this backend"
+                .to_owned(),
+        ));
     }
-    Err(AppleRefusal::NotComputed(
-        "a post-norm encoder reads its planes in place and streams none: one past the device's memory is not run \
-         by this backend"
-            .to_owned(),
-    ))
+    if profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+        return Err(AppleRefusal::NotComputed(format!(
+            "{}: a Gemma 4 text model past the device's memory is not run by this backend",
+            crate::refusal::STREAMED_GEMMA4
+        )));
+    }
+    Ok(())
 }
 
 /// **The dense and the hybrid engine stream layers**: a manifest of another schedule class (a speech

@@ -25,6 +25,7 @@ use crate::shape::{
     PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
 };
 mod dflash;
+pub(crate) mod gemma4;
 mod picks;
 mod seat_image;
 mod transfer;
@@ -125,11 +126,10 @@ pub(crate) const fn kernel_block_bytes(kind: Kind) -> usize {
         // FP8 E4M3 a row's step: 256 one-byte codes (the row scales follow the codes); no Metal
         // kernel reads it yet (`format_of` refuses it by name).
         Kind::Fp8 => 256,
-        // `Q4_0` eight blocks a 256-value step (Gemma 4's file); no Metal kernel reads it yet
-        // (`format_of` refuses it by name).
-        Kind::Q40 => 144,
-        // a row-major half-precision step (Gemma 4's file); refused by `format_of` as `Q4_0` is
-        Kind::F16 => 512,
+        // `Q4_0` eight blocks a 256-value step, as Gemma 4's file stores it (`q4_0_product`)
+        Kind::Q40 => BlockFormat::Q40.block_bytes(),
+        // a row-major half-precision step, Gemma 4's per-layer projection (`f16_product`)
+        Kind::F16 => BlockFormat::F16.block_bytes(),
         Kind::Affine(setting) => setting.step_bytes(),
     }
 }
@@ -143,13 +143,8 @@ pub(crate) fn format_of(kind: Kind) -> AppleResult<BlockFormat> {
         Kind::Nvfp4 => Ok(BlockFormat::Nvfp4),
         Kind::Mxfp4 => Ok(BlockFormat::Mxfp4),
         Kind::Bf16 => Ok(BlockFormat::Bf16),
-        Kind::Q40 => Err(AppleRefusal::NotComputed(
-            "a Q4_0 plane as the file stores it: the Apple GPU has no kernel for it yet".to_owned(),
-        )),
-        Kind::F16 => Err(AppleRefusal::NotComputed(
-            "a row-major F16 plane as the file stores it: the Apple GPU has no kernel for it yet"
-                .to_owned(),
-        )),
+        Kind::Q40 => Ok(BlockFormat::Q40),
+        Kind::F16 => Ok(BlockFormat::F16),
         Kind::Fp8 => Err(AppleRefusal::NotComputed(
             "an FP8 E4M3 plane of one scale a row (resident code 199): the Apple GPU has no kernel \
              for it yet"
@@ -185,17 +180,30 @@ pub(crate) fn uploaded(device: &MetalDevice, bytes: &[u8]) -> AppleResult<MetalB
 /// running them side by side; the bits are the same.
 pub(crate) const ATTENTION_PROMPT_MIN_ROWS: usize = 32;
 
+/// **What a dense engine's pass computes** (ADR-0016 amendment of 2026-12-02, slice 7): the seats, the pool and its block
+/// table, the chunking, the batching, the picks and the plugin words are the engine's whatever the program; only the walk
+/// of the layers and the pass's scratch are the program's.
+pub(crate) enum EngineProgram {
+    /// The Llama-family decoder of `tenta_schedule::dense::dense_plan` (Bielik and its kin): a pool row a layer.
+    Dense(Box<DensePlan>),
+    /// Gemma 4's text decoder ([`gemma4::Gemma4Program`]): a pool row a `tenta_pool_runtime::KvRows` row, each owning
+    /// layer's keys and values at its place in one.
+    Gemma4(Box<gemma4::Gemma4Program>),
+}
+
 /// **One seat of a dense model on the Metal device.**
 pub(crate) struct DenseEngine {
     kernels: KernelSet,
-    plan: DensePlan,
+    program: EngineProgram,
     /// Where the weights span starts in the arena: every plane offset is relative to it.
     weights_base: usize,
+    /// The Llama-family layers' norms (empty under Gemma 4, whose layers hold their own).
     attention_norms: Vec<MetalBuffer>,
     feed_forward_norms: Vec<MetalBuffer>,
+    /// The output norm the head reads, whatever the program.
     output_norm: MetalBuffer,
-    /// The seat's key-value cache, one paged f16 buffer each: the keys of layer `l` at `2l`, its
-    /// values at `2l + 1`.
+    /// The seat's key-value cache, one paged f16 buffer each: the keys of pool row `r` at `2r`, its values at `2r + 1`
+    /// (a pool row is a layer of the Llama-family program, a `KvRows` row of Gemma 4's).
     caches: Vec<MetalBuffer>,
     /// **The workspace's seats over one shared paged pool** (TF-P02-077 slice S2): each seat's
     /// block table row and the positions it holds; the caches above are cut for the pool.
@@ -258,6 +266,28 @@ pub(crate) struct DenseEngine {
 /// key, value, attended, projected), the three feed-forward roles, the last normed rows, the logits, the tokens, the rotary
 /// table, the split attention's partials, the half copy, the three W8A8 roles and the capture.
 const PASS_ROLES: usize = 21;
+
+/// **One run of a pass**: its seat, where it starts, how many rows it has and where they start among the pass's rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassRun {
+    pub(crate) seat: usize,
+    pub(crate) first: usize,
+    pub(crate) count: usize,
+    pub(crate) offset: usize,
+}
+
+/// **What a program hands the engine it is cut into** ([`DenseEngine::assemble`]): the pool's row width and rows, the
+/// heads, the norms the engine holds, the streamed run and the pass's scratch roles.
+struct Cut<'a> {
+    row_elements: u32,
+    pool_rows: usize,
+    /// Query heads, key/value heads and the head width (the widest head under Gemma 4).
+    heads: (u32, u32, u32),
+    /// The attention norms, the feed-forward norms and the output norm.
+    norms: (Vec<MetalBuffer>, Vec<MetalBuffer>, MetalBuffer),
+    streaming: Option<&'a tenta_pool_runtime::weights::WeightPlan>,
+    pass_roles: usize,
+}
 /// **The planes the dense engine's W8A8 product rewrites** (`hybrid::i8`): every product of the layers but the down
 /// projection ([`crate::hybrid::i8::DOWN_IN_HALF`]). One list for the engine that makes the copies and for the
 /// working set that prices them.
@@ -318,10 +348,13 @@ impl DenseEngine {
     #[cfg(test)]
     pub(crate) fn report_host_backings(&self) {
         let owner = "dense-until-host-owner-and-final-binding-drop";
-        crate::host_backings::vector(owner, "plan.layers", &self.plan.layers);
-        crate::host_backings::vector(owner, "plan.output_norm", &self.plan.output_norm);
-        crate::host_backings::vector(owner, "plan.arena_sources", &self.plan.arena_sources);
-        for (index, layer) in self.plan.layers.iter().enumerate() {
+        let EngineProgram::Dense(plan) = &self.program else {
+            return;
+        };
+        crate::host_backings::vector(owner, "plan.layers", &plan.layers);
+        crate::host_backings::vector(owner, "plan.output_norm", &plan.output_norm);
+        crate::host_backings::vector(owner, "plan.arena_sources", &plan.arena_sources);
+        for (index, layer) in plan.layers.iter().enumerate() {
             crate::host_backings::vector(
                 owner,
                 &format!("plan.layer[{index}].attention_norm"),
@@ -337,7 +370,8 @@ impl DenseEngine {
 
     /// The engine for the dense model `metadata` describes, over an arena whose weights span starts
     /// at `weights_base` and whose constants span is `constants`: `seats.seats` seats of
-    /// `seats.window` positions over a pool of `seats.pool_blocks` blocks.
+    /// `seats.window` positions over a pool of `seats.pool_blocks` blocks. A Gemma 4 text image
+    /// (`metadata.gemma4`) is cut with its own program ([`gemma4::Gemma4Program`]) over the same seats and pool.
     pub(crate) fn new(
         device: &MetalDevice,
         metadata: &tenta_execution_artifact::ResidentMetadata,
@@ -346,6 +380,36 @@ impl DenseEngine {
         seats: crate::placement::SeatPlan,
         streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
     ) -> AppleResult<Self> {
+        if metadata.gemma4.is_some() {
+            // **no Gemma 4 layer streams yet** (no prompt part of its program reads a staging slot): refused by name
+            // before anything is allocated
+            if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
+                return Err(AppleRefusal::StreamedEngine(
+                    crate::refusal::STREAMED_GEMMA4,
+                ));
+            }
+            if seats.cache != crate::placement::CacheKind::Half {
+                return Err(AppleRefusal::PrecisionRefused(
+                    gemma4::GEMMA4_FP8_CACHE_REFUSED.to_owned(),
+                ));
+            }
+            let (program, output_norm) = gemma4::Gemma4Program::new(device, metadata, constants)?;
+            let figures = program.figures();
+            return Self::assemble(
+                device,
+                EngineProgram::Gemma4(Box::new(program)),
+                weights_base,
+                seats,
+                Cut {
+                    row_elements: figures.row_elements,
+                    pool_rows: figures.pool_rows,
+                    heads: (figures.query_heads, figures.kv_heads, figures.widest_head),
+                    norms: (Vec::new(), Vec::new(), output_norm),
+                    streaming: None,
+                    pass_roles: gemma4::GEMMA4_PASS_ROLES,
+                },
+            );
+        }
         let mut plan = dense_plan(metadata, constants, kernel_block_bytes)
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
         let query_heads = narrow(plan.shape.query_heads, "query heads")?;
@@ -366,15 +430,61 @@ impl DenseEngine {
             plan.shape.kv_elements / head_width as usize,
             "key-value heads",
         )?;
-        let mut pool = crate::seats::SeatPool::new(
-            device,
+        let mut attention_norms = Vec::with_capacity(plan.layer_count);
+        let mut feed_forward_norms = Vec::with_capacity(plan.layer_count);
+        for layer in &plan.layers {
+            attention_norms.push(uploaded(device, &floats(&layer.attention_norm))?);
+            feed_forward_norms.push(uploaded(device, &floats(&layer.feed_forward_norm))?);
+        }
+        let output_norm = uploaded(device, &floats(&plan.output_norm))?;
+        // the device holds the norms now; the host keeps no second copy (the memory contract's C5)
+        plan.output_norm = Vec::new();
+        for layer in &mut plan.layers {
+            layer.attention_norm = Vec::new();
+            layer.feed_forward_norm = Vec::new();
+        }
+        let (row_elements, pool_rows) = (
             narrow(plan.shape.kv_elements, "key-value elements")?,
-            head_width,
+            plan.layer_count,
+        );
+        Self::assemble(
+            device,
+            EngineProgram::Dense(Box::new(plan)),
+            weights_base,
             seats,
-        )?;
+            Cut {
+                row_elements,
+                pool_rows,
+                heads: (query_heads, kv_heads, head_width),
+                norms: (attention_norms, feed_forward_norms, output_norm),
+                streaming,
+                pass_roles: PASS_ROLES,
+            },
+        )
+    }
+
+    /// **The engine around a program**: the seats' pool of `cut.pool_rows` rows of `cut.row_elements` elements a
+    /// position (each row a keys buffer and a values buffer), started lazily and held under the pool's one budget where
+    /// the plan names one, a streamed run's two staging slots after the caches, the pick buffers and the kernels.
+    fn assemble(
+        device: &MetalDevice,
+        program: EngineProgram,
+        weights_base: usize,
+        seats: crate::placement::SeatPlan,
+        cut: Cut<'_>,
+    ) -> AppleResult<Self> {
+        let Cut {
+            row_elements,
+            pool_rows,
+            heads: (query_heads, kv_heads, head_width),
+            norms: (attention_norms, feed_forward_norms, output_norm),
+            streaming,
+            pass_roles,
+        } = cut;
+        let mut pool = crate::seats::SeatPool::new(device, row_elements, head_width, seats)?;
         // **Under `OneBudget(P)`** the caches and the drafter's rings are charged to one budget,
         // and the caches start no larger than it holds.
-        let cache_buffers = 2 * plan.layer_count as u64;
+        let cache_buffers = 2 * pool_rows as u64;
         let budget = match seats.budget {
             Some(bytes) => Some((
                 bytes,
@@ -392,14 +502,10 @@ impl DenseEngine {
         if let Some((bytes, page)) = budget {
             pool.hold_under(device.budget_ledger(), bytes, cache_buffers, page)?;
         }
-        let mut caches = Vec::with_capacity(2 * plan.layer_count);
-        let mut attention_norms = Vec::with_capacity(plan.layer_count);
-        let mut feed_forward_norms = Vec::with_capacity(plan.layer_count);
-        for layer in &plan.layers {
+        let mut caches = Vec::with_capacity(2 * pool_rows);
+        for _ in 0..pool_rows {
             caches.push(device.allocate_as(pool.holding(), paging.key_cache_bytes())?);
             caches.push(device.allocate_as(pool.holding(), paging.value_cache_bytes())?);
-            attention_norms.push(uploaded(device, &floats(&layer.attention_norm))?);
-            feed_forward_norms.push(uploaded(device, &floats(&layer.feed_forward_norm))?);
         }
         // **Two staging slots in the pass's set**, after the caches, when layers stream: a pass
         // reads a streamed layer from the slot its unit was staged into, and the slots are written
@@ -419,19 +525,12 @@ impl DenseEngine {
             }
             None => None,
         };
-        let output_norm = uploaded(device, &floats(&plan.output_norm))?;
-        // the device holds the norms now; the host keeps no second copy (the memory contract's C5)
-        plan.output_norm = Vec::new();
-        for layer in &mut plan.layers {
-            layer.attention_norm = Vec::new();
-            layer.feed_forward_norm = Vec::new();
-        }
         let seats_total = pool.seats();
         let matrix_decode = true;
         let picks = PickBuffers::new(device, seats_total)?;
         Ok(Self {
             kernels: KernelSet::compile(device)?,
-            plan,
+            program,
             weights_base,
             attention_norms,
             feed_forward_norms,
@@ -456,9 +555,28 @@ impl DenseEngine {
             dflash: None,
             capture: None,
             dflash_ring_bytes: 0,
-            scratch: crate::pass_scratch::PassScratch::new(PASS_ROLES),
+            scratch: crate::pass_scratch::PassScratch::new(pass_roles),
             stream_window: None,
         })
+    }
+
+    /// **The Llama-family plan**, or the refusal of an operation that program alone runs (the W8A8 copies, the DFlash
+    /// drafter, the stream window) on Gemma 4's.
+    pub(crate) fn dense_plan(&self) -> AppleResult<&DensePlan> {
+        match &self.program {
+            EngineProgram::Dense(plan) => Ok(plan.as_ref()),
+            EngineProgram::Gemma4(_) => Err(AppleRefusal::NotComputed(
+                gemma4::GEMMA4_LLAMA_ONLY_REFUSED.to_owned(),
+            )),
+        }
+    }
+
+    /// The pool's rows: a layer of the Llama-family program each, a `KvRows` row of Gemma 4's.
+    fn pool_rows(&self) -> usize {
+        match &self.program {
+            EngineProgram::Dense(plan) => plan.layer_count,
+            EngineProgram::Gemma4(program) => program.figures().pool_rows,
+        }
     }
 
     /// **Cuts the pass's kept scratch for passes of at most `chunk` rows**, each role at what
@@ -470,6 +588,16 @@ impl DenseEngine {
         shape: &tenta_device::plugin::repr::ModelShapeRepr,
         chunk: u64,
     ) -> AppleResult<()> {
+        if let EngineProgram::Gemma4(program) = &self.program {
+            let priced = crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk)
+                .ok_or(AppleRefusal::OutOfRange)?;
+            return self.scratch.cut(
+                device,
+                crate::placement::GEMMA4_PASS_SCRATCH_ROLES
+                    .into_iter()
+                    .zip(priced),
+            );
+        }
         let priced = crate::placement::dense_pass_scratch_buffers(shape, chunk)
             .ok_or(AppleRefusal::OutOfRange)?;
         self.scratch.cut(
@@ -493,8 +621,11 @@ impl DenseEngine {
     }
 
     /// The vocabulary the head answers.
-    pub(crate) const fn vocabulary(&self) -> usize {
-        self.plan.vocabulary
+    pub(crate) fn vocabulary(&self) -> usize {
+        match &self.program {
+            EngineProgram::Dense(plan) => plan.vocabulary,
+            EngineProgram::Gemma4(program) => program.figures().vocabulary,
+        }
     }
 
     /// The plane's bytes inside the arena held in memory.
@@ -510,12 +641,12 @@ impl DenseEngine {
     /// staging slots stand after them in [`Self::caches`] and are no layer's cache, so the image roads
     /// (a park, a prefix transfer, a seat image) and the pool's view read through here.
     pub(crate) fn layer_caches(&self) -> impl Iterator<Item = &MetalBuffer> {
-        self.caches.iter().take(2 * self.plan.layers.len())
+        self.caches.iter().take(2 * self.pool_rows())
     }
 
     /// [`Self::layer_caches`], to write.
     pub(crate) fn layer_caches_mut(&mut self) -> impl Iterator<Item = &mut MetalBuffer> {
-        let layers = 2 * self.plan.layers.len();
+        let layers = 2 * self.pool_rows();
         self.caches.iter_mut().take(layers)
     }
 
@@ -696,7 +827,8 @@ impl DenseEngine {
     /// down projection, whose input the gated activation's outliers make too wide for one scale a
     /// token ([`crate::hybrid::i8::DOWN_IN_HALF`]). [`crate::hybrid::i8::takes_i8`] filters them.
     fn i8_candidates(&self) -> Vec<Plane> {
-        dense_i8_candidates(&self.plan)
+        self.dense_plan()
+            .map_or_else(|_| Vec::new(), dense_i8_candidates)
     }
 
     /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
@@ -709,6 +841,11 @@ impl DenseEngine {
     /// [`AppleRefusal::PrecisionRefused`] naming why, with nothing changed.
     pub(crate) fn set_prompt_int8(&mut self, on: bool) -> AppleResult<()> {
         if on {
+            if matches!(self.program, EngineProgram::Gemma4(_)) {
+                return Err(AppleRefusal::PrecisionRefused(
+                    gemma4::GEMMA4_W8A8_REFUSED.to_owned(),
+                ));
+            }
             if self.stream.is_some() {
                 return Err(AppleRefusal::PrecisionRefused(
                     "the W8A8 prompt product (--prompt-precision w8a8) reads an int8 copy of every \
@@ -960,8 +1097,8 @@ impl DenseEngine {
         paging: crate::shape::KvPaging,
         moves: &[(u32, u32)],
     ) -> AppleResult<Vec<MetalBuffer>> {
-        let mut regrown = Vec::with_capacity(2 * self.plan.layer_count);
-        for place in 0..2 * self.plan.layer_count {
+        let mut regrown = Vec::with_capacity(2 * self.pool_rows());
+        for place in 0..2 * self.pool_rows() {
             let old = self.caches.get(place).ok_or(AppleRefusal::OutOfRange)?;
             let (bytes, block) = if place % 2 == 0 {
                 (paging.key_cache_bytes(), paging.key_block_bytes())
@@ -1055,7 +1192,7 @@ impl DenseEngine {
             ));
         }
         let page = crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?;
-        let buffers = 2 * self.plan.layer_count as u64;
+        let buffers = 2 * self.pool_rows() as u64;
         let fits = self.pool.cache_blocks_within(bytes, buffers, page).max(1);
         if fits < self.pool.held_extent()? {
             // a published prefix's blocks stand past what the budget holds
@@ -1084,7 +1221,7 @@ impl DenseEngine {
         let caches: usize = self
             .caches
             .iter()
-            .take(2 * self.plan.layer_count)
+            .take(2 * self.pool_rows())
             .map(MetalBuffer::allocated_bytes)
             .sum();
         caches as u64
@@ -1101,7 +1238,7 @@ impl DenseEngine {
 
     /// What the pool's key and value caches occupy, over every layer.
     pub(crate) fn cache_bytes(&self) -> u64 {
-        (self.plan.layer_count
+        (self.pool_rows()
             * (self.pool.paging().key_cache_bytes() + self.pool.paging().value_cache_bytes()))
             as u64
     }
@@ -1125,6 +1262,20 @@ impl DenseEngine {
         &mut self.pool
     }
 
+    /// **Whether this engine's passes read a seat's blocks on the disk tier**: the Llama-family walk does (its stream
+    /// window); Gemma 4's program reads no stage window yet, so the tier is refused by name before a store is attached.
+    ///
+    /// # Errors
+    /// [`AppleRefusal::PrecisionRefused`] naming why, for Gemma 4.
+    pub(crate) fn admit_disk_tier(&self) -> AppleResult<()> {
+        match self.program {
+            EngineProgram::Dense(_) => Ok(()),
+            EngineProgram::Gemma4(_) => Err(AppleRefusal::PrecisionRefused(
+                gemma4::GEMMA4_DISK_TIER_REFUSED.to_owned(),
+            )),
+        }
+    }
+
     /// Tests: the stream window, where the disk tier is attached.
     #[cfg(test)]
     pub(crate) const fn stream_window(&self) -> Option<&kv_stream::StreamWindow> {
@@ -1142,6 +1293,7 @@ impl DenseEngine {
         device: &MetalDevice,
         rows: usize,
     ) -> AppleResult<()> {
+        self.admit_disk_tier()?;
         self.stream_window = Some(kv_stream::StreamWindow::for_steps(
             device,
             &self.pool,
@@ -1259,32 +1411,17 @@ impl DenseEngine {
         self.run_pass(device, arena, &[(seat, tokens)], false, &[pick])
     }
 
-    /// One pass over one run per seat: an ordinary step, or (`verify`) a speculative verify
-    /// answering every row. Several runs are several seats stepped together: their rows are one
-    /// pass, so the weights are read once for all of them, and each row is bit for bit what that
-    /// seat's own pass answers (the multi-row vector product, one attention dispatch a run).
-    /// A pass that is not a verify answers the last row of each run. An answered row `picked` flags
-    /// answers its greedy pick, computed on the device (`pick_rows_f32`), and its logits are not
-    /// read back.
-    #[allow(clippy::too_many_lines)]
-    fn run_pass(
+    /// **Admits a pass's runs and maps their blocks**, whatever the program: each run's seat admitted, its rows inside
+    /// the seat's window and past its frozen positions, the seats' bases asked of the shared write word, the caches backed
+    /// and the whole pass's claim admitted before any seat maps a block. Answers the runs and the pass's tokens in run
+    /// order; a refusal leaves nothing mapped.
+    fn admit_pass(
         &mut self,
         device: &MetalDevice,
-        arena: &ArenaView<'_>,
         runs: &[(usize, &[u32])],
-        verify: bool,
-        picked: &[Pick],
-    ) -> AppleResult<PassAnswers> {
+    ) -> AppleResult<(Vec<PassRun>, Vec<u32>)> {
         let capacity = self.pool.window();
-        // What each run is: its seat, where it starts, how many rows it has and where they start
-        // among the pass's rows.
-        struct Info {
-            seat: usize,
-            first: usize,
-            count: usize,
-            offset: usize,
-        }
-        let mut infos: Vec<Info> = Vec::with_capacity(runs.len());
+        let mut infos: Vec<PassRun> = Vec::with_capacity(runs.len());
         let mut count = 0_usize;
         for &(seat, run_tokens) in runs {
             self.pool.admit(seat)?;
@@ -1308,7 +1445,7 @@ impl DenseEngine {
                      {frozen} positions of this seat are frozen)"
                 )));
             }
-            infos.push(Info {
+            infos.push(PassRun {
                 seat,
                 first,
                 count: run_tokens.len(),
@@ -1349,6 +1486,53 @@ impl DenseEngine {
         for info in &infos {
             self.pool.map_through(info.seat, info.first + info.count)?;
         }
+        Ok((infos, tokens))
+    }
+
+    /// **Commits a pass that ran**, whatever the program: each run's seat holds the positions it wrote, and the pass's
+    /// device time is shared among them.
+    fn commit_pass(&mut self, infos: &[PassRun], gpu_seconds: f64) {
+        // `TF_HOT_TRACE=1` only: the device time of a decode pass (one row a seat), against the call that carried it.
+        if tenta_device::hot_trace::enabled() && infos.iter().all(|info| info.count == 1) {
+            tenta_device::hot_trace::add(
+                tenta_device::hot_trace::Point::BatchDeviceTime,
+                (gpu_seconds * 1e9) as u64,
+            );
+        }
+        for info in infos {
+            self.pool.set_held(info.seat, info.first + info.count);
+            self.pool
+                .set_occupancy(info.seat, gpu_seconds / infos.len() as f64);
+        }
+    }
+
+    /// One pass over one run per seat: an ordinary step, or (`verify`) a speculative verify
+    /// answering every row. Several runs are several seats stepped together: their rows are one
+    /// pass, so the weights are read once for all of them, and each row is bit for bit what that
+    /// seat's own pass answers (the multi-row vector product, one attention dispatch a run).
+    /// A pass that is not a verify answers the last row of each run. An answered row `picked` flags
+    /// answers its greedy pick, computed on the device (`pick_rows_f32`), and its logits are not
+    /// read back.
+    /// Gemma 4's program runs its own walk over the same prelude and epilogue ([`Self::run_gemma4_pass`]).
+    #[allow(clippy::too_many_lines)]
+    fn run_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, &[u32])],
+        verify: bool,
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        if matches!(self.program, EngineProgram::Gemma4(_)) {
+            if verify {
+                return Err(AppleRefusal::NotComputed(
+                    gemma4::GEMMA4_VERIFY_REFUSED.to_owned(),
+                ));
+            }
+            return self.run_gemma4_pass(device, arena, runs, picked);
+        }
+        let (infos, tokens) = self.admit_pass(device, runs)?;
+        let count = tokens.len();
         if let Some(stream) = self.stream.as_mut() {
             stream
                 .driver
@@ -1372,11 +1556,28 @@ impl DenseEngine {
         self.i8_ready.set(false);
         self.rows_mode = verify || runs.len() > 1;
         let rows = narrow(count, "tokens")?;
-        let hidden = self.plan.shape.hidden;
+        // the plan's figures this pass reads before its walk (the walk reads the plan through the engine)
+        let (hidden, kv, feed_forward, epsilon) = {
+            let plan = self.dense_plan()?;
+            (
+                plan.shape.hidden,
+                plan.shape.kv_elements,
+                plan.feed_forward,
+                plan.rms_epsilon,
+            )
+        };
+        let (embedding_row_bytes, embedding_offset, vocabulary, layer_count, head, rope_base) = {
+            let plan = self.dense_plan()?;
+            (
+                plan.embedding_row_bytes,
+                plan.embedding_offset,
+                plan.vocabulary,
+                plan.layers.len(),
+                plan.head,
+                plan.rope_frequency_base,
+            )
+        };
         let hidden_u32 = narrow(hidden, "width")?;
-        let kv = self.plan.shape.kv_elements;
-        let feed_forward = self.plan.feed_forward;
-        let epsilon = self.plan.rms_epsilon;
         let bytes = |elements: usize| elements * count * 4;
 
         let mut positions: Vec<u32> = Vec::with_capacity(count);
@@ -1399,35 +1600,32 @@ impl DenseEngine {
             self.head_width,
             RotaryPairing::Adjacent,
         )?;
-        let embedding_format = if self.plan.embedding_row_bytes
+        let embedding_format = if embedding_row_bytes
             == hidden / 256 * BlockFormat::Q4K.block_bytes()
         {
             BlockFormat::Q4K
-        } else if self.plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
+        } else if embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
             BlockFormat::Q6K
         } else {
             return Err(AppleRefusal::NotComputed(format!(
-                "an embedding row of {} bytes is neither Q4_K nor Q6_K at width {hidden}",
-                self.plan.embedding_row_bytes
+                "an embedding row of {embedding_row_bytes} bytes is neither Q4_K nor Q6_K at width {hidden}",
             )));
         };
         let gather = GatherShape::new(
             embedding_format,
-            narrow(self.plan.vocabulary, "vocabulary")?,
+            narrow(vocabulary, "vocabulary")?,
             hidden_u32,
             rows,
         )?;
         let embedding = arena.view(
             self.weights_base
-                + usize::try_from(self.plan.embedding_offset)
-                    .map_err(|_| AppleRefusal::OutOfRange)?,
+                + usize::try_from(embedding_offset).map_err(|_| AppleRefusal::OutOfRange)?,
             gather.table_bytes(),
         )?;
         let norm_shape = RmsNormShape::new(rows, hidden_u32, epsilon)?;
         let last_norm = RmsNormShape::new(1, hidden_u32, epsilon)?;
         let residual = ElementwiseShape::new(narrow(hidden * count, "residual")?)?;
         let activation = ElementwiseShape::new(narrow(feed_forward * count, "activation")?)?;
-        let layer_count = self.plan.layers.len();
         // Each run's cache-append shape, and its attention in pieces. A decode row (one token, or
         // each row of a verify pass) past `ATTENTION_SPLIT_MIN_POSITIONS` runs the split attention,
         // before that the plain one (one dispatch, faster at a short context): decided by the
@@ -1553,10 +1751,7 @@ impl DenseEngine {
                 role += 1;
             }
             set.push(self.scratch.take(device, 11, hidden * answered * 4)?);
-            set.push(
-                self.scratch
-                    .take(device, 12, self.plan.head.rows * answered * 4)?,
-            );
+            set.push(self.scratch.take(device, 12, head.rows * answered * 4)?);
             set.push(
                 self.scratch.upload(
                     device,
@@ -1570,7 +1765,7 @@ impl DenseEngine {
             set.push(self.scratch.upload(
                 device,
                 14,
-                &floats(&query_rotary.table(self.plan.rope_frequency_base, &positions)?),
+                &floats(&query_rotary.table(rope_base, &positions)?),
             )?);
             debug_assert_eq!(role, 11);
             set.push(
@@ -1652,6 +1847,7 @@ impl DenseEngine {
                     end += 1;
                 }
                 let this: &Self = self;
+                let plan = this.dense_plan()?;
                 let kernels = &this.kernels;
                 // a streamed run binds its card table (its row, no store id); every other run the pool's own row
                 let tables: Vec<MetalView<'_>> = infos
@@ -1691,7 +1887,7 @@ impl DenseEngine {
                     {
                         batch.flush()?;
                     }
-                    let layer = &this.plan.layers[index];
+                    let layer = &plan.layers[index];
                     let (keys, values) = (2 * index, 2 * index + 1);
                     let attention_norm = &this.attention_norms[index];
                     let feed_forward_norm = &this.feed_forward_norms[index];
@@ -1848,7 +2044,7 @@ impl DenseEngine {
                     )?;
                     if index + 1 < end {
                         let next_norm = &this.attention_norms[index + 1];
-                        if reads_half(this.plan.layers[index + 1].query) {
+                        if reads_half(plan.layers[index + 1].query) {
                             batch.encode(move |set| {
                                 let ([left, right], [sum, output, copy]) = set.slots(
                                     [hidden_slot, projected],
@@ -1933,7 +2129,7 @@ impl DenseEngine {
                         &mut batch,
                         arena,
                         LayerSource::Arena,
-                        this.plan.head,
+                        head,
                         head_rows,
                         last_normed,
                         logits,
@@ -1943,7 +2139,7 @@ impl DenseEngine {
                         &mut batch,
                         kernels,
                         (pick_list.greedy.len(), pick_list.sampled.len()),
-                        this.plan.vocabulary,
+                        vocabulary,
                         pick_params,
                         (logits, pick_indices, pick_records),
                     )?;
@@ -1959,14 +2155,14 @@ impl DenseEngine {
             }
             if headless {
                 return Ok(PassAnswers {
-                    vocabulary: self.plan.vocabulary,
+                    vocabulary,
                     ..PassAnswers::default()
                 });
             }
             read_answers(
                 &set[logits],
                 &set[pick_records],
-                self.plan.vocabulary,
+                vocabulary,
                 answered,
                 picked,
             )
@@ -2000,18 +2196,7 @@ impl DenseEngine {
         self.caches = set;
         self.rows_mode = false;
         let answer = outcome?;
-        // `TF_HOT_TRACE=1` only: the device time of a decode pass (one row a seat), against the call that carried it.
-        if tenta_device::hot_trace::enabled() && infos.iter().all(|info| info.count == 1) {
-            tenta_device::hot_trace::add(
-                tenta_device::hot_trace::Point::BatchDeviceTime,
-                (gpu_seconds * 1e9) as u64,
-            );
-        }
-        for info in &infos {
-            self.pool.set_held(info.seat, info.first + info.count);
-            self.pool
-                .set_occupancy(info.seat, gpu_seconds / infos.len() as f64);
-        }
+        self.commit_pass(&infos, gpu_seconds);
         if self.dflash.is_some() {
             let chosen: Vec<(usize, usize, usize)> = infos
                 .iter()
@@ -2069,10 +2254,10 @@ impl DenseEngine {
                     "a step at position {first} of a seat that holds {held} in {capacity} positions"
                 )));
             }
-            if token as usize >= self.plan.vocabulary {
+            if token as usize >= self.vocabulary() {
                 return Err(AppleRefusal::NotComputed(format!(
                     "token {token} is outside a {}-token vocabulary",
-                    self.plan.vocabulary
+                    self.vocabulary()
                 )));
             }
             if steps[..index].iter().any(|other| other.0 == seat) {
@@ -2155,6 +2340,12 @@ impl DenseEngine {
 
     /// What a verify of `tokens` from `first` on `seat` must satisfy, decided before anything moves.
     fn check_verify(&self, seat: usize, first: usize, tokens: &[u32]) -> AppleResult<()> {
+        // **Gemma 4 is served without a drafter, so with no verify pass** (refused by name before anything moves)
+        if matches!(self.program, EngineProgram::Gemma4(_)) {
+            return Err(AppleRefusal::NotComputed(
+                gemma4::GEMMA4_VERIFY_REFUSED.to_owned(),
+            ));
+        }
         self.pool.admit(seat)?;
         if self.verify_pending(seat) {
             return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
@@ -2178,11 +2369,11 @@ impl DenseEngine {
         }
         if let Some(token) = tokens
             .iter()
-            .find(|token| **token as usize >= self.plan.vocabulary)
+            .find(|token| **token as usize >= self.vocabulary())
         {
             return Err(AppleRefusal::NotComputed(format!(
                 "token {token} is outside a {}-token vocabulary",
-                self.plan.vocabulary
+                self.vocabulary()
             )));
         }
         Ok(())

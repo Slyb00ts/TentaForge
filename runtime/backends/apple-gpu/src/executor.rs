@@ -1358,7 +1358,7 @@ impl AppleBackend {
         // write, by name. The dense and the hybrid engine stream.
         tiers::refuse_streaming_a_resident_engine(manifest.schedule_class)?;
         tiers::refuse_streaming_an_encoder(&shape)?;
-        tiers::refuse_streaming_a_post_norm_encoder(&manifest.profile.name)?;
+        tiers::refuse_streaming_a_resident_profile(&manifest.profile.name)?;
         // The arena placed whole goes first: its memory is what the parts are placed in. A part that
         // cannot be placed after that fails the load, which then holds no arena.
         session.set_tiers_pending()?;

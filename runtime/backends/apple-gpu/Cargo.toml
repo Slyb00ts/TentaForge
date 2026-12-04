@@ -62,7 +62,7 @@ tenta-serving = { path = "../../crates/serving" }
 tenta-model-runtime = { path = "../../crates/model-runtime" }
 # The CPU plugin, the oracle of the operations the reference crate does not implement (version 2 and
 # after): its world is the matrix fixture's, so the feature that builds it is on.
-tenta-backend-cpu = { path = "../cpu", features = ["matrix"] }
+tenta-backend-cpu = { path = "../cpu", features = ["matrix", "drift-control"] }
 tenta-model-formats = { path = "../../crates/model-formats" }
 tenta-plan = { path = "../../crates/plan" }
 # The model's own tokenizer, for the example's real prompt and its answer's text.

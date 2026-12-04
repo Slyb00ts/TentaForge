@@ -20,11 +20,12 @@ use crate::refusal::{AppleHandleKind, AppleRefusal, AppleResult};
 use crate::transfer_image::{ImageBytes, TransferShape};
 
 impl DenseEngine {
-    /// What one block of one layer's keys (or values) is, and how many layers there are.
+    /// What one block of one pool row's keys (or values) is, and how many rows there are (a layer each of the
+    /// Llama-family program, a `KvRows` row each of Gemma 4's).
     pub(crate) fn transfer_shape(&self) -> AppleResult<TransferShape> {
         let paging = self.pool.paging();
         Ok(TransferShape {
-            layers: u32::try_from(self.plan.layer_count).map_err(|_| AppleRefusal::OutOfRange)?,
+            layers: u32::try_from(self.pool_rows()).map_err(|_| AppleRefusal::OutOfRange)?,
             key_block: u32::try_from(paging.key_block_bytes())
                 .map_err(|_| AppleRefusal::OutOfRange)?,
             value_block: u32::try_from(paging.value_block_bytes())

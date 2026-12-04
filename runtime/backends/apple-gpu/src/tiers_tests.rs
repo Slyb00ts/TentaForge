@@ -704,3 +704,31 @@ fn the_backend_charges_a_working_set_as_the_host_does() {
         );
     }
 }
+
+/// **A profile whose engine reads its planes in place has no streaming window** (`tiers::refuse_streaming_a_resident_profile`):
+/// the post-norm encoder and Gemma 4's program of the dense engine are refused `INVALID` by name before any load, every
+/// other profile is not.
+///
+/// **Mutation.** Leave Gemma 4's profile out: its layers are given a window, written to a spill file, and the engine's cut
+/// refuses the streamed run only after the arena was placed.
+#[test]
+fn a_resident_profiles_weights_are_refused_a_streaming_window() {
+    assert!(tiers::refuse_streaming_a_resident_profile("amd-dense-native").is_ok());
+    for (profile, words) in [
+        (
+            tenta_execution_artifact::POST_NORM_PROFILE_NAME,
+            "streams none",
+        ),
+        (
+            tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+            crate::refusal::STREAMED_GEMMA4,
+        ),
+    ] {
+        let refusal = tiers::refuse_streaming_a_resident_profile(profile).expect_err(profile);
+        assert_eq!(
+            refusal.status(),
+            tenta_device::plugin::status::Status::INVALID
+        );
+        assert!(refusal.to_string().contains(words), "{refusal}");
+    }
+}

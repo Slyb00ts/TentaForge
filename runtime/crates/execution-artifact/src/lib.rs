@@ -994,12 +994,6 @@ pub const ROUTED_STREAM_PROFILE_NAME: &str = "qwen4-exp";
 pub const POST_NORM_PROFILE_NAME: &str = "post-norm-encoder";
 /// Gemma 4's text decoder's profile (ADR-0016 amendment of 2026-12-02): kind 16, every tensor in its file's encoding.
 pub const GEMMA4_TEXT_PROFILE_NAME: &str = "gemma4-text";
-/// **Why a Gemma 4 text file is produced and not served** (ADR-0016 amendment of 2026-12-02): its resident layout is kind
-/// 16's, and no backend has its engine until slices 3 to 7 of that amendment land. Every backend refuses the profile at
-/// its load with these words, and the host's serving roads name them.
-pub const GEMMA4_TEXT_ENGINE_NOT_LANDED: &str = "the Gemma 4 text engine is not landed yet: profile `gemma4-text` \
-     (resident profile kind 16, schedule class 1) has its resident layout and no engine in this backend (ADR-0016 \
-     amendment of 2026-12-02)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentProfileKind {

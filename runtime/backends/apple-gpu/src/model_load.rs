@@ -169,6 +169,8 @@ pub(crate) const FP_PROFILES: [&str; 2] = ["amd-qwen36-nvfp4", "amd-qwen38-mxfp4
 /// a profile of [`FP_PROFILES`] the FP4 and BF16 residents too.
 fn kernel_for_profile(profile: &str, code: u32) -> bool {
     (profile == SPEECH_PROFILE && code == HALF_DESTINATION)
+        || (profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
+            && GEMMA4_DESTINATIONS.contains(&code))
         || (profile == QWEN3_DENSE_PROFILE
             && code == tenta_core_types::encoding_code::BF16_RESIDENT)
         || (profile == TOWER_PROFILE && code == tenta_execution_artifact::VISION_PLANE_ENCODING)
@@ -207,7 +209,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 12] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 13] = [
     (
         "amd-dense-native",
         "real_model_tests::bielik_7b_gives_its_frozen_tokens_through_group_4",
@@ -256,6 +258,21 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 12] = [
         tenta_execution_artifact::POST_NORM_PROFILE_NAME,
         "post_norm_tests::the_reranker_answers_the_reference_logits_through_group_20",
     ),
+    (
+        tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+        "gemma4_engine::gemma4_e2b_answers_the_oracle_within_twice_its_drift",
+    ),
+];
+
+/// **The destinations Gemma 4's text profile stores** (ADR-0016 amendment of 2026-12-02, slice 7), each as its file
+/// stores it and read by the dense engine's Gemma 4 program (`crate::engine`'s `gemma4`): the F32 vectors, the row-major
+/// F16 per-layer projection (`f16_product`), the row-major `Q6_K` tables (`q6_k_rows_f32` and the tied head) and the
+/// row-major `Q4_0` matrices (`q4_0_product`). Only that profile may name the F16 and `Q4_0` codes.
+pub(crate) const GEMMA4_DESTINATIONS: [u32; 4] = [
+    tenta_execution_artifact::GEMMA4_F32,
+    tenta_execution_artifact::GEMMA4_F16,
+    tenta_execution_artifact::GEMMA4_Q6_K,
+    tenta_execution_artifact::GEMMA4_Q4_0,
 ];
 
 /// The schedule classes whose arena this backend cuts an engine for: the dense decoder (class 0)
@@ -332,18 +349,14 @@ pub(crate) fn computed_profile(
                 "the profile reference names no registered profile".to_owned(),
             )
         })?;
-    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands here
-    if profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
-        return Err(AppleRefusal::NotComputed(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
-        ));
-    }
     let body = profile
         .decode_body()
         .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
     for recipe in &body.recipes {
         for format in &recipe.formats {
             if !has_kernel_for(format.destination_encoding)
+                && !(profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
+                    && GEMMA4_DESTINATIONS.contains(&format.destination_encoding))
                 && !(profile.name == SPEECH_PROFILE
                     && format.destination_encoding == HALF_DESTINATION)
                 && !(profile.name == TOWER_PROFILE
@@ -402,6 +415,8 @@ pub(crate) fn capability_row(
     let voice = profile.name == VOICE_PROFILE;
     // the post-norm cross-encoder (kind 15) stores every value F32 and runs the mixed class
     let post_norm = profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME;
+    // Gemma 4's text decoder (kind 16, class 1) stores each tensor in its file's encoding: its row names exactly those
+    let gemma4 = profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
@@ -418,7 +433,7 @@ pub(crate) fn capability_row(
             } else {
                 (1 << 0) | (1 << 6)
             }
-        } else if fp4_profile {
+        } else if fp4_profile || gemma4 {
             fp_profile_bits(profile)?.0
         } else if qwen3 {
             (1 << 0) | (1 << 6) | (1 << 8)
@@ -431,6 +446,8 @@ pub(crate) fn capability_row(
             1 << SPEECH_SCHEDULE_CLASS
         } else if encoder || qwen3 || post_norm {
             1 << tenta_schedule::mixed::SCHEDULE_MIXED
+        } else if gemma4 {
+            1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
         } else {
             COMPUTED_SCHEDULE_CLASSES
         },
@@ -443,7 +460,7 @@ pub(crate) fn capability_row(
             words
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
-        } else if fp4_profile {
+        } else if fp4_profile || gemma4 {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
             // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes

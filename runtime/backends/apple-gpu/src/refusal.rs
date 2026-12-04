@@ -204,7 +204,7 @@ pub enum AppleRefusal {
     /// may say "space", never a room the host waits for.
     DiskDirectory(String),
     /// **A streamed arena or run handed to an engine that holds every layer in memory** (one of
-    /// [`STREAMED_HYBRID_ARENA`], [`STREAMED_HYBRID_RUN`], [`STREAMED_ENCODER`], [`STREAMED_SPEECH`]). `INVALID`, the disk tier's sentence,
+    /// [`STREAMED_HYBRID_ARENA`], [`STREAMED_HYBRID_RUN`], [`STREAMED_ENCODER`], [`STREAMED_SPEECH`], [`STREAMED_GEMMA4`]). `INVALID`, the disk tier's sentence,
     /// and its group 39 code is `OTHER` by [`ReasonRule::Fixed`]: the sentence says "memory", which the word rules
     /// would read as the room a `BUSY` waits for, and this refusal is the same at every call.
     StreamedEngine(&'static str),
@@ -238,6 +238,10 @@ pub(crate) const STREAMED_HYBRID_RUN: &str =
     "the hybrid Metal engine was cut for a streamed run and the arena names none";
 /// The speech engine cut for a streamed run ([`AppleRefusal::StreamedEngine`]).
 pub(crate) const STREAMED_SPEECH: &str = "the Metal speech engine holds every layer in memory";
+/// Gemma 4's program of the dense engine cut for a streamed run ([`AppleRefusal::StreamedEngine`]): its walk reads no
+/// staging slot yet.
+pub(crate) const STREAMED_GEMMA4: &str =
+    "Gemma 4's program of the Metal dense engine holds every layer in memory";
 /// The encoder cut for a streamed run ([`AppleRefusal::StreamedEngine`]).
 pub(crate) const STREAMED_ENCODER: &str = "the Metal encoder holds every layer in memory";
 
