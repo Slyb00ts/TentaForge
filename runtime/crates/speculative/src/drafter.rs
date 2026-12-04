@@ -74,21 +74,52 @@ impl DrafterKind {
     }
 }
 
-/// Which target models an entry drafts for, matched against the target file's own metadata
-/// (`general.architecture`, `general.basename` — or `general.name` for a file that declares no
-/// basename — and `general.size_label`), case-insensitively, and, for the runtime's own targets, by
-/// their exact frozen identities.
+/// **A class of target file an entry was measured on** (ADR-0070): the resident kind its matrices' encodings name,
+/// the encoding most of its matrix bytes are stored in, its decoder layers and its width. A drafter only weighs speed,
+/// so it keys on this coarse class: a fine-tune of a measured release in the same class inherits the drafter, and a
+/// file of another class (another quantization family, another size) is offered none it was not measured on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftClass {
+    pub kind: tenta_execution_artifact::ResidentProfileKind,
+    pub bulk: tenta_model_formats::QuantizationType,
+    pub decoder_layers: usize,
+    pub hidden: usize,
+}
+
+/// **Which target files an entry drafts for** (ADR-0070, item 4 of the decision), matched against what the target
+/// file's own metadata says, never against its length or digest:
+///
+/// - its architecture (`general.architecture`) and its vocabulary's digest (tokens and merges,
+///   `tenta_model_formats::vocabulary_digest`), so the drafter's token ids are the target's;
+/// - its class, one of those the entry was measured on ([`DraftClass`]);
+/// - its lineage ([`tenta_model_formats::Lineage`]): a base model it declares, or where it declares none its own name,
+///   is one of `lineages`. Two models of one architecture, vocabulary and shape (Qwen 3.6 and Qwen 3.8 27B) are told
+///   apart only so.
+///
+/// An entry built from the target (the MTP head) matches a file of one of its classes that carries a prediction block,
+/// whatever its vocabulary or lineage: the head is the file's own.
 ///
 /// Not an authority: a wrong match can only cost speed, see the module note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetIdentity {
+pub struct TargetMatch {
     pub architecture: &'static str,
-    pub basename: &'static str,
-    pub size_label: &'static str,
-    /// **The frozen target files this drafter was matched to**, by their exact identity: what a
-    /// served model is admitted as, so a served file drafts with an entry only when it is one of
-    /// these files byte for byte.
-    pub frozen: &'static [tenta_core_types::FrozenModelProfile],
+    /// The vocabulary's SHA-256, lowercase hexadecimal; empty for an entry built from its target.
+    pub vocabulary: &'static str,
+    pub classes: &'static [DraftClass],
+    /// The base models (hub repository ids) or the own names a target may name; empty for an entry built from its
+    /// target.
+    pub lineages: &'static [&'static str],
+}
+
+/// **What a target file says of itself for a drafter's match** ([`TargetMatch`]), read from its header alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftTarget {
+    pub architecture: String,
+    pub vocabulary: [u8; 32],
+    pub class: DraftClass,
+    /// Whether the file carries a prediction block after its decoder layers.
+    pub predicts: bool,
+    pub lineage: tenta_model_formats::Lineage,
 }
 
 /// One file of an entry, pinned by its exact length and SHA-256.
@@ -107,7 +138,7 @@ pub struct DrafterEntry {
     /// This catalogue's own name for the entry.
     pub id: &'static str,
     pub kind: DrafterKind,
-    pub target: TargetIdentity,
+    pub target: TargetMatch,
     /// `owner/name` on the Hugging Face hub.
     pub repository: &'static str,
     /// The exact commit, lowercase hexadecimal, 40 digits. Never a branch or a tag.
@@ -141,11 +172,12 @@ pub struct DrafterEntry {
 /// serves ([`SERVING_DEFAULT`]). Mirai's stays first for `tenta run`, whose whole-block policy its
 /// block of sixteen wins on code (262.7 against 164.6 tok/s, TF-P02-095).
 ///
-/// - `mtp-qwen38-27b`: the multi-token-prediction head of the stock Qwen 3.8 27B Q4_K_M file
-///   (`FrozenModelProfile::Qwen3827BStockQ4Km`), its extra block `blk.<block_count - 1>`. It pins no
-///   file and has no repository: the host copies the head's tensors out of the served file. It
-///   drafts for that one frozen identity, which no DFlash entry names, so it is that file's first
-///   and only entry — the default for it under every command.
+/// - `mtp-qwen38-27b`: the multi-token-prediction head of a file of the stock Qwen 3.8 27B Q4_K_M class (the
+///   hybrid profile, 64 layers of 5,120) that carries its prediction block, its extra block
+///   `blk.<block_count - 1>`. It pins no file and has no repository: the host copies the head's tensors out of the
+///   served file, so it drafts for any file of that class with its block, whatever its lineage (a Qwen 3.6 of the
+///   class drafts with its own head). It precedes every entry the stock class names, so it is that file's default
+///   under every command that names no other.
 /// - `tencent-qwen3.8-27b-dspine-b16`: Tencent's DSpine drafter for Qwen 3.8 27B
 ///   (`tencent/Qwen3.8-27B-DSpine-b16`, Apache-2.0, BF16), resolved 2026-11-08 (TF-P02-104): the
 ///   DFlash backbone without convolutions, causal in a block of sixteen and a window of 8,192, over
@@ -159,11 +191,11 @@ pub struct DrafterEntry {
 ///   2026-11-10 (TF-P02-104): the published DFlash with no convolutions and no selector, five Qwen 3
 ///   layers of 4096 over five target residuals (after layers 1, 10, 19, 28, 37 of the 40 of the
 ///   Minitron 7B; 1, 12, 23, 34, 45 of the 50 of the 11B), a block of sixteen, attending the whole
-///   context non-causally, the target's embedding and head. They name the frozen Bielik files
-///   (`Bielik7BQ4Km`, `BielikQ4Km`); a backend that does not run them never selects them
+///   context non-causally, the target's embedding and head. They name the Bielik v3.0 classes and lineages
+///   (the 7B's own names, the 11B's declared base); a backend that does not run them never selects them
 ///   (`serving_drafters`).
 /// - `tencent-qwen3.8-27b-dspine-b16-stock`: the same pinned files under the stock Qwen 3.8 27B
-///   Q4_K_M identity (`FrozenModelProfile::Qwen3827BStockQ4Km`), the Apple GPU's target (TF-P02-104
+///   Q4_K_M class, the Apple GPU's target (TF-P02-104
 ///   Apple port slice A0, as the DFlash entries' `-stock` twins). Last, so no default moves: a
 ///   serving command takes it first only on a backend that has measured it ([`SERVING_DSPINE_STOCK`]: the
 ///   Apple GPU); the stock file keeps its own default, DFlash 2 and its head, elsewhere.
@@ -210,14 +242,65 @@ pub const SERVING_DSPINE_STOCK: &str = TENCENT_QWEN38_27B_DSPINE_STOCK.id;
 pub const SERVING_BIELIK_DFLASH: [&str; 2] =
     [SPEAKLEASH_BIELIK_MINITRON_7B.id, SPEAKLEASH_BIELIK_11B.id];
 
+/// The resident kinds and encodings the catalogue's classes name.
+use tenta_execution_artifact::ResidentProfileKind as Kind;
+use tenta_model_formats::QuantizationType as Encoding;
+
+/// The vocabulary of every Qwen 3.5, 3.6 and 3.8 file (tokens and merges).
+const QWEN35_VOCABULARY: &str = "61f08feeb12a0a6f8ce0bb64db4b9a872cc65a2b3a4cb79c60975d60399b0b12";
+
+/// The lineages a Qwen 3.8 27B file names: the base model a fine-tune's card declares, the frozen conversions' own
+/// `general.name`, and the stock llama.cpp file's `general.basename`.
+const QWEN38_27B_LINEAGES: &[&str] = &["Qwen/Qwen3.8-27B", "Qwen3.8-27B", "Qwen_Qwen3.8"];
+
+/// The mixed `Q4_K_M` conversion of Qwen 3.8 27B (`amd-qwen38-mixed`).
+const QWEN38_27B_MIXED: DraftClass = DraftClass {
+    kind: Kind::Qwen38Mixed,
+    bulk: Encoding::Q4K,
+    decoder_layers: 64,
+    hidden: 5120,
+};
+
+/// AMD's Quark W4A4 export of Qwen 3.8 27B.
+const QWEN38_27B_MXFP4: DraftClass = DraftClass {
+    kind: Kind::Qwen38Mxfp4,
+    bulk: Encoding::Mxfp4,
+    ..QWEN38_27B_MIXED
+};
+
+/// The NVFP4 conversion of Qwen 3.8 27B whose activation scales are `I8` blocks.
+const QWEN38_27B_NVFP4: DraftClass = DraftClass {
+    kind: Kind::Qwen36Nvfp4Mixed,
+    bulk: Encoding::I8,
+    ..QWEN38_27B_MIXED
+};
+
+/// The stock llama.cpp `Q4_K_M` of Qwen 3.8 27B, its prediction block kept (the hybrid profile).
+const QWEN38_27B_STOCK: DraftClass = DraftClass {
+    kind: Kind::Qwen35Hybrid,
+    ..QWEN38_27B_MIXED
+};
+
+/// The Qwen 3.8 27B classes the plain (not `-stock`) entries were measured on.
+const QWEN38_27B_CONVERSIONS: &[DraftClass] =
+    &[QWEN38_27B_MIXED, QWEN38_27B_MXFP4, QWEN38_27B_NVFP4];
+
 const SPEAKLEASH_BIELIK_MINITRON_7B: DrafterEntry = DrafterEntry {
     id: "speakleash-bielik-minitron-7b-v3.0-dflash",
     kind: DrafterKind::DFlash,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "llama",
-        basename: "minitron-Bielik-7B-v3.0",
-        size_label: "7B",
-        frozen: &[tenta_core_types::FrozenModelProfile::Bielik7BQ4Km],
+        vocabulary: "81a19905d6b04a04b7bf1f4d163bcbb705929fb2cf95dc21e84573fd90289d96",
+        classes: &[DraftClass {
+            kind: Kind::DenseNative,
+            bulk: Encoding::Q4K,
+            decoder_layers: 40,
+            hidden: 4096,
+        }],
+        lineages: &[
+            "speakleash/minitron-Bielik-7B-v3.0-Instruct",
+            "minitron-Bielik-7B-v3.0",
+        ],
     },
     repository: "speakleash/Bielik-Minitron-7B-v3.0-DFlash",
     revision: "36ac8a321a25ef3e522f1205db137204e78109d6",
@@ -239,11 +322,20 @@ const SPEAKLEASH_BIELIK_MINITRON_7B: DrafterEntry = DrafterEntry {
 const SPEAKLEASH_BIELIK_11B: DrafterEntry = DrafterEntry {
     id: "speakleash-bielik-11b-v3.0-dflash",
     kind: DrafterKind::DFlash,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "llama",
-        basename: "Bielik-11B-v3.0",
-        size_label: "11B",
-        frozen: &[tenta_core_types::FrozenModelProfile::BielikQ4Km],
+        vocabulary: "669b6a6a9bf9fcec5fb94f73cd45f3fcdec6b2929dfdf32840266300f0daa24a",
+        classes: &[DraftClass {
+            kind: Kind::DenseNative,
+            bulk: Encoding::Q4K,
+            decoder_layers: 50,
+            hidden: 4096,
+        }],
+        lineages: &[
+            "speakleash/Bielik-11B-v3-Base-20250730",
+            "speakleash/Bielik-11B-v3.0-Instruct",
+            "Bielik-11B-v3.0",
+        ],
     },
     repository: "speakleash/Bielik-11B-v3.0-DFlash",
     revision: "f7833c78bb9b15a617959bf691e662d31ebc6c93",
@@ -265,15 +357,11 @@ const SPEAKLEASH_BIELIK_11B: DrafterEntry = DrafterEntry {
 const MIRAI_QWEN38_27B: DrafterEntry = DrafterEntry {
     id: "mirai-qwen3.8-27b-dflash2",
     kind: DrafterKind::DFlash,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "qwen35",
-        basename: "Qwen3.8-27B",
-        size_label: "27B",
-        frozen: &[
-            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
-            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
-            tenta_core_types::FrozenModelProfile::Qwen3827BNvfp4,
-        ],
+        vocabulary: QWEN35_VOCABULARY,
+        classes: QWEN38_27B_CONVERSIONS,
+        lineages: QWEN38_27B_LINEAGES,
     },
     repository: "trymirai/Qwen3.8-27B-M",
     revision: "8b878f57094a616c0ea4c214fe774af0cbfb4353",
@@ -304,8 +392,8 @@ const MIRAI_QWEN38_27B: DrafterEntry = DrafterEntry {
 /// thinking-mode target it accepts about as much as the head does (evidence/TF-P02-096/s4b-dflash).
 const MIRAI_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     id: "mirai-qwen3.8-27b-dflash2-stock",
-    target: TargetIdentity {
-        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+    target: TargetMatch {
+        classes: &[QWEN38_27B_STOCK],
         ..MIRAI_QWEN38_27B.target
     },
     ..MIRAI_QWEN38_27B
@@ -316,8 +404,8 @@ const MIRAI_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
 /// file's own MTP head (chosen by `--drafter-id incoai-qwen3.8-27b-dflash2-fp8-stock`).
 const INCOAI_QWEN38_27B_FP8_STOCK: DrafterEntry = DrafterEntry {
     id: "incoai-qwen3.8-27b-dflash2-fp8-stock",
-    target: TargetIdentity {
-        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+    target: TargetMatch {
+        classes: &[QWEN38_27B_STOCK],
         ..INCOAI_QWEN38_27B_FP8.target
     },
     ..INCOAI_QWEN38_27B_FP8
@@ -329,11 +417,11 @@ const INCOAI_QWEN38_27B_FP8_STOCK: DrafterEntry = DrafterEntry {
 const ZLAB_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     id: "zlab-qwen3.8-27b-dflash2-stock",
     kind: DrafterKind::DFlash,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "qwen35",
-        basename: "Qwen3.8-27B",
-        size_label: "27B",
-        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+        vocabulary: QWEN35_VOCABULARY,
+        classes: &[QWEN38_27B_STOCK],
+        lineages: QWEN38_27B_LINEAGES,
     },
     repository: "z-lab/Qwen3.8-27B-DFlash2",
     revision: "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
@@ -355,15 +443,11 @@ const ZLAB_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
 const INCOAI_QWEN38_27B_FP8: DrafterEntry = DrafterEntry {
     id: "incoai-qwen3.8-27b-dflash2-fp8",
     kind: DrafterKind::DFlash,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "qwen35",
-        basename: "Qwen3.8-27B",
-        size_label: "27B",
-        frozen: &[
-            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
-            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
-            tenta_core_types::FrozenModelProfile::Qwen3827BNvfp4,
-        ],
+        vocabulary: QWEN35_VOCABULARY,
+        classes: QWEN38_27B_CONVERSIONS,
+        lineages: QWEN38_27B_LINEAGES,
     },
     repository: "tcclaviger/Qwen3.8-27B-DFlash2-FP8",
     revision: "f02593d0ea2e3b7eedbb831fb26f465b1e6238bb",
@@ -385,14 +469,11 @@ const INCOAI_QWEN38_27B_FP8: DrafterEntry = DrafterEntry {
 const TENCENT_QWEN38_27B_DSPINE: DrafterEntry = DrafterEntry {
     id: "tencent-qwen3.8-27b-dspine-b16",
     kind: DrafterKind::DSpine,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "qwen35",
-        basename: "Qwen3.8-27B",
-        size_label: "27B",
-        frozen: &[
-            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
-            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
-        ],
+        vocabulary: QWEN35_VOCABULARY,
+        classes: &[QWEN38_27B_MIXED, QWEN38_27B_MXFP4],
+        lineages: QWEN38_27B_LINEAGES,
     },
     repository: "tencent/Qwen3.8-27B-DSpine-b16",
     revision: "ea909c0f5fab8865f9e14600334f55f7ce47308f",
@@ -417,8 +498,8 @@ const TENCENT_QWEN38_27B_DSPINE: DrafterEntry = DrafterEntry {
 /// that file's own residuals: `evidence/TF-P02-104/apple-dspine-a1-acceptance-20261109.md`.
 const TENCENT_QWEN38_27B_DSPINE_STOCK: DrafterEntry = DrafterEntry {
     id: "tencent-qwen3.8-27b-dspine-b16-stock",
-    target: TargetIdentity {
-        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+    target: TargetMatch {
+        classes: &[QWEN38_27B_STOCK],
         ..TENCENT_QWEN38_27B_DSPINE.target
     },
     ..TENCENT_QWEN38_27B_DSPINE
@@ -427,11 +508,11 @@ const TENCENT_QWEN38_27B_DSPINE_STOCK: DrafterEntry = DrafterEntry {
 const MTP_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
     id: "mtp-qwen38-27b",
     kind: DrafterKind::Mtp,
-    target: TargetIdentity {
+    target: TargetMatch {
         architecture: "qwen35",
-        basename: "Qwen_Qwen3.8",
-        size_label: "27B",
-        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+        vocabulary: "",
+        classes: &[QWEN38_27B_STOCK],
+        lineages: &[],
     },
     repository: "",
     revision: "",
@@ -559,10 +640,21 @@ impl DrafterEntry {
                     "a kind built from its target names no repository, revision or file",
                 );
             }
-            if self.target.frozen.is_empty() {
-                return refuse("a kind built from its target names the frozen files it drafts for");
+            if self.target.classes.is_empty() {
+                return refuse("a kind built from its target names the classes it drafts for");
+            }
+            if !self.target.vocabulary.is_empty() || !self.target.lineages.is_empty() {
+                return refuse(
+                    "a kind built from its target reads the target's own head, whatever its vocabulary",
+                );
             }
             return Ok(());
+        }
+        if !is_lower_hex(self.target.vocabulary, 64) {
+            return refuse("its target vocabulary is not a 64-digit SHA-256");
+        }
+        if self.target.classes.is_empty() || self.target.lineages.is_empty() {
+            return refuse("it names no target class or no lineage it drafts for");
         }
         if !is_lower_hex(self.revision, 40) {
             return refuse("its revision is not an exact 40-digit commit");
@@ -611,38 +703,39 @@ impl DrafterEntry {
         )
     }
 
-    /// Whether this entry drafts for a target with this metadata.
+    /// **Whether this entry drafts for `target`** ([`TargetMatch`]).
     #[must_use]
-    pub fn drafts_for(&self, architecture: &str, basename: &str, size_label: &str) -> bool {
-        self.target.architecture.eq_ignore_ascii_case(architecture)
-            && self.target.basename.eq_ignore_ascii_case(basename)
-            && self.target.size_label.eq_ignore_ascii_case(size_label)
+    pub fn drafts_for(&self, target: &DraftTarget) -> bool {
+        let matched = &self.target;
+        if !matched
+            .architecture
+            .eq_ignore_ascii_case(&target.architecture)
+            || !matched.classes.contains(&target.class)
+        {
+            return false;
+        }
+        if !self.kind.pins_files() {
+            return target.predicts;
+        }
+        let vocabulary: String = target
+            .vocabulary
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        matched.vocabulary == vocabulary && target.lineage.names_one_of(matched.lineages)
     }
 }
 
-/// **The catalogue entry for a frozen target**, if any: an entry drafts for exactly the frozen
-/// files it names.
+/// **The catalogue entries that draft for `target`**, in catalogue order.
 #[must_use]
-pub fn drafter_for_frozen(
+pub fn drafters_for(
     catalogue: &'static [DrafterEntry],
-    profile: tenta_core_types::FrozenModelProfile,
-) -> Option<&'static DrafterEntry> {
+    target: &DraftTarget,
+) -> Vec<&'static DrafterEntry> {
     catalogue
         .iter()
-        .find(|entry| entry.target.frozen.contains(&profile))
-}
-
-/// The catalogue entry for a target with this metadata, if any.
-#[must_use]
-pub fn drafter_for(
-    catalogue: &'static [DrafterEntry],
-    architecture: &str,
-    basename: &str,
-    size_label: &str,
-) -> Option<&'static DrafterEntry> {
-    catalogue
-        .iter()
-        .find(|entry| entry.drafts_for(architecture, basename, size_label))
+        .filter(|entry| entry.drafts_for(target))
+        .collect()
 }
 
 /// How a file reaches the disk. The transport writes the body into `sink`, a file the caller
@@ -911,11 +1004,11 @@ mod drafter_tests {
         DrafterEntry {
             id: "test-dflash",
             kind: DrafterKind::DFlash,
-            target: TargetIdentity {
+            target: TargetMatch {
                 architecture: "qwen35",
-                basename: "Qwen3.8",
-                size_label: "27B",
-                frozen: &[],
+                vocabulary: QWEN35_VOCABULARY,
+                classes: &[QWEN38_27B_MIXED],
+                lineages: &["Qwen/Qwen3.8-27B"],
             },
             repository: "example/drafter",
             revision: "0123456789abcdef0123456789abcdef01234567",
@@ -1130,6 +1223,54 @@ mod drafter_tests {
         assert!(entry(FILES).admit().is_err());
     }
 
+    /// The digest of the Qwen files' vocabulary, as a target reads it.
+    fn qwen_vocabulary() -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&QWEN35_VOCABULARY[2 * at..2 * at + 2], 16).expect("hex");
+        }
+        bytes
+    }
+
+    /// A Qwen target of `class` naming `names` and declaring the base models `bases`.
+    fn qwen(class: DraftClass, predicts: bool, names: &[&str], bases: &[&str]) -> DraftTarget {
+        DraftTarget {
+            architecture: "qwen35".to_owned(),
+            vocabulary: qwen_vocabulary(),
+            class,
+            predicts,
+            lineage: tenta_model_formats::Lineage {
+                base_models: bases.iter().map(|base| (*base).to_owned()).collect(),
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+            },
+        }
+    }
+
+    /// The frozen mixed conversion as its header reads (`general.name` alone).
+    fn mixed() -> DraftTarget {
+        qwen(QWEN38_27B_MIXED, false, &["Qwen3.8-27B"], &[])
+    }
+
+    /// The stock llama.cpp file as its header reads.
+    fn stock() -> DraftTarget {
+        qwen(
+            QWEN38_27B_STOCK,
+            true,
+            &["Qwen_Qwen3.8 27B", "Qwen_Qwen3.8"],
+            &[],
+        )
+    }
+
+    fn ids(target: &DraftTarget) -> Vec<&'static str> {
+        drafters_for(CATALOGUE, target)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// **A target is matched by what its file says of itself** (ADR-0070): its architecture (any case), its
+    /// vocabulary, its class and its lineage, a declared base model before its own names; a renamed file says the
+    /// same.
     #[test]
     fn a_target_is_matched_by_its_metadata() {
         const FILES: &[PinnedFile] = &[PinnedFile {
@@ -1137,58 +1278,132 @@ mod drafter_tests {
             bytes: 29,
             sha256: BODY_SHA256,
         }];
-        let entries: &'static [DrafterEntry] = Box::leak(Box::new([entry(FILES)]));
-        assert!(drafter_for(entries, "QWEN35", "qwen3.8", "27b").is_some());
-        assert!(drafter_for(entries, "qwen35", "Qwen3.8", "9B").is_none());
-        assert!(drafter_for(CATALOGUE, "llama", "Bielik", "7B").is_none());
-        assert!(drafter_for(CATALOGUE, "llama", "minitron-Bielik-7B-v3.0", "7B").is_some());
+        let entry = entry(FILES);
+        let fine_tune = qwen(
+            QWEN38_27B_MIXED,
+            false,
+            &["Some-Lab Qwen3.8 27B Coder"],
+            &["Qwen/Qwen3.8-27B"],
+        );
+        assert!(entry.drafts_for(&fine_tune));
+        let shouting = DraftTarget {
+            architecture: "QWEN35".to_owned(),
+            ..fine_tune.clone()
+        };
+        assert!(entry.drafts_for(&shouting));
+        // another class, another vocabulary, another architecture, another lineage: none
+        let mut other = fine_tune.clone();
+        other.class = QWEN38_27B_STOCK;
+        assert!(!entry.drafts_for(&other));
+        let mut other = fine_tune.clone();
+        other.vocabulary[0] ^= 1;
+        assert!(!entry.drafts_for(&other));
+        let mut other = fine_tune.clone();
+        other.architecture = "llama".to_owned();
+        assert!(!entry.drafts_for(&other));
+        let qwen36 = qwen(
+            QWEN38_27B_MIXED,
+            false,
+            &["Qwen3.8-27B"],
+            &["Qwen/Qwen3.6-27B"],
+        );
+        assert!(
+            !entry.drafts_for(&qwen36),
+            "a declared base model is read before the file's own name"
+        );
+        // a file that declares no base model is matched by its own name
+        assert!(entry.drafts_for(&qwen(QWEN38_27B_MIXED, false, &["qwen/qwen3.8-27b"], &[])));
+        assert!(!entry.drafts_for(&qwen(QWEN38_27B_MIXED, false, &[], &[])));
+    }
+
+    /// **The Qwen 3.6 NVFP4 file is offered no Qwen 3.8 drafter** (coordinator, 2026-12-04): one architecture,
+    /// vocabulary and shape, but another class and another lineage; its prediction block is not the stock class
+    /// the MTP planner reads, so it drafts with nothing, as before.
+    #[test]
+    fn the_qwen36_nvfp4_file_is_offered_no_qwen38_drafter() {
+        let qwen36 = qwen(
+            DraftClass {
+                kind: Kind::Qwen36Nvfp4Mixed,
+                bulk: Encoding::Nvfp4,
+                decoder_layers: 64,
+                hidden: 5120,
+            },
+            true,
+            &["ThinkingCap Qwen3.6 27B NVFP4", "ThinkingCap-Qwen3.6"],
+            &[],
+        );
+        assert!(ids(&qwen36).is_empty());
+        // a Qwen 3.6 of the stock class still drafts with its own head, and with nothing of Qwen 3.8's
+        let stock36 = qwen(
+            QWEN38_27B_STOCK,
+            true,
+            &["Qwen3.6-27B"],
+            &["Qwen/Qwen3.6-27B"],
+        );
+        assert_eq!(ids(&stock36), ["mtp-qwen38-27b"]);
     }
 
     #[test]
     fn the_frozen_qwen38_target_drafts_with_the_pinned_mirai_entry_and_bielik_with_its_dflash() {
-        use tenta_core_types::FrozenModelProfile;
-        let entry = drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BQ4Km)
-            .expect("the pinned entry");
+        let entry = drafters_for(CATALOGUE, &mixed())[0];
         assert_eq!(entry.id, "mirai-qwen3.8-27b-dflash2");
         assert_eq!(
             entry.url_of(&entry.files[1]),
             "https://huggingface.co/trymirai/Qwen3.8-27B-M/resolve/\
              8b878f57094a616c0ea4c214fe774af0cbfb4353/speculator/model.safetensors"
         );
+        let bielik = |vocabulary: &str, layers, names: &[&str], bases: &[&str]| {
+            let mut digest = [0; 32];
+            for (at, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&vocabulary[2 * at..2 * at + 2], 16).expect("hex");
+            }
+            DraftTarget {
+                architecture: "llama".to_owned(),
+                vocabulary: digest,
+                class: DraftClass {
+                    kind: Kind::DenseNative,
+                    bulk: Encoding::Q4K,
+                    decoder_layers: layers,
+                    hidden: 4096,
+                },
+                predicts: false,
+                lineage: tenta_model_formats::Lineage {
+                    base_models: bases.iter().map(|base| (*base).to_owned()).collect(),
+                    names: names.iter().map(|name| (*name).to_owned()).collect(),
+                },
+            }
+        };
         assert_eq!(
-            drafter_for_frozen(CATALOGUE, FrozenModelProfile::Bielik7BQ4Km)
-                .expect("the 7B entry")
-                .id,
-            "speakleash-bielik-minitron-7b-v3.0-dflash"
+            ids(&bielik(
+                SPEAKLEASH_BIELIK_MINITRON_7B.target.vocabulary,
+                40,
+                &[
+                    "minitron-Bielik-7B-v3.0-Instruct",
+                    "minitron-Bielik-7B-v3.0"
+                ],
+                &[]
+            )),
+            ["speakleash-bielik-minitron-7b-v3.0-dflash"]
         );
         assert_eq!(
-            drafter_for_frozen(CATALOGUE, FrozenModelProfile::BielikQ4Km)
-                .expect("the 11B entry")
-                .id,
-            "speakleash-bielik-11b-v3.0-dflash"
+            ids(&bielik(
+                SPEAKLEASH_BIELIK_11B.target.vocabulary,
+                50,
+                &["Bielik-11B-v3.0-Instruct", "Bielik-11B-v3.0"],
+                &["speakleash/Bielik-11B-v3-Base-20250730"]
+            )),
+            ["speakleash-bielik-11b-v3.0-dflash"]
         );
-        assert!(drafter_for(CATALOGUE, "qwen35", "qwen3.8-27b", "27b").is_some());
     }
 
     /// **Mirai's drafter stays the one-stream default and Inco's FP8 one is chosen by its id**
-    /// (TF-P02-095): both draft for the frozen Qwen 3.8 27B, the first is what a `run` without a
+    /// (TF-P02-095): both draft for the mixed Qwen 3.8 27B class, the first is what a `run` without a
     /// choice takes, and
     /// the second's pins are the hub's (`x-repo-commit`, `x-linked-etag`, `x-linked-size`).
     #[test]
     fn the_fp8_dflash2_entry_is_chosen_only_by_its_id() {
-        use tenta_core_types::FrozenModelProfile;
-        let ids: Vec<&str> = CATALOGUE
-            .iter()
-            .filter(|entry| {
-                entry
-                    .target
-                    .frozen
-                    .contains(&FrozenModelProfile::Qwen3827BQ4Km)
-            })
-            .map(|entry| entry.id)
-            .collect();
         assert_eq!(
-            ids,
+            ids(&mixed()),
             [
                 "mirai-qwen3.8-27b-dflash2",
                 "incoai-qwen3.8-27b-dflash2-fp8",
@@ -1204,51 +1419,38 @@ mod drafter_tests {
         assert!(drafter_by_id(CATALOGUE, "no-such-drafter").is_none());
     }
 
-    /// **The DSpine drafter is chosen by its id alone** (TF-P02-104): it drafts for both Qwen 3.8
-    /// 27B files, it and its stock twin are last in the catalogue, neither is a default of any
+    /// **The DSpine drafter is chosen by its id alone** (TF-P02-104): it drafts for the mixed and the
+    /// MXFP4 classes, it and its stock twin are last among the Qwen entries, neither is a default of any
     /// command, and its pins are the hub's at the resolved commit (`x-linked-etag` of the weights,
-    /// the computed SHA-256 of both); the twin pins the same files for the stock Q4_K_M identity
+    /// the computed SHA-256 of both); the twin pins the same files for the stock class
     /// alone, whose default stays its MTP head.
     #[test]
     fn the_dspine_entry_is_chosen_only_by_its_id() {
-        use tenta_core_types::FrozenModelProfile;
         let entry = drafter_by_id(CATALOGUE, "tencent-qwen3.8-27b-dspine-b16").expect("pinned");
         assert!(entry.admit().is_ok());
-        let stock =
+        let stock_twin =
             drafter_by_id(CATALOGUE, "tencent-qwen3.8-27b-dspine-b16-stock").expect("pinned");
-        assert!(stock.admit().is_ok());
+        assert!(stock_twin.admit().is_ok());
         let dspine: Vec<&str> = CATALOGUE
             .iter()
             .filter(|listed| listed.kind == DrafterKind::DSpine)
             .map(|listed| listed.id)
             .collect();
-        assert_eq!(dspine, [entry.id, stock.id]);
+        assert_eq!(dspine, [entry.id, stock_twin.id]);
         assert_ne!(SERVING_DEFAULT, entry.id);
-        assert_ne!(SERVING_DEFAULT, stock.id);
-        assert_eq!(stock.kind, DrafterKind::DSpine);
-        assert_eq!(stock.files, entry.files);
+        assert_ne!(SERVING_DEFAULT, stock_twin.id);
+        assert_eq!(stock_twin.kind, DrafterKind::DSpine);
+        assert_eq!(stock_twin.files, entry.files);
         assert_eq!(
-            (stock.repository, stock.revision),
+            (stock_twin.repository, stock_twin.revision),
             (entry.repository, entry.revision)
         );
-        assert_eq!(
-            stock.target.frozen,
-            [FrozenModelProfile::Qwen3827BStockQ4Km]
-        );
-        assert_eq!(
-            drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BStockQ4Km)
-                .map(|chosen| chosen.id),
-            Some("mtp-qwen38-27b")
-        );
-        for profile in [
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::Qwen3827BMxfp4,
-        ] {
-            assert!(entry.target.frozen.contains(&profile), "{profile:?}");
-            assert_ne!(
-                drafter_for_frozen(CATALOGUE, profile).map(|chosen| chosen.id),
-                Some(entry.id)
-            );
+        assert_eq!(stock_twin.target.classes, [QWEN38_27B_STOCK]);
+        assert_eq!(ids(&stock())[0], "mtp-qwen38-27b");
+        for class in [QWEN38_27B_MIXED, QWEN38_27B_MXFP4] {
+            let target = qwen(class, false, &["Qwen3.8-27B"], &[]);
+            assert!(entry.drafts_for(&target), "{class:?}");
+            assert_ne!(ids(&target)[0], entry.id);
         }
         assert_eq!(
             entry.url_of(&entry.files[1]),
@@ -1257,19 +1459,18 @@ mod drafter_tests {
         );
     }
 
-    /// **`serve` defaults to DFlash 2 FP8 on both Qwen 3.8 27B files** (TF-P02-095 S10): the
-    /// serving default is a pinned entry that drafts for the Q4_K_M and the MXFP4 identity, and it
+    /// **`serve` defaults to DFlash 2 FP8 on both Qwen 3.8 27B conversions** (TF-P02-095 S10): the
+    /// serving default is a pinned entry that drafts for the mixed and the MXFP4 classes, and it
     /// is not the catalogue's first, which one-stream commands keep.
     #[test]
     fn the_serving_default_is_dflash2_for_both_qwen38_files() {
-        use tenta_core_types::FrozenModelProfile;
         let entry = drafter_by_id(CATALOGUE, SERVING_DEFAULT).expect("pinned");
         assert_eq!(entry.id, "incoai-qwen3.8-27b-dflash2-fp8");
-        for profile in [
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::Qwen3827BMxfp4,
-        ] {
-            assert!(entry.target.frozen.contains(&profile), "{profile:?}");
+        for class in [QWEN38_27B_MIXED, QWEN38_27B_MXFP4] {
+            assert!(
+                entry.drafts_for(&qwen(class, false, &["Qwen3.8-27B"], &[])),
+                "{class:?}"
+            );
         }
         assert_ne!(
             CATALOGUE.first().map(|first| first.id),
@@ -1277,34 +1478,34 @@ mod drafter_tests {
         );
     }
 
-    /// **The stock Qwen 3.8 27B file drafts with its own MTP head and nothing else; every other
-    /// frozen file keeps the entry it had** (MTP slice S4a): the MTP entry pins no file, is last in
-    /// the catalogue (so `CATALOGUE.first()` and `SERVING_DEFAULT` are unchanged) and is found by
-    /// the stock identity alone.
+    /// **The stock Qwen 3.8 27B file drafts with its own MTP head first; every other
+    /// class keeps the entry it had** (MTP slice S4a): the MTP entry pins no file, precedes every entry the stock
+    /// class names (so `CATALOGUE.first()` and `SERVING_DEFAULT` are unchanged), and a stock-class file without its
+    /// prediction block is offered no head.
     #[test]
     fn the_stock_file_drafts_with_its_mtp_head_and_the_other_files_are_unchanged() {
-        use tenta_core_types::FrozenModelProfile;
-        let stock = drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BStockQ4Km)
-            .expect("an entry");
-        assert_eq!(stock.id, "mtp-qwen38-27b");
-        assert_eq!(stock.kind, DrafterKind::Mtp);
-        assert!(stock.files.is_empty());
-        assert!(stock.admit().is_ok());
-        assert_eq!(stock.kind.name(), "mtp");
+        let head = drafters_for(CATALOGUE, &stock())[0];
+        assert_eq!(head.id, "mtp-qwen38-27b");
+        assert_eq!(head.kind, DrafterKind::Mtp);
+        assert!(head.files.is_empty());
+        assert!(head.admit().is_ok());
+        assert_eq!(head.kind.name(), "mtp");
         assert_eq!(
             CATALOGUE
                 .iter()
                 .position(|entry| entry.id == "mtp-qwen38-27b"),
             Some(2),
-            "the head precedes every entry that names the stock file"
+            "the head precedes every entry that names the stock class"
         );
-        assert_ne!(SERVING_DEFAULT, stock.id);
-        for profile in [
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::Qwen3827BMxfp4,
-        ] {
-            let chosen = drafter_for_frozen(CATALOGUE, profile).expect("an entry");
-            assert_eq!(chosen.kind, DrafterKind::DFlash, "{profile:?}");
+        assert_ne!(SERVING_DEFAULT, head.id);
+        let headless = DraftTarget {
+            predicts: false,
+            ..stock()
+        };
+        assert!(!head.drafts_for(&headless));
+        for class in [QWEN38_27B_MIXED, QWEN38_27B_MXFP4] {
+            let chosen = drafters_for(CATALOGUE, &qwen(class, false, &["Qwen3.8-27B"], &[]))[0];
+            assert_eq!(chosen.kind, DrafterKind::DFlash, "{class:?}");
         }
         assert_eq!(
             CATALOGUE
@@ -1324,8 +1525,8 @@ mod drafter_tests {
         mtp.repository = "owner/name";
         assert!(mtp.admit().is_err());
         mtp.repository = "";
-        mtp.target = TargetIdentity {
-            frozen: &[],
+        mtp.target = TargetMatch {
+            classes: &[],
             ..mtp.target
         };
         assert!(mtp.admit().is_err());

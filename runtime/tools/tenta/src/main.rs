@@ -5909,9 +5909,9 @@ fn run_resident_serving(
 /// `--kv-positions`) are refused by [`refuse_flags_a_second_model_cannot_share`] rather than
 /// silently applied to one of them.
 /// **Whether the command reserves a source row for a pinned drafter of the served model `declared`**
-/// (TF-P02-021): it speculates with a drafter, on a backend that loads models, and the model's file is
-/// the length of a frozen identity the drafter catalogue names (the identity itself is proved by
-/// admission; a row nothing loads under is given back unused), for a drafter kind the backend runs: a
+/// (TF-P02-021): it speculates with a drafter, on a backend that loads models, and a catalogue entry drafts for what
+/// the model file's header says of it (ADR-0070, [`tenta_serving::dflash::DrafterEntry::drafts_for`]; the load checks
+/// the admitted file again, and a row nothing loads under is given back unused), for a drafter kind the backend runs: a
 /// backend that runs none (the CPU, whose process holds one backend) reserves no second source row.
 /// Only a command that answers requests wants one. One served model takes only the entry `--drafter-id` names; a server of several models takes it
 /// where it names the model's file and the file's own entries elsewhere (AMD's order of 2026-11-17:
@@ -5927,18 +5927,14 @@ pub(crate) fn wants_pinned_drafter(arguments: &Arguments, declared: &DeclaredMod
     if !arguments.command.answers_requests() {
         return false;
     }
-    let Ok(length) = std::fs::metadata(&declared.path).map(|meta| meta.len()) else {
+    let Ok(target) = tenta_serving::ModelClass::read_draft_target(&declared.path) else {
         return false;
     };
     let several = arguments.models.len() > 1;
     tenta_serving::dflash::CATALOGUE.iter().any(|entry| {
         (several || arguments.drafter_id.is_none_or(|id| entry.id == id))
             && backend::runs_drafter_kind(arguments.backend, entry.kind)
-            && entry
-                .target
-                .frozen
-                .iter()
-                .any(|profile| profile.file_len() == length)
+            && entry.drafts_for(&target)
     })
 }
 
@@ -5964,10 +5960,15 @@ pub(crate) fn drafted_model_rows(arguments: &Arguments) -> Vec<usize> {
 }
 
 /// **Why the drafter the operator named with `--drafter-id` cannot draft for the served file**, or `None` when it can (or
-/// nothing was named). The catalogue pairs an id with the frozen file identities it was matched to, so an id that names
-/// another file or a backend that does not run its kind plans nothing; without this check that was silent. The text names
-/// the id, what the served file is against what the id expects, and the ids that would match.
-fn drafter_id_mismatch(id: &str, backend: backend::Backend, length: u64) -> Option<String> {
+/// nothing was named). An entry drafts for the files its target match names (ADR-0070: architecture, vocabulary, class and
+/// lineage), so an id that names another file or a backend that does not run its kind plans nothing; without this check
+/// that was silent. The text names the id, what the served file says of itself against the classes the id drafts for,
+/// and the ids that would match. `target` is the served file's header (`None`: it does not read as a recognised model).
+fn drafter_id_mismatch(
+    id: &str,
+    backend: backend::Backend,
+    target: Option<&tenta_serving::dflash::DraftTarget>,
+) -> Option<String> {
     let Some(entry) = tenta_serving::dflash::drafter_by_id(tenta_serving::dflash::CATALOGUE, id)
     else {
         let known: Vec<&str> = tenta_serving::dflash::CATALOGUE
@@ -5985,36 +5986,39 @@ fn drafter_id_mismatch(id: &str, backend: backend::Backend, length: u64) -> Opti
             entry.kind.name()
         ));
     }
-    if entry
-        .target
-        .frozen
-        .iter()
-        .any(|profile| profile.file_len() == length)
-    {
+    if target.is_some_and(|target| entry.drafts_for(target)) {
         return None;
     }
-    let identity = tenta_serving::FrozenModelProfile::ALL
-        .iter()
-        .find(|profile| profile.file_len() == length)
-        .map_or_else(
-            || format!("no frozen identity ({length} bytes)"),
-            |profile| format!("{profile:?} ({length} bytes)"),
-        );
-    let expected: Vec<String> = entry
-        .target
-        .frozen
-        .iter()
-        .map(|profile| format!("{profile:?} ({} bytes)", profile.file_len()))
-        .collect();
+    let class = |class: &tenta_serving::dflash::DraftClass| {
+        format!(
+            "{:?} {} {}x{}",
+            class.kind,
+            class.bulk.name(),
+            class.decoder_layers,
+            class.hidden
+        )
+    };
+    let file = target.map_or_else(
+        || "not read as a recognised model".to_owned(),
+        |target| {
+            format!(
+                "{} of class {} naming {}",
+                target.architecture,
+                class(&target.class),
+                if target.lineage.base_models.is_empty() {
+                    target.lineage.names.join(" / ")
+                } else {
+                    target.lineage.base_models.join(" / ")
+                }
+            )
+        },
+    );
+    let expected: Vec<String> = entry.target.classes.iter().map(class).collect();
     let matching: Vec<&str> = tenta_serving::dflash::CATALOGUE
         .iter()
         .filter(|other| {
             backend::runs_drafter_kind(backend, other.kind)
-                && other
-                    .target
-                    .frozen
-                    .iter()
-                    .any(|profile| profile.file_len() == length)
+                && target.is_some_and(|target| other.drafts_for(target))
         })
         .map(|other| other.id)
         .collect();
@@ -6024,8 +6028,9 @@ fn drafter_id_mismatch(id: &str, backend: backend::Backend, length: u64) -> Opti
         format!("ids that match this file: {}", matching.join(", "))
     };
     Some(format!(
-        "--drafter-id {id} names no drafter for the served model: the file is {identity}, the id is paired with {}; {would}",
-        expected.join(", ")
+        "--drafter-id {id} names no drafter for the served model: the file is {file}, the id drafts for {} of {}; {would}",
+        expected.join(", "),
+        entry.target.lineages.join(" / ")
     ))
 }
 
@@ -6049,8 +6054,12 @@ fn hold_drafter_id_to_the_file(arguments: &Arguments) -> io::Result<()> {
         .models
         .iter()
         .filter_map(|declared| {
-            let length = std::fs::metadata(&declared.path).ok()?.len();
-            Some((declared, drafter_id_mismatch(id, arguments.backend, length)))
+            std::fs::metadata(&declared.path).ok()?;
+            let target = tenta_serving::ModelClass::read_draft_target(&declared.path).ok();
+            Some((
+                declared,
+                drafter_id_mismatch(id, arguments.backend, target.as_ref()),
+            ))
         })
         .collect();
     let drafts_for_one = mismatches.iter().any(|(_, reason)| reason.is_none());
@@ -11405,14 +11414,15 @@ fn spans_cards(arguments: &Arguments) -> bool {
     !arguments.devices.is_empty() && !arguments.replicas
 }
 
-/// **The frozen identities the one served file can be** (by length, before admission): what the drafter preference is
-/// cut for ([`backend::serving_drafters`]). None for a command that serves several models or a file no identity names.
-fn served_file_identities(arguments: &Arguments) -> Vec<tenta_serving::FrozenModelProfile> {
+/// **What the one served file says of itself for a drafter's match** (ADR-0070, its header alone, before admission):
+/// what the drafter preference is cut for ([`backend::serving_drafters`]). None for a command that serves several models
+/// or a file whose header does not read.
+fn served_file_targets(arguments: &Arguments) -> Vec<tenta_serving::dflash::DraftTarget> {
     match arguments.models.as_slice() {
-        [served] => std::fs::metadata(&served.path).map_or_else(
-            |_| Vec::new(),
-            |meta| tenta_serving::AdmittedModel::profiles_of_length(meta.len()),
-        ),
+        [served] => tenta_serving::ModelClass::read_draft_target(&served.path)
+            .ok()
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -11424,7 +11434,7 @@ fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> 
     arguments
         .command
         .answers_requests()
-        .then(|| backend::serving_drafters(arguments.backend, &served_file_identities(arguments)))
+        .then(|| backend::serving_drafters(arguments.backend, &served_file_targets(arguments)))
 }
 
 /// **Which pinned drafter loads, and where**: the operator's `--drafter-id`, if any (TF-P02-095),
@@ -11439,7 +11449,7 @@ fn place_the_pinned_drafter(
 ) -> io::Result<()> {
     let preferred = serving_preference(arguments);
     if preferred.is_some() && arguments.drafter_id.is_none() {
-        let targets = served_file_identities(arguments);
+        let targets = served_file_targets(arguments);
         if let Some(reason) = backend::dspine_passed_over(arguments.backend, &targets) {
             println!(
                 "tenta drafter_passed_over={} kind=dspine reason={reason}",
@@ -32668,15 +32678,15 @@ mod ",
 
     /// **A `--drafter-id` the catalogue does not pair with the served file is named, never silent** (a49 bug report from the GB10:
     /// the `-stock` id on a file that is not the stock one printed `drafter=none` and no reason): an unknown id, an id paired
-    /// with another file identity and a kind the backend does not run each answer a text naming the id, the file against the
-    /// identities the id expects and the ids that match; the id that fits the file answers nothing.
+    /// with another class and a kind the backend does not run each answer a text naming the id, the file against the
+    /// classes the id drafts for and the ids that match; the id that fits the file answers nothing.
     ///
     /// **Mutation caught:** the check dropped (the three refusals vanish), or the matching ids left out of the text.
     #[test]
     fn a_drafter_id_that_does_not_fit_the_file_is_named() {
-        use tenta_serving::FrozenModelProfile as P;
-        let stock = P::Qwen3827BStockQ4Km.file_len();
-        let other = P::Qwen3827BQ4Km.file_len();
+        let stock = &backend::release_classes::stock_target();
+        let other = &backend::release_classes::mixed_target();
+        let (stock, other) = (Some(stock), Some(other));
         let amd = backend::Backend::Amd;
         let stock_id = "incoai-qwen3.8-27b-dflash2-fp8-stock";
         let plain_id = "incoai-qwen3.8-27b-dflash2-fp8";
@@ -32695,12 +32705,20 @@ mod ",
             paired.contains(&format!("--drafter-id {stock_id} names no drafter")),
             "{paired}"
         );
-        assert!(paired.contains("Qwen3827BQ4Km"), "{paired}");
-        assert!(paired.contains("Qwen3827BStockQ4Km"), "{paired}");
+        assert!(
+            paired.contains(
+                "the file is qwen35 of class Qwen38Mixed q4-k 64x5120 naming Qwen3.8-27B"
+            ),
+            "{paired}"
+        );
+        assert!(
+            paired.contains("drafts for Qwen35Hybrid q4-k 64x5120"),
+            "{paired}"
+        );
         assert!(paired.contains(plain_id), "{paired}");
-        // a file that is no frozen identity says so
-        let none = drafter_id_mismatch(stock_id, amd, 7).expect("refused");
-        assert!(none.contains("no frozen identity (7 bytes)"), "{none}");
+        // a file whose header does not read says so
+        let none = drafter_id_mismatch(stock_id, amd, None).expect("refused");
+        assert!(none.contains("not read as a recognised model"), "{none}");
         // a backend that runs no drafter (a server of several models holds the id to each file,
         // `an_unmatched_drafter_id_refuses_under_drafter_on_and_is_named_otherwise`)
         let cpu = drafter_id_mismatch(plain_id, backend::Backend::Cpu, other).expect("refused");

@@ -3159,8 +3159,8 @@ pub(crate) fn prefetch_pinned_drafter(
     choice: Option<&'static str>,
     preference: Option<&'static [&'static str]>,
 ) {
-    let length = std::fs::metadata(model).map(|meta| meta.len()).ok();
-    let Some(entry) = drafter_candidates(length, choice, preference)
+    let target = draft_target_of(model);
+    let Some(entry) = drafter_candidates(target.as_ref(), choice, preference)
         .into_iter()
         .next()
     else {
@@ -4320,17 +4320,10 @@ pub(crate) type PlacementQuestion<'a> = (
     Option<(&'a [u8], ContentHashRepr)>,
 );
 
-/// **The frozen profile of `entry`'s target a model file of `length` bytes is**, if any.
-fn profile_for(
-    entry: &tenta_serving::dflash::DrafterEntry,
-    length: Option<u64>,
-) -> Option<tenta_serving::FrozenModelProfile> {
-    entry
-        .target
-        .frozen
-        .iter()
-        .copied()
-        .find(|profile| Some(profile.file_len()) == length)
+/// **What the model file at `path` says of itself for a drafter's match** (ADR-0070, its header alone), `None` for a
+/// file whose header does not read or that its metadata does not recognise (admission refuses it by name later).
+fn draft_target_of(path: &Path) -> Option<tenta_serving::dflash::DraftTarget> {
+    tenta_serving::ModelClass::read_draft_target(path).ok()
 }
 
 /// **What the card is, for placement, and what each admitted model would cost on it** — read
@@ -5106,13 +5099,16 @@ impl PluginHost {
         self.drafter_choice_per_file.set(per_file);
     }
 
-    /// **The entry the operator named, for a served file of `length` bytes**: `--drafter-id`,
+    /// **The entry the operator named, for the served file `target` describes**: `--drafter-id`,
     /// except on a server of several models where it names no drafter for this file, which then
     /// takes its own catalogue entry ([`Self::drafter_choice_per_file`]).
-    fn drafter_choice_for(&self, length: Option<u64>) -> Option<&'static str> {
+    fn drafter_choice_for(
+        &self,
+        target: Option<&tenta_serving::dflash::DraftTarget>,
+    ) -> Option<&'static str> {
         let id = self.drafter_choice.get()?;
         let names_the_file =
-            !drafter_candidates(length, Some(id), self.drafter_preference.get()).is_empty();
+            !drafter_candidates(target, Some(id), self.drafter_preference.get()).is_empty();
         (names_the_file || !self.drafter_choice_per_file.get()).then_some(id)
     }
 
@@ -5859,6 +5855,30 @@ impl PluginHost {
         &self,
         model: &Path,
         seats: u32,
+        drafting: (bool, bool),
+        question: PlacementQuestion<'_>,
+        arena: u64,
+        encodings: (u32, u32),
+        budget: Option<u64>,
+    ) -> io::Result<()> {
+        self.plan_drafter_for(
+            draft_target_of(model),
+            seats,
+            drafting,
+            question,
+            arena,
+            encodings,
+            budget,
+        )
+    }
+
+    /// [`Self::plan_pinned_drafter`] for the file `target` describes (its header, read there).
+    // Eight, as `plan_pinned_drafter`.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_drafter_for(
+        &self,
+        target: Option<tenta_serving::dflash::DraftTarget>,
+        seats: u32,
         (enabled, written): (bool, bool),
         question: PlacementQuestion<'_>,
         arena: u64,
@@ -5866,8 +5886,7 @@ impl PluginHost {
         budget: Option<u64>,
     ) -> io::Result<()> {
         let name = question.0;
-        let length = std::fs::metadata(model).map(|meta| meta.len()).ok();
-        let choice = self.drafter_choice_for(length);
+        let choice = self.drafter_choice_for(target.as_ref());
         if !enabled {
             record_drafter_decision(
                 name,
@@ -5896,7 +5915,7 @@ impl PluginHost {
         }
         // (a server of several models takes `--drafter-id` where it drafts for the model's file and
         // every other model its own entry, [`Self::drafter_choice_for`]; the start says which by name)
-        let candidates = drafter_candidates(length, choice, self.drafter_preference.get());
+        let candidates = drafter_candidates(target.as_ref(), choice, self.drafter_preference.get());
         if candidates.is_empty() {
             let reason = match choice {
                 // An id that names no drafter for this file must not look like a run that wanted
@@ -5922,11 +5941,10 @@ impl PluginHost {
         // for a drafter that was not placed (replicas keep their one decision, `crate::embedding_back_without_its_drafter`)
         for again in [false, true] {
             for entry in candidates.iter().copied() {
-                let Some(profile) = profile_for(entry, length) else {
+                let Some(target) = target.as_ref() else {
                     continue;
                 };
-                match self
-                    .planned_drafter(entry, profile, seats, question, arena, encodings, budget)
+                match self.planned_drafter(entry, target, seats, question, arena, encodings, budget)
                 {
                     Ok(Some(plan)) => {
                         println!(
@@ -5981,7 +5999,7 @@ impl PluginHost {
         Ok(())
     }
 
-    /// **Which catalogue entry drafts for a model file of `length` bytes**: the first of
+    /// **Which catalogue entry drafts for the model file `target` describes**: the first of
     /// [`drafter_candidates`] — the one `--drafter-id` names, or the command's preferred entry, else
     /// the first that names the file. The one [`Self::plan_pinned_drafter`] tries first, so the slot
     /// count a server derives counts the drafter it would plan when it fits.
@@ -6000,19 +6018,17 @@ impl PluginHost {
         if planned.is_some() {
             return planned;
         }
-        let length = std::fs::metadata(&declared.path)
-            .map(|meta| meta.len())
-            .ok();
-        self.drafter_entry_for(length).map(|entry| entry.kind)
+        self.drafter_entry_for(draft_target_of(&declared.path).as_ref())
+            .map(|entry| entry.kind)
     }
 
     fn drafter_entry_for(
         &self,
-        length: Option<u64>,
+        target: Option<&tenta_serving::dflash::DraftTarget>,
     ) -> Option<&'static tenta_serving::dflash::DrafterEntry> {
         drafter_candidates(
-            length,
-            self.drafter_choice_for(length),
+            target,
+            self.drafter_choice_for(target),
             self.drafter_preference.get(),
         )
         .into_iter()
@@ -6032,11 +6048,8 @@ impl PluginHost {
         seats: usize,
     ) -> DrafterHold {
         if enabled && ranks > 1 && !self.plans_a_drafter_for(&declared.name) {
-            let length = std::fs::metadata(&declared.path)
-                .map(|meta| meta.len())
-                .ok();
             let shares = self
-                .drafter_entry_for(length)
+                .drafter_entry_for(draft_target_of(&declared.path).as_ref())
                 .filter(|entry| {
                     entry.kind == tenta_serving::dflash::DrafterKind::DFlash
                         && crate::backend::runs_drafter_kind(self.chosen, entry.kind)
@@ -6101,16 +6114,13 @@ impl PluginHost {
         if !enabled || self.plans_a_drafter_for(&declared.name) {
             return (0, 0);
         }
-        let length = std::fs::metadata(&declared.path)
-            .map(|meta| meta.len())
-            .ok();
-        let Some(entry) = self.drafter_entry_for(length) else {
+        let Some(drafted) = draft_target_of(&declared.path) else {
             return (0, 0);
         };
-        let Some(profile) = profile_for(entry, length) else {
+        let Some(entry) = self.drafter_entry_for(Some(&drafted)) else {
             return (0, 0);
         };
-        if !crate::backend::drafts_for_target(self.chosen, entry.kind, profile) {
+        if !crate::backend::drafts_for_target(self.chosen, entry.kind, drafted.class.kind) {
             return (0, 0);
         }
         // **Only one whole card lends the drafter's append its rows** (owner decision of 2026-11-13):
@@ -6175,7 +6185,7 @@ impl PluginHost {
                     .map(|bytes| bytes.map(|bytes| (bytes, attach)))
                 }),
             tenta_serving::dflash::DrafterKind::Mtp => {
-                tenta_serving::mtp::planned(profile).ok().and_then(|plan| {
+                tenta_serving::mtp::planned(&drafted).ok().and_then(|plan| {
                     crate::backend::drafter_device_bytes(
                         self.chosen,
                         &crate::backend::DrafterSizing::Mtp {
@@ -6203,13 +6213,13 @@ impl PluginHost {
     /// The plan for `entry`, `None` when this backend runs no drafter of its kind or the target
     /// would not fit beside it. **Nothing is fetched for a backend that cannot run the drafter**:
     /// the kind is asked of the backend first, and only a DFlash entry has a download at all (a MTP
-    /// head is cut from the target file `profile` names).
+    /// head is cut from the target file `target` describes).
     // Eight, as `plan_pinned_drafter`: the entry and its identity, plus that method's own.
     #[allow(clippy::too_many_arguments)]
     fn planned_drafter(
         &self,
         entry: &'static tenta_serving::dflash::DrafterEntry,
-        profile: tenta_serving::FrozenModelProfile,
+        target: &tenta_serving::dflash::DraftTarget,
         seats: u32,
         question: PlacementQuestion<'_>,
         arena: u64,
@@ -6223,7 +6233,7 @@ impl PluginHost {
         }
         // **A drafter the backend cannot attach to this file is not planned**, so nothing is charged for it
         // (AMD's DSpine drafter over the frozen Q4_K_M's `Q6_K` head, window a49-dsone)
-        if !crate::backend::drafts_for_target(self.chosen, entry.kind, profile) {
+        if !crate::backend::drafts_for_target(self.chosen, entry.kind, target.class.kind) {
             println!(
                 "tenta drafter=none id={} reason=the-backend's-{}-drafter-cannot-read-this-file's-head \
                  model={name}",
@@ -6257,7 +6267,7 @@ impl PluginHost {
                 )
             }
             tenta_serving::dflash::DrafterKind::Mtp => {
-                mtp_plan = tenta_serving::mtp::planned(profile)
+                mtp_plan = tenta_serving::mtp::planned(target)
                     .map_err(|refusal| refused("planning the MTP head", &refusal))?;
                 (
                     None,
@@ -6853,8 +6863,9 @@ impl PluginHost {
             }
             return Ok(session);
         };
-        let profile = session.model.as_ref().map(|model| model.profile());
-        if !profile.is_some_and(|profile| held.entry.target.frozen.contains(&profile)) {
+        // the admitted file's own header, read again: the entry planned for the path drafts for it
+        let target = session.model.as_ref().map(|model| model.draft_target());
+        if !target.is_some_and(|target| held.entry.drafts_for(&target)) {
             unloaded_drafter(
                 model_name,
                 written,
@@ -10738,24 +10749,17 @@ mod tests {
         );
         // **a written drafter no candidate's plan places ends the start; one the operator did not
         // write is left out** (the planner's own road, over a file the catalogue names a drafter
-        // for on a backend that runs none: nothing is fetched for it). The file is a hole of the
-        // catalogued length, so only where the system makes holes.
-        #[cfg(unix)]
+        // for on a backend that runs none: nothing is fetched for it). The file is the mixed Qwen 3.8 27B's
+        // header as it reads.
         {
             let plugin = super::PluginHost {
                 chosen: crate::backend::Backend::Cpu,
                 ..plugin
             };
-            let length = tenta_serving::dflash::CATALOGUE[0].target.frozen[0].file_len();
-            let file = std::env::temp_dir()
-                .join(format!("tenta-written-drafter-{}.gguf", std::process::id()));
-            std::fs::File::create(&file)
-                .and_then(|made| made.set_len(length))
-                .expect("a hole of the catalogued length");
             let name = "tf-written-drafter";
             let plan = |written: bool| {
-                plugin.plan_pinned_drafter(
-                    &file,
+                plugin.plan_drafter_for(
+                    Some(crate::backend::release_classes::mixed_target()),
                     10,
                     (true, written),
                     (name, shape, 10, 2048, &manifest, address, None),
@@ -10766,7 +10770,6 @@ mod tests {
             };
             let left_out = plan(false);
             let refused = plan(true);
-            let _ = std::fs::remove_file(&file);
             left_out.expect("an unwritten drafter never makes a start fail");
             let decision = super::drafter_decision(name).expect("a decision");
             assert!(decision.starts_with("none reason="), "{decision}");
@@ -12983,27 +12986,22 @@ mod tests {
 ))]
 mod metal_lifecycle_tests;
 
-/// **The catalogue entries that may draft for a model file of `length` bytes, best first.** An
+/// **The catalogue entries that may draft for the model file `target` describes, best first** (ADR-0070, the entry's
+/// [`tenta_serving::dflash::DrafterEntry::drafts_for`]). An
 /// explicit `--drafter-id` is the only candidate. With a command preference (`serve`'s, best first:
 /// [`crate::backend::serving_drafters`]) the first preferred entry that names the file comes first, under its own id or
 /// pinned to the stock file's identity (`<id>-stock`), and the only fallback is an entry that
 /// downloads nothing (the MTP head cut from the served file). With neither, the first entry that
 /// names the file.
 fn drafter_candidates(
-    length: Option<u64>,
+    target: Option<&tenta_serving::dflash::DraftTarget>,
     choice: Option<&'static str>,
     preference: Option<&'static [&'static str]>,
 ) -> Vec<&'static tenta_serving::dflash::DrafterEntry> {
     let named_for_file: Vec<&'static tenta_serving::dflash::DrafterEntry> =
         tenta_serving::dflash::CATALOGUE
             .iter()
-            .filter(|entry| {
-                entry
-                    .target
-                    .frozen
-                    .iter()
-                    .any(|profile| Some(profile.file_len()) == length)
-            })
+            .filter(|entry| target.is_some_and(|target| entry.drafts_for(target)))
             // the Bielik drafters run on the Apple GPU alone (B1): a backend whose preference does not list
             // them never takes one as the file's catalogue default
             .filter(|entry| {
@@ -13074,7 +13072,10 @@ fn drafter_choice_reason(
 #[cfg(test)]
 mod drafter_candidate_tests {
     use super::drafter_candidates;
-    use tenta_serving::dflash::SERVING_DEFAULT;
+    use crate::backend::release_classes::{
+        bielik_7b_target, draft_target, mixed_target, mxfp4_target, stock_target,
+    };
+    use tenta_serving::dflash::{DraftTarget, SERVING_DEFAULT};
 
     fn ids(list: Vec<&'static tenta_serving::dflash::DrafterEntry>) -> Vec<&'static str> {
         list.into_iter().map(|entry| entry.id).collect()
@@ -13084,28 +13085,55 @@ mod drafter_candidate_tests {
     /// the MTP head** that costs no download; every other command keeps the head alone.
     #[test]
     fn the_stock_file_prefers_dflash_fp8_for_serve_and_falls_back_to_its_head() {
-        let length = Some(tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km.file_len());
+        let stock = stock_target();
+        let target = Some(&stock);
         assert_eq!(
-            ids(drafter_candidates(length, None, Some(&[SERVING_DEFAULT]))),
+            ids(drafter_candidates(target, None, Some(&[SERVING_DEFAULT]))),
             ["incoai-qwen3.8-27b-dflash2-fp8-stock", "mtp-qwen38-27b"]
         );
         assert_eq!(
-            ids(drafter_candidates(length, None, None)),
+            ids(drafter_candidates(target, None, None)),
             ["mtp-qwen38-27b"]
         );
         assert_eq!(
             ids(drafter_candidates(
-                length,
+                target,
                 Some("mtp-qwen38-27b"),
                 Some(&[SERVING_DEFAULT])
             )),
             ["mtp-qwen38-27b"]
         );
-        assert!(drafter_candidates(length, Some("no-such-drafter"), None).is_empty());
-        assert!(drafter_candidates(Some(1), None, Some(&[SERVING_DEFAULT])).is_empty());
+        assert!(drafter_candidates(target, Some("no-such-drafter"), None).is_empty());
+        assert!(drafter_candidates(None, None, Some(&[SERVING_DEFAULT])).is_empty());
     }
 
-    /// **A serving command drafts with DSpine where the backend runs it, on the frozen files DSpine names**
+    /// **A fine-tune drafts as the release of its class and lineage does; a renamed file drafts as it did**
+    /// (ADR-0070): a fine-tune of the mixed class whose card declares `Qwen/Qwen3.8-27B` takes the mixed file's
+    /// drafters, one that declares Qwen 3.6 takes none, and the file's own name decides only where it declares no
+    /// base model (no file name is read at all).
+    #[test]
+    fn a_fine_tune_drafts_as_its_class_and_lineage_do() {
+        let fine_tune = |bases: &[&str]| DraftTarget {
+            lineage: tenta_serving::Lineage {
+                base_models: bases.iter().map(|base| (*base).to_owned()).collect(),
+                names: vec!["Some-Lab Qwen3.8 27B Coder".to_owned()],
+            },
+            ..mixed_target()
+        };
+        let mixed = mixed_target();
+        assert_eq!(
+            ids(drafter_candidates(
+                Some(&fine_tune(&["Qwen/Qwen3.8-27B"])),
+                None,
+                None
+            )),
+            ids(drafter_candidates(Some(&mixed), None, None))
+        );
+        assert!(drafter_candidates(Some(&fine_tune(&["Qwen/Qwen3.6-27B"])), None, None).is_empty());
+        assert!(drafter_candidates(Some(&fine_tune(&[])), None, None).is_empty());
+    }
+
+    /// **A serving command drafts with DSpine where the backend runs it, on the classes DSpine names**
     /// (TF-P02-104 S4): the Apple GPU (which runs DSpine since its port's slice A4) first chooses DSpine for the
     /// Qwen 3.8 27B Q4_K_M and MXFP4 files, AMD too (its DSpine reads a BF16 or a `Q6_K` head, see
     /// `amd_drafts_with_dspine_only_where_it_reads_the_head`), and the stock Q4_K_M, whose
@@ -13117,87 +13145,104 @@ mod drafter_candidate_tests {
     #[test]
     fn a_serving_command_drafts_with_dspine_where_the_backend_runs_it() {
         use crate::backend::{Backend, serving_drafters};
-        use tenta_serving::FrozenModelProfile as P;
         use tenta_serving::dflash::SERVING_DSPINE;
-        let first = |backend: Backend, profile: P| {
+        let first = |backend: Backend, target: &DraftTarget| {
             drafter_candidates(
-                Some(profile.file_len()),
+                Some(target),
                 None,
-                Some(serving_drafters(backend, &[profile])),
+                Some(serving_drafters(backend, std::slice::from_ref(target))),
             )
             .first()
             .map(|entry| entry.id)
         };
-        for profile in [P::Qwen3827BQ4Km, P::Qwen3827BMxfp4] {
+        for target in [mixed_target(), mxfp4_target()] {
             assert_eq!(
-                first(Backend::Amd, profile),
+                first(Backend::Amd, &target),
                 Some(SERVING_DSPINE),
-                "{profile:?}"
+                "{target:?}"
             );
             // the Apple GPU runs DSpine since its port's slice A4 and so prefers it as AMD does
             #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
             assert_eq!(
-                first(Backend::AppleGpu, profile),
+                first(Backend::AppleGpu, &target),
                 Some(SERVING_DSPINE),
-                "{profile:?}"
+                "{target:?}"
             );
             #[allow(unused_mut)] // pushed to only where NVIDIA is built
             let mut others = vec![Backend::Cpu];
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             others.push(Backend::Nvidia);
             for backend in others {
-                assert_eq!(
-                    first(backend, profile),
-                    Some(SERVING_DEFAULT),
-                    "{profile:?}"
-                );
+                assert_eq!(first(backend, &target), Some(SERVING_DEFAULT), "{target:?}");
             }
         }
+        let stock = stock_target();
         // the Apple GPU measured DSpine on the stock file (A5): its twin is that file's first choice
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         assert_eq!(
             ids(drafter_candidates(
-                Some(P::Qwen3827BStockQ4Km.file_len()),
+                Some(&stock),
                 None,
                 Some(serving_drafters(
                     Backend::AppleGpu,
-                    &[P::Qwen3827BStockQ4Km]
+                    std::slice::from_ref(&stock)
                 ))
             )),
             ["tencent-qwen3.8-27b-dspine-b16-stock", "mtp-qwen38-27b"]
         );
         // the Apple GPU measured the SpeakLeash DFlash drafters on the two Bielik files (B1); no other backend names them
-        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        for (profile, id) in [
-            (P::Bielik7BQ4Km, "speakleash-bielik-minitron-7b-v3.0-dflash"),
-            (P::BielikQ4Km, "speakleash-bielik-11b-v3.0-dflash"),
+        let bielik_11b = DraftTarget {
+            lineage: tenta_serving::Lineage {
+                base_models: vec!["speakleash/Bielik-11B-v3-Base-20250730".to_owned()],
+                names: vec!["Bielik-11B-v3.0-Instruct".to_owned()],
+            },
+            ..draft_target(crate::backend::release_classes::BIELIK_11B, &[])
+        };
+        for (target, id) in [
+            (
+                bielik_7b_target(),
+                "speakleash-bielik-minitron-7b-v3.0-dflash",
+            ),
+            (bielik_11b, "speakleash-bielik-11b-v3.0-dflash"),
         ] {
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
             assert_eq!(
                 ids(drafter_candidates(
-                    Some(profile.file_len()),
+                    Some(&target),
                     None,
-                    Some(serving_drafters(Backend::AppleGpu, &[profile]))
+                    Some(serving_drafters(
+                        Backend::AppleGpu,
+                        std::slice::from_ref(&target)
+                    ))
                 ))
                 .first()
                 .copied(),
                 Some(id),
-                "{profile:?}"
+                "{target:?}"
+            );
+            // the catalogue drafts for it: the backend's preference is what leaves it out elsewhere
+            assert!(
+                ids(drafter_candidates(Some(&target), Some(id), None)).contains(&id),
+                "{target:?}"
             );
             assert!(
                 !ids(drafter_candidates(
-                    Some(profile.file_len()),
+                    Some(&target),
                     None,
-                    Some(serving_drafters(Backend::Amd, &[profile]))
+                    Some(serving_drafters(
+                        Backend::Amd,
+                        std::slice::from_ref(&target)
+                    ))
                 ))
                 .contains(&id),
-                "{profile:?}"
+                "{target:?}"
             );
         }
         assert_eq!(
             ids(drafter_candidates(
-                Some(P::Qwen3827BStockQ4Km.file_len()),
+                Some(&stock),
                 None,
-                Some(serving_drafters(Backend::Amd, &[P::Qwen3827BStockQ4Km]))
+                Some(serving_drafters(Backend::Amd, std::slice::from_ref(&stock)))
             )),
             ["incoai-qwen3.8-27b-dflash2-fp8-stock", "mtp-qwen38-27b"]
         );
@@ -13208,7 +13253,7 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dspine,
                 None,
-                Some(serving_drafters(Backend::Amd, &[P::Qwen3827BMxfp4]))
+                Some(serving_drafters(Backend::Amd, &[mxfp4_target()]))
             ),
             "best-for-backend"
         );
@@ -13223,7 +13268,7 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dflash,
                 None,
-                Some(serving_drafters(Backend::Cpu, &[P::Qwen3827BQ4Km]))
+                Some(serving_drafters(Backend::Cpu, &[mixed_target()]))
             ),
             "serving-default"
         );
@@ -13233,55 +13278,56 @@ mod drafter_candidate_tests {
     /// DSpine over a quantized head): every candidate's base logit is its own head row through the rerank program of
     /// the head's encoding, `Bf16Rerank` (the MXFP4 W4A4 export's resident BF16 head) or `Q6Rerank` (the frozen Qwen 3.8
     /// 27B Q4_K_M's `Q6_K` head, which before that program planned DSpine, had its attach refused and served with no
-    /// drafter). Both files now take DSpine first, DFlash 2 behind it in the preference, and neither is named passed
+    /// drafter). Both classes now take DSpine first, DFlash 2 behind it in the preference, and neither is named passed
     /// over; an unknown file keeps the backend's list.
     ///
-    /// **Mutation caught:** the Q4_K_M profile dropped from the rule (DFlash 2 first again and the pass-over printed),
-    /// the rule turned off the MXFP4 file (its DSpine lost), or DFlash 2 lost from the preference behind DSpine.
+    /// **Mutation caught:** the mixed kind dropped from the rule (DFlash 2 first again and the pass-over printed),
+    /// the rule turned off the MXFP4 kind (its DSpine lost), or DFlash 2 lost from the preference behind DSpine.
     #[test]
     fn amd_drafts_with_dspine_only_where_it_reads_the_head() {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
-        use tenta_serving::FrozenModelProfile as P;
         use tenta_serving::dflash::{DrafterKind, SERVING_DSPINE};
-        let candidates = |profile: P| {
-            ids(drafter_candidates(
-                Some(profile.file_len()),
-                None,
-                Some(serving_drafters(Backend::Amd, &[profile])),
-            ))
-        };
-        for profile in [P::Qwen3827BQ4Km, P::Qwen3827BMxfp4] {
+        for target in [mixed_target(), mxfp4_target()] {
+            let targets = std::slice::from_ref(&target);
             for kind in [DrafterKind::DSpine, DrafterKind::DFlash] {
                 assert!(
-                    drafts_for_target(Backend::Amd, kind, profile),
-                    "{profile:?} {kind:?}"
+                    drafts_for_target(Backend::Amd, kind, target.class.kind),
+                    "{target:?} {kind:?}"
                 );
             }
-            let ids = candidates(profile);
-            assert_eq!(ids.first().copied(), Some(SERVING_DSPINE), "{profile:?}");
+            let ids = ids(drafter_candidates(
+                Some(&target),
+                None,
+                Some(serving_drafters(Backend::Amd, targets)),
+            ));
+            assert_eq!(ids.first().copied(), Some(SERVING_DSPINE), "{target:?}");
             // DFlash 2 stays the preference behind DSpine
             assert_eq!(
-                serving_drafters(Backend::Amd, &[profile]),
+                serving_drafters(Backend::Amd, targets),
                 &[SERVING_DSPINE, SERVING_DEFAULT],
-                "{profile:?}: {ids:?}"
+                "{target:?}: {ids:?}"
             );
-            assert!(dspine_passed_over(Backend::Amd, &[profile]).is_none());
+            assert!(dspine_passed_over(Backend::Amd, targets).is_none());
         }
         assert_eq!(
             serving_drafters(Backend::Amd, &[]),
             &[SERVING_DSPINE, SERVING_DEFAULT]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's
-        assert!(dspine_passed_over(Backend::Amd, &[P::Qwen3827BStockQ4Km]).is_none());
-        assert!(dspine_passed_over(Backend::Cpu, &[P::Qwen3827BQ4Km]).is_none());
+        assert!(dspine_passed_over(Backend::Amd, &[stock_target()]).is_none());
+        assert!(dspine_passed_over(Backend::Cpu, &[mixed_target()]).is_none());
     }
 
-    /// The other frozen Qwen 3.8 27B files keep the preferred entry under its own id.
+    /// The other Qwen 3.8 27B classes keep the preferred entry under its own id.
     #[test]
     fn the_other_frozen_files_keep_the_serving_default() {
-        let length = Some(tenta_serving::FrozenModelProfile::Qwen3827BQ4Km.file_len());
+        let mixed = mixed_target();
         assert_eq!(
-            ids(drafter_candidates(length, None, Some(&[SERVING_DEFAULT])))[0],
+            ids(drafter_candidates(
+                Some(&mixed),
+                None,
+                Some(&[SERVING_DEFAULT])
+            ))[0],
             SERVING_DEFAULT
         );
     }

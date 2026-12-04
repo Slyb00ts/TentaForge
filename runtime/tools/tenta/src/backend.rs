@@ -2349,7 +2349,7 @@ pub(crate) const fn runs_drafter_kind(
     }
 }
 
-/// **Whether `backend`'s drafter of `kind` drafts for the frozen file `target`**: it runs the kind
+/// **Whether `backend`'s drafter of `kind` drafts for a file of the resident kind `target`**: it runs the kind
 /// ([`runs_drafter_kind`]), and AMD's DSpine drafter reads the target's head rows through a rerank
 /// program of the head's encoding, so only a target whose resident profile keeps its head in one of
 /// those encodings takes it (`tenta_backend_amd::plugin::capability::dspine_drafts_over`: the MXFP4
@@ -2359,38 +2359,33 @@ pub(crate) const fn runs_drafter_kind(
 pub(crate) fn drafts_for_target(
     backend: Backend,
     kind: tenta_serving::dflash::DrafterKind,
-    target: tenta_serving::FrozenModelProfile,
+    target: tenta_serving::ResidentProfileKind,
 ) -> bool {
     use tenta_serving::dflash::DrafterKind;
     runs_drafter_kind(backend, kind)
         && match (backend, kind) {
             (Backend::Amd, DrafterKind::DSpine) => {
-                tenta_backend_amd::plugin::capability::dspine_drafts_over(
-                    tenta_serving::frozen_profile_kind(target),
-                )
+                tenta_backend_amd::plugin::capability::dspine_drafts_over(target)
             }
             _ => true,
         }
 }
 
-/// **Why `backend` drafts with no DSpine drafter for a file that is one of `targets`**, where it runs DSpine
-/// and the catalogue's DSpine entry names the file but the drafter cannot read its head
+/// **Why `backend` drafts with no DSpine drafter for the served file `targets` holds**, where it runs DSpine
+/// and the catalogue's DSpine entry drafts for the file but the drafter cannot read its head
 /// ([`drafts_for_target`]); `None` otherwise. The start line prints it, so the choice of DFlash 2 is named.
 pub(crate) fn dspine_passed_over(
     backend: Backend,
-    targets: &[tenta_serving::FrozenModelProfile],
+    targets: &[tenta_serving::dflash::DraftTarget],
 ) -> Option<&'static str> {
     use tenta_serving::dflash::{CATALOGUE, DrafterKind, SERVING_DSPINE, drafter_by_id};
-    let named = drafter_by_id(CATALOGUE, SERVING_DSPINE).is_some_and(|entry| {
-        targets
-            .iter()
-            .any(|target| entry.target.frozen.contains(target))
-    });
+    let named = drafter_by_id(CATALOGUE, SERVING_DSPINE)
+        .is_some_and(|entry| targets.iter().any(|target| entry.drafts_for(target)));
     (named
         && runs_drafter_kind(backend, DrafterKind::DSpine)
         && !targets
             .iter()
-            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, *target)))
+            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind)))
     .then_some(
         "the-dspine-drafter-reads-a-bf16-or-q6_k-head-and-this-file-keeps-its-head-otherwise",
     )
@@ -2500,14 +2495,9 @@ pub(crate) fn apple_tested_pass(
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     if matches!(backend, Backend::AppleGpu)
         && !classes.is_empty()
-        && classes.iter().all(|class| {
-            APPLE_512_PASS_TESTED.contains(&(
-                class.kind,
-                class.bulk,
-                class.decoder_layers,
-                class.hidden,
-            ))
-        })
+        && classes
+            .iter()
+            .all(|class| APPLE_512_PASS_TESTED.contains(&class.layout))
     {
         return Some(APPLE_WIDE_PASS);
     }
@@ -2546,34 +2536,56 @@ pub(crate) fn nvidia_gemma4_pass(
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 const APPLE_WIDE_PASS: usize = 512;
 
-/// **The classes whose 512-row pass is asserted bit-equal to the 256-row pass by a permanent test**, a row each:
-/// resident kind, bulk encoding, decoder layers, width (the release each test ran named beside it).
-#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-const APPLE_512_PASS_TESTED: &[(
-    tenta_serving::ResidentProfileKind,
-    tenta_serving::QuantizationType,
-    usize,
-    usize,
-)] = {
-    use tenta_serving::QuantizationType as Q;
-    use tenta_serving::ResidentProfileKind as K;
-    &[
-        // Bielik 7B Q4_K_M
-        (K::DenseNative, Q::Q4K, 40, 4096),
-        // Bielik 11B Q4_K_M
-        (K::DenseNative, Q::Q4K, 50, 4096),
-        // Qwen3.5 4B Q4_K_M
-        (K::Qwen35Hybrid, Q::Q4K, 32, 2560),
-        // Qwen3.8 27B, the Quark W4A4 export
-        (K::Qwen38Mxfp4, Q::Mxfp4, 64, 5120),
-        // Qwen3.8 27B, the stock Q4_K_M
-        (K::Qwen35Hybrid, Q::Q4K, 64, 5120),
-        // Qwen 3.6 27B NVFP4
-        (K::Qwen36Nvfp4Mixed, Q::Nvfp4, 64, 5120),
-        // Gemma 4 E2B QAT Q4_0 (its per-layer embedding is the bulk, Q6_K)
-        (K::Gemma4Text, Q::Q6K, 35, 1536),
-    ]
-};
+/// **The layouts whose 512-row pass is asserted bit-equal to the 256-row pass by a permanent test**, a row each
+/// (ADR-0070: a row that chooses a kernel path whose bits a permanent test held keys on the whole layout,
+/// `tenta_model_formats::layout_digest`, every geometry key and every tensor's dimensions and encoding; a fine-tune
+/// quantized by the same recipe has the same layout, another recipe of the same base does not). The release each test
+/// ran is named beside its row.
+#[cfg(any(
+    test,
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+))]
+const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
+    // Bielik 7B Q4_K_M
+    layout("1d438bc31177e4e45e179e97841b9446a988f9582f512bb56272273b39b5b138"),
+    // Bielik 11B Q4_K_M
+    layout("2d2f9e2d91102eeca1c2563eb05dd8f5be6fe1b3e727bd0a301b981cb55261ce"),
+    // Qwen3.5 4B Q4_K_M
+    layout("51e59107b71ff05324cdc73edeaafce533701b1e32de260c4e91d56faa57e468"),
+    // Qwen3.8 27B, the Quark W4A4 export
+    layout("4f32b3a54287578c87e122116405f12ce746a4a0d6fb944b3f373d790ac41ee6"),
+    // Qwen3.8 27B, the stock Q4_K_M
+    layout("70fbe07196bbdc2194822f1921b8e5ab4e5446215b05e0e6d4d9d48d93055d07"),
+    // Qwen 3.6 27B NVFP4
+    layout("ca6c94b95859b5276857b4f470f3a095b0cde59fbcb2dd4c231f208cda0e9197"),
+    // Gemma 4 E2B QAT Q4_0
+    layout("65847d83446fe359b069530964894bf7f953f750ed883a330c34752cd3f058b8"),
+];
+
+/// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the
+/// build).
+#[cfg(any(
+    test,
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) const fn layout(hex: &str) -> [u8; 32] {
+    const fn digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => panic!("a layout row is lowercase hexadecimal"),
+        }
+    }
+    let bytes = hex.as_bytes();
+    assert!(bytes.len() == 64, "a layout row is 64 digits");
+    let mut digest = [0; 32];
+    let mut at = 0;
+    while at < 32 {
+        digest[at] = digit(bytes[2 * at]) << 4 | digit(bytes[2 * at + 1]);
+        at += 1;
+    }
+    digest
+}
 
 /// **Whether the wide exact pass is safe for one NVIDIA card of this process** (the second
 /// composition of [`wide_exact_pass`]): the card has at least the hybrid engine's wide-card memory
@@ -2933,13 +2945,14 @@ pub(crate) fn drafter_device_bytes(
 /// runs it ([`runs_drafter_kind`]: AMD, and the Apple GPU since its port's slice A4), then the serving default, DFlash 2
 /// ([`tenta_serving::dflash::SERVING_DEFAULT`]), which every file DSpine does not name keeps. The Apple GPU also
 /// takes DSpine's stock twin for the stock Q4_K_M file ([`tenta_serving::dflash::SERVING_DSPINE_STOCK`], measured in A5) and the SpeakLeash DFlash drafters of the two Bielik files
-/// ([`tenta_serving::dflash::SERVING_BIELIK_DFLASH`], slice B1). `targets` are the frozen identities the served file can
-/// be (none: a file no identity names): where the backend's DSpine drafter cannot draft for one of them
+/// ([`tenta_serving::dflash::SERVING_BIELIK_DFLASH`], slice B1). `targets` holds what the served file's header says of
+/// it (none: a command of several models or a file whose header does not read): where the backend's DSpine drafter
+/// cannot draft for it
 /// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
 /// and the start line count the drafter that attaches.
 pub(crate) fn serving_drafters(
     backend: Backend,
-    targets: &[tenta_serving::FrozenModelProfile],
+    targets: &[tenta_serving::dflash::DraftTarget],
 ) -> &'static [&'static str] {
     use tenta_serving::dflash::{DrafterKind, SERVING_DEFAULT, SERVING_DSPINE};
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -2959,7 +2972,7 @@ pub(crate) fn serving_drafters(
     if runs_drafter_kind(backend, DrafterKind::DSpine)
         && targets
             .iter()
-            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, *target))
+            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
     } else {
@@ -5181,6 +5194,27 @@ pub(crate) mod drafter_sizing_tests {
                 assert_eq!(apple_tested_pass(backend, &[class]), None);
             }
         }
+        // the table's rows are the tested releases' layouts, and no untested release's
+        for tested in [
+            C::BIELIK_7B,
+            C::BIELIK_11B,
+            C::QWEN35_4B,
+            C::QWEN38_MXFP4,
+            C::QWEN38_STOCK,
+            C::QWEN36_NVFP4,
+            C::GEMMA4_E2B,
+        ] {
+            assert!(
+                super::APPLE_512_PASS_TESTED.contains(&tested.layout),
+                "{tested:?}"
+            );
+        }
+        for untested in [C::QWEN35_08B, C::QWEN38_MIXED, C::JINA_V5_SMALL] {
+            assert!(
+                !super::APPLE_512_PASS_TESTED.contains(&untested.layout),
+                "{untested:?}"
+            );
+        }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let apple = Backend::AppleGpu;
@@ -5206,12 +5240,13 @@ pub(crate) mod drafter_sizing_tests {
                 apple_tested_pass(apple, &[C::QWEN38_STOCK, C::QWEN35_08B]),
                 None
             );
-            // another bulk encoding of a tested shape is another class
-            let q8 = tenta_serving::ModelClass {
-                bulk: tenta_serving::QuantizationType::Q8_0,
+            // another quantization recipe of a tested base (its bulk the same, one role's encoding not) is another
+            // layout, and keeps 256
+            let recipe = tenta_serving::ModelClass {
+                layout: [1; 32],
                 ..C::BIELIK_7B
             };
-            assert_eq!(apple_tested_pass(apple, &[q8]), None);
+            assert_eq!(apple_tested_pass(apple, &[recipe]), None);
         }
     }
 
@@ -5370,9 +5405,8 @@ pub(crate) mod drafter_sizing_tests {
     /// stock head over 4,096 positions and two seats.
     #[test]
     fn the_mtp_head_is_its_image_plus_one_layer_of_cache_a_seat() {
-        let plan =
-            tenta_serving::mtp::planned(tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km)
-                .expect("the stock plan");
+        let plan = tenta_serving::mtp::planned(&super::release_classes::stock_target())
+            .expect("the stock plan");
         let cache_per_seat = 4096_u64 * 4 * 256 * 4 * 2;
         assert_eq!(cache_per_seat, 33_554_432);
         assert_eq!(
@@ -6106,9 +6140,8 @@ pub(crate) mod drafter_sizing_tests {
     /// AMD's rows are unchanged for DFlash and absent for a MTP head.
     #[test]
     fn amd_sizes_no_mtp_head_and_the_cpu_sizes_nothing() {
-        let plan =
-            tenta_serving::mtp::planned(tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km)
-                .expect("the stock plan");
+        let plan = tenta_serving::mtp::planned(&super::release_classes::stock_target())
+            .expect("the stock plan");
         let sizing = DrafterSizing::Mtp {
             shape: &plan.shape,
             image_bytes: plan.image_bytes,
@@ -6903,9 +6936,11 @@ mod pass_rules_tests {
 }
 
 /// **The classes of the releases the tests name** (ADR-0070), as `ModelClass::read` answers their files
-/// (`every_former_release_recognises_to_its_identitys_kind_and_heads`).
+/// (`every_former_release_recognises_to_its_identitys_kind_and_heads` prints each); a layout no test of this machine
+/// reads is zero.
 #[cfg(test)]
 pub(crate) mod release_classes {
+    use super::layout;
     use tenta_serving::{
         ActivationFormat::{Mxfp4Block32, Working},
         ModelClass,
@@ -6914,12 +6949,16 @@ pub(crate) mod release_classes {
         ResidentProfileKind as K,
     };
 
+    /// The vocabulary of every Qwen 3.5, 3.6 and 3.8 file.
+    const QWEN: [u8; 32] =
+        layout("61f08feeb12a0a6f8ce0bb64db4b9a872cc65a2b3a4cb79c60975d60399b0b12");
+
     const fn class(
         family: tenta_serving::ModelFamily,
         kind: K,
         bulk: QuantizationType,
-        decoder_layers: usize,
-        hidden: usize,
+        (decoder_layers, hidden): (usize, usize),
+        layout: [u8; 32],
     ) -> ModelClass {
         ModelClass {
             family,
@@ -6928,27 +6967,149 @@ pub(crate) mod release_classes {
             activation: Working,
             decoder_layers,
             hidden,
+            predicts: false,
+            layout,
+            vocabulary: [0; 32],
         }
     }
 
-    pub(crate) const BIELIK_7B: ModelClass = class(LlamaDense, K::DenseNative, Q4K, 40, 4096);
-    pub(crate) const BIELIK_11B: ModelClass = class(LlamaDense, K::DenseNative, Q4K, 50, 4096);
-    pub(crate) const QWEN35_08B: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q6K, 24, 1024);
-    pub(crate) const QWEN35_4B: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q4K, 32, 2560);
-    pub(crate) const QWEN38_MIXED: ModelClass = class(Qwen35Hybrid, K::Qwen38Mixed, Q4K, 64, 5120);
-    pub(crate) const QWEN38_STOCK: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q4K, 64, 5120);
+    const fn qwen(
+        kind: K,
+        bulk: QuantizationType,
+        shape: (usize, usize),
+        digest: &str,
+    ) -> ModelClass {
+        ModelClass {
+            vocabulary: QWEN,
+            ..class(Qwen35Hybrid, kind, bulk, shape, layout(digest))
+        }
+    }
+
+    pub(crate) const BIELIK_7B: ModelClass = ModelClass {
+        vocabulary: layout("81a19905d6b04a04b7bf1f4d163bcbb705929fb2cf95dc21e84573fd90289d96"),
+        ..class(
+            LlamaDense,
+            K::DenseNative,
+            Q4K,
+            (40, 4096),
+            layout("1d438bc31177e4e45e179e97841b9446a988f9582f512bb56272273b39b5b138"),
+        )
+    };
+    pub(crate) const BIELIK_11B: ModelClass = ModelClass {
+        vocabulary: layout("669b6a6a9bf9fcec5fb94f73cd45f3fcdec6b2929dfdf32840266300f0daa24a"),
+        ..class(
+            LlamaDense,
+            K::DenseNative,
+            Q4K,
+            (50, 4096),
+            layout("2d2f9e2d91102eeca1c2563eb05dd8f5be6fe1b3e727bd0a301b981cb55261ce"),
+        )
+    };
+    pub(crate) const QWEN35_08B: ModelClass = qwen(
+        K::Qwen35Hybrid,
+        Q6K,
+        (24, 1024),
+        "67fbfa882af7df45f2d1c175b2b51ead0d2ea97e8aab58b7e2a3c0b4307d190d",
+    );
+    pub(crate) const QWEN35_4B: ModelClass = qwen(
+        K::Qwen35Hybrid,
+        Q4K,
+        (32, 2560),
+        "51e59107b71ff05324cdc73edeaafce533701b1e32de260c4e91d56faa57e468",
+    );
+    pub(crate) const QWEN38_MIXED: ModelClass = qwen(
+        K::Qwen38Mixed,
+        Q4K,
+        (64, 5120),
+        "fefea90434637a79daf1712411981b4c2a7bc90c66650550d2d65855c3043329",
+    );
+    pub(crate) const QWEN38_STOCK: ModelClass = ModelClass {
+        predicts: true,
+        ..qwen(
+            K::Qwen35Hybrid,
+            Q4K,
+            (64, 5120),
+            "70fbe07196bbdc2194822f1921b8e5ab4e5446215b05e0e6d4d9d48d93055d07",
+        )
+    };
     pub(crate) const QWEN38_MXFP4: ModelClass = ModelClass {
         activation: Mxfp4Block32,
-        ..class(Qwen35Hybrid, K::Qwen38Mxfp4, Mxfp4, 64, 5120)
+        ..qwen(
+            K::Qwen38Mxfp4,
+            Mxfp4,
+            (64, 5120),
+            "4f32b3a54287578c87e122116405f12ce746a4a0d6fb944b3f373d790ac41ee6",
+        )
     };
-    pub(crate) const QWEN36_NVFP4: ModelClass =
-        class(Qwen35Hybrid, K::Qwen36Nvfp4Mixed, Nvfp4, 64, 5120);
-    pub(crate) const GEMMA4_E2B: ModelClass = class(Gemma4Text, K::Gemma4Text, Q6K, 35, 1536);
-    pub(crate) const JINA_V5_SMALL: ModelClass = class(Qwen3Dense, K::Qwen3Dense, Q5K, 28, 1024);
+    pub(crate) const QWEN36_NVFP4: ModelClass = ModelClass {
+        predicts: true,
+        ..qwen(
+            K::Qwen36Nvfp4Mixed,
+            Nvfp4,
+            (64, 5120),
+            "ca6c94b95859b5276857b4f470f3a095b0cde59fbcb2dd4c231f208cda0e9197",
+        )
+    };
+    pub(crate) const GEMMA4_E2B: ModelClass = class(
+        Gemma4Text,
+        K::Gemma4Text,
+        Q6K,
+        (35, 1536),
+        layout("65847d83446fe359b069530964894bf7f953f750ed883a330c34752cd3f058b8"),
+    );
+    pub(crate) const JINA_V5_SMALL: ModelClass = class(
+        Qwen3Dense,
+        K::Qwen3Dense,
+        Q5K,
+        (28, 1024),
+        layout("f5e77e96712fb0790f53f5746bd9e6cc2c50632e7393dc9cf4667b5d0201e10c"),
+    );
     pub(crate) const QWEN3_RERANKER_06B_Q8: ModelClass =
-        class(Qwen3Dense, K::Qwen3Dense, Q8_0, 28, 1024);
+        class(Qwen3Dense, K::Qwen3Dense, Q8_0, (28, 1024), [0; 32]);
     pub(crate) const QWEN3_RERANKER_4B_Q8: ModelClass =
-        class(Qwen3Dense, K::Qwen3Dense, Q8_0, 36, 2560);
-    pub(crate) const NEMOTRON_EMBED: ModelClass =
-        class(LlamaBidirectional, K::LlamaBidirectional, Q8_0, 16, 2048);
+        class(Qwen3Dense, K::Qwen3Dense, Q8_0, (36, 2560), [0; 32]);
+    pub(crate) const NEMOTRON_EMBED: ModelClass = class(
+        LlamaBidirectional,
+        K::LlamaBidirectional,
+        Q8_0,
+        (16, 2048),
+        layout("4ba8a1dcedd17c62df41a80dee527ef3175433adbd8ccd5694f333a17e82b0eb"),
+    );
+
+    /// **What a file of `class` naming `names` says of itself for a drafter** (no declared base model).
+    pub(crate) fn draft_target(
+        class: ModelClass,
+        names: &[&str],
+    ) -> tenta_serving::dflash::DraftTarget {
+        tenta_serving::dflash::DraftTarget {
+            architecture: class.family.architecture().to_owned(),
+            vocabulary: class.vocabulary,
+            class: class.draft_class(),
+            predicts: class.predicts,
+            lineage: tenta_serving::Lineage {
+                base_models: Vec::new(),
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+            },
+        }
+    }
+
+    /// The frozen releases' drafter views, as their headers read.
+    pub(crate) fn mixed_target() -> tenta_serving::dflash::DraftTarget {
+        draft_target(QWEN38_MIXED, &["Qwen3.8-27B"])
+    }
+    pub(crate) fn mxfp4_target() -> tenta_serving::dflash::DraftTarget {
+        draft_target(QWEN38_MXFP4, &["Qwen3.8-27B"])
+    }
+    pub(crate) fn stock_target() -> tenta_serving::dflash::DraftTarget {
+        draft_target(QWEN38_STOCK, &["Qwen_Qwen3.8 27B", "Qwen_Qwen3.8"])
+    }
+    pub(crate) fn bielik_7b_target() -> tenta_serving::dflash::DraftTarget {
+        draft_target(
+            BIELIK_7B,
+            &[
+                "minitron-Bielik-7B-v3.0-Instruct",
+                "minitron-Bielik-7B-v3.0",
+            ],
+        )
+    }
 }

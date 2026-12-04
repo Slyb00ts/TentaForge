@@ -152,6 +152,69 @@ pub struct RecognisedTensor {
     pub quantization: QuantizationType,
 }
 
+/// **The lineage a file names in its `general.*` keys** (ADR-0070, descriptive): the base models its model card
+/// declares (`general.base_model.N.repo_url` as a hub repository id, or the base's `name` where no address is given),
+/// and its own names (`general.name`, `general.basename`, its own `general.repo_url` as a repository id). No compute
+/// decision reads it: it only offers a catalogued drafter, which is lossless whatever it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lineage {
+    /// The base models the file declares, as hub repository ids where it gives an address.
+    pub base_models: Vec<String>,
+    /// The file's own names.
+    pub names: Vec<String>,
+}
+
+/// The hub's address prefix a repository id is read after.
+const HUB_ADDRESS: &str = "https://huggingface.co/";
+
+/// The most base models a file's lineage is read for.
+const MAX_BASE_MODELS: usize = 16;
+
+impl Lineage {
+    /// **The lineage `document` names** (absent keys name nothing).
+    #[must_use]
+    pub fn read(document: &dyn GgufMetadata) -> Self {
+        let text = |key: &str| match document.metadata(key) {
+            Some(MetadataValue::String(value)) if !value.is_empty() => Some(value.clone()),
+            _ => None,
+        };
+        let repository = |address: String| {
+            address
+                .strip_prefix(HUB_ADDRESS)
+                .map_or(address.clone(), |id| id.trim_end_matches('/').to_owned())
+        };
+        let base_models = (0..MAX_BASE_MODELS)
+            .map_while(|index| {
+                text(&format!("general.base_model.{index}.repo_url"))
+                    .map(repository)
+                    .or_else(|| text(&format!("general.base_model.{index}.name")))
+            })
+            .collect();
+        let names = [
+            text("general.name"),
+            text("general.basename"),
+            text("general.repo_url").map(repository),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Self { base_models, names }
+    }
+
+    /// **Whether the file descends from one of `accepted`**, compared without case: its declared base models where it
+    /// declares any, else its own names.
+    #[must_use]
+    pub fn names_one_of(&self, accepted: &[&str]) -> bool {
+        let read = if self.base_models.is_empty() {
+            &self.names
+        } else {
+            &self.base_models
+        };
+        read.iter()
+            .any(|name| accepted.iter().any(|one| one.eq_ignore_ascii_case(name)))
+    }
+}
+
 /// **A file recognised by its own metadata** (ADR-0070).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecognisedModel {
@@ -167,6 +230,8 @@ pub struct RecognisedModel {
     pub vocabulary: usize,
     /// Every tensor of the file, in directory order.
     pub tensors: Vec<RecognisedTensor>,
+    /// The lineage its `general.*` keys name (descriptive, [`Lineage`]).
+    pub lineage: Lineage,
 }
 
 impl RecognisedModel {
@@ -1420,6 +1485,95 @@ const fn companion_needs(part: TensorPart) -> Option<QuantizationType> {
     }
 }
 
+/// **The digest of a file's layout** (ADR-0070, the full class): its architecture, every `<arch>.*` geometry key
+/// (head counts and widths, feed-forward width, block count, any per-layer array; never the context length, a rotary
+/// or an epsilon key, which choose no kernel) and every tensor's name, dimensions and encoding in directory order. Two
+/// files of one layout run the same kernels on the same tiles at every role: a renamed copy and a fine-tune quantized
+/// by the same recipe have one; `Q4_K_S` and `Q4_K_M` of one base do not. A table whose row chooses a kernel path a
+/// permanent test held to its bits keys on it.
+#[must_use]
+pub fn layout_digest(document: &dyn GgufMetadata) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut text = |bytes: &[u8]| {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    text(b"tentaforge-layout-1");
+    let architecture = match document.metadata("general.architecture") {
+        Some(MetadataValue::String(name)) => name.as_str(),
+        _ => "",
+    };
+    text(architecture.as_bytes());
+    let prefix = format!("{architecture}.");
+    let chooses_no_kernel = |suffix: &str| {
+        suffix == "context_length" || suffix.starts_with("rope.") || suffix.contains("epsilon")
+    };
+    for entry in document.metadata_entries() {
+        let Some(suffix) = entry.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if architecture.is_empty() || chooses_no_kernel(suffix) {
+            continue;
+        }
+        text(entry.key.as_bytes());
+        match &entry.value {
+            MetadataValue::Unsigned(value) => text(&value.to_le_bytes()),
+            MetadataValue::Signed(value) => text(&value.to_le_bytes()),
+            MetadataValue::Float(value) => text(&value.to_bits().to_le_bytes()),
+            MetadataValue::Float32Bits(bits) => text(&bits.to_le_bytes()),
+            MetadataValue::Bool(value) => text(&[u8::from(*value)]),
+            MetadataValue::String(value) => text(value.as_bytes()),
+            MetadataValue::Bytes(value) => text(value),
+            MetadataValue::Array { .. } => match document.array(&entry.key) {
+                Some(MetadataArray::Uint32(values)) => {
+                    values.iter().for_each(|value| text(&value.to_le_bytes()));
+                }
+                Some(MetadataArray::Int32(values)) => {
+                    values.iter().for_each(|value| text(&value.to_le_bytes()));
+                }
+                Some(MetadataArray::Bool(values)) => {
+                    values.iter().for_each(|value| text(&[u8::from(*value)]));
+                }
+                Some(other) => text(format!("{other:?}").as_bytes()),
+                None => text(b"absent"),
+            },
+        }
+    }
+    for tensor in document.tensors() {
+        text(tensor.name.as_bytes());
+        text(&(tensor.dimensions.len() as u64).to_le_bytes());
+        for dimension in &tensor.dimensions {
+            text(&dimension.to_le_bytes());
+        }
+        text(&tensor.quantization.ggml_type().to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+/// **The digest of a file's vocabulary** (ADR-0070, a drafter's match): its tokens and merges as the file stores them,
+/// each length-prefixed. Two files whose digests agree number every text alike, so a drafter trained for one proposes
+/// the other's token ids.
+#[must_use]
+pub fn vocabulary_digest(document: &dyn GgufMetadata) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for key in ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"] {
+        let items: &[Box<[u8]>] = match document.array(key) {
+            Some(MetadataArray::String(items)) => items,
+            _ => &[],
+        };
+        hash.update((key.len() as u64).to_le_bytes());
+        hash.update(key.as_bytes());
+        hash.update((items.len() as u64).to_le_bytes());
+        for item in items {
+            hash.update((item.len() as u64).to_le_bytes());
+            hash.update(item);
+        }
+    }
+    hash.finalize().into()
+}
+
 /// **Recognises a model from the file's own metadata** (ADR-0070).
 ///
 /// # Errors
@@ -1648,6 +1802,7 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
         hidden: geometry.hidden,
         vocabulary: geometry.vocabulary,
         tensors: recognised,
+        lineage: Lineage::read(document),
     })
 }
 

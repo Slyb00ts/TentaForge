@@ -26,7 +26,7 @@ use tenta_execution_artifact::{
     MTP_RECORDS, MTP_ROLES, MtpFormat, MtpRole, encode_image, encode_mtp_shape,
     planned_image_length,
 };
-use tenta_model_formats::{FrozenModelProfile, MetadataValue, QuantizationType, TensorDescriptor};
+use tenta_model_formats::{MetadataValue, QuantizationType, TensorDescriptor};
 
 use crate::dflash::{DFlashChunk, DFlashLoad};
 use crate::error::{ServingRefusal, ServingResult};
@@ -122,12 +122,18 @@ pub struct MtpPlan {
     pub image_bytes: u64,
 }
 
-/// **The plan for the head of `profile`'s file**, answered from the frozen identity alone: only the
-/// stock Qwen 3.8 27B file has one. [`MtpImage::from_admitted`] proves the file to be this shape.
-pub fn planned(profile: FrozenModelProfile) -> ServingResult<MtpPlan> {
-    if profile != FrozenModelProfile::Qwen3827BStockQ4Km {
+/// **The plan for the head of `target`'s file**, answered from what its header reads (ADR-0070): a hybrid of the
+/// stock Qwen 3.8 27B class (64 layers of 5,120, the hybrid profile) that carries its prediction block, the one class
+/// whose head this converter is measured on. [`MtpImage::from_admitted`] proves the file to be this shape and its
+/// head's tensors to be stored as planned.
+pub fn planned(target: &crate::dflash::DraftTarget) -> ServingResult<MtpPlan> {
+    let class = &target.class;
+    let stock_class = class.kind == tenta_execution_artifact::ResidentProfileKind::Qwen35Hybrid
+        && (class.decoder_layers, class.hidden) == (64, STOCK_SHAPE.hidden as usize);
+    if !target.predicts || !stock_class {
         return Err(refused(format!(
-            "{profile:?} has no MTP head to draft with"
+            "a file of {:?} with {} layers of {} has no MTP head this converter reads",
+            class.kind, class.decoder_layers, class.hidden
         )));
     }
     let formats = MTP_ROLES.map(stock_format);
@@ -188,11 +194,10 @@ impl MtpImage {
     /// shape, any of the fifteen tensors missing, misnamed, of other dimensions or storage, and any
     /// other tensor in the head's block.
     pub fn from_admitted(model: &AdmittedModel) -> ServingResult<Self> {
-        let profile = model.profile();
-        let plan = planned(profile)?;
+        let plan = planned(&model.draft_target())?;
         let source = model.source();
         let document = source.document();
-        let architecture = profile.architecture();
+        let architecture = model.recognised().family.architecture();
         let key = |suffix: &str| format!("{architecture}.{suffix}");
         let block_count = unsigned(document, &key("block_count"))?;
         let nextn_predict_layers = unsigned(document, &key("nextn_predict_layers"))?;
@@ -692,13 +697,35 @@ mod mtp_tests {
 
     #[test]
     fn the_stock_plan_is_the_directory_s_own_bytes() {
-        let plan = planned(FrozenModelProfile::Qwen3827BStockQ4Km).expect("a plan");
+        use tenta_execution_artifact::ResidentProfileKind as Kind;
+        let stock = crate::dflash::DraftTarget {
+            architecture: "qwen35".to_owned(),
+            vocabulary: [0; 32],
+            class: crate::dflash::DraftClass {
+                kind: Kind::Qwen35Hybrid,
+                bulk: QuantizationType::Q4K,
+                decoder_layers: 64,
+                hidden: 5120,
+            },
+            predicts: true,
+            lineage: tenta_model_formats::Lineage::default(),
+        };
+        let plan = planned(&stock).expect("a plan");
         assert_eq!(plan.shape, STOCK_SHAPE);
         assert_eq!(plan.image_bytes % 64, 0);
         // blk.64 spans 16,536,406,016 ..= 16,799,699,424 in the file (alignment padding included).
         assert!(plan.image_bytes > 263_208_960 && plan.image_bytes < 263_400_000);
-        assert!(planned(FrozenModelProfile::Qwen3827BQ4Km).is_err());
-        assert!(planned(FrozenModelProfile::Bielik7BQ4Km).is_err());
+        // the mixed conversion (another kind, no block), a stock-class file without its block, and another size:
+        // no head
+        let mut other = stock.clone();
+        other.class.kind = Kind::Qwen38Mixed;
+        assert!(planned(&other).is_err());
+        let mut other = stock.clone();
+        other.predicts = false;
+        assert!(planned(&other).is_err());
+        let mut other = stock;
+        other.class.hidden = 2560;
+        assert!(planned(&other).is_err());
     }
 
     #[test]

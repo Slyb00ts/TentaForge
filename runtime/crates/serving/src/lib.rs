@@ -343,7 +343,7 @@ pub use measure::{
 pub use model::{
     AdmittedModel, AdmittedModelSnapshot, AdmittedTensor, DeclaredSampling, FrozenPromptEncoder,
     LeadingSpacePolicy, ModelClass, PromptFraming, QuantizationType, TensorDescriptor,
-    TokenizerAlgorithm, frozen_profile_kind, resident_profile_kind,
+    TokenizerAlgorithm, resident_profile_kind,
 };
 pub use models_route::{
     MODELS_ROUTE, ModelsAsk, model_json, model_list_json, models_answer, visible_names,
@@ -394,6 +394,7 @@ pub use tenta_core_types::{LayerKind, ModelShape, RecurrenceShape};
 // TF-P02-095 S21: what a frozen file's products read, and the default precision it declares.
 pub use tenta_core_types::{ActivationFormat, ModelFamily, PrecisionLineage};
 pub use tenta_execution_artifact::ResidentProfileKind;
+pub use tenta_model_formats::Lineage;
 pub use transport::{CollectingTransport, MeasuringTransport, SharedCollectingTransport};
 
 // The measurement surface the binary reduces its cells with. Re-exported rather than depended on

@@ -47,9 +47,9 @@ pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
 /// The pinned drafter catalogue and its fetch, for the composition root, which reaches the
 /// speculation crate through this one.
 pub use tenta_speculative::drafter::{
-    CATALOGUE, CurlTransport, DrafterEntry, DrafterError, DrafterKind, SERVING_BIELIK_DFLASH,
-    SERVING_DEFAULT, SERVING_DSPINE, SERVING_DSPINE_STOCK, Transport, drafter_by_id,
-    drafter_for_frozen, fetch,
+    CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
+    SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE, SERVING_DSPINE_STOCK, Transport,
+    drafter_by_id, drafters_for, fetch,
 };
 
 /// The name and version of the conversion this module performs on Mirai's lalamo export, recorded

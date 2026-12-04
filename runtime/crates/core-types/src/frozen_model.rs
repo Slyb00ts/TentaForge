@@ -1344,60 +1344,6 @@ impl FrozenModelProfile {
         }
     }
 
-    /// **The activation format this file's matrices were quantized for** (TF-P02-095 S21), for the start-up decisions
-    /// that read a file's identity by its length before admission; an admitted file's is its recognition's
-    /// (`RecognisedModel::activation_format`). Transitional: deleted with the length road in ADR-0070 commit 4. What
-    /// the export's own products read. Every file but the Quark W4A4 export reads its activations at
-    /// the engine's working precision; that export quantizes them to MXFP4 blocks at run time.
-    #[must_use]
-    pub const fn activation_format(self) -> ActivationFormat {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => ActivationFormat::Working,
-            Self::Qwen3827BMxfp4 => ActivationFormat::Mxfp4Block32,
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BNvfp4
-            | Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8
-            | Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km
-            | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0
-            | Self::Gemma4E4bQatQ4_0 => ActivationFormat::Working,
-        }
-    }
-
-    /// **The precision this identity is served at when the operator chooses none**: its activation format's
-    /// (`ActivationFormat::default_precision`). Transitional with [`Self::activation_format`] (ADR-0070 commit 4).
-    #[must_use]
-    pub const fn default_precision(self) -> Option<&'static PrecisionLineage> {
-        self.activation_format().default_precision()
-    }
-
     pub const fn file_len(self) -> u64 {
         match self {
             Self::PolishRerankerRobertaV3F32 => POLISH_RERANKER_F32.0,

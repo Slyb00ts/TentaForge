@@ -70,8 +70,8 @@ pub use mlx::{
     read_mlx_quantization,
 };
 pub use recognise::{
-    MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor, RecognitionError,
-    TensorPart, recognise,
+    Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,
+    RecognitionError, TensorPart, layout_digest, recognise, vocabulary_digest,
 };
 pub use safetensors::{
     SafetensorsBudget, SafetensorsCollectionLimits, SafetensorsFileSet, SafetensorsMember,

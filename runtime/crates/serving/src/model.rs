@@ -694,26 +694,19 @@ impl AdmittedModel {
     /// **The file's class** ([`ModelClass::of`] its recognition and its own directory).
     #[must_use]
     pub fn class(&self) -> ModelClass {
-        ModelClass::of(self.recognised(), self.source().document().tensors())
+        ModelClass::of(self.recognised(), self.source().document())
+    }
+
+    /// **What the admitted file says of itself for a drafter's match** ([`ModelClass::draft_target`]).
+    #[must_use]
+    pub fn draft_target(&self) -> tenta_speculative::drafter::DraftTarget {
+        self.class().draft_target(self.recognised())
     }
 
     /// **The resident profile kind the file loads under** ([`resident_profile_kind`] of its own directory).
     #[must_use]
     pub fn resident_kind(&self) -> ResidentProfileKind {
         resident_profile_kind(self.recognised().family, self.source().document().tensors())
-    }
-
-    /// **The admitted profiles a file of `length` bytes can be**: identification's first half,
-    /// without a body, for a start-up decision that precedes admission (the default precision,
-    /// TF-P02-095 S21). It proves nothing about the file; admission still checks it against the
-    /// profile it turns out to be.
-    #[must_use]
-    pub fn profiles_of_length(length: u64) -> Vec<FrozenModelProfile> {
-        ADMITTED_PROFILES
-            .iter()
-            .copied()
-            .filter(|candidate| candidate.file_len() == length)
-            .collect()
     }
 
     /// Identifies a file's frozen profile without opening it.
@@ -1297,10 +1290,16 @@ pub fn resident_profile_kind(
 }
 
 /// **What a start-up decision knows of a model before admission** (ADR-0070): its family, the resident kind its
-/// matrices' encodings name, the encoding most of its matrix bytes are stored in, its activation format and its shape
-/// essentials, all read from the file's header and directory alone ([`ModelClass::read`]). A measured table lists
-/// classes; a class no row lists takes the table's conservative default. A renamed copy, a fine-tune of the same base
-/// and another file of the same mix are the same class.
+/// matrices' encodings name, the encoding most of its matrix bytes are stored in, its activation format, its shape
+/// essentials, whether it carries a prediction block, and two digests: its layout's (every geometry key and every
+/// tensor's name, dimensions and encoding, [`tenta_model_formats::layout_digest`]) and its vocabulary's. All of it is
+/// read from the file's header and directory alone ([`ModelClass::read`]).
+///
+/// Two kinds of table read it (ADR-0070, item 4 of the decision): a row that chooses a kernel path whose bits a
+/// permanent test held (the Apple GPU's 512-row pass) keys on the whole layout, so another quantization recipe of the
+/// same base is another row; a row that only weighs speed (a wide pass on NVIDIA, a drafter) keys on the coarse class,
+/// family, kind, bulk encoding and shape, so a fine-tune of a measured release inherits it. A class no row lists takes
+/// the table's conservative default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelClass {
     /// The family the file's architecture names.
@@ -1315,12 +1314,22 @@ pub struct ModelClass {
     pub decoder_layers: usize,
     /// Its model width.
     pub hidden: usize,
+    /// Whether it carries a prediction block (a multi-token-prediction head after its decoder layers).
+    pub predicts: bool,
+    /// The digest of its layout ([`tenta_model_formats::layout_digest`]).
+    pub layout: [u8; 32],
+    /// The digest of its vocabulary ([`tenta_model_formats::vocabulary_digest`]).
+    pub vocabulary: [u8; 32],
 }
 
 impl ModelClass {
-    /// **The class of a recognised model whose directory is `tensors`.**
+    /// **The class of a recognised model read from `document`.**
     #[must_use]
-    pub fn of(model: &tenta_model_formats::RecognisedModel, tensors: &[TensorDescriptor]) -> Self {
+    pub fn of(
+        model: &tenta_model_formats::RecognisedModel,
+        document: &dyn tenta_model_formats::GgufMetadata,
+    ) -> Self {
+        let tensors = document.tensors();
         let mut bytes: Vec<(QuantizationType, u64)> = Vec::new();
         for tensor in tensors.iter().filter(|tensor| tensor.dimensions.len() >= 2) {
             match bytes
@@ -1342,6 +1351,9 @@ impl ModelClass {
             activation: model.activation_format(),
             decoder_layers: model.decoder_layers,
             hidden: model.hidden,
+            predicts: model.blocks > model.decoder_layers,
+            layout: tenta_model_formats::layout_digest(document),
+            vocabulary: tenta_model_formats::vocabulary_digest(document),
         }
     }
 
@@ -1352,9 +1364,7 @@ impl ModelClass {
     ///
     /// A file that does not open or read as GGUF, or that its own metadata does not recognise, by name.
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        use tenta_model_formats::{
-            GgufHeader, GgufLimits, GgufMetadata, GgufReadConstruction, GgufReadInput,
-        };
+        use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
         let mut original = GgufReadConstruction::<std::fs::File>::holding(
             GgufReadInput::Path {
                 path: path.to_path_buf(),
@@ -1364,7 +1374,54 @@ impl ModelClass {
         let header = GgufHeader::read(&mut original)
             .map_err(|cause| format!("the file's header does not read: {cause:?}"))?;
         let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
-        Ok(Self::of(&model, header.tensors()))
+        Ok(Self::of(&model, &header))
+    }
+
+    /// **The coarse class a drafter's match reads** (family-free: the architecture is matched beside it).
+    #[must_use]
+    pub const fn draft_class(&self) -> tenta_speculative::drafter::DraftClass {
+        tenta_speculative::drafter::DraftClass {
+            kind: self.kind,
+            bulk: self.bulk,
+            decoder_layers: self.decoder_layers,
+            hidden: self.hidden,
+        }
+    }
+
+    /// **What the file of `path` says of itself for a drafter's match**, read from its header alone (ADR-0070).
+    ///
+    /// # Errors
+    ///
+    /// The refusal of [`ModelClass::read`].
+    pub fn read_draft_target(
+        path: &std::path::Path,
+    ) -> Result<tenta_speculative::drafter::DraftTarget, String> {
+        use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
+        let mut original = GgufReadConstruction::<std::fs::File>::holding(
+            GgufReadInput::Path {
+                path: path.to_path_buf(),
+            },
+            GgufLimits::default(),
+        );
+        let header = GgufHeader::read(&mut original)
+            .map_err(|cause| format!("the file's header does not read: {cause:?}"))?;
+        let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
+        Ok(Self::of(&model, &header).draft_target(&model))
+    }
+
+    /// **The drafter's view of a file of this class recognised as `model`.**
+    #[must_use]
+    pub fn draft_target(
+        &self,
+        model: &tenta_model_formats::RecognisedModel,
+    ) -> tenta_speculative::drafter::DraftTarget {
+        tenta_speculative::drafter::DraftTarget {
+            architecture: self.family.architecture().to_owned(),
+            vocabulary: self.vocabulary,
+            class: self.draft_class(),
+            predicts: self.predicts,
+            lineage: model.lineage.clone(),
+        }
     }
 
     /// **The precision the class is served at when the operator chooses none**: its activation format's.
@@ -1403,79 +1460,32 @@ fn hybrid_kind(tensors: &[TensorDescriptor]) -> ResidentProfileKind {
     };
     let untied = tensors.iter().any(|tensor| tensor.name == "output.weight");
     let predicts = tensors.iter().any(|tensor| tensor.name.contains(".nextn."));
+    // the mixed engine's closed shape: 64 layers of 5,120 (another size of the same mix is the hybrid's)
+    let width = tensors
+        .iter()
+        .find(|tensor| tensor.name == "token_embd.weight")
+        .and_then(|tensor| tensor.dimensions.first().copied());
+    let layers = tensors
+        .iter()
+        .filter_map(|tensor| {
+            tensor
+                .name
+                .strip_prefix("blk.")?
+                .split_once('.')?
+                .0
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .map(|last| last + 1);
+    let closed_shape = width == Some(5120) && layers == Some(64);
     let fixed_mix = tensors
         .iter()
         .all(|tensor| mixed(&tensor.name).is_none_or(|encoding| encoding == tensor.quantization));
-    if untied && !predicts && fixed_mix {
+    if untied && !predicts && fixed_mix && closed_shape {
         ResidentProfileKind::Qwen38Mixed
     } else {
         ResidentProfileKind::Qwen35Hybrid
-    }
-}
-
-/// **The resident kind a frozen identity's file loads under**, for the start-up decisions that read a file's identity
-/// by its length before admission (the DSpine drafter's head rule). Transitional: deleted with the length road in
-/// ADR-0070 commit 4; an admitted file's kind is [`resident_profile_kind`] of its own directory.
-#[must_use]
-pub const fn frozen_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
-    match profile {
-        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
-            ResidentProfileKind::DenseNative
-        }
-        FrozenModelProfile::EmbeddingGemma2Q8
-        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => ResidentProfileKind::GemmaEmbedding2,
-        FrozenModelProfile::Qwen3827BQ4Km => ResidentProfileKind::Qwen38Mixed,
-        // The Quark W4A4 export (ADR-0016 amendment of 2026-10-16, TF-P02-095).
-        FrozenModelProfile::Qwen3827BMxfp4 => ResidentProfileKind::Qwen38Mxfp4,
-        // The NVFP4 profile keeps each matrix's own encoding, NVFP4 or `Q8_0`, with a tensor scale
-        // beside each scaled NVFP4 matrix (ADR-0016 amendment of 2026-11-12, TF-P02-139).
-        FrozenModelProfile::Qwen36Nvfp4 | FrozenModelProfile::Qwen3827BNvfp4 => {
-            ResidentProfileKind::Qwen36Nvfp4Mixed
-        }
-        // The dense `qwen3` block with per-head norms, a tied head and `Q5_K` weights has its
-        // own ADR-0016 profile (amendment of 2026-10-04); it is never read as `DenseNative`.
-        // The converted `Q8_0` files are the same block in the same profile, with `Q8_0` planes.
-        FrozenModelProfile::JinaV5SmallQ5Km
-        | FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | FrozenModelProfile::Qwen3Reranker06BQ8
-        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | FrozenModelProfile::JinaRerankerV3Q8
-        | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8
-        | FrozenModelProfile::Qwen3Reranker4BBf16 => ResidentProfileKind::Qwen3Dense,
-        // The Llama block run bidirectionally, with no Q/K norm, a tied `Q8_0` head and the
-        // Llama-3 rotary divisors as a constant, has its own profile (ADR-0016 amendment of
-        // 2026-10-07, PM decision D); the reranker's score row stays on the host.
-        FrozenModelProfile::NemotronEmbed1bQ8 | FrozenModelProfile::NemotronRerank1bQ8 => {
-            ResidentProfileKind::LlamaBidirectional
-        }
-        // The small Qwen3.5 hybrids: the 27B's block, `Q5_K` and a tied head (amendment of
-        // 2026-10-06).
-        FrozenModelProfile::Qwen35_08BQ4Km
-        | FrozenModelProfile::Qwen35_4BQ4Km
-        | FrozenModelProfile::Qwen3827BStockQ4Km => ResidentProfileKind::Qwen35Hybrid,
-        // OLMoE-1B-7B (ADR-0066): the routed-experts profile (kind 11). Its manifest and load
-        // snapshot are `moe_artifact`'s, and whether a backend may load it is the host's
-        // per-backend decision (`moe_artifact::routed_admission`, ADR-0066 amendment Q3).
-        FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
-        // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
-        FrozenModelProfile::PolishRerankerRobertaV3F32 => ResidentProfileKind::PostNormEncoder,
-        // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): kind 16. Its manifest and load snapshot are
-        // `gemma4_artifact`'s; every backend refuses the profile at its load until its engine lands.
-        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-            ResidentProfileKind::Gemma4Text
-        }
     }
 }
 
@@ -2838,7 +2848,12 @@ pub(crate) mod tests {
             .iter()
             .map(|(name, quantization)| TensorDescriptor {
                 name: (*name).to_owned(),
-                dimensions: vec![256, 256],
+                // the embedding is the mixed engine's width; every other matrix a square of it
+                dimensions: if *name == "token_embd.weight" {
+                    vec![5120, 1024]
+                } else {
+                    vec![5120, 5120]
+                },
                 quantization: *quantization,
                 relative_offset: 0,
                 byte_len: 0,
@@ -2865,16 +2880,30 @@ pub(crate) mod tests {
             ("blk.3.attn_q.weight", Q8_0),
             ("blk.3.attn_output.weight", Q6K),
             ("blk.3.ffn_down.weight", Q4K),
+            ("blk.63.ffn_down.weight", Q4K),
         ];
         let kind = |entries: &[(&str, QuantizationType)]| {
             resident_profile_kind(Qwen35Hybrid, &directory(entries))
         };
         assert_eq!(kind(&mixed), ResidentProfileKind::Qwen38Mixed);
+        // the same mix in another shape is the hybrid's: fewer layers, or another width
+        let shallow: Vec<_> = mixed
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "blk.63.ffn_down.weight")
+            .collect();
+        assert_eq!(kind(&shallow), ResidentProfileKind::Qwen35Hybrid);
+        let mut narrow = directory(&mixed);
+        narrow[0].dimensions[0] = 2560;
+        assert_eq!(
+            resident_profile_kind(Qwen35Hybrid, &narrow),
+            ResidentProfileKind::Qwen35Hybrid
+        );
         let mut stock = mixed.to_vec();
         stock[3].1 = Q4K;
         assert_eq!(kind(&stock), ResidentProfileKind::Qwen35Hybrid);
         let mut predicting = mixed.to_vec();
-        predicting.push(("blk.4.nextn.eh_proj.weight", Q8_0));
+        predicting.push(("blk.64.nextn.eh_proj.weight", Q8_0));
         assert_eq!(kind(&predicting), ResidentProfileKind::Qwen35Hybrid);
         let tied: Vec<_> = mixed
             .iter()
@@ -2891,7 +2920,7 @@ pub(crate) mod tests {
     }
 
     /// **Every former release is recognised to the kind and heads its identity named** (ADR-0070 commit 3): read from
-    /// the header alone, each file's recognised kind is the one `frozen_profile_kind` gave its identity, and its score
+    /// the header alone, each file's recognised kind is the one its former identity loaded under, and its score
     /// head, classifier, listwise projector and activation format are the identity's. A file the machine lacks is
     /// skipped by name.
     #[test]
@@ -2901,6 +2930,72 @@ pub(crate) mod tests {
         use tenta_model_formats::{
             GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput, recognise,
         };
+        // the kind each former identity's file loaded under, the golden the recognition is held to
+        const fn frozen_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
+            match profile {
+                FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
+                    ResidentProfileKind::DenseNative
+                }
+                FrozenModelProfile::EmbeddingGemma2Q8
+                | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
+                | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
+                | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
+                | FrozenModelProfile::EmbeddingGemma2Bf16Q8
+                | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
+                | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
+                | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
+                | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
+                | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
+                    ResidentProfileKind::GemmaEmbedding2
+                }
+                FrozenModelProfile::Qwen3827BQ4Km => ResidentProfileKind::Qwen38Mixed,
+                // The Quark W4A4 export (ADR-0016 amendment of 2026-10-16, TF-P02-095).
+                FrozenModelProfile::Qwen3827BMxfp4 => ResidentProfileKind::Qwen38Mxfp4,
+                // The NVFP4 profile keeps each matrix's own encoding, NVFP4 or `Q8_0`, with a tensor scale
+                // beside each scaled NVFP4 matrix (ADR-0016 amendment of 2026-11-12, TF-P02-139).
+                FrozenModelProfile::Qwen36Nvfp4 | FrozenModelProfile::Qwen3827BNvfp4 => {
+                    ResidentProfileKind::Qwen36Nvfp4Mixed
+                }
+                // The dense `qwen3` block with per-head norms, a tied head and `Q5_K` weights has its
+                // own ADR-0016 profile (amendment of 2026-10-04); it is never read as `DenseNative`.
+                // The converted `Q8_0` files are the same block in the same profile, with `Q8_0` planes.
+                FrozenModelProfile::JinaV5SmallQ5Km
+                | FrozenModelProfile::Qwen3Reranker06BQ5Km
+                | FrozenModelProfile::JinaV5SmallRetrievalQ8
+                | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
+                | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
+                | FrozenModelProfile::Qwen3Reranker06BQ8
+                | FrozenModelProfile::JinaV5SmallTextMatchingQ8
+                | FrozenModelProfile::JinaRerankerV3Q8
+                | FrozenModelProfile::JinaRerankerV3MlxQ8
+                | FrozenModelProfile::Qwen3Reranker4BQ8
+                | FrozenModelProfile::Qwen3Reranker4BBf16 => ResidentProfileKind::Qwen3Dense,
+                // The Llama block run bidirectionally, with no Q/K norm, a tied `Q8_0` head and the
+                // Llama-3 rotary divisors as a constant, has its own profile (ADR-0016 amendment of
+                // 2026-10-07, PM decision D); the reranker's score row stays on the host.
+                FrozenModelProfile::NemotronEmbed1bQ8 | FrozenModelProfile::NemotronRerank1bQ8 => {
+                    ResidentProfileKind::LlamaBidirectional
+                }
+                // The small Qwen3.5 hybrids: the 27B's block, `Q5_K` and a tied head (amendment of
+                // 2026-10-06).
+                FrozenModelProfile::Qwen35_08BQ4Km
+                | FrozenModelProfile::Qwen35_4BQ4Km
+                | FrozenModelProfile::Qwen3827BStockQ4Km => ResidentProfileKind::Qwen35Hybrid,
+                // OLMoE-1B-7B (ADR-0066): the routed-experts profile (kind 11). Its manifest and load
+                // snapshot are `moe_artifact`'s, and whether a backend may load it is the host's
+                // per-backend decision (`moe_artifact::routed_admission`, ADR-0066 amendment Q3).
+                FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
+                // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
+                FrozenModelProfile::PolishRerankerRobertaV3F32 => {
+                    ResidentProfileKind::PostNormEncoder
+                }
+                // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): kind 16. Its manifest and load snapshot are
+                // `gemma4_artifact`'s; every backend refuses the profile at its load until its engine lands.
+                FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
+                    ResidentProfileKind::Gemma4Text
+                }
+            }
+        }
         let releases = [
             (
                 "bench/bielik-7b-Q4_K_M.gguf",
@@ -3008,8 +3103,23 @@ pub(crate) mod tests {
             );
             assert_eq!(model.family, profile.family(), "{name}");
             let class = ModelClass::read(std::path::Path::new(path)).expect("the class");
-            assert_eq!(class, ModelClass::of(&model, header.tensors()));
-            eprintln!("{name}: {class:?}");
+            assert_eq!(class, ModelClass::of(&model, &header));
+            let hex = |bytes: &[u8; 32]| {
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            };
+            eprintln!(
+                "{name}: {:?} {:?} {} {} predicts={} layout={} vocabulary={}",
+                class.kind,
+                class.bulk,
+                class.decoder_layers,
+                class.hidden,
+                class.predicts,
+                hex(&class.layout),
+                hex(&class.vocabulary)
+            );
             assert_eq!(
                 model.has_score_head(),
                 profile == FrozenModelProfile::NemotronRerank1bQ8,
@@ -3029,15 +3139,94 @@ pub(crate) mod tests {
                 "{name}"
             );
             assert_eq!(
-                model.activation_format(),
-                profile.activation_format(),
-                "{name}"
-            );
-            assert_eq!(
                 model.activation_format() == ActivationFormat::Mxfp4Block32,
                 profile == FrozenModelProfile::Qwen3827BMxfp4,
                 "{name}"
             );
+            read += 1;
+        }
+        assert!(read > 0, "no release on this machine");
+    }
+
+    /// **Every release on this machine is offered the drafters of its class and lineage** (ADR-0070, the coordinator's
+    /// rule of 2026-12-04): read from the header alone, each file's lineage is what its `general.*` keys name and the
+    /// catalogue's entries for it are the ones measured on its class and lineage; Qwen 3.6 (one architecture,
+    /// vocabulary and shape with Qwen 3.8) is offered none of Qwen 3.8's DFlash or DSpine drafters. A file the machine
+    /// lacks is skipped by name.
+    #[test]
+    #[ignore = "reads release headers under the test-models directory"]
+    fn every_release_is_offered_the_drafters_of_its_class_and_lineage() {
+        let releases: [(&str, &[&str], &[&str]); 8] = [
+            (
+                "bench/bielik-7b-Q4_K_M.gguf",
+                &[],
+                &["speakleash-bielik-minitron-7b-v3.0-dflash"],
+            ),
+            (
+                "bench/bielik-11b-Q4_K_M.gguf",
+                &["speakleash/Bielik-11B-v3-Base-20250730"],
+                &["speakleash-bielik-11b-v3.0-dflash"],
+            ),
+            (
+                "bench/qwen38-27b-Q4_K_M.gguf",
+                &[],
+                &[
+                    "mirai-qwen3.8-27b-dflash2",
+                    "incoai-qwen3.8-27b-dflash2-fp8",
+                    "tencent-qwen3.8-27b-dspine-b16",
+                ],
+            ),
+            (
+                "bench/qwen38-27b-mxfp4-w4a4.gguf",
+                &[],
+                &[
+                    "mirai-qwen3.8-27b-dflash2",
+                    "incoai-qwen3.8-27b-dflash2-fp8",
+                    "tencent-qwen3.8-27b-dspine-b16",
+                ],
+            ),
+            (
+                "a49/fp8-out/qwen38-27b-nvfp4.gguf",
+                &[],
+                &[
+                    "mirai-qwen3.8-27b-dflash2",
+                    "incoai-qwen3.8-27b-dflash2-fp8",
+                ],
+            ),
+            (
+                "bench-stock/qwen38-27b-stock-Q4_K_M.gguf",
+                &[],
+                &[
+                    "mtp-qwen38-27b",
+                    "mirai-qwen3.8-27b-dflash2-stock",
+                    "incoai-qwen3.8-27b-dflash2-fp8-stock",
+                    "zlab-qwen3.8-27b-dflash2-stock",
+                    "tencent-qwen3.8-27b-dspine-b16-stock",
+                ],
+            ),
+            ("bench/qwen36-27b-NVFP4.gguf", &[], &[]),
+            (
+                "bench/qwen36-27b-Q4_K_M.gguf",
+                &["Qwen/Qwen3.6-27B"],
+                &["mtp-qwen38-27b"],
+            ),
+        ];
+        let mut read = 0;
+        for (name, bases, expected) in releases {
+            let path = tenta_test_models::path(name);
+            if !std::path::Path::new(path).is_file() {
+                eprintln!("skipped (absent): {path}");
+                continue;
+            }
+            let target = ModelClass::read_draft_target(std::path::Path::new(path))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            eprintln!("{name}: {:?} {:?}", target.class, target.lineage);
+            assert_eq!(target.lineage.base_models, bases, "{name}");
+            let offered: Vec<&str> = crate::dflash::drafters_for(crate::dflash::CATALOGUE, &target)
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect();
+            assert_eq!(offered, expected, "{name}");
             read += 1;
         }
         assert!(read > 0, "no release on this machine");

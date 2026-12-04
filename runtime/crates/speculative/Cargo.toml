@@ -30,6 +30,10 @@ tenta-processors = { path = "../processors" }
 # The metric inventory the three speculation quantities already have names in, and `ADR-0003`'s
 # trial set, mean, sample deviation and Student interval.
 tenta-telemetry = { path = "../telemetry" }
+# A drafter's target class (ADR-0070): the resident kind, the bulk encoding and the lineage a file's own metadata
+# names. Both crates depend on `tenta-core-types` alone.
+tenta-execution-artifact = { path = "../execution-artifact" }
+tenta-model-formats = { path = "../model-formats" }
 # The SHA-256 every pinned drafter file is verified against before it takes its final name.
 sha2.workspace = true
 

@@ -458,6 +458,7 @@ pub mod test_support {
             hidden: 0,
             vocabulary: 0,
             tensors: Vec::new(),
+            lineage: crate::Lineage::default(),
         });
         FrozenGgufConstruction {
             read: None,
@@ -688,6 +689,10 @@ mod tests {
             hidden: 0,
             vocabulary: 0,
             tensors: Vec::new(),
+            lineage: crate::Lineage {
+                base_models: Vec::new(),
+                names: Vec::new(),
+            },
         };
         FrozenPayloadSource {
             file,
