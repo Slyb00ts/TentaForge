@@ -176,10 +176,12 @@ const QWEN3_RERANKER_SHA256: [u8; 32] =
     hex_digest(b"176f8665e460ffd1d1c6a24c48a8e795441eb7b9df0849d5730bc89a55d61065");
 
 /// The converted `Q8_0` files' identities (TF-P02-079 slice 4). Each is a pure function of its
-/// pinned source files and the converter version: converting again gives these bytes.
-const JINA_V5_SMALL_RETRIEVAL_Q8_LEN: u64 = 639_447_680;
+/// pinned source files and the converter version: converting again gives these bytes. The Jina
+/// embedding files were converted again on 2026-12-04 to declare llama.cpp's `qwen3.pooling_type` 3
+/// (ADR-0070), their tensor data byte for byte the earlier conversion's.
+const JINA_V5_SMALL_RETRIEVAL_Q8_LEN: u64 = 639_447_712;
 const JINA_V5_SMALL_RETRIEVAL_Q8_SHA256: [u8; 32] =
-    hex_digest(b"17900fa8cac3ab22ec2cea43fff466bffa9263be215f61532c5ba9d84639b653");
+    hex_digest(b"d1d8e0fda69b9e188ba3486947f3582a7bf43125ee17c47f9b64bc8ccb8d46c9");
 const QWEN3_RERANKER_06B_Q8_LEN: u64 = 639_150_848;
 const QWEN3_RERANKER_06B_Q8_SHA256: [u8; 32] =
     hex_digest(b"860503d9e52c2c661fc66a42e9f7c07d23bcced4ae7b9e6755eeae632da0815b");
@@ -506,18 +508,18 @@ const JINA_V5_SMALL_RETRIEVAL_MLX_8BIT_LINEAGE: WeightLineage = WeightLineage {
 
 /// The exact MLX conversions' identities (length, SHA-256), pinned after the first conversion.
 const JINA_V5_SMALL_RETRIEVAL_MLX_4BIT: (u64, [u8; 32]) = (
-    378_724_384,
-    hex_digest(b"e92502d6891d8fbaca66eab6c2a0a4d3f078bb749957e6ae4b8804754d16ec39"),
+    378_724_416,
+    hex_digest(b"a00601555a50c4834f84104736c15f5bd764a624e9387094b37794634ca02d6b"),
 );
 const JINA_V5_SMALL_RETRIEVAL_MLX_8BIT: (u64, [u8; 32]) = (
-    676_716_576,
-    hex_digest(b"ce3dfce86057333eccbff1d0806dc64b72bef4fa5febfc04736de79c53d948c4"),
+    676_716_608,
+    hex_digest(b"fad351843b02f089bb5b6c11277d1c13e97aead6d6385e868e18cee23be8649a"),
 );
 
 /// The converted files' identities (length, SHA-256), pinned after the first conversion.
 const JINA_V5_SMALL_TEXT_MATCHING_Q8: (u64, [u8; 32]) = (
-    639_447_680,
-    hex_digest(b"71e53aa88a99f55b80c10fd10a312f9c8814a27a9794fa40717e42fb1c1fe672"),
+    639_447_712,
+    hex_digest(b"30812f39f3619f7ddcbb16306cae83739e88100c8e33983bb01bb03e923f782b"),
 );
 const JINA_RERANKER_V3_Q8: (u64, [u8; 32]) = (
     642_594_016,

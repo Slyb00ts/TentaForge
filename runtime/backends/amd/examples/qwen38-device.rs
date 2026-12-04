@@ -17,8 +17,7 @@ use tenta_backend_amd::kernels::resident::Q8_BLOCK;
 use tenta_backend_amd::kernels::selection::{ScannedRow, SelectionBuffer};
 use tenta_core_types::LayerKind;
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 
 fn model_file() -> &'static str {
@@ -191,11 +190,8 @@ fn main() -> io::Result<()> {
     let started = Instant::now();
     let original_model = {
         let path = std::path::Path::new(&model_file()).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::Qwen3827BQ4Km,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

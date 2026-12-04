@@ -332,7 +332,6 @@ mod polish_reranker {
         }
         let mut body = TokenizerConstruction::prepare(
             TokenizerOpenInput::prepare(path.into(), tenta_model_formats::GgufLimits::default()),
-            tenta_model_formats::FrozenModelProfile::PolishRerankerRobertaV3F32,
             TokenizerConstructionPurpose::Tokenizer {
                 vocabulary_limits: VocabularyLimits::default(),
             },

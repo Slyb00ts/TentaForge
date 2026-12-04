@@ -9,7 +9,7 @@
 //! request — and printed as `<label> <ids>`, with the `select` lines as `select <word> <id>`. A
 //! frozen token list taken from another tokenizer diffs against this output line for line.
 
-use tenta_model_formats::{FrozenModelProfile, GgufLimits};
+use tenta_model_formats::GgufLimits;
 use tenta_tokenizer::{EncodeOptions, Tokenizer, VocabularyLimits};
 
 fn unescape(text: &str) -> String {
@@ -36,20 +36,13 @@ fn main() -> std::process::ExitCode {
     > = None;
     let outcome = (|| -> Result<(), Box<dyn std::error::Error>> {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
-        let [model, profile, texts] = arguments.as_slice() else {
-            eprintln!("usage: frozen-token-list <model.gguf> <profile> <texts.tsv>");
-            eprintln!("profiles: jina-v5-small, qwen3-reranker-06b");
+        let [model, texts] = arguments.as_slice() else {
+            eprintln!("usage: frozen-token-list <model.gguf> <texts.tsv>");
             std::process::exit(2);
-        };
-        let profile = match profile.as_str() {
-            "jina-v5-small" => FrozenModelProfile::JinaV5SmallQ5Km,
-            "qwen3-reranker-06b" => FrozenModelProfile::Qwen3Reranker06BQ5Km,
-            other => return Err(format!("unknown profile {other}").into()),
         };
         original = Some(tenta_tokenizer::TokenizerConstructionOutcome::Interrupted(
             tenta_tokenizer::TokenizerConstruction::prepare(
                 tenta_tokenizer::TokenizerOpenInput::prepare(model.into(), GgufLimits::default()),
-                profile,
                 tenta_tokenizer::TokenizerConstructionPurpose::Tokenizer {
                     vocabulary_limits: VocabularyLimits::default(),
                 },

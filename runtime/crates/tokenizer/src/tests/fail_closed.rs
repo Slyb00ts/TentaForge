@@ -425,7 +425,6 @@ fn a_model_file_that_cannot_be_read_is_refused_in_the_readers_own_words() {
             missing.to_path_buf(),
             tenta_model_formats::GgufLimits::default(),
         ),
-        tenta_model_formats::FrozenModelProfile::BielikQ4Km,
         crate::tokenizer::TokenizerConstructionPurpose::Tokenizer {
             vocabulary_limits: crate::source::VocabularyLimits::default(),
         },

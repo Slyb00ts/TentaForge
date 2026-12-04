@@ -17,7 +17,6 @@
 //! number that any gate could read.
 
 use tenta_architectures::{P01Architecture, P01ArchitectureConstruction};
-use tenta_core_types::FrozenModelProfile;
 use tenta_graph::{ConstructionBudget, ConstructionCharge, ConstructionCharges};
 use tenta_model_formats::{GgufDocument, GgufLimits};
 
@@ -31,20 +30,11 @@ const CONSTRUCTION_LIMITS: ConstructionCharge = ConstructionCharge {
     ..ConstructionBudget::DEFAULT_LIMITS
 };
 
-/// The frozen files, each named under the test models, with the profile it is admitted under.
-const FROZEN: &[(&str, FrozenModelProfile)] = &[
-    (
-        "bench/bielik-11b-Q4_K_M.gguf",
-        FrozenModelProfile::BielikQ4Km,
-    ),
-    (
-        "bench/bielik-7b-Q4_K_M.gguf",
-        FrozenModelProfile::Bielik7BQ4Km,
-    ),
-    (
-        "bench/qwen38-27b-Q4_K_M.gguf",
-        FrozenModelProfile::Qwen3827BQ4Km,
-    ),
+/// The files, each named under the test models; each is read as what its own metadata says it is (ADR-0070).
+const FROZEN: &[&str] = &[
+    "bench/bielik-11b-Q4_K_M.gguf",
+    "bench/bielik-7b-Q4_K_M.gguf",
+    "bench/qwen38-27b-Q4_K_M.gguf",
 ];
 
 /// The constants this comparison is against, spelled where they are declared.
@@ -65,7 +55,7 @@ const CONSTANTS: &[(&str, &str, u64)] = &[
 ];
 
 fn main() {
-    for (path, profile) in FROZEN {
+    for path in FROZEN {
         println!("== {path}");
         let path = std::path::Path::new(tenta_test_models::path(path)).to_path_buf();
         let mut original = tenta_model_formats::GgufReadConstruction::<std::io::Empty>::holding(
@@ -86,9 +76,7 @@ fn main() {
         let document = owner.document();
         let mut budget = ConstructionBudget::new(CONSTRUCTION_LIMITS);
         let mut construction = P01ArchitectureConstruction::new();
-        if let Err(stop) =
-            P01Architecture::from_gguf(document, *profile, &mut construction, &mut budget)
-        {
+        if let Err(stop) = P01Architecture::from_gguf(document, &mut construction, &mut budget) {
             match (construction.refusal(), budget.cause()) {
                 (Some(error), _) => println!("   architecture refused: {error:?}"),
                 (None, Some(cause)) => println!("   architecture budget refused: {cause:?}"),

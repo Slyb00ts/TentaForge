@@ -40,8 +40,7 @@ use tenta_backend_amd::kernels::chunk::{
 };
 use tenta_backend_amd::kernels::resident::{Kind, row_major};
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
@@ -50,18 +49,10 @@ use tenta_quant::{
 use tenta_reference::bielik::BielikShape;
 use tenta_reference::gguf::ReferenceGguf;
 
-/// The two dense-engine models this example admits, each with its own frozen profile.
-const MODELS: &[(&str, &str, FrozenModelProfile)] = &[
-    (
-        "bielik-7b",
-        "bench/bielik-7b-Q4_K_M.gguf",
-        FrozenModelProfile::Bielik7BQ4Km,
-    ),
-    (
-        "bielik-11b",
-        "bench/bielik-11b-Q4_K_M.gguf",
-        FrozenModelProfile::BielikQ4Km,
-    ),
+/// The two dense-engine models this example admits, each by its own file.
+const MODELS: &[(&str, &str)] = &[
+    ("bielik-7b", "bench/bielik-7b-Q4_K_M.gguf"),
+    ("bielik-11b", "bench/bielik-11b-Q4_K_M.gguf"),
 ];
 
 /// The query-head count of both files this example opens.
@@ -72,7 +63,6 @@ const CACHE_POSITIONS: usize = 1024;
 struct Options {
     model: &'static str,
     path: &'static str,
-    profile: FrozenModelProfile,
     prompt: usize,
     scan_layer: usize,
 }
@@ -101,7 +91,7 @@ fn options() -> io::Result<Options> {
             other => {
                 chosen = *MODELS
                     .iter()
-                    .find(|(name, _, _)| *name == other)
+                    .find(|(name, _)| *name == other)
                     .ok_or_else(|| {
                         io::Error::other(format!(
                             "{other} is not a model this example admits; they are bielik-7b and \
@@ -119,7 +109,6 @@ fn options() -> io::Result<Options> {
     Ok(Options {
         model: chosen.0,
         path: tenta_test_models::path(chosen.1),
-        profile: chosen.2,
         prompt,
         scan_layer,
     })
@@ -279,11 +268,8 @@ fn main() -> io::Result<()> {
     }
     let model = {
         let path = std::path::Path::new(&options.path).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            options.profile,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

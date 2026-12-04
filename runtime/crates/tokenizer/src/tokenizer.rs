@@ -25,7 +25,7 @@ use crate::source::{VocabularyLimits, read_vocabulary};
 use crate::spm;
 use crate::unigram::Unigram;
 use crate::vocabulary::Vocabulary;
-use tenta_model_formats::{FrozenModelProfile, GgufDocument, GgufLimits};
+use tenta_model_formats::{GgufDocument, GgufLimits};
 
 /// Longest text one call may encode.
 ///
@@ -516,7 +516,6 @@ pub enum TokenizerConstructionCause {
 
 pub struct TokenizerConstruction<S: TokenizerDocumentSource> {
     pub(crate) source: S,
-    pub(crate) profile: FrozenModelProfile,
     purpose: TokenizerConstructionPurpose,
     pub(crate) contract: crate::contract::ContractConstruction,
     raw: crate::source::RawVocabularyConstruction,
@@ -546,14 +545,9 @@ pub enum TokenizerConstructionOutcome<S: TokenizerDocumentSource> {
 }
 
 impl<S: TokenizerDocumentSource> TokenizerConstruction<S> {
-    pub fn prepare(
-        source: S,
-        profile: FrozenModelProfile,
-        purpose: TokenizerConstructionPurpose,
-    ) -> Self {
+    pub fn prepare(source: S, purpose: TokenizerConstructionPurpose) -> Self {
         Self {
             source,
-            profile,
             purpose,
             contract: crate::contract::ContractConstruction::prepare(),
             raw: crate::source::RawVocabularyConstruction::prepare(),
@@ -1327,7 +1321,6 @@ pub mod test_support {
                 &mut original.contract,
                 document.metadata_entries(),
                 supplied_contract_identity,
-                original.profile,
             ) {
                 original.refuse(TokenizerConstructionCause::Contract);
                 return false;
@@ -1388,7 +1381,6 @@ mod ownership_tests {
     fn actual_frozen_source_becomes_whole_tokenizer_ready() {
         let mut source = tenta_model_formats::FrozenGgufConstruction::holding(
             std::path::PathBuf::from(tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf")),
-            FrozenModelProfile::Bielik7BQ4Km,
             GgufLimits::default(),
         );
         tenta_model_formats::FrozenGguf::open(&mut source, None).expect("the actual frozen source");
@@ -1401,7 +1393,6 @@ mod ownership_tests {
         let file_len = source.file_len();
         let mut original = TokenizerConstruction::prepare(
             source,
-            FrozenModelProfile::Bielik7BQ4Km,
             TokenizerConstructionPurpose::Tokenizer {
                 vocabulary_limits: crate::VocabularyLimits::default(),
             },
@@ -1422,7 +1413,6 @@ mod ownership_tests {
         assert_eq!(ready.source().document().tensors().as_ptr(), tensors);
         assert_eq!(ready.source().sha256(), digest);
         assert_eq!(ready.source().file_len(), file_len);
-        assert_eq!(ready.source().profile(), FrozenModelProfile::Bielik7BQ4Km);
         let tokenizer = ready.tokenizer().expect("the actual ready tokenizer");
         assert_eq!(tokenizer.contract().source_model_sha256, digest);
         let text = b"Ala ma kota";
@@ -1482,7 +1472,6 @@ mod ownership_tests {
                 std::path::PathBuf::from("/nonexistent/tenta-tokenizer/contract-only.gguf"),
                 GgufLimits::default(),
             ),
-            FrozenModelProfile::BielikQ4Km,
             TokenizerConstructionPurpose::ContractOnly,
         );
         assert!(!Tokenizer::open_frozen(&mut original));
@@ -1518,11 +1507,8 @@ mod ownership_tests {
         };
         let metadata = document.document().metadata_entries().as_ptr();
         let digest = document.document().sha256();
-        let mut original = TokenizerConstruction::prepare(
-            document,
-            FrozenModelProfile::Bielik7BQ4Km,
-            TokenizerConstructionPurpose::ContractOnly,
-        );
+        let mut original =
+            TokenizerConstruction::prepare(document, TokenizerConstructionPurpose::ContractOnly);
         assert!(TokenizerContract::from_gguf(&mut original));
         assert!(
             !original.raw.entered && !original.vocabulary.entered && !original.assembly_entered
@@ -1560,11 +1546,8 @@ mod ownership_tests {
             panic!("the actual frozen source must be complete");
         };
         let metadata = document.document().metadata_entries().as_ptr();
-        let mut original = TokenizerConstruction::prepare(
-            document,
-            FrozenModelProfile::Bielik7BQ4Km,
-            TokenizerConstructionPurpose::ContractOnly,
-        );
+        let mut original =
+            TokenizerConstruction::prepare(document, TokenizerConstructionPurpose::ContractOnly);
         assert!(TokenizerContract::from_gguf(&mut original));
         let template = original
             .contract

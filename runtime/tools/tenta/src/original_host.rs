@@ -403,16 +403,16 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(
             source
-                .profile_original(&path)
-                .expect("the held profile survives rename"),
-            model.profile()
+                .family_original(&path)
+                .expect("the held family survives rename"),
+            model.recognised().family
         );
         std::fs::remove_file(&moved).expect("remove only the owned link");
         assert_eq!(
             source
-                .profile_original(&path)
-                .expect("the held profile survives removal"),
-            model.profile()
+                .family_original(&path)
+                .expect("the held family survives removal"),
+            model.recognised().family
         );
         assert!(!original.dispatch_original(super::super::execute));
         assert_eq!(original.first_cause, Some(StartupCause::Dispatch));

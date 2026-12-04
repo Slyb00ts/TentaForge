@@ -1,7 +1,7 @@
 // =============================================================================
 // File: profile.rs
 // Description: Frozen model identities (deleted with ADR-0070's series) and their admission, whose tensor check is now the file's recognition by its own metadata.
-// Example: validate_frozen_profile(&document, FrozenModelProfile::BielikQ4Km)
+// Example: validate_frozen(&document)
 // =============================================================================
 
 use crate::{GgufDocument, MetadataValue, RecognisedModel, RecognitionError, recognise};
@@ -10,7 +10,6 @@ use tenta_core_types::ModelFamily;
 // The identities themselves — length, digest, tensor count, architecture and the one declaration of
 // each family's rotary frequency base — live in the workspace leaf. This file is the reader that
 // proves a real file against them, which is a different job and the only one that needs a document.
-pub use tenta_core_types::FrozenModelProfile;
 
 /// **The rotary frequency base the file declares** (ADR-0070, decision 1.6): the file's own number, finite and
 /// positive, under `<arch>.rope.freq_base`. A missing key or a non-float value is a refusal, never a default: a wrong
@@ -72,40 +71,30 @@ fn declared_positive(
     }
 }
 
-/// **Admits a document against a frozen identity** (deleted with ADR-0070's series) and answers the model the file is
-/// recognised as by its own metadata.
+/// **Admits a whole document as the model its own metadata says it is** (ADR-0070): a GGUF version 3 file the
+/// recognition names a family, shape and tensor grammar for. No length, digest or per-release list is compared.
 ///
 /// # Errors
 ///
-/// The identity's mismatch, or the recognition's refusal by name.
-pub fn validate_frozen_profile(
-    document: &GgufDocument,
-    profile: FrozenModelProfile,
-) -> Result<RecognisedModel, ProfileError> {
-    if document.version() != 3
-        || document.file_len() != profile.file_len()
-        || document.sha256() != profile.sha256()
-        || document.tensors().len() != profile.tensor_count()
-    {
-        return Err(ProfileError::IdentityMismatch);
+/// Another GGUF version, or the recognition's refusal by name.
+pub fn validate_frozen(document: &GgufDocument) -> Result<RecognisedModel, ProfileError> {
+    if document.version() != 3 {
+        return Err(ProfileError::UnsupportedVersion {
+            version: document.version(),
+        });
     }
-    match document.metadata("general.architecture") {
-        Some(MetadataValue::String(architecture)) if architecture == profile.architecture() => {}
-        _ => return Err(ProfileError::ArchitectureMismatch),
-    }
-    // ADR-0070: the file's tensors are its family's grammar, checked against its own shape; no per-release list
-    let recognised = recognise(document).map_err(ProfileError::Recognition)?;
-    if recognised.family != profile.family() {
-        return Err(ProfileError::ArchitectureMismatch);
-    }
-    Ok(recognised)
+    // ADR-0070: the file's tensors are its family's grammar, checked against its own shape; no length, digest or
+    // per-release list is compared
+    recognise(document).map_err(ProfileError::Recognition)
 }
 
 /// `Eq` is absent: two variants carry the number the file declared.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProfileError {
-    IdentityMismatch,
-    ArchitectureMismatch,
+    /// A GGUF version other than 3.
+    UnsupportedVersion {
+        version: u32,
+    },
     /// The file is not recognised by its own metadata (ADR-0070).
     Recognition(RecognitionError),
     RopeFrequencyBaseMissing {

@@ -1282,7 +1282,8 @@ pub fn convert_fetched(
 ///
 /// Every source file is proven against the profile's lineage before anything is read for meaning.
 /// The file is written beside `output` and renamed into place only when complete. The report says
-/// whether the written bytes are the profile's pinned identity; admission accepts nothing else.
+/// whether the written bytes are the profile's pinned identity, which the downloader and the
+/// converters check (ADR-0070: admission compares no pin).
 pub fn convert_pinned_release(
     profile: FrozenModelProfile,
     source: &Path,
@@ -1593,6 +1594,23 @@ pub fn convert_pinned_release(
         for (offset, entry) in keys.drain(..).enumerate() {
             metadata.insert(at + offset, entry);
         }
+    }
+    // **An embedding release says what it pools, in llama.cpp's own key** (ADR-0070: the serving host reads the
+    // encoder's task from the file, never from its release): 3 is llama.cpp's `LLAMA_POOLING_TYPE_LAST`, the last
+    // position's state Jina v5's own GGUF names too. A reranker's file declares none, which llama.cpp reads as a causal
+    // model's logits (the yes/no cross-encoder).
+    if matches!(
+        profile,
+        FrozenModelProfile::JinaV5SmallRetrievalQ8
+            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
+            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
+            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
+    ) {
+        let at = metadata
+            .iter()
+            .position(|(key, _)| key == "tokenizer.ggml.model")
+            .unwrap_or(metadata.len());
+        metadata.insert(at, (key("pooling_type"), WrittenValue::Uint32(3)));
     }
     if llama {
         declare_no_end_token(&mut metadata);

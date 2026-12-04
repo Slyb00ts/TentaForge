@@ -346,6 +346,12 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      `language` is read in: `na` by default (no named language: the voice reads the text as
                      it finds it), or one of en ko ja ar bg cs da de el es et fi fr hi hr hu id it lt lv nl pl
                      pt ro ru sk sl sv tr uk vi. A request's own `language` field says it for that request
+  --encoder-role <last-token|yes-no>
+                     (after a `--model`, a dense qwen3 encoder whose file declares no `pooling_type`) the task
+                     the model written before it is served under: `last-token` pools the last position into
+                     an embedding, `yes-no` scores a pair with the model's own head. A file that declares its
+                     pooling is served by it, and one that declares none is refused without this word; a
+                     catalogue id says it for its own files
   --speech-windows <independent|sequential>
                      (`serve` and `run --audio`, a Whisper model) how a recording longer than one 30 s
                      window is transcribed. `independent`, the default: the recording is cut at quiet
@@ -778,6 +784,10 @@ struct DeclaredModel {
     /// file's own declared context. Zero until `resolve_declared_window` fills it, for the reason
     /// `Arguments::positions` is zero until then.
     positions: usize,
+    /// **The operator's word for a dense `qwen3` encoder whose file declares no `pooling_type`** (ADR-0070): the
+    /// `--encoder-role` written after this model, or the role of the catalogue entry it was declared by. A file that
+    /// declares its pooling is served by its own word, and one that declares none is refused without this.
+    encoder_role: Option<tenta_catalog::EncoderRole>,
 }
 
 struct Arguments {
@@ -1607,6 +1617,9 @@ fn declared_model_of(
     // `--no-download` forbids it (TF-P02-137).
     let resolved = models_cmd::resolve_declared(path)?;
     let resolved_id = resolved.as_ref().map(|(id, _)| *id);
+    // a catalogue entry is the operator's choice, so the role it declares for its file is the operator's word
+    let encoder_role =
+        resolved_id.and_then(|id| tenta_catalog::by_id(id).and_then(|entry| entry.encoder_role));
     pending.path = Some(resolved.map_or_else(|| PathBuf::from(path), |(_, file)| file));
     if pending.name.is_none() || pending.path.is_none() {
         return Err("model parser ownership is incomplete".to_owned());
@@ -1630,8 +1643,36 @@ fn declared_model_of(
         budget,
         host_budget,
         positions: 0,
+        encoder_role,
     });
     Ok(())
+}
+
+/// **`--encoder-role` speaks for the model written before it** (ADR-0070): a dense `qwen3` encoder whose file declares
+/// no `pooling_type` is served under it. Written before any `--model`, or against the role the model's catalogue entry
+/// declares, it is refused by name; written twice the same, it is one word.
+fn encoder_role_written(
+    model: Option<&mut DeclaredModel>,
+    role: tenta_catalog::EncoderRole,
+) -> Result<(), String> {
+    let model = model.ok_or_else(|| {
+        format!(
+            "--encoder-role {} speaks for the model written before it; write it after that --model",
+            role.as_str()
+        )
+    })?;
+    match model.encoder_role {
+        Some(declared) if declared != role => Err(format!(
+            "--encoder-role {} for `{}`, which is already {}",
+            role.as_str(),
+            model.name,
+            declared.as_str()
+        )),
+        _ => {
+            model.encoder_role = Some(role);
+            Ok(())
+        }
+    }
 }
 
 fn parse(parser: &mut Option<OriginalParserPartial<std::iter::Skip<std::env::ArgsOs>>>) {
@@ -3993,6 +4034,18 @@ where
                     .clone(),
                 );
             }
+            "--encoder-role" => {
+                let word = OriginalParserPartial::next_value(
+                    &mut parser.words,
+                    &mut parser.pending_value,
+                    &mut parser.pending_native_word,
+                    &mut parser.first_input_cause,
+                )?
+                .ok_or("--encoder-role needs last-token or yes-no")?;
+                let role = tenta_catalog::EncoderRole::of_word(word)
+                    .ok_or_else(|| format!("--encoder-role {word} is not last-token or yes-no"))?;
+                encoder_role_written(parser.models.last_mut(), role)?;
+            }
             "--speech-windows" => {
                 parser.speech_windows = Some(
                     OriginalParserPartial::next_value(
@@ -5329,73 +5382,35 @@ impl EngineFamily {
     }
 }
 
-/// **The engine family of a file**, from the profile the serving core identifies ([`engine_family_of`]).
-///
-/// The file length that used to be written here was a third copy of a number
-/// `FrozenModelProfile::file_len` already holds — `session.rs` had two more. A binary that decides
-/// what a file *is* has performed the first half of step 1 outside the entry; the core decides now,
-/// and this reads its answer.
+/// **The engine family of a file**, from the family its own metadata names ([`engine_family_of`], ADR-0070).
 fn engine_family(
     source: &plugin_session::OriginalPreparedSourceSlot,
     path: &std::path::Path,
 ) -> io::Result<EngineFamily> {
-    Ok(engine_family_of(source.profile_original(path)?))
+    Ok(engine_family_of(source.family_original(path)?))
 }
 
-/// **The engine family of a frozen profile.**
-const fn engine_family_of(profile: tenta_serving::FrozenModelProfile) -> EngineFamily {
+/// **The engine family of a model family.**
+const fn engine_family_of(family: tenta_serving::ModelFamily) -> EngineFamily {
     use EngineFamily::{Dense, Mixed};
-    // Exhaustive, with no wildcard: a frozen profile added later has to be routed to an engine
-    // deliberately rather than falling into the Bielik path because it is not one of two names.
-    match profile {
-        tenta_serving::FrozenModelProfile::Qwen3827BQ4Km
-        | tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km
-        | tenta_serving::FrozenModelProfile::Qwen3827BMxfp4
-        | tenta_serving::FrozenModelProfile::Qwen3827BNvfp4
-        | tenta_serving::FrozenModelProfile::Qwen36Nvfp4
-        | tenta_serving::FrozenModelProfile::Qwen35_08BQ4Km
-        | tenta_serving::FrozenModelProfile::Qwen35_4BQ4Km => Mixed,
-        tenta_serving::FrozenModelProfile::BielikQ4Km
-        | tenta_serving::FrozenModelProfile::Bielik7BQ4Km => Dense,
-        // The routed-experts engine is the mixed schedule's (AMD's class 4, ADR-0066 amendment
-        // of 2026-11-05): no recurrence, the mixed road's host allowance and cache decisions.
-        tenta_serving::FrozenModelProfile::Olmoe1b7bQ4Km => Mixed,
-        // The dense `qwen3` block these two identities are runs on the mixed schedule engine
-        // with no recurrence (`amd-qwen3-dense`, TF-P02-079): it holds no prefix store, as the
-        // mixed engine holds none, so it takes the mixed road here.
-        tenta_serving::FrozenModelProfile::JinaV5SmallQ5Km
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | tenta_serving::FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | tenta_serving::FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | tenta_serving::FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker06BQ8
-        | tenta_serving::FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | tenta_serving::FrozenModelProfile::JinaRerankerV3Q8
-        | tenta_serving::FrozenModelProfile::JinaRerankerV3MlxQ8
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BQ8
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BBf16 => Mixed,
-        // The Llama bidirectional encoders (Nemotron) run on the same schedule engine, with no
-        // recurrence and no causal mask (`amd-llama-bidirectional`, TF-P02-079).
-        tenta_serving::FrozenModelProfile::NemotronEmbed1bQ8
-        | tenta_serving::FrozenModelProfile::NemotronRerank1bQ8 => Mixed,
-        tenta_serving::FrozenModelProfile::EmbeddingGemma2Q8
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx8Bit => Mixed,
-        // The post-norm encoder (kind 15) holds no prefix store, as the other encoders hold none.
-        tenta_serving::FrozenModelProfile::PolishRerankerRobertaV3F32 => Mixed,
-        // Gemma 4's text block is the dense decoders' (ADR-0016 amendment of 2026-12-02, the owner's order of the same
-        // day: a dense model like the others, not a side engine): its seats rewind, its pool is `KvRows`'. Where a
-        // backend's dense engine does not yet take a road for it, the table of that road answers it by name
-        // (`backend::rewinding_seats_take_stores`, [`host_store_of`]).
-        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0
-        | tenta_serving::FrozenModelProfile::Gemma4E4bQatQ4_0 => Dense,
+    use tenta_serving::ModelFamily;
+    // Exhaustive, with no wildcard: a family added later has to be routed to an engine deliberately.
+    match family {
+        // the dense decoders: Bielik's block, and Gemma 4's text block (ADR-0016 amendment of 2026-12-02, the owner's
+        // order of the same day: a dense model like the others, not a side engine), its seats rewinding, its pool
+        // `KvRows`'. Where a backend's dense engine does not yet take a road for it, the table of that road answers it by
+        // name (`backend::rewinding_seats_take_stores`, [`host_store_of`]).
+        ModelFamily::LlamaDense | ModelFamily::Gemma4Text => Dense,
+        // the hybrids; the routed-experts engine, the mixed schedule's (AMD's class 4, ADR-0066 amendment of
+        // 2026-11-05: no recurrence, the mixed road's host allowance and cache decisions); and the encoders (dense
+        // `qwen3`, Llama bidirectional, EmbeddingGemma, the post-norm encoder), which run on the same schedule engine
+        // and hold no prefix store, as the mixed engine holds none
+        ModelFamily::Qwen35Hybrid
+        | ModelFamily::OlmoeRouted
+        | ModelFamily::Qwen3Dense
+        | ModelFamily::LlamaBidirectional
+        | ModelFamily::GemmaEmbedding2
+        | ModelFamily::RobertaPostNorm => Mixed,
     }
 }
 
@@ -6152,7 +6167,24 @@ fn resident_composition(
     };
     // the grid a shared prefix of this model ends on, as its backend declared it in this model's own plan
     let radix_grid = precision::reuse_grid_of(session.precision_plan()?.as_deref());
-    let resident = serve::ResidentServing::over(session, context_window, framing, chat_template)?;
+    // the operator's word for an encoder whose file declares no pooling: this model's, or the one model's of a command
+    // that serves one
+    let encoder_role = arguments
+        .models
+        .iter()
+        .find(|declared| declared.name == name)
+        .or(match arguments.models.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        })
+        .and_then(|declared| declared.encoder_role);
+    let resident = serve::ResidentServing::over(
+        session,
+        context_window,
+        framing,
+        chat_template,
+        encoder_role,
+    )?;
     // Detection already chose the reasoning markers from the template; an absent flag must not
     // overwrite them with "none".
     let resident = if arguments.reasoning.is_some() || !detecting {
@@ -6597,7 +6629,7 @@ fn run_gate_serving_cell(
     let framing = framing_of(arguments)?;
     let program = serve::Selection::declared()?;
     let host = serve::attested_host(arguments.backend)?;
-    let label = measurement_label(session.model_handle()?.profile())?;
+    let label = measurement_label(&*session.model_handle()?)?;
     // **Every pass cold**, whatever `--prefix-reuse` and `--prefix-cache` say: a prompt-rate
     // trial is a rate over the whole prompt (ADR-0003, against a `llama-bench` that prefills
     // cold), and the passes repeat one prompt over the composition's one runtime, which would
@@ -8155,13 +8187,36 @@ fn admit_reference_cell(
         .map_err(|error| io::Error::other(format!("this reference cell is not a cell: {error}")))
 }
 
-/// The canonical label of one frozen model, as a measurement record names it.
+/// **The label a measurement record names an admitted model by** (ADR-0070): a catalogued release's own label where
+/// the file's content is that release's (the content identity, never an admission), else its family's architecture
+/// and the first bytes of its layout digest, so a fine-tune or another quantization is named by what it is and two
+/// layouts never share a label. `EnvironmentLabel` refuses anything outside its charset, which is why the file's own
+/// stem cannot be used, and why a stem is not a name anyway.
+fn measurement_label(model: &tenta_serving::AdmittedModel) -> io::Result<EnvironmentLabel> {
+    let content = model.source_sha256();
+    if let Some(release) = FrozenModelProfile::ALL
+        .into_iter()
+        .find(|release| release.sha256() == content)
+    {
+        return release_label(release);
+    }
+    let class = model.class();
+    let layout: String = class.layout[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = format!("{}-{layout}", class.family.architecture());
+    EnvironmentLabel::new(&name).map_err(|error| {
+        io::Error::other(format!("{name} is not a label a record can carry: {error}"))
+    })
+}
+
+/// The canonical label of one catalogued release, as a measurement record names it.
 ///
-/// Exhaustive with no wildcard: a profile added later has to be given a label deliberately rather
+/// Exhaustive with no wildcard: a release added later has to be given a label deliberately rather
 /// than inheriting one. The labels are the ones `ADR-0003` and the gate card already use for the
-/// three models of the matrix, and `EnvironmentLabel` refuses anything outside its charset — which
-/// is why the file's own stem cannot be used, and why a stem is not a name anyway.
-fn measurement_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel> {
+/// three models of the matrix.
+fn release_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel> {
     let name = match profile {
         FrozenModelProfile::BielikQ4Km => "bielik-11b",
         FrozenModelProfile::Bielik7BQ4Km => "bielik-7b",
@@ -21259,28 +21314,24 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
-    /// **Every frozen profile keeps the engine family it had, and Gemma 4's text block is the dense decoders'** (the owner's
-    /// order of 2026-12-02: kind 16 is a dense model like the others): the dense family is Bielik's two profiles and Gemma
-    /// 4 E2B, every other profile the mixed schedule's, as the boolean this replaced answered. And AMD's dense engine
-    /// alone takes the stores below its device for Gemma 4 (`backend::gemma4_text_takes_stores`, 2026-12-03).
+    /// **Every family keeps the engine it had, and Gemma 4's text block is the dense decoders'** (the owner's order of
+    /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
+    /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
+    /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine alone takes the
+    /// stores below its device for Gemma 4 (`backend::gemma4_text_takes_stores`, 2026-12-03).
     #[test]
-    fn every_profile_keeps_its_engine_family_and_gemma4_text_is_dense() {
-        use tenta_serving::FrozenModelProfile as Profile;
-        let dense = [
-            Profile::BielikQ4Km,
-            Profile::Bielik7BQ4Km,
-            Profile::Gemma4E2bQatQ4_0,
-            Profile::Gemma4E4bQatQ4_0,
-        ];
-        for profile in Profile::ALL {
+    fn every_family_keeps_its_engine_and_gemma4_text_is_dense() {
+        use tenta_serving::ModelFamily;
+        let dense = [ModelFamily::LlamaDense, ModelFamily::Gemma4Text];
+        for family in ModelFamily::ALL {
             assert_eq!(
-                super::engine_family_of(profile),
-                if dense.contains(&profile) {
+                super::engine_family_of(family),
+                if dense.contains(&family) {
                     super::EngineFamily::Dense
                 } else {
                     super::EngineFamily::Mixed
                 },
-                "{profile:?}"
+                "{family:?}"
             );
         }
         for backend in [
@@ -21654,6 +21705,7 @@ mod tests {
             budget: None,
             host_budget: None,
             positions: 0,
+            encoder_role: None,
         };
         let jina = [cached("jina-v5-small-q5km")];
         assert_eq!(
@@ -21698,6 +21750,7 @@ mod tests {
             budget: None,
             host_budget: None,
             positions: 0,
+            encoder_role: None,
         };
         let gemma = [cached("embeddinggemma2-q8")];
         assert_eq!(
@@ -25842,6 +25895,29 @@ mod tests {
         assert!(agreement.contains("measure_agreement") && !agreement.contains("serve_over_http"));
     }
 
+    /// **`--encoder-role` speaks for the model before it** (ADR-0070): written before any model it is refused by name;
+    /// against the catalogue entry's role it is refused; the same word twice is one word.
+    #[test]
+    fn an_encoder_role_belongs_to_the_model_written_before_it() {
+        use tenta_catalog::EncoderRole::{LastToken, YesNo};
+        let refused = super::encoder_role_written(None, YesNo).expect_err("no model yet");
+        assert!(refused.contains("write it after that --model"), "{refused}");
+        let mut model = super::DeclaredModel {
+            name: "reranker".to_owned(),
+            path: std::path::PathBuf::from("reranker.gguf"),
+            budget: None,
+            host_budget: None,
+            positions: 0,
+            encoder_role: None,
+        };
+        super::encoder_role_written(Some(&mut model), YesNo).expect("written");
+        super::encoder_role_written(Some(&mut model), YesNo).expect("the same word again");
+        assert_eq!(model.encoder_role, Some(YesNo));
+        let against =
+            super::encoder_role_written(Some(&mut model), LastToken).expect_err("contradicted");
+        assert!(against.contains("already yes-no"), "{against}");
+    }
+
     /// Every frozen model has its own canonical label, and no two share one.
     ///
     /// A record accounts a number against a model by this name, and the frozen rule is read per
@@ -25858,7 +25934,7 @@ mod tests {
         let mut labels: Vec<String> = profiles
             .iter()
             .map(|profile| {
-                measurement_label(*profile)
+                release_label(*profile)
                     .expect("every frozen model has a label")
                     .as_str()
                     .to_owned()

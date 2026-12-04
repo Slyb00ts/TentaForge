@@ -1,15 +1,14 @@
 // =============================================================================
 // File: admit-frozen-model.rs
 // Description: Admits a frozen model file through the serving core and prints what admission read
-//              out of it: profile, rotary base, vocabulary, tokenizer algorithm and one tensor.
+//              out of it: family, rotary base, vocabulary, tokenizer algorithm and one tensor.
 // Example: cargo run -p tenta-serving --example admit-frozen-model -- <test models>/bench/bielik-11b-Q4_K_M.gguf
 // =============================================================================
 
 //! The proof that `AdmittedModel::admit` is admission and not a rename.
 //!
-//! It opens the file the way the serving core opens it — profile identified from the file's own
-//! length against `FrozenModelProfile::file_len`, then checked exactly by `FrozenGguf::open`, then
-//! the model's own tokenizer built from the same file — and prints what came out. Nothing here
+//! It opens the file the way the serving core opens it — recognised from its own metadata by
+//! `FrozenGguf::open` (ADR-0070), then the model's own tokenizer built from the same file — and prints what came out. Nothing here
 //! reaches a device: every number below is host work, so this runs without a GPU lease.
 //!
 //! It also encodes and decodes one prompt through the model's own tokenizer, and reports the
@@ -43,19 +42,7 @@ fn run(
     original: &mut tenta_serving::model::ModelAdmissionBody,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let started = Instant::now();
-    if !AdmittedModel::identify(original, path) {
-        return Err(original.refusal().map_or_else(
-            || "the original identification did not complete".to_owned(),
-            |cause| cause.to_string(),
-        ));
-    }
-    let identified = original
-        .identified_profile()
-        .ok_or("the original profile is absent")?;
-    let identify_ms = started.elapsed().as_secs_f64() * 1.0e3;
     println!("admit_frozen_model file={}", path.display());
-    println!("admit_frozen_model identified_profile={identified:?} identify_ms={identify_ms:.3}");
 
     let started = Instant::now();
     if !AdmittedModel::admit(original, path) {
@@ -69,7 +56,11 @@ fn run(
         "admit_frozen_model admit_ms={:.1}",
         started.elapsed().as_secs_f64() * 1.0e3
     );
-    println!("admit_frozen_model admitted_profile={:?}", model.profile());
+    println!(
+        "admit_frozen_model family={:?} class={:?}",
+        model.recognised().family,
+        model.class().kind
+    );
     println!(
         "admit_frozen_model rope_frequency_base={:.1}",
         model.rope_frequency_base()

@@ -39,9 +39,9 @@
 //! name, and this module has to produce that coverage. `TF-P02-023` — the crate that verifies a
 //! `SignedModelBundleEnvelope` — does not exist, so what is asserted here is the one provenance
 //! fact this tree actually has: **the template's bytes are inside the file whose identity admission
-//! checked.** `FrozenGguf::open` compares the file against `FrozenModelProfile::sha256()`, the
-//! metadata string was read out of that same file, and [`AdmittedModel::model_version`] is the pin
-//! admission derived for it. That is a real fact and it is not a signature; it does not say who
+//! read.** `FrozenGguf::open` hashes the file whole as it streams it (ADR-0070: the content identity,
+//! compared with no pin), the metadata string was read out of that same file, and
+//! [`AdmittedModel::model_version`] is that whole-file SHA-256. That is a real fact and it is not a signature; it does not say who
 //! produced the template or that anybody signed it. When `TF-P02-023` lands, the coverage comes
 //! from a verified envelope and this constructor takes it as an argument instead of asserting it.
 

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: frozen.rs
 // Description: Whole frozen GGUF construction and original directory receiver loans.
-// Example: FrozenGgufConstruction::holding(path, profile, limits)
+// Example: FrozenGgufConstruction::holding(path, limits)
 // =============================================================================
 
 use super::owning::{
@@ -9,10 +9,7 @@ use super::owning::{
     GgufReadInput, GgufReadInterrupted, GgufRefusalView, OriginalDirectoryBody,
     OriginalDirectoryRefusalView, RetainedPanicView,
 };
-use crate::{
-    FrozenModelProfile, GgufDocument, GgufLimits, PayloadError, ProfileError, StreamWatermark,
-    TensorDescriptor,
-};
+use crate::{GgufDocument, GgufLimits, ProfileError, StreamWatermark, TensorDescriptor};
 use std::any::Any;
 use std::fmt;
 use std::fs::File;
@@ -21,7 +18,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 pub struct FrozenDirectoryView<'a> {
-    pub profile: FrozenModelProfile,
+    /// **The family the header's `general.architecture` names**, before the payload is read (ADR-0070); `None` where it
+    /// names none this engine recognises, which the whole file's recognition then refuses by name.
+    pub family: Option<tenta_core_types::ModelFamily>,
     pub file: &'a File,
     pub tensors: &'a [TensorDescriptor],
     pub data_offset: u64,
@@ -61,7 +60,7 @@ impl<'a> OriginalFrozenDirectoryTarget<'a> {
     pub(crate) fn enter(
         &mut self,
         view: GgufDirectoryView<'_>,
-        profile: FrozenModelProfile,
+        family: Option<tenta_core_types::ModelFamily>,
     ) -> Result<(), DirectoryInterrupted> {
         if let Some(cause) = self.body.delivered {
             return Err(cause);
@@ -76,7 +75,7 @@ impl<'a> OriginalFrozenDirectoryTarget<'a> {
             return Err(DirectoryInterrupted::InvalidReply);
         };
         let view = FrozenDirectoryView {
-            profile,
+            family,
             file,
             tensors: view.tensors,
             data_offset: view.data_offset,
@@ -111,7 +110,6 @@ impl<'a> OriginalFrozenDirectoryTarget<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrozenInterrupted {
     Read(GgufReadInterrupted),
-    Payload,
     Profile,
     Panic,
     Reentry,
@@ -120,7 +118,6 @@ pub enum FrozenInterrupted {
 pub enum FrozenRefusalView<'a> {
     Io(&'a io::Error),
     Read(GgufRefusalView<'a>),
-    Payload(&'a PayloadError),
     Profile(&'a ProfileError),
     Panic(RetainedPanicView<'a>),
     Reentry,
@@ -145,7 +142,6 @@ impl fmt::Display for FrozenRefusalView<'_> {
                 | GgufRefusalView::Utf8(_)),
             ) => write!(f, "Gguf({cause:?})"),
             Self::Read(cause) => fmt::Display::fmt(cause, f),
-            Self::Payload(cause) => fmt::Display::fmt(cause, f),
             Self::Profile(cause) => write!(f, "Profile({cause:?})"),
             Self::Panic(_) => f.write_str("frozen GGUF open panic"),
             Self::Reentry => f.write_str("frozen GGUF open reentry"),
@@ -156,34 +152,30 @@ impl fmt::Display for FrozenRefusalView<'_> {
 pub struct FrozenGgufConstruction {
     pub(crate) read: Option<GgufReadConstruction<io::Empty>>,
     pub(crate) ready: Option<crate::GgufReadReady<io::Empty>>,
-    pub(crate) profile: FrozenModelProfile,
     pub(crate) entered: bool,
     pub(crate) complete: bool,
     pub(crate) rope_frequency_base: Option<f32>,
     pub(crate) rms_norm_epsilon: Option<f32>,
     pub(crate) recognised: Option<crate::RecognisedModel>,
     pub(crate) interruption: Option<FrozenInterrupted>,
-    pub(crate) payload_error: Option<PayloadError>,
     pub(crate) profile_error: Option<ProfileError>,
     pub(crate) panic: Option<Box<dyn Any + Send>>,
 }
 
 impl FrozenGgufConstruction {
-    pub fn holding(path: PathBuf, profile: FrozenModelProfile, limits: GgufLimits) -> Self {
+    pub fn holding(path: PathBuf, limits: GgufLimits) -> Self {
         Self {
             read: Some(GgufReadConstruction::holding(
                 GgufReadInput::Path { path },
                 limits,
             )),
             ready: None,
-            profile,
             entered: false,
             complete: false,
             rope_frequency_base: None,
             rms_norm_epsilon: None,
             recognised: None,
             interruption: None,
-            payload_error: None,
             profile_error: None,
             panic: None,
         }
@@ -198,9 +190,6 @@ impl FrozenGgufConstruction {
     pub fn refusal(&self) -> Option<FrozenRefusalView<'_>> {
         match self.interruption? {
             FrozenInterrupted::Read(_) => self.read.as_ref().and_then(FrozenRefusalView::read),
-            FrozenInterrupted::Payload => {
-                self.payload_error.as_ref().map(FrozenRefusalView::Payload)
-            }
             FrozenInterrupted::Profile => {
                 self.profile_error.as_ref().map(FrozenRefusalView::Profile)
             }
@@ -255,11 +244,7 @@ mod refusal_tests {
                 .replace("::", "-")
         ));
         assert!(!path.exists());
-        let mut original = FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::BielikQ4Km,
-            GgufLimits::default(),
-        );
+        let mut original = FrozenGgufConstruction::holding(path, GgufLimits::default());
         assert!(crate::FrozenGguf::open(&mut original, None).is_err());
         let Some(FrozenRefusalView::Io(cause)) = original.refusal() else {
             panic!("actual File-open IO");
@@ -308,17 +293,14 @@ mod refusal_tests {
                 .unwrap_or("test")
                 .replace("::", "-")
         ));
-        let profile = FrozenModelProfile::BielikQ4Km;
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&path)
             .expect("actual source file");
-        file.set_len(profile.file_len())
-            .expect("length-only sparse source");
+        file.set_len(4096).expect("length-only sparse source");
         file.write_all(b"NOPE").expect("invalid source magic");
-        let mut original =
-            FrozenGgufConstruction::holding(path.clone(), profile, GgufLimits::default());
+        let mut original = FrozenGgufConstruction::holding(path.clone(), GgufLimits::default());
         assert!(crate::FrozenGguf::open(&mut original, None).is_err());
         let Some(FrozenRefusalView::Read(GgufRefusalView::Format(cause))) = original.refusal()
         else {
@@ -427,7 +409,6 @@ mod refusal_tests {
                 .unwrap_or("test")
                 .replace("::", "-")
         ));
-        let profile = FrozenModelProfile::BielikQ4Km;
         let mut bytes = b"GGUF".to_vec();
         bytes.extend_from_slice(&3_u32.to_le_bytes());
         bytes.extend_from_slice(&0_u64.to_le_bytes());
@@ -439,12 +420,10 @@ mod refusal_tests {
             .write(true)
             .open(&path)
             .expect("actual malformed source");
-        file.set_len(profile.file_len())
-            .expect("length-only sparse source");
+        file.set_len(4096).expect("length-only sparse source");
         file.write_all(&bytes)
             .expect("original malformed UTF8 bytes");
-        let mut original =
-            FrozenGgufConstruction::holding(path.clone(), profile, GgufLimits::default());
+        let mut original = FrozenGgufConstruction::holding(path.clone(), GgufLimits::default());
         assert!(crate::FrozenGguf::open(&mut original, None).is_err());
         let Some(FrozenRefusalView::Read(GgufRefusalView::Utf8(cause))) = original.refusal() else {
             panic!("actual malformed UTF8 cause");
@@ -487,11 +466,8 @@ mod refusal_tests {
             GgufLimits::default(),
         );
         GgufDocument::read(&mut original, None).expect("complete source document");
-        let cause = crate::validate_frozen_profile(
-            original.document().expect("retained document"),
-            FrozenModelProfile::BielikQ4Km,
-        )
-        .expect_err("real source identity mismatch");
+        let cause = crate::validate_frozen(original.document().expect("retained document"))
+            .expect_err("a document of no model is refused by its recognition");
         let view = FrozenRefusalView::Profile(&cause);
         assert_eq!(view.to_string(), format!("Profile({cause:?})"));
         let FrozenRefusalView::Profile(borrowed) = view else {

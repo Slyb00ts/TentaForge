@@ -60,7 +60,7 @@ pub use hf::{
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
 pub use profile::{
-    ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen_profile,
+    ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen,
 };
 // `FrozenModelProfile` is defined in `tenta-core-types` and re-exported here, so every reader of
 // this crate keeps the one path it has always used and there is still exactly one definition of the
@@ -71,7 +71,7 @@ pub use mlx::{
 };
 pub use recognise::{
     Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,
-    RecognitionError, TensorPart, layout_digest, recognise, vocabulary_digest,
+    RecognitionError, TensorPart, family_of_metadata, layout_digest, recognise, vocabulary_digest,
 };
 pub use safetensors::{
     SafetensorsBudget, SafetensorsCollectionLimits, SafetensorsFileSet, SafetensorsMember,

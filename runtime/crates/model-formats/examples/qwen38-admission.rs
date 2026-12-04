@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use tenta_model_formats::{FrozenGguf, FrozenModelProfile, GgufLimits, MetadataValue};
+use tenta_model_formats::{FrozenGguf, GgufLimits, MetadataValue};
 use tenta_model_formats::{FrozenGgufConstruction, FrozenOutcome};
 
 fn model_file() -> &'static str {
@@ -42,11 +42,7 @@ fn unsigned(model: &FrozenGguf, key: &str) -> io::Result<u64> {
 }
 
 fn main() -> io::Result<()> {
-    let mut original = FrozenGgufConstruction::holding(
-        model_file().into(),
-        FrozenModelProfile::Qwen3827BQ4Km,
-        GgufLimits::default(),
-    );
+    let mut original = FrozenGgufConstruction::holding(model_file().into(), GgufLimits::default());
     if FrozenGguf::open(&mut original, None).is_err() {
         if let Some(cause) = original.refusal() {
             eprintln!("{cause}");

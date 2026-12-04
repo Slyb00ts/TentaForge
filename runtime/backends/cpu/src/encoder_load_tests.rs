@@ -1049,9 +1049,10 @@ fn retained_parameter_vectors_are_backed_and_refunded_at_each_actual_owner_front
 }
 
 #[test]
-fn affine_destination_from_an_unauthorized_source_is_refused_at_begin_without_resource_effects() {
-    // Registry code 185 names the MLX affine family and no bits, group or scale dtype, so the
-    // capability row cannot narrow it. Begin is the earliest word that sees the source identity.
+fn affine_codes_on_a_kind_whose_product_reads_none_are_refused_at_begin_without_resource_effects() {
+    // Registry code 185 names the MLX affine family, which the CPU computes for the qwen3 and
+    // EmbeddingGemma encoders only (ADR-0070: the product table's row, never a pinned release). The
+    // fixture is the bidirectional Llama, whose product reads no affine code.
     let _lock = host::plugin_lock();
     host::reset();
     let mut backend = executor::backend();
@@ -1076,12 +1077,12 @@ fn affine_destination_from_an_unauthorized_source_is_refused_at_begin_without_re
         &address,
         &bytes,
     )
-    .expect_err("unauthorized affine source");
+    .expect_err("affine codes on the Llama encoder");
     assert_eq!(refusal.status(), Status::INVALID);
     assert!(
         refusal
             .reason
-            .contains("not an authorized frozen deployment"),
+            .contains("qwen3 and EmbeddingGemma encoders only"),
         "{}",
         refusal.reason
     );

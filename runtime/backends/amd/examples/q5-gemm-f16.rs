@@ -19,8 +19,7 @@ use tenta_backend_amd::kernels::gemm::{
     MatrixWeightFormat, NativeQ4GemmRunner, half_bits, half_value,
 };
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, NumericRegistry, RegisteredSemanticRef,
@@ -135,7 +134,6 @@ fn main() -> io::Result<()> {
     let model = {
         let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
             model_file().into(),
-            FrozenModelProfile::JinaV5SmallQ5Km,
             GgufLimits::default(),
         );
         FrozenGguf::open(&mut original, None).map_err(|_| {

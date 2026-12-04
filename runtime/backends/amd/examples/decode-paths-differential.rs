@@ -43,8 +43,7 @@ use tenta_backend_amd::kernels::chunk::{
 };
 use tenta_backend_amd::kernels::resident::{Kind, row_major};
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
@@ -57,17 +56,10 @@ use tenta_reference::gguf::ReferenceGguf;
 /// divergence it was opened for was read off one prompt on one of them and turns out to belong to
 /// neither in particular. `qwen38-27b` runs on the mixed engine and has its own reference in
 /// `examples/qwen38-cpu-reference.rs`; nothing here may be read across to it.
-/// Each with its own admission profile: a frozen profile carries that file's own length, so the
-/// two are not interchangeable and passing one for the other is a refusal rather than a wrong run.
-const MODELS: &[(&str, FrozenModelProfile)] = &[
-    (
-        "bench/bielik-11b-Q4_K_M.gguf",
-        FrozenModelProfile::BielikQ4Km,
-    ),
-    (
-        "bench/bielik-7b-Q4_K_M.gguf",
-        FrozenModelProfile::Bielik7BQ4Km,
-    ),
+/// Each file is admitted as what its own metadata says it is (ADR-0070).
+const MODELS: &[&str] = &[
+    "bench/bielik-11b-Q4_K_M.gguf",
+    "bench/bielik-7b-Q4_K_M.gguf",
 ];
 /// The query-head count of the files this example opens. It is the model's, not the engine's: see
 /// `NativePrefillEngine::query_heads`. Both files carry the same one; a file that does not is
@@ -344,7 +336,7 @@ fn norm(model: &FrozenGguf, name: &str) -> io::Result<Vec<f32>> {
 }
 
 /// One model, every context of the corpus, both paths. Answers whether every criterion held.
-fn run_model(model_path: &str, profile: FrozenModelProfile) -> io::Result<bool> {
+fn run_model(model_path: &str) -> io::Result<bool> {
     // **The shape is read from the file, not written here.** The two models differ in exactly two
     // numbers — fifty layers against forty, a feed-forward of `14336` against `11264` — and a
     // constant for either would be a second place they are recorded.
@@ -374,11 +366,8 @@ fn run_model(model_path: &str, profile: FrozenModelProfile) -> io::Result<bool> 
 
     let model = {
         let path = std::path::Path::new(&model_path).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            profile,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");
@@ -679,7 +668,7 @@ fn main() -> io::Result<()> {
     let Some(requested) = requested else {
         let commands = MODELS
             .iter()
-            .map(|(path, _)| {
+            .map(|path| {
                 format!(
                     "  cargo run --release -p tenta-backend-amd --features amd \\\n    --example decode-paths-differential -- {path}"
                 )
@@ -694,24 +683,20 @@ fn main() -> io::Result<()> {
             ),
         ));
     };
-    let Some((path, profile)) = MODELS
+    let Some(path) = MODELS
         .iter()
-        .find(|(path, _)| *path == requested || path.contains(&requested))
+        .find(|path| **path == requested || path.contains(&requested))
     else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "`{requested}` is not a model this example carries an admission profile for; it has {}",
-                MODELS
-                    .iter()
-                    .map(|(path, _)| *path)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "`{requested}` is not a model this example runs; it has {}",
+                MODELS.join(", ")
             ),
         ));
     };
     let path = tenta_test_models::path(path);
-    let held = run_model(path, *profile)?;
+    let held = run_model(path)?;
     println!(
         "decode_paths model={path} verdict={}",
         if held {

@@ -1560,6 +1560,44 @@ pub enum EncoderDeclaration {
     FirstPositionClassifier,
 }
 
+/// **The role a dense `qwen3` encoder file is served under** (ADR-0070): the file's own `pooling_type` (llama.cpp's
+/// 3, the last position, or 4, the yes/no cross-encoder), else the operator's word (`--encoder-role`, or the catalogue
+/// entry the model was declared by). A file that declares neither, another value, or a value the operator's word
+/// contradicts is refused by name: a file is never served under a role nobody declared.
+fn qwen3_encoder_role(
+    declared_pooling: Option<u64>,
+    operator_role: Option<tenta_catalog::EncoderRole>,
+) -> io::Result<tenta_catalog::EncoderRole> {
+    use tenta_catalog::EncoderRole;
+    /// llama.cpp's `LLAMA_POOLING_TYPE_LAST`.
+    const LAST_TOKEN_POOLING: u64 = 3;
+    /// llama.cpp's `LLAMA_POOLING_TYPE_RANK`.
+    const RANK_POOLING: u64 = 4;
+    let declared = match declared_pooling {
+        Some(LAST_TOKEN_POOLING) => Some(EncoderRole::LastToken),
+        Some(RANK_POOLING) => Some(EncoderRole::YesNo),
+        Some(other) => {
+            return Err(io::Error::other(format!(
+                "a dense qwen3 file declares pooling_type {other}; this build serves 3 (the last position) \
+                 and 4 (the yes/no cross-encoder over its own head)"
+            )));
+        }
+        None => None,
+    };
+    match (declared, operator_role) {
+        (Some(declared), Some(written)) if declared != written => Err(io::Error::other(format!(
+            "a qwen3 file that declares the {} role is served as {}; the file's pooling_type is its own word",
+            declared.as_str(),
+            written.as_str()
+        ))),
+        (Some(role), _) | (None, Some(role)) => Ok(role),
+        (None, None) => Err(io::Error::other(
+            "qwen3 file declares no pooling_type; write --encoder-role last-token or --encoder-role yes-no \
+             after its --model",
+        )),
+    }
+}
+
 impl EncoderDeclaration {
     /// The one word the startup line prints for it.
     #[must_use]
@@ -1576,73 +1614,36 @@ impl EncoderDeclaration {
         }
     }
 
-    /// **The declaration an admitted model's identity makes.**
+    /// **The declaration an admitted model's own file makes** (ADR-0070): read from its recognised family and the heads
+    /// it carries, never from its release.
     ///
-    /// Exhaustive over the frozen identities, with no wildcard, for `engine_family_of`'s reason: a model
-    /// added later is declared an encoder or not deliberately. The two encoder identities are what
-    /// their model cards say they are; the reranker's `yes` and `no` are read from the model's own
-    /// tokenizer, one token each, and a tokenizer that splits either is refused rather than scored
-    /// from a fragment.
-    pub fn of(model: &AdmittedModel) -> io::Result<Self> {
-        use tenta_serving::FrozenModelProfile as Profile;
-        match model.profile() {
-            Profile::BielikQ4Km
-            | Profile::Bielik7BQ4Km
-            | Profile::Qwen3827BQ4Km
-            | Profile::Qwen3827BStockQ4Km
-            | Profile::Qwen3827BMxfp4
-            | Profile::Qwen3827BNvfp4
-            | Profile::Qwen36Nvfp4
-            | Profile::Qwen35_08BQ4Km
-            | Profile::Qwen35_4BQ4Km
-            | Profile::Olmoe1b7bQ4Km
-            | Profile::Gemma4E2bQatQ4_0
-            | Profile::Gemma4E4bQatQ4_0 => Ok(Self::None),
-            Profile::JinaV5SmallQ5Km
-            | Profile::JinaV5SmallRetrievalQ8
-            | Profile::JinaV5SmallRetrievalMlx4Bit
-            | Profile::JinaV5SmallRetrievalMlx8Bit
-            | Profile::JinaV5SmallTextMatchingQ8 => Ok(Self::Pooling {
+    /// A generator declares none. An EmbeddingGemma file is a projected mean pooling; a bidirectional Llama is a score-row
+    /// reranker where it carries the score head and a mean pooling otherwise; a RoBERTa file with its classifier is a
+    /// first-position classifier. A dense `qwen3` file is a listwise reranker where it carries the projector, a last-token
+    /// pooling where it declares llama.cpp's `pooling_type` 3 and a yes/no cross-encoder over its own head where it
+    /// declares 4. A file that declares no pooling (the public Qwen3-Reranker files, any Qwen3 chat file) takes the
+    /// operator's word, `--encoder-role` or the catalogue entry it was served by, and is refused by name without one: a
+    /// file is never served under a role nobody declared. Any other value, and an operator's word against the file's, is
+    /// refused by name. The reranker's `yes` and `no`
+    /// are read from the model's own tokenizer, one token each, and a tokenizer that splits either is refused rather than
+    /// scored from a fragment.
+    pub fn of(
+        model: &AdmittedModel,
+        operator_role: Option<tenta_catalog::EncoderRole>,
+    ) -> io::Result<Self> {
+        use tenta_serving::ModelFamily;
+        let recognised = model.recognised();
+        match recognised.family {
+            ModelFamily::LlamaDense
+            | ModelFamily::Qwen35Hybrid
+            | ModelFamily::OlmoeRouted
+            | ModelFamily::Gemma4Text => Ok(Self::None),
+            ModelFamily::GemmaEmbedding2 => Ok(Self::ProjectedMeanPooling),
+            ModelFamily::LlamaBidirectional if recognised.has_score_head() => Ok(Self::ScoreRow),
+            ModelFamily::LlamaBidirectional => Ok(Self::MeanPooling {
                 hidden: model.declared_shape().map_err(refusal_as_io)?.hidden,
             }),
-            Profile::JinaRerankerV3Q8 | Profile::JinaRerankerV3MlxQ8 => {
-                let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
-                let one = |marker: &str| -> io::Result<u32> {
-                    // The deployment's own marker spelling, so it is markup and parses as the
-                    // marker it names.
-                    match encoder
-                        .encode(&PromptText::markup(marker))
-                        .map_err(refusal_as_io)?
-                        .as_slice()
-                    {
-                        [token] => Ok(*token),
-                        other => Err(io::Error::other(format!(
-                            "the reranker's tokenizer spells `{marker}` as {} tokens, not one",
-                            other.len()
-                        ))),
-                    }
-                };
-                Ok(Self::Listwise {
-                    document: one(LISTWISE_DOCUMENT_MARKER)?,
-                    query: one(LISTWISE_QUERY_MARKER)?,
-                })
-            }
-            Profile::Qwen3Reranker06BQ5Km
-            | Profile::Qwen3Reranker06BQ8
-            | Profile::Qwen3Reranker4BQ8
-            | Profile::Qwen3Reranker4BBf16 => {
-                let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
-                Self::yes_no_of(|word| {
-                    encoder
-                        .encode(&PromptText::markup(word))
-                        .map_err(refusal_as_io)
-                })
-            }
-            Profile::NemotronEmbed1bQ8 => Ok(Self::MeanPooling {
-                hidden: model.declared_shape().map_err(refusal_as_io)?.hidden,
-            }),
-            Profile::NemotronRerank1bQ8 => Ok(Self::ScoreRow),
-            Profile::PolishRerankerRobertaV3F32 => {
+            ModelFamily::RobertaPostNorm if recognised.has_classifier_head() => {
                 // the pair's frame is markup and must be the file's own begin and end of sequence, one token each
                 let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
                 let contract = model.tokenizer().map_err(refusal_as_io)?.contract();
@@ -1668,16 +1669,48 @@ impl EncoderDeclaration {
                 }
                 Ok(Self::FirstPositionClassifier)
             }
-            Profile::EmbeddingGemma2Q8
-            | Profile::EmbeddingGemma2UdQ4KXl
-            | Profile::EmbeddingGemma2UdQ5KXl
-            | Profile::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Profile::EmbeddingGemma2Bf16Q8
-            | Profile::EmbeddingGemma2SafetensorsQ8
-            | Profile::EmbeddingGemma2Mlx4Bit
-            | Profile::EmbeddingGemma2Mlx5Bit
-            | Profile::EmbeddingGemma2Mlx6Bit
-            | Profile::EmbeddingGemma2Mlx8Bit => Ok(Self::ProjectedMeanPooling),
+            ModelFamily::RobertaPostNorm => Err(io::Error::other(
+                "a post-norm encoder without its classification head declares no task this build serves",
+            )),
+            ModelFamily::Qwen3Dense if recognised.is_listwise_reranker() => {
+                let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
+                let one = |marker: &str| -> io::Result<u32> {
+                    // The deployment's own marker spelling, so it is markup and parses as the
+                    // marker it names.
+                    match encoder
+                        .encode(&PromptText::markup(marker))
+                        .map_err(refusal_as_io)?
+                        .as_slice()
+                    {
+                        [token] => Ok(*token),
+                        other => Err(io::Error::other(format!(
+                            "the reranker's tokenizer spells `{marker}` as {} tokens, not one",
+                            other.len()
+                        ))),
+                    }
+                };
+                Ok(Self::Listwise {
+                    document: one(LISTWISE_DOCUMENT_MARKER)?,
+                    query: one(LISTWISE_QUERY_MARKER)?,
+                })
+            }
+            ModelFamily::Qwen3Dense => {
+                use tenta_catalog::EncoderRole;
+                let role = qwen3_encoder_role(model.declared_pooling(), operator_role)?;
+                match role {
+                    EncoderRole::LastToken => Ok(Self::Pooling {
+                        hidden: model.declared_shape().map_err(refusal_as_io)?.hidden,
+                    }),
+                    EncoderRole::YesNo => {
+                        let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
+                        Self::yes_no_of(|word| {
+                            encoder
+                                .encode(&PromptText::markup(word))
+                                .map_err(refusal_as_io)
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -2634,6 +2667,7 @@ impl ResidentServing {
         context_window: usize,
         framing: DeclaredFraming,
         chat_template: DeclaredChatTemplate,
+        encoder_role: Option<tenta_catalog::EncoderRole>,
         session: &crate::plugin_session::PluginSession,
     ) -> io::Result<(ServingPorts, PinnedVersions)> {
         let vocabulary = u32::try_from(vocabulary).unwrap_or(u32::MAX);
@@ -2651,6 +2685,7 @@ impl ResidentServing {
             versions.clone(),
             framing.framing(),
             chat_template,
+            encoder_role,
         )?;
         Ok((ports, versions))
     }
@@ -2666,6 +2701,7 @@ impl ResidentServing {
         context_window: usize,
         framing: DeclaredFraming,
         chat_template: DeclaredChatTemplate,
+        encoder_role: Option<tenta_catalog::EncoderRole>,
     ) -> io::Result<Self> {
         // **The leading member of a server across processes** (ADR-0049 slice S24-13b): its every
         // word that changes a seat or runs a pass is stated to the other members first
@@ -2695,6 +2731,7 @@ impl ResidentServing {
             context_window,
             framing,
             chat_template,
+            encoder_role,
             &session,
         )?;
         // **The chokepoint, and it is here rather than at the call sites because the call sites are
@@ -3457,12 +3494,13 @@ impl ServingPorts {
         versions: PinnedVersions,
         framing: PromptFraming,
         chat_template: DeclaredChatTemplate,
+        encoder_role: Option<tenta_catalog::EncoderRole>,
     ) -> io::Result<Self> {
         let (clock, secure_time, now_seconds) = secure_clock()?;
         // Read, proved and refused here rather than at the first request: the template is fixed for
         // the life of the process, so a build that cannot evaluate the one this file declares says
         // so before the socket is bound. See `ModelDeclaredTemplate::of`.
-        let encoder = EncoderDeclaration::of(model)?;
+        let encoder = EncoderDeclaration::of(model, encoder_role)?;
         // detection runs where the server's flags left it to, encoder or not (the 3090's check of 2026-11-18: an encoder
         // given no template was never `requested`, so a server of EmbeddingGemma 2 alone read its text as token ids, 400)
         let mut detected = DetectedDefaults {
@@ -13728,6 +13766,50 @@ pub(crate) mod tests {
         assert!(EncoderDeclaration::yes_no_of(split).is_err());
     }
 
+    /// **A dense qwen3 file's role is its own `pooling_type`, else the operator's word, else refused** (ADR-0070, the
+    /// review of 708af22c2): 3 is the last position and 4 the yes/no cross-encoder whatever is written beside them
+    /// unless it contradicts them; a file that declares none takes `--encoder-role` or its catalogue entry's role; with
+    /// neither, a Qwen3 chat file or an old Jina copy is refused by name rather than scored as a reranker.
+    ///
+    /// **Mutation caught.** Absent pooling read as yes/no (the 708af22c2 rule); a written role over a declared one.
+    #[test]
+    fn a_qwen3_role_is_the_files_key_or_the_operators_word_or_a_refusal() {
+        use tenta_catalog::EncoderRole::{LastToken, YesNo};
+        // the key
+        assert_eq!(
+            super::qwen3_encoder_role(Some(3), None).expect("declared"),
+            LastToken
+        );
+        assert_eq!(
+            super::qwen3_encoder_role(Some(4), None).expect("declared"),
+            YesNo
+        );
+        assert_eq!(
+            super::qwen3_encoder_role(Some(4), Some(YesNo)).expect("agreeing"),
+            YesNo
+        );
+        // the operator's word
+        assert_eq!(
+            super::qwen3_encoder_role(None, Some(YesNo)).expect("written"),
+            YesNo
+        );
+        assert_eq!(
+            super::qwen3_encoder_role(None, Some(LastToken)).expect("written"),
+            LastToken
+        );
+        // the refusals
+        let none = super::qwen3_encoder_role(None, None).expect_err("nobody declared a role");
+        assert!(
+            none.to_string()
+                .contains("qwen3 file declares no pooling_type; write --encoder-role"),
+            "{none}"
+        );
+        let against = super::qwen3_encoder_role(Some(3), Some(YesNo)).expect_err("contradicted");
+        assert!(against.to_string().contains("its own word"), "{against}");
+        let other = super::qwen3_encoder_role(Some(1), Some(LastToken)).expect_err("mean pooling");
+        assert!(other.to_string().contains("pooling_type 1"), "{other}");
+    }
+
     /// **The two encoder identities declare what their model cards say, read from the real files**
     /// on the CPU: Jina pools its 1024-wide state, and the reranker reads `yes` as 9693 and `no` as
     /// 2152 — the ids the fp32 reference's argmax names in `reference-v1`.
@@ -13750,10 +13832,21 @@ pub(crate) mod tests {
             let mut body = tenta_serving::model::ModelAdmissionBody::prepare();
             assert!(AdmittedModel::admit(&mut body, std::path::Path::new(path)));
             let model = body.model().expect("the admitted model");
+            // Jina declares pooling_type 3 itself; the public reranker declares none and takes the operator's word,
+            // which its catalogue entry gives, and is refused by name without it
+            let written = matches!(expected, EncoderDeclaration::YesNo { .. })
+                .then_some(tenta_catalog::EncoderRole::YesNo);
             assert_eq!(
-                EncoderDeclaration::of(model).expect("a declaration"),
+                EncoderDeclaration::of(model, written).expect("a declaration"),
                 expected
             );
+            if written.is_some() {
+                let refused = EncoderDeclaration::of(model, None).expect_err("no role, no service");
+                assert!(
+                    refused.to_string().contains("declares no pooling_type"),
+                    "{refused}"
+                );
+            }
         }
     }
 

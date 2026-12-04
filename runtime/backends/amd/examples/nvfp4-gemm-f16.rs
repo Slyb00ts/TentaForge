@@ -33,9 +33,7 @@ use tenta_backend_amd::kernels::qwen::{DispatchRunner, embed_arguments};
 use tenta_backend_amd::kernels::resident::{Kind, Plane};
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{ResidentMetadataSource, write_resident_tensor};
-use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, TensorPayload,
-};
+use tenta_model_formats::{FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, TensorPayload};
 
 fn model_file() -> &'static str {
     tenta_test_models::path("bench/qwen36-27b-NVFP4.gguf")
@@ -375,11 +373,8 @@ fn run_gather(runner: &mut DispatchRunner, model: &FrozenGguf) -> io::Result<()>
 fn main() -> io::Result<()> {
     let model = {
         let path = std::path::Path::new(&model_file()).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::Qwen36Nvfp4,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

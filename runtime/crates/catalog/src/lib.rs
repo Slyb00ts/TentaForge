@@ -138,6 +138,36 @@ pub enum Acquire {
     Bundle(Repository),
 }
 
+/// **The task a dense `qwen3` encoder file is served under where the file declares no `pooling_type`** (ADR-0070): an
+/// operator's word, written as `--encoder-role` after the model or carried by the catalogue entry the operator served it
+/// by. A file that declares its pooling is served by its own word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderRole {
+    /// The last position's state is the embedding (llama.cpp's `pooling_type` 3).
+    LastToken,
+    /// The yes/no cross-encoder over the model's own head (llama.cpp's `pooling_type` 4).
+    YesNo,
+}
+
+impl EncoderRole {
+    /// The word the CLI writes.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LastToken => "last-token",
+            Self::YesNo => "yes-no",
+        }
+    }
+
+    /// The role `word` names, where it names one.
+    #[must_use]
+    pub fn of_word(word: &str) -> Option<Self> {
+        [Self::LastToken, Self::YesNo]
+            .into_iter()
+            .find(|role| role.as_str() == word)
+    }
+}
+
 /// **One thing a user can download.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelEntry {
@@ -159,6 +189,9 @@ pub struct ModelEntry {
     pub needs: &'static [&'static str],
     /// A line of free text shown by `info`.
     pub note: &'static str,
+    /// The role a dense encoder whose file declares no pooling is served under when the operator serves it by this
+    /// entry ([`EncoderRole`]); `None` where the file says it itself or is no such encoder.
+    pub encoder_role: Option<EncoderRole>,
 }
 
 /// Whether the files of an entry can be fetched, and if not why not.
@@ -362,6 +395,15 @@ const fn entry(
         gated: false,
         needs: &[],
         note: "",
+        encoder_role: None,
+    }
+}
+
+impl ModelEntry {
+    /// The same entry, serving a file that declares no pooling as `role`.
+    const fn serving_as(mut self, role: EncoderRole) -> Self {
+        self.encoder_role = Some(role);
+        self
     }
 }
 
@@ -1104,25 +1146,29 @@ pub const CATALOGUE: &[ModelEntry] = &[
         "qwen3-reranker",
         P::Qwen3Reranker06BQ5Km,
         PIN_QWEN3_RERANKER_0_6B_Q5KM,
-    ),
+    )
+    .serving_as(EncoderRole::YesNo),
     converted(
         "qwen3-reranker-0.6b-q8",
         Rerank,
         "qwen3-reranker",
         P::Qwen3Reranker06BQ8,
-    ),
+    )
+    .serving_as(EncoderRole::YesNo),
     converted(
         "qwen3-reranker-4b-q8",
         Rerank,
         "qwen3-reranker",
         P::Qwen3Reranker4BQ8,
-    ),
+    )
+    .serving_as(EncoderRole::YesNo),
     converted(
         "qwen3-reranker-4b-bf16",
         Rerank,
         "qwen3-reranker",
         P::Qwen3Reranker4BBf16,
-    ),
+    )
+    .serving_as(EncoderRole::YesNo),
     converted(
         "jina-reranker-v3-q8",
         Rerank,
@@ -1159,6 +1205,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-base",
@@ -1171,6 +1218,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "ggml-base.bin of whisper.cpp; pinned from the hub's listing at this revision and checked by the first download (TF-P02-137)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-small",
@@ -1183,6 +1231,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-medium",
@@ -1195,6 +1244,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-large-v3",
@@ -1207,6 +1257,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-large-v3-turbo",
@@ -1219,6 +1270,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-tiny-en",
@@ -1231,6 +1283,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the English-only ggml-tiny.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-base-en",
@@ -1243,6 +1296,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the English-only ggml-base.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-small-en",
@@ -1255,6 +1309,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the English-only ggml-small.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+        encoder_role: None,
     },
     ModelEntry {
         id: "whisper-medium-en",
@@ -1267,6 +1322,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the English-only ggml-medium.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+        encoder_role: None,
     },
     // text to speech
     ModelEntry {
@@ -1280,6 +1336,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "piper-pl_pl-darkman-medium",
@@ -1292,6 +1349,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "piper-de_de-thorsten-medium",
@@ -1304,6 +1362,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "supertonic-3",
@@ -1316,6 +1375,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the four graphs (hub LFS digests), the indexer, the configuration, two voice styles (F1, M1) and the LICENSE; the non-LFS files are pinned from the owner-approved download of 2026-11-01 (their sizes equal the hub's) and the first pull verifies them; all ten voice styles are pinned, the other eight from the owner-approved download of 2026-11-02",
+        encoder_role: None,
     },
     // vision
     ModelEntry {
@@ -1329,6 +1389,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the repository's own fixture of the tree is this file (same SHA-256)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "scrfd",
@@ -1341,6 +1402,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "det_500m.onnx out of buffalo_s.zip (insightface release v0.7, a GitHub release); the archive and the member are both pinned and the member is extracted by exact name",
+        encoder_role: None,
     },
     ModelEntry {
         id: "yolox",
@@ -1353,6 +1415,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "yolox_tiny.onnx of the YOLOX release 0.1.1rc0 (a GitHub release)",
+        encoder_role: None,
     },
     ModelEntry {
         id: "yolov8n-pose",
@@ -1365,6 +1428,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the model.onnx of the operator census",
+        encoder_role: None,
     },
     ModelEntry {
         id: "yolo11n-face",
@@ -1377,6 +1441,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the model.onnx of the operator census",
+        encoder_role: None,
     },
     ModelEntry {
         id: "ppocr-v5-detection",
@@ -1389,6 +1454,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "equals the detection file of evidence/TF-P02-080/operator-census-20261004.md",
+        encoder_role: None,
     },
     ModelEntry {
         id: "ppocr-v5-recognition",
@@ -1401,6 +1467,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "equals the recognition file of the operator census",
+        encoder_role: None,
     },
     ModelEntry {
         id: "qwen3.8-mmproj-q8",
@@ -1413,6 +1480,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the vision tower (mmproj) of Qwen 3.8 27B; its length and SHA-256 are those dumped in evidence/TF-P02-104/mmproj-qwen38-metadata.txt and equal the hub's; image input needs it beside a Qwen 3.8 text model",
+        encoder_role: None,
     },
     ModelEntry {
         id: "qwen3.8-mmproj-bf16",
@@ -1425,6 +1493,7 @@ pub const CATALOGUE: &[ModelEntry] = &[
         gated: false,
         needs: &[],
         note: "the vision tower (mmproj) of Qwen 3.8 27B; its length and SHA-256 are those dumped in evidence/TF-P02-104/mmproj-qwen38-metadata.txt and equal the hub's; image input needs it beside a Qwen 3.8 text model",
+        encoder_role: None,
     },
 ];
 
@@ -1671,6 +1740,23 @@ const fn str_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod framing_tests {
     use super::{CATALOGUE, Role, by_id};
+
+    /// **The public Qwen3-Reranker files are served as yes/no cross-encoders by their entries** (ADR-0070): those files
+    /// declare no `pooling_type`, so the entry is the operator's word for them; no other entry speaks for its file.
+    #[test]
+    fn the_qwen3_rerankers_declare_yes_no_and_no_other_entry_declares_a_role() {
+        use super::EncoderRole;
+        for entry in CATALOGUE {
+            let expected = (entry.family == "qwen3-reranker").then_some(EncoderRole::YesNo);
+            assert_eq!(entry.encoder_role, expected, "{}", entry.id);
+        }
+        assert_eq!(EncoderRole::of_word("yes-no"), Some(EncoderRole::YesNo));
+        assert_eq!(
+            EncoderRole::of_word("last-token"),
+            Some(EncoderRole::LastToken)
+        );
+        assert_eq!(EncoderRole::of_word("mean"), None);
+    }
 
     /// **Every embedding and rerank entry carries a default framing** (a text request works by id), the Qwen3-based encoders take
     /// `none-added`, the Nemotron and EmbeddingGemma 2 files take the framing they declare (and the Polish reranker the same word, so it

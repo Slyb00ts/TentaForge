@@ -1045,9 +1045,9 @@ fn resident_answers(
         );
         assert!(!adapter.terminally_fenced());
         println!(
-            "hosting={} profile={:?} T={} Begin=BUSY original_cause=complete_budget arenas=absent",
+            "hosting={} family={:?} T={} Begin=BUSY original_cause=complete_budget arenas=absent",
             adapter.hosting().as_str(),
-            model.profile(),
+            model.recognised().family,
             positions
         );
         adapter
@@ -1477,9 +1477,9 @@ fn resident_answers(
             idle
         );
         println!(
-            "hosting={} profile={:?} source={} T={} width={} held=0",
+            "hosting={} family={:?} source={} T={} width={} held=0",
             adapter.hosting().as_str(),
-            model.profile(),
+            model.recognised().family,
             admitted.source(),
             length,
             width
@@ -1612,7 +1612,7 @@ fn actual_resident_encoders_answer_identically_in_process_and_worker() {
             production.refusal()
         );
         let model = production.model().expect("original admitted model");
-        assert_eq!(model.profile(), expected);
+        assert_eq!(model.source_sha256(), expected.sha256());
         let produced = production.produced().expect("actual canonical production");
         let foreign = ManifestProducer::produce(model, &alternate)
             .expect("actual alternate-schema production");
@@ -1689,7 +1689,10 @@ fn actual_gemma_native_seal_refuses_unassociated_snapshot_shapes() {
         &canonical
     ));
     let model = production.model().expect("actual admitted model");
-    assert_eq!(model.profile(), FrozenModelProfile::EmbeddingGemma2Q8);
+    assert_eq!(
+        model.source_sha256(),
+        FrozenModelProfile::EmbeddingGemma2Q8.sha256()
+    );
     let produced = production.produced().expect("actual canonical production");
     let foreign = ManifestProducer::produce(model, &alternate).expect("alternate production");
     host::reset();
@@ -1747,23 +1750,13 @@ fn actual_dense_qwen3_consumers_execute_or_refuse_policy_identically_in_both_hos
         production.refusal()
     );
     let model = production.model().expect("actual admitted Qwen/Jina");
-    assert!(matches!(
-        model.profile(),
-        FrozenModelProfile::JinaV5SmallRetrievalQ8
-            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-            | FrozenModelProfile::JinaRerankerV3Q8
-            | FrozenModelProfile::JinaRerankerV3MlxQ8
-            | FrozenModelProfile::Qwen3Reranker06BQ8
-            | FrozenModelProfile::Qwen3Reranker4BQ8
-            | FrozenModelProfile::Qwen3Reranker4BBf16
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-            | FrozenModelProfile::JinaV5SmallQ5Km
-            | FrozenModelProfile::Qwen3Reranker06BQ5Km
-    ));
+    assert_eq!(
+        model.recognised().family,
+        tenta_core_types::ModelFamily::Qwen3Dense
+    );
     let produced = production.produced().expect("actual canonical manifest");
     let foreign = ManifestProducer::produce(model, &alternate).expect("actual alternate manifest");
-    let budget_refusal = model.profile() == FrozenModelProfile::Qwen3Reranker4BQ8;
+    let budget_refusal = model.source_sha256() == FrozenModelProfile::Qwen3Reranker4BQ8.sha256();
     host::reset();
     let mut adapter = hosting::in_process_adapter(1).expect("in-process CPU adapter");
     let here = resident_answers(
@@ -1861,7 +1854,7 @@ fn k_quant_answers(
         production.refusal()
     );
     let model = production.model().expect("actual admitted K-quant model");
-    assert_eq!(model.profile(), expected);
+    assert_eq!(model.source_sha256(), expected.sha256());
     let produced = production.produced().expect("actual canonical manifest");
     let foreign = ManifestProducer::produce(model, &alternate).expect("actual alternate manifest");
     let mut encodings = std::collections::BTreeMap::new();

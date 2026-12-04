@@ -91,9 +91,9 @@ fn report(
     }
     let model = original.model().ok_or("the original model is absent")?;
     println!(
-        "frozen_pieces file={} profile={:?} vocabulary={} end_of_sequence={}",
+        "frozen_pieces file={} family={:?} vocabulary={} end_of_sequence={}",
         path.display(),
-        model.profile(),
+        model.recognised().family,
         model.vocabulary_size().map_err(|cause| cause.to_string())?,
         model.end_of_sequence()
     );

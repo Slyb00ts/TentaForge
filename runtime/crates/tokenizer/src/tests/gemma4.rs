@@ -378,8 +378,7 @@ fn embeddinggemma2() -> Option<Tokenizer> {
             &mut contract,
             document.metadata_entries(),
             document.sha256(),
-            document.sha256(),
-            ContractRule::Gemma4,
+            Some(ContractRule::Gemma4),
             false,
         ),
         "the gemma4 contract: {:?}",
@@ -394,7 +393,6 @@ fn embeddinggemma2() -> Option<Tokenizer> {
     // The profile is never read on this path: the contract above was already completed.
     let mut original = TokenizerConstruction::prepare(
         (),
-        FrozenModelProfile::BielikQ4Km,
         TokenizerConstructionPurpose::Tokenizer {
             vocabulary_limits: VocabularyLimits::default(),
         },
@@ -616,7 +614,6 @@ fn gemma4_tokenizer(profile: FrozenModelProfile, path: &str) -> Option<Tokenizer
     );
     let mut body = TokenizerConstruction::prepare(
         TokenizerOpenInput::prepare(path.into(), GgufLimits::default()),
-        profile,
         TokenizerConstructionPurpose::Tokenizer {
             vocabulary_limits: VocabularyLimits::default(),
         },

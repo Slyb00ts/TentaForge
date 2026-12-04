@@ -17,8 +17,6 @@ use std::fmt;
 /// refusal. A tokenizer that guesses produces a prompt the model never saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenizerError {
-    /// The document handed in is not the frozen file the profile names.
-    SourceIdentityMismatch,
     /// A metadata key the contract requires is absent.
     MissingKey(&'static str),
     /// A metadata key is present with a type the contract does not accept.

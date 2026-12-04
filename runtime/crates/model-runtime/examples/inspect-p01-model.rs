@@ -1,7 +1,7 @@
 // =============================================================================
 // File: inspect-p01-model.rs
-// Description: Streams and validates one exact frozen P01 GGUF profile without materializing weights.
-// Example: cargo run -p tenta-model-runtime --example inspect-p01-model -- --profile bielik --model model.gguf
+// Description: Streams one P01 GGUF file, recognised by its own metadata, without materializing weights.
+// Example: cargo run -p tenta-model-runtime --example inspect-p01-model -- --model model.gguf
 // =============================================================================
 
 use std::env;
@@ -13,15 +13,13 @@ use tenta_compiler::{P01LoweringConstruction, lower_to_core};
 use tenta_graph::{
     ConstructionBudget, ConstructionCharge, ConstructionCharges, ConstructionInterrupted,
 };
-use tenta_model_formats::{
-    FrozenModelProfile, GgufDocument, GgufLimits, MetadataValue, validate_frozen_profile,
-};
+use tenta_model_formats::{GgufDocument, GgufLimits, MetadataValue, validate_frozen};
 use tenta_tokenizer::TokenizerContract;
 
 /// This caller's explicit construction limits for `from_gguf` → `build_high_graph(1)` →
-/// `lower_to_core` (TF-P02-023 decision D4). The `qwen` profile (Qwen 3.6 NVFP4) charges
+/// `lower_to_core` (TF-P02-023 decision D4). The Qwen 3.6 NVFP4 file charges
 /// 17,498,664 work units in `from_gguf` alone (second B1 readiness review, n-13), 87 % of the
-/// 20,000,000 default before the graph is built, validated and lowered; the `bielik` profile file
+/// 20,000,000 default before the graph is built, validated and lowered; the Bielik file
 /// (Bielik 11B) completes the chain, which is part of the 10,242,296 work units its whole
 /// Graph-purpose load in `bundle-extension-flow` measures. One budget is cumulative over the chain.
 /// The value is the per-caller limit of the B1 charge table, section 8 (one constant for both
@@ -64,17 +62,7 @@ fn main() -> std::process::ExitCode {
     let mut high = P01HighGraphConstruction::new();
     let mut lowering = P01LoweringConstruction::new();
     let outcome = (|| -> io::Result<()> {
-        let (profile_name, model_path) = arguments()?;
-        let profile = match profile_name.as_str() {
-            "bielik" => FrozenModelProfile::BielikQ4Km,
-            "qwen" => FrozenModelProfile::Qwen36Nvfp4,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "profile must be bielik or qwen",
-                ));
-            }
-        };
+        let model_path = arguments()?;
         let path = std::path::Path::new(&model_path).to_path_buf();
         read_pending = Some(tenta_model_formats::GgufReadConstruction::holding(
             tenta_model_formats::GgufReadInput::Path { path },
@@ -97,7 +85,6 @@ fn main() -> std::process::ExitCode {
                 original = Some(tenta_tokenizer::TokenizerConstructionOutcome::Interrupted(
                     tenta_tokenizer::TokenizerConstruction::prepare(
                         document,
-                        profile,
                         tenta_tokenizer::TokenizerConstructionPurpose::ContractOnly,
                     ),
                 ))
@@ -113,8 +100,8 @@ fn main() -> std::process::ExitCode {
             return Err(io::Error::other("the original contract body is absent"));
         };
         let document = body.source().document();
-        validate_frozen_profile(document, profile)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let recognised =
+            validate_frozen(document).map_err(|error| io::Error::other(error.to_string()))?;
         let Some(tenta_tokenizer::TokenizerConstructionOutcome::Interrupted(body)) =
             original.as_mut()
         else {
@@ -147,18 +134,16 @@ fn main() -> std::process::ExitCode {
         let tokenizer = ready
             .contract()
             .ok_or_else(|| io::Error::other("the original ready contract is absent"))?;
-        P01Architecture::from_gguf(document, profile, &mut architecture, &mut budget).map_err(
-            |stop| {
-                io::Error::other(helper_cause(
-                    stop,
-                    &budget,
-                    architecture
-                        .refusal()
-                        .map(|refusal| refusal as &dyn std::fmt::Debug),
-                    architecture.panic_payload().is_some(),
-                ))
-            },
-        )?;
+        P01Architecture::from_gguf(document, &mut architecture, &mut budget).map_err(|stop| {
+            io::Error::other(helper_cause(
+                stop,
+                &budget,
+                architecture
+                    .refusal()
+                    .map(|refusal| refusal as &dyn std::fmt::Debug),
+                architecture.panic_payload().is_some(),
+            ))
+        })?;
         let architecture = architecture
             .architecture()
             .ok_or_else(|| io::Error::other("the completed architecture is absent"))?;
@@ -214,7 +199,7 @@ fn main() -> std::process::ExitCode {
             Some(MetadataValue::String(value)) => value,
             _ => return Err(io::Error::other("validated architecture is missing")),
         };
-        println!("profile={profile_name}");
+        println!("family={:?}", recognised.family);
         println!("model={model_path}");
         println!("file_bytes={}", document.file_len());
         println!("gguf_version={}", document.version());
@@ -264,7 +249,7 @@ fn main() -> std::process::ExitCode {
         println!("data_offset={}", document.data_offset());
         println!("sha256={}", hex_digest(document.sha256()));
         println!("tensor_payload_materialized=false");
-        println!("profile_validation=pass");
+        println!("recognition=pass");
         Ok(())
     })();
     match outcome {
@@ -298,8 +283,7 @@ fn print_metadata(document: &GgufDocument, key: &str) {
     }
 }
 
-fn arguments() -> io::Result<(String, String)> {
-    let mut profile = None;
+fn arguments() -> io::Result<String> {
     let mut model = None;
     let mut input = env::args().skip(1);
     while let Some(name) = input.next() {
@@ -310,7 +294,6 @@ fn arguments() -> io::Result<(String, String)> {
             )
         })?;
         match name.as_str() {
-            "--profile" => profile = Some(value),
             "--model" => model = Some(value),
             _ => {
                 return Err(io::Error::new(
@@ -320,10 +303,7 @@ fn arguments() -> io::Result<(String, String)> {
             }
         }
     }
-    Ok((
-        profile.ok_or_else(|| missing("--profile"))?,
-        model.ok_or_else(|| missing("--model"))?,
-    ))
+    model.ok_or_else(|| missing("--model"))
 }
 
 fn missing(name: &str) -> io::Error {

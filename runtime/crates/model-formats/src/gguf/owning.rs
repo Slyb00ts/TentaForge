@@ -720,11 +720,7 @@ impl<R: Read> OriginalInput<R> {
         }
     }
 
-    fn prepare(
-        &mut self,
-        state: &mut ReadState,
-        profile: Option<crate::FrozenModelProfile>,
-    ) -> Result<(), GgufError> {
+    fn prepare(&mut self, state: &mut ReadState) -> Result<(), GgufError> {
         let Self::Path(path) = self else {
             return Ok(());
         };
@@ -741,16 +737,6 @@ impl<R: Read> OriginalInput<R> {
             Err(cause) => return Err(GgufError::Io(cause)),
         }
         path.file_len = path.metadata.as_ref().map(Metadata::len);
-        if let Some(profile) = profile
-            && path.file_len != Some(profile.file_len())
-        {
-            return Err(GgufError::LengthMismatch {
-                declared: profile.file_len(),
-                observed: path
-                    .file_len
-                    .ok_or(GgufError::InvalidMetadata("missing file metadata"))?,
-            });
-        }
         if let Err(cause) = path.buffer.try_reserve_exact(path.capacity) {
             state.allocation = Some(cause);
             return Err(GgufError::InvalidMetadata("read buffer allocation"));
@@ -1617,7 +1603,10 @@ fn parse<R: Read>(
         };
         match target {
             DirectoryLoan::Reader(target) => target.enter(view),
-            DirectoryLoan::Frozen(target, profile) => target.enter(view, profile),
+            DirectoryLoan::Frozen(target) => target.enter(
+                view,
+                crate::recognise::family_of_metadata(&reader.state.metadata),
+            ),
         }
         .map_err(ReadFailure::Directory)?;
     }
@@ -1670,7 +1659,7 @@ impl GgufDocument {
         }
         original.phase = ReadPhase::Entered;
         match catch_unwind(AssertUnwindSafe(|| {
-            original.input.prepare(&mut original.state, None)?;
+            original.input.prepare(&mut original.state)?;
             parse(original, directory.map(DirectoryLoan::Reader))
         })) {
             Ok(Ok(())) => {
@@ -1720,7 +1709,7 @@ impl GgufHeader {
         original.phase = ReadPhase::Entered;
         original.state.header_only = true;
         let reply = catch_unwind(AssertUnwindSafe(|| {
-            original.input.prepare(&mut original.state, None)?;
+            original.input.prepare(&mut original.state)?;
             parse(original, None)
         }));
         let failure = match reply {
@@ -2164,20 +2153,15 @@ impl<R: Read> CountingReader<'_, R> {
 
 enum DirectoryLoan<'call, 'target> {
     Reader(&'call mut OriginalDirectoryTarget<'target>),
-    Frozen(
-        &'call mut super::frozen::OriginalFrozenDirectoryTarget<'target>,
-        crate::FrozenModelProfile,
-    ),
+    Frozen(&'call mut super::frozen::OriginalFrozenDirectoryTarget<'target>),
 }
 
 pub(crate) enum FrozenInputFailure {
     Read(GgufReadInterrupted),
-    LengthMismatch { expected: u64, actual: u64 },
 }
 
 pub(crate) fn read_frozen(
     original: &mut GgufReadConstruction<io::Empty>,
-    profile: crate::FrozenModelProfile,
     directory: Option<&mut super::frozen::OriginalFrozenDirectoryTarget<'_>>,
 ) -> Result<(), FrozenInputFailure> {
     if let Some(cause) = original.interrupted {
@@ -2192,24 +2176,13 @@ pub(crate) fn read_frozen(
         path.capacity = 1024 * 1024;
     }
     let reply = catch_unwind(AssertUnwindSafe(|| {
-        original.input.prepare(&mut original.state, Some(profile))?;
-        parse(
-            original,
-            directory.map(|target| DirectoryLoan::Frozen(target, profile)),
-        )
+        original.input.prepare(&mut original.state)?;
+        parse(original, directory.map(DirectoryLoan::Frozen))
     }));
     match reply {
         Ok(Ok(())) => {
             original.phase = ReadPhase::Complete;
             Ok(())
-        }
-        Ok(Err(ReadFailure::Format(GgufError::LengthMismatch { declared, observed })))
-            if original.state.version == 0 =>
-        {
-            Err(FrozenInputFailure::LengthMismatch {
-                expected: declared,
-                actual: observed,
-            })
         }
         Ok(Err(ReadFailure::Format(cause))) => {
             original.state.error = Some(cause);
@@ -2261,14 +2234,6 @@ impl GgufReadReady<io::Empty> {
                 },
             }),
         }
-    }
-}
-
-impl<R: Read> GgufReadReady<R> {
-    #[cfg(feature = "fixture")]
-    pub(crate) fn with_fixture_sha256(mut self, sha256: [u8; 32]) -> Self {
-        self.original.document = self.original.document.with_fixture_sha256(sha256);
-        self
     }
 }
 
@@ -2913,27 +2878,12 @@ mod ownership_tests {
         assert!(input.file.is_some() && input.metadata.is_some());
         assert_eq!(input.buffer.len(), 8192);
         assert_eq!(input.physical_offset, 0);
-        let profile = crate::FrozenModelProfile::BielikQ4Km;
-        let mut mismatch = GgufReadConstruction::<io::Empty>::holding(
-            GgufReadInput::Path { path: path.clone() },
-            limits,
-        );
-        assert!(
-            matches!(read_frozen(&mut mismatch, profile, None), Err(FrozenInputFailure::LengthMismatch { expected, actual:32 }) if expected == profile.file_len())
-        );
-        let OriginalInput::Path(input) = &mismatch.input else {
-            panic!("mismatched path input");
-        };
-        assert!(input.file.is_some() && input.metadata.is_some());
-        assert!(input.buffer.is_empty());
-        file.set_len(profile.file_len())
-            .expect("sparse exact frozen source length");
         let mut frozen = GgufReadConstruction::<io::Empty>::holding(
             GgufReadInput::Path { path: path.clone() },
             limits,
         );
         assert!(matches!(
-            read_frozen(&mut frozen, profile, None),
+            read_frozen(&mut frozen, None),
             Err(FrozenInputFailure::Read(GgufReadInterrupted::Source))
         ));
         let OriginalInput::Path(input) = &frozen.input else {
@@ -2950,7 +2900,6 @@ mod ownership_tests {
             }))
         ));
         drop(ordinary);
-        drop(mismatch);
         drop(frozen);
         drop(file);
         std::fs::remove_file(path).expect("remove source file");
@@ -3120,7 +3069,7 @@ mod ownership_tests {
             };
             state.capacity = capacity;
             input
-                .prepare(&mut ReadState::new(), None)
+                .prepare(&mut ReadState::new())
                 .expect("retained buffer preparation");
             let mut reference = io::BufReader::with_capacity(
                 capacity,

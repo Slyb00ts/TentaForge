@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lib.rs
 // Description: Exact model-profile builders for the frozen Bielik and Qwen P01 High IR graphs.
-// Example: P01Architecture::from_gguf(&document, profile, &mut construction, &mut budget)
+// Example: P01Architecture::from_gguf(&document, &mut construction, &mut budget)
 // =============================================================================
 #![forbid(unsafe_code)]
 
@@ -28,8 +28,7 @@ use tenta_ir::{
     TensorSpec, WeightEncoding, state_effect,
 };
 use tenta_model_formats::{
-    FrozenModelProfile, GgufDocument, MetadataValue, ProfileError, QuantizationType, ValueType,
-    validate_frozen_profile,
+    GgufDocument, MetadataValue, ProfileError, QuantizationType, ValueType, validate_frozen,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,11 +354,10 @@ impl Lookups<'_> {
 }
 
 impl P01Architecture {
-    /// Reads the frozen profile's architecture from `document` into `original`, charging
-    /// `charges` before every step. The original check and lookup order is unchanged.
+    /// Reads the architecture `document` declares into `original`, charging `charges` before every step: the family
+    /// and every width are the file's own (ADR-0070).
     pub fn from_gguf(
         document: &GgufDocument,
-        profile: FrozenModelProfile,
         original: &mut P01ArchitectureConstruction,
         charges: &mut dyn ConstructionCharges,
     ) -> Result<(), ConstructionInterrupted> {
@@ -370,7 +368,7 @@ impl P01Architecture {
         original.entered = true;
         let state = &mut original.state;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            read_architecture(document, profile, state, charges)
+            read_architecture(document, state, charges)
         }));
         let stop = match outcome {
             Ok(Ok(architecture)) => {
@@ -678,17 +676,46 @@ fn validate_built(
     Ok(())
 }
 
-/// **The small Qwen3.5 hybrids carry no P01 contract** (TF-P02-077): their head is tied to the
-/// embedding, which the P01 architecture contract (a separate `output.weight`) does not describe;
-/// they are served through the resident profile `qwen35-hybrid` alone.
 /// OLMoE (ADR-0066) is served through the execution path; it has no P01 generation contract.
 const OLMOE_HAS_NO_P01_CONTRACT: &str =
     "the OLMoE profile has no P01 generation contract (ADR-0066)";
 /// Gemma 4 (ADR-0016 amendment of 2026-12-02) is served through its resident profile `gemma4-text` alone.
 const GEMMA4_HAS_NO_P01_CONTRACT: &str =
     "the Gemma 4 text profile has no P01 generation contract (ADR-0016 amendment of 2026-12-02)";
-const QWEN35_SMALL_HAS_NO_P01_CONTRACT: &str =
-    "the small Qwen3.5 hybrids are served through their resident profile and carry no P01 contract";
+/// **A Qwen3.5 hybrid with a tied head carries no P01 contract** (TF-P02-077): its head is the embedding, which the P01
+/// architecture contract (a separate `output.weight`) does not describe; it is served through the resident profile
+/// `qwen35-hybrid` alone. The shape decides, never the release (ADR-0070).
+const QWEN35_TIED_HEAD_HAS_NO_P01_CONTRACT: &str = "a Qwen3.5 hybrid whose head is tied to its embedding is served through its resident profile and carries no P01 contract";
+
+/// The refusal of a sectioned rotary whose sections do not sum to half the rotary dimension.
+const ROTARY_SECTIONS_ARE_NOT_HALF_THE_ROTARY: &str =
+    "rotary sections that do not sum to half of rope.dimension_count";
+
+/// **Whether a sectioned rotary's sections sum to half the rotary dimension**, the pairs the rotation turns.
+fn sections_cover_the_rotated_half(sections: [u32; 4], rotary_dimension: u32) -> bool {
+    sections
+        .iter()
+        .map(|section| u64::from(*section))
+        .sum::<u64>()
+        == u64::from(rotary_dimension / 2)
+}
+
+/// The four rotary sections a sectioned file declares, each a non-negative width.
+fn rotary_sections(document: &GgufDocument, key: &str) -> Result<[u32; 4], ArchitectureError> {
+    let invalid = ArchitectureError::InvalidConfig("rotary sections");
+    let Some(tenta_model_formats::MetadataArray::Int32(values)) = document.array(key) else {
+        return Err(invalid);
+    };
+    let mut sections = [0_u32; 4];
+    if values.len() != sections.len() {
+        return Err(invalid);
+    }
+    for (section, value) in sections.iter_mut().zip(values) {
+        *section = u32::try_from(*value)
+            .map_err(|_| ArchitectureError::InvalidConfig("rotary sections"))?;
+    }
+    Ok(sections)
+}
 
 /// The refusal of the P01 architecture contract for the dense `qwen3` encoder identities
 /// (TF-P02-079): the contract describes the two P01 generator families, and an encoder's typed
@@ -698,7 +725,6 @@ const QWEN3_ENCODER_HAS_NO_P01_CONTRACT: &str = "the encoder identities (qwen3, 
 /// The original `from_gguf` statement order, each lookup charged before it runs.
 fn read_architecture(
     document: &GgufDocument,
-    profile: FrozenModelProfile,
     state: &mut ArchitectureState,
     charges: &mut dyn ConstructionCharges,
 ) -> Result<P01Architecture, Halt> {
@@ -733,12 +759,13 @@ fn read_architecture(
         name_bytes = name_bytes + ChargeAmount::count(tensor.name.len());
         longest = longest.max(tensor.name.len());
     }
-    // ProfileCall: the opaque validate_frozen_profile, with the (1, Lmax) reservation of the
-    // name an UnexpectedTensor would clone.
+    // ProfileCall: the opaque recognition, with the (1, Lmax) reservation of the name an UnexpectedTensor would clone.
     let m = lookups.metadata_entries;
     let architecture_key = ChargeAmount::count("general.architecture".len());
-    let prefix_length = ChargeAmount::count(profile.architecture().len());
-    let rotary_key = ChargeAmount::count(profile.family().key("rope.freq_base").len());
+    let named = tenta_model_formats::family_of_metadata(document.metadata_entries())
+        .unwrap_or(ModelFamily::LlamaDense);
+    let prefix_length = ChargeAmount::count(named.architecture().len());
+    let rotary_key = ChargeAmount::count(named.key("rope.freq_base").len());
     lookups.charge(
         Event::ProfileCall,
         0,
@@ -753,60 +780,48 @@ fn read_architecture(
             ChargeAmount::ZERO,
         ),
     )?;
-    validate_frozen_profile(document, profile).map_err(ArchitectureError::Profile)?;
-
-    let prefix = profile.architecture();
-    let total_layers = lookups.u32(&[prefix, ".block_count"])?;
-    metadata.total_layers = Some(total_layers);
-    let auxiliary_nextn_layers = match profile {
-        FrozenModelProfile::EmbeddingGemma2Q8
-        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
+    let recognised = validate_frozen(document).map_err(ArchitectureError::Profile)?;
+    // ADR-0070: the P01 contract is decided by the recognised family and shape, never by a pinned identity. It
+    // describes the two generator families with a separate head; anything else is refused by name.
+    let family = recognised.family;
+    match family {
+        ModelFamily::LlamaDense | ModelFamily::Qwen35Hybrid => {}
+        ModelFamily::GemmaEmbedding2 => {
             return Err(ArchitectureError::InvalidConfig(
                 "the Gemma embedding encoder has no P01 generation contract",
             )
             .into());
         }
-        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => 0,
-        // this file carries no multi-token prediction block, so none of its blocks are auxiliary
-        FrozenModelProfile::Qwen3827BQ4Km
-        | FrozenModelProfile::Qwen3827BMxfp4
-        | FrozenModelProfile::Qwen3827BNvfp4 => 0,
-        FrozenModelProfile::Qwen36Nvfp4 => lookups.u32(&["qwen35.nextn_predict_layers"])?,
-        FrozenModelProfile::JinaV5SmallQ5Km
-        | FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | FrozenModelProfile::Qwen3Reranker06BQ8
-        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | FrozenModelProfile::JinaRerankerV3Q8
-        | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8
-        | FrozenModelProfile::Qwen3Reranker4BBf16
-        | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8
-        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
+        ModelFamily::Qwen3Dense
+        | ModelFamily::LlamaBidirectional
+        | ModelFamily::RobertaPostNorm => {
             return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Qwen35_08BQ4Km
-        | FrozenModelProfile::Qwen35_4BQ4Km
-        | FrozenModelProfile::Qwen3827BStockQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(QWEN35_SMALL_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Olmoe1b7bQ4Km => {
+        ModelFamily::OlmoeRouted => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
+        ModelFamily::Gemma4Text => {
             return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
+    }
+    if family == ModelFamily::Qwen35Hybrid
+        && !document
+            .tensors()
+            .iter()
+            .any(|tensor| tensor.name == "output.weight")
+    {
+        return Err(ArchitectureError::InvalidConfig(QWEN35_TIED_HEAD_HAS_NO_P01_CONTRACT).into());
+    }
+
+    let prefix = family.architecture();
+    let total_layers = lookups.u32(&[prefix, ".block_count"])?;
+    metadata.total_layers = Some(total_layers);
+    // the multi-token prediction blocks the file declares, none where it declares no count
+    let nextn_key = family.key("nextn_predict_layers");
+    let auxiliary_nextn_layers = if document.metadata(&nextn_key).is_some() {
+        lookups.u32(&[prefix, ".nextn_predict_layers"])?
+    } else {
+        0
     };
     metadata.auxiliary_nextn_layers = Some(auxiliary_nextn_layers);
     let main_layers = total_layers
@@ -816,170 +831,31 @@ fn read_architecture(
         return Err(ArchitectureError::InvalidConfig("main layer count").into());
     }
     metadata.main_layers = Some(main_layers);
-    let vocabulary_size = match profile {
-        FrozenModelProfile::EmbeddingGemma2Q8
-        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
-            return Err(ArchitectureError::InvalidConfig(
-                "the Gemma embedding encoder has no P01 generation contract",
-            )
-            .into());
-        }
-        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
-            lookups.u32(&["llama.vocab_size"])?
-        }
-        FrozenModelProfile::Qwen36Nvfp4
-        | FrozenModelProfile::Qwen3827BQ4Km
-        | FrozenModelProfile::Qwen3827BMxfp4
-        | FrozenModelProfile::Qwen3827BNvfp4 => {
-            u32::try_from(lookups.array_count(&["tokenizer.ggml.tokens"], ValueType::String)?)
-                .map_err(|_| ArchitectureError::InvalidConfig("vocabulary size"))?
-        }
-        FrozenModelProfile::JinaV5SmallQ5Km
-        | FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | FrozenModelProfile::Qwen3Reranker06BQ8
-        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | FrozenModelProfile::JinaRerankerV3Q8
-        | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8
-        | FrozenModelProfile::Qwen3Reranker4BBf16
-        | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8
-        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
-            return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Qwen35_08BQ4Km
-        | FrozenModelProfile::Qwen35_4BQ4Km
-        | FrozenModelProfile::Qwen3827BStockQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(QWEN35_SMALL_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Olmoe1b7bQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
-        }
+    // the width the file declares for its vocabulary, else the count of its tokens
+    let vocabulary_size = if document.metadata(&family.key("vocab_size")).is_some() {
+        lookups.u32(&[prefix, ".vocab_size"])?
+    } else {
+        u32::try_from(lookups.array_count(&["tokenizer.ggml.tokens"], ValueType::String)?)
+            .map_err(|_| ArchitectureError::InvalidConfig("vocabulary size"))?
     };
     metadata.vocabulary_size = Some(vocabulary_size);
-    let position_encoding = match profile {
-        FrozenModelProfile::EmbeddingGemma2Q8
-        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
-            return Err(ArchitectureError::InvalidConfig(
-                "the Gemma embedding encoder has no P01 generation contract",
-            )
-            .into());
-        }
-        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
-            PositionEncoding::FullRotary
-        }
-        FrozenModelProfile::Qwen36Nvfp4
-        | FrozenModelProfile::Qwen3827BQ4Km
-        | FrozenModelProfile::Qwen3827BMxfp4
-        | FrozenModelProfile::Qwen3827BNvfp4 => {
+    let position_encoding = match family {
+        ModelFamily::Qwen35Hybrid => {
             let sections =
-                lookups.array_count(&["qwen35.rope.dimension_sections"], ValueType::Int32)?;
+                lookups.array_count(&[prefix, ".rope.dimension_sections"], ValueType::Int32)?;
             if sections != 4 {
                 return Err(ArchitectureError::InvalidConfig("rotary sections").into());
             }
             PositionEncoding::SectionedRotary {
-                sections: [11, 11, 10, 0],
+                sections: rotary_sections(document, &family.key("rope.dimension_sections"))?,
             }
         }
-        FrozenModelProfile::JinaV5SmallQ5Km
-        | FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | FrozenModelProfile::Qwen3Reranker06BQ8
-        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | FrozenModelProfile::JinaRerankerV3Q8
-        | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8
-        | FrozenModelProfile::Qwen3Reranker4BBf16
-        | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8
-        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
-            return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Qwen35_08BQ4Km
-        | FrozenModelProfile::Qwen35_4BQ4Km
-        | FrozenModelProfile::Qwen3827BStockQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(QWEN35_SMALL_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Olmoe1b7bQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
-        }
+        _ => PositionEncoding::FullRotary,
     };
     metadata.position_encoding = Some(position_encoding);
-    let full_attention_interval = match profile {
-        FrozenModelProfile::EmbeddingGemma2Q8
-        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
-            return Err(ArchitectureError::InvalidConfig(
-                "the Gemma embedding encoder has no P01 generation contract",
-            )
-            .into());
-        }
-        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => 1,
-        FrozenModelProfile::Qwen36Nvfp4
-        | FrozenModelProfile::Qwen3827BQ4Km
-        | FrozenModelProfile::Qwen3827BMxfp4
-        | FrozenModelProfile::Qwen3827BNvfp4 => lookups.u32(&["qwen35.full_attention_interval"])?,
-        FrozenModelProfile::JinaV5SmallQ5Km
-        | FrozenModelProfile::Qwen3Reranker06BQ5Km
-        | FrozenModelProfile::JinaV5SmallRetrievalQ8
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-        | FrozenModelProfile::Qwen3Reranker06BQ8
-        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-        | FrozenModelProfile::JinaRerankerV3Q8
-        | FrozenModelProfile::JinaRerankerV3MlxQ8
-        | FrozenModelProfile::Qwen3Reranker4BQ8
-        | FrozenModelProfile::Qwen3Reranker4BBf16
-        | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8
-        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
-            return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Qwen35_08BQ4Km
-        | FrozenModelProfile::Qwen35_4BQ4Km
-        | FrozenModelProfile::Qwen3827BStockQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(QWEN35_SMALL_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Olmoe1b7bQ4Km => {
-            return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
-        }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
-        }
+    let full_attention_interval = match family {
+        ModelFamily::Qwen35Hybrid => lookups.u32(&[prefix, ".full_attention_interval"])?,
+        _ => 1,
     };
     metadata.full_attention_interval = Some(full_attention_interval);
     if full_attention_interval == 0 {
@@ -991,6 +867,15 @@ fn read_architecture(
     metadata.rotary_dimension = Some(rotary_dimension);
     if rotary_dimension == 0 || rotary_dimension % 2 != 0 || rotary_dimension > key_length {
         return Err(ArchitectureError::InvalidConfig("rotary dimension").into());
+    }
+    // **A sectioned rotary covers the rotated half exactly** (the review of 708af22c2): the sections are the file's own
+    // since ADR-0070, so a fine-tune's are checked before anything wires them in, as llama.cpp's `n_rot / 2`.
+    if let PositionEncoding::SectionedRotary { sections } = position_encoding
+        && !sections_cover_the_rotated_half(sections, rotary_dimension)
+    {
+        return Err(
+            ArchitectureError::InvalidConfig(ROTARY_SECTIONS_ARE_NOT_HALF_THE_ROTARY).into(),
+        );
     }
     let rms_norm_epsilon_bits =
         lookups.positive_f32_bits(&[prefix, ".attention.layer_norm_rms_epsilon"])?;
@@ -1117,61 +1002,7 @@ fn read_architecture(
     metadata.output = Some(output);
 
     Ok(P01Architecture {
-        family: match profile {
-            FrozenModelProfile::EmbeddingGemma2Q8
-            | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-            | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-            | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-            | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
-                return Err(ArchitectureError::InvalidConfig(
-                    "the Gemma embedding encoder has no P01 generation contract",
-                )
-                .into());
-            }
-            FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
-                ModelFamily::LlamaDense
-            }
-            FrozenModelProfile::Qwen36Nvfp4
-            | FrozenModelProfile::Qwen3827BQ4Km
-            | FrozenModelProfile::Qwen3827BMxfp4
-            | FrozenModelProfile::Qwen3827BNvfp4 => ModelFamily::Qwen35Hybrid,
-            FrozenModelProfile::JinaV5SmallQ5Km
-            | FrozenModelProfile::Qwen3Reranker06BQ5Km
-            | FrozenModelProfile::JinaV5SmallRetrievalQ8
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-            | FrozenModelProfile::Qwen3Reranker06BQ8
-            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-            | FrozenModelProfile::JinaRerankerV3Q8
-            | FrozenModelProfile::JinaRerankerV3MlxQ8
-            | FrozenModelProfile::Qwen3Reranker4BQ8
-            | FrozenModelProfile::Qwen3Reranker4BBf16
-            | FrozenModelProfile::NemotronEmbed1bQ8
-            | FrozenModelProfile::NemotronRerank1bQ8
-            | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
-                return Err(
-                    ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into(),
-                );
-            }
-            FrozenModelProfile::Qwen35_08BQ4Km
-            | FrozenModelProfile::Qwen35_4BQ4Km
-            | FrozenModelProfile::Qwen3827BStockQ4Km => {
-                return Err(
-                    ArchitectureError::InvalidConfig(QWEN35_SMALL_HAS_NO_P01_CONTRACT).into(),
-                );
-            }
-            FrozenModelProfile::Olmoe1b7bQ4Km => {
-                return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
-            }
-            FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-                return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
-            }
-        },
+        family,
         source_sha256: document.sha256(),
         context_length,
         embedding_length,
@@ -1658,6 +1489,18 @@ mod tests {
         (original, outcome)
     }
 
+    /// **A sectioned rotary is admitted only where its sections sum to half the rotary dimension** (the review of
+    /// 708af22c2): Qwen 3.5's `[11, 11, 10, 0]` over 64 holds; a fine-tune's sections one short or one over do not.
+    ///
+    /// **Mutation caught.** Comparing with the whole rotary dimension, or not comparing at all.
+    #[test]
+    fn rotary_sections_must_cover_the_rotated_half() {
+        assert!(super::sections_cover_the_rotated_half([11, 11, 10, 0], 64));
+        assert!(!super::sections_cover_the_rotated_half([11, 11, 9, 0], 64));
+        assert!(!super::sections_cover_the_rotated_half([11, 11, 10, 1], 64));
+        assert!(!super::sections_cover_the_rotated_half([22, 22, 20, 0], 64));
+    }
+
     #[test]
     fn attention_and_delta_graphs_are_structurally_valid() {
         for architecture in [attention(), delta()] {
@@ -1685,28 +1528,23 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_refusal_is_deposited_after_its_two_paid_events() {
+    fn a_recognition_refusal_is_deposited_after_its_two_paid_events() {
         let source =
             super::gguf_source_projection_tests::document(1.0_f32.to_bits(), QuantizationType::Q4K);
         // One metadata entry, one tensor named `weight`: M = 1, T = 1, Nt = Lmax = 6. ProfileSizing
-        // (0,0,2,0); ProfileCall for Bielik 7B (1, 6, 36 + scan(1,20) + equal(5,5) + scan(1,20)
+        // (0,0,2,0); ProfileCall for the `llama` prefix (1, 6, 36 + scan(1,20) + equal(5,5) + scan(1,20)
         // + 2·(1 + 6), 0) = (1, 6, 100, 0).
         let mut budget = ConstructionBudget::new(ConstructionBudget::DEFAULT_LIMITS);
         let mut original = P01ArchitectureConstruction::new();
         assert_eq!(
-            P01Architecture::from_gguf(
-                source.document(),
-                FrozenModelProfile::Bielik7BQ4Km,
-                &mut original,
-                &mut budget,
-            ),
+            P01Architecture::from_gguf(source.document(), &mut original, &mut budget,),
             Err(ConstructionInterrupted::Semantic {
                 phase: ConstructionPhase::Architecture
             })
         );
         assert!(matches!(
             original.refusal(),
-            Some(ArchitectureError::Profile(ProfileError::IdentityMismatch))
+            Some(ArchitectureError::Profile(ProfileError::Recognition(_)))
         ));
         assert_eq!(budget.usage(), ConstructionCharge::new(1, 6, 102, 0));
         assert!(original.lookup_names().is_empty());
@@ -1719,12 +1557,7 @@ mod tests {
         });
         let mut original = P01ArchitectureConstruction::new();
         assert_eq!(
-            P01Architecture::from_gguf(
-                source.document(),
-                FrozenModelProfile::Bielik7BQ4Km,
-                &mut original,
-                &mut budget,
-            ),
+            P01Architecture::from_gguf(source.document(), &mut original, &mut budget,),
             Err(ConstructionInterrupted::Budget {
                 phase: ConstructionPhase::Architecture
             })
@@ -1740,12 +1573,7 @@ mod tests {
         );
         // Re-entry is a protocol stop with no effect.
         assert_eq!(
-            P01Architecture::from_gguf(
-                source.document(),
-                FrozenModelProfile::Bielik7BQ4Km,
-                &mut original,
-                &mut budget,
-            ),
+            P01Architecture::from_gguf(source.document(), &mut original, &mut budget,),
             Err(ConstructionInterrupted::Protocol {
                 phase: ConstructionPhase::Architecture
             })
@@ -2210,7 +2038,7 @@ mod b1_corpus_tests {
 
     struct Authentic {
         path: &'static str,
-        profile: FrozenModelProfile,
+        profile: tenta_core_types::FrozenModelProfile,
         events: u64,
         golden: ConstructionCharge,
         reserve_before: ConstructionCharge,
@@ -2244,7 +2072,7 @@ mod b1_corpus_tests {
         let document = owner.document();
         let architecture_events = |lender: &mut dyn ConstructionCharges| {
             let mut original = P01ArchitectureConstruction::new();
-            let outcome = P01Architecture::from_gguf(document, case.profile, &mut original, lender);
+            let outcome = P01Architecture::from_gguf(document, &mut original, lender);
             (original, outcome)
         };
 
@@ -2371,7 +2199,7 @@ mod b1_corpus_tests {
     fn authentic_bielik_7b_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"),
-            profile: FrozenModelProfile::Bielik7BQ4Km,
+            profile: tenta_core_types::FrozenModelProfile::Bielik7BQ4Km,
             events: 497,
             golden: usage(495, 8638, 3_122_808, 0),
             reserve_before: usage(7, 168, 24_741, 0),
@@ -2391,7 +2219,7 @@ mod b1_corpus_tests {
     fn authentic_qwen_36_nvfp4_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/qwen36-27b-NVFP4.gguf"),
-            profile: FrozenModelProfile::Qwen36Nvfp4,
+            profile: tenta_core_types::FrozenModelProfile::Qwen36Nvfp4,
             events: 740,
             golden: usage(738, 12_840, 17_498_664, 0),
             reserve_before: usage(10, 276, 77_733, 0),
@@ -2410,7 +2238,7 @@ mod b1_corpus_tests {
     fn authentic_qwen_38_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/qwen38-27b-Q4_K_M.gguf"),
-            profile: FrozenModelProfile::Qwen3827BQ4Km,
+            profile: tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
             events: 739,
             golden: usage(737, 12_810, 10_816_551, 0),
             reserve_before: usage(9, 246, 50_576, 0),

@@ -35,9 +35,7 @@ use crate::ports::{PromptEncoder, PromptText};
 use std::path::Path;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{ProfileDescriptor, ResidentProfileKind, lookup_resident_profile};
-use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, TensorPayload,
-};
+use tenta_model_formats::{FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, TensorPayload};
 use tenta_request_runtime::intake::PinnedVersions;
 use tenta_security::CanonicalWriter;
 use tenta_tokenizer::{
@@ -50,81 +48,9 @@ use crate::error::ServingRefusalView;
 pub use tenta_model_formats::{QuantizationType, TensorDescriptor};
 pub use tenta_tokenizer::TokenizerAlgorithm;
 
-/// Every frozen profile this deployment admits, in the order [`AdmittedModel::admit`] tries them.
-///
-/// The list is the profiles' own [`FrozenModelProfile::file_len`], not a length written again here.
-/// `runtime/tools/tenta` used to carry two of these numbers in `session.rs` and a third in
-/// `main.rs::is_qwen`, and a length that disagreed with the profile enumeration would have admitted
-/// a file as the wrong model — the exact class of defect an exact frozen contract exists to stop.
-const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
-    FrozenModelProfile::BielikQ4Km,
-    FrozenModelProfile::Bielik7BQ4Km,
-    FrozenModelProfile::Qwen36Nvfp4,
-    FrozenModelProfile::Qwen3827BQ4Km,
-    // Qwen 3.8 27B converted exactly from AMD's Quark W4A4 MXFP4 export (TF-P02-095).
-    FrozenModelProfile::Qwen3827BMxfp4,
-    // Qwen 3.8 27B converted from unsloth's compressed-tensors NVFP4 export (TF-P02-139).
-    FrozenModelProfile::Qwen3827BNvfp4,
-    // The two dense `qwen3` encoder identities (TF-P02-079): admitted by the same exact identity,
-    // tokenizer and version pins as every other profile. Admission proves the file; it does not
-    // give the model a resident layout, which `resident_profile` refuses until one is decided.
-    FrozenModelProfile::JinaV5SmallQ5Km,
-    FrozenModelProfile::Qwen3Reranker06BQ5Km,
-    // The same two models converted from their pinned BF16 safetensors releases to `Q8_0`
-    // (TF-P02-079 slice 4, PM decisions 1 and 2): exact identities like the rest, each carrying the
-    // recorded lineage of its weights (`FrozenModelProfile::lineage`).
-    FrozenModelProfile::JinaV5SmallRetrievalQ8,
-    FrozenModelProfile::Qwen3Reranker06BQ8,
-    FrozenModelProfile::JinaV5SmallTextMatchingQ8,
-    FrozenModelProfile::JinaRerankerV3Q8,
-    FrozenModelProfile::JinaRerankerV3MlxQ8,
-    FrozenModelProfile::Qwen3Reranker4BQ8,
-    // The same 4B release with every weight as released (owner decision of 2026-12-02): admitted by identity and
-    // tokenizer under the dense `qwen3` kind; the producer keeps its BF16 matrices resident where the backend declares
-    // the product (its row of `products::ProductTable`) and refuses them by name elsewhere
-    // (`producer::QWEN3_BF16_ENCODER_NOT_LANDED`).
-    FrozenModelProfile::Qwen3Reranker4BBf16,
-    // NVIDIA's Llama bidirectional encoders converted to `Q8_0` (TF-P02-079, PM decision C).
-    FrozenModelProfile::NemotronEmbed1bQ8,
-    FrozenModelProfile::NemotronRerank1bQ8,
-    // Jina v5 small retrieval converted exactly from its pinned MLX repository, at 4 and 8 bits
-    // (ADR-0016 amendment of 2026-10-07, MLX serving): MLX's own affine bytes, no lossy step.
-    FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit,
-    FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit,
-    // The small Qwen3.5 hybrids (ADR-0016 amendment of 2026-10-06, TF-P02-077), resident under
-    // `qwen35-hybrid`.
-    FrozenModelProfile::Qwen35_08BQ4Km,
-    FrozenModelProfile::Qwen35_4BQ4Km,
-    // Qwen 3.8 27B in the stock `Q4_K_M` mix with its multi-token-prediction block (the Apple
-    // backend's 27B), resident under `qwen35-hybrid`.
-    FrozenModelProfile::Qwen3827BStockQ4Km,
-    FrozenModelProfile::EmbeddingGemma2Q8,
-    FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
-    FrozenModelProfile::EmbeddingGemma2UdQ5KXl,
-    FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple,
-    FrozenModelProfile::EmbeddingGemma2Bf16Q8,
-    FrozenModelProfile::EmbeddingGemma2SafetensorsQ8,
-    FrozenModelProfile::EmbeddingGemma2Mlx4Bit,
-    FrozenModelProfile::EmbeddingGemma2Mlx5Bit,
-    FrozenModelProfile::EmbeddingGemma2Mlx6Bit,
-    FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
-    // OLMoE-1B-7B (ADR-0066): admitted by exact identity, tokenizer and version pins; its resident
-    // profile is routed-experts (kind 11), loaded only where the backend declares that engine.
-    FrozenModelProfile::Olmoe1b7bQ4Km,
-    // The Polish reranker converted with its weights as released (ADR-0043 amendment of 2026-12-01): admitted by
-    // identity and tokenizer; its resident layout is kind 15's, which no backend loads yet.
-    FrozenModelProfile::PolishRerankerRobertaV3F32,
-    // Gemma 4 E2B's QAT `Q4_0` file (ADR-0016 amendment of 2026-12-02): admitted by identity and tokenizer; its
-    // resident layout is kind 16's (`gemma4-text`), which every backend refuses at its load until its engine lands.
-    FrozenModelProfile::Gemma4E2bQatQ4_0,
-    // Gemma 4 E4B's QAT `Q4_0` file (the amendment's slice 9): E2B's architecture, tokenizer and template, kind 16.
-    FrozenModelProfile::Gemma4E4bQatQ4_0,
-];
-
 /// The first original admission phase that refused; it carries no financial authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelAdmissionCause {
-    Identification,
     FrozenFile,
     Tokenizer,
     TokenizerVersion,
@@ -136,11 +62,6 @@ pub enum ModelAdmissionCause {
 
 /// Original completed predecessors and first causes of one admission and context query.
 pub struct ModelAdmissionBody {
-    identification_entered: bool,
-    identification_returned: bool,
-    metadata: Option<std::fs::Metadata>,
-    metadata_refusal: Option<std::io::Error>,
-    identified_profile: Option<FrozenModelProfile>,
     admission_entered: bool,
     admission_returned: bool,
     file_entered: bool,
@@ -175,11 +96,6 @@ impl ModelAdmissionBody {
     #[must_use]
     pub const fn prepare() -> Self {
         Self {
-            identification_entered: false,
-            identification_returned: false,
-            metadata: None,
-            metadata_refusal: None,
-            identified_profile: None,
             admission_entered: false,
             admission_returned: false,
             file_entered: false,
@@ -230,11 +146,6 @@ impl ModelAdmissionBody {
     }
 
     #[must_use]
-    pub const fn identified_profile(&self) -> Option<FrozenModelProfile> {
-        self.identified_profile
-    }
-
-    #[must_use]
     pub const fn declared_context(&self) -> Option<u32> {
         self.declared_context
     }
@@ -261,11 +172,6 @@ impl ModelAdmissionBody {
     #[must_use]
     pub const fn first_cause(&self) -> Option<ModelAdmissionCause> {
         self.first_cause
-    }
-
-    #[must_use]
-    pub fn metadata_refusal(&self) -> Option<&std::io::Error> {
-        self.metadata_refusal.as_ref()
     }
 
     #[must_use]
@@ -305,7 +211,6 @@ enum AdmittedModelSource {
 }
 
 pub struct AdmittedModel {
-    profile: FrozenModelProfile,
     #[cfg(not(all(test, feature = "fixture")))]
     tokenized_source: TokenizerReady<FrozenGguf>,
     #[cfg(all(test, feature = "fixture"))]
@@ -319,7 +224,7 @@ impl std::fmt::Debug for AdmittedModel {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AdmittedModel")
-            .field("profile", &self.profile)
+            .field("family", &self.recognised().family)
             .field("tokenizer_version", &self.tokenizer_version)
             .field("model_version", &self.model_version)
             .field("eos_token", &self.eos_token)
@@ -391,7 +296,7 @@ impl AdmittedModel {
             Some(MetadataValue::Unsigned(id)) => Some(u32::try_from(*id).unwrap_or(u32::MAX)),
             _ => None,
         };
-        let family = self.profile.family();
+        let family = self.recognised().family;
         end_tokens_disagreement(
             family.end_of_sequence_spelling(),
             family.turn_stop_spellings(),
@@ -427,7 +332,7 @@ impl AdmittedModel {
                 tokens.push(id);
             }
         }
-        for spelling in self.profile.family().turn_stop_spellings() {
+        for spelling in self.recognised().family.turn_stop_spellings() {
             if let Some(id) = self.token_for(spelling)
                 && id != self.eos_token
                 && !tokens.contains(&id)
@@ -458,12 +363,8 @@ impl AdmittedModel {
         }
     }
 
-    /// Admits the file at `path`: identifies its frozen profile, opens it against that profile's
-    /// exact contract, and builds the tokenizer the same file declares.
-    ///
-    /// The profile is identified by length and then **proved** by `FrozenGguf::open`, which checks
-    /// the file's own identity against the profile's contract. Length alone would be a guess; length
-    /// as a lookup into a closed list, followed by an exact check, is admission.
+    /// Admits the file at `path`: opens it, recognises it by its own metadata (ADR-0070: its family, shape and tensor
+    /// grammar; no pinned length or digest is compared), and builds the tokenizer the same file declares.
     ///
     /// The tokenizer is opened here rather than lazily because step 3 pins the processor version,
     /// and a version pinned from something not yet read is a pin over nothing.
@@ -486,13 +387,6 @@ impl AdmittedModel {
         }
         body.admission_entered = true;
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if body.identified_profile.is_none() && !Self::identify(body, path) {
-                return false;
-            }
-            let Some(profile) = body.identified_profile else {
-                body.refuse(ModelAdmissionCause::Reentry);
-                return false;
-            };
             body.file_entered = true;
             body.file_path = Some(path.to_path_buf());
             let Some(owned_path) = body.file_path.take() else {
@@ -501,7 +395,6 @@ impl AdmittedModel {
             };
             body.file_construction = Some(tenta_model_formats::FrozenGgufConstruction::holding(
                 owned_path,
-                profile,
                 GgufLimits::default(),
             ));
             let Some(source) = body.file_construction.as_mut() else {
@@ -530,10 +423,8 @@ impl AdmittedModel {
                 });
                 return false;
             };
-            if file.profile() != profile {
-                body.refuse(ModelAdmissionCause::FrozenFile);
-                return false;
-            }
+            // the versions pin the admitted bytes: the whole-file digest the reader computed
+            let content = file.sha256();
             let file = match body.file_outcome.take() {
                 Some(tenta_model_formats::FrozenOutcome::Ready(file)) => file,
                 reply => {
@@ -544,7 +435,6 @@ impl AdmittedModel {
             };
             body.tokenizer_construction = Some(TokenizerConstruction::prepare(
                 file,
-                profile,
                 TokenizerConstructionPurpose::Tokenizer {
                     vocabulary_limits: VocabularyLimits::default(),
                 },
@@ -589,7 +479,7 @@ impl AdmittedModel {
                 return false;
             }
             body.tokenizer_version_entered = true;
-            match version_of(TOKENIZER_VERSION_DOMAIN, profile) {
+            match version_of(TOKENIZER_VERSION_DOMAIN, content) {
                 Ok(version) => {
                     body.tokenizer_version = Some(version);
                     body.tokenizer_version_returned = true;
@@ -601,7 +491,7 @@ impl AdmittedModel {
                 }
             }
             body.model_version_entered = true;
-            match version_of(MODEL_VERSION_DOMAIN, profile) {
+            match version_of(MODEL_VERSION_DOMAIN, content) {
                 Ok(version) => {
                     body.model_version = Some(version);
                     body.model_version_returned = true;
@@ -626,7 +516,6 @@ impl AdmittedModel {
                     Some(eos_token),
                 ) => {
                     body.pending_model = Some(Self {
-                        profile,
                         #[cfg(not(all(test, feature = "fixture")))]
                         tokenized_source,
                         #[cfg(all(test, feature = "fixture"))]
@@ -678,12 +567,6 @@ impl AdmittedModel {
         }
     }
 
-    /// The frozen profile this file was admitted as.
-    #[must_use]
-    pub const fn profile(&self) -> FrozenModelProfile {
-        self.profile
-    }
-
     /// **The model the file is recognised as by its own metadata** (ADR-0070): its family, its tensors and what they
     /// make of it (a vocabulary head, a score or classifier head, a listwise projector, its activation format).
     #[must_use]
@@ -707,74 +590,6 @@ impl AdmittedModel {
     #[must_use]
     pub fn resident_kind(&self) -> ResidentProfileKind {
         resident_profile_kind(self.recognised().family, self.source().document().tensors())
-    }
-
-    /// Identifies a file's frozen profile without opening it.
-    ///
-    /// The first half of step 1 — *which artefact is this* — separated out because a caller
-    /// sometimes has to route on the answer before it can pay for the rest of admission. It is not
-    /// a substitute for [`Self::admit`]: identification is by length, and only `FrozenGguf::open`
-    /// checks the file's own identity against the profile's contract. A caller that acts on this
-    /// answer without admitting the file has identified nothing.
-    pub fn identify(body: &mut ModelAdmissionBody, path: &Path) -> bool {
-        if body.first_cause.is_some() {
-            return false;
-        }
-        if body.identification_entered {
-            body.refuse(ModelAdmissionCause::Reentry);
-            return false;
-        }
-        body.identification_entered = true;
-        match std::fs::metadata(path) {
-            Ok(metadata) => body.metadata = Some(metadata),
-            Err(error) => {
-                body.metadata_refusal = Some(error);
-                body.identification_returned = true;
-                body.refuse(ModelAdmissionCause::Identification);
-                let reason = body.metadata_refusal.as_ref().map_or_else(
-                    || "the original metadata reply is absent".to_owned(),
-                    ToString::to_string,
-                );
-                body.first_refusal = Some(ServingRefusal::ModelAdmissionRefused {
-                    subject: "model file metadata",
-                    reason,
-                });
-                return false;
-            }
-        }
-        body.identification_returned = true;
-        let Some(metadata) = body.metadata.as_ref() else {
-            body.refuse(ModelAdmissionCause::Reentry);
-            return false;
-        };
-        let length = metadata.len();
-        let mut candidates = ADMITTED_PROFILES
-            .iter()
-            .copied()
-            .filter(|candidate| candidate.file_len() == length);
-        let first = candidates.next();
-        // **Two converted files can share a length** (Jina v5 small's retrieval and text-matching
-        // adapters differ only in weight values, TF-P02-079 slice 4). Then the file's own SHA-256
-        // chooses among them, and `FrozenGguf::open` still proves the choice afterwards.
-        let chosen = match (first, candidates.next()) {
-            (Some(profile), None) => Some(profile),
-            (Some(_), Some(_)) => file_sha256(path).ok().and_then(|digest| {
-                ADMITTED_PROFILES.iter().copied().find(|candidate| {
-                    candidate.file_len() == length && candidate.sha256() == digest
-                })
-            }),
-            (None, _) => None,
-        };
-        if let Some(profile) = chosen {
-            body.identified_profile = Some(profile);
-            true
-        } else {
-            body.retain_refusal(
-                ModelAdmissionCause::Identification,
-                ServingRefusal::ModelNotAFrozenProfile { bytes: length },
-            );
-            false
-        }
     }
 
     /// The rotary frequency base the file declares, checked against the profile at admission.
@@ -807,6 +622,21 @@ impl AdmittedModel {
             "the declared context length",
             self.source().context_length(),
         )
+    }
+
+    /// **The pooling the file declares**, llama.cpp's `<arch>.pooling_type` (1 mean, 2 first, 3 last, 4 rank): `None`
+    /// where the file declares none, which llama.cpp reads as a causal model's logits (ADR-0070: an encoder's task is
+    /// the file's own word, never its release's name).
+    #[must_use]
+    pub fn declared_pooling(&self) -> Option<u64> {
+        match self
+            .source()
+            .metadata(&self.recognised().family.key("pooling_type"))
+        {
+            Some(tenta_model_formats::MetadataValue::Unsigned(value)) => Some(*value),
+            Some(tenta_model_formats::MetadataValue::Signed(value)) => u64::try_from(*value).ok(),
+            _ => None,
+        }
     }
 
     /// Reads the context of the model retained by the same original admission body.
@@ -895,6 +725,13 @@ impl AdmittedModel {
             }
         })?;
         Ok(ContentHash::new(domain, digest))
+    }
+
+    /// **The whole file's SHA-256 the reader computed while it admitted the bytes** (ADR-0070: the content identity of
+    /// the source, a golden's comparand, never compared with a pin at admission).
+    #[must_use]
+    pub const fn source_sha256(&self) -> [u8; 32] {
+        self.source().sha256()
     }
 
     /// The exact byte length captured by the admitted GGUF document.
@@ -1060,7 +897,7 @@ impl AdmittedModel {
         Ok(PinnedVersions::pin(
             self.model_version(),
             self.tokenizer_version(),
-            version_of(CONFIGURATION_VERSION_DOMAIN, self.profile)?,
+            version_of(CONFIGURATION_VERSION_DOMAIN, self.source().sha256())?,
             context_window_tokens,
         ))
     }
@@ -1085,7 +922,7 @@ impl AdmittedModel {
                     .to_owned(),
             });
         }
-        if crate::moe_artifact::is_routed(self.profile) {
+        if self.recognised().family.routes_experts() {
             // one snapshot a model: a routed file's is its resident metadata's
             return Err(ServingRefusal::ModelAdmissionRefused {
                 subject: "model snapshot",
@@ -1364,7 +1201,7 @@ impl ModelClass {
     ///
     /// A file that does not open or read as GGUF, or that its own metadata does not recognise, by name.
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        read_once(path).map(|(class, _)| class)
+        read_header(path).map(|(class, _)| class)
     }
 
     /// **The coarse class a drafter's match reads** (family-free: the architecture is matched beside it).
@@ -1386,7 +1223,7 @@ impl ModelClass {
     pub fn read_draft_target(
         path: &std::path::Path,
     ) -> Result<tenta_speculative::drafter::DraftTarget, String> {
-        read_once(path).map(|(_, target)| target)
+        read_header(path).map(|(_, target)| target)
     }
 
     /// **The drafter's view of a file of this class recognised as `model`.**
@@ -1414,32 +1251,9 @@ impl ModelClass {
 /// What one header read of a file answers: its class and its drafter's view of it.
 type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget), String>;
 
-/// **A file's class and drafter view, read from its header once a process** (the start's decisions ask several times):
-/// remembered by path, length and modification time, so a file replaced under the same name is read again.
-fn read_once(path: &std::path::Path) -> HeaderAnswer {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
-    static READ: OnceLock<Mutex<HashMap<Stamp, HeaderAnswer>>> = OnceLock::new();
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .map(|metadata| (path.to_path_buf(), metadata.len(), metadata.modified().ok()));
-    let remembered = READ.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(stamp) = &stamp
-        && let Some(answer) = remembered
-            .lock()
-            .ok()
-            .and_then(|read| read.get(stamp).cloned())
-    {
-        return answer;
-    }
-    let answer = read_header(path);
-    if let (Some(stamp), Ok(mut read)) = (stamp, remembered.lock()) {
-        read.insert(stamp, answer.clone());
-    }
-    answer
-}
-
+/// **A file's class and drafter view, read from the header of the file as it is opened now**: never remembered by path,
+/// so a decision that bears on a row's bits (the Apple GPU's prompt pass, the precision) reads the bytes it will load,
+/// whatever replaced the file under its name.
 fn read_header(path: &std::path::Path) -> HeaderAnswer {
     use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
     let mut original = GgufReadConstruction::<std::fs::File>::holding(
@@ -2020,82 +1834,17 @@ const MODEL_VERSION_DOMAIN: &str = PIN_DOMAINS[1];
 /// The schema domain of the configuration pin. See [`PIN_DOMAINS`].
 const CONFIGURATION_VERSION_DOMAIN: &str = PIN_DOMAINS[2];
 
-/// The SHA-256 of a whole file, read in bounded chunks.
-fn file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0_u8; 1 << 20];
-    loop {
-        let read = file.read(&mut chunk)?;
-        if read == 0 {
-            return Ok(hasher.finalize().into());
-        }
-        hasher.update(chunk.get(..read).unwrap_or_default());
-    }
-}
-
-/// A version identifier for one frozen profile, in a named domain.
-///
-/// Derived from the profile rather than from the file's bytes, and that is a limitation worth
-/// naming: two files of the same length that both passed `FrozenGguf::open`'s identity check would
-/// pin the same version. `FrozenGguf::open` is what makes the identity exact; this is the handle the
-/// flow compares pins with.
+/// A version identifier for one admitted file, in a named domain: the file's whole SHA-256, which the reader computed
+/// while it admitted the bytes (ADR-0070: the content identity, never compared with a pin). Two files that differ in one
+/// byte pin two versions, and a renamed file pins the same one.
 ///
 /// It returns a result rather than swallowing `SchemaId::new`'s refusal, so a domain name that
 /// stopped being canonical is a refusal at admission and not a version pin nobody looked at.
-fn version_of(domain: &str, profile: FrozenModelProfile) -> ServingResult<ContentHash> {
-    let mut bytes = [0_u8; 32];
-    let length = profile.file_len().to_le_bytes();
-    bytes[..8].copy_from_slice(&length);
-    bytes[8] = profile_code(profile);
+fn version_of(domain: &str, content: [u8; 32]) -> ServingResult<ContentHash> {
     let schema = SchemaId::new(domain, 1).map_err(|error| {
         ServingRefusal::Authorization(tenta_security::SecurityRefusal::Core(error))
     })?;
-    Ok(ContentHash::new(schema, bytes))
-}
-
-/// A byte naming the profile inside a version pin.
-const fn profile_code(profile: FrozenModelProfile) -> u8 {
-    match profile {
-        FrozenModelProfile::BielikQ4Km => 1,
-        FrozenModelProfile::Bielik7BQ4Km => 2,
-        FrozenModelProfile::Qwen36Nvfp4 => 3,
-        FrozenModelProfile::Qwen3827BQ4Km => 4,
-        FrozenModelProfile::JinaV5SmallQ5Km => 5,
-        FrozenModelProfile::Qwen3Reranker06BQ5Km => 6,
-        FrozenModelProfile::JinaV5SmallRetrievalQ8 => 7,
-        FrozenModelProfile::Qwen3Reranker06BQ8 => 8,
-        FrozenModelProfile::JinaV5SmallTextMatchingQ8 => 9,
-        FrozenModelProfile::JinaRerankerV3Q8 => 10,
-        FrozenModelProfile::JinaRerankerV3MlxQ8 => 11,
-        FrozenModelProfile::Qwen3Reranker4BQ8 => 12,
-        FrozenModelProfile::NemotronEmbed1bQ8 => 13,
-        FrozenModelProfile::NemotronRerank1bQ8 => 14,
-        FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit => 15,
-        FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit => 16,
-        FrozenModelProfile::Qwen35_08BQ4Km => 17,
-        FrozenModelProfile::Qwen35_4BQ4Km => 18,
-        FrozenModelProfile::EmbeddingGemma2Q8 => 19,
-        FrozenModelProfile::EmbeddingGemma2UdQ4KXl => 20,
-        FrozenModelProfile::EmbeddingGemma2UdQ5KXl => 21,
-        FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple => 22,
-        FrozenModelProfile::EmbeddingGemma2Bf16Q8 => 23,
-        FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 => 24,
-        FrozenModelProfile::EmbeddingGemma2Mlx4Bit => 25,
-        FrozenModelProfile::EmbeddingGemma2Mlx5Bit => 26,
-        FrozenModelProfile::EmbeddingGemma2Mlx6Bit => 27,
-        FrozenModelProfile::EmbeddingGemma2Mlx8Bit => 28,
-        FrozenModelProfile::Qwen3827BMxfp4 => 29,
-        FrozenModelProfile::Qwen3827BStockQ4Km => 30,
-        FrozenModelProfile::Olmoe1b7bQ4Km => 31,
-        FrozenModelProfile::Qwen3827BNvfp4 => 32,
-        FrozenModelProfile::PolishRerankerRobertaV3F32 => 33,
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => 34,
-        FrozenModelProfile::Qwen3Reranker4BBf16 => 35,
-        FrozenModelProfile::Gemma4E4bQatQ4_0 => 36,
-    }
+    Ok(ContentHash::new(schema, content))
 }
 
 /// **The end tokens' agreement, from what the profile expects and what the file says** (a function of its
@@ -2150,6 +1899,7 @@ fn end_tokens_disagreement(
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) mod tests {
     use super::*;
+    use tenta_core_types::FrozenModelProfile;
     use tenta_device::plugin::repr::ContentHashRepr;
 
     use std::fs::{OpenOptions, remove_file};
@@ -2275,7 +2025,7 @@ pub(crate) mod tests {
     fn admitted_fixture(
         label: &str,
         bytes: Vec<u8>,
-        profile: FrozenModelProfile,
+        family: tenta_core_types::ModelFamily,
     ) -> (std::path::PathBuf, AdmittedModel) {
         let path = temporary_path(label);
         let mut output = OpenOptions::new()
@@ -2298,32 +2048,31 @@ pub(crate) mod tests {
             panic!("the fixture retains its whole actual path read");
         };
         let expected_digest = read.document().sha256();
-        let tenta_model_formats::FrozenOutcome::Ready(frozen) = test_support::frozen(read, profile)
+        let tenta_model_formats::FrozenOutcome::Ready(frozen) = test_support::frozen(read, family)
         else {
             panic!("the fieldwise fixture retains its actual completed source");
         };
         let mut original = TokenizerConstruction::prepare(
             frozen,
-            profile,
             TokenizerConstructionPurpose::Tokenizer {
                 vocabulary_limits: VocabularyLimits::default(),
             },
         );
         assert!(tenta_tokenizer::test_support::assemble_original_document(
             &mut original,
-            profile.sha256(),
+            expected_digest,
         ));
         let eos_token = original
             .tokenizer()
             .expect("assembled fixture tokenizer")
             .end_of_sequence();
         let model = AdmittedModel {
-            profile,
             tokenized_source: AdmittedModelSource::FieldwiseFixture(original),
             eos_token,
-            tokenizer_version: version_of(TOKENIZER_VERSION_DOMAIN, profile)
+            tokenizer_version: version_of(TOKENIZER_VERSION_DOMAIN, expected_digest)
                 .expect("tokenizer version"),
-            model_version: version_of(MODEL_VERSION_DOMAIN, profile).expect("model version"),
+            model_version: version_of(MODEL_VERSION_DOMAIN, expected_digest)
+                .expect("model version"),
         };
         assert_eq!(model.source().sha256(), expected_digest);
         assert_eq!(
@@ -2341,15 +2090,11 @@ pub(crate) mod tests {
         let (path, model) = admitted_fixture(
             "fieldwise-not-admitted",
             tiny_model_bytes(),
-            FrozenModelProfile::BielikQ4Km,
+            tenta_core_types::ModelFamily::LlamaDense,
         );
         let digest = model.source().sha256();
-        assert_ne!(digest, model.profile().sha256());
         let tokenizer = model.tokenizer().expect("the actual fixture tokenizer");
-        assert_eq!(
-            tokenizer.contract().source_model_sha256,
-            model.profile().sha256()
-        );
+        assert_eq!(tokenizer.contract().source_model_sha256, digest);
         let tokens = tokenizer.token_count();
         let AdmittedModelSource::FieldwiseFixture(original) = model.tokenized_source else {
             panic!("fieldwise construction cannot be source admitted");
@@ -2411,15 +2156,23 @@ pub(crate) mod tests {
         ];
         let mut bytes = Vec::new();
         tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
-        admitted_fixture(label, bytes, FrozenModelProfile::EmbeddingGemma2Q8)
+        admitted_fixture(label, bytes, tenta_core_types::ModelFamily::GemmaEmbedding2)
     }
 
     pub(crate) fn tiny_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
-        admitted_fixture(label, tiny_model_bytes(), FrozenModelProfile::BielikQ4Km)
+        admitted_fixture(
+            label,
+            tiny_model_bytes(),
+            tenta_core_types::ModelFamily::LlamaDense,
+        )
     }
 
     pub(crate) fn q8_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
-        admitted_fixture(label, q8_model_bytes(), FrozenModelProfile::BielikQ4Km)
+        admitted_fixture(
+            label,
+            q8_model_bytes(),
+            tenta_core_types::ModelFamily::LlamaDense,
+        )
     }
 
     /// **A model whose shape cannot be read is a model whose seats do not rewind.**
@@ -2760,7 +2513,7 @@ pub(crate) mod tests {
                 domain.len(),
                 ContentHashRepr::SCHEMA_NAME_CAPACITY
             );
-            let hash = version_of(domain, FrozenModelProfile::Bielik7BQ4Km).expect("a pin");
+            let hash = version_of(domain, [0xa5; 32]).expect("a pin");
             ContentHashRepr::of(&hash).expect("the pin crosses the ABI");
         }
     }
@@ -3380,7 +3133,10 @@ pub(crate) mod tests {
             body.refusal().map(|cause| cause.to_string())
         );
         let model = body.model().expect("the admitted file");
-        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E2bQatQ4_0);
+        assert_eq!(
+            model.recognised().family,
+            tenta_core_types::ModelFamily::Gemma4Text
+        );
         assert_eq!(model.end_of_sequence_token(), 1);
         assert_eq!(model.declared_stop_tokens(), vec![106, 50]);
         let refusal = model
@@ -3425,7 +3181,10 @@ pub(crate) mod tests {
             body.refusal().map(|cause| cause.to_string())
         );
         let model = body.model().expect("the admitted file");
-        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E4bQatQ4_0);
+        assert_eq!(
+            model.recognised().family,
+            tenta_core_types::ModelFamily::Gemma4Text
+        );
         assert_eq!(model.end_of_sequence_token(), 1);
         assert_eq!(model.declared_stop_tokens(), vec![106, 50]);
         let block = crate::gemma4_artifact::gemma4_block(model.source().document())

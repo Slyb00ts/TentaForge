@@ -8,8 +8,8 @@ use crate::gguf::frozen::{
     FrozenGgufConstruction, FrozenInterrupted, FrozenOutcome, OriginalFrozenDirectoryTarget,
 };
 use crate::{
-    FrozenModelProfile, GgufDocument, GgufError, ProfileError, TensorDescriptor,
-    declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen_profile,
+    GgufDocument, GgufError, ProfileError, TensorDescriptor, declared_rms_norm_epsilon,
+    declared_rope_frequency_base, validate_frozen,
 };
 use std::fmt;
 use std::fs::File;
@@ -81,7 +81,6 @@ pub struct FrozenGguf {
 
 struct FrozenCompleted {
     read: crate::gguf::owning::CompletedPathRead,
-    profile: FrozenModelProfile,
     rope_frequency_base: f32,
     rms_norm_epsilon: f32,
     recognised: crate::RecognisedModel,
@@ -104,11 +103,6 @@ struct FrozenCompleted {
         dead_code,
         reason = "Completed original custody is retained by the owning-GGUF contract; payload loans do not inspect it"
     )]
-    payload_error: Option<PayloadError>,
-    #[expect(
-        dead_code,
-        reason = "Completed original custody is retained by the owning-GGUF contract; payload loans do not inspect it"
-    )]
     profile_error: Option<ProfileError>,
     #[expect(
         dead_code,
@@ -122,7 +116,6 @@ pub struct FrozenPayloadSource<'owner> {
     file: &'owner File,
     document: &'owner GgufDocument,
     recognised: &'owner crate::RecognisedModel,
-    profile: FrozenModelProfile,
     rope_frequency_base: f32,
     rms_norm_epsilon: f32,
 }
@@ -144,36 +137,33 @@ impl FrozenGguf {
             let Some(read) = original.read.as_mut() else {
                 return Err(FrozenInterrupted::Reentry);
             };
-            match crate::gguf::owning::read_frozen(read, original.profile, directory) {
+            match crate::gguf::owning::read_frozen(read, directory) {
                 Ok(()) => {}
                 Err(crate::gguf::owning::FrozenInputFailure::Read(cause)) => {
                     return Err(FrozenInterrupted::Read(cause));
                 }
-                Err(crate::gguf::owning::FrozenInputFailure::LengthMismatch {
-                    expected,
-                    actual,
-                }) => {
-                    original.payload_error =
-                        Some(PayloadError::FileLengthMismatch { expected, actual });
-                    return Err(FrozenInterrupted::Payload);
-                }
             }
             if let Some(document) = read.document() {
-                match validate_frozen_profile(document, original.profile) {
-                    Ok(recognised) => original.recognised = Some(recognised),
+                // ADR-0070: the file is what its own metadata says, never a pinned length or digest
+                let family = match validate_frozen(document) {
+                    Ok(recognised) => {
+                        let family = recognised.family;
+                        original.recognised = Some(recognised);
+                        family
+                    }
                     Err(cause) => {
                         original.profile_error = Some(cause);
                         return Err(FrozenInterrupted::Profile);
                     }
-                }
-                match declared_rope_frequency_base(document, original.profile.family()) {
+                };
+                match declared_rope_frequency_base(document, family) {
                     Ok(value) => original.rope_frequency_base = Some(value),
                     Err(cause) => {
                         original.profile_error = Some(cause);
                         return Err(FrozenInterrupted::Profile);
                     }
                 }
-                match declared_rms_norm_epsilon(document, original.profile.family()) {
+                match declared_rms_norm_epsilon(document, family) {
                     Ok(value) => original.rms_norm_epsilon = Some(value),
                     Err(cause) => {
                         original.profile_error = Some(cause);
@@ -215,7 +205,6 @@ impl FrozenGguf {
             file: self.original.read.file(),
             document: self.original.read.document(),
             recognised: &self.original.recognised,
-            profile: self.original.profile,
             rope_frequency_base: self.original.rope_frequency_base,
             rms_norm_epsilon: self.original.rms_norm_epsilon,
         }
@@ -235,14 +224,12 @@ impl FrozenGgufConstruction {
         let Self {
             read,
             ready,
-            profile,
             entered,
             complete,
             rope_frequency_base,
             rms_norm_epsilon,
             recognised,
             interruption,
-            payload_error,
             profile_error,
             panic,
         } = self;
@@ -252,14 +239,12 @@ impl FrozenGgufConstruction {
                     FrozenOutcome::Ready(FrozenGguf {
                         original: FrozenCompleted {
                             read,
-                            profile,
                             rope_frequency_base: rope,
                             rms_norm_epsilon: rms,
                             recognised,
                             entered,
                             complete,
                             interruption,
-                            payload_error,
                             profile_error,
                             panic,
                         },
@@ -269,14 +254,12 @@ impl FrozenGgufConstruction {
                     FrozenOutcome::Interrupted(Self {
                         read,
                         ready: Some(ready),
-                        profile,
                         entered,
                         complete,
                         rope_frequency_base: Some(rope),
                         rms_norm_epsilon: Some(rms),
                         recognised: Some(recognised),
                         interruption,
-                        payload_error,
                         profile_error,
                         panic,
                     })
@@ -286,14 +269,12 @@ impl FrozenGgufConstruction {
                 FrozenOutcome::Interrupted(Self {
                     read,
                     ready,
-                    profile,
                     entered,
                     complete,
                     rope_frequency_base,
                     rms_norm_epsilon,
                     recognised,
                     interruption,
-                    payload_error,
                     profile_error,
                     panic,
                 })
@@ -303,10 +284,6 @@ impl FrozenGgufConstruction {
 }
 
 impl<'owner> FrozenPayloadSource<'owner> {
-    pub const fn profile(&self) -> FrozenModelProfile {
-        self.profile
-    }
-
     /// **The model the file is recognised as by its own metadata** (ADR-0070).
     pub const fn recognised(&self) -> &'owner crate::RecognisedModel {
         self.recognised
@@ -357,7 +334,7 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// something other than an unsigned integer, is a refusal — this reader does not guess a head
     /// count.
     pub fn attention_head_count(&self) -> Result<u32, PayloadError> {
-        self.unsigned(self.profile.attention_head_count_key())
+        self.unsigned("attention.head_count")
     }
 
     /// **Every width this file declares, in the one form an engine takes.**
@@ -367,18 +344,18 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// the architecture prefix the profile names, and a model with no recurrence is a schedule of
     /// full attention rather than a separate kind of thing.
     pub fn shape(&self) -> Result<tenta_core_types::ModelShape, PayloadError> {
-        crate::read_shape(self.document, self.profile.family())
+        crate::read_shape(self.document, self.recognised.family)
             .map_err(|error| PayloadError::Shape(error.to_string()))
     }
 
     /// The longest context **this file declares**, which is what a command that names none takes.
     pub fn context_length(&self) -> Result<u32, PayloadError> {
-        self.unsigned(self.profile.context_length_key())
+        self.unsigned("context_length")
     }
 
     /// The model width **this file declares**.
     pub fn embedding_length(&self) -> Result<u32, PayloadError> {
-        self.unsigned(self.profile.embedding_length_key())
+        self.unsigned("embedding_length")
     }
 
     /// The elements one cache position occupies: grouped key heads times the length of one.
@@ -387,18 +364,19 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// file's own and the multiplication is checked, so a file declaring something absurd is a
     /// refusal rather than a wrapped number.
     pub fn kv_elements(&self) -> Result<u32, PayloadError> {
-        let heads = self.unsigned(self.profile.kv_head_count_key())?;
-        let key_length = self.unsigned(self.profile.key_length_key())?;
+        let heads = self.unsigned("attention.head_count_kv")?;
+        let key_length = self.unsigned("attention.key_length")?;
         heads
             .checked_mul(key_length)
-            .ok_or(PayloadError::MetadataOutOfRange {
-                key: "the product of the grouped key head count and the key length",
+            .ok_or_else(|| PayloadError::MetadataOutOfRange {
+                key: "the product of the grouped key head count and the key length".to_owned(),
             })
     }
 
-    /// One unsigned metadata value, refused when absent or of another kind.
-    fn unsigned(&self, key: &'static str) -> Result<u32, PayloadError> {
-        match self.document.metadata(key) {
+    /// One unsigned value of the recognised family's key `<arch>.<suffix>`, refused when absent or of another kind.
+    fn unsigned(&self, suffix: &str) -> Result<u32, PayloadError> {
+        let key = self.recognised.family.key(suffix);
+        match self.document.metadata(&key) {
             Some(crate::MetadataValue::Unsigned(value)) => {
                 u32::try_from(*value).map_err(|_| PayloadError::MetadataOutOfRange { key })
             }
@@ -435,24 +413,19 @@ impl<'owner> FrozenPayloadSource<'owner> {
 
 #[cfg(feature = "fixture")]
 pub mod test_support {
-    use super::{FrozenGgufConstruction, FrozenModelProfile, FrozenOutcome};
+    use super::{FrozenGgufConstruction, FrozenOutcome};
     use crate::GgufReadReady;
-    use std::io::{self, Read};
-
-    /// Retains the whole fixture reader while selecting its explicit profile identity.
-    pub fn with_profile_identity<R: Read>(
-        read: GgufReadReady<R>,
-        profile: FrozenModelProfile,
-    ) -> GgufReadReady<R> {
-        read.with_fixture_sha256(profile.sha256())
-    }
+    use std::io;
 
     /// Retains the actual fixture path input and all read progress in the frozen fixture.
-    pub fn frozen(read: GgufReadReady<io::Empty>, profile: FrozenModelProfile) -> FrozenOutcome {
-        // the fixture's own recognition where its document is a whole model, else its profile's family with no
-        // tensor (a fixture of a few keys)
+    pub fn frozen(
+        read: GgufReadReady<io::Empty>,
+        family: tenta_core_types::ModelFamily,
+    ) -> FrozenOutcome {
+        // the fixture's own recognition where its document is a whole model, else `family` with no tensor (a fixture
+        // of a few keys)
         let recognised = crate::recognise(read.document()).unwrap_or(crate::RecognisedModel {
-            family: profile.family(),
+            family,
             blocks: 0,
             decoder_layers: 0,
             hidden: 0,
@@ -463,14 +436,12 @@ pub mod test_support {
         FrozenGgufConstruction {
             read: None,
             ready: Some(read),
-            profile,
             entered: true,
             complete: true,
             rope_frequency_base: Some(1.0),
             rms_norm_epsilon: Some(1.0),
             recognised: Some(recognised),
             interruption: None,
-            payload_error: None,
             profile_error: None,
             panic: None,
         }
@@ -482,9 +453,6 @@ impl FrozenGguf {
     /// One metadata value of the admitted file, by key (read-only).
     pub fn metadata(&self, key: &str) -> Option<&crate::MetadataValue> {
         self.payload_source().document().metadata(key)
-    }
-    pub const fn profile(&self) -> FrozenModelProfile {
-        self.payload_source().profile()
     }
     pub const fn sha256(&self) -> [u8; 32] {
         self.payload_source().sha256()
@@ -627,11 +595,11 @@ pub enum PayloadError {
     ArithmeticOverflow,
     /// A metadata key this reader needs is absent, or carries a value of the wrong kind.
     MetadataMissing {
-        key: &'static str,
+        key: String,
     },
     /// A metadata key carries a value the type it has to become cannot hold.
     MetadataOutOfRange {
-        key: &'static str,
+        key: String,
     },
 }
 
@@ -698,7 +666,6 @@ mod tests {
             file,
             document,
             recognised: &NONE,
-            profile: FrozenModelProfile::BielikQ4Km,
             rope_frequency_base: 1.0,
             rms_norm_epsilon: 1.0,
         }

@@ -2061,7 +2061,7 @@ impl PreparedModelConstruction {
                     return false;
                 }
             }
-            if tenta_serving::moe_artifact::is_routed(model.profile()) {
+            if model.recognised().family.routes_experts() {
                 // a routed-experts load begins with its resident metadata's snapshot, the one
                 // `produce_routed`'s manifest names
                 match tenta_serving::moe_artifact::routed_load_snapshot(model) {
@@ -2263,32 +2263,17 @@ impl OriginalPreparedSourceSlot {
         }
     }
 
-    pub(crate) fn profile_original(
-        &self,
-        path: &Path,
-    ) -> io::Result<tenta_serving::FrozenModelProfile> {
-        let mut body = self.borrow_original_mut()?;
+    /// **The family of the file at `path`**: the admitted model's where the slot holds one (whatever has since become of
+    /// the path), else the family its header names (ADR-0070: read from the file, never looked up by its length).
+    pub(crate) fn family_original(&self, path: &Path) -> io::Result<tenta_serving::ModelFamily> {
+        let body = self.borrow_original()?;
         if let Some(model) = body.model() {
-            return Ok(model.profile());
+            return Ok(model.recognised().family);
         }
-        let Some(production) = body.production.as_mut() else {
-            body.refuse(SourceSlotCause::Association);
-            return Err(io::Error::other("the original source admission is absent"));
-        };
-        if production.admission().identified_profile().is_none()
-            && !AdmittedModel::identify(production.admission_mut(), path)
-        {
-            return Err(io::Error::other(
-                production.admission().refusal().map_or_else(
-                    || "the original identification did not complete".to_owned(),
-                    |cause| cause.to_string(),
-                ),
-            ));
-        }
-        production
-            .admission()
-            .identified_profile()
-            .ok_or_else(|| io::Error::other("the original profile reply is absent"))
+        drop(body);
+        tenta_serving::ModelClass::read(path)
+            .map(|class| class.family)
+            .map_err(io::Error::other)
     }
 
     pub(crate) fn prepare_original(&self, path: &Path) -> io::Result<Rc<PreparedModel>> {
@@ -8628,7 +8613,7 @@ impl PluginSession {
     /// model's** (`gemma4_artifact::gemma4_load_snapshot`).
     pub(crate) fn model_shape(&self) -> io::Result<ModelShapeRepr> {
         let model = self.model_handle()?;
-        if tenta_serving::moe_artifact::is_routed(model.profile()) {
+        if model.recognised().family.routes_experts() {
             return tenta_serving::moe_artifact::routed_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the routed model's load snapshot", &refusal));
@@ -10446,8 +10431,11 @@ mod tests {
     use tenta_serving::plugin::{GroupFunction, Status};
     use tenta_serving::{ModelStepExecutor, RequestSlotId};
 
+    /// **An admission refusal fences the slot**: a file that is not there has no family, its preparation is refused at
+    /// admission with nothing past it entered, the refusal is retained, and a second preparation answers that same
+    /// cause without entering again.
     #[test]
-    fn identification_refusal_fences_original_preparation_before_schema() {
+    fn an_admission_refusal_fences_the_original_slot() {
         let slot = super::OriginalPreparedSourceSlot::prepare(
             0,
             tenta_serving::moe_artifact::RoutedEngine::Declared,
@@ -10465,7 +10453,8 @@ mod tests {
                 .as_nanos()
         ));
         assert!(!missing.exists());
-        assert!(slot.profile_original(&missing).is_err());
+        assert!(slot.family_original(&missing).is_err());
+        assert!(slot.prepare_original(&missing).is_err());
         let original_cause = {
             let body = slot
                 .borrow_original()
@@ -10486,20 +10475,20 @@ mod tests {
                 .serving()
                 .expect("the original serving cause") as *const _
         );
-        assert!(!body.preparation_entered);
-        assert!(!body.schema_entered);
-        let production = body
-            .production()
-            .expect("the original producer is retained");
-        assert!(!production.production_entered());
-        assert!(!production.overlap_control_entered());
-        assert!(production.pass().is_none());
-        assert!(body.schema.is_none());
+        // The first preparation entered and was refused at admission (ADR-0070: nothing identifies a file before it is
+        // admitted, so the schema is built before the file is read); the second is refused by the retained cause.
+        assert!(body.preparation_entered);
+        assert!(
+            body.production().is_some(),
+            "the original producer is retained"
+        );
         assert!(body.pending_source.is_none());
         assert!(body.ready.is_none());
         assert!(!body.encode_entered);
         assert!(!body.share_entered);
-        assert_eq!(body.first_cause, Some(super::SourceSlotCause::Admission));
+        // The admission runs inside the producer's pass, so the slot's first cause is the producer's; the admission's own
+        // refusal is the one retained above.
+        assert_eq!(body.first_cause, Some(super::SourceSlotCause::Producer));
     }
 
     /// **Each placement helper keeps its own doc comment** (TF-P02-077 second review LOW 1, third
@@ -11259,6 +11248,7 @@ mod tests {
             budget: None,
             host_budget: None,
             positions: 0,
+            encoder_role: None,
         };
         assert_eq!(plugin.drafter_kind_for(&declared("big")), Some(entry.kind));
         assert_eq!(plugin.drafter_kind_for(&declared("encoder")), None);
@@ -12668,7 +12658,7 @@ mod tests {
         assert_eq!(
             flat.matches(
                 "pub(crate) fn model_shape(&self) -> io::Result<ModelShapeRepr> { let model = \
-                 self.model_handle()?; if tenta_serving::moe_artifact::is_routed(model.profile()) { return \
+                 self.model_handle()?; if model.recognised().family.routes_experts() { return \
                  tenta_serving::moe_artifact::routed_load_snapshot(&model) .map(|snapshot| snapshot.shape)"
             )
             .count(),

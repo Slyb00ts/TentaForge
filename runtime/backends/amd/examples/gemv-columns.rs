@@ -27,8 +27,7 @@ use tenta_backend_amd::kernels::qwen::{DispatchRunner, RESIDENT_ROW_GROUP};
 use tenta_backend_amd::memory::{MemoryBuffer, MemoryKind};
 use tenta_backend_amd::submit::NativeContext;
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, NumericRegistry, RegisteredSemanticRef, standard_alias,
@@ -136,11 +135,8 @@ fn main() -> io::Result<()> {
     let rows = rows_from_environment();
     let model = {
         let path = std::path::Path::new(&model_file()).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::Bielik7BQ4Km,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

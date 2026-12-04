@@ -2654,28 +2654,29 @@ fn the_leading_space_reaches_the_client() {
 
 // ---- admission is the core's ------------------------------------------------------------------
 
-/// A file whose length is none of the frozen profiles is refused, and the refusal names the length.
+/// A file that does not read as a model is refused rather than admitted, and the refusal names why (ADR-0070: no
+/// length or digest is looked up; the file is read and recognised, or refused by what it lacks).
 ///
-/// The file is written here rather than pointed at, so the test runs anywhere. What it proves is
-/// the shape of the refusal: `runtime/tools/tenta` used to answer this case itself, from two
-/// lengths written in `session.rs` and a third in `main.rs`, and the answer is the core's now.
+/// The file is written here rather than pointed at, so the test runs anywhere.
 #[test]
-fn a_file_that_is_not_a_frozen_profile_is_refused_rather_than_admitted() {
-    let path = std::env::temp_dir().join("tenta-serving-not-a-frozen-profile.bin");
+fn a_file_that_is_not_a_model_is_refused_rather_than_admitted() {
+    let path = std::env::temp_dir().join("tenta-serving-not-a-model.bin");
     std::fs::write(&path, b"GGUF and nothing else").expect("a scratch file is written");
     let mut original = crate::model::ModelAdmissionBody::prepare();
-    assert!(!crate::model::AdmittedModel::identify(&mut original, &path));
+    assert!(!crate::model::AdmittedModel::admit(&mut original, &path));
     let refused = original
         .refusal()
-        .expect("a short file is not a profile")
+        .expect("a short file is not a model")
         .serving()
         .expect("the original serving refusal");
-    assert_eq!(
-        refused,
-        &ServingRefusal::ModelNotAFrozenProfile { bytes: 21 },
-        "the refusal carries the length an operator has to compare"
-    );
-    assert_eq!(refused.http_status(), 400);
+    match refused {
+        ServingRefusal::ModelAdmissionRefused { subject, .. } => {
+            assert_eq!(*subject, "frozen model file");
+        }
+        other => panic!("expected an admission refusal, got {other}"),
+    }
+    // The deployment's file, not anything a caller sent: a client is not told its request was bad.
+    assert_eq!(refused.http_status(), 500);
     std::fs::remove_file(&path).expect("the scratch file is removed");
 }
 
@@ -2688,8 +2689,8 @@ fn original_admission_retains_actual_frozen_magic_cause_through_reentry() {
         .open(&path)
         .expect("the control owns its newly created sparse file");
     std::io::Write::write_all(&mut file, b"BAD!").expect("the actual invalid magic");
-    file.set_len(crate::FrozenModelProfile::Bielik7BQ4Km.file_len())
-        .expect("the sparse file has the actual profile's identifying length");
+    file.set_len(4096)
+        .expect("a sparse file past its invalid magic");
     drop(file);
     let mut original = crate::model::ModelAdmissionBody::prepare();
     assert!(!crate::model::AdmittedModel::admit(&mut original, &path));
@@ -2743,7 +2744,7 @@ fn original_admission_retains_actual_frozen_magic_cause_through_reentry() {
     std::fs::remove_file(&path).expect("remove only the owned sparse control file");
 }
 
-/// A path that is not a file at all is a refusal, not a panic, and names which half failed.
+/// A path that is not a file at all is a refusal, not a panic.
 #[test]
 fn a_missing_model_file_is_refused_by_admission() {
     let path = std::env::temp_dir().join("tenta-serving-no-such-model-file.gguf");
@@ -2757,7 +2758,7 @@ fn a_missing_model_file_is_refused_by_admission() {
         );
     }
     let mut original = crate::model::ModelAdmissionBody::prepare();
-    assert!(!crate::model::AdmittedModel::identify(&mut original, &path));
+    assert!(!crate::model::AdmittedModel::admit(&mut original, &path));
     let refused = original
         .refusal()
         .expect("a file that is not there is not admitted")
@@ -2765,7 +2766,7 @@ fn a_missing_model_file_is_refused_by_admission() {
         .expect("the original serving refusal");
     match refused {
         ServingRefusal::ModelAdmissionRefused { subject, .. } => {
-            assert_eq!(*subject, "model file metadata");
+            assert_eq!(*subject, "frozen model file");
         }
         other => panic!("expected an admission refusal, got {other}"),
     }

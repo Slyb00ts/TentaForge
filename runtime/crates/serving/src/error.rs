@@ -505,12 +505,6 @@ pub enum ServingRefusal {
     /// Telemetry refused the record.
     Telemetry(tenta_telemetry::TelemetryError),
 
-    /// A file was offered as a model and its length matches no frozen profile this build admits.
-    ///
-    /// Not "an unknown model": the frozen contract is an exact identity, and a length that is not
-    /// one of the four is a file this deployment has never seen. The bytes are carried because that
-    /// is what an operator has to compare.
-    ModelNotAFrozenProfile { bytes: u64 },
     /// Admission of a model file refused. The subject names which half — the file, its identity
     /// against the profile, or a piece of metadata — and the reason is the format crate's own text.
     ///
@@ -1062,10 +1056,6 @@ impl fmt::Display for ServingRefusal {
                 )
             }
             Self::Telemetry(error) => write!(formatter, "the measurement refused: {error}"),
-            Self::ModelNotAFrozenProfile { bytes } => write!(
-                formatter,
-                "a file of {bytes} bytes is not one of the frozen profiles this build admits"
-            ),
             Self::ModelAdmissionRefused { subject, reason } => {
                 write!(formatter, "{subject} was not admitted: {reason}")
             }
@@ -1324,7 +1314,6 @@ impl ServingRefusal {
             | Self::NotAnEncoderRequest { .. }
             // the request asked this model for something it does not do
             | Self::GenerationNotServed { .. }
-            | Self::ModelNotAFrozenProfile { .. }
             | Self::Tokenizer(_)
             // The conversation is the request's, and a caller that sends a role this build has no
             // rendering for, or a conversation past the bound, changes the request and it works.

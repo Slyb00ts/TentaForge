@@ -6,7 +6,7 @@
 
 use std::env;
 use std::io;
-use tenta_model_formats::{FrozenGguf, FrozenModelProfile, GgufLimits, QuantizationType};
+use tenta_model_formats::{FrozenGguf, GgufLimits, QuantizationType};
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
     Q4_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, RegisteredSemanticRef, ScalarByteOrder, decode_block,
@@ -22,11 +22,8 @@ fn main() -> io::Result<()> {
     })?;
     let model = {
         let path = std::path::Path::new(&path).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::BielikQ4Km,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");
@@ -122,7 +119,7 @@ fn main() -> io::Result<()> {
             "decoded block contains a non-finite value",
         ));
     }
-    println!("profile={:?}", model.profile());
+    println!("family={:?}", model.payload_source().recognised().family);
     println!("file_sha256={}", hex_digest(model.sha256()));
     print_range("q4_k", &q4_values);
     print_range("q6_k", &q6_values);

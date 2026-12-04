@@ -440,14 +440,16 @@ impl ManifestProducer {
                 body.refuse(OriginalProductionCause::Producer);
                 return false;
             }
-            let routed = match crate::moe_artifact::routed_admission(model.profile(), body.routed) {
-                Ok(routed) => routed,
-                Err(refusal) => {
-                    body.first_refusal = Some(refusal);
-                    body.refuse(OriginalProductionCause::Producer);
-                    return false;
-                }
-            };
+            let routed =
+                match crate::moe_artifact::routed_admission(model.recognised().family, body.routed)
+                {
+                    Ok(routed) => routed,
+                    Err(refusal) => {
+                        body.first_refusal = Some(refusal);
+                        body.refuse(OriginalProductionCause::Producer);
+                        return false;
+                    }
+                };
             body.production_entered = true;
             // A routed-experts file has its own binding schema and producer (schedule class 4).
             let produced = if routed {
@@ -994,6 +996,9 @@ pub enum SequentialCause {
     /// Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     Gemma4Text,
+    /// The header names no family this engine recognises: the whole file's recognition refuses it by name, so no
+    /// overlapped pass runs.
+    UnrecognisedFamily,
 }
 
 /// The one early-pass shape [`overlap_admission`] runs: [`early_pass`] in production.
@@ -1001,7 +1006,7 @@ type EarlyPassFn = dyn Fn(
         &std::fs::File,
         &[TensorDescriptor],
         u64,
-        tenta_model_formats::FrozenModelProfile,
+        tenta_core_types::ModelFamily,
         Trail<'_>,
     ) -> ServingResult<EarlyPass>
     + Sync;
@@ -1018,7 +1023,7 @@ struct OriginalOverlapWorker {
     tensors: Vec<TensorDescriptor>,
     streamed: Option<tenta_model_formats::StreamWatermark>,
     data_offset: u64,
-    profile: Option<tenta_model_formats::FrozenModelProfile>,
+    family: Option<tenta_core_types::ModelFamily>,
     entered: bool,
     replied: bool,
     early_reply: Option<ServingResult<EarlyPass>>,
@@ -1032,7 +1037,7 @@ impl OriginalOverlapWorker {
             tensors: Vec::new(),
             streamed: None,
             data_offset: 0,
-            profile: None,
+            family: None,
             entered: false,
             replied: false,
             early_reply: None,
@@ -1134,15 +1139,19 @@ fn overlap_admission<M, E>(
                     original.body_borrow_refused = true;
                     return;
                 }
-                if crate::moe_artifact::is_routed(directory.profile) {
+                let Some(family) = directory.family else {
+                    cause = SequentialCause::UnrecognisedFamily;
+                    return;
+                };
+                if family.routes_experts() {
                     cause = SequentialCause::RoutedExperts;
                     return;
                 }
-                if directory.profile.family() == tenta_core_types::ModelFamily::RobertaPostNorm {
+                if family == tenta_core_types::ModelFamily::RobertaPostNorm {
                     cause = SequentialCause::PostNormEncoder;
                     return;
                 }
-                if directory.profile.family() == tenta_core_types::ModelFamily::Gemma4Text {
+                if family == tenta_core_types::ModelFamily::Gemma4Text {
                     cause = SequentialCause::Gemma4Text;
                     return;
                 }
@@ -1164,7 +1173,7 @@ fn overlap_admission<M, E>(
                 }
                 frame.tensors = directory.tensors.to_vec();
                 frame.data_offset = directory.data_offset;
-                frame.profile = Some(directory.profile);
+                frame.family = Some(family);
                 frame.streamed = Some(std::sync::Arc::clone(directory.watermark));
                 drop(frame);
                 let worker = std::sync::Arc::clone(worker);
@@ -1175,9 +1184,9 @@ fn overlap_admission<M, E>(
                     };
                     frame.entered = true;
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let (Some(Ok(file)), Some(profile), Some(streamed)) = (
+                        let (Some(Ok(file)), Some(family), Some(streamed)) = (
                             frame.file_reply.as_ref(),
-                            frame.profile,
+                            frame.family,
                             frame.streamed.as_ref(),
                         ) else {
                             return Err(refusal("the original early-pass inputs are absent"));
@@ -1186,7 +1195,7 @@ fn overlap_admission<M, E>(
                             file,
                             &frame.tensors,
                             frame.data_offset,
-                            profile,
+                            family,
                             Trail { streamed, stop },
                         )
                     }));
@@ -3526,12 +3535,12 @@ fn early_pass(
     file: &std::fs::File,
     tensors: &[TensorDescriptor],
     data_offset: u64,
-    profile: tenta_model_formats::FrozenModelProfile,
+    family: tenta_core_types::ModelFamily,
     products: ProductTable,
     trail: Trail<'_>,
 ) -> ServingResult<EarlyPass> {
     use crate::osfs::FileExt;
-    let resident_kind = crate::model::resident_profile_kind(profile.family(), tensors);
+    let resident_kind = crate::model::resident_profile_kind(family, tensors);
     // what no kernel of the backend computes is refused before the pool reads a tensor
     products.check(resident_kind, tensors)?;
     let (bridges, native) = (products.bridges(), products.native());
@@ -4170,7 +4179,7 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted benchmark model");
-        assert_eq!(model.profile(), profile);
+        assert_eq!(model.source().sha256(), profile.sha256());
         let snapshot = model.snapshot().expect("model snapshot");
         println!(
             "source_sha256={} source_length={}",
@@ -4491,7 +4500,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BBf16);
+        assert_eq!(
+            model.source().sha256(),
+            FrozenModelProfile::Qwen3Reranker4BBf16.sha256()
+        );
         let shape = model.declared_shape().expect("the dense qwen3 shape");
         assert_eq!(shape.layers, 36);
         assert_eq!(shape.hidden, 2560);
@@ -4732,7 +4744,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BQ8);
+        assert_eq!(
+            model.source().sha256(),
+            FrozenModelProfile::Qwen3Reranker4BQ8.sha256()
+        );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         for backend in [
             crate::graph::AMD_REALIZATION_ID,
@@ -4780,8 +4795,8 @@ mod tests {
         );
         let model = original.model().expect("admitted reranker");
         assert_eq!(
-            model.profile(),
-            FrozenModelProfile::PolishRerankerRobertaV3F32
+            model.source().sha256(),
+            FrozenModelProfile::PolishRerankerRobertaV3F32.sha256()
         );
         assert!(
             model
@@ -4847,7 +4862,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted Gemma 4");
-        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E2bQatQ4_0);
+        assert_eq!(
+            model.source().sha256(),
+            FrozenModelProfile::Gemma4E2bQatQ4_0.sha256()
+        );
         assert!(
             model
                 .snapshot()
@@ -5005,7 +5023,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted Gemma 4 E4B");
-        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E4bQatQ4_0);
+        assert_eq!(
+            model.source().sha256(),
+            FrozenModelProfile::Gemma4E4bQatQ4_0.sha256()
+        );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
         let manifest = produced.manifest();
@@ -5157,7 +5178,7 @@ mod tests {
                     file: &file,
                     tensors: &descriptors,
                     data_offset: model.source_data_offset(),
-                    profile: model.profile(),
+                    family: Some(model.recognised().family),
                     watermark: &streamed,
                 })
                 .expect("the original fixture directory receiver");
@@ -5190,7 +5211,7 @@ mod tests {
         let panicking = |_: &std::fs::File,
                          _: &[TensorDescriptor],
                          _: u64,
-                         _: FrozenModelProfile,
+                         _: tenta_core_types::ModelFamily,
                          _: Trail<'_>|
          -> ServingResult<EarlyPass> { panic!("the early pass panicked") };
         let mut panicked_overlap = OriginalOverlapFrame::prepare();
@@ -5231,7 +5252,7 @@ mod tests {
         let refusing = |_: &std::fs::File,
                         _: &[TensorDescriptor],
                         _: u64,
-                        _: FrozenModelProfile,
+                        _: tenta_core_types::ModelFamily,
                         _: Trail<'_>|
          -> ServingResult<EarlyPass> {
             Err(refusal("tensor weight changed after admission"))

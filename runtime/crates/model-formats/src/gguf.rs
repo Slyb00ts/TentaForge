@@ -481,12 +481,6 @@ impl GgufDocument {
         self.tensor_sha256.get(index).copied()
     }
 
-    #[cfg(feature = "fixture")]
-    pub(crate) fn with_fixture_sha256(mut self, sha256: [u8; 32]) -> Self {
-        self.sha256 = sha256;
-        self
-    }
-
     pub fn metadata_entries(&self) -> &[MetadataEntry] {
         &self.metadata
     }
@@ -1332,39 +1326,22 @@ mod tests {
     }
 
     #[test]
-    fn frozen_profile_rejects_wrong_length_and_digest() {
-        let profile = crate::FrozenModelProfile::BielikQ4Km;
+    fn admission_compares_no_length_or_digest_and_reaches_the_recognition() {
         let mut original = read(fixture());
         let document = original.fixture_document_mut().expect("fixture");
-        document.tensors[0].quantization = QuantizationType::Q4K;
-        let tensor = document.tensors[0].clone();
-        document.tensors.resize(profile.tensor_count(), tensor);
-        document.file_len = profile.file_len();
-        document.sha256 = profile.sha256();
-        // Admission now also proves the rotary frequency base, so an otherwise matching identity
-        // must carry it. A file that omits it is refused, which its own test covers.
-        document.metadata.push(MetadataEntry {
-            key: "llama.rope.freq_base".to_owned(),
-            value_type: ValueType::Float32,
-            value: MetadataValue::Float(1_000_000.0),
-        });
-        // a matching identity reaches the file's recognition (ADR-0070), which a fixture of one repeated tensor is not
-        assert!(matches!(
-            crate::validate_frozen_profile(document, profile),
-            Err(crate::ProfileError::Recognition(_))
-        ));
-
-        document.file_len -= 1;
+        // ADR-0070: any length and any digest reach the file's own recognition, which a fixture of no model refuses
+        for (file_len, first_byte) in [(1, 0), (u64::MAX, 0xa5)] {
+            document.file_len = file_len;
+            document.sha256[0] = first_byte;
+            assert!(matches!(
+                crate::validate_frozen(document),
+                Err(crate::ProfileError::Recognition(_))
+            ));
+        }
+        document.version = 2;
         assert_eq!(
-            crate::validate_frozen_profile(document, profile),
-            Err(crate::ProfileError::IdentityMismatch)
-        );
-
-        document.file_len = profile.file_len();
-        document.sha256[0] ^= 1;
-        assert_eq!(
-            crate::validate_frozen_profile(document, profile),
-            Err(crate::ProfileError::IdentityMismatch)
+            crate::validate_frozen(document),
+            Err(crate::ProfileError::UnsupportedVersion { version: 2 })
         );
     }
 }

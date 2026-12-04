@@ -986,8 +986,8 @@ impl ListwiseProjector {
 
     /// **Reads the projector a converted jina-reranker-v3 file carries**, as two `F32` tensors
     /// `projector.0.weight` (`[hidden, inner]` in GGUF order) and `projector.2.weight`
-    /// (`[inner, output]`), from the admitted file itself — so the projector is proven with the
-    /// rest of the model by the file's pinned identity.
+    /// (`[inner, output]`), from the admitted file itself — so the projector is bounded with the
+    /// rest of the model by the file's recognised shape (ADR-0070).
     pub fn from_admitted(model: &crate::model::AdmittedModel) -> ServingResult<Self> {
         let first = model.tensor("projector.0.weight")?;
         let second = model.tensor("projector.2.weight")?;

@@ -10,7 +10,7 @@
 //! not one.
 
 use std::path::PathBuf;
-use tenta_model_formats::{FrozenModelProfile, GgufLimits};
+use tenta_model_formats::GgufLimits;
 use tenta_tokenizer::{EncodeOptions, Tokenizer, VocabularyLimits};
 
 fn main() -> std::process::ExitCode {
@@ -19,23 +19,14 @@ fn main() -> std::process::ExitCode {
     > = None;
     let outcome = (|| -> Result<(), Box<dyn std::error::Error>> {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
-        let [model, profile, corpus] = arguments.as_slice() else {
-            eprintln!("usage: tokenize-corpus <model.gguf> <profile> <corpus-directory>");
-            eprintln!("profiles: bielik-11b, bielik-7b, qwen38-27b");
+        let [model, corpus] = arguments.as_slice() else {
+            eprintln!("usage: tokenize-corpus <model.gguf> <corpus-directory>");
             std::process::exit(2);
-        };
-        let profile = match profile.as_str() {
-            "bielik-11b" => FrozenModelProfile::BielikQ4Km,
-            "bielik-7b" => FrozenModelProfile::Bielik7BQ4Km,
-            "qwen38-27b" => FrozenModelProfile::Qwen3827BQ4Km,
-            "olmoe-1b-7b" => FrozenModelProfile::Olmoe1b7bQ4Km,
-            other => return Err(format!("unknown profile {other}").into()),
         };
 
         original = Some(tenta_tokenizer::TokenizerConstructionOutcome::Interrupted(
             tenta_tokenizer::TokenizerConstruction::prepare(
                 tenta_tokenizer::TokenizerOpenInput::prepare(model.into(), GgufLimits::default()),
-                profile,
                 tenta_tokenizer::TokenizerConstructionPurpose::Tokenizer {
                     vocabulary_limits: VocabularyLimits::default(),
                 },

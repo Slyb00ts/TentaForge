@@ -379,32 +379,28 @@ fn a_token_longer_than_the_entry_allowance_is_refused() {
     );
 }
 
-/// The constructor that does not open the file, and the identity check it still runs.
+/// The constructor that does not open the file reads the vocabulary its own keys name (ADR-0070).
 ///
 /// `TF-P02-024` routed a measured defect into this card: `tenta-tokenizer` could only be built from
 /// a **path**, so a caller that had already admitted the model read and hashed the whole file a
-/// second time — 4.4 s, 6.4 s and 20 s on the three frozen models. `Tokenizer::from_admitted_document`
-/// is that missing door. What it must not be is a door around the checks, so this asserts the one
-/// that stands closest to it: a document whose digest is not the frozen profile's is refused here
-/// exactly as it is refused through `open_frozen`.
+/// second time. `Tokenizer::from_admitted_document` is that missing door. A file of any digest is
+/// read by its own `tokenizer.ggml.model` and `tokenizer.ggml.pre`, never compared with a pinned identity, and its
+/// contract carries the digest the reader computed.
 #[test]
-fn a_tokenizer_built_from_an_admitted_document_still_checks_the_frozen_identity() {
+fn a_tokenizer_built_from_an_admitted_document_reads_the_files_own_keys() {
     let bytes = sentence_piece_file(&["<unk>", "\u{2581}Ala"], true);
     let source = document(&bytes);
     let document = source.document();
     let mut original = crate::tokenizer::TokenizerConstruction::prepare(
         document,
-        tenta_model_formats::FrozenModelProfile::BielikQ4Km,
         crate::tokenizer::TokenizerConstructionPurpose::Tokenizer {
             vocabulary_limits: VocabularyLimits::default(),
         },
     );
-    assert!(!crate::tokenizer::Tokenizer::from_admitted_document(
-        &mut original
-    ));
-    assert_eq!(
-        original.refusal(),
-        Some(&TokenizerError::SourceIdentityMismatch)
+    assert!(
+        crate::tokenizer::Tokenizer::from_admitted_document(&mut original),
+        "{:?}",
+        original.refusal()
     );
 }
 
@@ -494,7 +490,6 @@ fn successful_reader_retry_keeps_tokenizer_source_healthy() {
     let metadata = source.document().metadata_entries().as_ptr();
     let original = crate::tokenizer::TokenizerConstruction::prepare(
         source,
-        tenta_model_formats::FrozenModelProfile::BielikQ4Km,
         crate::tokenizer::TokenizerConstructionPurpose::ContractOnly,
     );
     assert!(original.source_refusal().is_none());

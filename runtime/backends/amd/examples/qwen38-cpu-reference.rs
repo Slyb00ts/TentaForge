@@ -8,8 +8,7 @@ use std::io;
 use std::time::Instant;
 use tenta_core_types::LayerKind;
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 
 /// Bytes of one NVFP4 block (GGML type 40): four E4M3 scales, then thirty-two code bytes.
@@ -91,18 +90,6 @@ impl Request {
             }
         }
         Ok(request)
-    }
-
-    /// The frozen profile whose file this is, by its length, which each profile pins.
-    fn profile(&self) -> io::Result<FrozenModelProfile> {
-        let length = std::fs::metadata(&self.model)?.len();
-        [
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::Qwen36Nvfp4,
-        ]
-        .into_iter()
-        .find(|profile| profile.file_len() == length)
-        .ok_or_else(|| io::Error::other("the file is neither frozen Qwen profile"))
     }
 
     /// Whether this is the frozen differential: the default file and the default prompt.
@@ -396,11 +383,8 @@ fn main() -> io::Result<()> {
     let request = Request::parse()?;
     let original_model = {
         let path = std::path::Path::new(&request.model).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            request.profile()?,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

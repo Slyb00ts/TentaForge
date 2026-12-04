@@ -1644,8 +1644,9 @@ fn expected_source(
         expected_source_dimensions(&source.name, &metadata.shape, form, profile)?;
     // **The hybrid's matrices keep the format their file stores them in** (ADR-0016 amendment of
     // 2026-10-06): the pinned `Q4_K_M` files mix `Q4_K`, `Q5_K`, `Q6_K` and `Q8_0` per tensor and
-    // per layer, and the file is admitted by its SHA-256 (`FrozenModelProfile`), so each matrix's
-    // declared encoding is held to the four the profile keeps, and constants to `F32`.
+    // per layer, and each backend's product table refuses any other type by tensor and type
+    // (ADR-0070), so each matrix's declared encoding is held to the four the profile keeps, and
+    // constants to `F32`.
     let source_encoding = if matches!(
         profile,
         ResidentProfileKind::Qwen35Hybrid | ResidentProfileKind::GemmaEmbedding2

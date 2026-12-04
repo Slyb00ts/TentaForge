@@ -20,7 +20,6 @@ use crate::contract::{SpecialTokenIds, TokenizerContract, TokenizerKind};
 use crate::source::RawVocabulary;
 use crate::source::VocabularyLimits;
 use crate::tokenizer::{Tokenizer, TokenizerConstruction, TokenizerConstructionPurpose};
-use tenta_model_formats::FrozenModelProfile;
 
 /// The GGUF token-type value for each kind, spelled out so the tests read like the file does.
 pub(crate) const NORMAL: i32 = 1;
@@ -222,7 +221,6 @@ impl Builder {
         };
         let mut original = TokenizerConstruction::prepare(
             (),
-            FrozenModelProfile::BielikQ4Km,
             TokenizerConstructionPurpose::Tokenizer {
                 vocabulary_limits: VocabularyLimits::default(),
             },

@@ -6,7 +6,7 @@
 
 use crate::error::TokenizerError;
 use sha2::{Digest, Sha256};
-use tenta_model_formats::{FrozenModelProfile, MetadataEntry, MetadataValue, ValueType};
+use tenta_model_formats::{MetadataEntry, MetadataValue, ValueType};
 
 use crate::tokenizer::{
     TokenizerConstruction, TokenizerConstructionCause, TokenizerDocumentSource,
@@ -62,16 +62,16 @@ pub(crate) const GEMMA4_MODEL: &str = "gemma4";
 pub(crate) const UNIGRAM_MODEL: &str = "unigram";
 pub(crate) const UNIGRAM_PRE: &str = "nfkc-metaspace";
 
-/// Which tokenizer arrays and framing keys a frozen profile's file must declare.
+/// Which tokenizer arrays and framing keys a file must declare.
 ///
-/// The profile chooses the rule; the file's own `tokenizer.ggml.model` and `tokenizer.ggml.pre`
-/// then choose the algorithm, and `TokenizerAlgorithm::from_metadata` refuses a pair that does not
-/// fit the rule. [`Self::Gemma4`] is selected by the frozen EmbeddingGemma 2 and Gemma 4 identities.
+/// The file's own `tokenizer.ggml.model` chooses the rule (ADR-0070: nothing is read from a pinned identity), and its
+/// `tokenizer.ggml.pre` then chooses the algorithm; `TokenizerAlgorithm::from_metadata` refuses a pair that does not fit
+/// the rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContractRule {
-    /// Scores for every token, no merges, BOS and EOS framing declared (Bielik; the Polish reranker's Unigram).
+    /// Scores for every token, no merges, BOS and EOS framing declared (`llama`, SentencePiece; `unigram`).
     ScoredPieces,
-    /// Merges, no scores, framing optional (the byte-level Qwen and jina files).
+    /// Merges, no scores, framing optional (`gpt2`, the byte-level files).
     RankedByteLevel,
     /// Merges, scores accepted when present (the algorithm never reads them), BOS and EOS framing
     /// declared, SentencePiece spellings (`gemma4`).
@@ -79,44 +79,13 @@ pub(crate) enum ContractRule {
 }
 
 impl ContractRule {
-    pub(crate) const fn of(profile: FrozenModelProfile) -> Self {
-        match profile {
-            FrozenModelProfile::EmbeddingGemma2Q8
-            | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-            | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-            | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-            | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
-            | FrozenModelProfile::Gemma4E2bQatQ4_0
-            | FrozenModelProfile::Gemma4E4bQatQ4_0 => Self::Gemma4,
-            FrozenModelProfile::BielikQ4Km
-            | FrozenModelProfile::Bielik7BQ4Km
-            | FrozenModelProfile::PolishRerankerRobertaV3F32 => Self::ScoredPieces,
-            FrozenModelProfile::Qwen36Nvfp4
-            | FrozenModelProfile::Qwen3827BQ4Km
-            | FrozenModelProfile::Qwen3827BStockQ4Km
-            | FrozenModelProfile::Qwen3827BMxfp4
-            | FrozenModelProfile::Qwen3827BNvfp4
-            | FrozenModelProfile::JinaV5SmallQ5Km
-            | FrozenModelProfile::Qwen3Reranker06BQ5Km
-            | FrozenModelProfile::JinaV5SmallRetrievalQ8
-            | FrozenModelProfile::Qwen3Reranker06BQ8
-            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-            | FrozenModelProfile::JinaRerankerV3Q8
-            | FrozenModelProfile::JinaRerankerV3MlxQ8
-            | FrozenModelProfile::Qwen3Reranker4BQ8
-            | FrozenModelProfile::Qwen3Reranker4BBf16
-            | FrozenModelProfile::Qwen35_08BQ4Km
-            | FrozenModelProfile::Qwen35_4BQ4Km
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-            | FrozenModelProfile::NemotronEmbed1bQ8
-            | FrozenModelProfile::NemotronRerank1bQ8
-            | FrozenModelProfile::Olmoe1b7bQ4Km => Self::RankedByteLevel,
+    /// The rule a file's `tokenizer.ggml.model` names; `None` for a model this crate computes no algorithm for.
+    pub(crate) fn of_model(model: &str) -> Option<Self> {
+        match model {
+            "llama" | UNIGRAM_MODEL => Some(Self::ScoredPieces),
+            "gpt2" => Some(Self::RankedByteLevel),
+            GEMMA4_MODEL => Some(Self::Gemma4),
+            _ => None,
         }
     }
 }
@@ -185,7 +154,6 @@ impl TokenizerContract {
                 &mut original.contract,
                 document.metadata_entries(),
                 document.sha256(),
-                original.profile,
             )
         }));
         match reply {
@@ -209,34 +177,24 @@ impl TokenizerContract {
         original: &mut ContractConstruction,
         metadata: &[MetadataEntry],
         source_model_sha256: [u8; 32],
-        profile: FrozenModelProfile,
     ) -> bool {
-        Self::from_declared(
-            original,
-            metadata,
-            source_model_sha256,
-            profile.sha256(),
-            ContractRule::of(profile),
-            // **A converted encoder release may declare no template** (jina's MLX embedding
-            // repository declares none; TF-P02-079 slice 4): an encoder never frames a
-            // conversation, so for a converted profile an absent template is an empty one. Every
-            // published file still has to declare one, and a declared one must not be empty.
-            profile.lineage().is_some(),
-        )
+        // **An encoder may declare no template** (jina's MLX embedding repository declares none; TF-P02-079 slice 4): an
+        // encoder never frames a conversation, so for a family served as one an absent template is an empty one. Every
+        // generator still has to declare one, and a declared one must not be empty.
+        let encoder = tenta_model_formats::family_of_metadata(metadata)
+            .is_some_and(tenta_core_types::ModelFamily::is_encoder);
+        Self::from_declared(original, metadata, source_model_sha256, None, encoder)
     }
 
-    /// The contract a file declares under a rule, against the identity the rule was chosen for.
+    /// The contract a file declares under a rule: the one its `tokenizer.ggml.model` names when `rule` is `None`.
     ///
-    /// [`Self::from_metadata`] is the only production caller: it derives every argument after the
-    /// metadata from one frozen profile. The rule is separate so that a vocabulary no profile
-    /// names yet (`gemma4`, TF-P02-089) can be read by this crate's own tests through exactly the
-    /// same checks.
+    /// [`Self::from_metadata`] is the only production caller and names no rule. A named rule lets this crate's own
+    /// tests read a vocabulary under a rule its model key does not name, through exactly the same checks.
     pub(crate) fn from_declared(
         original: &mut ContractConstruction,
         metadata: &[MetadataEntry],
         source_model_sha256: [u8; 32],
-        expected_sha256: [u8; 32],
-        rule: ContractRule,
+        rule: Option<ContractRule>,
         template_may_be_absent: bool,
     ) -> bool {
         if original.entered || original.refusal.is_some() {
@@ -244,9 +202,6 @@ impl TokenizerContract {
         }
         original.entered = true;
         let reply = (|| -> Result<Self, TokenizerError> {
-            if source_model_sha256 != expected_sha256 {
-                return Err(TokenizerError::SourceIdentityMismatch);
-            }
             let tokens = required_array(metadata, "tokenizer.ggml.tokens", ValueType::String)?;
             if tokens == 0 {
                 return Err(TokenizerError::InvalidCardinality("vocabulary"));
@@ -282,6 +237,15 @@ impl TokenizerContract {
             if model.is_empty() || pre_tokenizer.is_some_and(str::is_empty) {
                 return Err(TokenizerError::EmptyRequiredString);
             }
+            let rule = match rule.or_else(|| ContractRule::of_model(model)) {
+                Some(rule) => rule,
+                None => {
+                    return Err(TokenizerError::UnsupportedAlgorithm {
+                        model: model.to_owned(),
+                        pre_tokenizer: pre_tokenizer.unwrap_or("").to_owned(),
+                    });
+                }
+            };
             // **A beginning-of-sequence token only when the file declares one** (the ADR-0012
             // amendment of 2026-10-07): a file without `bos_token_id` holds `None`, and one whose
             // template spells `bos_token` while declaring none is refused, naming the key.
@@ -527,12 +491,25 @@ mod tests {
         }
     }
 
-    fn base(profile: FrozenModelProfile) -> Vec<MetadataEntry> {
+    /// The three vocabularies a fixture is written as.
+    #[derive(Clone, Copy, Debug)]
+    enum Vocabulary {
+        /// `llama`: scores, framing declared.
+        Scored,
+        /// `gpt2`: merges.
+        ByteLevel,
+    }
+
+    fn base(vocabulary: Vocabulary) -> Vec<MetadataEntry> {
+        let model = match vocabulary {
+            Vocabulary::Scored => "llama",
+            Vocabulary::ByteLevel => "gpt2",
+        };
         let mut metadata = vec![
             entry(
                 "tokenizer.ggml.model",
                 ValueType::String,
-                MetadataValue::String("model".to_owned()),
+                MetadataValue::String(model.to_owned()),
             ),
             entry(
                 "tokenizer.ggml.pre",
@@ -571,24 +548,8 @@ mod tests {
                 MetadataValue::String("template".to_owned()),
             ),
         ];
-        match profile {
-            FrozenModelProfile::EmbeddingGemma2Q8
-            | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-            | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-            | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-            | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-            | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
-            | FrozenModelProfile::Gemma4E2bQatQ4_0
-            | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
-                return gemma4_metadata();
-            }
-            FrozenModelProfile::BielikQ4Km
-            | FrozenModelProfile::Bielik7BQ4Km
-            | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
+        match vocabulary {
+            Vocabulary::Scored => {
                 metadata.extend([
                     entry(
                         "tokenizer.ggml.scores",
@@ -610,27 +571,7 @@ mod tests {
                     ),
                 ]);
             }
-            FrozenModelProfile::Qwen36Nvfp4
-            | FrozenModelProfile::Qwen3827BQ4Km
-            | FrozenModelProfile::Qwen3827BStockQ4Km
-            | FrozenModelProfile::Qwen3827BMxfp4
-            | FrozenModelProfile::Qwen3827BNvfp4
-            | FrozenModelProfile::Qwen35_08BQ4Km
-            | FrozenModelProfile::Qwen35_4BQ4Km
-            | FrozenModelProfile::JinaV5SmallQ5Km
-            | FrozenModelProfile::Qwen3Reranker06BQ5Km
-            | FrozenModelProfile::JinaV5SmallRetrievalQ8
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-            | FrozenModelProfile::Qwen3Reranker06BQ8
-            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-            | FrozenModelProfile::JinaRerankerV3Q8
-            | FrozenModelProfile::JinaRerankerV3MlxQ8
-            | FrozenModelProfile::Qwen3Reranker4BQ8
-            | FrozenModelProfile::Qwen3Reranker4BBf16
-            | FrozenModelProfile::NemotronEmbed1bQ8
-            | FrozenModelProfile::NemotronRerank1bQ8
-            | FrozenModelProfile::Olmoe1b7bQ4Km => metadata.push(entry(
+            Vocabulary::ByteLevel => metadata.push(entry(
                 "tokenizer.ggml.merges",
                 ValueType::Array,
                 MetadataValue::Array {
@@ -644,54 +585,80 @@ mod tests {
 
     #[test]
     fn both_profile_contracts_are_accepted() {
-        let bielik_metadata = base(FrozenModelProfile::BielikQ4Km);
+        let bielik_metadata = base(Vocabulary::Scored);
         let mut bielik_original = ContractConstruction::prepare();
         assert!(TokenizerContract::from_metadata(
             &mut bielik_original,
             &bielik_metadata,
-            FrozenModelProfile::BielikQ4Km.sha256(),
-            FrozenModelProfile::BielikQ4Km,
+            [7; 32],
         ));
         let bielik = bielik_original.completed.as_ref().expect("Bielik contract");
         assert_eq!(bielik.kind, TokenizerKind::SentencePiece);
         assert_eq!(bielik.score_count, Some(4));
 
-        let qwen_metadata = base(FrozenModelProfile::Qwen36Nvfp4);
+        let qwen_metadata = base(Vocabulary::ByteLevel);
         let mut qwen_original = ContractConstruction::prepare();
         assert!(TokenizerContract::from_metadata(
             &mut qwen_original,
             &qwen_metadata,
-            FrozenModelProfile::Qwen36Nvfp4.sha256(),
-            FrozenModelProfile::Qwen36Nvfp4,
+            [7; 32],
         ));
         let qwen = qwen_original.completed.as_ref().expect("Qwen contract");
         assert_eq!(qwen.kind, TokenizerKind::BytePairEncoding);
         assert_eq!(qwen.merge_count, Some(3));
     }
 
+    /// **The rule is the file's own `tokenizer.ggml.model`, and only an encoder may leave out its template** (ADR-0070):
+    /// a model this crate computes no algorithm for is refused by name, and the template's absence is read by the family
+    /// `general.architecture` names, never by a pinned identity.
     #[test]
-    fn wrong_source_and_missing_keys_fail_closed() {
-        let metadata = base(FrozenModelProfile::BielikQ4Km);
+    fn the_rule_and_the_templates_absence_are_read_from_the_file() {
+        let mut unknown = base(Vocabulary::Scored);
+        unknown
+            .iter_mut()
+            .find(|entry| entry.key == "tokenizer.ggml.model")
+            .expect("the model key")
+            .value = MetadataValue::String("bert".to_owned());
         let mut original = ContractConstruction::prepare();
         assert!(!TokenizerContract::from_metadata(
             &mut original,
-            &metadata,
-            [0; 32],
-            FrozenModelProfile::BielikQ4Km,
+            &unknown,
+            [7; 32]
         ));
         assert_eq!(
-            original.refusal.as_ref(),
-            Some(&TokenizerError::SourceIdentityMismatch)
+            original.refusal,
+            Some(TokenizerError::UnsupportedAlgorithm {
+                model: "bert".to_owned(),
+                pre_tokenizer: "pre".to_owned(),
+            })
         );
+        for (architecture, admitted) in [("qwen3", true), ("qwen35", false), ("unnamed", false)] {
+            let mut metadata = base(Vocabulary::ByteLevel);
+            metadata.retain(|entry| entry.key != "tokenizer.chat_template");
+            metadata.push(entry(
+                "general.architecture",
+                ValueType::String,
+                MetadataValue::String(architecture.to_owned()),
+            ));
+            let mut original = ContractConstruction::prepare();
+            assert_eq!(
+                TokenizerContract::from_metadata(&mut original, &metadata, [7; 32]),
+                admitted,
+                "{architecture}: {:?}",
+                original.refusal
+            );
+        }
+    }
 
-        let mut metadata = base(FrozenModelProfile::BielikQ4Km);
+    #[test]
+    fn missing_keys_fail_closed() {
+        let mut metadata = base(Vocabulary::Scored);
         metadata.retain(|entry| entry.key != "tokenizer.ggml.tokens");
         let mut original = ContractConstruction::prepare();
         assert!(!TokenizerContract::from_metadata(
             &mut original,
             &metadata,
-            FrozenModelProfile::BielikQ4Km.sha256(),
-            FrozenModelProfile::BielikQ4Km,
+            [7; 32],
         ));
         assert_eq!(
             original.refusal.as_ref(),
@@ -701,7 +668,7 @@ mod tests {
 
     #[test]
     fn wrong_types_and_cardinalities_fail_closed() {
-        let mut metadata = base(FrozenModelProfile::Qwen36Nvfp4);
+        let mut metadata = base(Vocabulary::ByteLevel);
         let types = metadata
             .iter_mut()
             .find(|entry| entry.key == "tokenizer.ggml.token_type")
@@ -714,8 +681,7 @@ mod tests {
         assert!(!TokenizerContract::from_metadata(
             &mut original,
             &metadata,
-            FrozenModelProfile::Qwen36Nvfp4.sha256(),
-            FrozenModelProfile::Qwen36Nvfp4,
+            [7; 32],
         ));
         assert_eq!(
             original.refusal.as_ref(),
@@ -737,7 +703,7 @@ mod tests {
             "tokenizer.ggml.pre",
             "tokenizer.chat_template",
         ] {
-            let mut metadata = base(FrozenModelProfile::BielikQ4Km);
+            let mut metadata = base(Vocabulary::Scored);
             let entry = metadata
                 .iter_mut()
                 .find(|entry| entry.key == key)
@@ -747,8 +713,7 @@ mod tests {
             assert!(!TokenizerContract::from_metadata(
                 &mut original,
                 &metadata,
-                FrozenModelProfile::BielikQ4Km.sha256(),
-                FrozenModelProfile::BielikQ4Km,
+                [7; 32],
             ));
             assert_eq!(
                 original.refusal.as_ref(),
@@ -776,7 +741,7 @@ mod tests {
     #[test]
     fn the_kept_template_is_the_one_the_digest_was_taken_over() {
         const DECLARED: &str = "{{bos_token}}{% for m in messages %}{{ m['role'] }}{% endfor %}";
-        let mut metadata = base(FrozenModelProfile::BielikQ4Km);
+        let mut metadata = base(Vocabulary::Scored);
         let entry = metadata
             .iter_mut()
             .find(|entry| entry.key == "tokenizer.chat_template")
@@ -787,8 +752,7 @@ mod tests {
         assert!(TokenizerContract::from_metadata(
             &mut contract_original,
             &metadata,
-            FrozenModelProfile::BielikQ4Km.sha256(),
-            FrozenModelProfile::BielikQ4Km,
+            [7; 32],
         ));
         let contract = contract_original
             .completed
@@ -803,14 +767,13 @@ mod tests {
 
         // A file that declares no template at all is refused, not served under a shape somebody
         // chose for it: `required_string` names the key that is missing.
-        let mut without = base(FrozenModelProfile::BielikQ4Km);
+        let mut without = base(Vocabulary::Scored);
         without.retain(|entry| entry.key != "tokenizer.chat_template");
         let mut original = ContractConstruction::prepare();
         assert!(!TokenizerContract::from_metadata(
             &mut original,
             &without,
-            FrozenModelProfile::BielikQ4Km.sha256(),
-            FrozenModelProfile::BielikQ4Km,
+            [7; 32],
         ));
         assert_eq!(
             original.refusal.as_ref(),
@@ -821,7 +784,7 @@ mod tests {
     /// EmbeddingGemma 2's keys, shrunk: `gemma4`, no `tokenizer.ggml.pre`, scores and merges, and
     /// both framing flags declared.
     fn gemma4_metadata() -> Vec<MetadataEntry> {
-        let mut metadata = base(FrozenModelProfile::BielikQ4Km);
+        let mut metadata = base(Vocabulary::Scored);
         metadata.retain(|entry| entry.key != "tokenizer.ggml.pre");
         let model = metadata
             .iter_mut()
@@ -845,8 +808,7 @@ mod tests {
             &mut original,
             metadata,
             [7; 32],
-            [7; 32],
-            ContractRule::of(FrozenModelProfile::EmbeddingGemma2Q8),
+            Some(ContractRule::Gemma4),
             false,
         );
         original
@@ -964,11 +926,11 @@ mod tests {
     #[test]
     fn every_other_model_still_has_to_declare_its_pre_tokenizer() {
         for (profile, model) in [
-            (FrozenModelProfile::BielikQ4Km, "llama"),
-            (FrozenModelProfile::Qwen36Nvfp4, "gpt2"),
-            (FrozenModelProfile::BielikQ4Km, "gemma"),
-            (FrozenModelProfile::Qwen36Nvfp4, "gemma4 "),
-            (FrozenModelProfile::BielikQ4Km, "GEMMA4"),
+            (Vocabulary::Scored, "llama"),
+            (Vocabulary::ByteLevel, "gpt2"),
+            (Vocabulary::Scored, "gemma"),
+            (Vocabulary::ByteLevel, "gemma4 "),
+            (Vocabulary::Scored, "GEMMA4"),
         ] {
             let mut metadata = base(profile);
             metadata.retain(|entry| entry.key != "tokenizer.ggml.pre");
@@ -981,8 +943,7 @@ mod tests {
             assert!(!TokenizerContract::from_metadata(
                 &mut original,
                 &metadata,
-                profile.sha256(),
-                profile,
+                [7; 32],
             ));
             assert_eq!(
                 original.refusal,
@@ -1005,7 +966,7 @@ mod tests {
 
     #[test]
     fn special_tokens_must_be_inside_the_vocabulary() {
-        let mut metadata = base(FrozenModelProfile::BielikQ4Km);
+        let mut metadata = base(Vocabulary::Scored);
         let bos = metadata
             .iter_mut()
             .find(|entry| entry.key == "tokenizer.ggml.bos_token_id")
@@ -1015,8 +976,7 @@ mod tests {
         assert!(!TokenizerContract::from_metadata(
             &mut original,
             &metadata,
-            FrozenModelProfile::BielikQ4Km.sha256(),
-            FrozenModelProfile::BielikQ4Km,
+            [7; 32],
         ));
         assert_eq!(
             original.refusal.as_ref(),
@@ -1039,29 +999,20 @@ mod tests {
             metadata.retain(|entry| entry.key != "tokenizer.ggml.bos_token_id");
             metadata
         };
-        let contract_of = |metadata: &[MetadataEntry], profile: FrozenModelProfile| {
+        let contract_of = |metadata: &[MetadataEntry], _: Vocabulary| {
             let mut original = ContractConstruction::prepare();
-            let built = TokenizerContract::from_metadata(
-                &mut original,
-                metadata,
-                profile.sha256(),
-                profile,
-            );
+            let built = TokenizerContract::from_metadata(&mut original, metadata, [7; 32]);
             (built, original)
         };
         // Missing: `None`, for the Qwen3.5 file and for any other identity alike.
-        for profile in [
-            FrozenModelProfile::Qwen35_08BQ4Km,
-            FrozenModelProfile::Qwen36Nvfp4,
-        ] {
-            let (built, original) = contract_of(&without_bos(profile), profile);
-            assert!(built, "{profile:?}: {:?}", original.refusal);
-            let contract = original.completed.as_ref().expect("a contract");
-            assert_eq!(contract.special_tokens.bos, None, "{profile:?}");
-            assert!(!contract.add_bos);
-        }
+        let vocabulary = Vocabulary::ByteLevel;
+        let (built, original) = contract_of(&without_bos(vocabulary), vocabulary);
+        assert!(built, "{vocabulary:?}: {:?}", original.refusal);
+        let contract = original.completed.as_ref().expect("a contract");
+        assert_eq!(contract.special_tokens.bos, None, "{vocabulary:?}");
+        assert!(!contract.add_bos);
         // Present: its id.
-        let profile = FrozenModelProfile::Qwen35_08BQ4Km;
+        let profile = Vocabulary::ByteLevel;
         let (built, original) = contract_of(&base(profile), profile);
         assert!(built);
         assert_eq!(
@@ -1091,8 +1042,8 @@ mod tests {
             ("a file that asks for a BOS", added, profile),
             (
                 "Bielik, which asks for one, without the key",
-                without_bos(FrozenModelProfile::BielikQ4Km),
-                FrozenModelProfile::BielikQ4Km,
+                without_bos(Vocabulary::Scored),
+                Vocabulary::Scored,
             ),
         ] {
             let (built, original) = contract_of(&metadata, profile);

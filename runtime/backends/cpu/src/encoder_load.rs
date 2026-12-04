@@ -1199,29 +1199,18 @@ pub(crate) fn begin(
                 "CPU manifest address/profile/snapshot/destination",
             ));
         }
-        if manifest.tensors.iter().any(|tensor| tensor.encoding == 185) {
-            use tenta_core_types::{ContentHash, FrozenModelProfile, SchemaId};
-            let source = snapshot.source_artifact_hash.to_hash().map_err(artifact)?;
-            let domain = SchemaId::new("gguf-artifact", 1).map_err(artifact)?;
-            let known = [
-                FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit,
-                FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit,
-                FrozenModelProfile::EmbeddingGemma2Mlx4Bit,
-                FrozenModelProfile::EmbeddingGemma2Mlx5Bit,
-                FrozenModelProfile::EmbeddingGemma2Mlx6Bit,
-                FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
-            ];
-            if !matches!(
+        // **MLX affine codes (encoding 185) are computed by the two encoders whose product reads them**, the CPU's rows
+        // of `tenta_serving::products` (ADR-0070): any file of those kinds that carries them loads, whatever release it
+        // came from; no other kind does.
+        if manifest.tensors.iter().any(|tensor| tensor.encoding == 185)
+            && !matches!(
                 profile.decode_body().map_err(artifact)?.profile_kind,
                 ResidentProfileKind::Qwen3Dense | ResidentProfileKind::GemmaEmbedding2
-            ) || !known.into_iter().any(|candidate| {
-                candidate.file_len() == snapshot.source_artifact_length
-                    && ContentHash::new(domain.clone(), candidate.sha256()) == source
-            }) {
-                return Err(CpuResidentError::invalid(
-                    "CPU affine source is not an authorized frozen deployment",
-                ));
-            }
+            )
+        {
+            return Err(CpuResidentError::invalid(
+                "CPU affine codes are computed for the qwen3 and EmbeddingGemma encoders only",
+            ));
         }
         let weight_span = manifest
             .spans

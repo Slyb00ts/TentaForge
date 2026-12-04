@@ -11,8 +11,7 @@ use tenta_backend_amd::kernels::chunk::{
 };
 use tenta_backend_amd::kernels::resident::{Kind, row_major};
 use tenta_model_formats::{
-    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType,
-    TensorPayload,
+    FrozenGguf, GgufLimits, MAX_PAYLOAD_READ_BYTES, QuantizationType, TensorPayload,
 };
 use tenta_quant::{
     BlockDecodeBudget, BlockDecodeLimits, BlockInput, K_QUANT_ELEMENTS, NumericRegistry,
@@ -112,11 +111,8 @@ fn norm(model: &FrozenGguf, name: &str) -> io::Result<Vec<f32>> {
 fn main() -> io::Result<()> {
     let model = {
         let path = std::path::Path::new(&model_file()).to_path_buf();
-        let mut original = tenta_model_formats::FrozenGgufConstruction::holding(
-            path,
-            FrozenModelProfile::BielikQ4Km,
-            GgufLimits::default(),
-        );
+        let mut original =
+            tenta_model_formats::FrozenGgufConstruction::holding(path, GgufLimits::default());
         FrozenGguf::open(&mut original, None).map_err(|_| {
             if let Some(cause) = original.refusal() {
                 eprintln!("{cause}");

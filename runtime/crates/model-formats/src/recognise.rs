@@ -1059,11 +1059,31 @@ fn sliding_pattern(
 
 /// **The family `general.architecture` names** (`llama` split by its causal key).
 fn family_of(document: &dyn GgufMetadata) -> Result<ModelFamily, RecognitionError> {
-    let Some(MetadataValue::String(name)) = document.metadata("general.architecture") else {
+    family_named(|key| document.metadata(key))
+}
+
+/// **The family a header's metadata entries name**, for a reader that holds the entries rather than a whole document
+/// (the streaming reader's directory loan, a tokenizer's contract): `None` where the file names none this engine
+/// recognises, which the whole file's recognition refuses by name.
+#[must_use]
+pub fn family_of_metadata(entries: &[crate::MetadataEntry]) -> Option<ModelFamily> {
+    family_named(|key| {
+        entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| &entry.value)
+    })
+    .ok()
+}
+
+fn family_named<'a>(
+    metadata: impl Fn(&str) -> Option<&'a MetadataValue>,
+) -> Result<ModelFamily, RecognitionError> {
+    let Some(MetadataValue::String(name)) = metadata("general.architecture") else {
         return Err(RecognitionError::MissingArchitecture);
     };
     let family = match name.as_str() {
-        "llama" => match document.metadata("llama.attention.causal") {
+        "llama" => match metadata("llama.attention.causal") {
             None | Some(MetadataValue::Bool(true)) => ModelFamily::LlamaDense,
             Some(MetadataValue::Bool(false)) => ModelFamily::LlamaBidirectional,
             Some(_) => return Err(key_error("llama.attention.causal", "is not a boolean")),

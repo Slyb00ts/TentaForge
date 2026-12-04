@@ -40,7 +40,7 @@ use tenta_ir::{
 };
 use tenta_kernels::fixture::KeyedDigestVerifier;
 use tenta_kernels::{ProducerIdentity, PublisherIdentity, SignatureAlgorithm, SignerKeyId};
-use tenta_model_formats::{FrozenModelProfile, GgufDocument, GgufLimits};
+use tenta_model_formats::{GgufDocument, GgufLimits};
 use tenta_model_runtime::fixture::fixture_hash;
 use tenta_model_runtime::{
     ArtifactProvenance, ArtifactSignature, ArtifactStage, BundleCompatibilityContract,
@@ -110,7 +110,6 @@ enum P01BuildRefusal {
 /// The architecture builder, as the common path's last stage.
 struct P01Builder<'document> {
     document: &'document GgufDocument,
-    profile: FrozenModelProfile,
 }
 
 type P01Target<'a> = ModelGraphBuildTarget<'a, P01BuildPartial, (usize, usize), P01BuildRefusal>;
@@ -178,12 +177,7 @@ impl ModelGraphBuilder for P01Builder<'_> {
         // Every helper writes into its construction in the retained partial and charges the same
         // cumulative lender of the load.
         let (partial, charges) = target.partial_and_charges();
-        let reply = P01Architecture::from_gguf(
-            self.document,
-            self.profile,
-            &mut partial.architecture,
-            charges,
-        );
+        let reply = P01Architecture::from_gguf(self.document, &mut partial.architecture, charges);
         if let Err(stop) = reply {
             return Err(helper_stop(stop, target));
         }
@@ -290,7 +284,6 @@ fn main() -> std::process::ExitCode {
     let mut early_architecture = P01ArchitectureConstruction::new();
     let outcome = (|| -> io::Result<()> {
         let model = argument("--model")?;
-        let profile = FrozenModelProfile::BielikQ4Km;
         let path = std::path::Path::new(&model).to_path_buf();
         read_pending = Some(tenta_model_formats::GgufReadConstruction::holding(
             tenta_model_formats::GgufReadInput::Path { path },
@@ -313,7 +306,6 @@ fn main() -> std::process::ExitCode {
                 original = Some(tenta_tokenizer::TokenizerConstructionOutcome::Interrupted(
                     tenta_tokenizer::TokenizerConstruction::prepare(
                         document,
-                        profile,
                         tenta_tokenizer::TokenizerConstructionPurpose::ContractOnly,
                     ),
                 ))
@@ -329,22 +321,18 @@ fn main() -> std::process::ExitCode {
             return Err(io::Error::other("the original contract body is absent"));
         };
         let document = body.source().document();
-        P01Architecture::from_gguf(
-            document,
-            profile,
-            &mut early_architecture,
-            &mut early_budget,
-        )
-        .map_err(|stop| {
-            io::Error::other(helper_cause(
-                stop,
-                &early_budget,
-                early_architecture
-                    .refusal()
-                    .map(|refusal| refusal as &dyn std::fmt::Debug),
-                early_architecture.panic_payload().is_some(),
-            ))
-        })?;
+        P01Architecture::from_gguf(document, &mut early_architecture, &mut early_budget).map_err(
+            |stop| {
+                io::Error::other(helper_cause(
+                    stop,
+                    &early_budget,
+                    early_architecture
+                        .refusal()
+                        .map(|refusal| refusal as &dyn std::fmt::Debug),
+                    early_architecture.panic_payload().is_some(),
+                ))
+            },
+        )?;
         let architecture = early_architecture
             .architecture()
             .ok_or_else(|| io::Error::other("the completed architecture is absent"))?;
@@ -467,7 +455,7 @@ fn main() -> std::process::ExitCode {
             target,
             ModelMappingInput::Explicit(mapping),
             state_schema,
-            P01Builder { document, profile },
+            P01Builder { document },
             P01BuildPartial {
                 architecture: P01ArchitectureConstruction::new(),
                 high: P01HighGraphConstruction::new(),

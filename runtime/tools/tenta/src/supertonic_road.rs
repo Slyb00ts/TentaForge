@@ -859,6 +859,7 @@ pub(crate) fn execute_supertonic(
                 budget: None,
                 host_budget: None,
                 positions: 0,
+                encoder_role: None,
             },
             arguments.backend.realization_id(),
         );
@@ -876,6 +877,7 @@ pub(crate) fn execute_supertonic(
                 budget: None,
                 host_budget: None,
                 positions: 0,
+                encoder_role: None,
             };
             let donors: Vec<&tenta_serving::graph::LoadedGraph> = slots
                 .iter()
@@ -938,6 +940,7 @@ pub(crate) fn execute_supertonic(
                 budget: None,
                 host_budget: None,
                 positions: 0,
+                encoder_role: None,
             };
             let donors: Vec<&tenta_serving::graph::LoadedGraph> = slots
                 .iter()

@@ -16,7 +16,7 @@
 //! ([`routed_admission`], owner decision of 2026-11-05, Q3).
 
 use sha2::{Digest, Sha256};
-use tenta_core_types::{ContentHash, FrozenModelProfile, SchemaId};
+use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, MOE_ARCHITECTURE, MoeMetadata,
     MoeSourceSpan, ResidentMetadata, ResidentMetadataContext, ResidentProfile,
@@ -57,28 +57,25 @@ pub enum RoutedEngine {
     Absent { backend: &'static str },
 }
 
-/// **Whether `profile` is a routed-experts identity** (its resident profile is `routed-experts`).
-#[must_use]
-pub const fn is_routed(profile: FrozenModelProfile) -> bool {
-    matches!(profile, FrozenModelProfile::Olmoe1b7bQ4Km)
-}
-
-/// **The host's admission of `profile` on a backend whose routed engine is `engine`**: `Ok(true)`
-/// for a routed identity on a backend that declares the engine, `Ok(false)` for every other
-/// identity (whatever the backend), and a refusal naming the backend for a routed identity on a
-/// backend that declares none, before anything is produced or loaded.
+/// **The host's admission of a model of `family` on a backend whose routed engine is `engine`**: `Ok(true)` for a
+/// family that routes experts on a backend that declares the engine, `Ok(false)` for every other family (whatever the
+/// backend), and a refusal naming the backend for a routed family on a backend that declares none, before anything is
+/// produced or loaded. The family is the file's own (ADR-0070), so every fine-tune of a routed base is routed.
 ///
 /// # Errors
 ///
-/// A routed identity on a backend without the routed engine.
-pub fn routed_admission(profile: FrozenModelProfile, engine: RoutedEngine) -> ServingResult<bool> {
-    if !is_routed(profile) {
+/// A routed family on a backend without the routed engine.
+pub fn routed_admission(
+    family: tenta_core_types::ModelFamily,
+    engine: RoutedEngine,
+) -> ServingResult<bool> {
+    if !family.routes_experts() {
         return Ok(false);
     }
     match engine {
         RoutedEngine::Declared => Ok(true),
         RoutedEngine::Absent { backend } => Err(refusal(format!(
-            "{profile:?} is a mixture-of-experts model (resident profile routed-experts, schedule \
+            "a {family:?} model is a mixture-of-experts model (resident profile routed-experts, schedule \
              class 4) and the {backend} backend has no routed-experts engine; it is served on the \
              amd backend (ADR-0066)"
         ))),
@@ -293,14 +290,13 @@ mod tests {
     use super::*;
     use crate::producer::ManifestProducer;
 
-    /// **The host refuses a routed identity by name on each backend without the routed engine**
+    /// **The host refuses a routed family by name on each backend without the routed engine**
     /// (NVIDIA, CPU, Apple GPU; ADR-0066 amendment Q3) and admits it where the engine is declared;
     /// no other identity is touched by the rule. The Apple GPU's arm exists in a macOS build
     /// alone, so its name is checked here as well as by the composition root's test.
     #[test]
-    fn a_routed_identity_is_refused_by_name_on_a_backend_without_the_engine() {
-        let olmoe = FrozenModelProfile::Olmoe1b7bQ4Km;
-        assert!(is_routed(olmoe));
+    fn a_routed_family_is_refused_by_name_on_a_backend_without_the_engine() {
+        let olmoe = tenta_core_types::ModelFamily::OlmoeRouted;
         assert_eq!(routed_admission(olmoe, RoutedEngine::Declared), Ok(true));
         for backend in ["nvidia", "cpu", "apple-gpu"] {
             let refusal =
@@ -313,11 +309,10 @@ mod tests {
                 "{text}"
             );
         }
-        for profile in FrozenModelProfile::ALL {
-            if profile != olmoe {
-                assert!(!is_routed(profile));
+        for family in tenta_core_types::ModelFamily::ALL {
+            if family != olmoe {
                 assert_eq!(
-                    routed_admission(profile, RoutedEngine::Absent { backend: "cpu" }),
+                    routed_admission(family, RoutedEngine::Absent { backend: "cpu" }),
                     Ok(false)
                 );
             }

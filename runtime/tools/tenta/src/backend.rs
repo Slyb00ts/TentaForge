@@ -4025,10 +4025,10 @@ mod tests {
     /// (ADR-0066 amendment of 2026-11-05, Q3), before anything is produced; every other identity
     /// is admitted on every backend as before.
     #[test]
-    fn the_routed_profile_is_admitted_on_amd_and_refused_by_name_elsewhere() {
-        use tenta_serving::FrozenModelProfile;
+    fn the_routed_family_is_admitted_on_amd_and_refused_by_name_elsewhere() {
+        use tenta_serving::ModelFamily;
         use tenta_serving::moe_artifact::{RoutedEngine, routed_admission};
-        let olmoe = FrozenModelProfile::Olmoe1b7bQ4Km;
+        let olmoe = ModelFamily::OlmoeRouted;
         assert_eq!(super::routed_engine(Backend::Amd), RoutedEngine::Declared);
         assert_eq!(
             routed_admission(olmoe, super::routed_engine(Backend::Amd)),
@@ -4053,9 +4053,9 @@ mod tests {
             let text = refusal.to_string();
             assert!(text.contains(&format!("the {name} backend")), "{text}");
             assert!(text.contains("routed-experts"), "{text}");
-            for profile in FrozenModelProfile::ALL {
-                if profile != olmoe {
-                    assert_eq!(routed_admission(profile, engine), Ok(false), "{profile:?}");
+            for family in ModelFamily::ALL {
+                if family != olmoe {
+                    assert_eq!(routed_admission(family, engine), Ok(false), "{family:?}");
                 }
             }
         }
