@@ -64,11 +64,11 @@ use tenta_schedule::byte_input::{
     BYTE_PORT_DTYPE, BYTE_VALUES, BytePort, byte_table, fold_byte_ports,
 };
 use tenta_schedule::graph::{
-    ArenaPlan, CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
-    GroupMember, GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PadFold, PadFolding,
-    PadStep, PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations,
-    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, plan_stated_steps,
-    resize_linear_axis, slice_run,
+    ArenaPlan, ChannelNorm, ChannelNormFolding, CopyPlacement, Epilogue, FusedProgram, FusedStep,
+    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep,
+    NVIDIA_GRAPH_BACKEND_ID, NodeStep, PadFold, PadFolding, PlacedCopy, PlacedStep, StagingLayout,
+    ValueLocation, admit, backend_realizations, concat_part_run, fold_channel_norms, fold_pads,
+    fuse_views, group_steps, place_copies, plan_stated_steps, resize_linear_axis, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -265,6 +265,10 @@ struct Plan {
     unstored: std::collections::BTreeSet<u32>,
     /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with.
     pads: BTreeMap<usize, FoldedPad>,
+    /// The layer norms the shared planner read over the channels (`fold_channel_norms`), by their node: each runs at its second
+    /// Transpose's place, reads the first Transpose's input `[N, C, W]`, the scale and the bias, and writes the second Transpose's result
+    /// ([`Which::LayerNormColumns`]).
+    norms: BTreeSet<usize>,
     /// The part of a seat's buffer a split Conv writes its parts to (`kernels::pointwise_split`, `conv_mma::conv_mma_split_rule`),
     /// `(offset, bytes)`: the largest any Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none
     /// splits ([`with_split_region`]).
@@ -394,6 +398,8 @@ struct Rules {
     grouping: bool,
     /// A Pad before a Conv is the Conv's padding (`fold_pads`).
     folding: bool,
+    /// A layer norm between two Transposes of the last two axes is one norm over the channels (`fold_channel_norms`).
+    norms: bool,
 }
 
 impl Rules {
@@ -401,6 +407,7 @@ impl Rules {
         placing: true,
         grouping: true,
         folding: true,
+        norms: true,
     };
 }
 
@@ -483,6 +490,7 @@ fn plan_of(
         elided,
         unstored,
         pads,
+        norms,
         half,
     } = plan_graph_list(program, &mut fused, rules, storage)?;
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
@@ -516,6 +524,7 @@ fn plan_of(
             elided,
             unstored,
             pads,
+            norms,
             split_region: (0, 0),
             half,
         },
@@ -530,11 +539,15 @@ struct ListPlan {
     elided: std::collections::BTreeSet<usize>,
     unstored: std::collections::BTreeSet<u32>,
     pads: BTreeMap<usize, FoldedPad>,
+    norms: BTreeSet<usize>,
     half: BTreeSet<u32>,
 }
 
-/// **The list a load runs: which Pads are a Conv's padding, which dispatches run as one, and which copies go** (the ADR-0045 amendments of
-/// 2026-11-30: a Pad is its Conv's padding, grouped steps, placed copies). First the shared `fold_pads`: a folded Pad's step leaves
+/// **The list a load runs: which layer norms run over the channels, which Pads are a Conv's padding, which dispatches run as one, and which
+/// copies go** (the ADR-0045 amendments of 2026-11-30: a Pad is its Conv's padding, grouped steps, placed copies). First the shared
+/// `fold_channel_norms`: a `Transpose -> LayerNorm -> Transpose` over `[N, C, W]` that the rule folds is one step of the norm's node at the
+/// second Transpose's place, reading the source, the scale and the bias and writing the second Transpose's result
+/// ([`Which::LayerNormColumns`]; [`columns_take`] is this backend's word). Then the shared `fold_pads`, over that list and its plan: a folded Pad's step leaves
 /// `fused.steps` and its Conv reads the Pad's input with the padding the answer names ([`conv_takes_a_pad`] is this backend's word). Then the
 /// shared `group_steps` decides which elementwise dispatches run as one chain and which follow a Conv in its epilogue;
 /// this backend says only what its kernels run ([`group_chain`], and [`conv_takes_a_tail`] for the Convs whose kernel has an epilogue). Then
@@ -574,6 +587,88 @@ fn plan_graph_list(
         .iter()
         .map(|(symbol, (least, _))| (*symbol, (*least, *least)))
         .collect();
+    let mut norms: BTreeSet<usize> = BTreeSet::new();
+    if rules.norms {
+        let mut stated = stated_steps(program, fused);
+        state_widths(
+            stated.iter_mut().map(|(_, step)| step),
+            &half_roots,
+            &fused.arena,
+        );
+        let node_steps: Vec<NodeStep> = stated
+            .iter()
+            .map(|(node, step)| NodeStep {
+                step: PlacedStep {
+                    copy: PlacedCopy::None,
+                    ..step.clone()
+                },
+                node: *node,
+            })
+            .collect();
+        // the columns kernel takes the source at the largest and at the smallest extents the load admits: the decision is the load's
+        let takes = |fold: &ChannelNorm| -> bool {
+            [largest, &smallest].into_iter().all(|symbols| {
+                program
+                    .dims_with(fold.source, symbols)
+                    .is_some_and(|source| columns_take(&source))
+            })
+        };
+        let folding = fold_channel_norms(program, &fused.arena, &views, &node_steps, takes);
+        refuse_stored_width(&folding)?;
+        if let Ok(ChannelNormFolding { folds, arena }) = folding
+            && !folds.is_empty()
+        {
+            // every fold names its three steps of the fused list (each is one dispatch of its step) and the second's result, or none is
+            // made
+            let step_of = |at: usize| -> Option<usize> {
+                let node = stated.get(at)?.0?;
+                fused.steps.iter().position(
+                    |step| matches!(step, FusedStep::Node { node: own, .. } if *own == node),
+                )
+            };
+            let named: Option<Vec<(usize, usize, usize, FusedStep)>> = folds
+                .iter()
+                .map(|fold| {
+                    let second = step_of(fold.second)?;
+                    let norm = stated.get(fold.norm)?.0?;
+                    let FusedStep::Node { write, .. } = fused.steps.get(second)? else {
+                        return None;
+                    };
+                    // the norm's node at the second Transpose's place, over the source, writing the second Transpose's result
+                    let step = FusedStep::Node {
+                        node: norm,
+                        reads: std::iter::once(fold.source)
+                            .chain(std::iter::once(fold.scale))
+                            .chain(fold.bias)
+                            .collect(),
+                        write: *write,
+                        epilogue: Epilogue::None,
+                        gather: None,
+                    };
+                    Some((step_of(fold.first)?, step_of(fold.norm)?, second, step))
+                })
+                .collect();
+            if let Some(named) = named {
+                for (_, _, second, step) in &named {
+                    if let FusedStep::Node { node, .. } = step {
+                        norms.insert(*node);
+                    }
+                    if let Some(slot) = fused.steps.get_mut(*second) {
+                        *slot = step.clone();
+                    }
+                }
+                let mut at = 0;
+                fused.steps.retain(|_| {
+                    at += 1;
+                    !named
+                        .iter()
+                        .any(|(first, norm, ..)| *first == at - 1 || *norm == at - 1)
+                });
+                fused.arena = arena;
+                sized = true;
+            }
+        }
+    }
     let mut pads: BTreeMap<usize, FoldedPad> = BTreeMap::new();
     if rules.folding {
         let mut stated = stated_steps(program, fused);
@@ -582,9 +677,9 @@ fn plan_graph_list(
             &half_roots,
             &fused.arena,
         );
-        let pad_steps: Vec<PadStep> = stated
+        let pad_steps: Vec<NodeStep> = stated
             .iter()
-            .map(|(node, step)| PadStep {
+            .map(|(node, step)| NodeStep {
                 step: PlacedStep {
                     copy: PlacedCopy::None,
                     ..step.clone()
@@ -708,7 +803,12 @@ fn plan_graph_list(
     };
     let roles: Vec<GroupRole> = (0..placed.len())
         .map(|at| {
-            if placed[at].copy != PlacedCopy::None {
+            // a layer norm over the channels is a member of no group
+            let column_norm = stated
+                .get(at)
+                .and_then(|(node, _)| *node)
+                .is_some_and(|node| norms.contains(&node));
+            if placed[at].copy != PlacedCopy::None || column_norm {
                 GroupRole::Other
             } else if head_at(at, largest) && head_at(at, &smallest) {
                 GroupRole::Head
@@ -881,6 +981,7 @@ fn plan_graph_list(
         elided,
         unstored,
         pads,
+        norms,
         half,
     })
 }
@@ -1285,6 +1386,10 @@ enum Which {
     LayerNorm,
     /// LayerNormalization-17, a block a row (the same arithmetic out of shared memory).
     LayerNormRows,
+    /// LayerNormalization-17 over axis 1 of `[N, C, W]`, a block so many columns (`graph_layernorm_columns{cols}_f32`, the count
+    /// `kernels::layernorm_columns_cols` names for the shape): a Transpose, a norm and a
+    /// Transpose the shared planner folded (`fold_channel_norms`), each column the rows kernel's arithmetic.
+    LayerNormColumns(u32),
     /// Softmax over the last axis, a block a row.
     SoftmaxRows,
     /// The softmax of rows short enough for a thread each (`graph_softmax_thread_f32`).
@@ -1363,6 +1468,8 @@ struct Kernels {
     reducesum: Function,
     layernorm: Function,
     layernorm_rows: Function,
+    /// The columns kernels, one for each count of columns a block ([`kernels::LAYERNORM_COLUMNS_COLS`]).
+    layernorm_columns: Vec<(u32, Function)>,
     softmax_rows: Function,
     softmax_thread: Function,
     transpose_swap: Function,
@@ -1500,6 +1607,13 @@ impl Kernels {
             reducesum: load(kernels::reducesum_f32(target, &[]))?,
             layernorm: load(kernels::layernorm_f32(target, &[]))?,
             layernorm_rows: load(kernels::layernorm_rows_f32(target, &[]))?,
+            layernorm_columns: kernels::LAYERNORM_COLUMNS_COLS
+                .iter()
+                .map(|cols| {
+                    load(kernels::layernorm_columns_f32(target, *cols, &[]))
+                        .map(|function| (*cols, function))
+                })
+                .collect::<Result<_, _>>()?,
             softmax_rows: load(kernels::softmax_rows_f32(target, &[]))?,
             softmax_thread: load(kernels::softmax_thread_f32(target, &[]))?,
             transpose_swap: load(kernels::transpose_swap_f32(target, &[]))?,
@@ -1589,6 +1703,12 @@ impl Kernels {
             Which::ReduceSum => &self.reducesum,
             Which::LayerNorm => &self.layernorm,
             Which::LayerNormRows => &self.layernorm_rows,
+            // every count the table names is built
+            Which::LayerNormColumns(cols) => self
+                .layernorm_columns
+                .iter()
+                .find(|(built, _)| *built == cols)
+                .map_or(&self.layernorm_rows, |(_, function)| function),
             Which::SoftmaxRows => &self.softmax_rows,
             Which::SoftmaxThread => &self.softmax_thread,
             Which::TransposeSwap => &self.transpose_swap,
@@ -1764,6 +1884,30 @@ fn conv_takes_a_tail(op: &GraphOp, folded: Option<&[u64; 4]>, x: &[u64], out: &[
         ),
         _ => false,
     }
+}
+
+/// **Whether the columns kernel runs a layer norm over the channels of a source of `source`'s dimensions** (`fold_channel_norms`): what this
+/// backend answers the shared rule. `kernels::layernorm_columns_f32` computes each column `(n, ., w)` with the layer norm rows kernel's
+/// operations in their order (`kernels::layernorm_rows_f32`, which is `kernels::layernorm_f32`'s bit for bit), so it takes `[N, C, W]` of
+/// at most [`kernels::LAYERNORM_COLUMNS_MAX_C`] channels (its tile in shared memory), rows of at least [`kernels::LAYERNORM_COLUMNS_MIN_W`]
+/// (below it the kernel only ties the swaps and the rows norm), no extent zero, the elements and the launch's threads under the graph
+/// kernels' limit. The choice, and the columns a block (`kernels::layernorm_columns_cols`), are the shape's alone, never the batch's or the
+/// call's: both sides of the gate answer the same bits (`the_columns_layernorm_answers_the_swaps_and_the_rows_norms_bytes`).
+fn columns_take(source: &[u64]) -> bool {
+    let &[n, c, w] = source else {
+        return false;
+    };
+    let threads = n
+        .checked_mul(w.div_ceil(u64::from(kernels::layernorm_columns_cols(c, w))))
+        .and_then(|blocks| blocks.checked_mul(u64::from(kernels::GRAPH_KERNEL_BLOCK)));
+    let elements = n.checked_mul(c).and_then(|nc| nc.checked_mul(w));
+    n > 0
+        && w >= kernels::LAYERNORM_COLUMNS_MIN_W
+        && c > 0
+        && c <= kernels::LAYERNORM_COLUMNS_MAX_C
+        && [threads, elements]
+            .iter()
+            .all(|count| count.is_some_and(|count| count < kernels::ELEMENT_LIMIT))
 }
 
 /// **Whether a Conv's kernel reads a Pad before it as its own padding to the Pad's bits** (the ADR-0045 amendment of 2026-11-30, a Pad is its
@@ -2221,6 +2365,7 @@ fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
         | Which::BatchNorm
         | Which::LayerNorm
         | Which::LayerNormRows
+        | Which::LayerNormColumns(_)
         | Which::Gather
         | Which::Pad
         | Which::ResizeLinear => vec![read(0), out],
@@ -2332,6 +2477,7 @@ fn stored_kernel(
         Which::ReduceSum => kernels::reducesum_f32(target, widths),
         Which::LayerNorm => kernels::layernorm_f32(target, widths),
         Which::LayerNormRows => kernels::layernorm_rows_f32(target, widths),
+        Which::LayerNormColumns(cols) => kernels::layernorm_columns_f32(target, cols, widths),
         Which::SoftmaxRows => kernels::softmax_rows_f32(target, widths),
         Which::SoftmaxThread => kernels::softmax_thread_f32(target, widths),
         Which::TransposeSwap => kernels::transpose_swap_f32(target, widths),
@@ -2780,7 +2926,7 @@ fn launch_all(
                     Arg::View(&write),
                 ]);
             }
-            Which::LayerNorm | Which::LayerNormRows => {
+            Which::LayerNorm | Which::LayerNormRows | Which::LayerNormColumns(_) => {
                 // without a bias the scale stands in: the kernel reads the bias only when told
                 let bias = reads.get(2).unwrap_or(&reads[1]);
                 args.extend([
@@ -4261,6 +4407,8 @@ fn prepare(
                 node, reads, write, ..
             } => {
                 let folded = plan.pads.get(node);
+                // a layer norm the load reads over the channels (`fold_channel_norms`): its step reads `[N, C, W]`
+                let over_channels = plan.norms.contains(node);
                 let node = program
                     .nodes
                     .get(*node)
@@ -4828,6 +4976,32 @@ fn prepare(
                         let n = *x.last().ok_or(NvidiaGraphError::Invalid("reduce rank"))?;
                         launch.kernel = Which::ReduceSum;
                         launch.words = vec![word(n)?, word(total)?];
+                    }
+                    GraphOp::LayerNorm { epsilon } if over_channels => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (&[n, c, w], true) = (x.as_slice(), columns_take(&x)) else {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "a layer norm over the channels the columns kernel does not take",
+                            ));
+                        };
+                        // a block so many columns of a row as the shape's table names: the grid is the rows' tiles, the shared memory the
+                        // tile and its statistics
+                        let cols = kernels::layernorm_columns_cols(c, w);
+                        let blocks_w = w.div_ceil(u64::from(cols));
+                        launch.kernel = Which::LayerNormColumns(cols);
+                        launch.total = n * blocks_w * u64::from(kernels::GRAPH_KERNEL_BLOCK);
+                        launch.shared =
+                            u32::try_from(kernels::layernorm_columns_shared_bytes(c, cols))
+                                .map_err(|_| {
+                                    NvidiaGraphError::Unsupported("a layer-norm column")
+                                })?;
+                        launch.words = vec![
+                            word(c)?,
+                            word(w)?,
+                            word(blocks_w)?,
+                            *epsilon,
+                            u32::from(reads.len() == 3),
+                        ];
                     }
                     GraphOp::LayerNorm { epsilon } => {
                         let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
@@ -7106,6 +7280,115 @@ mod tests {
             &[1, 8, 10, 10],
             &[1, 16, 12, 14],
         ));
+    }
+
+    /// **A layer norm between two swaps of the last two axes is one launch over the channels** (the shared `fold_channel_norms`, with this
+    /// backend's [`columns_take`]): Supertonic-3's `Transpose -> LayerNorm -> Transpose` over `[1, C, 160]` with a scale and a bias, behind a
+    /// Mul and before a Relu, is one step of the norm's node at the second Transpose's place, reading the Mul's result, the scale and the bias
+    /// and writing the second Transpose's result, under `f32` and under half storage; neither Transpose is a step, the Relu is no member of a
+    /// group with it, and the plan's arena is no larger. A load without the rule keeps the three steps; 1,024 channels (past the columns
+    /// kernel's tile) and a row of 96 (below its gate, `kernels::LAYERNORM_COLUMNS_MIN_W`) keep them too.
+    ///
+    /// **Mutation.** Leave a Transpose in the list, let the folded step read the norm's input, take any channel count, or let the folded norm
+    /// head a group: an assertion fails.
+    #[test]
+    fn a_norm_between_two_swaps_is_one_launch_over_the_channels() {
+        let program = |c: u64, w: u64| {
+            written_program(
+                &[
+                    &[1, c, w],
+                    &[c],
+                    &[c],
+                    &[1, c, w],
+                    &[1, w, c],
+                    &[1, w, c],
+                    &[1, c, w],
+                    &[1, c, w],
+                ],
+                2,
+                vec![
+                    (GraphOp::Mul, vec![0, 0]),
+                    (
+                        GraphOp::Transpose {
+                            perm: vec![0, 2, 1],
+                        },
+                        vec![3],
+                    ),
+                    (
+                        GraphOp::LayerNorm {
+                            epsilon: 1e-6_f32.to_bits(),
+                        },
+                        vec![4, 1, 2],
+                    ),
+                    (
+                        GraphOp::Transpose {
+                            perm: vec![0, 2, 1],
+                        },
+                        vec![5],
+                    ),
+                    (GraphOp::Relu, vec![6]),
+                ],
+            )
+        };
+        let plan_with = |program: &GraphProgram, norms: bool, storage: kernels::Stored| {
+            plan_of(
+                program,
+                &[],
+                Vec::new(),
+                Rules {
+                    norms,
+                    ..Rules::ALL
+                },
+                Target::Sm121a,
+                storage,
+            )
+            .expect("a plan")
+        };
+        let nodes_of = |plan: &Plan| -> Vec<(usize, Vec<u32>, u32)> {
+            plan.fused
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    FusedStep::Node {
+                        node, reads, write, ..
+                    } => Some((*node, reads.clone(), *write)),
+                    FusedStep::PortCopy { .. } => None,
+                })
+                .collect()
+        };
+        for storage in [kernels::Stored::F32, kernels::Stored::F16] {
+            let (folded, kept) = (
+                plan_with(&program(512, 160), true, storage),
+                plan_with(&program(512, 160), false, storage),
+            );
+            assert_eq!(folded.norms, BTreeSet::from([2]), "{storage:?}");
+            assert_eq!(
+                nodes_of(&folded),
+                [(0, vec![0, 0], 3), (2, vec![3, 1, 2], 6), (4, vec![6], 7)],
+                "{storage:?}"
+            );
+            assert!(folded.groups.is_empty(), "{storage:?}: {:?}", folded.groups);
+            assert!(
+                folded.fused.arena.arena_bytes_per_seat <= kept.fused.arena.arena_bytes_per_seat
+            );
+            assert!(kept.norms.is_empty());
+            assert_eq!(nodes_of(&kept).len(), 5);
+            assert!(
+                plan_with(&program(1024, 160), true, storage)
+                    .norms
+                    .is_empty()
+            );
+            // a row below the columns kernel's gate keeps its swaps
+            assert!(plan_with(&program(512, 96), true, storage).norms.is_empty());
+        }
+        assert!(!columns_take(&[2, 512, 96]));
+        assert!(columns_take(&[1, 512, 160]));
+        assert!(columns_take(&[2, 512, 160]));
+        assert!(!columns_take(&[1, 512, 159]));
+        assert!(columns_take(&[1, 1, 256]));
+        assert!(!columns_take(&[1, 513, 160]));
+        assert!(!columns_take(&[0, 512, 160]));
+        assert!(!columns_take(&[1, 1, 512, 160]));
     }
 
     /// **A border Pad before Supertonic-3's one-row depthwise Conv is the Conv's padding** (the ADR-0045 amendment of 2026-11-30, a Pad is its

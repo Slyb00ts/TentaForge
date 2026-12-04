@@ -798,6 +798,7 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
                 placing,
                 grouping,
                 folding: grouping && placing,
+                norms: grouping && placing,
             }
         });
     let card = open_card();
@@ -849,8 +850,11 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
 }
 
 /// **The Supertonic voice's four graphs answer the same bytes under each rule of the shared planner**: the duration predictor and the text
-/// encoder at 128 ids, the vector estimator and the vocoder at the first latent bucket, each loaded under no rule, with the groups alone, with
-/// the placed copies alone and with both; two requests of pseudo-random inputs at every port answer every output byte for byte, and each load
+/// encoder at 128 ids, the vector estimator at the first latent bucket and at 160 (past the columns kernel's gate, where its norms over the
+/// channels fold) and the vocoder at the first latent bucket (its norms over the channels are `[1, 512, 576]`, the latent's 96 frames
+/// six times, so they fold there), each loaded under no rule, with the groups alone, with
+/// the placed copies alone and with both (and with both the folds of the Pads and of the norms over the channels); two requests of pseudo-random
+/// inputs at every port answer every output byte for byte, and each load
 /// runs the launches this test names.
 ///
 /// **Mutation.** As [`each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it`]'s.
@@ -858,7 +862,7 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
 #[ignore = "opens the card"]
 fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
     const TEXT: &[(&str, u64)] = &[("batch_size", 1), ("text_length", 128)];
-    let models: [PlannedModel; 4] = [
+    let models: [PlannedModel; 5] = [
         (
             "onnx/tts-supertonic-3/duration_predictor.onnx",
             TEXT,
@@ -878,10 +882,20 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
             ],
             [913, 645, 875, 579],
         ),
+        // past the columns kernel's gate: the norms over the channels fold
+        (
+            "onnx/tts-supertonic-3/vector_estimator.onnx",
+            &[
+                ("batch_size", 1),
+                ("text_length", 128),
+                ("latent_length", 160),
+            ],
+            [913, 645, 875, 509],
+        ),
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
             &[("batch_size", 1), ("latent_length", 96)],
-            [153, 81, 153, 71],
+            [153, 81, 153, 51],
         ),
     ];
     let rules =
@@ -890,6 +904,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 placing,
                 grouping,
                 folding: grouping && placing,
+                norms: grouping && placing,
             }
         });
     let card = open_card();
@@ -1071,12 +1086,19 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
     }
 }
 
+/// The vector estimator's `Transpose -> LayerNorm -> Transpose` sites the load runs as one norm over the channels (`fold_channel_norms`):
+/// 35 of its 36. The 36th spans 21 dispatches (its norm 8 after the first Transpose, its second Transpose 13 after the norm), and its source
+/// held to the second Transpose's place grows the arena past the plan before the rule, so the planner keeps its three dispatches.
+const ESTIMATOR_CHANNEL_NORMS: usize = 35;
+
 /// **A row of the vector estimator's two-row request answers its own one-row request's bytes**: the host serves a voice's rows as one
 /// request of `batch_size` rows (`supertonic_road`, "a row of a batch is its own request's call"), so a split's parts must be a function of
 /// one image, not of the images of a launch. A two-row request of pseudo-random inputs is cut by its first axis into its two rows, each
 /// called alone on the one-row load; each answers its half of the two-row output, byte for byte, under the exact kernels, the pairs and
 /// one term. The two-row load runs split launches on a target whose table splits: the exact kernels' pointwise split
-/// (`kernels::pointwise_split`), and under either 16-bit mode the matrix unit's (`conv_mma::conv_mma_split_rule`).
+/// (`kernels::pointwise_split`), and under either 16-bit mode the matrix unit's (`conv_mma::conv_mma_split_rule`); in every mode its 28
+/// border Pads are their Convs' padding. At a latent of 96 (below the columns kernel's gate, `kernels::LAYERNORM_COLUMNS_MIN_W`) no norm
+/// runs over the channels, at a latent of 160 [`ESTIMATOR_CHANNEL_NORMS`] of them do.
 ///
 /// **Mutation.** Choose the parts by the pixels of every image of the launch (`total / filters`): the one-row load splits where the two-row
 /// load does not, and a row differs.
@@ -1090,97 +1112,109 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
     };
     let card = open_card();
     let target = card_target(&card).expect("a known card");
-    let load = |rows: u64| {
-        load_file(
-            &card,
-            &file,
-            &[
-                ("batch_size", rows),
-                ("text_length", 128),
-                ("latent_length", 96),
-            ],
-            1,
-        )
-    };
-    let (one, two) = (load(1), load(2));
-    let mut rng = Rng(0x5eed_5917_c0de_0005);
-    let pair = two.port_frames(&mut rng);
-    for port in 0..two.program.input_count {
-        assert_eq!(
-            two.input_tensor(port).0.shape[0],
-            2,
-            "input {port} leads with the rows"
-        );
-    }
-    // the matrix unit's rows split the estimator's 2048 -> 512 at 96 positions (k 2048, 16 tiles of one image) where the target has rows
-    let mma_splits_here = conv_mma::conv_mma_split_rule(target, 2048, 512, 96).is_some();
-    for operands in [
-        Operands(None),
-        conv_mma::ConvMmaOperands::HalfPair.into(),
-        conv_mma::ConvMmaOperands::Half.into(),
+    // below the columns kernel's gate no norm folds; from it the estimator's norms run over the channels
+    for (latent, norms) in [
+        (96, 0),
+        (kernels::LAYERNORM_COLUMNS_MIN_W, ESTIMATOR_CHANNEL_NORMS),
     ] {
-        let mut claim = two.claim(1, false, operands);
-        let together = two
-            .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
-            .remove(0);
-        let launches = &claim
-            .run
-            .as_ref()
-            .and_then(|run| run.prepared.as_ref())
-            .expect("prepared")
-            .launches;
-        let count = |which: fn(&Which) -> bool| {
-            launches
-                .iter()
-                .filter(|launch| which(&launch.kernel))
-                .count()
+        let load = |rows: u64| {
+            load_file(
+                &card,
+                &file,
+                &[
+                    ("batch_size", rows),
+                    ("text_length", 128),
+                    ("latent_length", latent),
+                ],
+                1,
+            )
         };
-        let (pointwise_splits, mma_splits, edges) = (
-            count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
-            count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
-            count(|kernel| matches!(kernel, Which::ConvEdge)),
-        );
-        if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
-            assert!(
-                pointwise_splits > 0,
-                "the two-row estimator runs split launches"
+        let (one, two) = (load(1), load(2));
+        let mut rng = Rng(0x5eed_5917_c0de_0005);
+        let pair = two.port_frames(&mut rng);
+        for port in 0..two.program.input_count {
+            assert_eq!(
+                two.input_tensor(port).0.shape[0],
+                2,
+                "input {port} leads with the rows"
             );
         }
-        assert!(
-            (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
-            "{:?}: {mma_splits} split matrix-unit launches",
-            operands.0
-        );
-        assert_eq!(
-            edges, 28,
-            "{:?}: the estimator's 28 border Pads are the padding of their Convs",
-            operands.0
-        );
-        let mut alone_claim = one.claim(1, false, operands);
-        for row in 0..2 {
-            let half: Vec<Vec<u8>> = pair
-                .iter()
-                .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
-                .collect();
-            let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
-            for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
-                assert_eq!(
-                    whole.len(),
-                    own.len() * 2,
-                    "output {port} leads with the rows"
-                );
+        // the matrix unit's rows split the estimator's 2048 -> 512 at the latent's positions (k 2048, 16 tiles of one image) where the target has rows
+        let mma_splits_here = conv_mma::conv_mma_split_rule(target, 2048, 512, latent).is_some();
+        for operands in [
+            Operands(None),
+            conv_mma::ConvMmaOperands::HalfPair.into(),
+            conv_mma::ConvMmaOperands::Half.into(),
+        ] {
+            let mut claim = two.claim(1, false, operands);
+            let together = two
+                .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
+                .remove(0);
+            let launches = &claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches;
+            let count = |which: fn(&Which) -> bool| {
+                launches
+                    .iter()
+                    .filter(|launch| which(&launch.kernel))
+                    .count()
+            };
+            let (pointwise_splits, mma_splits, edges, columns) = (
+                count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
+                count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
+                count(|kernel| matches!(kernel, Which::ConvEdge)),
+                count(|kernel| matches!(kernel, Which::LayerNormColumns(_))),
+            );
+            if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
                 assert!(
-                    whole[row * own.len()..(row + 1) * own.len()] == own[..],
-                    "{:?}: row {row} of output {port} differs from its one-row request",
-                    operands.0
+                    pointwise_splits > 0,
+                    "the two-row estimator runs split launches"
                 );
             }
+            assert!(
+                (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
+                "{:?}: {mma_splits} split matrix-unit launches",
+                operands.0
+            );
+            assert_eq!(
+                edges, 28,
+                "{:?}: the estimator's 28 border Pads are the padding of their Convs",
+                operands.0
+            );
+            assert_eq!(
+                columns, norms,
+                "latent {latent} {:?}: the estimator's norms between two swaps run over the channels",
+                operands.0
+            );
+            let mut alone_claim = one.claim(1, false, operands);
+            for row in 0..2 {
+                let half: Vec<Vec<u8>> = pair
+                    .iter()
+                    .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
+                    .collect();
+                let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
+                for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
+                    assert_eq!(
+                        whole.len(),
+                        own.len() * 2,
+                        "output {port} leads with the rows"
+                    );
+                    assert!(
+                        whole[row * own.len()..(row + 1) * own.len()] == own[..],
+                        "latent {latent} {:?}: row {row} of output {port} differs from its one-row request",
+                        operands.0
+                    );
+                }
+            }
+            eprintln!(
+                "{path} latent {latent} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads folded, {columns} \
+                 norms over the channels, both rows equal their one-row requests",
+                operands.0
+            );
         }
-        eprintln!(
-            "{path} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads folded, both rows \
-             equal their one-row requests",
-            operands.0
-        );
     }
 }
 
@@ -1575,6 +1609,178 @@ fn edge_padded_rows(card: &Arc<Card>, rules: Rules) -> Loaded {
         plan,
         weights,
         seats: 2,
+    }
+}
+
+/// Supertonic-3's estimator norm over the channels, loaded under `rules` with the arena's float values stored as `storage` says: two
+/// inputs, `[2, 512, 200]` and `[2, 37, 170]` (both rows past the columns kernel's gate, `kernels::LAYERNORM_COLUMNS_MIN_W`; the second's
+/// last column tile short, channels past and short of the
+/// sum's four-element steps), each squared (the estimator's `Mul`), then `Transpose(perm = [0, 2, 1])`, a LayerNormalization over the
+/// last axis and `Transpose(perm = [0, 2, 1])` back: the first with a bias and a Relu behind it, the second with no bias, its second
+/// Transpose writing the output port. Scales and biases pseudo-random, the scales around one.
+fn channel_normed_rows(card: &Arc<Card>, rules: Rules, storage: kernels::Stored) -> Loaded {
+    use tenta_schedule::graph::{Dim, GraphNode};
+    // input 0, input 1, the first norm's scale and bias, the second's scale
+    let mut dims: Vec<Vec<u64>> = vec![
+        vec![2, 512, 200],
+        vec![2, 37, 170],
+        vec![512],
+        vec![512],
+        vec![37],
+    ];
+    let mut nodes = Vec::new();
+    let mut node = |dims: &mut Vec<Vec<u64>>, op: GraphOp, operands: Vec<u32>, result: Vec<u64>| {
+        let value = u32::try_from(dims.len()).unwrap();
+        dims.push(result);
+        nodes.push(GraphNode {
+            op,
+            dtype: 66,
+            operands,
+            result: value,
+        });
+        value
+    };
+    let swap = || GraphOp::Transpose {
+        perm: vec![0, 2, 1],
+    };
+    let norm = GraphOp::LayerNorm {
+        epsilon: 1e-5_f32.to_bits(),
+    };
+    let mut outputs = Vec::new();
+    for (input, (c, w), weights) in [(0, (512, 200), vec![2, 3]), (1, (37, 170), vec![4])] {
+        let squared = node(&mut dims, GraphOp::Mul, vec![input, input], vec![2, c, w]);
+        let moved = node(&mut dims, swap(), vec![squared], vec![2, w, c]);
+        let operands: Vec<u32> = std::iter::once(moved).chain(weights).collect();
+        let normed = node(&mut dims, norm.clone(), operands, vec![2, w, c]);
+        let back = node(&mut dims, swap(), vec![normed], vec![2, c, w]);
+        outputs.push(if input == 0 {
+            node(&mut dims, GraphOp::Relu, vec![back], vec![2, c, w])
+        } else {
+            back
+        });
+    }
+    let program = GraphProgram {
+        input_count: 2,
+        weight_count: 3,
+        dtypes: vec![66; dims.len()],
+        dims: dims
+            .iter()
+            .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+            .collect(),
+        expressions: Vec::new(),
+        nodes,
+        outputs,
+        input_symbols: vec![vec![0; 3]; 2],
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let mut rng = Rng(0x0c4a_77e1_5e0d_a7a5);
+    let mut span = Vec::new();
+    let mut offsets = Vec::new();
+    for (at, weight) in dims[2..5].iter().enumerate() {
+        offsets.push(span.len() as u64);
+        let count: u64 = weight.iter().product();
+        // a scale around one, a bias around zero
+        let base = if at == 1 { 0.0 } else { 1.0 };
+        span.extend((0..count).flat_map(|_| (base + rng.unit()).to_le_bytes()));
+        span.resize(span.len().next_multiple_of(64), 0);
+    }
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            offsets,
+            rules,
+            card_target(card).expect("a known card"),
+            storage,
+        )
+        .expect("a plan"),
+    );
+    let weights = card.alloc(span.len()).expect("weights");
+    weights.write(&span).expect("written");
+    Loaded {
+        card: Arc::clone(card),
+        program: Arc::new(program),
+        plan,
+        weights,
+        seats: 2,
+    }
+}
+
+/// **A layer norm read over the channels answers the bytes of the two Transposes and the norm** (the shared `fold_channel_norms`, on this
+/// backend's columns kernel): [`channel_normed_rows`] loaded without the rule and with it answers every output byte for byte, for two
+/// requests alone and both in one call on two seats, under `f32` storage (both sites folded, each one launch of
+/// `graph_layernorm_columns{cols}_f32` where it was two swaps and a rows norm) and under half storage (the first site folded; the second keeps
+/// its three launches, its second Transpose rounding nothing into the `f32` port the norm's binary16 result is widened into).
+///
+/// **Mutation.** Sum a column in another order, divide by another count, read the scale by the column instead of the channel, store a
+/// column past the row's end, or fold the second site under half storage: an output differs or a count does.
+#[test]
+#[ignore = "opens the card"]
+fn a_norm_read_over_the_channels_answers_the_swaps_bytes() {
+    let card = open_card();
+    let mut rng = Rng(0x0c4a_77e1_5e0d_a7a6);
+    for (storage, sites) in [(kernels::Stored::F32, 2), (kernels::Stored::F16, 1)] {
+        let kept = channel_normed_rows(
+            &card,
+            Rules {
+                norms: false,
+                ..Rules::ALL
+            },
+            storage,
+        );
+        let folded = channel_normed_rows(&card, Rules::ALL, storage);
+        assert!(kept.plan.norms.is_empty());
+        assert_eq!(folded.plan.norms.len(), sites, "{storage:?}");
+        let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| kept.port_frames(&mut rng)).collect();
+        let answers = |model: &Loaded| -> (Vec<Vec<Vec<u8>>>, Vec<Which>) {
+            let mut claim = model.claim(1, false, false);
+            let alone: Vec<Vec<Vec<u8>>> = (0..inputs.len())
+                .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                .collect();
+            let mut pair = model.claim(2, false, false);
+            let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+            assert!(
+                together[0] == alone[1] && together[1] == alone[0],
+                "{storage:?}: two requests of one call differ from the requests alone"
+            );
+            let launches = claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches
+                .iter()
+                .map(|launch| launch.kernel)
+                .collect();
+            (alone, launches)
+        };
+        let (want, with_swaps) = answers(&kept);
+        let (got, without) = answers(&folded);
+        let columns = without
+            .iter()
+            .filter(|kernel| matches!(kernel, Which::LayerNormColumns(_)))
+            .count();
+        assert_eq!(columns, sites, "{storage:?}: {without:?}");
+        assert_eq!(
+            with_swaps.len(),
+            without.len() + 2 * sites,
+            "{storage:?}: {with_swaps:?}"
+        );
+        assert!(want[0] != want[1], "the requests answer differently");
+        for (request, (want, got)) in want.iter().zip(&got).enumerate() {
+            for (port, (want, got)) in want.iter().zip(got).enumerate() {
+                assert!(
+                    want == got,
+                    "{storage:?}, request {request}, output {port}: the norm over the channels answers other bytes"
+                );
+            }
+        }
+        eprintln!(
+            "{storage:?}: {sites} norms over the channels, {} launches where there were {}, the bytes of the swaps alone and on two seats",
+            without.len(),
+            with_swaps.len()
+        );
     }
 }
 
@@ -2196,5 +2402,284 @@ fn a_batch_normalization_runs_as_a_chain_and_answers_the_oracle() {
             together[1 - k][0] == alone[k][0],
             "request {k}: in one call of two, not the bytes alone"
         );
+    }
+}
+
+/// The two roads of a layer norm over the channels of `[N, C, W]` on the card, at one stored width for every activation (`f32`, or
+/// binary16 under `half`): the two swaps and the rows norm a load without `fold_channel_norms` runs, and the columns kernel of each count a
+/// block ([`kernels::LAYERNORM_COLUMNS_COLS`]) the folded load runs. Pseudo-random input, scale around one and bias around zero, `f32`.
+struct ColumnRoads {
+    stream: crate::driver::Stream,
+    swap: Function,
+    rows_norm: Function,
+    columns: Vec<(u32, Function)>,
+    dims: [u64; 3],
+    buffers: [DeviceBuffer; 7],
+    bytes: usize,
+}
+
+impl ColumnRoads {
+    const EPSILON: f32 = 1e-6;
+
+    fn new(card: &Arc<Card>, dims: [u64; 3], half: bool, rng: &mut Rng) -> Self {
+        let target = card_target(card).expect("a known card");
+        let widths: &[kernels::Stored] = if half {
+            &[kernels::Stored::F16, kernels::Stored::F16]
+        } else {
+            &[]
+        };
+        let function = |kernel: crate::emitter::PtxKernel| {
+            card.load_ptx(kernel.image.text())
+                .expect("a module")
+                .function(&kernel.descriptor.name)
+                .expect("a function")
+        };
+        let [n, c, w] = dims;
+        let elements = (n * c * w) as usize;
+        let input: Vec<u8> = if half {
+            // finite binary16 values of either sign, magnitudes about 2^-5 to 2^5
+            (0..elements)
+                .flat_map(|_| {
+                    let bits = ((rng.unit() + 0.5) * 1_048_576.0) as u32;
+                    let value = ((bits & 1) << 15)
+                        | ((10 + (bits >> 1) % 11) << 10)
+                        | ((bits >> 5) & 0x3ff);
+                    (value as u16).to_le_bytes()
+                })
+                .collect()
+        } else {
+            (0..elements)
+                .flat_map(|_| (rng.unit() * 4.0).to_le_bytes())
+                .collect()
+        };
+        let upload = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len()).expect("a buffer");
+            buffer.write(bytes).expect("written");
+            buffer
+        };
+        let floats =
+            |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let bytes = elements * if half { 2 } else { 4 };
+        let x = upload(&input);
+        let scale = upload(&floats((0..c).map(|_| 1.0 + rng.unit()).collect()));
+        let bias = upload(&floats((0..c).map(|_| rng.unit()).collect()));
+        let scratch = || card.alloc(bytes).expect("a buffer");
+        Self {
+            stream: card
+                .create_stream(crate::driver::StreamKind::blocking())
+                .expect("a stream"),
+            swap: function(kernels::transpose_swap_f32(target, widths).unwrap()),
+            rows_norm: function(kernels::layernorm_rows_f32(target, widths).unwrap()),
+            columns: kernels::LAYERNORM_COLUMNS_COLS
+                .iter()
+                .map(|cols| {
+                    (
+                        *cols,
+                        function(kernels::layernorm_columns_f32(target, *cols, widths).unwrap()),
+                    )
+                })
+                .collect(),
+            dims,
+            buffers: [x, scale, bias, scratch(), scratch(), scratch(), scratch()],
+            bytes,
+        }
+    }
+
+    /// The swap of `[N, a, b]` in `from` to `[N, b, a]` in `to`.
+    fn swap(&self, from: usize, to: usize, a: u64, b: u64) {
+        use crate::driver::Arg;
+        let word = |v: u64| u32::try_from(v).unwrap();
+        let config =
+            kernels::launch_config(kernels::transpose_swap_threads(self.dims[0], a, b)).unwrap();
+        self.swap
+            .launch(
+                config.grid,
+                config.block,
+                0,
+                &[
+                    Arg::Ptr(&self.buffers[from]),
+                    Arg::Ptr(&self.buffers[to]),
+                    Arg::U32(word(a)),
+                    Arg::U32(word(b)),
+                    Arg::U32(word(b.div_ceil(32))),
+                    Arg::U32(word(a.div_ceil(32))),
+                ],
+                Some(&self.stream),
+            )
+            .expect("a swap");
+    }
+
+    /// The unfolded road into buffer 5: the first swap, the rows norm, the swap back.
+    fn rows(&self) {
+        use crate::driver::Arg;
+        let [n, c, w] = self.dims;
+        let word = |v: u64| u32::try_from(v).unwrap();
+        self.swap(0, 3, c, w);
+        self.rows_norm
+            .launch(
+                [word(n * w), 1, 1],
+                [kernels::GRAPH_KERNEL_BLOCK, 1, 1],
+                word(kernels::layernorm_rows_shared_bytes(c)),
+                &[
+                    Arg::Ptr(&self.buffers[3]),
+                    Arg::Ptr(&self.buffers[1]),
+                    Arg::Ptr(&self.buffers[2]),
+                    Arg::Ptr(&self.buffers[4]),
+                    Arg::U32(word(c)),
+                    Arg::U32(word(n * w)),
+                    Arg::U32(Self::EPSILON.to_bits()),
+                    Arg::U32(1),
+                ],
+                Some(&self.stream),
+            )
+            .expect("the rows norm");
+        self.swap(4, 5, w, c);
+    }
+
+    /// The folded road into buffer 6: the columns kernel of `cols` columns a block.
+    fn columns(&self, cols: u32) {
+        use crate::driver::Arg;
+        let [n, c, w] = self.dims;
+        let word = |v: u64| u32::try_from(v).unwrap();
+        let kernel = &self
+            .columns
+            .iter()
+            .find(|(built, _)| *built == cols)
+            .expect("a built count")
+            .1;
+        let blocks_w = w.div_ceil(u64::from(cols));
+        kernel
+            .launch(
+                [word(n * blocks_w), 1, 1],
+                [kernels::GRAPH_KERNEL_BLOCK, 1, 1],
+                word(kernels::layernorm_columns_shared_bytes(c, cols)),
+                &[
+                    Arg::Ptr(&self.buffers[0]),
+                    Arg::Ptr(&self.buffers[1]),
+                    Arg::Ptr(&self.buffers[2]),
+                    Arg::Ptr(&self.buffers[6]),
+                    Arg::U32(word(c)),
+                    Arg::U32(word(w)),
+                    Arg::U32(word(blocks_w)),
+                    Arg::U32(Self::EPSILON.to_bits()),
+                    Arg::U32(1),
+                ],
+                Some(&self.stream),
+            )
+            .expect("the columns norm");
+    }
+
+    /// Buffer `at` filled with `0xFF` bytes once the stream is done (a NaN in `f32` and in binary16): a store a road skips answers no
+    /// earlier road's bytes.
+    fn poison(&self, at: usize) {
+        self.stream.synchronize().unwrap();
+        self.buffers[at].write(&vec![0xFF_u8; self.bytes]).unwrap();
+    }
+
+    /// Buffer `at`'s bytes once the stream is done.
+    fn read(&self, at: usize) -> Vec<u8> {
+        self.stream.synchronize().unwrap();
+        let mut bytes = vec![0_u8; self.bytes];
+        self.buffers[at].read(&mut bytes).unwrap();
+        bytes
+    }
+}
+
+/// **The columns layer norm answers the bytes of the two swaps and the rows norm on both sides of its gate** (`fold_channel_norms`,
+/// `kernels::LAYERNORM_COLUMNS_MIN_W`; permanent: the shape decides whether a load folds, so both forms must stay one set of bits):
+/// `[N, C, W]` at `C` 512, 255 and 37 (a remainder past the fourth channel), `W` 96 (below the gate), 160 (at it), 161, 256 and 300 (a
+/// short last tile at every count past one), `N` 1 and 2, every activation `f32` and every one binary16. The columns kernel of every count
+/// a block, the table's among them (`kernels::layernorm_columns_cols`), writes into a buffer of `0xFF` bytes the bytes the swaps and the
+/// rows norm wrote.
+///
+/// **Mutation.** Sum a column in another order, divide by another count, read the scale by the column, round a binary16 store another
+/// way, skip the last tile's stores or the remainder's channels: a count's bytes differ.
+#[test]
+#[ignore = "opens the card"]
+fn the_columns_layernorm_answers_the_swaps_and_the_rows_norms_bytes() {
+    let card = open_card();
+    let mut rng = Rng(0x7135_c01a_0b5e_0002);
+    for c in [512_u64, 255, 37] {
+        for w in [96_u64, kernels::LAYERNORM_COLUMNS_MIN_W, 161, 256, 300] {
+            for n in [1_u64, 2] {
+                for half in [false, true] {
+                    let roads = ColumnRoads::new(&card, [n, c, w], half, &mut rng);
+                    roads.poison(5);
+                    roads.rows();
+                    let want = roads.read(5);
+                    assert!(want.iter().any(|byte| *byte != 0xFF));
+                    for cols in kernels::LAYERNORM_COLUMNS_COLS {
+                        roads.poison(6);
+                        roads.columns(cols);
+                        assert!(
+                            roads.read(6) == want,
+                            "N {n} C {c} W {w} half {half}: {cols} columns a block answer other bytes"
+                        );
+                    }
+                    assert!(
+                        kernels::LAYERNORM_COLUMNS_COLS
+                            .contains(&kernels::layernorm_columns_cols(c, w))
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// **The columns layer norm against the two swaps and the rows norm, timed on the card** (diagnostic, never a gate; the source of
+/// `kernels::layernorm_columns_cols` and `kernels::LAYERNORM_COLUMNS_MIN_W`): `[N, 512, W]` for W 96, 160 and 256 and N 1 and 2, `f32`,
+/// each road captured as one graph of 64 repetitions and replayed 20 times between two events; the time a call is the replays' over their
+/// calls (a road's launches with their gaps inside the graph). The bytes are
+/// [`the_columns_layernorm_answers_the_swaps_and_the_rows_norms_bytes`]'s.
+#[test]
+#[ignore = "opens the card"]
+fn the_columns_layernorm_times_against_the_swaps_and_the_rows_norm() {
+    let card = open_card();
+    let mut rng = Rng(0x7135_c01a_0b5e_0001);
+    for w in [96_u64, 160, 256] {
+        for n in [1_u64, 2] {
+            let roads = ColumnRoads::new(&card, [n, 512, w], false, &mut rng);
+            // a road's microseconds a call: 64 calls captured once, the graph replayed 20 times
+            let timed = |road: &dyn Fn()| -> f64 {
+                road();
+                roads.stream.synchronize().unwrap();
+                let capture = roads.stream.begin_capture().unwrap().expect("a capture");
+                for _ in 0..64 {
+                    road();
+                }
+                let graph = capture.end().unwrap().instantiate().unwrap();
+                graph.launch(&roads.stream).unwrap();
+                roads.stream.synchronize().unwrap();
+                let (start, end) = (card.create_event().unwrap(), card.create_event().unwrap());
+                start.record(Some(&roads.stream)).unwrap();
+                for _ in 0..20 {
+                    graph.launch(&roads.stream).unwrap();
+                }
+                end.record(Some(&roads.stream)).unwrap();
+                end.synchronize().unwrap();
+                f64::from(end.elapsed_ms_since(&start).unwrap()) * 1000.0 / (20.0 * 64.0)
+            };
+            let (rows_us, first_us, second_us) = (
+                timed(&|| roads.rows()),
+                timed(&|| roads.swap(0, 3, 512, w)),
+                timed(&|| roads.swap(4, 5, w, 512)),
+            );
+            let mut line = format!(
+                "N {n} C 512 W {w}: swaps and rows norm {rows_us:.2} us (swaps {first_us:.2} and {second_us:.2})"
+            );
+            for cols in kernels::LAYERNORM_COLUMNS_COLS {
+                let us = timed(&|| roads.columns(cols));
+                line.push_str(&format!(", {cols} cols {us:.2} us"));
+            }
+            eprintln!(
+                "{line} (the table names {}, the gate {})",
+                kernels::layernorm_columns_cols(512, w),
+                if w >= kernels::LAYERNORM_COLUMNS_MIN_W {
+                    "takes it"
+                } else {
+                    "refuses it"
+                }
+            );
+        }
     }
 }

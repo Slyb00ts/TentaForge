@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{
-    ArenaPlan, Dim, GraphNode, GraphOp, GraphProgram, PadFold, PadFolding, PadStep, PlacedCopy,
+    ArenaPlan, Dim, GraphNode, GraphOp, GraphProgram, NodeStep, PadFold, PadFolding, PlacedCopy,
     PlacedStep, ValueLocation, fold_pads, plan_stated_steps,
 };
 
@@ -97,12 +97,12 @@ fn other(operands: &[u32], result: u32) -> GraphNode {
 
 /// The list a backend runs for the program one dispatch a node: each reads its node's operands and
 /// writes its result, the last one to the port.
-fn list_of(program: &GraphProgram) -> Vec<PadStep> {
+fn list_of(program: &GraphProgram) -> Vec<NodeStep> {
     program
         .nodes
         .iter()
         .enumerate()
-        .map(|(index, node)| PadStep {
+        .map(|(index, node)| NodeStep {
             step: PlacedStep {
                 reads: node.operands.clone(),
                 write: (index + 1 < program.nodes.len()).then_some(node.result),
@@ -115,7 +115,7 @@ fn list_of(program: &GraphProgram) -> Vec<PadStep> {
 }
 
 /// The plan of the list one dispatch a step: the tight plan a backend holds before it folds.
-fn tight(program: &GraphProgram, loose: &ArenaPlan, steps: &[PadStep]) -> ArenaPlan {
+fn tight(program: &GraphProgram, loose: &ArenaPlan, steps: &[NodeStep]) -> ArenaPlan {
     let stated: Vec<PlacedStep> = steps.iter().map(|step| step.step.clone()).collect();
     plan_stated_steps(program, loose, &BTreeMap::new(), &stated)
         .unwrap()

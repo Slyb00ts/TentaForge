@@ -17,7 +17,7 @@ use tenta_execution_artifact::{
 };
 use tenta_schedule::graph::{
     ArenaPlan, CopyPlacement, Dim, FusedStep, GraphProgram, GraphRefusal, GroupRole, GroupStep,
-    PadStep, PlacedCopy, PlacedStep, RealizationTable, ValueLocation, admit, fold_pads, fuse,
+    NodeStep, PlacedCopy, PlacedStep, RealizationTable, ValueLocation, admit, fold_pads, fuse,
     group_steps, place_copies, plan_stated_steps,
 };
 
@@ -484,9 +484,9 @@ fn a_width_the_planner_cannot_place_is_refused_by_name() {
             group_steps(&program, &before, &none, &grouped, 8, |_| true).expect_err("refused"),
             stated
         );
-        let padded: Vec<PadStep> = steps
+        let padded: Vec<NodeStep> = steps
             .iter()
-            .map(|step| PadStep {
+            .map(|step| NodeStep {
                 step: step.clone(),
                 node: None,
             })

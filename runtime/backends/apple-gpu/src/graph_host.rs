@@ -26,7 +26,7 @@ use tenta_execution_artifact::{
 };
 use tenta_schedule::graph::{
     CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
-    GroupRole, GroupSource, GroupStep, PadFold, PadFolding, PadStep, PlacedCopy, PlacedStep,
+    GroupRole, GroupSource, GroupStep, NodeStep, PadFold, PadFolding, PlacedCopy, PlacedStep,
     ValueLocation, concat_part_run, fold_pads, group_steps, place_copies, slice_run,
 };
 
@@ -1119,10 +1119,10 @@ pub(crate) fn plan_graph_list(
                 FusedStep::PortCopy { .. } => None,
             }
         };
-        let stated: Vec<PadStep> = placed
+        let stated: Vec<NodeStep> = placed
             .iter()
             .enumerate()
-            .map(|(at, step)| PadStep {
+            .map(|(at, step)| NodeStep {
                 step: step.clone(),
                 node: node_at(at),
             })

@@ -4501,6 +4501,297 @@ pub fn layernorm_rows_f32(target: Target, widths: &[Stored]) -> Result<PtxKernel
     k.finish()
 }
 
+/// The most channels [`layernorm_columns_f32`] takes: its tile, `C x cols` elements and two statistics a column, is at most 64 KiB and
+/// 256 bytes at 512 channels and 32 columns, inside the dynamic shared memory every target's block may opt into.
+pub const LAYERNORM_COLUMNS_MAX_C: u64 = 512;
+
+/// **The shortest row [`layernorm_columns_f32`] is chosen for** (the shape's alone, never `N`'s): below it the two swaps and the rows norm
+/// it replaces run as fast. On the GB10 at `C = 512` (`the_columns_layernorm_times_against_the_swaps_and_the_rows_norm`, a diagnostic) the
+/// kernel took 6.94 us at `N = 1`, `W = 96` against 7.20 us for the swaps and the rows norm, a tie, and Supertonic-3 served at `W = 96`
+/// measured 0.994 of the tip; from `W = 160` it is ahead, 7.49 against 8.00 us at `N = 1`, `W = 160`, and 8.09 against 10.01 at `N = 1`,
+/// `W = 256`.
+pub const LAYERNORM_COLUMNS_MIN_W: u64 = 160;
+
+/// The columns a block of [`layernorm_columns_f32`] may take, one kernel each: a power of two that divides the block.
+pub const LAYERNORM_COLUMNS_COLS: [u32; 6] = [1, 2, 4, 8, 16, 32];
+
+/// **The columns a block of [`layernorm_columns_f32`] takes for `[N, C, W]`**: a function of the row's `w` alone, never of `N`, the seats or
+/// the call (every count answers the same bits; `c` is taken for a later row of the table). Four columns below 256 (24 blocks a row at
+/// `W = 96`), eight from 256: the GB10's card timing at `C = 512` (`the_columns_layernorm_times_against_the_swaps_and_the_rows_norm`),
+/// where 32 columns a block cost 19 us against the swaps' and the rows norm's 7.2 at `W = 96`, a column's chain being one thread's.
+#[must_use]
+pub const fn layernorm_columns_cols(c: u64, w: u64) -> u32 {
+    let _ = c;
+    if w < 256 { 4 } else { 8 }
+}
+
+/// The dynamic shared bytes a launch of [`layernorm_columns_f32`] of `cols` columns a block over `c` channels asks for: the tile and each
+/// column's mean and root.
+#[must_use]
+pub const fn layernorm_columns_shared_bytes(c: u64, cols: u32) -> u64 {
+    (c + 2) * cols as u64 * 4
+}
+
+/// The registers one pass of [`layernorm_columns_f32`] walks a column with: `group` the four elements loaded ahead of their use.
+struct ColumnPass {
+    cols: u32,
+    c: Reg,
+    c4: Reg,
+    lane: Reg,
+    ch: Reg,
+    at: Reg,
+    sm: Reg,
+    a: Reg,
+    done: Reg,
+    group: [Reg; 4],
+}
+
+/// **One pass of a column of [`layernorm_columns_f32`]**: `body` on each of the column's `c` elements in ascending channel order, out of
+/// shared memory (`ch · cols + lane`), with the rows kernel's loop: whole groups of four loaded ahead of their four bodies, then the last
+/// `c mod 4` one at a time. Labels start with `name`. (Loads two groups ahead, rotated through registers, measured slower on the GB10: the
+/// pass is one thread's instructions.)
+fn emit_column_pass(
+    k: &mut KernelBuilder,
+    pass: &ColumnPass,
+    name: &str,
+    body: impl Fn(&mut KernelBuilder, Reg),
+) -> Result<(), EmitError> {
+    let ColumnPass {
+        cols,
+        c,
+        c4,
+        lane,
+        ch,
+        at,
+        sm,
+        a,
+        done,
+        group,
+    } = pass;
+    let stride = cols * 4;
+    k.line(format!("mov.u32 {ch}, 0;"));
+    k.label(&format!("{name}4"))?;
+    k.line(format!("setp.ge.u32 {done}, {ch}, {c4};"));
+    k.line(format!("@{done} bra {name}1;"));
+    k.line(format!("mad.lo.u32 {at}, {ch}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {at}, 4, {sm};"));
+    for (step, value) in group.iter().enumerate() {
+        let offset = step as u32 * stride;
+        if offset == 0 {
+            k.line(format!("ld.shared.f32 {value}, [{a}];"));
+        } else {
+            k.line(format!("ld.shared.f32 {value}, [{a}+{offset}];"));
+        }
+    }
+    for value in group {
+        body(k, *value);
+    }
+    k.line(format!("add.u32 {ch}, {ch}, 4;"));
+    k.line(format!("bra {name}4;"));
+    k.label(&format!("{name}1"))?;
+    k.line(format!("setp.ge.u32 {done}, {ch}, {c};"));
+    k.line(format!("@{done} bra {name}END;"));
+    k.line(format!("mad.lo.u32 {at}, {ch}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {at}, 4, {sm};"));
+    k.line(format!("ld.shared.f32 {}, [{a}];", group[0]));
+    body(k, group[0]);
+    k.line(format!("add.u32 {ch}, {ch}, 1;"));
+    k.line(format!("bra {name}1;"));
+    k.label(&format!("{name}END"))?;
+    Ok(())
+}
+
+/// Builds `graph_layernorm_columns{cols}_f32` (version 7, the shared planner's `fold_channel_norms`): **the layer norm over axis 1 of
+/// `[N, C, W]`**, each column `(n, ., w)` normalized over its `C` channels, written as `[N, C, W]`: what `Transpose(perm = [0, 2, 1])`, the
+/// layer norm of the last axis and `Transpose(perm = [0, 2, 1])` back wrote, in one launch. A block takes `cols` columns of one row
+/// ([`LAYERNORM_COLUMNS_COLS`]): its 256 threads load the `C x cols` tile into shared memory (`256 / cols` channels at a time, a thread a
+/// column of one), then the block's first `cols` threads each fold one column's mean and sum of squares in ascending channel order out of
+/// shared memory, with [`layernorm_rows_f32`]'s operations in its order (four loads ahead of their additions, the same `add.rn`, `sub.rn`,
+/// `mul.rn`, `div.rn` by `cvt.rn` of `C`, `+ epsilon`, `sqrt.rn`), and every thread writes its elements of the tile, `(x - mean) / root *
+/// scale + bias` as the rows kernel's output step. A column's statistics are one thread's chain whatever `cols` is, so each column's bits are
+/// the bits the rows kernel wrote for that row of the transposed tensor at every `cols`; a column past `W` is computed over zeros and never
+/// stored. Pointers `x scale bias out`, words `c`, `w`, `blocks_w` (tiles of `cols` along `w`), `epsilon`, `has_bias`; launch: block 256,
+/// grid `N · blocks_w`, dynamic shared [`layernorm_columns_shared_bytes`]`(c, cols)`, `c` at most [`LAYERNORM_COLUMNS_MAX_C`]. `widths` are
+/// the stored widths of `x` and `out` ([`Stored`]).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for `cols` outside [`LAYERNORM_COLUMNS_COLS`]; a builder error, or more widths than activation operands.
+pub fn layernorm_columns_f32(
+    target: Target,
+    cols: u32,
+    widths: &[Stored],
+) -> Result<PtxKernel, EmitError> {
+    if !LAYERNORM_COLUMNS_COLS.contains(&cols) {
+        return Err(EmitError::BadOperand(
+            "a column count the columns kernel has no form for",
+        ));
+    }
+    let (shift, step, stride) = (cols.trailing_zeros(), GRAPH_KERNEL_BLOCK / cols, cols * 4);
+    let mut k = setup(
+        &stored_name(&format!("graph_layernorm_columns{cols}_f32"), widths, 2)?,
+        target,
+        &["x", "scale", "bias", "out"],
+        &["c", "w", "blocks_w", "epsilon", "has_bias"],
+    )?;
+    k.shared(
+        0,
+        u32::try_from(layernorm_columns_shared_bytes(
+            LAYERNORM_COLUMNS_MAX_C,
+            cols,
+        ))
+        .unwrap_or(0),
+    );
+    let (x, scale, bias, out) = (
+        k.ld_param("x")?,
+        k.ld_param("scale")?,
+        k.ld_param("bias")?,
+        k.ld_param("out")?,
+    );
+    let (x_width, out_width) = (width_of(widths, 0), width_of(widths, 1));
+    let (c, w, blocks_w, epsilon, has_bias) = (
+        k.ld_param("c")?,
+        k.ld_param("w")?,
+        k.ld_param("blocks_w")?,
+        k.ld_param("epsilon")?,
+        k.ld_param("has_bias")?,
+    );
+    let (blk, tid, lane, first, row, column, base, ch, at, c4, stats) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
+    let (inside, done, leader, bias_on) = (pred(&mut k), pred(&mut k), pred(&mut k), pred(&mut k));
+    let (sm, a, sb) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    let (acc, v0, divisor, mean, root, eps, d, q, s, y, b) = (
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+    );
+    let pass = ColumnPass {
+        cols,
+        c,
+        c4,
+        lane,
+        ch,
+        at,
+        sm,
+        a,
+        done,
+        group: [0; 4].map(|_| f32r(&mut k)),
+    };
+    k.line(format!("mov.u32 {blk}, %ctaid.x;"));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    // this thread's column of the tile and the first channel it stages and writes
+    k.line(format!("and.b32 {lane}, {tid}, {};", cols - 1));
+    k.line(format!("shr.u32 {first}, {tid}, {shift};"));
+    // the block's row and its first column; this thread's column and whether it lies inside the row
+    k.line(format!("div.u32 {row}, {blk}, {blocks_w};"));
+    k.line(format!("rem.u32 {column}, {blk}, {blocks_w};"));
+    k.line(format!("shl.b32 {column}, {column}, {shift};"));
+    k.line(format!("add.u32 {column}, {column}, {lane};"));
+    k.line(format!("setp.lt.u32 {inside}, {column}, {w};"));
+    // the element index of this column's first element, `row · c · w + column`
+    k.line(format!("mul.lo.u32 {base}, {row}, {c};"));
+    k.line(format!("mul.lo.u32 {base}, {base}, {w};"));
+    k.line(format!("add.u32 {base}, {base}, {column};"));
+    k.line(format!("mov.u64 {sm}, smem;"));
+    // the tile into shared memory: channel `ch` of this thread's column at `ch · cols + lane` (zero past the row's end)
+    k.line(format!("mov.u32 {ch}, {first};"));
+    k.label("CL")?;
+    k.line(format!("setp.ge.u32 {done}, {ch}, {c};"));
+    k.line(format!("@{done} bra CLEND;"));
+    k.line(format!("mov.f32 {v0}, 0f00000000;"));
+    k.line(format!("mad.lo.u32 {at}, {ch}, {w}, {base};"));
+    emit_stored_address(&mut k, a, x, at, x_width);
+    emit_load(&mut k, &format!("@{inside} "), v0, &a.to_string(), x_width);
+    k.line(format!("mad.lo.u32 {at}, {ch}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {at}, 4, {sm};"));
+    k.line(format!("st.shared.f32 [{a}], {v0};"));
+    k.line(format!("add.u32 {ch}, {ch}, {step};"));
+    k.line("bra CL;");
+    k.label("CLEND")?;
+    k.line("bar.sync 0;");
+    // the statistics of each column, the first `cols` threads a column each: the rows kernel's two passes over the column's channels
+    k.line(format!("setp.ge.u32 {leader}, {tid}, {cols};"));
+    k.line(format!("@{leader} bra CWAIT;"));
+    k.line(format!("cvt.rn.f32.u32 {divisor}, {c};"));
+    k.line(format!("and.b32 {c4}, {c}, 0xfffffffc;"));
+    // pass one: the sum, ascending from +0.0
+    k.line(format!("mov.f32 {acc}, 0f00000000;"));
+    emit_column_pass(&mut k, &pass, "CS", |k, v| {
+        k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
+    })?;
+    k.line(format!("div.rn.f32 {mean}, {acc}, {divisor};"));
+    // pass two: the sum of squares of the deviations, ascending
+    k.line(format!("mov.f32 {acc}, 0f00000000;"));
+    emit_column_pass(&mut k, &pass, "CQ", |k, v| {
+        k.line(format!("sub.rn.f32 {d}, {v}, {mean};"));
+        k.line(format!("mul.rn.f32 {d}, {d}, {d};"));
+        k.line(format!("add.rn.f32 {acc}, {acc}, {d};"));
+    })?;
+    k.line(format!("div.rn.f32 {root}, {acc}, {divisor};"));
+    k.line(format!("mov.b32 {eps}, {epsilon};"));
+    k.line(format!("add.rn.f32 {root}, {root}, {eps};"));
+    k.line(format!("sqrt.rn.f32 {root}, {root};"));
+    // the column's mean and root after the tile: `c · cols + lane` and `(c + 1) · cols + lane`
+    k.line(format!("mad.lo.u32 {stats}, {c}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {stats}, 4, {sm};"));
+    k.line(format!("st.shared.f32 [{a}], {mean};"));
+    k.line(format!("st.shared.f32 [{a}+{stride}], {root};"));
+    k.label("CWAIT")?;
+    k.line("bar.sync 0;");
+    k.line(format!("mad.lo.u32 {stats}, {c}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {stats}, 4, {sm};"));
+    k.line(format!("ld.shared.f32 {mean}, [{a}];"));
+    k.line(format!("ld.shared.f32 {root}, [{a}+{stride}];"));
+    k.line(format!("setp.ne.u32 {bias_on}, {has_bias}, 0;"));
+    // the tile out: `256 / cols` channels at a time, a thread a column inside the row
+    k.line(format!("@!{inside} bra CDONE;"));
+    k.line(format!("mov.u32 {ch}, {first};"));
+    k.label("CO")?;
+    k.line(format!("setp.ge.u32 {done}, {ch}, {c};"));
+    k.line(format!("@{done} bra CDONE;"));
+    k.line(format!("mad.lo.u32 {at}, {ch}, {cols}, {lane};"));
+    k.line(format!("mad.wide.u32 {a}, {at}, 4, {sm};"));
+    k.line(format!("ld.shared.f32 {v0}, [{a}];"));
+    k.line(format!("sub.rn.f32 {d}, {v0}, {mean};"));
+    k.line(format!("div.rn.f32 {q}, {d}, {root};"));
+    k.line(format!("mad.wide.u32 {sb}, {ch}, 4, {scale};"));
+    k.line(format!("ld.global.f32 {s}, [{sb}];"));
+    k.line(format!("mul.rn.f32 {y}, {q}, {s};"));
+    k.line(format!("mad.wide.u32 {sb}, {ch}, 4, {bias};"));
+    k.line(format!("@{bias_on} ld.global.f32 {b}, [{sb}];"));
+    k.line(format!("@{bias_on} add.rn.f32 {y}, {y}, {b};"));
+    k.line(format!("mad.lo.u32 {at}, {ch}, {w}, {base};"));
+    emit_stored_address(&mut k, a, out, at, out_width);
+    emit_store(&mut k, "", &a.to_string(), y, out_width);
+    k.line(format!("add.u32 {ch}, {ch}, {step};"));
+    k.line("bra CO;");
+    k.label("CDONE")?;
+    k.line("ret;");
+    k.finish()
+}
+
 /// Builds `graph_embedding_f32` (version 7, Gather-11 on axis 0): pointers `table ids out`, words `row`, `rows`, `total` (`ids` count times `row`). One thread an
 /// output element: the row is the little-endian `int64` index it falls in (a negative one counts once from the end), the column what is left; an index outside
 /// `[-rows, rows)` stores `+0.0`. A copy: exact.
@@ -7780,6 +8071,72 @@ mod tests {
             let half = conv_edge_f32(target, None, &[Stored::F16, Stored::F16]).unwrap();
             assert!(half.descriptor.name.starts_with("graph_conv_edge_f32_s"));
             assert!(half.image.text().contains("ld.global.b16"));
+        }
+    }
+
+    /// **The columns layer norm builds for both targets and runs the rows kernel's arithmetic in its order** (`fold_channel_norms`): the
+    /// floating-point instructions of `graph_layernorm_columns{cols}_f32`, at every count of columns a block, in the order its text writes them, are `graph_layernorm_rows_f32`'s,
+    /// opcode for opcode (each rounded, none fused, none flushed), at `f32` and at stored widths; its tile at the most channels it takes fits
+    /// the dynamic shared memory a block of every target may opt into (99 KiB), and a stored width names it and loads `binary16`.
+    ///
+    /// **Mutation.** Fold a column's sum in another order of operations (the square before the deviation, the epsilon after the root), fuse
+    /// a multiply-add, or raise the channels past the shared memory: an assertion fails.
+    #[test]
+    fn the_columns_layernorm_runs_the_rows_kernels_arithmetic() {
+        let arithmetic = |kernel: &PtxKernel| -> Vec<String> {
+            kernel
+                .image
+                .text()
+                .lines()
+                .filter_map(|line| {
+                    // the opcode, past a predicate
+                    let line = line.trim_start();
+                    let line = if line.starts_with('@') {
+                        line.split_once(' ')?.1
+                    } else {
+                        line
+                    };
+                    let opcode = line.split_whitespace().next()?;
+                    let float = ["add.", "sub.", "mul.", "div.", "sqrt.", "fma.", "mad.rn"]
+                        .iter()
+                        .any(|op| opcode.starts_with(op))
+                        && opcode.ends_with(".f32");
+                    (float || opcode.starts_with("cvt.rn.f32")).then(|| opcode.to_owned())
+                })
+                .collect()
+        };
+        for target in [Target::Sm86, Target::Sm121a] {
+            for cols in LAYERNORM_COLUMNS_COLS {
+                assert!(layernorm_columns_shared_bytes(LAYERNORM_COLUMNS_MAX_C, cols) <= 99 * 1024);
+                for widths in [&[][..], &[Stored::F16, Stored::F16][..], &[Stored::F16][..]] {
+                    let rows = layernorm_rows_f32(target, widths).unwrap();
+                    let columns = layernorm_columns_f32(target, cols, widths).unwrap();
+                    assert_eq!(
+                        columns.descriptor.name,
+                        format!(
+                            "graph_layernorm_columns{cols}_f32{}",
+                            stored_suffix(widths, 2).unwrap()
+                        )
+                    );
+                    assert_eq!(columns.descriptor.args.len(), 4 + 5);
+                    let (want, got) = (arithmetic(&rows), arithmetic(&columns));
+                    assert!(want.len() > 20, "{want:?}");
+                    assert_eq!(got, want, "{target:?} {cols} {widths:?}");
+                    let text = columns.image.text();
+                    assert!(!text.contains("fma") && !text.contains(".ftz"));
+                    assert_eq!(
+                        text.contains("ld.global.b16"),
+                        widths.first() == Some(&Stored::F16)
+                    );
+                }
+            }
+            assert!(layernorm_columns_f32(target, 3, &[]).is_err());
+        }
+        // the table names a built count at every shape the kernel takes
+        for c in [1, 37, 512] {
+            for w in [1, 70, 96, 100, 160, 256, 4096] {
+                assert!(LAYERNORM_COLUMNS_COLS.contains(&layernorm_columns_cols(c, w)));
+            }
         }
     }
 

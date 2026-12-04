@@ -124,8 +124,8 @@ use tenta_execution_artifact::{
 use tenta_schedule::byte_input::{BYTE_VALUES, BytePort, byte_table, fold_byte_ports};
 use tenta_schedule::graph::{
     AMD_QUEUE_BACKEND_ID, ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep,
-    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep, PadFold,
-    PadFolding, PadStep, PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation,
+    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep, NodeStep,
+    PadFold, PadFolding, PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation,
     admit, backend_realizations, dispatch_access, dispatch_order, fold_pads, fuse, fuse_views,
     group_steps, place_copies, program_geometry_bytes, program_host_staging_bytes,
     resize_linear_axis, slice_run, step_dispatches, step_geometry_bytes,
@@ -1046,9 +1046,9 @@ fn pad_steps(
         return steps;
     }
     let facts = CopyFacts::of(program, &steps);
-    let stated: Vec<PadStep> = steps
+    let stated: Vec<NodeStep> = steps
         .iter()
-        .map(|step| PadStep {
+        .map(|step| NodeStep {
             step: placed_of(program, step),
             node: step.node,
         })

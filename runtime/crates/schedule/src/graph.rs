@@ -4644,14 +4644,96 @@ where
     })
 }
 
-/// One dispatch of the list a backend runs, as [`fold_pads`] reads it.
+/// One dispatch of the list a backend runs, as the planner's folds read it ([`fold_pads`],
+/// [`fold_channel_norms`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PadStep {
-    /// The dispatch as the plan reads it; a Conv states its input first.
+pub struct NodeStep {
+    /// The dispatch as the plan reads it; a Conv states its input first, a layer norm its operands
+    /// in the node's order.
     pub step: PlacedStep,
-    /// The node of the program the dispatch runs, where it runs one whole (`None`: a dispatch of a
-    /// backend's own rewrite, which is no Pad and no Conv to this rule).
+    /// The node of the program the dispatch runs (`None`: a dispatch of a backend's own that runs
+    /// no node). A backend may name the node a fused or folded dispatch stands for, whose reads are
+    /// then not the node's operands: a fold reads `node` for its kind alone and checks `step`'s
+    /// reads and write itself ([`fold_channel_norms`] matches both; [`fold_pads`] reads Pad and
+    /// Conv nodes only).
     pub node: Option<usize>,
+}
+
+/// **Who reads and writes each value of a list**, every value counted as the value that owns its
+/// bytes through `views` (what [`fold_pads`] and [`fold_channel_norms`] read of a list).
+struct ListAccess<'a> {
+    views: &'a BTreeMap<u32, u32>,
+    /// The values the output ports name, as owners.
+    ports: std::collections::BTreeSet<u32>,
+    /// Each owner's readers and writers, by their dispatch, ascending.
+    readers: BTreeMap<u32, Vec<usize>>,
+    writers: BTreeMap<u32, Vec<usize>>,
+}
+
+impl<'a> ListAccess<'a> {
+    fn of(program: &GraphProgram, views: &'a BTreeMap<u32, u32>, steps: &[NodeStep]) -> Self {
+        let mut access = Self {
+            views,
+            ports: std::collections::BTreeSet::new(),
+            readers: BTreeMap::new(),
+            writers: BTreeMap::new(),
+        };
+        access.ports = program.outputs.iter().map(|v| access.root(*v)).collect();
+        for (index, step) in steps.iter().enumerate() {
+            let read: std::collections::BTreeSet<u32> =
+                step.step.reads.iter().map(|v| access.root(*v)).collect();
+            for value in read {
+                access.readers.entry(value).or_default().push(index);
+            }
+            if let Some(value) = step.step.write {
+                let root = access.root(value);
+                access.writers.entry(root).or_default().push(index);
+            }
+        }
+        access
+    }
+
+    /// The value that owns `value`'s bytes through the views (a cycle cut after as many hops as
+    /// there are views).
+    fn root(&self, value: u32) -> u32 {
+        let mut owner = value;
+        let mut hops = 0;
+        while let Some(of) = self.views.get(&owner) {
+            owner = *of;
+            hops += 1;
+            if hops > self.views.len() {
+                break;
+            }
+        }
+        owner
+    }
+
+    /// Whether `value` is its own bytes in `before`'s arena, no output port, and written by the
+    /// dispatch `at` alone.
+    fn owned_by(&self, value: u32, at: usize, before: &ArenaPlan) -> bool {
+        self.root(value) == value
+            && matches!(
+                before.locations.get(value as usize),
+                Some(ValueLocation::Arena(_))
+            )
+            && !self.ports.contains(&value)
+            && self
+                .writers
+                .get(&value)
+                .is_some_and(|by| by.as_slice() == [at])
+    }
+
+    /// The dispatches that read `value`'s bytes through any view.
+    fn readers_of(&self, value: u32) -> &[usize] {
+        self.readers.get(&value).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a dispatch after `from` and before `to` writes the bytes `value` lies in.
+    fn written_between(&self, value: u32, from: usize, to: usize) -> bool {
+        self.writers
+            .get(&self.root(value))
+            .is_some_and(|by| by.iter().any(|writer| *writer > from && *writer < to))
+    }
 }
 
 /// One Pad read as the padding of the Conv behind it.
@@ -4714,39 +4796,15 @@ pub fn fold_pads<F>(
     program: &GraphProgram,
     before: &ArenaPlan,
     views: &BTreeMap<u32, u32>,
-    steps: &[PadStep],
+    steps: &[NodeStep],
     takes: F,
 ) -> Result<PadFolding, GraphRefusal>
 where
     F: Fn(&PadFold) -> bool,
 {
     let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
-    let root_of = |value: u32| {
-        let mut owner = value;
-        let mut hops = 0;
-        while let Some(of) = views.get(&owner) {
-            owner = *of;
-            hops += 1;
-            if hops > views.len() {
-                break;
-            }
-        }
-        owner
-    };
-    let ports: std::collections::BTreeSet<u32> =
-        program.outputs.iter().map(|v| root_of(*v)).collect();
-    let mut readers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut writers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (index, step) in steps.iter().enumerate() {
-        let read: std::collections::BTreeSet<u32> =
-            step.step.reads.iter().map(|v| root_of(*v)).collect();
-        for value in read {
-            readers.entry(value).or_default().push(index);
-        }
-        if let Some(value) = step.step.write {
-            writers.entry(root_of(value)).or_default().push(index);
-        }
-    }
+    let access = ListAccess::of(program, views, steps);
+    let root_of = |value: u32| access.root(value);
     let node_of = |index: usize| {
         steps
             .get(index)
@@ -4775,16 +4833,8 @@ where
             _ => return None,
         };
         let plane = program.dims.get(padded as usize)?.as_slice();
-        let own = root_of(padded) == padded
-            && matches!(
-                before.locations.get(padded as usize),
-                Some(ValueLocation::Arena(_))
-            )
-            && !ports.contains(&padded)
-            && writers
-                .get(&padded)
-                .is_some_and(|by| by.as_slice() == [index]);
-        let &[conv] = readers.get(&padded)?.as_slice() else {
+        let own = access.owned_by(padded, index, before);
+        let &[conv] = access.readers_of(padded) else {
             return None;
         };
         if !own || conv <= index {
@@ -4813,10 +4863,7 @@ where
             return None;
         }
         // the Conv reads the Pad's input at its own place: nothing in between writes it
-        if writers
-            .get(&root_of(source))
-            .is_some_and(|by| by.iter().any(|writer| *writer > index && *writer < conv))
-        {
+        if access.written_between(source, index, conv) {
             return None;
         }
         let mut folded = [0_u64; 4];
@@ -4870,6 +4917,218 @@ where
         .filter_map(|(fold, kept)| kept.then_some(fold))
         .collect();
     Ok(PadFolding {
+        folds,
+        arena: arena.unwrap_or_else(|| before.clone()),
+    })
+}
+
+/// One `Transpose -> LayerNormalization -> Transpose` read as one layer norm over the channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelNorm {
+    /// The first Transpose's dispatch, `[N, C, W]` to `[N, W, C]`, which goes.
+    pub first: usize,
+    /// The layer norm's dispatch over the last axis of `[N, W, C]`, which goes.
+    pub norm: usize,
+    /// The second Transpose's dispatch, back to `[N, C, W]`, which stays at its place: it runs the
+    /// norm over axis 1 of `source`, reads `source`, `scale` and `bias`, and writes its own result.
+    pub second: usize,
+    /// The first Transpose's input, `[N, C, W]`.
+    pub source: u32,
+    /// The norm's scale and bias, weights of `[C]` (no bias: the norm has none).
+    pub scale: u32,
+    pub bias: Option<u32>,
+    /// The norm's epsilon, as f32 bits.
+    pub epsilon: u32,
+}
+
+/// What [`fold_channel_norms`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelNormFolding {
+    /// The folds, by their first Transpose's dispatch.
+    pub folds: Vec<ChannelNorm>,
+    /// The plan of the list without the folded Transposes and norms, each second Transpose's
+    /// dispatch reading the source, the scale and the bias.
+    pub arena: ArenaPlan,
+}
+
+/// **Which layer norms over the last axis, between two Transposes of the last two axes, are one
+/// norm over the channels**. An exporter that normalizes the channels of `[N, C, W]` with a
+/// LayerNormalization (which normalizes the last axis) writes `Transpose(perm = [0, 2, 1])`, the
+/// norm, and `Transpose(perm = [0, 2, 1])` back, and a list runs that as two copies of the whole
+/// tensor around the norm. The rule is the planner's and one for every backend; a backend says only
+/// whether its program computes the norm over axis 1 (`takes`).
+///
+/// A site folds where:
+///
+/// - the first dispatch runs `Transpose(perm = [0, 2, 1])` of a rank-3 source `[N, C, W]`, `C`
+///   static, into `[N, W, C]`;
+/// - the norm reads exactly that result, the scale and, where it has one, the bias, the scale and
+///   the bias weights of `[C]`, into a result of `[N, W, C]`;
+/// - the second dispatch runs `Transpose(perm = [0, 2, 1])` of exactly the norm's result into
+///   `[N, C, W]`, the source's dimensions;
+/// - each of the three runs its own node whole: no placed copy and no fusion takes it in;
+/// - the first Transpose's and the norm's results are their own bytes in the plan, written by their
+///   one dispatch, no output port, and read (through every view) by the next dispatch of the site
+///   alone;
+/// - no dispatch between the first Transpose and the second writes the source (the folded
+///   dispatch reads it at the second's place);
+/// - the source and the first result are stored at one width, and so are the norm's result and
+///   the second's (the ADR-0045 amendment of 2026-12-02, stored width): a Transpose between two
+///   widths converts, and the fold would skip that rounding;
+/// - no dispatch of the site is a dispatch of an earlier site;
+/// - the backend takes it.
+///
+/// **The values are the list's.** A Transpose moves elements and computes nothing: each row of
+/// the norm's input is the column `(n, ., w)` of the source, in channel order, and each element of
+/// the second result is the norm's element of that column. A program that computes each column's
+/// norm with the operations of its row kernel, in their order, writes every bit the list wrote.
+/// That a program does so is what `takes` answers for.
+///
+/// **The plan.** The list without the first Transposes and the norms is planned as stated
+/// ([`plan_stated_steps`]); the source lives to the second Transpose's place. Folds are kept only
+/// where the plan stays within `before`, as [`fold_pads`] keeps its folds; with no fold the plan
+/// is `before`.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] and [`GraphRefusal::StoredWidth`] as [`plan_stated_steps`].
+pub fn fold_channel_norms<F>(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[NodeStep],
+    takes: F,
+) -> Result<ChannelNormFolding, GraphRefusal>
+where
+    F: Fn(&ChannelNorm) -> bool,
+{
+    let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
+    let access = ListAccess::of(program, views, steps);
+    let dims_of = |value: u32| program.dims.get(value as usize).map(Vec::as_slice);
+    // the dispatch at `index` runs its node whole, reading its operands and writing its result
+    let whole = |index: usize| -> Option<&GraphNode> {
+        let step = steps.get(index)?;
+        let node = program.nodes.get(step.node?)?;
+        (step.step.copy == PlacedCopy::None
+            && step.step.write == Some(node.result)
+            && step.step.reads == node.operands)
+            .then_some(node)
+    };
+    let swaps_last_two =
+        |op: &GraphOp| matches!(op, GraphOp::Transpose { perm } if perm.as_slice() == [0, 2, 1]);
+    let weight_of = |value: u32, channels: Dim| {
+        matches!(
+            before.locations.get(value as usize),
+            Some(ValueLocation::Weight(_))
+        ) && dims_of(value) == Some(&[channels][..])
+    };
+    let fold_of = |first: usize| -> Option<ChannelNorm> {
+        let transpose = whole(first)?;
+        if !swaps_last_two(&transpose.op) {
+            return None;
+        }
+        let (&[source], moved) = (transpose.operands.as_slice(), transpose.result) else {
+            return None;
+        };
+        let &[n, channels @ Dim::Static(_), w] = dims_of(source)? else {
+            return None;
+        };
+        if dims_of(moved)? != [n, w, channels] || !access.owned_by(moved, first, before) {
+            return None;
+        }
+        let &[norm] = access.readers_of(moved) else {
+            return None;
+        };
+        let normed = whole(norm)?;
+        let GraphOp::LayerNorm { epsilon } = normed.op else {
+            return None;
+        };
+        let (scale, bias) = match normed.operands.as_slice() {
+            [x, scale] if *x == moved => (*scale, None),
+            [x, scale, bias] if *x == moved => (*scale, Some(*bias)),
+            _ => return None,
+        };
+        if norm <= first
+            || !weight_of(scale, channels)
+            || bias.is_some_and(|bias| !weight_of(bias, channels))
+            || dims_of(normed.result)? != [n, w, channels]
+            || !access.owned_by(normed.result, norm, before)
+        {
+            return None;
+        }
+        let &[second] = access.readers_of(normed.result) else {
+            return None;
+        };
+        let back = whole(second)?;
+        if second <= norm
+            || !swaps_last_two(&back.op)
+            || back.operands.as_slice() != [normed.result]
+            || dims_of(back.result)? != [n, channels, w]
+            || access.written_between(source, first, second)
+            || widths.width(source) != widths.width(moved)
+            || widths.width(normed.result) != widths.width(back.result)
+        {
+            return None;
+        }
+        Some(ChannelNorm {
+            first,
+            norm,
+            second,
+            source,
+            scale,
+            bias,
+            epsilon,
+        })
+    };
+    let mut folds: Vec<ChannelNorm> = Vec::new();
+    for fold in (0..steps.len()).filter_map(fold_of) {
+        let taken = |at: usize| {
+            folds
+                .iter()
+                .any(|kept| [kept.first, kept.norm, kept.second].contains(&at))
+        };
+        if !(taken(fold.first) || taken(fold.norm) || taken(fold.second)) && takes(&fold) {
+            folds.push(fold);
+        }
+    }
+    let stated = |chosen: &[bool]| -> Vec<PlacedStep> {
+        let kept: Vec<&ChannelNorm> = folds
+            .iter()
+            .zip(chosen)
+            .filter_map(|(fold, kept)| kept.then_some(fold))
+            .collect();
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                !kept
+                    .iter()
+                    .any(|fold| fold.first == *index || fold.norm == *index)
+            })
+            .map(|(index, step)| {
+                let mut step = step.step.clone();
+                if let Some(fold) = kept.iter().find(|fold| fold.second == index) {
+                    step.reads = std::iter::once(fold.source)
+                        .chain(std::iter::once(fold.scale))
+                        .chain(fold.bias)
+                        .collect();
+                }
+                step
+            })
+            .collect()
+    };
+    let held = |index: usize| -> u64 {
+        folds
+            .get(index)
+            .and_then(|fold| widths.bytes(access.root(fold.source)))
+            .unwrap_or(0)
+    };
+    let (chosen, arena) = rewrites_within(&widths, before, views, folds.len(), &stated, &held)?;
+    let folds = folds
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(fold, kept)| kept.then_some(fold))
+        .collect();
+    Ok(ChannelNormFolding {
         folds,
         arena: arena.unwrap_or_else(|| before.clone()),
     })
