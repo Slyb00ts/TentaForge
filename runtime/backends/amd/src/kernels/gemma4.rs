@@ -1620,7 +1620,6 @@ impl Gemma4Engine {
     /// the wave), in that order, each as `draws` says: its logits, or `None` where it was picked on the card (the pick
     /// pushed to `picked`).
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn wave(
         &mut self,
         pool: &Gemma4PoolView,

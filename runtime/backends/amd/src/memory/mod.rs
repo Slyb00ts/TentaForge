@@ -5605,9 +5605,11 @@ mod tests {
     // ---- the ADR-0032 amendment of 2026-11-22: registered user pages' EAGAIN tried inside ALLOC ----
 
     /// A scripted clock for [`alloc_retrying`]: time moves by each wait alone.
+    #[cfg(target_os = "linux")]
     #[derive(Default)]
     struct WaitClock(std::time::Duration);
 
+    #[cfg(target_os = "linux")]
     impl system_bound::RetryClock for WaitClock {
         fn elapsed(&self) -> std::time::Duration {
             self.0
@@ -5619,11 +5621,13 @@ mod tests {
     }
 
     /// The scripted seam with production's ALLOC retry around it.
+    #[cfg(target_os = "linux")]
     struct Retrying<'a> {
         inner: super::retention::tests::ScriptedPlacement<'a>,
         clock: WaitClock,
     }
 
+    #[cfg(target_os = "linux")]
     impl PlacementCalls for Retrying<'_> {
         fn alloc_memory(&mut self, request: AllocRequest) -> KfdReply<AllocReply> {
             let Self { inner, clock } = self;
@@ -5644,6 +5648,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn allocate_retrying(
         owner: &Arc<AllocationRetention>,
         scripted: &ScriptedNativeCalls,
@@ -5662,10 +5667,12 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
     const EAGAIN_TRY: Entered = Entered::Failed {
         errno: system_bound::EAGAIN,
     };
 
+    #[cfg(target_os = "linux")]
     fn allocs(scripted: &ScriptedNativeCalls) -> usize {
         scripted
             .names()

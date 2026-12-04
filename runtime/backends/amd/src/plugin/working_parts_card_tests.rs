@@ -308,6 +308,26 @@ fn start_plan() -> Vec<PrecisionRoleRepr> {
     plan
 }
 
+/// **A card's free memory once the driver's figure has settled**: read every 50 ms until ten reads in a
+/// row agree (half a second), at most 30 seconds. The driver counts freed pages some hundreds of
+/// milliseconds after the free returns.
+fn settled_free(card: &crate::submit::NativeContext) -> u64 {
+    let read = || super::placement::device_free(card).expect("the card's free memory");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (mut last, mut agreeing) = (read(), 0);
+    while agreeing < 10 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the card's free memory did not settle in 30 seconds (last {last})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let now = read();
+        agreeing = if now == last { agreeing + 1 } else { 0 };
+        last = now;
+    }
+    last
+}
+
 /// **What each card's free memory fell by across `tenta serve`'s start, against the parts the host
 /// names** (the memory contract's C6 as the server's `vram_parts` line reads it, 2026-11-21): the
 /// target loaded at the start cell's plan beside a host store, then the published DSpine drafter made
@@ -401,13 +421,18 @@ fn start_parts_are_the_fall(pair: bool) {
     } else {
         (answer.budgeted, 0)
     };
-    for card in &cards {
-        let _ = card.retention().retire_parked();
-    }
-    let free = |card: &crate::submit::NativeContext| {
-        super::placement::device_free(card).expect("the card's free memory")
-    };
-    let before: Vec<u64> = cards.iter().map(free).collect();
+    // what an earlier test of this process left parked is retired, and the card's figure read once it has
+    // settled: the driver counts a retired unit's pages free some hundreds of milliseconds after the
+    // retirement returns (20.3 GB free right after the pair test's 191 units were retired, 33.9 GB a quarter
+    // of a second later), so a figure read at once moved by them across the load. The figure after the
+    // load is read settled too, with nothing retired first: what the load left parked stays in its fall.
+    let before: Vec<u64> = cards
+        .iter()
+        .map(|card| {
+            let _ = card.retention().retire_parked();
+            settled_free(card)
+        })
+        .collect();
     let text = match try_load_qwen_spanning(&mut host, &qwen, IDS, WINDOW, pair, CHUNK) {
         Ok((text, ..)) => text,
         Err((refusal, detail)) => panic!("sealed: {refusal:?}: {detail}"),
@@ -467,7 +492,7 @@ fn start_parts_are_the_fall(pair: bool) {
     let mut gaps = Vec::with_capacity(cards.len());
     for (stage, card) in cards.iter().enumerate() {
         let now = ledger(&mut host, stage);
-        let fall = before[stage] - free(card);
+        let fall = before[stage] - settled_free(card);
         let named =
             weights[stage] + working + exchange + drafter_charges[stage] + now.cache_on_card;
         assert_eq!(
@@ -497,7 +522,9 @@ fn start_parts_are_the_fall(pair: bool) {
 /// **One card, `tenta serve`'s start: what the card fell by is what its parts name.**
 ///
 /// **Mutation.** Leave the drafter's ring seed out of its price, or cut the KV ring's copy queue's two
-/// placeholder areas on the card again: the card falls two or four mebibytes past its parts.
+/// placeholder areas on the card again: the card falls two or four mebibytes past its parts. Read the
+/// card's free memory at once instead of settled (`settled_free`): run after the pair's test, the card
+/// falls 13.6 GB short of its parts.
 #[test]
 #[ignore = "opens /dev/kfd and needs the 27B MXFP4 W4A4 file (TENTA_QWEN38_MXFP4) and the published DSpine drafter (TENTA_DSPINE_DIR); card 0 under its lock"]
 fn the_start_parts_are_what_one_card_falls_by() {
