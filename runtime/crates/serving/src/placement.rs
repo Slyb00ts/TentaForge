@@ -1240,6 +1240,35 @@ pub fn host_resident_of_report(working: &WorkingSetRepr, manifest: &[u8]) -> io:
 #[cfg(test)]
 mod tests {
     use super::{PlacementReportRepr, WindowShape, served_window_of_report};
+
+    /// **The serving layer's padding is `admission_padding`** (the review of 9289c37eb): `tenta` sizes a host store by
+    /// `window_reach(window, admission_padding(0, chunk))` and the prefix spills keep `window_reach(window,
+    /// opening_padding(executor, chunk))` free, whose rule is `least_chunk_or`; the two are one for an engine that
+    /// declares its least chunk and one that declares none.
+    ///
+    /// **Mutation.** Answer the declared chunk alone in `least_chunk_or`: the case of zero fails.
+    #[test]
+    fn the_serving_padding_is_the_admission_padding() {
+        for chunk in [128, 512, 2048] {
+            let shape = std::num::NonZeroUsize::new(chunk)
+                .map(|chunk| WindowShape::new(chunk, chunk))
+                .expect("a chunk");
+            for declared in [0, 64, 128, 256] {
+                assert_eq!(
+                    crate::execute::least_chunk_or(declared, chunk),
+                    super::admission_padding(declared, shape),
+                    "{declared} at a chunk of {chunk}"
+                );
+                assert_eq!(
+                    crate::execute::window_reach(
+                        32_768,
+                        crate::execute::least_chunk_or(declared, chunk)
+                    ),
+                    crate::execute::window_reach(32_768, super::admission_padding(declared, shape)),
+                );
+            }
+        }
+    }
     use std::num::NonZeroUsize;
 
     fn shape() -> WindowShape {

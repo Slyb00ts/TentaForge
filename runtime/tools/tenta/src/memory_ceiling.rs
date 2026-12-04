@@ -1055,8 +1055,11 @@ pub(crate) fn cut_host_stores<const N: usize>(
 /// 2026-11-26: under `--ram 12GiB` the stores' defaults filled the room to the byte and the key/value store, which is
 /// given what the stores leave, was left none, so a request past the card was refused beside 12 GiB of optional
 /// stores). Where the room holds the written stores, the defaults and `weight` more, it is answered whole: the
-/// stores keep their defaults and the key/value store keeps **all** the rest (the owner's decision of 2026-11-26).
-/// Below that the key/value store weighs `weight` among the defaults and what the written stores leave is cut in
+/// stores keep their defaults, and the key/value store is sized from what they leave by the plan (one whole served
+/// window by default, all of it under a written `--ram`: the owner's decisions of 2026-12-04, `tenta`'s
+/// `kv_host_store_by_need`). `weight` is the store's own size where it is smaller than the cut's weight (`tenta`'s
+/// `kv_host_store_weight`). Below that the key/value store weighs `weight` among the defaults and what the written
+/// stores leave is cut in
 /// proportion, its part taken off the room here and the defaults cut to the rest by [`cut_host_stores`] (the two
 /// meet at the boundary: the part is `weight` there). A `weight` of zero (no key/value store is offered) answers the
 /// room.
@@ -3703,7 +3706,7 @@ mod tests {
     /// **A host key/value store takes its part of a room the stores' defaults do not fit**
     /// ([`room_beside_a_kv_store`]; the 3090's start of 2026-11-26, the defaults filling `--ram 12GiB` to the byte and
     /// the store left none): where the room holds the defaults and the store's weight, it is answered whole (the
-    /// stores keep their defaults, the store all the rest); below it the store weighs among the defaults, the two
+    /// stores keep their defaults, the store sized from the rest by the plan); below it the store weighs among the defaults, the two
     /// meeting at the boundary; a written share is no default's to cut, and a room the written ones pass is left to
     /// the cut's own refusal.
     ///
@@ -3719,7 +3722,7 @@ mod tests {
             ("--prefix-snapshot-ram", None, 4 * GIB),
         ];
         let weight = 8 * GIB;
-        // the defaults and the weight fit: nothing is weighed, the store keeps all the defaults leave
+        // the defaults and the weight fit: nothing is weighed, the room the defaults leave is the store's to size
         for room in [24 * GIB, 40 * GIB] {
             assert_eq!(room_beside_a_kv_store(room, defaults, weight), room);
         }

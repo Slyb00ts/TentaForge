@@ -3198,6 +3198,9 @@ struct ScriptedSteps {
     pub(crate) holding_frees_most: Option<usize>,
     /// **The most blocks a prefix spill plans** (a store lead the card cannot take beside it): `None` for the handle's own.
     pub(crate) spill_plans_most: Option<u64>,
+    /// **The store blocks a cached prefix may still take** (`prefix_store_room`, what lies past one live window): `None`
+    /// for a store that says nothing.
+    pub(crate) prefix_store_room: Option<usize>,
     /// How long every prefill chunk takes a token, on top of `prefill_pause`, so chunks of
     /// different lengths cost differently.
     prefill_pause_per_token: Duration,
@@ -3544,6 +3547,7 @@ impl ScriptedSteps {
             spills_prefixes: false,
             holding_frees_most: None,
             spill_plans_most: None,
+            prefix_store_room: None,
             prefill_pause_per_token: Duration::ZERO,
             drafted_mid_round: 0,
             shares: false,
@@ -5183,6 +5187,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.spills_prefixes && self.shares_prefixes()
     }
 
+    fn prefix_store_room(&self, _reach: usize) -> usize {
+        self.prefix_store_room.unwrap_or(usize::MAX)
+    }
+
     fn prefix_spill_room(&self, handle: u64, _positions: usize) -> usize {
         self.share_handles
             .iter()
@@ -5217,7 +5225,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 .leaving
                 .saturating_add(usize::try_from(planned).unwrap_or(usize::MAX));
         }
-        // the store gives its slots at the plan, as AMD's does (`plan_handle_spill`)
+        // the store gives its slots at the plan, as AMD's does (`plan_handle_spill`), so the room past a live window too
+        self.prefix_store_room = self
+            .prefix_store_room
+            .map(|room| room.saturating_sub(usize::try_from(planned).unwrap_or(usize::MAX)));
         self.store_free = self
             .store_free
             .map(|free| free.saturating_sub(usize::try_from(planned).unwrap_or(usize::MAX)));
@@ -25830,6 +25841,117 @@ fn a_request_short_of_room_spills_a_cached_prefix_before_exporting_it() {
         "a backend without the predicate was asked to spill"
     );
     assert_eq!(share_words(&control, "enqueue-export").len(), 1);
+}
+
+/// **A cached prefix is never spilled into the slots one live window keeps in the host store** (the review of 6ea2bfba6:
+/// a store of one served window, the owner's default of 2026-12-04, filled by spilled prefixes left a long request past
+/// the card none of its slots, the 2026-11-25 OLMoE `429`). A long request past the card arrives while a cached prefix
+/// fills the card:
+///
+/// 1. the store has no room past one window (`prefix_store_room` zero): no spill is asked, the prefix takes the road of
+///    a backend that spills none (its export is enqueued), and the request waits for that room, never refused;
+/// 2. the store has room past the window for a few blocks: the spill is asked for those alone, never the whole gap;
+/// 3. a store that says nothing: the whole gap is asked, as before.
+///
+/// **Mutation.** Drop the cap from `spill_cached_prefixes`: the first world asks a spill and the second asks the gap.
+/// Keep the room past the window where an earlier ask's plan took it (a cap read once and kept, run as the fixture's room
+/// not taken off at the plan): the second world's spills together pass it.
+#[test]
+fn a_cached_prefix_never_takes_the_store_slots_a_live_window_keeps() {
+    let world_of = |room: Option<usize>| {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(1024);
+        steps.moves_async = true;
+        steps.spills_prefixes = true;
+        steps.prefix_store_room = room;
+        tiered_world(
+            steps,
+            crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+        )
+    };
+    // 1. a store of one window: the request waits on the export, no spill
+    let mut world = world_of(Some(0));
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let waited = run_one(&mut world, &unrelated_generation());
+    assert!(
+        matches!(waited, Err(ServingRefusal::TierRoomComing { .. })),
+        "{waited:?}"
+    );
+    assert!(
+        share_words(&world, "spill-prefix").is_empty(),
+        "a prefix was spilled into a live window's slots"
+    );
+    assert_eq!(share_words(&world, "enqueue-export").len(), 1);
+    // 2. room for two blocks past the window: the spills together plan those two at most, over every pass and every ask
+    let mut world = world_of(Some(2));
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    // (each ask past the room's patience, so the same handle is asked again: a cap kept from an earlier ask overfills)
+    for _ in 0..3 {
+        let _ = run_one(&mut world, &unrelated_generation());
+        world
+            .runtime
+            .age_demotions_for_test(std::time::Duration::from_secs(3));
+    }
+    let spilled = share_words(&world, "spill-prefix");
+    assert!(!spilled.is_empty(), "no spill was asked past the window");
+    let total: usize = spilled.iter().map(|(.., planned)| *planned).sum();
+    assert!(
+        total <= 2,
+        "the spills together took slots a live window keeps: {spilled:?}"
+    );
+    // 3. a store that says nothing: the whole gap, as before
+    let mut world = world_of(None);
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let _ = run_one(&mut world, &unrelated_generation());
+    let spilled = share_words(&world, "spill-prefix");
+    assert!(
+        spilled.first().is_some_and(|(.., planned)| *planned > 2),
+        "{spilled:?}"
+    );
+}
+
+/// **What a prefix may take of the store is its free blocks past one window's reach** (`prefix_store_room_of`): a store of
+/// one window gives a prefix nothing, a larger one what lies past the window, in card blocks, and no report or no block
+/// nothing.
+///
+/// **Mutation.** Answer the free blocks whole: the first case fails.
+#[test]
+fn a_prefix_takes_only_the_store_free_past_one_windows_reach() {
+    use crate::plugin::{PlacementReportRepr, WorkspacePolicyRepr};
+    let store = |store_free: u64| PlacementReportRepr {
+        struct_size: std::mem::size_of::<PlacementReportRepr>(),
+        blocks: 959,
+        free: 0,
+        cache_bytes: 0,
+        asked_kind: WorkspacePolicyRepr::POOL_FIT_DEVICE,
+        asked_reserved: 0,
+        asked_value: 0,
+        fitted_present: 1,
+        card_free_present: 0,
+        kfd_available: 0,
+        card_free: 0,
+        fitted_to_present: 0,
+        reserved: 0,
+        fitted_to: 0,
+        store_blocks: store_free,
+        store_free,
+        leaving: 0,
+    };
+    // E4B's default store of 2026-12-04: 2,047 blocks of 16 positions, one 32,768-position window and its quantum
+    let reach: usize = 32_768 + 256 + 256;
+    assert_eq!(reach.div_ceil(16), 2_080);
+    assert_eq!(crate::execute::window_reach(32_768, 256), reach);
+    let room = crate::execute::prefix_store_room_of;
+    assert_eq!(room(Some(store(2_047)), (16, 16), reach), 0);
+    assert_eq!(room(Some(store(4_000)), (16, 16), reach), 1_920);
+    // a store block of 32 positions over a card block of 16: 2,000 store blocks less the reach's 1,040, in card blocks
+    assert_eq!(room(Some(store(2_000)), (32, 16), reach), 1_920);
+    // and the other way, rounded down: 4,000 less 2,080 store blocks of 16 are 960 card blocks of 32
+    assert_eq!(room(Some(store(4_000)), (16, 32), reach), 960);
+    assert_eq!(room(None, (16, 16), reach), 0);
+    assert_eq!(room(Some(store(4_000)), (0, 16), reach), 0);
+    assert_eq!(room(Some(store(4_000)), (16, 0), reach), 0);
 }
 
 /// **No cached prefix is spilled into the host store while a staged request is open** (`spill_cached_prefixes`; AMD's

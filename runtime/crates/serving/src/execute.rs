@@ -1970,6 +1970,16 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **The card blocks a cached prefix may still spill into the host store**: what lies free in the model's host
+    /// key/value store past `reach` positions ([`window_reach`] of the served window), kept for a live request's blocks,
+    /// in the card's blocks a spill is asked in (the review of 6ea2bfba6: a store sized to one window by default, filled
+    /// by spilled prefixes, would leave a request past the card none of its slots, the 2026-11-25 OLMoE `429`). Read
+    /// again at every ask, so what earlier asks planned is already off it. Unbounded by default, for an executor that
+    /// says nothing of its store.
+    fn prefix_store_room(&self, _reach: usize) -> usize {
+        usize::MAX
+    }
+
     /// **The card blocks a spill of `handle`, `positions` long, frees** (ABI 59: a spill moves every holder with its block,
     /// so it frees the handle's whole count on the card, not what a drop of it would); zero where the executor cannot say.
     fn prefix_spill_room(&self, _handle: u64, _positions: usize) -> usize {
@@ -9972,6 +9982,21 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.sharing_offered && self.prefix_spill_offered
     }
 
+    fn prefix_store_room(&self, reach: usize) -> usize {
+        let card = self.pool_block_positions();
+        prefix_store_room_of(
+            self.workspace_figures().map(|(_, placement)| placement),
+            (
+                match self.swap_block_positions() {
+                    0 => card,
+                    store => store,
+                },
+                card,
+            ),
+            reach,
+        )
+    }
+
     fn prefix_spill_room(&self, _handle: u64, positions: usize) -> usize {
         match self.pool_block_positions() {
             0 => 0,
@@ -12244,6 +12269,45 @@ pub(crate) fn card_gap_of(
         .div_ceil(block)
         .saturating_sub(held)
         .saturating_sub(usize::try_from(placement.free).unwrap_or(usize::MAX))
+}
+
+/// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's
+/// `admission_padding`, the executor's least prefill chunk or the configured chunk) and the quantum every request is
+/// promised past what it holds ([`TOP_UP_QUANTUM`], ADR-0055). The one reach `tenta` sizes a host key/value store by
+/// (its `window_store_need`) and the serving layer keeps free of cached prefixes ([`prefix_store_room_of`]).
+#[must_use]
+pub const fn window_reach(window: usize, padding: usize) -> usize {
+    window
+        .saturating_add(padding)
+        .saturating_add(TOP_UP_QUANTUM)
+}
+
+/// **The card blocks a cached prefix may be spilled into the store** (the review of 6ea2bfba6): the store's free blocks
+/// past the blocks one whole served window reaches (`reach` positions over the store's block, rounded up), which stay a
+/// live request's, in the card's blocks (`blocks` is the store's block and the card's, in positions; a spill is asked
+/// in card blocks), rounded down. Zero with no report or no block. A store of one window by default (the owner's decision of 2026-12-04) keeps every
+/// slot for live requests, so a prefix short of card room leaves for the prefix cache's own tier as where the backend
+/// spills none; a store a written `--ram` enlarged gives prefixes what lies past one window. Counted against the free
+/// blocks, not the store's whole, so a live request's own blocks already in the store keep a window's more beside them:
+/// a prefix gives way first.
+pub(crate) fn prefix_store_room_of(
+    placement: Option<PlacementReportRepr>,
+    (store, card): (usize, usize),
+    reach: usize,
+) -> usize {
+    match placement {
+        Some(placement) if store > 0 && card > 0 => {
+            let past = usize::try_from(placement.store_free)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(reach.div_ceil(store));
+            if store == card {
+                past
+            } else {
+                past.saturating_mul(store) / card
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// **The blocks of `positions` that lie past the card and the host store together, on a pool whose one staged seat
@@ -15958,15 +16022,22 @@ pub fn promise_for(prompt: usize, max_tokens: usize, padding: usize, restoring: 
         .max(restoring)
 }
 
+/// **The backend's least prefill chunk where it states one (`minimum`), else `chunk_tokens`**: the placement's
+/// `admission_padding` rule, held to it by `placement`'s test `the_serving_padding_is_the_admission_padding`, so the reach
+/// a host store is sized by and the one its prefix spills keep free ([`window_reach`]) are one.
+pub(crate) const fn least_chunk_or(minimum: usize, chunk_tokens: usize) -> usize {
+    match minimum {
+        0 => chunk_tokens,
+        declared => declared,
+    }
+}
+
 /// **The padding an opening request is promised past its prompt**: the backend's least prefill chunk where it states one,
 /// else `chunk_tokens` (the configured chunk); and where a store snapshots inside a pass (ABI 34) and its grid divides that
 /// padding, only the grid, since the engine writes a last pass of any row count. The one rule for an opening, a newcomer
 /// beside a swapped request and the pool's warm-up (`tenta`'s `warm_the_pool`), so a warm-up promises what an opening does.
 pub fn opening_padding(executor: &dyn ModelStepExecutor, chunk_tokens: usize) -> usize {
-    let padding = match executor.minimum_prefill_chunk() {
-        0 => chunk_tokens,
-        declared => declared,
-    };
+    let padding = least_chunk_or(executor.minimum_prefill_chunk(), chunk_tokens);
     executor
         .snapshot_store()
         .filter(|store| {
@@ -20962,6 +21033,16 @@ impl ExecutorFlowRuntime {
             .is_ok_and(|executor| executor.spills_prefixes());
         let mut spilled = Vec::new();
         if !spills || gap == 0 || self.a_staged_request_is_open() {
+            return Ok(spilled);
+        }
+        // **never into the slots one whole window of a live request reaches** ([`ModelStepExecutor::prefix_store_room`]):
+        // what the store cannot give a prefix is the road of a backend that spills none
+        // (the reach at the padding the last open was promised: a prefix is cached only once a request has opened)
+        let padding = self.opening_padding(self.opened_chunk.get());
+        let gap = gap.min(self.executor.try_borrow().map_or(0, |executor| {
+            executor.prefix_store_room(window_reach(executor.versions().context_window(), padding))
+        }));
+        if gap == 0 {
             return Ok(spilled);
         }
         let mut planned_all = 0_usize;
