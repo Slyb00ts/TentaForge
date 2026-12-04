@@ -63,9 +63,10 @@ fn same(got: f32, want: f32) -> bool {
 /// bit, and none writes past its outputs. A block of zeros (scale 0) and a block of subnormal values are in every input.
 ///
 /// **Mutation caught.** A fused step, a step sum that starts from the first term, blocks added out of order or across
-/// steps, the high nibbles read as the low, a missing `- 8 sum x`, a quantiser that divides by the scale instead of
-/// multiplying by the inverse, a token read from another row, or a tile product's step not folded into its total at a
-/// super-block's end differs in some output.
+/// steps, the high nibbles read as the low, a missing `- 8 sum x` (in the tiles, the bias of their `mma` not taken off
+/// or a nibble's offset of eight not taken), a token's piece or scale read from another token's swizzled place, a
+/// quantiser that divides by the scale instead of multiplying by the inverse, a token read from another row, or a tile
+/// product's step not folded into its total at a super-block's end differs in some output.
 #[test]
 #[ignore = "a card"]
 fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
@@ -92,7 +93,7 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
     let mut draw = Draw(0x2545_f491);
     // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, and
     // ragged ones around the tiles
-    let shapes: [(usize, usize, usize); 14] = [
+    let shapes: [(usize, usize, usize); 17] = [
         (2048, 1536, 1),
         (256, 1536, 3),
         (1536, 2048, 8),
@@ -108,6 +109,10 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         // a last warp with fewer rows than it answers
         (201, 768, 3),
         (257, 1536, 2),
+        // a whole prompt pass of the widest group, a ragged pass, and one token on the tiles
+        (256, 1536, 1024),
+        (512, 1536, 257),
+        (1536, 256, 1),
     ];
     for (n, k, m) in shapes {
         let plane = draw.plane(n, k);

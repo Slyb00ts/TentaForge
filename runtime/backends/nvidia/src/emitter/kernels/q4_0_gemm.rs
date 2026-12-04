@@ -13,8 +13,10 @@
 //!   names the row. The definitions agree on every finite block: the CPU refuses an infinity, but its maximum passes
 //!   over a NaN, which it quantises to code 0.
 //! - A weight block is the file's: an `f16` scale `d` and 32 codes `q - 8`, `q` a nibble.
-//! - A block's dot `s = sum (q - 8) x` is an exact integer, computed as `sum q x - 8 sum x`: the unsigned nibbles times
-//!   the signed codes, less eight times the codes' sum, which the quantiser keeps beside the scale.
+//! - A block's dot `s = sum (q - 8) x` is an exact integer. The matrix-vector product computes it as `sum q x - 8 sum x`:
+//!   the unsigned nibbles times the signed codes, less eight times the codes' sum, which the quantiser keeps beside the
+//!   scale. The prompt tile product (`kquant_gemm::q40_gemm`) feeds the weights as the bytes `16 (q - 8)` onto an
+//!   accumulator that holds the bits of the `f32` `1.5 * 2^19`, so one exact subtraction gives `f32(s)`.
 //! - An output is `total = +0`; for each 256-column step in order, `step = +0`, then for each of its eight blocks in
 //!   order `step = step + ((d * x_scale) * f32(s))`; then `total = total + step`. Every operation is `.rn` and none is
 //!   fused.
@@ -629,7 +631,7 @@ mod tests {
         assert!(
             tile.image
                 .text()
-                .contains("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32")
+                .contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
         );
         assert!(!tile.image.text().contains("fma.rn.f32"), "no fused step");
         let gemv = q4_0_gemv(Target::Sm86, 3, 16, 4).expect("gemv");

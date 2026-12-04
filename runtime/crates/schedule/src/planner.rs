@@ -830,7 +830,10 @@ pub const CHUNK_RUN_UNPRICED_TOKENS: usize = 2_048;
 ///
 /// Then the run is the longest prefix of the chunks left, at most [`CHUNK_RUN_MOST_CHUNKS`] and
 /// [`CHUNK_RUN_MOST_TOKENS`], whose cost [`prompt_fits`] admits in `hold_left`. Where nothing prices it (no stated row
-/// that prices prompts, no chunk observed), it is at most [`CHUNK_RUN_UNPRICED_TOKENS`]. What a chunk computes never
+/// that prices prompts, no chunk observed), it is at most [`CHUNK_RUN_UNPRICED_TOKENS`]. **Where what the prompt has left
+/// past that run is one chunk, the run takes it too** (the coordinator's rule of 2026-12-04, from the Mac's 2,049-token
+/// prompt: its last token crossed as a word of one row, 6.4 ms of a 77 ms first token), within the word's own bounds;
+/// it is one chunk more at most, so a request arriving meanwhile still waits about one hold. What a chunk computes never
 /// changes: each is its prompt's own pinned chunk.
 #[must_use]
 pub fn plan_chunk_run(
@@ -852,6 +855,7 @@ pub fn plan_chunk_run(
         CHUNK_RUN_UNPRICED_TOKENS
     };
     let mut taken = 1_usize;
+    let mut taken_tokens = 0_usize;
     let mut tokens = 0_usize;
     for (index, (width, end)) in left.chunks().enumerate().take(CHUNK_RUN_MOST_CHUNKS) {
         tokens = tokens.saturating_add(width);
@@ -869,6 +873,15 @@ pub fn plan_chunk_run(
             break;
         }
         taken = index + 1;
+        taken_tokens = tokens;
+    }
+    // the one chunk the run would leave behind rides it, within the word's bounds
+    if left.chunks == taken + 1
+        && taken < CHUNK_RUN_MOST_CHUNKS
+        && left.tokens <= CHUNK_RUN_MOST_TOKENS
+        && left.tokens > taken_tokens
+    {
+        taken += 1;
     }
     taken
 }
@@ -2483,6 +2496,47 @@ mod tests {
                 &observed,
                 Duration::from_millis(50)
             ),
+            5
+        );
+    }
+
+    /// **The one chunk a run would leave behind rides it** (the coordinator's rule of 2026-12-04, from the Mac's 2,049-token
+    /// prompt, whose last token crossed as a word of one row): with nothing priced, a lone 2,049-token prompt cut at 512 is
+    /// one run of five chunks, and a 2,600-token one runs four chunks and leaves the rest (two chunks) for the next word;
+    /// a priced run cut by the hold takes the one chunk past it the same way.
+    ///
+    /// **Mutation.** Drop the rule: the 2,049-token prompt runs four chunks and this fails.
+    #[test]
+    fn the_one_chunk_a_run_would_leave_behind_rides_it() {
+        let rules = BackendRules {
+            chunk_run: true,
+            ..BackendRules::UNBATCHED
+        };
+        let lone = |tokens: usize| PromptLeft {
+            chunks: tokens.div_ceil(512),
+            tokens,
+            grid: 512,
+            end: tokens as u64,
+        };
+        let fresh = ObservedCost::default();
+        let hold = Duration::from_millis(50);
+        assert_eq!(
+            plan_chunk_run(&rules, lone(2_049), (true, false), None, &fresh, hold),
+            5
+        );
+        assert_eq!(
+            plan_chunk_run(&rules, lone(2_600), (true, false), None, &fresh, hold),
+            4
+        );
+        // priced: a chunk of 512 at 10 ms against a hold of 50 ms runs five; a sixth and last chunk rides it
+        let mut observed = ObservedCost::default();
+        observed.observe(512, Duration::from_millis(10));
+        assert_eq!(
+            plan_chunk_run(&rules, lone(6 * 512), (true, false), None, &observed, hold),
+            6
+        );
+        assert_eq!(
+            plan_chunk_run(&rules, lone(7 * 512), (true, false), None, &observed, hold),
             5
         );
     }

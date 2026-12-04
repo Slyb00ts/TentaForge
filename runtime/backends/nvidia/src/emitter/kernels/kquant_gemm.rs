@@ -31,8 +31,9 @@
 //! *Q4_0* ([`q40_gemm`], Gemma 4's products): `q4_0_gemm`'s definition, the CPU Gemma 4 oracle's, over that module's
 //! activation codes and records: for every 32-element block in order `s` the exact integer `sum (q - 8) x`, and a step of
 //! eight blocks `step = step + ((d * x_scale) * f32(s))` from `+0`, each super-block's step added to the output's total
-//! (`.rn` throughout, nothing fused). Its tiles compute `s` as one `mma.m16n8k32.u8.s8` of the nibbles by the codes less
-//! eight times the codes' sum, so every tiling answers that definition's bits, which the matrix-vector product
+//! (`.rn` throughout, nothing fused). Its tiles compute `s` as one `mma.m16n8k32.s8.s8` of the bytes `16 (q - 8)` by
+//! the codes onto the bits of `1.5 * 2^19` ([`Q40_BIAS`]), whose unit in the last place is 1/16, so one f32 subtraction
+//! gives `f32(s)` exactly, and every tiling answers that definition's bits, which the matrix-vector product
 //! (`q4_0_gemm::q4_0_gemv`) answers too.
 //!
 //! The chain over a row's sub-blocks is one sequence from zero, never cut, so an output depends on its own row and
@@ -80,9 +81,12 @@
 //! *Q4_0* reads the weights where the load split them (`q4_0_gemm::q4_0_split`: the nibbles row-major, the `f16` scales
 //! row-major) and the activations as `q4_0_gemm`'s quantisers write them (the codes row-major, a block's eight-byte record
 //! its `f32` scale and `i32` code sum): a stage copies each warp's 16 rows of 64 code bytes and four scales into rows of
-//! [`Q40_ROW`] bytes, each token's 128 codes into [`Q40_TOKEN_CODES`] bytes (so the fragment words of a warp's rows and
-//! tokens fall in distinct banks), and the records two tokens a lane quad. A code word's low nibbles are a block's codes
-//! `4t..`, its high ones `16 + 4t..`: one word is two registers of the A fragment.
+//! [`Q40_ROW`] bytes, each token's 128 codes into 128 bytes whose 16-byte pieces are swizzled by the token (so the eight
+//! rows of an `ldmatrix` fall in distinct banks), and only the records' scales (the code sums are not read) into rows of
+//! [`q40_scale_row`] bytes, a lane quad's tokens' scales of a pair of blocks one 16-byte read. One `ldmatrix.x4` gives a
+//! warp's A fragments of a pair of blocks and one its B fragments of a token group and a pair; a code word's low nibbles
+//! are a block's codes `4t..`, its high ones `16 + 4t..`, so one word is two registers of the A fragment. A loop turn is a
+//! super-block, its two stages in turn, so the step's fold into the total needs no predicate.
 //!
 //! **Products** (`kquant_{q4k,q5k,q6k,q40}_gemm_r{rt}_g{groups}`): a block is `rt` warps, a warp one 16-row tile of `8 *
 //! groups` tokens, the block's tokens shared; the contraction walks the super-blocks in order, a stage half a
@@ -174,25 +178,31 @@ impl Format {
             KQ_FACTOR_BYTES
         }
     }
-
-    /// The bytes a token's activation codes of a stage take in shared memory: 128, and `Q4_0`'s row-major codes 144
-    /// (padded so a warp's eight tokens' fragment words fall in distinct banks).
-    const fn token_codes(self) -> u32 {
-        if matches!(self, Format::Q40) {
-            Q40_TOKEN_CODES
-        } else {
-            128
-        }
-    }
 }
 
+/// The bytes a token's activation codes of a stage take in shared memory, every format (`Q4_0`'s row-major, its 16-byte
+/// pieces swizzled by the token, so the eight rows of an `ldmatrix` fall in distinct banks).
+const KQ_TOKEN_CODES: u32 = 128;
+
 /// Bytes of a weight row of a `Q4_0` stage in shared memory: its 64 code bytes (four blocks), its four `f16` scales,
-/// and padding, so the eight rows a warp's fragment words read fall in distinct banks.
+/// and padding, so the eight rows of an `ldmatrix` (and a warp's scale words) fall in distinct banks.
 const Q40_ROW: u32 = 80;
-/// Bytes of a token's codes of a `Q4_0` stage in shared memory (128, padded).
-const Q40_TOKEN_CODES: u32 = 144;
+
+/// Bytes of a row of a `Q4_0` stage's activation scales for `groups` token groups: a pair of blocks and a lane quad `t`
+/// hold, for each group `q`, the scales of its tokens `8 q + 2 t` and `8 q + 2 t + 1` in the pair's two blocks (`[x(2t, b),
+/// x(2t + 1, b), x(2t, b + 1), x(2t + 1, b + 1)]`, one 16-byte read), and 16 bytes of padding, so the four quads' reads
+/// fall in distinct banks. A stage holds eight rows: two pairs of four quads.
+const fn q40_scale_row(groups: usize) -> u32 {
+    16 * groups as u32 + 16
+}
 /// `prmt` source whose bytes 1..3 make `2^23 + byte` of byte 0.
 const KQ_EXP23: &str = "0x4b000000";
+/// The bits of `1.5 * 2^19`, a `Q4_0` block's accumulator before its `mma`: the unit in its last place is 1/16, so the
+/// integer `16 s` added to these bits is the f32 `1.5 * 2^19 + s` (`|16 s| <= 16 * 32 * 8 * 127 < 2^22`), and one exact
+/// subtraction of [`Q40_BIAS_F32`] gives `f32(s)`.
+const Q40_BIAS: &str = "0x49400000";
+/// [`Q40_BIAS`] as a PTX f32 literal.
+const Q40_BIAS_F32: &str = "0f49400000";
 
 /// Why a K-quant shape is refused before any driver call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -838,17 +848,21 @@ pub fn q40_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKern
 }
 
 /// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments (`Q4_0`:
-/// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` the two tokens'
-/// records `[x_scale0, sum0, x_scale1, sum1]` a block, group and quad lane), raw tiles;
+/// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` eight rows of
+/// [`q40_scale_row`] bytes), raw tiles;
 /// then the buffer's size and the ring's depth (a prompt tile is compute-bound and takes two stages, so that
 /// more blocks share a multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight). A tile
 /// whose two stages do not fit 48 KiB (Q6_K at eight row tiles and eight token groups) takes two stages of
 /// dynamic shared memory (the kernel's `max_dynamic_shared_bytes`, which its launch passes).
 const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5] {
     let tokens = 8 * groups as u32;
-    let scales = tokens * 4 * if format.q6() { 4 } else { 8 };
+    let scales = if matches!(format, Format::Q40) {
+        8 * q40_scale_row(groups)
+    } else {
+        tokens * 4 * if format.q6() { 4 } else { 8 }
+    };
     let tile = format.tile().1;
-    let codes = tokens * format.token_codes();
+    let codes = tokens * KQ_TOKEN_CODES;
     let weights = codes + scales;
     let size = weights + row_tiles * tile;
     let room = (KQ_SHARED_LIMIT - row_tiles * format.factor_bytes()) / size;
@@ -1045,9 +1059,11 @@ fn product(
         k.line(format!("mul.wide.u32 {off64}, {piece}, 16;"));
         k.line(format!("add.u64 {src}, {src}, {off64};"));
         if q40 {
-            // `Q4_0`'s codes row-major: token `tok`'s piece at `tok * 144 + 16 piece`
-            k.line(format!("mul.lo.u32 {dst}, {tok}, {Q40_TOKEN_CODES};"));
-            k.line(format!("mad.lo.u32 {dst}, {piece}, 16, {dst};"));
+            // `Q4_0`'s codes row-major: token `tok`'s piece at `128 tok + 16 (piece ^ (tok % 8))`
+            k.line(format!("and.b32 {tmp}, {tok}, 7;"));
+            k.line(format!("xor.b32 {tmp}, {tmp}, {piece};"));
+            k.line(format!("shl.b32 {dst}, {tok}, 7;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp}, 16, {dst};"));
         } else {
             k.line(format!("shr.u32 {tmp}, {piece}, 2;"));
             k.line(format!("mad.lo.u32 {tmp}, {tmp}, {tokens}, {tok};"));
@@ -1059,7 +1075,7 @@ fn product(
         act.push((src, dst, ok));
     }
     // The activation scales a thread loads, converts and stores for a stage: value v = (token, block j). `Q4_0`'s are the
-    // blocks' records of eight bytes, which the stage's copies place: `[x_scale0, sum0, x_scale1, sum1]`.
+    // first words of the blocks' eight-byte records, which the stage's copies place in the rows of [`q40_scale_row`].
     let scale_words = if q6 { 8 } else { 16 };
     let record = if q40 { BLOCK_RECORD_BYTES } else { 4 };
     let mut scales = Vec::new();
@@ -1075,15 +1091,33 @@ fn product(
         k.line(format!("min.u32 {tokc}, {tokc}, {one_less};"));
         k.line(format!("mad.lo.u32 {tmp}, {tokc}, {kb}, {j};"));
         k.line(format!("mul.wide.u32 {src}, {tmp}, {record};"));
-        // shared: ((j * groups + tok / 8) * 4 + (tok % 8) / 2) * words + (tok % 2) * record
-        k.line(format!("shr.u32 {tmp}, {tok}, 3;"));
-        k.line(format!("mad.lo.u32 {tmp}, {j}, {g_count}, {tmp};"));
-        k.line(format!("and.b32 {tmp2}, {tok}, 7;"));
-        k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
-        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {tmp2};"));
-        k.line(format!("mul.lo.u32 {dst}, {tmp}, {scale_words};"));
-        k.line(format!("and.b32 {tmp2}, {tok}, 1;"));
-        k.line(format!("mad.lo.u32 {dst}, {tmp2}, {record}, {dst};"));
+        if q40 {
+            // shared: row (j / 2) * 4 + (tok % 8) / 2 of [`q40_scale_row`] bytes, then 16 (tok / 8) + 8 (j % 2) + 4 (tok % 2)
+            k.line(format!("shr.u32 {tmp}, {j}, 1;"));
+            k.line(format!("and.b32 {tmp2}, {tok}, 7;"));
+            k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {tmp2};"));
+            k.line(format!(
+                "mul.lo.u32 {dst}, {tmp}, {};",
+                q40_scale_row(groups)
+            ));
+            k.line(format!("shr.u32 {tmp}, {tok}, 3;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp}, 16, {dst};"));
+            k.line(format!("and.b32 {tmp}, {j}, 1;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp}, 8, {dst};"));
+            k.line(format!("and.b32 {tmp}, {tok}, 1;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp}, 4, {dst};"));
+        } else {
+            // shared: ((j * groups + tok / 8) * 4 + (tok % 8) / 2) * words + (tok % 2) * record
+            k.line(format!("shr.u32 {tmp}, {tok}, 3;"));
+            k.line(format!("mad.lo.u32 {tmp}, {j}, {g_count}, {tmp};"));
+            k.line(format!("and.b32 {tmp2}, {tok}, 7;"));
+            k.line(format!("shr.u32 {tmp2}, {tmp2}, 1;"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {tmp2};"));
+            k.line(format!("mul.lo.u32 {dst}, {tmp}, {scale_words};"));
+            k.line(format!("and.b32 {tmp2}, {tok}, 1;"));
+            k.line(format!("mad.lo.u32 {dst}, {tmp2}, {record}, {dst};"));
+        }
         k.line(format!("add.u32 {dst}, {dst}, {scale_off};"));
         let (dv, av) = (fr(&mut k), r(&mut k));
         scales.push((src, dst, ok, dv, av));
@@ -1098,7 +1132,7 @@ fn product(
     // Queues the stage the pointers stand at into the buffer at `buf` (under `guard`) and advances the pointers.
     let issue = |k: &mut KernelBuilder, guard: Reg, buf: Reg| {
         if let Some((row8, s_src, s_dst, s_ok)) = q40_copies {
-            // `Q4_0`: the lane's two code pieces and a scale row of the warp's tile, and the blocks' records
+            // `Q4_0`: the lane's two code pieces and a scale row of the warp's tile, and the thread's activation scales
             let (p, both) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
             k.line(format!("add.u32 {at}, {buf}, {w_dst};"));
             k.line(format!(
@@ -1117,11 +1151,12 @@ fn product(
             k.line(format!("add.u64 {w_src}, {w_src}, 64;"));
             k.line(format!("add.u64 {s_src}, {s_src}, 8;"));
             for &(src, dst, ok, _, _) in &scales {
+                // a record's scale, its first word
                 k.line(format!("and.pred {both}, {guard}, {ok};"));
                 k.line(format!("add.u32 {at}, {buf}, {dst};"));
                 k.line(format!("add.u64 {p}, {src}, {xa};"));
                 k.line(format!(
-                    "@{both} cp.async.ca.shared.global [{at}], [{p}], 8;"
+                    "@{both} cp.async.ca.shared.global [{at}], [{p}], 4;"
                 ));
                 k.line(format!("add.u64 {src}, {src}, {};", 4 * BLOCK_RECORD_BYTES));
             }
@@ -1168,7 +1203,7 @@ fn product(
         }
         k.line("cp.async.commit_group;");
     };
-    // Loads the activation scales of the stage the scale pointers stand at (under `guard`; `Q4_0`'s records are copied).
+    // Loads the activation scales of the stage the scale pointers stand at (under `guard`; `Q4_0`'s are copied by `issue`).
     let load_scales = |k: &mut KernelBuilder, guard: Reg| {
         if q40 {
             return;
@@ -1241,6 +1276,7 @@ fn product(
     let zero = [0; 4].map(|_| consts(&mut k, "0"));
     let magic6 = [0; 4].map(|_| consts(&mut k, "0x4a400000"));
     let nib_mask = consts(&mut k, "0x3c3c3c3c");
+    let q40_bias = q40.then(|| [0; 4].map(|_| consts(&mut k, Q40_BIAS)));
     // the warp's factor area, where this lane writes (row rho = lane / 2, half s = lane % 2) and reads (row g)
     let (fa, fa_w, fa_r, rho, s) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     k.line(format!(
@@ -1273,14 +1309,23 @@ fn product(
     let (w_rd, b_rd, s_rd, row_rd, d_rd) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     k.line(format!("mad.lo.u32 {w_rd}, {warp}, {half0}, {w_off};"));
     if q40 {
-        // `Q4_0`: row g's code word t (row g + 8's eight rows on), row g's scales, token g's code word t of a group
-        k.line(format!("mad.lo.u32 {w_rd}, {g}, {Q40_ROW}, {w_rd};"));
-        k.line(format!("add.u32 {row_rd}, {w_rd}, 64;"));
-        k.line(format!("mad.lo.u32 {w_rd}, {t}, 4, {w_rd};"));
-        k.line(format!(
-            "mad.lo.u32 {b_rd}, {g}, {Q40_TOKEN_CODES}, {act_off};"
-        ));
-        k.line(format!("mad.lo.u32 {b_rd}, {t}, 4, {b_rd};"));
+        // `Q4_0`: row g's scales; the row the lane gives the tile's `ldmatrix` (row `lane % 16`, block `lane / 16` of a
+        // pair); and the token row the lane gives a group's `ldmatrix` (token `lane % 8`, piece `lane / 8` of a pair's
+        // four, swizzled by the token) for the first pair of blocks (`b_rd`) and the second (`d_rd`)
+        k.line(format!("mad.lo.u32 {row_rd}, {g}, {Q40_ROW}, {w_rd};"));
+        k.line(format!("add.u32 {row_rd}, {row_rd}, 64;"));
+        k.line(format!("and.b32 {tmp}, {lane}, 15;"));
+        k.line(format!("mad.lo.u32 {w_rd}, {tmp}, {Q40_ROW}, {w_rd};"));
+        k.line(format!("shr.u32 {tmp}, {lane}, 4;"));
+        k.line(format!("mad.lo.u32 {w_rd}, {tmp}, 16, {w_rd};"));
+        k.line(format!("and.b32 {tmp}, {lane}, 7;"));
+        k.line(format!("shr.u32 {tmp2}, {lane}, 3;"));
+        k.line(format!("xor.b32 {tmp2}, {tmp2}, {tmp};"));
+        k.line(format!("shl.b32 {tmp}, {tmp}, 7;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {act_off};"));
+        k.line(format!("mad.lo.u32 {b_rd}, {tmp2}, 16, {tmp};"));
+        k.line(format!("xor.b32 {tmp2}, {tmp2}, 4;"));
+        k.line(format!("mad.lo.u32 {d_rd}, {tmp2}, 16, {tmp};"));
     } else {
         k.line(format!("mad.lo.u32 {d_rd}, {rho}, 2, {w_rd};"));
         if q6 {
@@ -1295,9 +1340,12 @@ fn product(
         k.line(format!("mad.lo.u32 {b_rd}, {g}, 64, {act_off};"));
         k.line(format!("mad.lo.u32 {b_rd}, {t}, 16, {b_rd};"));
     }
-    k.line(format!(
-        "mad.lo.u32 {s_rd}, {t}, {scale_words}, {scale_off};"
-    ));
+    let scale_row = if q40 {
+        q40_scale_row(groups)
+    } else {
+        scale_words
+    };
+    k.line(format!("mad.lo.u32 {s_rd}, {t}, {scale_row}, {scale_off};"));
     // what a lane keeps of a super-block's half 0 for its half 1: row rho's header (Q4_K) or d (Q6_K)
     let hdr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     let d16 = k.reg(RegClass::B16);
@@ -1305,105 +1353,137 @@ fn product(
     let (i_reg, more, first) = (r(&mut k), pr(&mut k), pr(&mut k));
     k.line(format!("mov.u32 {i_reg}, 0;"));
     k.label("STAGE")?;
-    k.line(format!("cp.async.wait_group {};", depth - 2));
-    k.line("bar.sync 0;");
-    k.line(format!("add.u32 {tmp}, {i_reg}, {};", depth - 1));
-    k.line(format!("setp.lt.u32 {more}, {tmp}, {nst};"));
-    k.line(format!("add.u32 {ib}, {sbase}, {ibo};"));
-    k.line(format!("add.u32 {cb}, {sbase}, {cbo};"));
-    issue(&mut k, more, ib);
-    load_scales(&mut k, more);
-
-    // ---- the stage at `cb`, half `chh` of its super-block ----
-    k.line(format!("setp.eq.u32 {first}, {chh}, 0;"));
-    let (wa, ba, sa, ra) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
-    k.line(format!("add.u32 {wa}, {cb}, {w_rd};"));
-    k.line(format!("add.u32 {ba}, {cb}, {b_rd};"));
-    k.line(format!("add.u32 {sa}, {cb}, {s_rd};"));
-    k.line(format!("add.u32 {ra}, {cb}, {row_rd};"));
-    if q40 {
-        q40_half(&mut k, [wa, ra, ba, sa], &steps, &zero)?;
-        // a super-block's last half: each total takes its step, and the step starts again from +0
-        for (step, total) in steps.iter().flatten().zip(acc.iter().flatten()) {
-            k.line(format!("@!{first} add.rn.f32 {total}, {total}, {step};"));
-            k.line(format!("@!{first} mov.b32 {step}, 0f00000000;"));
+    if let Some(bias) = &q40_bias {
+        // `Q4_0`: a turn is a super-block, the stages of its two halves in turn; then each total takes its step and the
+        // step starts again from +0 (`K` is a whole number of super-blocks)
+        for _ in 0..2 {
+            k.line(format!("cp.async.wait_group {};", depth - 2));
+            k.line("bar.sync 0;");
+            k.line(format!("add.u32 {tmp}, {i_reg}, {};", depth - 1));
+            k.line(format!("setp.lt.u32 {more}, {tmp}, {nst};"));
+            k.line(format!("add.u32 {ib}, {sbase}, {ibo};"));
+            k.line(format!("add.u32 {cb}, {sbase}, {cbo};"));
+            issue(&mut k, more, ib);
+            let [wa, ra, ba, ba1, sa] = [0; 5].map(|_| r(&mut k));
+            for (reg, offset) in [
+                (wa, w_rd),
+                (ra, row_rd),
+                (ba, b_rd),
+                (ba1, d_rd),
+                (sa, s_rd),
+            ] {
+                k.line(format!("add.u32 {reg}, {cb}, {offset};"));
+            }
+            q40_half(&mut k, [wa, ra, ba, ba1, sa], &steps, bias)?;
+            let wrap = pr(&mut k);
+            for reg in [ibo, cbo] {
+                k.line(format!("add.u32 {reg}, {reg}, {buffer};"));
+                k.line(format!("setp.ge.u32 {wrap}, {reg}, {};", depth * buffer));
+                k.line(format!("sub.u32 {tmp}, {reg}, {};", depth * buffer));
+                k.line(format!("selp.b32 {reg}, {tmp}, {reg}, {wrap};"));
+            }
+            k.line(format!("add.u32 {i_reg}, {i_reg}, 1;"));
         }
-    } else if q6 {
-        k.line("bar.warp.sync 0xffffffff;");
-        emit_factors(
-            &mut k,
-            q6,
-            Some(first),
-            [first, odd],
-            [ra, cb, d_rd, fa_w, exp23, tmp],
-            hdr,
-            d16,
-        );
-        q6_half(
-            &mut k,
-            wa,
-            ba,
-            sa,
-            fa_r,
-            &mut Terms::Chain(&acc),
-            &magic6,
-            nib_mask,
-            tokens,
-        )?;
+        for (step, total) in steps.iter().flatten().zip(acc.iter().flatten()) {
+            k.line(format!("add.rn.f32 {total}, {total}, {step};"));
+            k.line(format!("mov.b32 {step}, 0f00000000;"));
+        }
+        k.line(format!("setp.lt.u32 {more}, {i_reg}, {nst};"));
+        k.line(format!("@{more} bra STAGE;"));
     } else {
-        k.line("bar.warp.sync 0xffffffff;");
-        emit_factors(
-            &mut k,
-            q6,
-            Some(first),
-            [first, odd],
-            [ra, cb, d_rd, fa_w, exp23, tmp],
-            hdr,
-            d16,
-        );
-        // half 0 of a tile starts with the sixteen headers
-        let wsel = r(&mut k);
-        k.line(format!("selp.b32 {wsel}, 256, 0, {first};"));
-        k.line(format!("add.u32 {wsel}, {wsel}, {wa};"));
-        if fmt == Format::Q5K {
-            q5_half(
+        k.line(format!("cp.async.wait_group {};", depth - 2));
+        k.line("bar.sync 0;");
+        k.line(format!("add.u32 {tmp}, {i_reg}, {};", depth - 1));
+        k.line(format!("setp.lt.u32 {more}, {tmp}, {nst};"));
+        k.line(format!("add.u32 {ib}, {sbase}, {ibo};"));
+        k.line(format!("add.u32 {cb}, {sbase}, {cbo};"));
+        issue(&mut k, more, ib);
+        load_scales(&mut k, more);
+
+        // ---- the stage at `cb`, half `chh` of its super-block ----
+        k.line(format!("setp.eq.u32 {first}, {chh}, 0;"));
+        let (wa, ba, sa, ra) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("add.u32 {wa}, {cb}, {w_rd};"));
+        k.line(format!("add.u32 {ba}, {cb}, {b_rd};"));
+        k.line(format!("add.u32 {sa}, {cb}, {s_rd};"));
+        k.line(format!("add.u32 {ra}, {cb}, {row_rd};"));
+        if q6 {
+            k.line("bar.warp.sync 0xffffffff;");
+            emit_factors(
                 &mut k,
-                wsel,
-                lane,
+                q6,
+                Some(first),
+                [first, odd],
+                [ra, cb, d_rd, fa_w, exp23, tmp],
+                hdr,
+                d16,
+            );
+            q6_half(
+                &mut k,
+                wa,
                 ba,
                 sa,
                 fa_r,
                 &mut Terms::Chain(&acc),
-                &zero,
+                &magic6,
+                nib_mask,
                 tokens,
             )?;
         } else {
-            q4_half(
+            k.line("bar.warp.sync 0xffffffff;");
+            emit_factors(
                 &mut k,
-                wsel,
-                ba,
-                sa,
-                fa_r,
-                &mut Terms::Chain(&acc),
-                &zero,
-                tokens,
-            )?;
+                q6,
+                Some(first),
+                [first, odd],
+                [ra, cb, d_rd, fa_w, exp23, tmp],
+                hdr,
+                d16,
+            );
+            // half 0 of a tile starts with the sixteen headers
+            let wsel = r(&mut k);
+            k.line(format!("selp.b32 {wsel}, 256, 0, {first};"));
+            k.line(format!("add.u32 {wsel}, {wsel}, {wa};"));
+            if fmt == Format::Q5K {
+                q5_half(
+                    &mut k,
+                    wsel,
+                    lane,
+                    ba,
+                    sa,
+                    fa_r,
+                    &mut Terms::Chain(&acc),
+                    &zero,
+                    tokens,
+                )?;
+            } else {
+                q4_half(
+                    &mut k,
+                    wsel,
+                    ba,
+                    sa,
+                    fa_r,
+                    &mut Terms::Chain(&acc),
+                    &zero,
+                    tokens,
+                )?;
+            }
         }
-    }
-    k.line(format!("xor.b32 {chh}, {chh}, 1;"));
+        k.line(format!("xor.b32 {chh}, {chh}, 1;"));
 
-    store_scales(&mut k, more, ib);
-    // next buffers
-    let wrap = pr(&mut k);
-    for reg in [ibo, cbo] {
-        k.line(format!("add.u32 {reg}, {reg}, {buffer};"));
-        k.line(format!("setp.ge.u32 {wrap}, {reg}, {};", depth * buffer));
-        k.line(format!("sub.u32 {tmp}, {reg}, {};", depth * buffer));
-        k.line(format!("selp.b32 {reg}, {tmp}, {reg}, {wrap};"));
+        store_scales(&mut k, more, ib);
+        // next buffers
+        let wrap = pr(&mut k);
+        for reg in [ibo, cbo] {
+            k.line(format!("add.u32 {reg}, {reg}, {buffer};"));
+            k.line(format!("setp.ge.u32 {wrap}, {reg}, {};", depth * buffer));
+            k.line(format!("sub.u32 {tmp}, {reg}, {};", depth * buffer));
+            k.line(format!("selp.b32 {reg}, {tmp}, {reg}, {wrap};"));
+        }
+        k.line(format!("add.u32 {i_reg}, {i_reg}, 1;"));
+        k.line(format!("setp.lt.u32 {more}, {i_reg}, {nst};"));
+        k.line(format!("@{more} bra STAGE;"));
     }
-    k.line(format!("add.u32 {i_reg}, {i_reg}, 1;"));
-    k.line(format!("setp.lt.u32 {more}, {i_reg}, {nst};"));
-    k.line(format!("@{more} bra STAGE;"));
 
     // out[token][row]: c0, c1 row g, tokens 2t, 2t + 1; c2, c3 row g + 8.
     let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
@@ -2124,19 +2204,24 @@ fn q4_half(
 }
 
 /// A `Q4_0` stage (half a super-block: four blocks of 32) of a warp's tile for every token group (a group past `M`
-/// computes what its stale fragments give and stores nothing): `[wa, ra, ba, sa]` the lane's code word `t` of row `g`,
-/// row `g`'s four `f16` scales, token `g`'s code word `t` and its quad's records in the stage. A block's dot `s` is one
-/// `mma.m16n8k32` of the unsigned nibbles by the signed codes, less eight times the codes' sum, and each output's step
-/// takes `(d * x_scale) * f32(s)` in block order, every operation `.rn` and none fused: the definition in
-/// `q4_0_gemm.rs`.
+/// computes what its stale fragments give and stores nothing): `[wa, ra, ba0, ba1, sa]` the row the lane gives the tile's
+/// `ldmatrix` of a pair of blocks, row `g`'s four `f16` scales, the token row the lane gives a group's `ldmatrix` of the
+/// first pair of blocks and of the second, and its quad's scale row.
+///
+/// One `ldmatrix.x4` a pair of blocks gives the rows' code words (rows `g` and `g + 8` of both blocks) and one a group
+/// and a pair the tokens' (both halves of both blocks), so a warp's fragments take a shared read a pair, not a word a
+/// register. A block's dot is one `mma.m16n8k32.s8.s8` of the bytes `16 (q - 8)` by the signed codes onto the bits of
+/// `bias` ([`Q40_BIAS`]), so the result's bits are the f32 `1.5 * 2^19 + s` and one exact subtraction gives `f32(s)`: the
+/// same value as converting the integer `s`. Each output's step takes `(d * x_scale) * f32(s)` in block order, every
+/// operation `.rn` and none fused: the definition in `q4_0_gemm.rs`.
 fn q40_half(
     k: &mut KernelBuilder,
-    [wa, ra, ba, sa]: [Reg; 4],
+    [wa, ra, ba0, ba1, sa]: [Reg; 5],
     steps: &[[Reg; 4]],
-    zero: &[Reg; 4],
+    bias: &[Reg; 4],
 ) -> Result<(), EmitError> {
-    let groups = steps.len() as u32;
     let row8 = 8 * Q40_ROW;
+    let quad_row = q40_scale_row(steps.len());
     // rows g and g + 8's scales of the four blocks, two a word
     let sc = [0; 4].map(|_| k.reg(RegClass::B32));
     k.line(format!(
@@ -2147,74 +2232,118 @@ fn q40_half(
         "ld.shared.v2.u32 {{{}, {}}}, [{ra}+{row8}];",
         sc[2], sc[3]
     ));
-    let (word0, word8) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
-    let halves = [0; 4].map(|_| k.reg(RegClass::B16));
-    let (d0, d8) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
-    let (xs, product, fd) = (
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-        k.reg(RegClass::F32),
-    );
-    for block in 0..4u32 {
-        // the two rows' code word t of the block: its low nibbles are codes `4 t..`, its high `16 + 4 t..`
-        k.line(format!("ld.shared.u32 {word0}, [{wa}+{}];", 16 * block));
+    // A pair's fragments: the A fragments of its two blocks and their rows' scales (each pair's ahead of its first `mma`)
+    let mut tiles = Vec::new();
+    for pair in 0..2usize {
+        // rows g and g + 8's code word t of blocks 2 pair and 2 pair + 1: its low nibbles are codes `4 t..`, its high
+        // `16 + 4 t..`
+        let words = [0; 4].map(|_| k.reg(RegClass::B32));
         k.line(format!(
-            "ld.shared.u32 {word8}, [{wa}+{}];",
-            16 * block + row8
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{wa}+{}];",
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            32 * pair
         ));
-        let a = [0; 4].map(|_| k.reg(RegClass::B32));
-        k.line(format!("and.b32 {}, {word0}, 0x0f0f0f0f;", a[0]));
-        k.line(format!("and.b32 {}, {word8}, 0x0f0f0f0f;", a[1]));
-        k.line(format!("shr.u32 {}, {word0}, 4;", a[2]));
-        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[2]));
-        k.line(format!("shr.u32 {}, {word8}, 4;", a[3]));
-        k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[3]));
-        // block b's scale is half b % 2 of word b / 2
-        let word = (block / 2) as usize;
-        k.line(format!(
-            "mov.b32 {{{}, {}}}, {};",
-            halves[0], halves[1], sc[word]
-        ));
-        k.line(format!(
-            "mov.b32 {{{}, {}}}, {};",
-            halves[2],
-            halves[3],
-            sc[2 + word]
-        ));
-        let high = (block % 2) as usize;
-        k.line(format!("cvt.f32.f16 {d0}, {};", halves[high]));
-        k.line(format!("cvt.f32.f16 {d8}, {};", halves[2 + high]));
-        for (q, step) in steps.iter().enumerate() {
-            let b = [0; 2].map(|_| k.reg(RegClass::B32));
-            let at = 8 * q as u32 * Q40_TOKEN_CODES + 32 * block;
-            k.line(format!("ld.shared.u32 {}, [{ba}+{at}];", b[0]));
-            k.line(format!("ld.shared.u32 {}, [{ba}+{}];", b[1], at + 16));
-            let dots = [0; 4].map(|_| k.reg(RegClass::B32));
-            k.mma_u8s8_m16n8k32_to(dots, a, b, *zero)?;
-            // tokens 2t and 2t + 1: each record's scale and code sum
-            let records = [0; 4].map(|_| k.reg(RegClass::B32));
+        // each nibble `q` in a byte's top four bits with its top bit flipped, `(q ^ 8) << 4`: as `s8` the byte is
+        // `16 (q - 8)`, so the `mma` adds `16 s` (one `lop3` `(x & 0xf0f0f0f0) ^ 0x80808080` a register)
+        let mut fragments = Vec::new();
+        for half in 0..2usize {
+            let (word0, word8) = (words[2 * half], words[2 * half + 1]);
+            let a = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!("shl.b32 {}, {word0}, 4;", a[0]));
+            k.line(format!("shl.b32 {}, {word8}, 4;", a[1]));
+            for (reg, from) in [(a[0], a[0]), (a[1], a[1]), (a[2], word0), (a[3], word8)] {
+                k.line(format!(
+                    "lop3.b32 {reg}, {from}, 0xf0f0f0f0, 0x80808080, 0x6a;"
+                ));
+            }
+            // block b's scale is half b % 2 of word b / 2: here word `pair`, half `half`
+            let halves = [0; 4].map(|_| k.reg(RegClass::B16));
             k.line(format!(
-                "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{sa}+{}];",
-                records[0],
-                records[1],
-                records[2],
-                records[3],
-                64 * (block * groups + q as u32)
+                "mov.b32 {{{}, {}}}, {};",
+                halves[0], halves[1], sc[pair]
             ));
-            // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
-            for (i, (weight, token)) in [(d0, 0usize), (d0, 1), (d8, 0), (d8, 1)]
-                .into_iter()
-                .enumerate()
-            {
-                let (scale, sum) = (records[2 * token], records[2 * token + 1]);
-                k.line(format!("mad.lo.s32 {0}, {sum}, -8, {0};", dots[i]));
-                k.line(format!("cvt.rn.f32.s32 {fd}, {};", dots[i]));
-                k.line(format!("mov.b32 {xs}, {scale};"));
-                k.line(format!("mul.rn.f32 {product}, {weight}, {xs};"));
-                k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
-                k.line(format!("add.rn.f32 {0}, {0}, {product};", step[i]));
+            k.line(format!(
+                "mov.b32 {{{}, {}}}, {};",
+                halves[2],
+                halves[3],
+                sc[2 + pair]
+            ));
+            let (d0, d8) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+            k.line(format!("cvt.f32.f16 {d0}, {};", halves[half]));
+            k.line(format!("cvt.f32.f16 {d8}, {};", halves[2 + half]));
+            fragments.push((a, d0, d8));
+        }
+        tiles.push(fragments);
+    }
+    // The pairs' groups in order, each item's `mma`s issued one item ahead of the steps they feed, so a warp's tensor
+    // and float work interleave; each output still takes its blocks' terms in block order.
+    let items: Vec<(usize, usize)> = (0..2usize)
+        .flat_map(|pair| (0..steps.len()).map(move |q| (pair, q)))
+        .collect();
+    // an item's pair, group, its tokens' scales and its two `mma`s' results
+    type Issued = (usize, usize, [Reg; 4], [[Reg; 4]; 2]);
+    let mut pending: Option<Issued> = None;
+    for index in 0..=items.len() {
+        let issued = items.get(index).map(|&(pair, q)| {
+            let ba = if pair == 0 { ba0 } else { ba1 };
+            // token g's code words t of both blocks' two halves: the B fragments of the pair's two `mma`s
+            let b = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.line(format!(
+                "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{ba}+{}];",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                1024 * q
+            ));
+            // tokens 2t and 2t + 1's scales of both blocks
+            let xs = [0; 4].map(|_| k.reg(RegClass::F32));
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{sa}+{}];",
+                xs[0],
+                xs[1],
+                xs[2],
+                xs[3],
+                4 * quad_row * pair as u32 + 16 * q as u32
+            ));
+            let mut dots = Vec::with_capacity(2);
+            for half in 0..2usize {
+                let d = [0; 4].map(|_| k.reg(RegClass::B32));
+                k.mma_s8_m16n8k32_to(
+                    d,
+                    tiles[pair][half].0,
+                    [b[2 * half], b[2 * half + 1]],
+                    *bias,
+                )?;
+                dots.push(d);
+            }
+            Ok::<_, EmitError>((pair, q, xs, [dots[0], dots[1]]))
+        });
+        let issued = issued.transpose()?;
+        if let Some((pair, q, xs, dots)) = pending.take() {
+            for (half, d) in dots.iter().enumerate() {
+                let (_, d0, d8) = tiles[pair][half];
+                // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
+                for (i, (weight, token)) in [(d0, 0usize), (d0, 1), (d8, 0), (d8, 1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (fd, product) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+                    k.line(format!("mov.b32 {fd}, {};", d[i]));
+                    k.line(format!("sub.rn.f32 {fd}, {fd}, {Q40_BIAS_F32};"));
+                    k.line(format!(
+                        "mul.rn.f32 {product}, {weight}, {};",
+                        xs[2 * half + token]
+                    ));
+                    k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
+                    k.line(format!("add.rn.f32 {0}, {0}, {product};", steps[q][i]));
+                }
             }
         }
+        pending = issued;
     }
     Ok(())
 }
