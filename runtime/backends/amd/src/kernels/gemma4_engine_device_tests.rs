@@ -608,15 +608,17 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 /// again the same day with the full layers' walk shared over `gemma4_walk_rule`'s ranges (its rows past the first range
 /// fold the pairs; the question's rows all lie inside it and kept their digest), and again the same day with the sliding
 /// layers' walk shared by four waves over ranges of 64 (the question's rows lie inside its first range and kept their
-/// digest). Bits are equal
-/// within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
+/// digest), and again on 2026-12-04 with both walks spread over workgroups (`gemma4_walk_rule`'s `groups` and
+/// `sliding_groups`: the 530 tokens' rows past a sliding walk's first workgroup's 256 positions fold two workgroups; the
+/// oracle's check held `past_the_bound=0`, two near-ties, no greedy token moved; the question kept its digest). Bits are
+/// equal within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engines_logits_answer_the_gfx1201_golden() {
     const GOLDEN: [(&str, u64); 2] = [
         ("capital-of-france", 0xab59_af0d_1833_89fe),
-        ("tokens-530", 0x84d0_fc05_122d_3b81),
+        ("tokens-530", 0xefcd_2ccd_5b7d_a339),
     ];
     let image = Image::read();
     let context = card();
@@ -747,21 +749,24 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
     );
 }
 
-/// **A prompt past the sliding window answers the same bits whatever its chunks**: a prompt of 600 tokens in one step
-/// (three waves, each a record whose rows start where the wave before stopped), in chunks of 100 and in chunks of 77
-/// (neither a multiple of a tile of sixteen, so a chunk's rows start at every offset of the key grid and a tile of
-/// queries holds rows of two chunks' grids), then two decode tokens; every logits row of each is the one-step prompt's
-/// bits.
+/// **A prompt past the sliding window and past a full walk's first workgroup answers the same bits whatever its
+/// chunks**: a prompt of 1,100 tokens in one step (five waves, each a record whose rows start where the wave before
+/// stopped), in chunks of 100 and in chunks of 77 (neither a multiple of a tile of sixteen, so a chunk's rows start at
+/// every offset of the key grid and a tile of queries holds rows of two chunks' grids), then two decode tokens; every
+/// logits row of each is the one-step prompt's bits. Its rows past 256 positions fold a sliding walk's two workgroups,
+/// its rows past 1,024 a full walk's (`gemma4_walk_rule`'s `groups`), so the prompt's tiles and the decode's rows of one
+/// are the same bits.
 ///
 /// **Mutation caught.** The walk's end counted from a tile's first query rather than its last stops a chunk's later
-/// rows one key tile short where the chunk starts off the grid.
+/// rows one key tile short where the chunk starts off the grid; a spread walk's fold in arrival order rather than
+/// workgroup order.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
     let image = Image::read();
     let context = card();
     let mut engine = image.engine(&context, POOL);
-    let prompt = tokens(600, 31);
+    let prompt = tokens(1_100, 31);
     let decodes = tokens(2, 37);
     let rows_of = |engine: &mut Rig, chunk: usize| -> Vec<Vec<u32>> {
         seat_rows(engine, &prompt, chunk, &decodes)

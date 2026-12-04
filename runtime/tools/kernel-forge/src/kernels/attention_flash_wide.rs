@@ -95,12 +95,30 @@ struct Walk {
     pairs: usize,
     /// Sixteen-key tiles a range holds.
     range_tiles: usize,
+    /// **Workgroups the walk is spread over** (2026-12-04): unit `u` of workgroup `g` is the walk's unit
+    /// `g · pairs + u`, so range `k` is walked by unit `k mod (groups · pairs)`. Each workgroup folds its own units
+    /// as one workgroup's walk does, publishes the fold's unnormalized sums into the spread region (the dispatch's
+    /// second argument) and announces itself on its tile's counter; the last to arrive folds the workgroups in
+    /// workgroup order, the first's sums scaled and every other's added, and stores the rows. A row within the
+    /// first workgroup's ranges keeps the one-workgroup walk's bits.
+    groups: usize,
+}
+
+impl Walk {
+    /// The units of the whole walk: every workgroup's.
+    const fn units(self) -> usize {
+        self.pairs * self.groups
+    }
 }
 
 impl Geometry {
     /// Workgroups one seat of an all-seats dispatch takes, as a shift: its tiles, heads and splits.
     const fn seat_shift(self) -> u32 {
-        (self.seat_tiles * self.heads * self.key_splits).trailing_zeros()
+        let groups = match self.walk {
+            Some(walk) => walk.groups,
+            None => 1,
+        };
+        (self.seat_tiles * self.heads * self.key_splits * groups).trailing_zeros()
     }
 
     const fn dim_tiles(self) -> usize {
@@ -436,6 +454,7 @@ const GEMMA4_SLIDING: Geometry = Geometry {
     walk: Some(Walk {
         pairs: GEMMA4_SLIDING_WALK_WAVES,
         range_tiles: GEMMA4_SLIDING_RANGE_POSITIONS / TILE,
+        groups: GEMMA4_SLIDING_WALK_GROUPS,
     }),
     tile_out: true,
 };
@@ -446,6 +465,8 @@ const GEMMA4_SLIDING: Geometry = Geometry {
 pub const GEMMA4_SLIDING_WALK_WAVES: usize = 4;
 /// **Positions of one fixed range of the sliding walk**, from position zero (gfx1201's row of the same rule).
 pub const GEMMA4_SLIDING_RANGE_POSITIONS: usize = 64;
+/// **Workgroups the sliding walk is spread over** (gfx1201's row of the same rule, 2026-12-04).
+pub const GEMMA4_SLIDING_WALK_GROUPS: usize = 2;
 /// Bytes of local memory Gemma 4's sliding layers' attention takes: the fold's every wave's maximum and total
 /// (`waves · 2 · 32 · 8`, a unit's slot of two halves of which only the first is written) and one wave's
 /// accumulators (`32 · 128 · 4`): 18,432 at four waves.
@@ -462,6 +483,7 @@ const GEMMA4_FULL: Geometry = Geometry {
     walk: Some(Walk {
         pairs: GEMMA4_FULL_WALK_PAIRS,
         range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
+        groups: GEMMA4_FULL_WALK_GROUPS,
     }),
     ..GEMMA4_SLIDING
 };
@@ -471,6 +493,40 @@ const GEMMA4_FULL: Geometry = Geometry {
 pub const GEMMA4_FULL_WALK_PAIRS: usize = 4;
 /// **Positions of one fixed range of that walk**, from position zero (gfx1201's row of the same rule).
 pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 256;
+/// **Workgroups the full layers' walk is spread over** (gfx1201's row of the same rule, 2026-12-04).
+pub const GEMMA4_FULL_WALK_GROUPS: usize = 2;
+
+/// **Rows of a wave Gemma 4's spread walk publishes its workgroups' sums for** (the engine's `GEMMA4_WAVE_ROWS`).
+pub const GEMMA4_SPREAD_ROWS: usize = 256;
+
+/// **The spread region of a Gemma 4 attention program** (the dispatch's second argument), at `heads` heads of
+/// `head_dim` over `groups` workgroups: first one arrival counter a tile, head and half (`[wave row][head][half]`,
+/// u32, [`GEMMA4_SPREAD_COUNTER_BYTES`]), which the last arrival sets back to zero, at the same place in both
+/// programs' layouts since both share one region; then each workgroup's maxima and totals (`[group][wave
+/// row][head][half]`, a pair of f32); then its unnormalized accumulators, row-major as the output (`[group][wave
+/// row][heads · head_dim]`, f32).
+/// Answered as the maxima's offset, the sums' offset and the region's end.
+pub const fn gemma4_spread_layout(heads: usize, head_dim: usize, groups: usize) -> [usize; 3] {
+    let pairs_at = GEMMA4_SPREAD_COUNTER_BYTES;
+    let sums_at = pairs_at + groups * GEMMA4_SPREAD_ROWS * heads * 2 * 8;
+    [
+        pairs_at,
+        sums_at,
+        sums_at + groups * GEMMA4_SPREAD_ROWS * heads * head_dim * 4,
+    ]
+}
+
+/// **Bytes of the spread region's counters**, its first bytes in both programs' layouts: the counters must read zero
+/// when a dispatch starts, so no program's sums or pairs may lie over the other's counters. A counter a wave row,
+/// head and half of eight heads.
+pub const GEMMA4_SPREAD_COUNTER_BYTES: usize = GEMMA4_SPREAD_ROWS * 8 * 2 * 4;
+
+/// **Bytes of the spread region both of Gemma 4's attention programs take**: the larger of the two layouts' ends.
+pub const GEMMA4_SPREAD_REGION_BYTES: usize = {
+    let full = gemma4_spread_layout(8, 512, GEMMA4_FULL_WALK_GROUPS)[2];
+    let sliding = gemma4_spread_layout(8, 256, GEMMA4_SLIDING_WALK_GROUPS)[2];
+    if full > sliding { full } else { sliding }
+};
 /// Bytes of local memory Gemma 4's full layers' attention takes: the fold's every wave's maximum and total
 /// (`pairs · 2 · 32 · 8`) and one pair's accumulators (`2 · 32 · 128 · 4`). The walk's exchange of partial
 /// scores, 2 KiB a pair, lies in the same bytes before the fold and is smaller than they are.
@@ -677,6 +733,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     // **A unit of the walk** is the split head's pair of waves, or one wave of a sliding head: its
     // ranges are walked without the pair's exchange, so a unit past its last range just stops
     let units_of_one = walk.is_some() && !split_head;
+    // workgroups a head's walk is spread over
+    let spread = walk.map_or(1, |walk| walk.groups);
+    assert!(
+        spread.is_power_of_two() && (spread == 1 || tile_out),
+        "a spread walk is an all-seats program's, its wave rows named by the tile's token"
+    );
     assert!(
         seat_tiles.is_power_of_two() && (seat_tiles == 1 || (seats && unit_scale && !grouped)),
         "a seat's slot of several tiles is an all-seats program's, its tile and head cut by a shift"
@@ -874,6 +936,10 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             "the seat's record: s[0:1] from here names it, as a dispatch of the seat alone",
         );
         out.line("s_load_dwordx2 s[12:13], s[0:1], 0x0");
+        if spread > 1 {
+            out.comment("s[70:71] the spread region, the dispatch's second argument");
+            out.line("s_load_dwordx2 s[70:71], s[0:1], 0x8");
+        }
         out.line("s_waitcnt lgkmcnt(0)");
         out.line(&format!("s_lshr_b32 s14, ttmp9, {}", geometry.seat_shift()));
         out.line(&format!(
@@ -927,6 +993,11 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_add_u32 s20, s20, s48");
         out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
     } else if unit_scale {
+        if spread > 1 {
+            out.comment("s68 the workgroup of the head's spread walk, then the tile and the head");
+            out.line(&format!("s_and_b32 s68, s19, {}", spread - 1));
+            out.line(&format!("s_lshr_b32 s19, s19, {}", spread.ilog2()));
+        }
         out.line(&format!("s_lshr_b32 s30, s19, {}", HEADS.ilog2()));
         out.line(&format!("s_and_b32 s20, {}, s19", HEADS - 1));
     } else {
@@ -1003,6 +1074,17 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("v_lshrrev_b32 v5, 5, v0");
         out.line("v_readfirstlane_b32 s48, v5");
         out.line("s_mov_b32 s45, 0");
+    }
+    // the walk's unit over every workgroup of the spread
+    let unit = if spread > 1 { "s69" } else { "s48" };
+    if let Some(walk) = walk
+        && spread > 1
+    {
+        out.comment(
+            "s69 the unit of the whole walk: the workgroup's units after the workgroups before it",
+        );
+        out.line(&format!("s_mul_i32 s69, s68, {}", walk.pairs));
+        out.line("s_add_u32 s69, s69, s48");
     }
     out.comment("this lane's query, absolute, and the first key its row of the score tile holds");
     out.line(&format!("v_lshlrev_b32 v{keyidx}, 3, v3"));
@@ -1196,7 +1278,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_cselect_b32 s26, 0, s26");
         out.line(&format!("s_lshr_b32 s27, s26, {tile_shift}"));
         if let Some(walk) = walk {
-            let Walk { pairs, range_tiles } = walk;
+            let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
             out.comment(
                 "**The wave's ranges of the window**: range k of the absolute key grid is wave k mod",
             );
@@ -1207,7 +1289,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                 "r0 + ((wave - r0) mod waves), at that range's first tile or the window's, the later",
             );
             out.line(&format!("s_lshr_b32 s59, s27, {}", range_tiles.ilog2()));
-            out.line("s_sub_u32 s58, s48, s59");
+            out.line(&format!("s_sub_u32 s58, {unit}, s59"));
             out.line(&format!("s_and_b32 s58, s58, {}", pairs - 1));
             out.line("s_add_u32 s58, s58, s59");
             out.line(&format!("s_lshl_b32 s58, s58, {}", range_tiles.ilog2()));
@@ -1232,7 +1314,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line(&format!("s_lshl_b32 s62, s61, {tile_shift}"));
         out.line(&format!("s_lshl_b32 s25, s25, {tile_shift}"));
     } else if let Some(walk) = walk {
-        let Walk { pairs, range_tiles } = walk;
+        let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         let cycle = pairs * range_tiles;
         out.comment(
             "**The pair's ranges**: range k of the absolute key grid is pair k mod pairs'; this",
@@ -1240,12 +1322,22 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.comment(
             "pair starts at its first, s27 the tile and s26 its position. s56 is the iterations",
         );
-        out.comment("every pair steps through, the first pair's tile count, s57 the iteration.");
-        out.line(&format!("s_mul_i32 s27, s48, {range_tiles}"));
+        out.comment(
+            "every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.",
+        );
+        out.line(&format!("s_mul_i32 s27, {unit}, {range_tiles}"));
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
         out.line(&format!("s_lshr_b32 s56, s25, {}", cycle.ilog2()));
         out.line(&format!("s_lshl_b32 s56, s56, {}", range_tiles.ilog2()));
         out.line(&format!("s_and_b32 s57, s25, {}", cycle - 1));
+        if spread > 1 {
+            out.comment(
+                "the tiles of the last cycle past the ranges of the workgroups before this one",
+            );
+            out.line(&format!("s_mul_i32 s72, s68, {}", walk.pairs * range_tiles));
+            out.line("s_sub_i32 s57, s57, s72");
+            out.line("s_max_i32 s57, s57, 0");
+        }
         out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
         out.line("s_add_u32 s56, s56, s57");
         out.line("s_mov_b32 s57, 0");
@@ -1840,7 +1932,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s26, s25");
     } else if let Some(walk) = walk {
-        let Walk { pairs, range_tiles } = walk;
+        let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         out.comment("the next tile, past the other pairs' ranges at the end of one of this pair's");
         out.line("s_add_u32 s27, s27, 1");
         out.line(&format!("s_and_b32 s59, s27, {}", range_tiles - 1));
@@ -1879,6 +1971,25 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         walk_fold(
             &mut out, walk, o, maxv, den, qf, kaddr, s, negbig, DIM_TILES,
         );
+        if spread > 1 {
+            spread_fold(
+                &mut out,
+                geometry,
+                walk,
+                SpreadRegisters {
+                    o,
+                    maxv,
+                    den,
+                    partial: qf,
+                    address: kaddr,
+                    pairs: vaddr,
+                    row: tmp,
+                    free: s,
+                    bank: (kv, maxv - kv),
+                },
+                DIM_TILES,
+            );
+        }
     }
     if geometry.key_splits > 1 {
         split_fold(&mut out, geometry, o, maxv, den, DIM_TILES);
@@ -2146,6 +2257,298 @@ fn walk_fold(
     out.label(".Lfolded");
 }
 
+/// The registers [`spread_fold`] works in: the walk's accumulator, maximum and total, and those the walk no longer
+/// holds once its workgroup is folded.
+struct SpreadRegisters {
+    o: usize,
+    maxv: usize,
+    den: usize,
+    /// Sixty-four registers two chunks of eight quads of the other workgroup's sums are loaded into (the query's).
+    partial: usize,
+    /// The lane's address of its sums.
+    address: usize,
+    /// The lane's address of its row's maximum and total.
+    pairs: usize,
+    /// Two registers: the lane's row, then its wave row; then the address the other workgroup's sums are read at and
+    /// the counter's.
+    row: usize,
+    /// Four registers: one the walk's fold left, the top, and an atomic's operand and answer.
+    free: usize,
+    /// The operand bank and its registers: the other workgroup's maximum and total, the two factors and a total held.
+    bank: (usize, usize),
+}
+
+/// **The fold of a walk spread over two workgroups** ([`Walk::groups`]). The workgroup's first unit (both waves of
+/// a split head's pair, each its half) holds the workgroup's fold and arrives on its tile's counter first. The first
+/// to arrive stores its rows' unnormalized sums at its wave rows of its workgroup's slot of the spread region, the
+/// rows' maxima and totals beside them, releases them at device scope, steps the counter once more and ends. The
+/// second waits for that step (the first has arrived, so it is running), acquires the slot, sets the counter back to
+/// zero and folds with its own sums where they lie: the larger maximum taken in workgroup order, then workgroup 0's
+/// sums scaled to it and workgroup 1's added in one rounding (a workgroup that saw no key of a row adds zero to it),
+/// one formula whichever workgroup arrived second; then the division and the store. Only one workgroup's sums cross
+/// memory, once each way. A row past its seat's tokens is not published; its lanes read their seat's last row.
+fn spread_fold(
+    out: &mut Source,
+    geometry: Geometry,
+    walk: Walk,
+    registers: SpreadRegisters,
+    dim_tiles: usize,
+) {
+    let SpreadRegisters {
+        o,
+        maxv,
+        den,
+        partial,
+        address,
+        pairs,
+        row,
+        free,
+        bank: (bank, bank_len),
+    } = registers;
+    assert_eq!(
+        den,
+        maxv + 1,
+        "the maximum and the total are one pair of registers"
+    );
+    let groups = walk.groups;
+    let heads = geometry.heads;
+    let stride = geometry.query_stride;
+    assert_eq!(heads, 8, "the counters are laid out for eight heads");
+    let [pairs_at, sums_at, _] = gemma4_spread_layout(heads, geometry.head_dim, groups);
+    let group_sums = GEMMA4_SPREAD_ROWS * stride * 4;
+    let group_pairs = GEMMA4_SPREAD_ROWS * heads * 2 * 8;
+    assert_eq!(groups, 2, "the fold is the second of two workgroups'");
+    // the top is the register [`walk_fold`] leaves its largest maximum in
+    let (top, one, old) = (free + 1, free + 2, free + 3);
+    // the wave row's register once the addresses are made of it
+    let counter = row + 1;
+    let quads = 2 * dim_tiles;
+    let batch = 16;
+    assert!(quads.is_multiple_of(batch));
+    // quad q of a lane's sums: the dimension tile q / 2, its first or second four
+    let quad_offset = |quad: usize| 64 * (quad / 2) + 16 * (quad % 2);
+    out.comment("the workgroup's fold scaled its sums to the largest maximum of its units, which it left in the");
+    out.comment("top register and not in the maximum's: that is the maximum it publishes");
+    out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
+    out.comment("**the spread walk's fold**: s66 the seat's first wave row, the lane's wave row (its seat's");
+    out.comment("last where the lane's row is past the seat's tokens)");
+    out.line("s_load_dword s66, s[0:1], 0x3c");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line(&format!("v_add_u32 v{row}, s21, v2"));
+    out.line("s_sub_u32 s73, s16, 1");
+    out.line(&format!("v_min_u32 v{}, s73, v{row}", row + 1));
+    out.line(&format!("v_add_u32 v{0}, s66, v{0}", row + 1));
+    out.comment("the lane's sums at its wave row: the output's place in the row-major slot");
+    out.line(&format!("v_mul_u32_u24 v{address}, {stride}, v{}", row + 1));
+    out.line(&format!("v_add_u32 v{address}, s23, v{address}"));
+    out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v3"));
+    out.line(&format!("v_add_u32 v{address}, v{pairs}, v{address}"));
+    out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
+    out.comment("the row's maximum and total: ((wave row · heads + head) · 2 + half) · 8");
+    out.line(&format!(
+        "v_mul_u32_u24 v{pairs}, {}, v{}",
+        2 * heads,
+        row + 1
+    ));
+    out.line("s_lshl_b32 s77, s20, 1");
+    out.line("s_add_u32 s77, s77, s45");
+    out.line(&format!("v_add_u32 v{pairs}, s77, v{pairs}"));
+    out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v{pairs}"));
+    out.line(&format!("v_add_u32 v{pairs}, {pairs_at}, v{pairs}"));
+    out.comment("the tile's counter: ((tile's first wave row · heads + head) · 2 + half) · 4");
+    out.line("s_add_u32 s79, s66, s21");
+    out.line(&format!("s_mul_i32 s79, s79, {}", 2 * heads));
+    out.line("s_add_u32 s79, s79, s77");
+    out.line("s_lshl_b32 s79, s79, 2");
+    out.line(&format!("v_mov_b32 v{counter}, s79"));
+    out.comment("**arrival first**: the first of the two workgroups publishes, the second folds");
+    out.line(&format!("v_mov_b32 v{one}, 1"));
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+    out.line("s_mov_b32 s80, exec_lo");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_atomic_add_u32 v{old}, v{counter}, v{one}, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 exec_lo, s80");
+    out.line(&format!("v_readfirstlane_b32 s81, v{old}"));
+    out.line("s_cmp_lg_u32 s81, 0");
+    out.line("s_cbranch_scc1 .Lspread_second");
+    out.comment("the first: its sums at its wave rows of its workgroup's slot, by the lanes of the seat's rows,");
+    out.comment("the maximum and total once a row");
+    out.line(&format!("s_mul_i32 s75, s68, {group_sums}"));
+    out.line(&format!("s_add_u32 s75, s75, {sums_at}"));
+    out.line(&format!("s_mul_i32 s76, s68, {group_pairs}"));
+    out.line("s_mov_b32 s78, exec_lo");
+    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{row}"));
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!("v_add_u32 v{row}, s75, v{address}"));
+    for quad in 0..quads {
+        out.line(&format!(
+            "global_store_dwordx4 v{row}, v[{}:{}], s[70:71] offset:{} scope:SCOPE_DEV",
+            o + 4 * quad,
+            o + 4 * quad + 3,
+            quad_offset(quad)
+        ));
+    }
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!("v_add_u32 v{row}, s76, v{pairs}"));
+    out.line(&format!(
+        "global_store_dwordx2 v{row}, v[{maxv}:{den}], s[70:71] scope:SCOPE_DEV"
+    ));
+    out.line("s_mov_b32 exec_lo, s78");
+    out.comment(
+        "published before announced: a release at device scope, then the counter's second step",
+    );
+    out.line("global_wb scope:SCOPE_DEV");
+    out.line("s_wait_storecnt 0x0");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_atomic_add_u32 v{counter}, v{one}, s[70:71] scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_storecnt 0x0");
+    out.line("s_endpgm");
+    out.label(".Lspread_second");
+    out.comment("the second: it waits for the first's announcement (three arrivals' worth: the first's, its own,");
+    out.comment("the first's publication); the first has arrived, so it is running and gets there");
+    out.line("s_cmp_eq_u32 s81, 2");
+    out.line("s_cbranch_scc1 .Lspread_published");
+    out.line(&format!("v_mov_b32 v{one}, 0"));
+    out.label(".Lspread_wait");
+    out.line("s_sleep 1");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_atomic_add_u32 v{old}, v{counter}, v{one}, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 exec_lo, s80");
+    out.line(&format!("v_readfirstlane_b32 s81, v{old}"));
+    out.line("s_cmp_lg_u32 s81, 3");
+    out.line("s_cbranch_scc1 .Lspread_wait");
+    out.label(".Lspread_published");
+    out.comment("an acquire at device scope: what the first published, not a cached copy; the counter back to");
+    out.comment("zero for the next dispatch, both workgroups have passed it");
+    out.line("global_inv scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("v_mov_b32 v{one}, 0"));
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_store_dword v{counter}, v{one}, s[70:71] scope:SCOPE_DEV"
+    ));
+    out.line("s_mov_b32 exec_lo, s80");
+    out.comment("the other workgroup's slot: s75 its sums, s76 its maxima and totals");
+    out.line("s_sub_u32 s74, 1, s68");
+    out.line(&format!("s_mul_i32 s75, s74, {group_sums}"));
+    out.line(&format!("s_add_u32 s75, s75, {sums_at}"));
+    out.line(&format!("s_mul_i32 s76, s74, {group_pairs}"));
+    out.line(&format!("v_add_u32 v{row}, s75, v{address}"));
+    out.line(&format!("v_add_u32 v{pairs}, s76, v{pairs}"));
+    let other = bank;
+    let (factor0, factor1) = (bank + 2, bank + 3);
+    let t = bank + 4;
+    assert!(bank_len >= 5);
+    // **The fold runs its loads ahead of its sums**: the other's maximum and total, then its sums as items of eight
+    // quads, two in flight in the two halves of the partial registers. The fold is one formula whichever
+    // workgroup is second: total and sums `x0 · f0` rounded, then `x1 · f1` added to it in one rounding (a fused
+    // multiply-add), `f` each workgroup's factor to the larger maximum, the first's maximum taken first.
+    let item = 8;
+    assert!(quads.is_multiple_of(item) && 2 * 4 * item <= 4 * batch);
+    let chunks = quads / item;
+    let issue = |out: &mut Source, chunk: usize| {
+        let buffer = partial + 4 * item * (chunk % 2);
+        for quad in 0..item {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{row}, s[70:71] offset:{} scope:SCOPE_DEV",
+                buffer + 4 * quad,
+                buffer + 4 * quad + 3,
+                quad_offset(chunk * item + quad)
+            ));
+        }
+    };
+    out.line(&format!(
+        "global_load_dwordx2 v[{other}:{}], v{pairs}, s[70:71] scope:SCOPE_DEV",
+        other + 1
+    ));
+    for chunk in 0..chunks.min(2) {
+        issue(out, chunk);
+    }
+    out.line(&format!("s_wait_loadcnt {:#x}", chunks.min(2) * item));
+    // the walk's fold left this workgroup's maximum in the top register and in the maximum's
+    for own in 0..2 {
+        let (first, second) = if own == 0 {
+            (maxv, other)
+        } else {
+            (other, maxv)
+        };
+        let (first_den, second_den) = if own == 0 {
+            (den, other + 1)
+        } else {
+            (other + 1, den)
+        };
+        if own == 0 {
+            out.line("s_cmp_lg_u32 s68, 0");
+            out.line("s_cbranch_scc1 .Lspread_own1");
+        } else {
+            out.label(".Lspread_own1");
+        }
+        out.comment(&format!("this workgroup is workgroup {own}"));
+        out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
+        out.line(&format!("v_max_f32 v{top}, v{top}, v{first}"));
+        out.line(&format!("v_max_f32 v{top}, v{top}, v{second}"));
+        for (factor, maximum) in [(factor0, first), (factor1, second)] {
+            out.line(&format!("v_sub_f32 v{factor}, v{maximum}, v{top}"));
+            out.line(&format!("v_mul_f32 v{factor}, 0x3fb8aa3b, v{factor}"));
+            out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
+        }
+        out.line("s_nop 1");
+        // x0 · f0 rounded, then x1 · f1 added in one rounding, into the register `into`
+        let fold = |out: &mut Source, into: usize, x0: usize, x1: usize| {
+            if own == 0 {
+                // into holds x0
+                debug_assert_eq!(into, x0);
+                out.line(&format!("v_mul_f32 v{into}, v{x0}, v{factor0}"));
+                out.line(&format!("v_fmac_f32 v{into}, v{x1}, v{factor1}"));
+            } else {
+                // into holds x1; x0 · f0 is rounded where x0 lies
+                debug_assert_eq!(into, x1);
+                out.line(&format!("v_mul_f32 v{x0}, v{x0}, v{factor0}"));
+                out.line(&format!("v_fma_f32 v{into}, v{x1}, v{factor1}, v{x0}"));
+            }
+        };
+        if own == 0 {
+            fold(out, den, first_den, second_den);
+        } else {
+            out.line(&format!("v_mov_b32 v{t}, v{first_den}"));
+            fold(out, den, t, second_den);
+        }
+        for chunk in 0..chunks {
+            // this chunk landed; the next, already issued, may still be in flight
+            let later = if chunk + 1 < chunks { item } else { 0 };
+            out.line(&format!("s_wait_loadcnt {later:#x}"));
+            let buffer = partial + 4 * item * (chunk % 2);
+            for element in 0..4 * item {
+                let mine = o + 4 * chunk * item + element;
+                let theirs = buffer + element;
+                if own == 0 {
+                    fold(out, mine, mine, theirs);
+                } else {
+                    fold(out, mine, theirs, mine);
+                }
+            }
+            if chunk + 2 < chunks {
+                issue(out, chunk + 2);
+            }
+        }
+        out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
+        if own == 0 {
+            out.line("s_branch .Lspread_folded");
+        }
+    }
+    out.label(".Lspread_folded");
+}
+
 /// Elements of one grid record: a query head's 256 accumulator elements, its maximum and total, and
 /// two of padding, so a record is a whole number of 16-byte quads (1,040 bytes).
 pub const GRID_RECORD: usize = 260;
@@ -2396,6 +2799,40 @@ mod tests {
     ///
     /// **Mutation caught:** a seat shift other than the workgroups a seat takes, a record stride
     /// other than the host's, the identifier read whole, or any instruction of the body changed.
+    /// **Both of Gemma 4's programs publish through one spread region, so each one's counters are zero when it starts
+    /// only where neither's maxima or sums lie over them** (a sliding layer's counters inside a full layer's sums read
+    /// the sums as arrivals, and a prefix hit's prompt row missed the cold run's).
+    ///
+    /// **Mutation caught:** the counters placed after either layout's sums or pairs.
+    #[test]
+    fn gemma4s_spread_layouts_share_their_counters_and_lie_over_none_of_them() {
+        use super::{
+            GEMMA4_FULL_WALK_GROUPS, GEMMA4_SLIDING_WALK_GROUPS, GEMMA4_SPREAD_COUNTER_BYTES,
+            GEMMA4_SPREAD_REGION_BYTES, gemma4_spread_layout,
+        };
+        for (head_dim, groups) in [
+            (512, GEMMA4_FULL_WALK_GROUPS),
+            (256, GEMMA4_SLIDING_WALK_GROUPS),
+        ] {
+            let [pairs_at, sums_at, end] = gemma4_spread_layout(8, head_dim, groups);
+            assert!(GEMMA4_SPREAD_COUNTER_BYTES <= pairs_at && pairs_at < sums_at && sums_at < end);
+            assert!(end <= GEMMA4_SPREAD_REGION_BYTES);
+        }
+        let programs = [super::write_gemma4_full(), super::write_gemma4_sliding()];
+        for text in &programs {
+            let lines = instructions(text);
+            let at = lines
+                .iter()
+                .position(|line| line == "s_lshl_b32 s79, s79, 2")
+                .expect("the counter's address");
+            assert!(
+                lines[at + 1].starts_with("v_mov_b32") && lines[at + 1].ends_with(", s79"),
+                "a counter's address is its index alone, at the region's start: {}",
+                lines[at + 1]
+            );
+        }
+    }
+
     /// **Gemma 4's programs walk a seat's own rows and no further** (ADR-0016 amendment of 2026-12-02): a seat's slot
     /// is eight tiles of eight heads, a tile past its tokens ends, the causal walk stops at the seat's last token (its
     /// blocks are mapped that far), a visible `-inf` score is NaN, and the sliding window is 511 positions behind.
@@ -2409,11 +2846,19 @@ mod tests {
         ] {
             let lines = instructions(&text);
             let has = |line: &str| lines.iter().any(|held| held == line);
+            // a slot of sixteen tiles of eight heads, each its walk's workgroups
+            let groups = if radius.is_some() {
+                super::GEMMA4_SLIDING_WALK_GROUPS
+            } else {
+                super::GEMMA4_FULL_WALK_GROUPS
+            };
+            let (mask, shift, group) = (128 * groups - 1, (128 * groups).ilog2(), groups - 1);
             assert!(
-                has("s_and_b32 s19, ttmp9, 127"),
+                has(&format!("s_and_b32 s19, ttmp9, {mask}")),
                 "a slot of sixteen tiles of eight heads"
             );
-            assert!(has("s_lshr_b32 s14, ttmp9, 7"));
+            assert!(has(&format!("s_lshr_b32 s14, ttmp9, {shift}")));
+            assert!(has(&format!("s_and_b32 s68, s19, {group}")));
             let exit = lines.windows(3).any(|w| {
                 w[0] == "s_cmp_lt_u32 s21, s16"
                     && w[1] == "s_cbranch_scc1 .Lseat_tile"

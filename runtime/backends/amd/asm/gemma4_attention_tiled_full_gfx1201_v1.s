@@ -7,8 +7,10 @@
         .text
         // the seat's record: s[0:1] from here names it, as a dispatch of the seat alone
         s_load_dwordx2 s[12:13], s[0:1], 0x0
+        // s[70:71] the spread region, the dispatch's second argument
+        s_load_dwordx2 s[70:71], s[0:1], 0x8
         s_wait_kmcnt 0x0
-        s_lshr_b32 s14, ttmp9, 7
+        s_lshr_b32 s14, ttmp9, 8
         s_lshl_b32 s14, s14, 6
         s_add_u32 s0, s12, s14
         s_addc_u32 s1, s13, 0
@@ -24,7 +26,10 @@
         // The head count is not a power of two here, so the tile of queries and the head come
         // out of a division rather than a shift and a mask.
         // the workgroup within its seat
-        s_and_b32 s19, ttmp9, 127
+        s_and_b32 s19, ttmp9, 255
+        // s68 the workgroup of the head's spread walk, then the tile and the head
+        s_and_b32 s68, s19, 1
+        s_lshr_b32 s19, s19, 1
         s_lshr_b32 s30, s19, 3
         s_and_b32 s20, 7, s19
         s_lshl_b32 s21, s30, 4
@@ -48,6 +53,9 @@
         s_lshl_b32 s47, s47, 8
         s_add_u32 s22, s22, s47
         s_add_u32 s23, s23, s47
+        // s69 the unit of the whole walk: the workgroup's units after the workgroups before it
+        s_mul_i32 s69, s68, 4
+        s_add_u32 s69, s69, s48
         // this lane's query, absolute, and the first key its row of the score tile holds
         v_lshlrev_b32 v245, 3, v3
         v_add_u32 v246, s21, v2
@@ -464,12 +472,16 @@
         s_add_u32 s25, s25, 1
         // **The pair's ranges**: range k of the absolute key grid is pair k mod pairs'; this
         // pair starts at its first, s27 the tile and s26 its position. s56 is the iterations
-        // every pair steps through, the first pair's tile count, s57 the iteration.
-        s_mul_i32 s27, s48, 16
+        // every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.
+        s_mul_i32 s27, s69, 16
         s_lshl_b32 s26, s27, 4
-        s_lshr_b32 s56, s25, 6
+        s_lshr_b32 s56, s25, 7
         s_lshl_b32 s56, s56, 4
-        s_and_b32 s57, s25, 63
+        s_and_b32 s57, s25, 127
+        // the tiles of the last cycle past the ranges of the workgroups before this one
+        s_mul_i32 s72, s68, 64
+        s_sub_i32 s57, s57, s72
+        s_max_i32 s57, s57, 0
         s_min_u32 s57, s57, 16
         s_add_u32 s56, s56, s57
         s_mov_b32 s57, 0
@@ -937,7 +949,7 @@
         s_add_u32 s27, s27, 1
         s_and_b32 s59, s27, 15
         s_cmp_eq_u32 s59, 0
-        s_cselect_b32 s59, 48, 0
+        s_cselect_b32 s59, 112, 0
         s_add_u32 s27, s27, s59
         s_lshl_b32 s26, s27, 4
 .Lnext:
@@ -1799,6 +1811,737 @@
         s_barrier_wait -1
         s_endpgm
 .Lfolded:
+        // the workgroup's fold scaled its sums to the largest maximum of its units, which it left in the
+        // top register and not in the maximum's: that is the maximum it publishes
+        v_mov_b32 v240, v201
+        // **the spread walk's fold**: s66 the seat's first wave row, the lane's wave row (its seat's
+        // last where the lane's row is past the seat's tokens)
+        s_load_dword s66, s[0:1], 0x3c
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        v_add_u32 v248, s21, v2
+        s_sub_u32 s73, s16, 1
+        v_min_u32 v249, s73, v248
+        v_add_u32 v249, s66, v249
+        // the lane's sums at its wave row: the output's place in the row-major slot
+        v_mul_u32_u24 v242, 4096, v249
+        v_add_u32 v242, s23, v242
+        v_lshlrev_b32 v243, 3, v3
+        v_add_u32 v242, v243, v242
+        v_lshlrev_b32 v242, 2, v242
+        // the row's maximum and total: ((wave row · heads + head) · 2 + half) · 8
+        v_mul_u32_u24 v243, 16, v249
+        s_lshl_b32 s77, s20, 1
+        s_add_u32 s77, s77, s45
+        v_add_u32 v243, s77, v243
+        v_lshlrev_b32 v243, 3, v243
+        v_add_u32 v243, 16384, v243
+        // the tile's counter: ((tile's first wave row · heads + head) · 2 + half) · 4
+        s_add_u32 s79, s66, s21
+        s_mul_i32 s79, s79, 16
+        s_add_u32 s79, s79, s77
+        s_lshl_b32 s79, s79, 2
+        v_mov_b32 v249, s79
+        // **arrival first**: the first of the two workgroups publishes, the second folds
+        v_mov_b32 v202, 1
+        v_cmp_eq_u32_e32 vcc_lo, 0, v1
+        s_mov_b32 s80, exec_lo
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_atomic_add_u32 v203, v249, v202, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        s_mov_b32 exec_lo, s80
+        v_readfirstlane_b32 s81, v203
+        s_cmp_lg_u32 s81, 0
+        s_cbranch_scc1 .Lspread_second
+        // the first: its sums at its wave rows of its workgroup's slot, by the lanes of the seat's rows,
+        // the maximum and total once a row
+        s_mul_i32 s75, s68, 4194304
+        s_add_u32 s75, s75, 81920
+        s_mul_i32 s76, s68, 32768
+        s_mov_b32 s78, exec_lo
+        v_cmp_gt_u32_e32 vcc_lo, s16, v248
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        v_add_u32 v248, s75, v242
+        global_store_dwordx4 v248, v[72:75], s[70:71] offset:0 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[76:79], s[70:71] offset:16 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[80:83], s[70:71] offset:64 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[84:87], s[70:71] offset:80 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[88:91], s[70:71] offset:128 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[92:95], s[70:71] offset:144 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[96:99], s[70:71] offset:192 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[100:103], s[70:71] offset:208 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[104:107], s[70:71] offset:256 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[108:111], s[70:71] offset:272 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[112:115], s[70:71] offset:320 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[116:119], s[70:71] offset:336 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[120:123], s[70:71] offset:384 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[124:127], s[70:71] offset:400 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[128:131], s[70:71] offset:448 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[132:135], s[70:71] offset:464 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[136:139], s[70:71] offset:512 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[140:143], s[70:71] offset:528 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[144:147], s[70:71] offset:576 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[148:151], s[70:71] offset:592 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[152:155], s[70:71] offset:640 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[156:159], s[70:71] offset:656 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[160:163], s[70:71] offset:704 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[164:167], s[70:71] offset:720 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[168:171], s[70:71] offset:768 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[172:175], s[70:71] offset:784 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[176:179], s[70:71] offset:832 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[180:183], s[70:71] offset:848 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[184:187], s[70:71] offset:896 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[188:191], s[70:71] offset:912 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[192:195], s[70:71] offset:960 scope:SCOPE_DEV
+        global_store_dwordx4 v248, v[196:199], s[70:71] offset:976 scope:SCOPE_DEV
+        v_cmp_eq_u32_e32 vcc_lo, 0, v3
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        v_add_u32 v248, s76, v243
+        global_store_dwordx2 v248, v[240:241], s[70:71] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, s78
+        // published before announced: a release at device scope, then the counter's second step
+        global_wb scope:SCOPE_DEV
+        s_wait_storecnt 0x0
+        v_cmp_eq_u32_e32 vcc_lo, 0, v1
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_atomic_add_u32 v249, v202, s[70:71] scope:SCOPE_DEV
+        s_wait_storecnt 0x0
+        s_endpgm
+.Lspread_second:
+        // the second: it waits for the first's announcement (three arrivals' worth: the first's, its own,
+        // the first's publication); the first has arrived, so it is running and gets there
+        s_cmp_eq_u32 s81, 2
+        s_cbranch_scc1 .Lspread_published
+        v_mov_b32 v202, 0
+.Lspread_wait:
+        s_sleep 1
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_atomic_add_u32 v203, v249, v202, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        s_mov_b32 exec_lo, s80
+        v_readfirstlane_b32 s81, v203
+        s_cmp_lg_u32 s81, 3
+        s_cbranch_scc1 .Lspread_wait
+.Lspread_published:
+        // an acquire at device scope: what the first published, not a cached copy; the counter back to
+        // zero for the next dispatch, both workgroups have passed it
+        global_inv scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mov_b32 v202, 0
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_store_dword v249, v202, s[70:71] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, s80
+        // the other workgroup's slot: s75 its sums, s76 its maxima and totals
+        s_sub_u32 s74, 1, s68
+        s_mul_i32 s75, s74, 4194304
+        s_add_u32 s75, s75, 81920
+        s_mul_i32 s76, s74, 32768
+        v_add_u32 v248, s75, v242
+        v_add_u32 v243, s76, v243
+        global_load_dwordx2 v[208:209], v243, s[70:71] scope:SCOPE_DEV
+        global_load_dwordx4 v[8:11], v248, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v248, s[70:71] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v248, s[70:71] offset:64 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v248, s[70:71] offset:80 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v248, s[70:71] offset:128 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v248, s[70:71] offset:144 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v248, s[70:71] offset:192 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v248, s[70:71] offset:208 scope:SCOPE_DEV
+        global_load_dwordx4 v[40:43], v248, s[70:71] offset:256 scope:SCOPE_DEV
+        global_load_dwordx4 v[44:47], v248, s[70:71] offset:272 scope:SCOPE_DEV
+        global_load_dwordx4 v[48:51], v248, s[70:71] offset:320 scope:SCOPE_DEV
+        global_load_dwordx4 v[52:55], v248, s[70:71] offset:336 scope:SCOPE_DEV
+        global_load_dwordx4 v[56:59], v248, s[70:71] offset:384 scope:SCOPE_DEV
+        global_load_dwordx4 v[60:63], v248, s[70:71] offset:400 scope:SCOPE_DEV
+        global_load_dwordx4 v[64:67], v248, s[70:71] offset:448 scope:SCOPE_DEV
+        global_load_dwordx4 v[68:71], v248, s[70:71] offset:464 scope:SCOPE_DEV
+        s_wait_loadcnt 0x10
+        s_cmp_lg_u32 s68, 0
+        s_cbranch_scc1 .Lspread_own1
+        // this workgroup is workgroup 0
+        v_mov_b32 v201, 0xff800000
+        v_max_f32 v201, v201, v240
+        v_max_f32 v201, v201, v208
+        v_sub_f32 v210, v240, v201
+        v_mul_f32 v210, 0x3fb8aa3b, v210
+        v_exp_f32 v210, v210
+        v_sub_f32 v211, v208, v201
+        v_mul_f32 v211, 0x3fb8aa3b, v211
+        v_exp_f32 v211, v211
+        s_nop 1
+        v_mul_f32 v241, v241, v210
+        v_fmac_f32 v241, v209, v211
+        s_wait_loadcnt 0x8
+        v_mul_f32 v72, v72, v210
+        v_fmac_f32 v72, v8, v211
+        v_mul_f32 v73, v73, v210
+        v_fmac_f32 v73, v9, v211
+        v_mul_f32 v74, v74, v210
+        v_fmac_f32 v74, v10, v211
+        v_mul_f32 v75, v75, v210
+        v_fmac_f32 v75, v11, v211
+        v_mul_f32 v76, v76, v210
+        v_fmac_f32 v76, v12, v211
+        v_mul_f32 v77, v77, v210
+        v_fmac_f32 v77, v13, v211
+        v_mul_f32 v78, v78, v210
+        v_fmac_f32 v78, v14, v211
+        v_mul_f32 v79, v79, v210
+        v_fmac_f32 v79, v15, v211
+        v_mul_f32 v80, v80, v210
+        v_fmac_f32 v80, v16, v211
+        v_mul_f32 v81, v81, v210
+        v_fmac_f32 v81, v17, v211
+        v_mul_f32 v82, v82, v210
+        v_fmac_f32 v82, v18, v211
+        v_mul_f32 v83, v83, v210
+        v_fmac_f32 v83, v19, v211
+        v_mul_f32 v84, v84, v210
+        v_fmac_f32 v84, v20, v211
+        v_mul_f32 v85, v85, v210
+        v_fmac_f32 v85, v21, v211
+        v_mul_f32 v86, v86, v210
+        v_fmac_f32 v86, v22, v211
+        v_mul_f32 v87, v87, v210
+        v_fmac_f32 v87, v23, v211
+        v_mul_f32 v88, v88, v210
+        v_fmac_f32 v88, v24, v211
+        v_mul_f32 v89, v89, v210
+        v_fmac_f32 v89, v25, v211
+        v_mul_f32 v90, v90, v210
+        v_fmac_f32 v90, v26, v211
+        v_mul_f32 v91, v91, v210
+        v_fmac_f32 v91, v27, v211
+        v_mul_f32 v92, v92, v210
+        v_fmac_f32 v92, v28, v211
+        v_mul_f32 v93, v93, v210
+        v_fmac_f32 v93, v29, v211
+        v_mul_f32 v94, v94, v210
+        v_fmac_f32 v94, v30, v211
+        v_mul_f32 v95, v95, v210
+        v_fmac_f32 v95, v31, v211
+        v_mul_f32 v96, v96, v210
+        v_fmac_f32 v96, v32, v211
+        v_mul_f32 v97, v97, v210
+        v_fmac_f32 v97, v33, v211
+        v_mul_f32 v98, v98, v210
+        v_fmac_f32 v98, v34, v211
+        v_mul_f32 v99, v99, v210
+        v_fmac_f32 v99, v35, v211
+        v_mul_f32 v100, v100, v210
+        v_fmac_f32 v100, v36, v211
+        v_mul_f32 v101, v101, v210
+        v_fmac_f32 v101, v37, v211
+        v_mul_f32 v102, v102, v210
+        v_fmac_f32 v102, v38, v211
+        v_mul_f32 v103, v103, v210
+        v_fmac_f32 v103, v39, v211
+        global_load_dwordx4 v[8:11], v248, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v248, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v248, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v248, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v248, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v248, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v248, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v248, s[70:71] offset:720 scope:SCOPE_DEV
+        s_wait_loadcnt 0x8
+        v_mul_f32 v104, v104, v210
+        v_fmac_f32 v104, v40, v211
+        v_mul_f32 v105, v105, v210
+        v_fmac_f32 v105, v41, v211
+        v_mul_f32 v106, v106, v210
+        v_fmac_f32 v106, v42, v211
+        v_mul_f32 v107, v107, v210
+        v_fmac_f32 v107, v43, v211
+        v_mul_f32 v108, v108, v210
+        v_fmac_f32 v108, v44, v211
+        v_mul_f32 v109, v109, v210
+        v_fmac_f32 v109, v45, v211
+        v_mul_f32 v110, v110, v210
+        v_fmac_f32 v110, v46, v211
+        v_mul_f32 v111, v111, v210
+        v_fmac_f32 v111, v47, v211
+        v_mul_f32 v112, v112, v210
+        v_fmac_f32 v112, v48, v211
+        v_mul_f32 v113, v113, v210
+        v_fmac_f32 v113, v49, v211
+        v_mul_f32 v114, v114, v210
+        v_fmac_f32 v114, v50, v211
+        v_mul_f32 v115, v115, v210
+        v_fmac_f32 v115, v51, v211
+        v_mul_f32 v116, v116, v210
+        v_fmac_f32 v116, v52, v211
+        v_mul_f32 v117, v117, v210
+        v_fmac_f32 v117, v53, v211
+        v_mul_f32 v118, v118, v210
+        v_fmac_f32 v118, v54, v211
+        v_mul_f32 v119, v119, v210
+        v_fmac_f32 v119, v55, v211
+        v_mul_f32 v120, v120, v210
+        v_fmac_f32 v120, v56, v211
+        v_mul_f32 v121, v121, v210
+        v_fmac_f32 v121, v57, v211
+        v_mul_f32 v122, v122, v210
+        v_fmac_f32 v122, v58, v211
+        v_mul_f32 v123, v123, v210
+        v_fmac_f32 v123, v59, v211
+        v_mul_f32 v124, v124, v210
+        v_fmac_f32 v124, v60, v211
+        v_mul_f32 v125, v125, v210
+        v_fmac_f32 v125, v61, v211
+        v_mul_f32 v126, v126, v210
+        v_fmac_f32 v126, v62, v211
+        v_mul_f32 v127, v127, v210
+        v_fmac_f32 v127, v63, v211
+        v_mul_f32 v128, v128, v210
+        v_fmac_f32 v128, v64, v211
+        v_mul_f32 v129, v129, v210
+        v_fmac_f32 v129, v65, v211
+        v_mul_f32 v130, v130, v210
+        v_fmac_f32 v130, v66, v211
+        v_mul_f32 v131, v131, v210
+        v_fmac_f32 v131, v67, v211
+        v_mul_f32 v132, v132, v210
+        v_fmac_f32 v132, v68, v211
+        v_mul_f32 v133, v133, v210
+        v_fmac_f32 v133, v69, v211
+        v_mul_f32 v134, v134, v210
+        v_fmac_f32 v134, v70, v211
+        v_mul_f32 v135, v135, v210
+        v_fmac_f32 v135, v71, v211
+        global_load_dwordx4 v[40:43], v248, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[44:47], v248, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[48:51], v248, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[52:55], v248, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[56:59], v248, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[60:63], v248, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[64:67], v248, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[68:71], v248, s[70:71] offset:976 scope:SCOPE_DEV
+        s_wait_loadcnt 0x8
+        v_mul_f32 v136, v136, v210
+        v_fmac_f32 v136, v8, v211
+        v_mul_f32 v137, v137, v210
+        v_fmac_f32 v137, v9, v211
+        v_mul_f32 v138, v138, v210
+        v_fmac_f32 v138, v10, v211
+        v_mul_f32 v139, v139, v210
+        v_fmac_f32 v139, v11, v211
+        v_mul_f32 v140, v140, v210
+        v_fmac_f32 v140, v12, v211
+        v_mul_f32 v141, v141, v210
+        v_fmac_f32 v141, v13, v211
+        v_mul_f32 v142, v142, v210
+        v_fmac_f32 v142, v14, v211
+        v_mul_f32 v143, v143, v210
+        v_fmac_f32 v143, v15, v211
+        v_mul_f32 v144, v144, v210
+        v_fmac_f32 v144, v16, v211
+        v_mul_f32 v145, v145, v210
+        v_fmac_f32 v145, v17, v211
+        v_mul_f32 v146, v146, v210
+        v_fmac_f32 v146, v18, v211
+        v_mul_f32 v147, v147, v210
+        v_fmac_f32 v147, v19, v211
+        v_mul_f32 v148, v148, v210
+        v_fmac_f32 v148, v20, v211
+        v_mul_f32 v149, v149, v210
+        v_fmac_f32 v149, v21, v211
+        v_mul_f32 v150, v150, v210
+        v_fmac_f32 v150, v22, v211
+        v_mul_f32 v151, v151, v210
+        v_fmac_f32 v151, v23, v211
+        v_mul_f32 v152, v152, v210
+        v_fmac_f32 v152, v24, v211
+        v_mul_f32 v153, v153, v210
+        v_fmac_f32 v153, v25, v211
+        v_mul_f32 v154, v154, v210
+        v_fmac_f32 v154, v26, v211
+        v_mul_f32 v155, v155, v210
+        v_fmac_f32 v155, v27, v211
+        v_mul_f32 v156, v156, v210
+        v_fmac_f32 v156, v28, v211
+        v_mul_f32 v157, v157, v210
+        v_fmac_f32 v157, v29, v211
+        v_mul_f32 v158, v158, v210
+        v_fmac_f32 v158, v30, v211
+        v_mul_f32 v159, v159, v210
+        v_fmac_f32 v159, v31, v211
+        v_mul_f32 v160, v160, v210
+        v_fmac_f32 v160, v32, v211
+        v_mul_f32 v161, v161, v210
+        v_fmac_f32 v161, v33, v211
+        v_mul_f32 v162, v162, v210
+        v_fmac_f32 v162, v34, v211
+        v_mul_f32 v163, v163, v210
+        v_fmac_f32 v163, v35, v211
+        v_mul_f32 v164, v164, v210
+        v_fmac_f32 v164, v36, v211
+        v_mul_f32 v165, v165, v210
+        v_fmac_f32 v165, v37, v211
+        v_mul_f32 v166, v166, v210
+        v_fmac_f32 v166, v38, v211
+        v_mul_f32 v167, v167, v210
+        v_fmac_f32 v167, v39, v211
+        s_wait_loadcnt 0x0
+        v_mul_f32 v168, v168, v210
+        v_fmac_f32 v168, v40, v211
+        v_mul_f32 v169, v169, v210
+        v_fmac_f32 v169, v41, v211
+        v_mul_f32 v170, v170, v210
+        v_fmac_f32 v170, v42, v211
+        v_mul_f32 v171, v171, v210
+        v_fmac_f32 v171, v43, v211
+        v_mul_f32 v172, v172, v210
+        v_fmac_f32 v172, v44, v211
+        v_mul_f32 v173, v173, v210
+        v_fmac_f32 v173, v45, v211
+        v_mul_f32 v174, v174, v210
+        v_fmac_f32 v174, v46, v211
+        v_mul_f32 v175, v175, v210
+        v_fmac_f32 v175, v47, v211
+        v_mul_f32 v176, v176, v210
+        v_fmac_f32 v176, v48, v211
+        v_mul_f32 v177, v177, v210
+        v_fmac_f32 v177, v49, v211
+        v_mul_f32 v178, v178, v210
+        v_fmac_f32 v178, v50, v211
+        v_mul_f32 v179, v179, v210
+        v_fmac_f32 v179, v51, v211
+        v_mul_f32 v180, v180, v210
+        v_fmac_f32 v180, v52, v211
+        v_mul_f32 v181, v181, v210
+        v_fmac_f32 v181, v53, v211
+        v_mul_f32 v182, v182, v210
+        v_fmac_f32 v182, v54, v211
+        v_mul_f32 v183, v183, v210
+        v_fmac_f32 v183, v55, v211
+        v_mul_f32 v184, v184, v210
+        v_fmac_f32 v184, v56, v211
+        v_mul_f32 v185, v185, v210
+        v_fmac_f32 v185, v57, v211
+        v_mul_f32 v186, v186, v210
+        v_fmac_f32 v186, v58, v211
+        v_mul_f32 v187, v187, v210
+        v_fmac_f32 v187, v59, v211
+        v_mul_f32 v188, v188, v210
+        v_fmac_f32 v188, v60, v211
+        v_mul_f32 v189, v189, v210
+        v_fmac_f32 v189, v61, v211
+        v_mul_f32 v190, v190, v210
+        v_fmac_f32 v190, v62, v211
+        v_mul_f32 v191, v191, v210
+        v_fmac_f32 v191, v63, v211
+        v_mul_f32 v192, v192, v210
+        v_fmac_f32 v192, v64, v211
+        v_mul_f32 v193, v193, v210
+        v_fmac_f32 v193, v65, v211
+        v_mul_f32 v194, v194, v210
+        v_fmac_f32 v194, v66, v211
+        v_mul_f32 v195, v195, v210
+        v_fmac_f32 v195, v67, v211
+        v_mul_f32 v196, v196, v210
+        v_fmac_f32 v196, v68, v211
+        v_mul_f32 v197, v197, v210
+        v_fmac_f32 v197, v69, v211
+        v_mul_f32 v198, v198, v210
+        v_fmac_f32 v198, v70, v211
+        v_mul_f32 v199, v199, v210
+        v_fmac_f32 v199, v71, v211
+        v_mov_b32 v240, v201
+        s_branch .Lspread_folded
+.Lspread_own1:
+        // this workgroup is workgroup 1
+        v_mov_b32 v201, 0xff800000
+        v_max_f32 v201, v201, v208
+        v_max_f32 v201, v201, v240
+        v_sub_f32 v210, v208, v201
+        v_mul_f32 v210, 0x3fb8aa3b, v210
+        v_exp_f32 v210, v210
+        v_sub_f32 v211, v240, v201
+        v_mul_f32 v211, 0x3fb8aa3b, v211
+        v_exp_f32 v211, v211
+        s_nop 1
+        v_mov_b32 v212, v209
+        v_mul_f32 v212, v212, v210
+        v_fma_f32 v241, v241, v211, v212
+        s_wait_loadcnt 0x8
+        v_mul_f32 v8, v8, v210
+        v_fma_f32 v72, v72, v211, v8
+        v_mul_f32 v9, v9, v210
+        v_fma_f32 v73, v73, v211, v9
+        v_mul_f32 v10, v10, v210
+        v_fma_f32 v74, v74, v211, v10
+        v_mul_f32 v11, v11, v210
+        v_fma_f32 v75, v75, v211, v11
+        v_mul_f32 v12, v12, v210
+        v_fma_f32 v76, v76, v211, v12
+        v_mul_f32 v13, v13, v210
+        v_fma_f32 v77, v77, v211, v13
+        v_mul_f32 v14, v14, v210
+        v_fma_f32 v78, v78, v211, v14
+        v_mul_f32 v15, v15, v210
+        v_fma_f32 v79, v79, v211, v15
+        v_mul_f32 v16, v16, v210
+        v_fma_f32 v80, v80, v211, v16
+        v_mul_f32 v17, v17, v210
+        v_fma_f32 v81, v81, v211, v17
+        v_mul_f32 v18, v18, v210
+        v_fma_f32 v82, v82, v211, v18
+        v_mul_f32 v19, v19, v210
+        v_fma_f32 v83, v83, v211, v19
+        v_mul_f32 v20, v20, v210
+        v_fma_f32 v84, v84, v211, v20
+        v_mul_f32 v21, v21, v210
+        v_fma_f32 v85, v85, v211, v21
+        v_mul_f32 v22, v22, v210
+        v_fma_f32 v86, v86, v211, v22
+        v_mul_f32 v23, v23, v210
+        v_fma_f32 v87, v87, v211, v23
+        v_mul_f32 v24, v24, v210
+        v_fma_f32 v88, v88, v211, v24
+        v_mul_f32 v25, v25, v210
+        v_fma_f32 v89, v89, v211, v25
+        v_mul_f32 v26, v26, v210
+        v_fma_f32 v90, v90, v211, v26
+        v_mul_f32 v27, v27, v210
+        v_fma_f32 v91, v91, v211, v27
+        v_mul_f32 v28, v28, v210
+        v_fma_f32 v92, v92, v211, v28
+        v_mul_f32 v29, v29, v210
+        v_fma_f32 v93, v93, v211, v29
+        v_mul_f32 v30, v30, v210
+        v_fma_f32 v94, v94, v211, v30
+        v_mul_f32 v31, v31, v210
+        v_fma_f32 v95, v95, v211, v31
+        v_mul_f32 v32, v32, v210
+        v_fma_f32 v96, v96, v211, v32
+        v_mul_f32 v33, v33, v210
+        v_fma_f32 v97, v97, v211, v33
+        v_mul_f32 v34, v34, v210
+        v_fma_f32 v98, v98, v211, v34
+        v_mul_f32 v35, v35, v210
+        v_fma_f32 v99, v99, v211, v35
+        v_mul_f32 v36, v36, v210
+        v_fma_f32 v100, v100, v211, v36
+        v_mul_f32 v37, v37, v210
+        v_fma_f32 v101, v101, v211, v37
+        v_mul_f32 v38, v38, v210
+        v_fma_f32 v102, v102, v211, v38
+        v_mul_f32 v39, v39, v210
+        v_fma_f32 v103, v103, v211, v39
+        global_load_dwordx4 v[8:11], v248, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v248, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v248, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v248, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v248, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v248, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v248, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v248, s[70:71] offset:720 scope:SCOPE_DEV
+        s_wait_loadcnt 0x8
+        v_mul_f32 v40, v40, v210
+        v_fma_f32 v104, v104, v211, v40
+        v_mul_f32 v41, v41, v210
+        v_fma_f32 v105, v105, v211, v41
+        v_mul_f32 v42, v42, v210
+        v_fma_f32 v106, v106, v211, v42
+        v_mul_f32 v43, v43, v210
+        v_fma_f32 v107, v107, v211, v43
+        v_mul_f32 v44, v44, v210
+        v_fma_f32 v108, v108, v211, v44
+        v_mul_f32 v45, v45, v210
+        v_fma_f32 v109, v109, v211, v45
+        v_mul_f32 v46, v46, v210
+        v_fma_f32 v110, v110, v211, v46
+        v_mul_f32 v47, v47, v210
+        v_fma_f32 v111, v111, v211, v47
+        v_mul_f32 v48, v48, v210
+        v_fma_f32 v112, v112, v211, v48
+        v_mul_f32 v49, v49, v210
+        v_fma_f32 v113, v113, v211, v49
+        v_mul_f32 v50, v50, v210
+        v_fma_f32 v114, v114, v211, v50
+        v_mul_f32 v51, v51, v210
+        v_fma_f32 v115, v115, v211, v51
+        v_mul_f32 v52, v52, v210
+        v_fma_f32 v116, v116, v211, v52
+        v_mul_f32 v53, v53, v210
+        v_fma_f32 v117, v117, v211, v53
+        v_mul_f32 v54, v54, v210
+        v_fma_f32 v118, v118, v211, v54
+        v_mul_f32 v55, v55, v210
+        v_fma_f32 v119, v119, v211, v55
+        v_mul_f32 v56, v56, v210
+        v_fma_f32 v120, v120, v211, v56
+        v_mul_f32 v57, v57, v210
+        v_fma_f32 v121, v121, v211, v57
+        v_mul_f32 v58, v58, v210
+        v_fma_f32 v122, v122, v211, v58
+        v_mul_f32 v59, v59, v210
+        v_fma_f32 v123, v123, v211, v59
+        v_mul_f32 v60, v60, v210
+        v_fma_f32 v124, v124, v211, v60
+        v_mul_f32 v61, v61, v210
+        v_fma_f32 v125, v125, v211, v61
+        v_mul_f32 v62, v62, v210
+        v_fma_f32 v126, v126, v211, v62
+        v_mul_f32 v63, v63, v210
+        v_fma_f32 v127, v127, v211, v63
+        v_mul_f32 v64, v64, v210
+        v_fma_f32 v128, v128, v211, v64
+        v_mul_f32 v65, v65, v210
+        v_fma_f32 v129, v129, v211, v65
+        v_mul_f32 v66, v66, v210
+        v_fma_f32 v130, v130, v211, v66
+        v_mul_f32 v67, v67, v210
+        v_fma_f32 v131, v131, v211, v67
+        v_mul_f32 v68, v68, v210
+        v_fma_f32 v132, v132, v211, v68
+        v_mul_f32 v69, v69, v210
+        v_fma_f32 v133, v133, v211, v69
+        v_mul_f32 v70, v70, v210
+        v_fma_f32 v134, v134, v211, v70
+        v_mul_f32 v71, v71, v210
+        v_fma_f32 v135, v135, v211, v71
+        global_load_dwordx4 v[40:43], v248, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[44:47], v248, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[48:51], v248, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[52:55], v248, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[56:59], v248, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[60:63], v248, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[64:67], v248, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[68:71], v248, s[70:71] offset:976 scope:SCOPE_DEV
+        s_wait_loadcnt 0x8
+        v_mul_f32 v8, v8, v210
+        v_fma_f32 v136, v136, v211, v8
+        v_mul_f32 v9, v9, v210
+        v_fma_f32 v137, v137, v211, v9
+        v_mul_f32 v10, v10, v210
+        v_fma_f32 v138, v138, v211, v10
+        v_mul_f32 v11, v11, v210
+        v_fma_f32 v139, v139, v211, v11
+        v_mul_f32 v12, v12, v210
+        v_fma_f32 v140, v140, v211, v12
+        v_mul_f32 v13, v13, v210
+        v_fma_f32 v141, v141, v211, v13
+        v_mul_f32 v14, v14, v210
+        v_fma_f32 v142, v142, v211, v14
+        v_mul_f32 v15, v15, v210
+        v_fma_f32 v143, v143, v211, v15
+        v_mul_f32 v16, v16, v210
+        v_fma_f32 v144, v144, v211, v16
+        v_mul_f32 v17, v17, v210
+        v_fma_f32 v145, v145, v211, v17
+        v_mul_f32 v18, v18, v210
+        v_fma_f32 v146, v146, v211, v18
+        v_mul_f32 v19, v19, v210
+        v_fma_f32 v147, v147, v211, v19
+        v_mul_f32 v20, v20, v210
+        v_fma_f32 v148, v148, v211, v20
+        v_mul_f32 v21, v21, v210
+        v_fma_f32 v149, v149, v211, v21
+        v_mul_f32 v22, v22, v210
+        v_fma_f32 v150, v150, v211, v22
+        v_mul_f32 v23, v23, v210
+        v_fma_f32 v151, v151, v211, v23
+        v_mul_f32 v24, v24, v210
+        v_fma_f32 v152, v152, v211, v24
+        v_mul_f32 v25, v25, v210
+        v_fma_f32 v153, v153, v211, v25
+        v_mul_f32 v26, v26, v210
+        v_fma_f32 v154, v154, v211, v26
+        v_mul_f32 v27, v27, v210
+        v_fma_f32 v155, v155, v211, v27
+        v_mul_f32 v28, v28, v210
+        v_fma_f32 v156, v156, v211, v28
+        v_mul_f32 v29, v29, v210
+        v_fma_f32 v157, v157, v211, v29
+        v_mul_f32 v30, v30, v210
+        v_fma_f32 v158, v158, v211, v30
+        v_mul_f32 v31, v31, v210
+        v_fma_f32 v159, v159, v211, v31
+        v_mul_f32 v32, v32, v210
+        v_fma_f32 v160, v160, v211, v32
+        v_mul_f32 v33, v33, v210
+        v_fma_f32 v161, v161, v211, v33
+        v_mul_f32 v34, v34, v210
+        v_fma_f32 v162, v162, v211, v34
+        v_mul_f32 v35, v35, v210
+        v_fma_f32 v163, v163, v211, v35
+        v_mul_f32 v36, v36, v210
+        v_fma_f32 v164, v164, v211, v36
+        v_mul_f32 v37, v37, v210
+        v_fma_f32 v165, v165, v211, v37
+        v_mul_f32 v38, v38, v210
+        v_fma_f32 v166, v166, v211, v38
+        v_mul_f32 v39, v39, v210
+        v_fma_f32 v167, v167, v211, v39
+        s_wait_loadcnt 0x0
+        v_mul_f32 v40, v40, v210
+        v_fma_f32 v168, v168, v211, v40
+        v_mul_f32 v41, v41, v210
+        v_fma_f32 v169, v169, v211, v41
+        v_mul_f32 v42, v42, v210
+        v_fma_f32 v170, v170, v211, v42
+        v_mul_f32 v43, v43, v210
+        v_fma_f32 v171, v171, v211, v43
+        v_mul_f32 v44, v44, v210
+        v_fma_f32 v172, v172, v211, v44
+        v_mul_f32 v45, v45, v210
+        v_fma_f32 v173, v173, v211, v45
+        v_mul_f32 v46, v46, v210
+        v_fma_f32 v174, v174, v211, v46
+        v_mul_f32 v47, v47, v210
+        v_fma_f32 v175, v175, v211, v47
+        v_mul_f32 v48, v48, v210
+        v_fma_f32 v176, v176, v211, v48
+        v_mul_f32 v49, v49, v210
+        v_fma_f32 v177, v177, v211, v49
+        v_mul_f32 v50, v50, v210
+        v_fma_f32 v178, v178, v211, v50
+        v_mul_f32 v51, v51, v210
+        v_fma_f32 v179, v179, v211, v51
+        v_mul_f32 v52, v52, v210
+        v_fma_f32 v180, v180, v211, v52
+        v_mul_f32 v53, v53, v210
+        v_fma_f32 v181, v181, v211, v53
+        v_mul_f32 v54, v54, v210
+        v_fma_f32 v182, v182, v211, v54
+        v_mul_f32 v55, v55, v210
+        v_fma_f32 v183, v183, v211, v55
+        v_mul_f32 v56, v56, v210
+        v_fma_f32 v184, v184, v211, v56
+        v_mul_f32 v57, v57, v210
+        v_fma_f32 v185, v185, v211, v57
+        v_mul_f32 v58, v58, v210
+        v_fma_f32 v186, v186, v211, v58
+        v_mul_f32 v59, v59, v210
+        v_fma_f32 v187, v187, v211, v59
+        v_mul_f32 v60, v60, v210
+        v_fma_f32 v188, v188, v211, v60
+        v_mul_f32 v61, v61, v210
+        v_fma_f32 v189, v189, v211, v61
+        v_mul_f32 v62, v62, v210
+        v_fma_f32 v190, v190, v211, v62
+        v_mul_f32 v63, v63, v210
+        v_fma_f32 v191, v191, v211, v63
+        v_mul_f32 v64, v64, v210
+        v_fma_f32 v192, v192, v211, v64
+        v_mul_f32 v65, v65, v210
+        v_fma_f32 v193, v193, v211, v65
+        v_mul_f32 v66, v66, v210
+        v_fma_f32 v194, v194, v211, v66
+        v_mul_f32 v67, v67, v210
+        v_fma_f32 v195, v195, v211, v67
+        v_mul_f32 v68, v68, v210
+        v_fma_f32 v196, v196, v211, v68
+        v_mul_f32 v69, v69, v210
+        v_fma_f32 v197, v197, v211, v69
+        v_mul_f32 v70, v70, v210
+        v_fma_f32 v198, v198, v211, v70
+        v_mul_f32 v71, v71, v210
+        v_fma_f32 v199, v199, v211, v71
+        v_mov_b32 v240, v201
+.Lspread_folded:
         // the output transposed back by the address rather than by a shuffle
         v_rcp_f32 v248, v241
         v_mul_f32 v72, v72, v248

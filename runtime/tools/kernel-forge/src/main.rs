@@ -2963,6 +2963,22 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SLIDING_GROUP_SEGMENT",
         },
+        // **Gemma 4's walks spread over workgroups** (2026-12-04): gfx1201's row of the same rule, and the region.
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_FULL_WALK_GROUPS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FULL_WALK_GROUPS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_SLIDING_WALK_GROUPS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_SLIDING_WALK_GROUPS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_SPREAD_REGION_BYTES as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_SPREAD_REGION_BYTES",
+        },
         HostConstant {
             generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",

@@ -1465,11 +1465,16 @@ fn attention_on_card(
         (512, None) => Gemma4Kernel::AttentionTiledFull,
         other => panic!("no tiled program reads {other:?}"),
     };
+    // the spread walks' region, its counters zero
+    let spread = buffer(
+        context,
+        &vec![0_u8; crate::emitter::gemma4_program::GEMMA4_SPREAD_REGION_BYTES as usize],
+    );
     run(
         runner,
         kernel,
-        tiled_attention_workgroups(segments.len() as u32),
-        &records.va().to_le_bytes(),
+        tiled_attention_workgroups(kernel, segments.len() as u32),
+        &crate::emitter::gemma4_program::tiled_attention_arguments(records.va(), spread.va()),
     );
     let answered = out.read_f32(0, queries.len()).expect("read");
     // **the products' tile of the stored rows is `PrefillHalf`'s bits of them** (a NaN any NaN)
@@ -1752,15 +1757,18 @@ fn run_of(seat: usize, first: usize, last: usize) -> Vec<(usize, usize)> {
     (first..=last).map(|position| (seat, position)).collect()
 }
 
-/// **A full layer's walk shared by pairs over fixed ranges answers the reference, alone equal to batch** (the AMD
-/// backend's `gemma4_walk_rule` of this card; gfx1201: four pairs over ranges of 256 positions, a cycle of 1,024): on
-/// E2B's first full layer, a seat of 10,240 positions beside a short one, a run of 17 rows off the tile grid across
-/// the first range's end, a run of 16 across the first cycle's end (where the first pair takes its second range), the
-/// last and first positions of the second and third ranges, a row past many cycles and the seat's last, and a row of
-/// the short seat; one dispatch, then each row alone in a record of one row.
+/// **A full layer's walk shared by pairs over fixed ranges and spread over workgroups answers the reference, alone
+/// equal to batch** (the AMD backend's `gemma4_walk_rule` of this card; gfx1201: two workgroups of four pairs over
+/// ranges of 256 positions, the first workgroup's ranges ending at 1,024 and a cycle of 2,048): on E2B's first full
+/// layer, a seat of 10,240 positions beside a short one, a run of 17 rows off the tile grid across the first range's
+/// end, a run of 16 across the first workgroup's end (where the second workgroup takes its first range), a run of 16
+/// across the first cycle's end (where the first pair takes its second range), the last and first positions of the
+/// second and third ranges, a row past many cycles and the seat's last, and a row of the short seat; one dispatch,
+/// then each row alone in a record of one row.
 ///
-/// **Mutation caught.** The pair's next range taken one range early (`pairs − 2` ranges skipped) walks a range twice
-/// and another never.
+/// **Mutation caught.** The pair's next range taken one range early (`units − 2` ranges skipped) walks a range twice
+/// and another never; a workgroup's iterations counted from the walk's first pair rather than its own stop it short of
+/// its last range.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_in_a_batch() {
@@ -1774,10 +1782,12 @@ fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_i
     let cards = PoolCards::new(&context, &pool);
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     let range = rule.range_positions as usize;
-    let cycle = range * rule.pairs as usize;
+    let workgroup = range * rule.pairs as usize;
+    let cycle = workgroup * rule.groups as usize;
     assert!(cycle < 5_000, "the seat reaches past several cycles");
     let sites: Vec<(usize, usize)> = [
         run_of(0, range - 8, range + 8),
+        run_of(0, workgroup - 7, workgroup + 8),
         run_of(0, cycle - 7, cycle + 8),
         vec![
             (0, 2 * range - 1),

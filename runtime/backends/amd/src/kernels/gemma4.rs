@@ -39,9 +39,9 @@ use super::selection::{
 };
 use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
-    GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
-    NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry,
-    tiled_attention_workgroups,
+    GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GEMMA4_SPREAD_REGION_BYTES, GatherArguments,
+    GeluArguments, Gemma4Kernel, NormArguments, PoolPlace, ScaleAddArguments, TiledAttentionRecord,
+    gemma4_row_entry, tiled_attention_arguments, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -500,6 +500,7 @@ pub(crate) fn gemma4_working_set(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
+    scratch.push(allocated(GEMMA4_SPREAD_REGION_BYTES));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
@@ -561,6 +562,10 @@ pub(crate) struct Gemma4Engine {
     /// is queued): a slot of a wave's rows' records for each layer and each half of the row table, one set a chained
     /// lane. In uncached host memory, every attention workgroup read its record across the bus before it could start.
     records: MemoryBuffer,
+    /// **The region the attention's walks spread over workgroups publish through** (the card's memory, written and
+    /// read by the attention alone): each workgroup's sums at its wave rows, and a counter a tile, head and half.
+    /// One region for both lanes of a chained step: their passes run one after the other on the card.
+    spread: MemoryBuffer,
     /// The current wave's segments of each half (the wave's rows, the rows read past the skip): consecutive rows of
     /// one seat at consecutive positions.
     segments: [Vec<TiledRows>; 2],
@@ -925,6 +930,13 @@ impl Gemma4Engine {
             MemoryKind::DeviceData,
         )?;
         records.zero()?;
+        // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back)
+        let mut spread = MemoryBuffer::allocate(
+            context,
+            GEMMA4_SPREAD_REGION_BYTES.next_multiple_of(4096),
+            MemoryKind::DeviceData,
+        )?;
+        spread.zero()?;
         let selection = SelectionBuffer::new({
             let mut word = MemoryBuffer::allocate(
                 context,
@@ -951,6 +963,7 @@ impl Gemma4Engine {
             rows,
             scratch,
             records,
+            spread,
             segments: [Vec::new(), Vec::new()],
             selection,
             next_beside: false,
@@ -2055,8 +2068,8 @@ impl Gemma4Engine {
         };
         self.runner.push_reading(
             attention,
-            tiled_attention_workgroups(seats),
-            &records.to_le_bytes(),
+            tiled_attention_workgroups(attention, seats),
+            &tiled_attention_arguments(records, self.spread.va()),
             place.row,
         )?;
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile)

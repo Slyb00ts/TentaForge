@@ -34,7 +34,8 @@ pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 /// The tiled attention's argument: the address of its seats' records.
-const TILED_KERNARG_BYTES: u16 = 8;
+/// The tiled attention's arguments: its seat records, then the spread region ([`GEMMA4_SPREAD_REGION_BYTES`]).
+const TILED_KERNARG_BYTES: u16 = 16;
 /// **One row's entry of the row table** the attention and the key/value write read: the address of its seat's own
 /// table row (`u32` block numbers from the seat's first block; a staged seat's is its stage's), its position, and a
 /// word not read.
@@ -804,6 +805,13 @@ pub(crate) struct Gemma4WalkRule {
     pub(crate) sliding_waves: u32,
     /// Positions of one range of the sliding walk.
     pub(crate) sliding_range_positions: u32,
+    /// **Workgroups a full layer's walk is spread over** (2026-12-04): workgroup `g`'s pairs are the walk's pairs
+    /// `g · pairs` onward, range `k` walked by pair `k mod (groups · pairs)`; each workgroup folds its pairs, and the
+    /// last of a tile's workgroups to finish folds the workgroups in workgroup order. A row within the first
+    /// workgroup's ranges is the one-workgroup walk's bits.
+    pub(crate) groups: u32,
+    /// Workgroups a sliding layer's walk is spread over, by the same rule over its waves.
+    pub(crate) sliding_groups: u32,
 }
 
 /// **The rule of `target`.** gfx1201: four pairs over ranges of 256 positions. A prompt wave of one seat is 64
@@ -829,6 +837,8 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
             range_positions: GEMMA4_FULL_RANGE_POSITIONS,
             sliding_waves: GEMMA4_SLIDING_WALK_WAVES,
             sliding_range_positions: GEMMA4_SLIDING_RANGE_POSITIONS,
+            groups: GEMMA4_FULL_WALK_GROUPS,
+            sliding_groups: GEMMA4_SLIDING_WALK_GROUPS,
         },
     }
 }
@@ -841,6 +851,16 @@ pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 256;
 /// of every wave (2 KiB) and one pair's accumulators (32 KiB). The walk's exchange of partial scores, 2 KiB a pair (8 KiB),
 /// uses the same bytes before the fold.
 pub(crate) const GEMMA4_FULL_GROUP_SEGMENT: u32 = 34816;
+
+/// gfx1201's full layers' workgroups a walk (kernel-forge's `GEMMA4_FULL_WALK_GROUPS`, emitted into the program).
+pub(crate) const GEMMA4_FULL_WALK_GROUPS: u32 = 2;
+/// gfx1201's sliding layers' workgroups a walk (kernel-forge's `GEMMA4_SLIDING_WALK_GROUPS`, emitted into the program).
+pub(crate) const GEMMA4_SLIDING_WALK_GROUPS: u32 = 2;
+/// **Bytes of the region the spread walks publish through** (kernel-forge's `GEMMA4_SPREAD_REGION_BYTES`): each
+/// workgroup's sums at its wave rows, their maxima and totals, and a counter a tile, head and half, the larger of the
+/// two programs' layouts. The card's memory; the counters zero when a dispatch starts (the last arrival sets its
+/// counter back).
+pub(crate) const GEMMA4_SPREAD_REGION_BYTES: u64 = 8470528;
 
 /// gfx1201's sliding waves (kernel-forge's `GEMMA4_SLIDING_WALK_WAVES`, emitted into the program).
 pub(crate) const GEMMA4_SLIDING_WALK_WAVES: u32 = 4;
@@ -867,7 +887,9 @@ pub(crate) struct TiledAttentionRecord {
     table: u64,
     first: u32,
     rows: u32,
-    /// The products' tile the rows are also stored into and the tile's token of the seat's first row, where asked.
+    /// The products' tile the rows are also stored into and the tile's token of the seat's first row, where asked. The
+    /// spread walk reads the token as the seat's first row of the wave (its rows' place in the spread region), so
+    /// every record the engine dispatches is tiled.
     tile: Option<(u64, u32)>,
 }
 
@@ -943,9 +965,23 @@ impl TiledAttentionRecord {
     }
 }
 
-/// The tiled attention's workgroups over `seats` records: a slot of tiles times eight heads a seat.
-pub(crate) const fn tiled_attention_workgroups(seats: u32) -> u32 {
-    seats * GEMMA4_TILED_SLOT_TILES * 8
+/// The tiled attention's workgroups over `seats` records: a slot of tiles times eight heads times the walk's
+/// workgroups a seat.
+pub(crate) const fn tiled_attention_workgroups(kernel: Gemma4Kernel, seats: u32) -> u32 {
+    let rule = gemma4_walk_rule(GEMMA4_TARGET);
+    let groups = match kernel {
+        Gemma4Kernel::AttentionTiledSliding => rule.sliding_groups,
+        _ => rule.groups,
+    };
+    seats * GEMMA4_TILED_SLOT_TILES * 8 * groups
+}
+
+/// **The tiled attention's arguments**: the seat records, then the spread region.
+pub(crate) fn tiled_attention_arguments(records: u64, spread: u64) -> [u8; 16] {
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&records.to_le_bytes());
+    bytes[8..].copy_from_slice(&spread.to_le_bytes());
+    bytes
 }
 
 #[cfg(test)]
@@ -1015,7 +1051,14 @@ mod tests {
         };
         assert!(TiledAttentionRecord::new(0x10, 0x20, wide, 0x30, 0, 1).is_err());
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
-        assert_eq!(tiled_attention_workgroups(3), 3 * 128);
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3),
+            3 * 128 * GEMMA4_FULL_WALK_GROUPS
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3),
+            3 * 128 * GEMMA4_SLIDING_WALK_GROUPS
+        );
     }
 
     #[test]
