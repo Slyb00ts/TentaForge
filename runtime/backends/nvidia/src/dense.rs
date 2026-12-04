@@ -541,7 +541,11 @@ impl KvE4m3Kernels {
                             )?,
                             combine: load_kernel(
                                 card,
-                                e(paged_flash_split::paged_flash_combine_f32(t, head_dim))?,
+                                e(paged_flash_split::paged_flash_combine_f32(
+                                    t,
+                                    head_dim,
+                                    plan.accumulate,
+                                ))?,
                                 &mut keep,
                             )?,
                             combine_gated: None,
@@ -551,7 +555,9 @@ impl KvE4m3Kernels {
                                     load_kernel(
                                         card,
                                         e(paged_flash_split::paged_flash_combine_quantize_f32(
-                                            t, head_dim,
+                                            t,
+                                            head_dim,
+                                            plan.accumulate,
                                         ))?,
                                         &mut keep,
                                     )
@@ -1077,6 +1083,7 @@ impl DenseEngine {
                                 e(paged_flash_split::paged_flash_combine_f32(
                                     t,
                                     shape.head_dim,
+                                    plan.accumulate,
                                 ))?,
                                 &mut keep,
                             )?,
@@ -1090,6 +1097,7 @@ impl DenseEngine {
                                         e(paged_flash_split::paged_flash_combine_quantize_f32(
                                             t,
                                             shape.head_dim,
+                                            plan.accumulate,
                                         ))?,
                                         &mut keep,
                                     )

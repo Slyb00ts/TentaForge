@@ -2271,7 +2271,14 @@ pub(crate) fn flash_decode_plan(
         1,
         paged_flash_decode::paged_flash_decode_max_splits(target, kv_heads),
     );
-    let prompt_bytes = paged_flash_split::prompt_tile_all_heads_bytes(q_heads, head_dim, splits);
+    // the workspace is priced in records of `f32` columns whatever the accumulation (half columns fill half of it), so
+    // a launch's budget and rows are the same under either
+    let prompt_bytes = paged_flash_split::prompt_tile_all_heads_bytes(
+        q_heads,
+        head_dim,
+        splits,
+        paged_flash::AttentionAccumulate::F32,
+    );
     let budget = prompt_bytes.clamp(FLASH_DECODE_BUDGET_BYTES, FLASH_DECODE_BUDGET_MOST_BYTES);
     let rows =
         paged_flash_decode::paged_flash_decode_rows_per_launch(budget, q_heads, head_dim, splits)
@@ -2330,32 +2337,38 @@ pub(crate) fn flash_decode_grid_by(
 }
 
 /// Bytes of the one-row attention's workspace the placement charges (zero where it is not built): the larger of the decode
-/// launch and the prompt tile over all heads, for the widest rule (sm_89's, the plan the other targets only cut), an upper bound for every target.
+/// launch and the prompt tile over all heads, for the widest rule (sm_89's, the plan the other targets only cut) in records
+/// of `f32` columns (half columns take half their bytes), an upper bound for every target and accumulation.
 pub(crate) fn flash_decode_bytes(
     head_dim: u32,
     q_heads: u32,
     kv_heads: u32,
     limits: &EngineLimits,
 ) -> u64 {
+    let single = paged_flash::AttentionAccumulate::F32;
     flash_decode_plan(Target::Sm89, head_dim, q_heads, kv_heads, limits).map_or(0, |plan| {
         let decode = paged_flash_split::split_workspace_floats(
             plan.rows as usize,
             q_heads,
             head_dim,
             plan.splits,
+            single,
         ) as u64
             * 4;
         decode.max(paged_flash_split::prompt_tile_all_heads_bytes(
             q_heads,
             head_dim,
             plan.splits,
+            single,
         ))
     })
 }
 
 /// Bytes of the one-row attention's workspace a card of `target` allocates, never more than [`flash_decode_bytes`]. The
 /// GB10 launches a prompt tile in groups of heads (one head's records the least), and its plan has at most eight
-/// splits, so it keeps what its own plan needs; every other target allocates the placement's figure.
+/// splits, so it keeps what its own plan needs; every other target allocates the placement's figure: sm_86's records of
+/// half columns ([`paged_flash::RecordColumns::of`]) fill half of it, so a prompt tile launch holds twice the head-tiles
+/// (measured faster than a workspace cut to half columns, `evidence/TF-P02-104/nvidia-half-split-records-20261204.md`).
 pub(crate) fn flash_decode_allocation(
     target: Target,
     head_dim: u32,
@@ -2372,10 +2385,12 @@ pub(crate) fn flash_decode_allocation(
             q_heads,
             head_dim,
             plan.splits,
+            plan.accumulate,
         );
         let tile = paged_flash_split::prompt_workspace_floats(
             head_dim,
-            paged_flash_split::prompt_tile_splits(head_dim, plan.splits),
+            paged_flash_split::prompt_tile_splits(head_dim, plan.splits, plan.accumulate),
+            plan.accumulate,
         );
         (decode.max(tile) as u64 * 4).min(flash_decode_bytes(head_dim, q_heads, kv_heads, limits))
     })
@@ -3113,6 +3128,7 @@ impl Engine {
                                 e(paged_flash_split::paged_flash_combine_f32(
                                     t,
                                     shape.head_dim,
+                                    plan.accumulate,
                                 ))?,
                                 &mut keep,
                             )?,
@@ -3122,6 +3138,7 @@ impl Engine {
                                 e(paged_flash_split::paged_flash_combine_gated_f32(
                                     t,
                                     shape.head_dim,
+                                    plan.accumulate,
                                 ))?,
                                 &mut keep,
                             )?),
@@ -3804,7 +3821,11 @@ impl Engine {
             )?;
             let combine = load_kernel(
                 &self.card,
-                e(paged_flash_split::paged_flash_combine_f32(t, head_dim))?,
+                e(paged_flash_split::paged_flash_combine_f32(
+                    t,
+                    head_dim,
+                    paged_flash::AttentionAccumulate::F32,
+                ))?,
                 &mut keep,
             )?;
             let splits = self.shape.split_count(&self.limits);
@@ -10486,7 +10507,8 @@ impl EngineShape {
         )
     }
 
-    /// Bytes of the split workspace a tensor-parallel rank allocates when the half-probability prompt attention is on.
+    /// Bytes of the split workspace a tensor-parallel rank allocates when the half-probability prompt attention is on (its
+    /// split kernel accumulates in single precision).
     #[must_use]
     pub fn split_workspace_bytes(&self, limits: &EngineLimits) -> usize {
         4 * paged_flash_split::split_workspace_floats(
@@ -10494,6 +10516,7 @@ impl EngineShape {
             self.q_heads,
             self.head_dim,
             self.split_count(limits),
+            paged_flash::AttentionAccumulate::F32,
         )
     }
 
@@ -10789,18 +10812,22 @@ mod tests {
     }
 
     /// The working set of the one-row attention is what it was with the old 48 MiB launch (the larger of the decode
-    /// workspace and the prompt tile workspace), whatever the window and the rows, while a launch of the widest plan
-    /// carries eight rows or more.
+    /// workspace and the prompt tile workspace in records of `f32` columns), whatever the window and the rows, while a
+    /// launch of the widest plan carries eight rows or more; records of half columns carry the same rows a launch.
     #[test]
     fn a_launch_of_eight_rows_costs_the_working_set_nothing() {
         let old_bytes =
             |head_dim: u32, q_heads: u32, kv_heads: u32, limits: &EngineLimits| -> u64 {
                 let plan = flash_decode_plan(Target::Sm89, head_dim, q_heads, kv_heads, limits)
                     .expect("a plan");
-                let per_row =
-                    paged_flash_split::split_workspace_floats(1, q_heads, head_dim, plan.splits)
-                        as u64
-                        * 4;
+                let per_row = paged_flash_split::split_workspace_floats(
+                    1,
+                    q_heads,
+                    head_dim,
+                    plan.splits,
+                    paged_flash::AttentionAccumulate::F32,
+                ) as u64
+                    * 4;
                 let rows = (FLASH_DECODE_BUDGET_BYTES / per_row)
                     .max(1)
                     .min(limits.max_rows as u64);
@@ -10808,6 +10835,7 @@ mod tests {
                     q_heads,
                     head_dim,
                     plan.splits,
+                    paged_flash::AttentionAccumulate::F32,
                 ))
             };
         for (head_dim, q_heads, kv_heads) in [
@@ -10848,6 +10876,20 @@ mod tests {
                             &limits
                         ) <= old_bytes(head_dim, q_heads, kv_heads, &limits),
                         "{q_heads}x{head_dim} window {max_blocks} blocks, {max_rows} rows"
+                    );
+                    // ... and a decode launch carries the same rows in records of half columns
+                    let rows = |accumulate| {
+                        let columns = EngineLimits {
+                            attention_accumulate: Some(accumulate),
+                            ..limits
+                        };
+                        flash_decode_plan(Target::Sm86, head_dim, q_heads, kv_heads, &columns)
+                            .expect("a plan")
+                            .rows
+                    };
+                    assert_eq!(
+                        rows(paged_flash::AttentionAccumulate::F16),
+                        rows(paged_flash::AttentionAccumulate::F32)
                     );
                 }
             }

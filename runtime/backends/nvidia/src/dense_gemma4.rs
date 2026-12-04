@@ -1241,7 +1241,7 @@ impl Gemma4Kernels {
                         width,
                         plan.accumulate,
                     ),
-                    paged_flash_split::paged_flash_combine_windowed_f32(t, width),
+                    paged_flash_split::paged_flash_combine_windowed_f32(t, width, plan.accumulate),
                     paged_flash_split::paged_flash_prompt_split_windowed_f16(
                         t,
                         width,
@@ -1251,7 +1251,7 @@ impl Gemma4Kernels {
             } else {
                 (
                     paged_flash_decode::paged_flash_decode_split_f16(t, width, plan.accumulate),
-                    paged_flash_split::paged_flash_combine_f32(t, width),
+                    paged_flash_split::paged_flash_combine_f32(t, width, plan.accumulate),
                     paged_flash_split::paged_flash_prompt_split_f16(t, width, plan.accumulate),
                 )
             };

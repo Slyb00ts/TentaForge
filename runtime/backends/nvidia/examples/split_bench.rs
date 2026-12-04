@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
     let e = |x: tenta_backend_nvidia::emitter::EmitError| format!("{x:?}");
     let (_m1, split) = load(paged_flash_prompt_split_f16(target, d, accumulate).map_err(e)?)?;
-    let (_m2, combine) = load(paged_flash_combine_f32(target, d).map_err(e)?)?;
+    let (_m2, combine) = load(paged_flash_combine_f32(target, d, accumulate).map_err(e)?)?;
     let length = position + rows;
     let blocks = length.div_ceil(16);
     let max_blocks = blocks;

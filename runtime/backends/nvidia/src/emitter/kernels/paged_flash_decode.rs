@@ -25,16 +25,17 @@
 //!
 //! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`; the table row of row `r` is
 //! `table[r * max_blocks ..]`, its length `lens[r]`; `q`, `out` `f32` `[row][q_heads * head_dim]`; the workspace
-//! `[row][head][split]` records of `head_dim + 4` floats ([`super::paged_flash_split::split_record_floats`]).
+//! `[row][head][split]` records of [`super::paged_flash_split::split_record_floats`] floats, their output's columns as
+//! the accumulation says ([`RecordColumns::of`]: the half accumulators as they stand under [`AttentionAccumulate::F16`]).
 //! The group (`q_heads / kv_heads`) is at most 16.
 
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::paged_flash::{
-    AttentionAccumulate, PAGED_FLASH_WIDE_HEAD, emit_half_rescale, emit_half_to_f32,
-    emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, key_tile,
-    paged_flash_split_supports,
+    AttentionAccumulate, PAGED_FLASH_WIDE_HEAD, RecordColumns, emit_half_rescale, emit_half_to_f32,
+    emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, half_output_saturates,
+    key_tile, paged_flash_split_supports,
 };
 
 /// Positions a split covers (a multiple of every key tile) for a rank of many key heads. Part of the numerics of a row.
@@ -214,7 +215,10 @@ pub const fn paged_flash_decode_splits(positions: u32) -> u32 {
     positions.div_ceil(PAGED_FLASH_DECODE_SPLIT)
 }
 
-/// Rows a launch may carry so that its workspace stays within `budget_bytes`: at least one.
+/// Rows a launch may carry so that its workspace stays within `budget_bytes` in records of `f32` columns: at least one.
+/// Records of half columns ([`RecordColumns::Half`]) carry the same rows in half the bytes; twice the rows a launch
+/// measured 1.5 % slower at 32 clients of Gemma 4 E2B on sm_86
+/// (`evidence/TF-P02-104/nvidia-half-split-records-20261204.md`).
 #[must_use]
 pub fn paged_flash_decode_rows_per_launch(
     budget_bytes: u64,
@@ -222,7 +226,10 @@ pub fn paged_flash_decode_rows_per_launch(
     head_dim: u32,
     splits: u32,
 ) -> u32 {
-    let record = u64::from(super::paged_flash_split::split_record_floats(head_dim)) * 4;
+    let record = u64::from(super::paged_flash_split::split_record_floats(
+        head_dim,
+        AttentionAccumulate::F32,
+    )) * 4;
     let per_row = u64::from(q_heads) * u64::from(splits.max(1)) * record;
     u32::try_from((budget_bytes / per_row.max(1)).max(1)).unwrap_or(u32::MAX)
 }
@@ -258,7 +265,14 @@ pub fn paged_flash_decode_split_f16(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_decode_split(target, head_dim, false, accumulate, false)
+    paged_flash_decode_split(
+        target,
+        head_dim,
+        false,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+    )
 }
 
 /// Builds `paged_flash_decode_split_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim`
@@ -274,7 +288,14 @@ pub fn paged_flash_decode_split_e4m3(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_decode_split(target, head_dim, true, accumulate, false)
+    paged_flash_decode_split(
+        target,
+        head_dim,
+        true,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+    )
 }
 
 /// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_decode_split_f16`] over a sliding window.
@@ -304,7 +325,14 @@ pub fn paged_flash_decode_split_windowed_f16(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_decode_split(target, head_dim, false, accumulate, true)
+    paged_flash_decode_split(
+        target,
+        head_dim,
+        false,
+        accumulate,
+        true,
+        RecordColumns::of(accumulate),
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -322,13 +350,22 @@ fn emit_tier_select(
     k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
 }
 
-fn paged_flash_decode_split(
+/// The decode kernel whose records keep their output's columns as `record` says: the builders pass the accumulation's
+/// own ([`RecordColumns::of`]); `f32` columns under half accumulators are built for the test that holds the two to the
+/// same bits alone.
+pub(super) fn paged_flash_decode_split(
     target: Target,
     head_dim: u32,
     e4m3: bool,
     accumulate: AttentionAccumulate,
     windowed: bool,
+    record: RecordColumns,
 ) -> Result<PtxKernel, EmitError> {
+    if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
+        return Err(EmitError::BadOperand(
+            "records of half columns hold half accumulators only",
+        ));
+    }
     if e4m3 && windowed {
         return Err(EmitError::BadOperand(
             "a sliding window over an E4M3 pool is not built",
@@ -368,9 +405,10 @@ fn paged_flash_decode_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_decode_split_{}_d{d}{}{}",
+            "paged_flash_decode_split_{}_d{d}{}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
             accumulate.suffix(),
+            record.suffix(),
             if windowed { "_win" } else { "" }
         ),
     )?;
@@ -1125,14 +1163,18 @@ fn paged_flash_decode_split(
             k.line(format!("add.rn.f32 {l}, {l}, {other};"));
         }
     }
-    for (c, h) in o.iter().zip(&o16) {
-        if windowed || wide_head {
-            emit_half_widen(&mut k, *h, *c);
-        } else {
-            emit_half_to_f32(&mut k, *h, *c);
+    // half accumulators stored in `f32` columns are widened here; half columns keep them as they stand
+    if record == RecordColumns::F32 {
+        for (c, h) in o.iter().zip(&o16) {
+            if half_output_saturates(d, windowed) {
+                emit_half_to_f32(&mut k, *h, *c);
+            } else {
+                emit_half_widen(&mut k, *h, *c);
+            }
         }
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
+    let column = record.bytes();
     {
         let (a0, a1, o0, o1) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
         let first_lane = p(&mut k);
@@ -1147,15 +1189,21 @@ fn paged_flash_decode_split(
             (ok0, ok1)
         };
         k.line(format!("setp.eq.u32 {first_lane}, {t}, 0;"));
-        k.line(format!("mad.lo.u32 {tmp2}, {t}, 8, 16;"));
+        k.line(format!("mad.lo.u32 {tmp2}, {t}, {}, 16;", 2 * column));
         for (hd, a, oa) in [(head0, a0, o0), (head1, a1, o1)] {
             k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
             k.line(format!("mad.lo.u32 {tmp}, {tmp}, {splits}, {z};"));
-            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+            k.line(format!(
+                "mul.lo.u32 {tmp}, {tmp}, {};",
+                super::paged_flash_split::record_floats(d, record)
+            ));
             k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {partial};"));
             k.line(format!("mad.wide.u32 {oa}, {tmp2}, 1, {a};"));
             if split_columns {
-                k.line(format!("mad.wide.u32 {oa}, {wid}, {}, {oa};", npw * 64));
+                k.line(format!(
+                    "mad.wide.u32 {oa}, {wid}, {}, {oa};",
+                    npw * 16 * column
+                ));
             }
         }
         let both = p(&mut k);
@@ -1163,17 +1211,12 @@ fn paged_flash_decode_split(
             k.line(format!("and.pred {both}, {ok}, {first_lane};"));
             k.line(format!("@{both} st.global.v2.f32 [{a}], {{{m},{l}}};"));
         }
-        for (nd, c) in o.iter().enumerate() {
-            let off = nd * 32;
-            k.line(format!(
-                "@{okc0} st.global.v2.f32 [{o0}+{off}], {{{},{}}};",
-                c[0], c[1]
-            ));
-            k.line(format!(
-                "@{okc1} st.global.v2.f32 [{o1}+{off}], {{{},{}}};",
-                c[2], c[3]
-            ));
-        }
+        super::paged_flash_split::emit_record_columns(
+            &mut k,
+            record,
+            (&o, &o16),
+            [(okc0, o0), (okc1, o1)],
+        );
     }
     k.line("ret;");
     k.finish()

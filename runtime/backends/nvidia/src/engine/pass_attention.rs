@@ -174,8 +174,10 @@ impl PassAttention<'_> {
                 grid => grid,
             };
             launched_grid.set(grid);
-            let record_floats =
-                (q_heads * plan.splits * paged_flash_split::split_record_floats(head_dim)) as usize;
+            let record_floats = (q_heads
+                * plan.splits
+                * paged_flash_split::split_record_floats(head_dim, plan.accumulate))
+                as usize;
             // the records of rows `[from, from + count)`: the chunk's of the one workspace, or (a part of a
             // seat past the ring) the rows' own, kept from part to part
             let held = ring.filter(|ring| ring.part.is_some());
@@ -480,7 +482,7 @@ impl PassAttention<'_> {
             tokens_per,
             pass_firsts,
             kv_heads,
-            head_dim,
+            (head_dim, fd.plan.accumulate),
             self.place.map_or(0, |place| place.window),
             flash_work.len() / 4,
         ) {
@@ -520,9 +522,10 @@ impl PassAttention<'_> {
                     if let Some((ring, part)) =
                         ring.and_then(|ring| ring.part.map(|part| (ring, part)))
                     {
-                        let held =
-                            (q_heads * splits * paged_flash_split::split_record_floats(head_dim))
-                                as usize;
+                        let held = (q_heads
+                            * splits
+                            * paged_flash_split::split_record_floats(head_dim, fd.plan.accumulate))
+                            as usize;
                         // a whole row group at the decode width (a row reaching a doubling: its decode
                         // rows and the tiles' share the round's records), else the run's own width
                         let held = if ring.records_floats
@@ -675,6 +678,7 @@ impl PassAttention<'_> {
                         held,
                         q_heads,
                         head_dim,
+                        fd.plan.accumulate,
                         flash_work.len() / 4,
                     );
                     // the run's tiles, or (a streamed step) runs of tiles whose seats' ring spans start
@@ -786,8 +790,12 @@ impl PassAttention<'_> {
                         let (first, count_rows) = (from as usize, (to - from) as usize);
                         let records = rows_of(
                             &flash_work,
-                            (heads * held * paged_flash_split::split_record_floats(head_dim))
-                                as usize,
+                            (heads
+                                * held
+                                * paged_flash_split::split_record_floats(
+                                    head_dim,
+                                    fd.plan.accumulate,
+                                )) as usize,
                             (from - first_row) as usize,
                             count_rows,
                         )?;

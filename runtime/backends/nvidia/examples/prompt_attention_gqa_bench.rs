@@ -319,8 +319,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .map_err(e)?,
         )?;
-        let (_cm, ck) = load(paged_flash_combine_f32(t, d as u32).map_err(e)?)?;
-        let ws = card.alloc(split_workspace_floats(m, q_heads as u32, d as u32, splits) * 4)?;
+        let (_cm, ck) = load(
+            paged_flash_combine_f32(
+                t,
+                d as u32,
+                tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F16,
+            )
+            .map_err(e)?,
+        )?;
+        let ws = card.alloc(
+            split_workspace_floats(
+                m,
+                q_heads as u32,
+                d as u32,
+                splits,
+                tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F16,
+            ) * 4,
+        )?;
         let so = card.alloc(m * q_heads * d * 4)?;
         let sa = vec![
             Arg::Ptr(&qd),

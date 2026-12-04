@@ -2210,7 +2210,8 @@ pub(crate) struct KvStreamSide {
 /// **The device buffers a streamed engine holds beside its pools** for the attention heads `(q_heads, kv_heads,
 /// head_dim)` at `limits` on `target`, a pool block of `arena_block_bytes` a side, with `ring_slots` slots a ring and the
 /// records of `part_rows` rows of a seat past the ring (every query head's records of every split of the window the
-/// one-row attention cuts a row into, [`flash_decode_plan`]).
+/// one-row attention cuts a row into, [`flash_decode_plan`]), held in records of `f32` columns whatever the accumulation:
+/// the placement prices a streamed cut before the plan names one, and records of half columns fill half of them.
 pub(super) fn device_shape_of(
     (q_heads, kv_heads, head_dim): (u32, u32, u32),
     limits: &EngineLimits,
@@ -2218,11 +2219,15 @@ pub(super) fn device_shape_of(
     arena_block_bytes: usize,
     (ring_slots, part_rows): (u32, u32),
 ) -> DeviceShape {
-    let splits = flash_decode_plan(target, head_dim, q_heads, kv_heads, limits)
-        .map_or(0, |plan| plan.splits);
-    let row_records = q_heads as usize
-        * splits as usize
-        * paged_flash_split::split_record_floats(head_dim) as usize;
+    let row_records =
+        flash_decode_plan(target, head_dim, q_heads, kv_heads, limits).map_or(0, |plan| {
+            q_heads as usize
+                * plan.splits as usize
+                * paged_flash_split::split_record_floats(
+                    head_dim,
+                    crate::emitter::kernels::paged_flash::AttentionAccumulate::F32,
+                ) as usize
+        });
     DeviceShape {
         arena_block_bytes,
         ring_slots,
@@ -2609,7 +2614,8 @@ impl KvStreamSide {
             Some(plan) if longest.max(1).div_ceil(plan.split as usize) <= plan.splits as usize => {
                 let prompt_row = attention.q_heads as usize
                     * longest.max(1).div_ceil(plan.split as usize)
-                    * paged_flash_split::split_record_floats(attention.head_dim) as usize;
+                    * paged_flash_split::split_record_floats(attention.head_dim, plan.accumulate)
+                        as usize;
                 (part_rows as usize * prompt_row)
                     .max(VERIFY_MAX_TOKENS.min(part_rows as usize) * window_row)
                     .min(whole)
@@ -2735,7 +2741,8 @@ mod card_tests {
         };
         let (_flash_module, flash) =
             load(paged_flash_decode_split_f16(target, d, AttentionAccumulate::F32).expect("flash"));
-        let (_combine_module, combine) = load(paged_flash_combine_f32(target, d).expect("combine"));
+        let (_combine_module, combine) =
+            load(paged_flash_combine_f32(target, d, AttentionAccumulate::F32).expect("combine"));
         let block_positions = 16usize;
         let block_bytes = kv_heads * block_positions * head_dim * 2;
         let max_blocks = 512usize;
@@ -2793,7 +2800,8 @@ mod card_tests {
             ),
         );
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let floats = split_workspace_floats(3, q_heads as u32, d, splits) * 4;
+        let floats =
+            split_workspace_floats(3, q_heads as u32, d, splits, AttentionAccumulate::F32) * 4;
         let compute = card
             .create_stream(crate::driver::StreamKind::blocking())
             .expect("stream");

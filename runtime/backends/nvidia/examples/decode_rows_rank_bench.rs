@@ -112,7 +112,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         head_dim,
         tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F16,
     ))?;
-    let combine = load(paged_flash_combine_f32(t, head_dim))?;
+    let combine = load(paged_flash_combine_f32(
+        t,
+        head_dim,
+        tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F16,
+    ))?;
     let exact = load(prompt_attention_f16(t, head_dim))?;
     let up = |bytes: &[u8]| -> Result<DeviceBuffer, Box<dyn std::error::Error>> {
         let b = card.alloc(bytes.len().max(16))?;
@@ -134,8 +138,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flat_map(|_| rng.unit().to_le_bytes())
         .collect::<Vec<u8>>())?;
     let out = card.alloc(max_rows * width * 4)?;
-    let work =
-        card.alloc(split_workspace_floats(plan_rows as usize, q_heads, head_dim, splits) * 4)?;
+    let work = card.alloc(
+        split_workspace_floats(
+            plan_rows as usize,
+            q_heads,
+            head_dim,
+            splits,
+            tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F16,
+        ) * 4,
+    )?;
     let scale = 1.0 / (head_dim as f32).sqrt();
     println!(
         "seats x rows | exact prompt kernel (verify rows before the one order) | flash decode rows (now)"

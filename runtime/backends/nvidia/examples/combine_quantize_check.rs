@@ -16,7 +16,7 @@ mod real {
         driver::{Arg, DeviceBuffer, Driver, Function, LoadedModule},
         emitter::{
             EmitError, PtxKernel,
-            kernels::{kquant_gemm, paged_flash_split},
+            kernels::{kquant_gemm, paged_flash, paged_flash_split},
         },
         kernel::Target,
     };
@@ -110,9 +110,15 @@ mod real {
             for b in [&cq, &cd, &ca, &fq, &fd, &fa] {
                 b.fill(0xa5)?;
             }
-            let (_a, combine) = load(paged_flash_split::paged_flash_combine_f32(t, head_dim))?;
+            let (_a, combine) = load(paged_flash_split::paged_flash_combine_f32(
+                t,
+                head_dim,
+                paged_flash::AttentionAccumulate::F32,
+            ))?;
             let (_b, fused) = load(paged_flash_split::paged_flash_combine_quantize_f32(
-                t, head_dim,
+                t,
+                head_dim,
+                paged_flash::AttentionAccumulate::F32,
             ))?;
             let cc = paged_flash_split::paged_flash_combine_launch_config(rows, q_heads, head_dim)
                 .ok_or("launch")?;

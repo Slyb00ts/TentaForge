@@ -58,8 +58,8 @@ pub const fn paged_flash_split_supports(head_dim: u32) -> bool {
 
 /// What the matrix unit accumulates `Q K^T` and `P V` in, in the split attention kernels (the decode kernel and the prompt
 /// tile kernel always agree). `F16` keeps the accumulators in half precision (the scores are converted to `f32` before the
-/// scale and the softmax, the running output is rescaled in `f16x2` and converted to `f32` for the record); `F32` accumulates
-/// in single precision. Part of the numerics of a row: the architecture's rule names the default
+/// scale and the softmax, the running output is rescaled in `f16x2` and kept as halves in the record, [`RecordColumns`]);
+/// `F32` accumulates in single precision. Part of the numerics of a row: the architecture's rule names the default
 /// (`FlashSplitRule::accumulate`), a compute-precision plan may ask for the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttentionAccumulate {
@@ -75,6 +75,54 @@ impl AttentionAccumulate {
             Self::F16 => "_acc16",
         }
     }
+}
+
+/// **How a split record stores its output columns** (`[max, sum, -, -, output]`, the maximum and the sum always `f32`):
+/// one rule, the accumulation's ([`Self::of`]). Under half accumulators a split's unnormalised output is a half the
+/// kernel would only widen, so the record keeps the half (2 bytes a column) and the combine widens it with the
+/// instructions the split kernel would have used ([`half_output_saturates`]): the combine's inputs are the same `f32`s,
+/// bit for bit, NaN payloads included. Single-precision accumulators store `f32` columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RecordColumns {
+    F32,
+    Half,
+}
+
+impl RecordColumns {
+    /// The columns of the records of kernels that accumulate in `accumulate`.
+    #[must_use]
+    pub(crate) const fn of(accumulate: AttentionAccumulate) -> Self {
+        match accumulate {
+            AttentionAccumulate::F32 => Self::F32,
+            AttentionAccumulate::F16 => Self::Half,
+        }
+    }
+
+    /// Bytes of one output column.
+    #[must_use]
+    pub(crate) const fn bytes(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::Half => 2,
+        }
+    }
+
+    /// The suffix the name of a kernel that writes or reads records carries.
+    pub(super) const fn suffix(self) -> &'static str {
+        match self {
+            Self::F32 => "",
+            Self::Half => "_hrec",
+        }
+    }
+}
+
+/// Whether a split kernel's half output accumulators are saturated to the half range when they are widened
+/// ([`emit_half_to_f32`]), where they are not widened exactly ([`emit_half_widen`]): heads of
+/// [`PAGED_FLASH_WIDE_HEAD`] and the windowed kernels widen exactly. One rule for the split kernels and the combines that
+/// read their half records.
+#[must_use]
+pub(super) const fn half_output_saturates(head_dim: u32, windowed: bool) -> bool {
+    !(windowed || head_dim == PAGED_FLASH_WIDE_HEAD)
 }
 
 /// Zeroes a pair of half accumulators.
@@ -105,9 +153,15 @@ pub(super) fn emit_half_to_f32(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 
     k.line(format!("cvt.f32.f16 {}, {lo};", out[2]));
     k.line(format!("cvt.f32.f16 {}, {hi};", out[3]));
     for value in out {
-        k.line(format!("min.NaN.f32 {value}, {value}, 0f477FE000;"));
-        k.line(format!("max.NaN.f32 {value}, {value}, 0fC77FE000;"));
+        emit_half_saturate(k, value);
     }
+}
+
+/// Saturates a widened half accumulator (`f32`) to the largest finite half of its sign; a NaN stays a NaN
+/// ([`emit_half_to_f32`]'s rule).
+pub(super) fn emit_half_saturate(k: &mut KernelBuilder, value: Reg) {
+    k.line(format!("min.NaN.f32 {value}, {value}, 0f477FE000;"));
+    k.line(format!("max.NaN.f32 {value}, {value}, 0fC77FE000;"));
 }
 
 /// Widens a pair of half accumulators to the four `f32` values of the fragment exactly (the same element order): an

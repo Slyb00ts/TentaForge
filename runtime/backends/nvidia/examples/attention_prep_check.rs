@@ -16,7 +16,8 @@ mod real {
         emitter::{
             EmitError, PtxKernel,
             kernels::{
-                attention, attention_prep, elementwise, paged_flash_split, rms_norm, rotary,
+                attention, attention_prep, elementwise, paged_flash, paged_flash_split, rms_norm,
+                rotary,
             },
         },
         kernel::Target,
@@ -39,8 +40,16 @@ mod real {
         let (_c, rot) = load(rotary::rotary_f32(t))?;
         let (_d, append) = load(attention::kv_append_f16(t))?;
         let (_e, prep) = load(attention_prep::attention_prep_f16(t))?;
-        let (_f, combine) = load(paged_flash_split::paged_flash_combine_f32(t, 256))?;
-        let (_g, combine_gated) = load(paged_flash_split::paged_flash_combine_gated_f32(t, 256))?;
+        let (_f, combine) = load(paged_flash_split::paged_flash_combine_f32(
+            t,
+            256,
+            paged_flash::AttentionAccumulate::F32,
+        ))?;
+        let (_g, combine_gated) = load(paged_flash_split::paged_flash_combine_gated_f32(
+            t,
+            256,
+            paged_flash::AttentionAccumulate::F32,
+        ))?;
         let (_h, sigmoid) = load(elementwise::sigmoid_mul_f32(t))?;
         let timed = std::env::var("TIMED").is_ok();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;

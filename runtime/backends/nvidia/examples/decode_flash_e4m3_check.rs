@@ -106,7 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(e)?,
     )?;
-    let (_c, combine) = load(paged_flash_combine_f32(t, d as u32).map_err(e)?)?;
+    let (_c, combine) = load(
+        paged_flash_combine_f32(
+            t,
+            d as u32,
+            tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F32,
+        )
+        .map_err(e)?,
+    )?;
     let bp = 16usize;
     let up = |bytes: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
         let b = card.alloc(bytes.len().max(16))?;
@@ -159,7 +166,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let q: Vec<f32> = (0..rows * q_heads * d).map(|_| rng.f32() * 2.0).collect();
         let qd = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let splits = (positions as u32).div_ceil(split_size);
-        let floats = split_workspace_floats(rows, q_heads as u32, d as u32, splits) * 4;
+        let floats = split_workspace_floats(
+            rows,
+            q_heads as u32,
+            d as u32,
+            splits,
+            tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate::F32,
+        ) * 4;
         let (work8, work16) = (card.alloc(floats)?, card.alloc(floats)?);
         let (out8, out16) = (
             card.alloc(rows * q_heads * d * 4)?,
