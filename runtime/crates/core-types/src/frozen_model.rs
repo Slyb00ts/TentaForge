@@ -285,6 +285,23 @@ pub enum ActivationFormat {
     Mxfp4Block32,
 }
 
+impl ActivationFormat {
+    /// **The precision a file of this activation format is served at when the operator chooses none**
+    /// (`--precision auto`, TF-P02-095 S21), with the measurement that admits it; `None` is the exact path.
+    ///
+    /// A file whose own products read four-bit MX blocks is a candidate for eight-bit E4M3 activations, which are
+    /// finer than its own, and its declaration holds the quality profile that decided which parts join the default
+    /// (FP8 prompt products, the FP8 decode head and the FP8 cache, `MXFP4_ACTIVATION_PRECISION`). A file whose
+    /// products read half precision declares nothing and is served exact.
+    #[must_use]
+    pub const fn default_precision(self) -> Option<&'static PrecisionLineage> {
+        match self {
+            Self::Mxfp4Block32 => Some(&MXFP4_ACTIVATION_PRECISION),
+            Self::Working => None,
+        }
+    }
+}
+
 /// **A lossy precision a model is served at by default, and what admitted it** (TF-P02-095 S21):
 /// the numerical-lineage entry of a transformation of the activations rather than the weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1233,130 +1250,6 @@ impl FrozenModelProfile {
         }
     }
 
-    /// Whether generation and selected vocabulary logits are defined for this identity.
-    #[must_use]
-    pub const fn has_vocabulary_head(self) -> bool {
-        !matches!(
-            self,
-            Self::PolishRerankerRobertaV3F32
-                | Self::EmbeddingGemma2Q8
-                | Self::EmbeddingGemma2UdQ4KXl
-                | Self::EmbeddingGemma2UdQ5KXl
-                | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-                | Self::EmbeddingGemma2Bf16Q8
-                | Self::EmbeddingGemma2SafetensorsQ8
-                | Self::EmbeddingGemma2Mlx4Bit
-                | Self::EmbeddingGemma2Mlx5Bit
-                | Self::EmbeddingGemma2Mlx6Bit
-                | Self::EmbeddingGemma2Mlx8Bit
-        )
-    }
-
-    /// **Whether this is a Gemma 4 text identity** (ADR-0016 amendment of 2026-12-02): admitted by its exact
-    /// identity and its tokenizer; a load is refused by name at the resident profile until the Gemma 4 text
-    /// engine lands.
-    #[must_use]
-    pub const fn is_gemma4_text(self) -> bool {
-        matches!(self, Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0)
-    }
-
-    /// Whether this is the Gemma text embedding identity, with a host projection and no vocabulary head.
-    #[must_use]
-    pub const fn is_embedding_gemma2(self) -> bool {
-        matches!(
-            self,
-            Self::EmbeddingGemma2Q8
-                | Self::EmbeddingGemma2UdQ4KXl
-                | Self::EmbeddingGemma2UdQ5KXl
-                | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-                | Self::EmbeddingGemma2Bf16Q8
-                | Self::EmbeddingGemma2SafetensorsQ8
-                | Self::EmbeddingGemma2Mlx4Bit
-                | Self::EmbeddingGemma2Mlx5Bit
-                | Self::EmbeddingGemma2Mlx6Bit
-                | Self::EmbeddingGemma2Mlx8Bit
-        )
-    }
-
-    /// **Whether this is one of the dense `qwen3` encoder identities** (TF-P02-079): the profiles
-    /// served as embedding or reranking models, never as a generator.
-    #[must_use]
-    pub const fn is_qwen3_encoder(self) -> bool {
-        matches!(
-            self,
-            Self::JinaV5SmallQ5Km
-                | Self::Qwen3Reranker06BQ5Km
-                | Self::JinaV5SmallRetrievalQ8
-                | Self::JinaV5SmallRetrievalMlx4Bit
-                | Self::JinaV5SmallRetrievalMlx8Bit
-                | Self::Qwen3Reranker06BQ8
-                | Self::JinaV5SmallTextMatchingQ8
-                | Self::JinaRerankerV3Q8
-                | Self::JinaRerankerV3MlxQ8
-                | Self::Qwen3Reranker4BQ8
-                | Self::Qwen3Reranker4BBf16
-        )
-    }
-
-    /// **Whether this is a listwise reranker** whose file carries a projector for the host:
-    /// jina-reranker-v3 in either repository.
-    #[must_use]
-    pub const fn is_listwise_reranker(self) -> bool {
-        matches!(self, Self::JinaRerankerV3Q8 | Self::JinaRerankerV3MlxQ8)
-    }
-
-    /// **Whether this is a Llama bidirectional encoder** (TF-P02-079, Nemotron): attention with no
-    /// causal mask, Llama-3 rotary scaling, mean pooling.
-    #[must_use]
-    pub const fn is_llama_bidirectional_encoder(self) -> bool {
-        matches!(self, Self::NemotronEmbed1bQ8 | Self::NemotronRerank1bQ8)
-    }
-
-    /// **The `model_type` the source release's `config.json` declares**, for a converted file: the
-    /// GGUF architecture is llama.cpp's `llama`, and the release says `llama_bidirec`.
-    #[must_use]
-    pub const fn source_model_type(self) -> &'static str {
-        if self.is_embedding_gemma2() {
-            "embedding_gemma2"
-        } else if self.is_llama_bidirectional_encoder() {
-            "llama_bidirec"
-        } else {
-            self.architecture()
-        }
-    }
-
-    /// **Whether this identity's positions rotate** (a rotary base in the file). A post-norm encoder with
-    /// learned absolute positions declares no base, and admission refuses a file that does.
-    #[must_use]
-    pub const fn has_rotary(self) -> bool {
-        !matches!(self, Self::PolishRerankerRobertaV3F32)
-    }
-
-    /// **Whether the file carries a sequence classifier for the host** (`cls.dense.*`, `cls.output.*`): RoBERTa's
-    /// `tanh` layer and one-logit row over the first position's final hidden state.
-    #[must_use]
-    pub const fn has_classifier_head(self) -> bool {
-        matches!(self, Self::PolishRerankerRobertaV3F32)
-    }
-
-    /// Whether the file carries a one-row score head for the host (`cls.output.weight`).
-    #[must_use]
-    pub const fn has_score_head(self) -> bool {
-        matches!(self, Self::NemotronRerank1bQ8)
-    }
-
-    /// **The temperature a score head's logit is divided by**, from the pinned release's
-    /// `config.json` (`"temperature": 1.0` for llama-nemotron-rerank-1b-v2, whose `config.json` is
-    /// one of the lineage files above); `None` for an identity with no score head.
-    #[must_use]
-    pub const fn score_temperature(self) -> Option<f64> {
-        if self.has_score_head() {
-            Some(1.0)
-        } else {
-            None
-        }
-    }
-
     /// **Where this file's weights came from and what was done to them**, for a file this runtime
     /// converted from a pinned safetensors or GGUF release; `None` for a file admitted as published.
     ///
@@ -1451,7 +1344,9 @@ impl FrozenModelProfile {
         }
     }
 
-    /// **The activation format this file's matrices were quantized for** (TF-P02-095 S21): what
+    /// **The activation format this file's matrices were quantized for** (TF-P02-095 S21), for the start-up decisions
+    /// that read a file's identity by its length before admission; an admitted file's is its recognition's
+    /// (`RecognisedModel::activation_format`). Transitional: deleted with the length road in ADR-0070 commit 4. What
     /// the export's own products read. Every file but the Quark W4A4 export reads its activations at
     /// the engine's working precision; that export quantizes them to MXFP4 blocks at run time.
     #[must_use]
@@ -1496,21 +1391,11 @@ impl FrozenModelProfile {
         }
     }
 
-    /// **The precision this file is served at when the operator chooses none** (`--precision
-    /// auto`, TF-P02-095 S21), with the measurement that admits it; `None` is the exact path.
-    ///
-    /// Derived from [`Self::activation_format`] and nothing else: a file whose own products read
-    /// four-bit MX blocks is a candidate for eight-bit E4M3 activations, which are finer than its
-    /// own, and its declaration holds the quality profile that decided which parts join the
-    /// default — FP8 prompt products, the FP8 decode head and the FP8 cache
-    /// (`MXFP4_ACTIVATION_PRECISION`). A file whose products read half precision declares nothing
-    /// and is served exact.
+    /// **The precision this identity is served at when the operator chooses none**: its activation format's
+    /// (`ActivationFormat::default_precision`). Transitional with [`Self::activation_format`] (ADR-0070 commit 4).
     #[must_use]
     pub const fn default_precision(self) -> Option<&'static PrecisionLineage> {
-        match self.activation_format() {
-            ActivationFormat::Mxfp4Block32 => Some(&MXFP4_ACTIVATION_PRECISION),
-            ActivationFormat::Working => None,
-        }
+        self.activation_format().default_precision()
     }
 
     pub const fn file_len(self) -> u64 {
@@ -2093,23 +1978,15 @@ mod tests {
         }
     }
 
-    /// **Only a file whose products read MXFP4 activations declares a default precision with a
-    /// quality profile** (TF-P02-095 S21): the declaration follows from the activation format and
-    /// from nothing else, and what it admits follows from the measurement.
+    /// **Only MXFP4 activations declare a default precision with a quality profile** (TF-P02-095 S21): the
+    /// declaration follows from the activation format and from nothing else, and what it admits follows from the
+    /// measurement.
     #[test]
-    fn only_an_mxfp4_activation_model_declares_a_lossy_default() {
-        for profile in ALL {
-            let mxfp4 = profile.activation_format() == ActivationFormat::Mxfp4Block32;
-            assert_eq!(
-                mxfp4,
-                profile == FrozenModelProfile::Qwen3827BMxfp4,
-                "{profile:?}"
-            );
-            assert_eq!(profile.default_precision().is_some(), mxfp4, "{profile:?}");
-        }
+    fn only_mxfp4_activations_declare_a_lossy_default() {
+        assert_eq!(ActivationFormat::Working.default_precision(), None);
         // The 62-problem profiles admitted the FP8 prompt products, the FP8 decode head and the
-        // FP8 cache; the profile states the exact path's figure and the default's.
-        let lineage = FrozenModelProfile::Qwen3827BMxfp4
+        // FP8 cache; the declaration states the exact path's figure and the default's.
+        let lineage = ActivationFormat::Mxfp4Block32
             .default_precision()
             .expect("declared");
         assert!(lineage.prompt_fp8 && lineage.decode_level == 1 && lineage.cache_fp8);
@@ -2142,13 +2019,13 @@ mod tests {
         for profile in ALL {
             let Some(lineage) = profile.lineage() else {
                 assert!(
-                    !profile.is_qwen3_encoder()
+                    profile.family() != crate::ModelFamily::Qwen3Dense
                         || profile == FrozenModelProfile::JinaV5SmallQ5Km
                         || profile == FrozenModelProfile::Qwen3Reranker06BQ5Km
                 );
                 continue;
             };
-            if profile.is_embedding_gemma2() {
+            if profile.family() == crate::ModelFamily::GemmaEmbedding2 {
                 // each converted Gemma identity pins one published GGUF (the `ggml-org` Q8_0 and
                 // BF16 files, the `unsloth` `UD-Q6_K_XL` file)
                 if matches!(
@@ -2244,7 +2121,7 @@ mod tests {
                 assert_eq!(donor.sha256, FrozenModelProfile::Qwen3827BQ4Km.sha256());
                 continue;
             }
-            assert!(profile.is_qwen3_encoder());
+            assert_eq!(profile.family(), crate::ModelFamily::Qwen3Dense);
             assert_eq!(lineage.revision.len(), 40);
             for required in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
                 assert!(
@@ -2295,13 +2172,17 @@ mod tests {
         assert_eq!(gemma.sha256()[31], 0x34);
         assert_eq!(gemma.tensor_count(), 541);
         assert_eq!(gemma.architecture(), "gemma4");
-        assert_eq!(gemma.source_model_type(), "gemma4");
+        assert_eq!(gemma.family().source_model_type(), "gemma4");
         assert_eq!(gemma.context_length_key(), "gemma4.context_length");
-        assert!(gemma.has_vocabulary_head() && gemma.has_rotary() && gemma.lineage().is_none());
+        assert!(gemma.lineage().is_none());
         let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
         for profile in FrozenModelProfile::ALL {
             let text = profile == gemma || profile == e4b;
-            assert_eq!(profile.is_gemma4_text(), text, "{profile:?}");
+            assert_eq!(
+                profile.family() == crate::ModelFamily::Gemma4Text,
+                text,
+                "{profile:?}"
+            );
         }
     }
 
@@ -2317,9 +2198,12 @@ mod tests {
         assert_eq!(e4b.tensor_count(), 666);
         assert_eq!(e4b.ordinal(), 35);
         assert_eq!(e4b.architecture(), e2b.architecture());
-        assert_eq!(e4b.source_model_type(), e2b.source_model_type());
+        assert_eq!(
+            e4b.family().source_model_type(),
+            e2b.family().source_model_type()
+        );
         assert_eq!(e4b.context_length_key(), e2b.context_length_key());
-        assert!(e4b.has_vocabulary_head() && e4b.has_rotary() && e4b.lineage().is_none());
+        assert!(e4b.lineage().is_none());
     }
 
     /// Moved here with the digests it decodes, unchanged, when the profiles left
@@ -2363,7 +2247,13 @@ mod tests {
         assert_eq!(FrozenModelProfile::Qwen36Nvfp4.architecture(), "qwen35");
         assert_eq!(FrozenModelProfile::JinaV5SmallQ5Km.architecture(), "qwen3");
         assert_eq!(FrozenModelProfile::Qwen3Reranker06BQ5Km.tensor_count(), 310);
-        assert!(FrozenModelProfile::JinaV5SmallQ5Km.is_qwen3_encoder());
-        assert!(!FrozenModelProfile::Qwen3827BQ4Km.is_qwen3_encoder());
+        assert_eq!(
+            FrozenModelProfile::JinaV5SmallQ5Km.family(),
+            crate::ModelFamily::Qwen3Dense
+        );
+        assert_ne!(
+            FrozenModelProfile::Qwen3827BQ4Km.family(),
+            crate::ModelFamily::Qwen3Dense
+        );
     }
 }

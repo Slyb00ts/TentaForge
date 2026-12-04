@@ -2075,7 +2075,7 @@ impl PreparedModelConstruction {
                         return false;
                     }
                 }
-            } else if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) {
+            } else if model.recognised().family == tenta_serving::ModelFamily::RobertaPostNorm {
                 // a post-norm load begins with its resident metadata's snapshot, the one
                 // `produce_post_norm`'s manifest names
                 match tenta_serving::post_norm_artifact::post_norm_load_snapshot(model) {
@@ -2086,7 +2086,7 @@ impl PreparedModelConstruction {
                         return false;
                     }
                 }
-            } else if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+            } else if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text {
                 // a Gemma 4 text load begins with its resident metadata's snapshot, the one
                 // `produce_gemma4`'s manifest names
                 match tenta_serving::gemma4_artifact::gemma4_load_snapshot(model) {
@@ -2202,12 +2202,12 @@ impl PreparedModel {
         self.weight_arena_bytes
     }
 
-    /// **Whether this model is a Gemma 4 text file** (its profile's kind 16, `gemma4_artifact::is_gemma4_text`): the
+    /// **Whether this model is a Gemma 4 text file** (its recognised family, whose kind is 16): the
     /// host's tables that answer Gemma 4 by its own row read this, never its shape.
     pub(crate) fn gemma4_text(&self) -> bool {
-        self.source
-            .model()
-            .is_some_and(|model| tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()))
+        self.source.model().is_some_and(|model| {
+            model.recognised().family == tenta_serving::ModelFamily::Gemma4Text
+        })
     }
 
     pub(crate) const fn shape(&self) -> ModelShapeRepr {
@@ -8630,12 +8630,12 @@ impl PluginSession {
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the routed model's load snapshot", &refusal));
         }
-        if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) {
+        if model.recognised().family == tenta_serving::ModelFamily::RobertaPostNorm {
             return tenta_serving::post_norm_artifact::post_norm_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the post-norm model's load snapshot", &refusal));
         }
-        if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+        if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text {
             return tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the Gemma 4 text model's load snapshot", &refusal));
@@ -12678,7 +12678,7 @@ mod tests {
         );
         assert_eq!(
             flat.matches(
-                "if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) { return \
+                "if model.recognised().family == tenta_serving::ModelFamily::RobertaPostNorm { return \
                  tenta_serving::post_norm_artifact::post_norm_load_snapshot(&model) .map(|snapshot| snapshot.shape)"
             )
             .count(),
@@ -12687,7 +12687,7 @@ mod tests {
         );
         assert_eq!(
             flat.matches(
-                "if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) { return \
+                "if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text { return \
                  tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model) .map(|snapshot| snapshot.shape)"
             )
             .count(),

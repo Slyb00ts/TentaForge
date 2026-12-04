@@ -21,6 +21,9 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-04, ADR-0070 commit 3 (the resident kind and the heads from the recognised model).** `tenta-model-formats`
+  71 -> **70**: the serving host names `RecognisedModel`; the header-only `GgufHeader` and the `GgufMetadata` trait
+  it shares with `GgufDocument` are named by `tenta-serving`'s `ModelClass::read`.
 - **2026-12-04, ADR-0070 commit 1 (a file recognised by its own metadata).** `tenta-model-formats` 67 -> **71**:
   `recognise`'s `RecognisedModel`, `RecognisedTensor`, `TensorPart` and `RecognitionError`, which the serving host and
   the backends' product tables name in the series' later commits, each lowering this number. `tenta-architectures` 10 ->
@@ -1198,7 +1201,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 71
+- `tenta-model-formats` — 70
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0

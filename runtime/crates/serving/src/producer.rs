@@ -814,12 +814,12 @@ impl ManifestProducer {
     ) -> ServingResult<ProducedManifest> {
         // a post-norm encoder places its tensors by its own table (ADR-0043 amendment of 2026-12-01); it has no
         // overlapped pass and no weight bridge (every tensor is `F32` as released)
-        if crate::post_norm_artifact::is_post_norm(model.profile()) {
+        if model.recognised().family == tenta_core_types::ModelFamily::RobertaPostNorm {
             return Self::produce_post_norm(model, binding_schema);
         }
         // Gemma 4's text decoder places its tensors by its own table (ADR-0016 amendment of 2026-12-02); it has no
         // overlapped pass and no weight bridge (every tensor is kept in the encoding the file stores it in)
-        if crate::gemma4_artifact::is_gemma4_text(model.profile()) {
+        if model.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
             return Self::produce_gemma4(model, binding_schema);
         }
         let snapshot = model.snapshot()?;
@@ -1144,11 +1144,11 @@ fn overlap_admission<M, E>(
                     cause = SequentialCause::RoutedExperts;
                     return;
                 }
-                if crate::post_norm_artifact::is_post_norm(directory.profile) {
+                if directory.profile.family() == tenta_core_types::ModelFamily::RobertaPostNorm {
                     cause = SequentialCause::PostNormEncoder;
                     return;
                 }
-                if crate::gemma4_artifact::is_gemma4_text(directory.profile) {
+                if directory.profile.family() == tenta_core_types::ModelFamily::Gemma4Text {
                     cause = SequentialCause::Gemma4Text;
                     return;
                 }
@@ -3553,7 +3553,9 @@ fn early_pass(
     trail: Trail<'_>,
 ) -> ServingResult<EarlyPass> {
     use crate::osfs::FileExt;
-    let kind = profile_kind(&crate::model::resident_profile(profile)?)?;
+    let kind = profile_kind(&crate::model::resident_profile(
+        crate::model::resident_profile_kind(profile.family(), tensors),
+    )?)?;
     let placeholder = hash_digest("tentaforge-model-source", [0; 32])?;
     // The same tensors the sequential pass takes: the overlapped one converts nothing it leaves out.
     let mut sources = manifest_descriptors(tensors, kind)
@@ -4226,8 +4228,10 @@ mod tests {
             assert_eq!(
                 named,
                 model.tensor_descriptors().len()
-                    - usize::from(profile.has_score_head())
-                    - usize::from(profile.is_embedding_gemma2())
+                    - usize::from(model.recognised().has_score_head())
+                    - usize::from(
+                        model.recognised().family == tenta_core_types::ModelFamily::GemmaEmbedding2
+                    )
             );
         }
         let profile = lookup_resident_profile(snapshot.profile()).expect("resident profile");
@@ -5293,35 +5297,28 @@ mod tests {
 
     #[test]
     fn producer_uses_the_closed_resident_profile_mapping() {
-        let dense = super::super::model::resident_profile(crate::FrozenModelProfile::BielikQ4Km)
+        use tenta_execution_artifact::ResidentProfileKind;
+        let dense = super::super::model::resident_profile(ResidentProfileKind::DenseNative)
             .expect("dense resident profile");
         assert_eq!(dense.name, "amd-dense-native");
-        let nvfp4 = super::super::model::resident_profile(crate::FrozenModelProfile::Qwen36Nvfp4)
+        let nvfp4 = super::super::model::resident_profile(ResidentProfileKind::Qwen36Nvfp4Mixed)
             .expect("NVFP4 resident profile");
         assert_eq!(nvfp4.name, "amd-qwen36-nvfp4");
         assert_eq!(profile_kind(&nvfp4), Ok(ProducerProfile::Nvfp4));
-        for frozen in [
-            crate::FrozenModelProfile::JinaV5SmallQ5Km,
-            crate::FrozenModelProfile::Qwen3Reranker06BQ5Km,
-        ] {
-            let qwen3 = super::super::model::resident_profile(frozen).expect("qwen3 profile");
-            assert_eq!(qwen3.name, "amd-qwen3-dense");
-            assert_eq!(profile_kind(&qwen3), Ok(ProducerProfile::Qwen3Dense));
-        }
-        for frozen in [
-            crate::FrozenModelProfile::NemotronEmbed1bQ8,
-            crate::FrozenModelProfile::NemotronRerank1bQ8,
-        ] {
-            let llama = super::super::model::resident_profile(frozen).expect("Nemotron profile");
-            assert_eq!(
-                (llama.name.as_str(), llama.version),
-                ("amd-llama-bidirectional", 1)
-            );
-            assert_eq!(
-                profile_kind(&llama),
-                Ok(ProducerProfile::LlamaBidirectional)
-            );
-        }
+        let qwen3 = super::super::model::resident_profile(ResidentProfileKind::Qwen3Dense)
+            .expect("qwen3 profile");
+        assert_eq!(qwen3.name, "amd-qwen3-dense");
+        assert_eq!(profile_kind(&qwen3), Ok(ProducerProfile::Qwen3Dense));
+        let llama = super::super::model::resident_profile(ResidentProfileKind::LlamaBidirectional)
+            .expect("Nemotron profile");
+        assert_eq!(
+            (llama.name.as_str(), llama.version),
+            ("amd-llama-bidirectional", 1)
+        );
+        assert_eq!(
+            profile_kind(&llama),
+            Ok(ProducerProfile::LlamaBidirectional)
+        );
     }
 
     /// The directory of a converted Nemotron file as admission reads it, in name order: 16 layers
@@ -5463,8 +5460,10 @@ mod tests {
             .max()
             .expect("tensors");
         let context = ResidentMetadataContext {
-            profile: lookup_resident_profile(&super::super::model::resident_profile(frozen)?)
-                .map_err(|error| refusal(error.to_string()))?,
+            profile: lookup_resident_profile(&super::super::model::resident_profile(
+                super::super::model::resident_profile_kind(frozen.family(), directory),
+            )?)
+            .map_err(|error| refusal(error.to_string()))?,
             manifest: None,
             admitted_source: Box::leak(Box::new(AdmittedSourceDescriptor {
                 identity: hash("gguf-artifact", 1),

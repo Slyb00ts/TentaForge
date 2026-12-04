@@ -11,7 +11,7 @@
 //! `--precision {auto,exact,fp8}` chooses the parts at once — `fp8` is the FP8 prompt products, the
 //! FP8 decode head and the FP8 cache — and `--prompt-precision`, `--decode-precision` and
 //! `--kv-cache` each override one. `auto` — the default — is the model's
-//! own declaration in the frozen catalogue (`FrozenModelProfile::default_precision`): a file whose
+//! own declaration, read from its class (`ModelClass::default_precision`, ADR-0070): a file whose
 //! products read four-bit MX activations is served with FP8 activations, which are finer than its
 //! own, and every other file on the exact path. What is resolved here becomes each model's
 //! **compute-precision plan** ([`plan_of`], ABI 22 group 24, ADR-0050): an option's part is
@@ -21,7 +21,7 @@
 //! and checks, never the backend's own state.
 
 use tenta_serving::plugin::{PrecisionRoleRepr as Role, precision_role as role};
-use tenta_serving::{ActivationFormat, FrozenModelProfile, PrecisionLineage};
+use tenta_serving::{ActivationFormat, ModelClass, PrecisionLineage};
 
 /// The prompt pass's products.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1383,9 +1383,9 @@ fn declared_of(lineage: &PrecisionLineage) -> Resolved {
 /// **The model-derived default of a set of models**: the one every model declares, the exact path
 /// when they all declare it or two disagree. The second answer says whether they disagreed: two
 /// declarations that resolve to the same parts agree, whatever their profiles say.
-fn model_default(models: &[FrozenModelProfile]) -> (Option<Resolved>, bool) {
+fn model_default(models: &[ModelClass]) -> (Option<Resolved>, bool) {
     let parts = |resolved: &Resolved| (resolved.prompt.0, resolved.decode.0, resolved.kv_cache.0);
-    let declared = |profile: &FrozenModelProfile| {
+    let declared = |profile: &ModelClass| {
         profile
             .default_precision()
             .map(declared_of)
@@ -1422,7 +1422,7 @@ fn model_default(models: &[FrozenModelProfile]) -> (Option<Resolved>, bool) {
 /// a `cache_alone` backend.
 pub(crate) fn resolve(
     options: &Options,
-    models: &[FrozenModelProfile],
+    models: &[ModelClass],
     takes_precision: bool,
     cache_alone: bool,
 ) -> Result<Resolved, String> {
@@ -1469,7 +1469,7 @@ pub(crate) fn resolve(
         if resolved.decode_activation == Some(DecodeActivationFormat::Fp8)
             && let Some(model) = models
                 .iter()
-                .find(|model| model.activation_format() != ActivationFormat::Mxfp4Block32)
+                .find(|model| model.activation != ActivationFormat::Mxfp4Block32)
         {
             return Err(format!(
                 "--decode-activation-precision fp8 narrows the MXFP4 products of a W4A4 model, and {model:?} has none"
@@ -1573,7 +1573,7 @@ pub(crate) fn resolve(
     if narrows_products
         && let Some(model) = models
             .iter()
-            .find(|model| model.activation_format() != ActivationFormat::Mxfp4Block32)
+            .find(|model| model.activation != ActivationFormat::Mxfp4Block32)
     {
         return Err(format!(
             "FP8 prompt or decode precision narrows the MXFP4 products of a W4A4 model, and \
@@ -1620,7 +1620,7 @@ pub(crate) fn weights_may_stream(length: u64, room: Option<u64>) -> bool {
 
 /// **Why `auto` resolved as it did**, for the run's line: the model's declaration, or the exact
 /// path because the models of one server disagree or declare none.
-pub(crate) fn auto_reason(models: &[FrozenModelProfile]) -> &'static str {
+pub(crate) fn auto_reason(models: &[ModelClass]) -> &'static str {
     match model_default(models) {
         (Some(_), _) => "model-declared",
         (None, true) => "models-disagree",
@@ -1685,12 +1685,12 @@ pub(crate) fn quality_profile(
     prompt: &str,
     decode: &str,
     kv_cache: &str,
-    models: &[FrozenModelProfile],
+    models: &[ModelClass],
 ) -> String {
     let mxfp4 = !models.is_empty()
         && models
             .iter()
-            .all(|model| model.activation_format() == ActivationFormat::Mxfp4Block32);
+            .all(|model| model.activation == ActivationFormat::Mxfp4Block32);
     let declared = models
         .iter()
         .find_map(|model| model.default_precision())
@@ -1725,7 +1725,7 @@ pub(crate) fn quality_profile(
 #[derive(Clone, Debug)]
 pub(crate) struct Startup {
     pub(crate) resolved: Resolved,
-    pub(crate) models: Vec<FrozenModelProfile>,
+    pub(crate) models: Vec<ModelClass>,
     /// The rows a prompt pass is cut for: the serving composition's, and the plan's `prompt-pass`.
     pub(crate) pass: usize,
     /// The plan every model of this process is loaded under ([`plan_of`]).
@@ -2368,7 +2368,7 @@ pub(crate) fn recorded_parts() -> String {
 pub(crate) fn effective_fields(
     resolved: &Resolved,
     effective: &Effective,
-    models: &[FrozenModelProfile],
+    models: &[ModelClass],
 ) -> String {
     let mut fields = format!("effective_prompt={}", effective.prompt.0);
     if let Some(reason) = effective.prompt.1 {
@@ -3228,8 +3228,10 @@ mod tests {
 
     use super::*;
 
-    const MXFP4: FrozenModelProfile = FrozenModelProfile::Qwen3827BMxfp4;
-    const Q4: FrozenModelProfile = FrozenModelProfile::Qwen3827BQ4Km;
+    use crate::backend::release_classes::{
+        BIELIK_11B as DENSE, QWEN35_4B as SMALL_HYBRID, QWEN36_NVFP4 as NVFP4, QWEN38_MIXED as Q4,
+        QWEN38_MXFP4 as MXFP4,
+    };
 
     fn options(words: &[(&str, &str)]) -> Result<Options, String> {
         let mut options = Options::default();
@@ -3258,12 +3260,7 @@ mod tests {
             false,
         );
         assert_eq!(named, Ok(auto));
-        for model in [
-            Q4,
-            FrozenModelProfile::BielikQ4Km,
-            FrozenModelProfile::Qwen36Nvfp4,
-            FrozenModelProfile::Qwen35_4BQ4Km,
-        ] {
+        for model in [Q4, DENSE, NVFP4, SMALL_HYBRID] {
             let resolved = resolve(&Options::default(), &[model], true, false).expect("auto");
             assert_eq!(resolved, Resolved::EXACT, "{model:?}");
             assert_eq!(resolved.summary(), "exact");
@@ -3413,10 +3410,7 @@ mod tests {
         );
         assert_eq!(auto_reason(&[MXFP4, Q4]), "models-disagree");
         // two models that both resolve to the exact path agree
-        assert_eq!(
-            auto_reason(&[Q4, FrozenModelProfile::BielikQ4Km]),
-            "model-declares-exact"
-        );
+        assert_eq!(auto_reason(&[Q4, DENSE]), "model-declares-exact");
         let exact_lineage = PrecisionLineage {
             prompt_fp8: false,
             decode_level: 0,
@@ -4090,7 +4084,7 @@ mod tests {
     /// **Mutation caught:** the entry left out, written preferred, or out of role order; the umbrella taking it.
     #[test]
     fn the_decode_activation_option_is_a_required_entry_of_its_own() {
-        let of = |words: &[(&str, &str)], models: &[FrozenModelProfile]| {
+        let of = |words: &[(&str, &str)], models: &[ModelClass]| {
             resolve(&options(words).expect("parsed"), models, true, false)
         };
         let entry = |resolved: &Resolved| {

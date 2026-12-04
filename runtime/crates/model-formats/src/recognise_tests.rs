@@ -7,7 +7,7 @@
 // =============================================================================
 
 use super::*;
-use crate::gguf::GgufLimits;
+use crate::gguf::{GgufDocument, GgufHeader, GgufLimits};
 use crate::{GgufReadConstruction, GgufReadInput, PlannedTensor, WrittenValue, write_gguf};
 use std::io::Cursor;
 
@@ -290,6 +290,39 @@ fn a_fine_tune_and_a_requantization_recognise_identically() {
     let model = recognised(&metadata, &requantized).expect("Q8_0");
     assert_eq!(model.family, base.family);
     assert!(model.stores(QuantizationType::Q8_0) && !model.stores(QuantizationType::Q4_0));
+}
+
+/// **A header read recognises what a whole read recognises** (ADR-0070): the metadata and the directory, no payload
+/// byte, so a start-up decision reads a file's class without hashing it.
+#[test]
+fn a_header_read_recognises_what_a_whole_read_does() {
+    let (metadata, tensors) = gemma4();
+    let mut bytes = Vec::new();
+    write_gguf(&mut bytes, &metadata, &tensors, |index, buffer| {
+        buffer.resize(tensors[index].byte_len().expect("sized") as usize, 7);
+        Ok(())
+    })
+    .expect("written");
+    let len = bytes.len() as u64;
+    let mut original = GgufReadConstruction::holding(
+        GgufReadInput::Reader {
+            reader: Cursor::new(bytes.clone()),
+            file_len: len,
+        },
+        GgufLimits::default(),
+    );
+    let header = GgufHeader::read(&mut original).expect("a header");
+    assert_eq!(header.file_len(), len);
+    assert_eq!(recognise(&header), recognised(&metadata, &tensors));
+    // a header whose directory runs past the file is refused, as a whole read refuses it
+    let mut original = GgufReadConstruction::holding(
+        GgufReadInput::Reader {
+            reader: Cursor::new(bytes[..header.data_offset() as usize].to_vec()),
+            file_len: header.data_offset(),
+        },
+        GgufLimits::default(),
+    );
+    assert!(GgufHeader::read(&mut original).is_err());
 }
 
 /// **A tensor of the wrong width is refused by name**, with what the shape gives and what the file holds.
@@ -604,6 +637,18 @@ fn a_key_of_another_familys_geometry_is_refused_by_name() {
         Err(RecognitionError::Shape(ShapeError::Foreign(key))) if key == "gemma4.ssm.state_size"
     ));
     let (mut metadata, tensors) = qwen35();
+    set(
+        &mut metadata,
+        "qwen35.stream.present",
+        WrittenValue::Uint32(1),
+    );
+    assert_eq!(
+        recognised(&metadata, &tensors),
+        Err(RecognitionError::Shape(ShapeError::Foreign(
+            "qwen35.stream.present".into()
+        )))
+    );
+    let (mut metadata, tensors) = qwen35();
     metadata.retain(|(key, _)| key != "qwen35.full_attention_interval");
     assert_eq!(
         recognised(&metadata, &tensors),
@@ -731,16 +776,13 @@ fn every_former_release_recognises_by_its_metadata() {
             eprintln!("skipped (absent): {path}");
             continue;
         };
-        let len = file.metadata().expect("metadata").len();
-        let mut original = GgufReadConstruction::holding(
-            GgufReadInput::Reader {
-                reader: std::io::BufReader::new(file),
-                file_len: len,
-            },
+        drop(file);
+        let mut original = GgufReadConstruction::<std::fs::File>::holding(
+            GgufReadInput::Path { path: path.into() },
             GgufLimits::default(),
         );
-        GgufDocument::read(&mut original, None).unwrap_or_else(|_| panic!("{name} reads"));
-        let document = original.document().expect("a document");
+        let header = GgufHeader::read(&mut original).unwrap_or_else(|_| panic!("{name} reads"));
+        let document: &dyn GgufMetadata = &header;
         let model = recognise(document).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(model.family, family, "{name}");
         assert_eq!(model.tensors.len(), document.tensors().len(), "{name}");

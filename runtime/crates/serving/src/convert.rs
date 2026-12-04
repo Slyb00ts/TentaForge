@@ -1316,7 +1316,7 @@ pub fn convert_pinned_release(
     ) {
         return convert_gemma_mlx(profile, lineage, source, output);
     }
-    if profile.is_embedding_gemma2() {
+    if profile.family() == tenta_core_types::ModelFamily::GemmaEmbedding2 {
         let mut report = canonicalize_gemma_gguf(profile, lineage, source, output)?;
         report.matches_profile =
             report.bytes == profile.file_len() && report.sha256 == profile.sha256();
@@ -1344,14 +1344,14 @@ pub fn convert_pinned_release(
 
     let config = read_hf_config(&read_source(source, "config.json")?)
         .map_err(|error| refused(format!("config.json: {error}")))?;
-    if config.model_type != profile.source_model_type() {
+    if config.model_type != profile.family().source_model_type() {
         return Err(refused(format!(
             "config.json declares `{}`, the profile is `{}`",
             config.model_type,
-            profile.source_model_type()
+            profile.family().source_model_type()
         )));
     }
-    let llama = profile.is_llama_bidirectional_encoder();
+    let llama = profile.family() == tenta_core_types::ModelFamily::LlamaBidirectional;
     let tokenizer = read_hf_tokenizer(&read_source(source, "tokenizer.json")?, config.vocab_size)
         .map_err(|error| refused(format!("tokenizer.json: {error}")))?;
     let (split, pre) = if llama {
@@ -1411,13 +1411,17 @@ pub fn convert_pinned_release(
             .find(|(name, _)| name == published || name.strip_prefix("model.") == Some(published))
             .map(|(_, tensor)| tensor)
     };
+    // the release's heads for the host, read from its own tensors: a reranker's one-row score head, a listwise
+    // reranker's projector (jina's MLX repository stores it as `linear1`/`linear2`)
+    let score_head = find("score.weight").is_some();
+    let listwise = find("projector.0.weight").is_some() || find("linear1.weight").is_some();
     let mut plan = if llama {
         llama_plan(&config)?
     } else {
         qwen3_plan(&config)?
     };
     if exact {
-        if llama || profile.has_score_head() || profile.is_listwise_reranker() {
+        if llama || score_head || listwise {
             return Err(refused(format!(
                 "{profile:?}: an exact MLX conversion is defined for the qwen3 encoder block only"
             )));
@@ -1427,7 +1431,7 @@ pub fn convert_pinned_release(
         })?;
     }
     if as_released {
-        if llama || profile.has_score_head() || profile.is_listwise_reranker() {
+        if llama || score_head || listwise {
             return Err(refused(format!(
                 "{profile:?}: a BF16 release kept as released is defined for the qwen3 encoder block only"
             )));
@@ -1436,7 +1440,7 @@ pub fn convert_pinned_release(
     }
     // A reranker's one-row score head travels as `F32` for the host, under llama.cpp's
     // classification-output name.
-    if profile.has_score_head() {
+    if score_head {
         plan.push((
             "cls.output.weight".to_owned(),
             "score.weight".to_owned(),
@@ -1447,7 +1451,7 @@ pub fn convert_pinned_release(
     // A listwise reranker's projector travels in the file as two `F32` matrices for the host,
     // under the names the model's own export uses; jina's MLX repository stores it separately as
     // `linear1`/`linear2`.
-    if profile.is_listwise_reranker() {
+    if listwise {
         let (first, second) = if find("projector.0.weight").is_some() {
             ("projector.0.weight", "projector.2.weight")
         } else {

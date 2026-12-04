@@ -46,8 +46,8 @@ pub use gguf::{
     RetainedPanicView,
 };
 pub use gguf::{
-    GGUF_AGGREGATE_METADATA_LIMIT, GgufByteOrder, GgufDocument, GgufError, GgufLimits,
-    MetadataArray, MetadataEntry, MetadataValue, QuantizationType, StreamWatermark,
+    GGUF_AGGREGATE_METADATA_LIMIT, GgufByteOrder, GgufDocument, GgufError, GgufHeader, GgufLimits,
+    GgufMetadata, MetadataArray, MetadataEntry, MetadataValue, QuantizationType, StreamWatermark,
     TensorDescriptor, ValueType,
 };
 pub use gguf::{GgufWriteError, PlannedTensor, WrittenValue, write_gguf};

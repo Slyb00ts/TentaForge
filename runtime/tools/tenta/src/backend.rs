@@ -2366,7 +2366,7 @@ pub(crate) fn drafts_for_target(
         && match (backend, kind) {
             (Backend::Amd, DrafterKind::DSpine) => {
                 tenta_backend_amd::plugin::capability::dspine_drafts_over(
-                    tenta_serving::resident_profile_kind(target),
+                    tenta_serving::frozen_profile_kind(target),
                 )
             }
             _ => true,
@@ -2456,17 +2456,20 @@ pub(crate) fn group_interior_snapshots(backend: Backend, drafter: bool) -> bool 
 /// involved (an encoder publishes none), so the pass does not move a cache grid.
 pub(crate) fn wide_encoder_pass(
     backend: Backend,
-    profiles: &[tenta_serving::FrozenModelProfile],
+    classes: &[tenta_serving::ModelClass],
 ) -> Option<usize> {
     (matches!(backend, Backend::Amd)
-        && !profiles.is_empty()
-        && profiles.iter().all(|profile| profile.is_qwen3_encoder()))
+        && !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| class.family == tenta_serving::ModelFamily::Qwen3Dense))
     .then_some(1_024)
 }
 
-/// **The exact prompt pass an Apple GPU process cuts for the identities whose pass width is shown not to change a
-/// bit** (printed `pass_rule=apple-tested-pass`): 512 rows (the backend's longest pass) where every served model is one of the identities the
-/// permanent equality test covers (`APPLE_512_PASS_TESTED`, listed below on an Apple build). A prompt of 503
+/// **The exact prompt pass an Apple GPU process cuts for the classes whose pass width is shown not to change a
+/// bit** (printed `pass_rule=apple-tested-pass`): 512 rows (the backend's longest pass) where every served model is of a
+/// class the permanent equality test covers (`APPLE_512_PASS_TESTED`, listed below on an Apple build; a class is its
+/// family, kind, bulk encoding and shape, ADR-0070, so a fine-tune or a renamed copy of a tested release is tested). A prompt of 503
 /// tokens is one pass instead of two and each pass reads every weight once: Bielik 7B on the M5 Max, 503
 /// tokens 189 -> 176 ms to the first token, 1,883 tokens 762 -> 696 ms, 32 clients 2,338 -> 2,475 prompt tok/s
 /// (`evidence/TF-P02-104/apple-prompt-pass-512-20261106.md`). The prefix cache does not move the rule: the
@@ -2492,25 +2495,30 @@ pub(crate) fn wide_encoder_pass(
 /// 32K 2.74-3.48 -> 2.50 s, 120K level within the rounds' spread (`evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`).
 pub(crate) fn apple_tested_pass(
     backend: Backend,
-    profiles: &[tenta_serving::FrozenModelProfile],
+    classes: &[tenta_serving::ModelClass],
 ) -> Option<usize> {
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     if matches!(backend, Backend::AppleGpu)
-        && !profiles.is_empty()
-        && profiles
-            .iter()
-            .all(|profile| APPLE_512_PASS_TESTED.contains(profile))
+        && !classes.is_empty()
+        && classes.iter().all(|class| {
+            APPLE_512_PASS_TESTED.contains(&(
+                class.kind,
+                class.bulk,
+                class.decoder_layers,
+                class.hidden,
+            ))
+        })
     {
         return Some(APPLE_WIDE_PASS);
     }
-    let _ = (backend, profiles);
+    let _ = (backend, classes);
     None
 }
 
 /// **The exact prompt pass of Gemma 4's program on one NVIDIA card** (printed `pass_rule=gemma4-wide-pass`): the
-/// backend's longest pass (1,024 rows) for a model whose identity is Gemma 4's text decoder, served on one card
-/// (`one_card`: no span, no member). `profiles` is the one model's own (a server of several models resolves each
-/// model's precision and pass over its own profile, `configure_precision`), so the pass is the model's whatever it is
+/// backend's longest pass (1,024 rows) for a model of Gemma 4's text family, served on one card
+/// (`one_card`: no span, no member). `classes` is the one model's own (a server of several models resolves each
+/// model's precision and pass over its own class, `configure_precision`), so the pass is the model's whatever it is
 /// served beside. A row's bits do not depend on the pass that holds it or where in the pass it lies (`sm86_gemma4_step`:
 /// `a_rows_bits_do_not_depend_on_the_pass`, `a_rows_bits_do_not_depend_on_where_the_passes_are_cut`), so each pass
 /// reads every weight once for four times the rows and the products run on taller tiles: on the 3090, served cold, 2K
@@ -2521,16 +2529,16 @@ pub(crate) fn apple_tested_pass(
 pub(crate) fn nvidia_gemma4_pass(
     backend: Backend,
     one_card: bool,
-    profiles: &[tenta_serving::FrozenModelProfile],
+    classes: &[tenta_serving::ModelClass],
 ) -> Option<usize> {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     if matches!(backend, Backend::Nvidia)
         && one_card
-        && matches!(profiles, [profile] if profile.is_gemma4_text())
+        && matches!(classes, [class] if class.family == tenta_serving::ModelFamily::Gemma4Text)
     {
         return Some(tenta_backend_nvidia::plugin::NVIDIA_LONGEST_PROMPT_PASS as usize);
     }
-    let _ = (backend, one_card, profiles);
+    let _ = (backend, one_card, classes);
     None
 }
 
@@ -2538,43 +2546,50 @@ pub(crate) fn nvidia_gemma4_pass(
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 const APPLE_WIDE_PASS: usize = 512;
 
-/// The frozen identities whose 512-row pass is asserted bit-equal to the 256-row pass by a permanent test.
+/// **The classes whose 512-row pass is asserted bit-equal to the 256-row pass by a permanent test**, a row each:
+/// resident kind, bulk encoding, decoder layers, width (the release each test ran named beside it).
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-const APPLE_512_PASS_TESTED: &[tenta_serving::FrozenModelProfile] = &[
-    tenta_serving::FrozenModelProfile::Bielik7BQ4Km,
-    tenta_serving::FrozenModelProfile::BielikQ4Km,
-    tenta_serving::FrozenModelProfile::Qwen35_4BQ4Km,
-    tenta_serving::FrozenModelProfile::Qwen3827BMxfp4,
-    tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km,
-    tenta_serving::FrozenModelProfile::Qwen36Nvfp4,
-    tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0,
-];
+const APPLE_512_PASS_TESTED: &[(
+    tenta_serving::ResidentProfileKind,
+    tenta_serving::QuantizationType,
+    usize,
+    usize,
+)] = {
+    use tenta_serving::QuantizationType as Q;
+    use tenta_serving::ResidentProfileKind as K;
+    &[
+        // Bielik 7B Q4_K_M
+        (K::DenseNative, Q::Q4K, 40, 4096),
+        // Bielik 11B Q4_K_M
+        (K::DenseNative, Q::Q4K, 50, 4096),
+        // Qwen3.5 4B Q4_K_M
+        (K::Qwen35Hybrid, Q::Q4K, 32, 2560),
+        // Qwen3.8 27B, the Quark W4A4 export
+        (K::Qwen38Mxfp4, Q::Mxfp4, 64, 5120),
+        // Qwen3.8 27B, the stock Q4_K_M
+        (K::Qwen35Hybrid, Q::Q4K, 64, 5120),
+        // Qwen 3.6 27B NVFP4
+        (K::Qwen36Nvfp4Mixed, Q::Nvfp4, 64, 5120),
+        // Gemma 4 E2B QAT Q4_0 (its per-layer embedding is the bulk, Q6_K)
+        (K::Gemma4Text, Q::Q6K, 35, 1536),
+    ]
+};
 
 /// **Whether the wide exact pass is safe for one NVIDIA card of this process** (the second
 /// composition of [`wide_exact_pass`]): the card has at least the hybrid engine's wide-card memory
 /// (64 GiB, `HYBRID_WIDE_MIN_CARD`; a 24 GB card lost a slot at 512 rows), every served model is a
-/// hybrid Qwen profile (a dense engine's cache grid is its pass, so short prompts would lose their
-/// hits). A DFlash drafter does not matter: the engine's in-pass staging also copies the drafter's
+/// hybrid Qwen of the 27B shape, 64 layers of 5,120 (a dense engine's cache grid is its pass, so short prompts would
+/// lose their hits; the small hybrids were never measured there). A DFlash drafter does not matter: the engine's in-pass staging also copies the drafter's
 /// context rows of each boundary, so a restored seat drafts as a cold one, and a drafter that later
 /// yields its room leaves the 1,024-row pass already fixed with the staging unchanged.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-pub(crate) fn single_wide_hybrid(
-    backend: Backend,
-    profiles: &[tenta_serving::FrozenModelProfile],
-) -> bool {
-    use tenta_serving::FrozenModelProfile as P;
-    if !matches!(backend, Backend::Nvidia) || profiles.is_empty() {
+pub(crate) fn single_wide_hybrid(backend: Backend, classes: &[tenta_serving::ModelClass]) -> bool {
+    if !matches!(backend, Backend::Nvidia) || classes.is_empty() {
         return false;
     }
-    let hybrid = profiles.iter().all(|profile| {
-        matches!(
-            profile,
-            P::Qwen3827BMxfp4
-                | P::Qwen3827BNvfp4
-                | P::Qwen3827BQ4Km
-                | P::Qwen3827BStockQ4Km
-                | P::Qwen36Nvfp4
-        )
+    let hybrid = classes.iter().all(|class| {
+        class.family == tenta_serving::ModelFamily::Qwen35Hybrid
+            && (class.decoder_layers, class.hidden) == (64, 5120)
     });
     // read without opening: the serving process holds the card's lock
     hybrid
@@ -2587,7 +2602,7 @@ pub(crate) fn single_wide_hybrid(
 #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
 pub(crate) fn single_wide_hybrid(
     _backend: Backend,
-    _profiles: &[tenta_serving::FrozenModelProfile],
+    _classes: &[tenta_serving::ModelClass],
 ) -> bool {
     false
 }
@@ -5084,26 +5099,23 @@ pub(crate) mod drafter_sizing_tests {
     /// small card, a group whose cache is on and any other single card keep 256.
     #[test]
     fn only_a_process_of_dense_qwen3_encoders_on_amd_cuts_the_wide_encoder_pass() {
-        use tenta_serving::FrozenModelProfile as P;
+        use super::release_classes as C;
         let encoders = [
-            P::JinaV5SmallQ5Km,
-            P::Qwen3Reranker06BQ8,
-            P::Qwen3Reranker4BQ8,
+            C::JINA_V5_SMALL,
+            C::QWEN3_RERANKER_06B_Q8,
+            C::QWEN3_RERANKER_4B_Q8,
         ];
         assert_eq!(wide_encoder_pass(Backend::Amd, &encoders), Some(1_024));
         assert_eq!(wide_encoder_pass(Backend::Amd, &encoders[..1]), Some(1_024));
         // a generator beside them, nothing served, another backend: 256
         assert_eq!(
-            wide_encoder_pass(Backend::Amd, &[P::JinaV5SmallQ5Km, P::Qwen3827BQ4Km]),
+            wide_encoder_pass(Backend::Amd, &[C::JINA_V5_SMALL, C::QWEN38_MIXED]),
             None
         );
         assert_eq!(wide_encoder_pass(Backend::Amd, &[]), None);
         assert_eq!(wide_encoder_pass(Backend::Cpu, &encoders), None);
         // the bidirectional encoders cut their own pass
-        assert_eq!(
-            wide_encoder_pass(Backend::Amd, &[P::NemotronEmbed1bQ8]),
-            None
-        );
+        assert_eq!(wide_encoder_pass(Backend::Amd, &[C::NEMOTRON_EMBED]), None);
     }
 
     #[test]
@@ -5152,76 +5164,79 @@ pub(crate) mod drafter_sizing_tests {
             assert!(!single_wide_hybrid(Backend::Nvidia, &[]));
             assert!(!single_wide_hybrid(
                 Backend::Nvidia,
-                &[tenta_serving::FrozenModelProfile::BielikQ4Km]
+                &[super::release_classes::BIELIK_11B]
+            ));
+            assert!(!single_wide_hybrid(
+                Backend::Nvidia,
+                &[super::release_classes::QWEN35_4B]
             ));
         }
     }
 
     #[test]
-    fn only_an_apple_process_of_tested_identities_cuts_the_512_pass() {
-        use tenta_serving::FrozenModelProfile as P;
+    fn only_an_apple_process_of_tested_classes_cuts_the_512_pass() {
+        use super::release_classes as C;
         for backend in [Backend::Amd, Backend::Cpu] {
-            assert_eq!(apple_tested_pass(backend, &[P::Bielik7BQ4Km]), None);
+            for class in [C::BIELIK_7B, C::QWEN35_08B, C::QWEN38_STOCK] {
+                assert_eq!(apple_tested_pass(backend, &[class]), None);
+            }
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             let apple = Backend::AppleGpu;
-            assert_eq!(apple_tested_pass(apple, &[P::Bielik7BQ4Km]), Some(512));
-            assert_eq!(apple_tested_pass(apple, &[P::BielikQ4Km]), Some(512));
-            assert_eq!(apple_tested_pass(apple, &[P::Qwen35_4BQ4Km]), Some(512));
-            assert_eq!(apple_tested_pass(apple, &[P::Qwen35_08BQ4Km]), None);
-            assert_eq!(apple_tested_pass(apple, &[P::Qwen3827BMxfp4]), Some(512));
-            assert_eq!(apple_tested_pass(apple, &[P::Qwen36Nvfp4]), Some(512));
-            assert_eq!(apple_tested_pass(apple, &[P::Gemma4E2bQatQ4_0]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::BIELIK_7B]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::BIELIK_11B]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::QWEN35_4B]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::QWEN35_08B]), None);
+            assert_eq!(apple_tested_pass(apple, &[C::QWEN38_MXFP4]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::QWEN36_NVFP4]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[C::GEMMA4_E2B]), Some(512));
             assert_eq!(
-                apple_tested_pass(apple, &[P::Gemma4E2bQatQ4_0, P::Qwen35_08BQ4Km]),
+                apple_tested_pass(apple, &[C::GEMMA4_E2B, C::QWEN35_08B]),
                 None
             );
             assert_eq!(
-                apple_tested_pass(apple, &[P::Bielik7BQ4Km, P::BielikQ4Km]),
+                apple_tested_pass(apple, &[C::BIELIK_7B, C::BIELIK_11B]),
                 Some(512)
             );
-            // no profile, an identity without its test, or one served beside a tested one: 256
+            // no class, a class without its test, or one served beside a tested one: 256
             assert_eq!(apple_tested_pass(apple, &[]), None);
+            assert_eq!(apple_tested_pass(apple, &[C::QWEN38_STOCK]), Some(512));
             assert_eq!(
-                apple_tested_pass(apple, &[P::Qwen3827BStockQ4Km]),
-                Some(512)
-            );
-            assert_eq!(
-                apple_tested_pass(apple, &[P::Qwen3827BStockQ4Km, P::Qwen35_08BQ4Km]),
+                apple_tested_pass(apple, &[C::QWEN38_STOCK, C::QWEN35_08B]),
                 None
             );
+            // another bulk encoding of a tested shape is another class
+            let q8 = tenta_serving::ModelClass {
+                bulk: tenta_serving::QuantizationType::Q8_0,
+                ..C::BIELIK_7B
+            };
+            assert_eq!(apple_tested_pass(apple, &[q8]), None);
         }
     }
 
-    /// **Mutation.** Drop the one-card condition, or take any Gemma 4 among the profiles, and an assertion below fails.
+    /// **Mutation.** Drop the one-card condition, or take any Gemma 4 among the classes, and an assertion below fails.
     #[test]
     fn only_gemma4_on_one_nvidia_card_cuts_the_wide_pass() {
-        use tenta_serving::FrozenModelProfile as P;
+        use super::release_classes as C;
         for backend in [Backend::Amd, Backend::Cpu] {
-            assert_eq!(
-                nvidia_gemma4_pass(backend, true, &[P::Gemma4E2bQatQ4_0]),
-                None
-            );
+            assert_eq!(nvidia_gemma4_pass(backend, true, &[C::GEMMA4_E2B]), None);
         }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
             let nvidia = Backend::Nvidia;
             assert_eq!(
-                nvidia_gemma4_pass(nvidia, true, &[P::Gemma4E2bQatQ4_0]),
+                nvidia_gemma4_pass(nvidia, true, &[C::GEMMA4_E2B]),
                 Some(1_024)
             );
-            // across cards, another model's profile or no profile: 256; the rule is asked one model's own profile, never a
+            // across cards, another model's class or no class: 256; the rule is asked one model's own class, never a
             // list of several
+            assert_eq!(nvidia_gemma4_pass(nvidia, false, &[C::GEMMA4_E2B]), None);
             assert_eq!(
-                nvidia_gemma4_pass(nvidia, false, &[P::Gemma4E2bQatQ4_0]),
+                nvidia_gemma4_pass(nvidia, true, &[C::BIELIK_11B, C::GEMMA4_E2B]),
                 None
             );
-            assert_eq!(
-                nvidia_gemma4_pass(nvidia, true, &[P::BielikQ4Km, P::Gemma4E2bQatQ4_0]),
-                None
-            );
-            assert_eq!(nvidia_gemma4_pass(nvidia, true, &[P::BielikQ4Km]), None);
+            assert_eq!(nvidia_gemma4_pass(nvidia, true, &[C::BIELIK_11B]), None);
             assert_eq!(nvidia_gemma4_pass(nvidia, true, &[]), None);
         }
     }
@@ -6885,4 +6900,55 @@ mod pass_rules_tests {
             "a DFlash drafter reads no round cost"
         );
     }
+}
+
+/// **The classes of the releases the tests name** (ADR-0070), as `ModelClass::read` answers their files
+/// (`every_former_release_recognises_to_its_identitys_kind_and_heads`).
+#[cfg(test)]
+pub(crate) mod release_classes {
+    use tenta_serving::{
+        ActivationFormat::{Mxfp4Block32, Working},
+        ModelClass,
+        ModelFamily::{Gemma4Text, LlamaBidirectional, LlamaDense, Qwen3Dense, Qwen35Hybrid},
+        QuantizationType::{self, Mxfp4, Nvfp4, Q4K, Q5K, Q6K, Q8_0},
+        ResidentProfileKind as K,
+    };
+
+    const fn class(
+        family: tenta_serving::ModelFamily,
+        kind: K,
+        bulk: QuantizationType,
+        decoder_layers: usize,
+        hidden: usize,
+    ) -> ModelClass {
+        ModelClass {
+            family,
+            kind,
+            bulk,
+            activation: Working,
+            decoder_layers,
+            hidden,
+        }
+    }
+
+    pub(crate) const BIELIK_7B: ModelClass = class(LlamaDense, K::DenseNative, Q4K, 40, 4096);
+    pub(crate) const BIELIK_11B: ModelClass = class(LlamaDense, K::DenseNative, Q4K, 50, 4096);
+    pub(crate) const QWEN35_08B: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q6K, 24, 1024);
+    pub(crate) const QWEN35_4B: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q4K, 32, 2560);
+    pub(crate) const QWEN38_MIXED: ModelClass = class(Qwen35Hybrid, K::Qwen38Mixed, Q4K, 64, 5120);
+    pub(crate) const QWEN38_STOCK: ModelClass = class(Qwen35Hybrid, K::Qwen35Hybrid, Q4K, 64, 5120);
+    pub(crate) const QWEN38_MXFP4: ModelClass = ModelClass {
+        activation: Mxfp4Block32,
+        ..class(Qwen35Hybrid, K::Qwen38Mxfp4, Mxfp4, 64, 5120)
+    };
+    pub(crate) const QWEN36_NVFP4: ModelClass =
+        class(Qwen35Hybrid, K::Qwen36Nvfp4Mixed, Nvfp4, 64, 5120);
+    pub(crate) const GEMMA4_E2B: ModelClass = class(Gemma4Text, K::Gemma4Text, Q6K, 35, 1536);
+    pub(crate) const JINA_V5_SMALL: ModelClass = class(Qwen3Dense, K::Qwen3Dense, Q5K, 28, 1024);
+    pub(crate) const QWEN3_RERANKER_06B_Q8: ModelClass =
+        class(Qwen3Dense, K::Qwen3Dense, Q8_0, 28, 1024);
+    pub(crate) const QWEN3_RERANKER_4B_Q8: ModelClass =
+        class(Qwen3Dense, K::Qwen3Dense, Q8_0, 36, 2560);
+    pub(crate) const NEMOTRON_EMBED: ModelClass =
+        class(LlamaBidirectional, K::LlamaBidirectional, Q8_0, 16, 2048);
 }

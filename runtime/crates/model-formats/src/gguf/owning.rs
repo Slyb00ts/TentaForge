@@ -583,6 +583,8 @@ struct ArrayFrame {
 
 struct ReadState {
     parser_entered: bool,
+    /// Stop once the directory is read and its ranges checked: [`GgufHeader::read`] reads no payload.
+    header_only: bool,
     hasher: Sha256,
     position: u64,
     prefix_position: u64,
@@ -623,6 +625,7 @@ impl ReadState {
     fn new() -> Self {
         Self {
             parser_entered: false,
+            header_only: false,
             hasher: Sha256::new(),
             position: 0,
             prefix_position: 0,
@@ -1597,6 +1600,9 @@ fn parse<R: Read>(
         reader.state.ranges.push((start, start + tensor.byte_len));
     }
     reader.state.watermark = Some(Arc::new(AtomicU64::new(reader.state.position)));
+    if reader.state.header_only {
+        return Ok(());
+    }
     if let Some(target) = directory {
         let watermark = reader
             .state
@@ -1690,6 +1696,60 @@ impl GgufDocument {
                 Err(GgufReadInterrupted::Panic)
             }
         }
+    }
+}
+
+impl GgufHeader {
+    /// **Reads a file's header and tensor directory alone** (ADR-0070): the metadata, the tensors' names, types,
+    /// dimensions and ranges, checked under `limits` and against the file's length, and no payload byte, so no digest.
+    /// What a start-up decision reads to recognise a model before its admission hashes the file whole.
+    ///
+    /// # Errors
+    ///
+    /// The reader's refusal, as [`GgufDocument::read`] gives it.
+    pub fn read<R: Read>(
+        original: &mut GgufReadConstruction<R>,
+    ) -> Result<Self, GgufReadInterrupted> {
+        if let Some(cause) = original.interrupted {
+            return Err(cause);
+        }
+        if original.phase != ReadPhase::Initial {
+            original.interrupted = Some(GgufReadInterrupted::Reentry);
+            return Err(GgufReadInterrupted::Reentry);
+        }
+        original.phase = ReadPhase::Entered;
+        original.state.header_only = true;
+        let reply = catch_unwind(AssertUnwindSafe(|| {
+            original.input.prepare(&mut original.state, None)?;
+            parse(original, None)
+        }));
+        let failure = match reply {
+            Ok(Ok(())) => {
+                original.phase = ReadPhase::Complete;
+                let file_len = original.input.file_len().unwrap_or(0);
+                let state = &mut original.state;
+                return Ok(Self {
+                    version: state.version,
+                    file_len,
+                    data_offset: state.data_offset.unwrap_or(0),
+                    metadata: std::mem::take(&mut state.metadata),
+                    arrays: std::mem::take(&mut state.arrays),
+                    tensors: std::mem::take(&mut state.tensors),
+                });
+            }
+            Ok(Err(ReadFailure::Format(cause))) => {
+                original.state.error = Some(cause);
+                GgufReadInterrupted::Source
+            }
+            Ok(Err(ReadFailure::Directory(cause))) => GgufReadInterrupted::Directory(cause),
+            Ok(Err(ReadFailure::WorkerPanic)) => GgufReadInterrupted::Panic,
+            Err(payload) => {
+                original.state.panic = Some(payload);
+                GgufReadInterrupted::Panic
+            }
+        };
+        original.interrupted = Some(failure);
+        Err(failure)
     }
 }
 

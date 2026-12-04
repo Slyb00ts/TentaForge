@@ -4,7 +4,7 @@
 // Example: validate_frozen_profile(&document, FrozenModelProfile::BielikQ4Km)
 // =============================================================================
 
-use crate::{GgufDocument, MetadataValue, RecognitionError, recognise};
+use crate::{GgufDocument, MetadataValue, RecognisedModel, RecognitionError, recognise};
 use std::fmt;
 use tenta_core_types::ModelFamily;
 // The identities themselves — length, digest, tensor count, architecture and the one declaration of
@@ -72,10 +72,16 @@ fn declared_positive(
     }
 }
 
+/// **Admits a document against a frozen identity** (deleted with ADR-0070's series) and answers the model the file is
+/// recognised as by its own metadata.
+///
+/// # Errors
+///
+/// The identity's mismatch, or the recognition's refusal by name.
 pub fn validate_frozen_profile(
     document: &GgufDocument,
     profile: FrozenModelProfile,
-) -> Result<(), ProfileError> {
+) -> Result<RecognisedModel, ProfileError> {
     if document.version() != 3
         || document.file_len() != profile.file_len()
         || document.sha256() != profile.sha256()
@@ -92,7 +98,7 @@ pub fn validate_frozen_profile(
     if recognised.family != profile.family() {
         return Err(ProfileError::ArchitectureMismatch);
     }
-    Ok(())
+    Ok(recognised)
 }
 
 /// `Eq` is absent: two variants carry the number the file declared.

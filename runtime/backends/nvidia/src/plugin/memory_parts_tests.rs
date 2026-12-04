@@ -75,7 +75,7 @@ fn model_path() -> PathBuf {
 /// The admitted snapshot as `begin_model_load` takes it: Gemma 4's text block's the one its session plans with
 /// (`gemma4_artifact::gemma4_load_snapshot`, the snapshot its manifest names).
 fn snapshot_of(model: &AdmittedModel) -> ModelSnapshotRepr {
-    if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+    if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text {
         return tenta_serving::gemma4_artifact::gemma4_load_snapshot(model)
             .expect("the Gemma 4 load snapshot");
     }

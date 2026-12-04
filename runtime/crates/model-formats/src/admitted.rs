@@ -84,6 +84,7 @@ struct FrozenCompleted {
     profile: FrozenModelProfile,
     rope_frequency_base: f32,
     rms_norm_epsilon: f32,
+    recognised: crate::RecognisedModel,
     #[expect(
         dead_code,
         reason = "Completed original custody is retained by the owning-GGUF contract; payload loans do not inspect it"
@@ -120,6 +121,7 @@ struct FrozenCompleted {
 pub struct FrozenPayloadSource<'owner> {
     file: &'owner File,
     document: &'owner GgufDocument,
+    recognised: &'owner crate::RecognisedModel,
     profile: FrozenModelProfile,
     rope_frequency_base: f32,
     rms_norm_epsilon: f32,
@@ -157,9 +159,12 @@ impl FrozenGguf {
                 }
             }
             if let Some(document) = read.document() {
-                if let Err(cause) = validate_frozen_profile(document, original.profile) {
-                    original.profile_error = Some(cause);
-                    return Err(FrozenInterrupted::Profile);
+                match validate_frozen_profile(document, original.profile) {
+                    Ok(recognised) => original.recognised = Some(recognised),
+                    Err(cause) => {
+                        original.profile_error = Some(cause);
+                        return Err(FrozenInterrupted::Profile);
+                    }
                 }
                 match declared_rope_frequency_base(document, original.profile.family()) {
                     Ok(value) => original.rope_frequency_base = Some(value),
@@ -209,6 +214,7 @@ impl FrozenGguf {
         FrozenPayloadSource {
             file: self.original.read.file(),
             document: self.original.read.document(),
+            recognised: &self.original.recognised,
             profile: self.original.profile,
             rope_frequency_base: self.original.rope_frequency_base,
             rms_norm_epsilon: self.original.rms_norm_epsilon,
@@ -222,6 +228,7 @@ impl FrozenGgufConstruction {
             || self.ready.as_ref().is_none_or(|ready| !ready.is_path())
             || self.rope_frequency_base.is_none()
             || self.rms_norm_epsilon.is_none()
+            || self.recognised.is_none()
         {
             return FrozenOutcome::Interrupted(self);
         }
@@ -233,13 +240,14 @@ impl FrozenGgufConstruction {
             complete,
             rope_frequency_base,
             rms_norm_epsilon,
+            recognised,
             interruption,
             payload_error,
             profile_error,
             panic,
         } = self;
-        match (ready, rope_frequency_base, rms_norm_epsilon) {
-            (Some(ready), Some(rope), Some(rms)) => match ready.into_path() {
+        match (ready, rope_frequency_base, rms_norm_epsilon, recognised) {
+            (Some(ready), Some(rope), Some(rms), Some(recognised)) => match ready.into_path() {
                 crate::gguf::owning::PathReadCompletion::Ready(read) => {
                     FrozenOutcome::Ready(FrozenGguf {
                         original: FrozenCompleted {
@@ -247,6 +255,7 @@ impl FrozenGgufConstruction {
                             profile,
                             rope_frequency_base: rope,
                             rms_norm_epsilon: rms,
+                            recognised,
                             entered,
                             complete,
                             interruption,
@@ -265,6 +274,7 @@ impl FrozenGgufConstruction {
                         complete,
                         rope_frequency_base: Some(rope),
                         rms_norm_epsilon: Some(rms),
+                        recognised: Some(recognised),
                         interruption,
                         payload_error,
                         profile_error,
@@ -272,19 +282,22 @@ impl FrozenGgufConstruction {
                     })
                 }
             },
-            (ready, rope_frequency_base, rms_norm_epsilon) => FrozenOutcome::Interrupted(Self {
-                read,
-                ready,
-                profile,
-                entered,
-                complete,
-                rope_frequency_base,
-                rms_norm_epsilon,
-                interruption,
-                payload_error,
-                profile_error,
-                panic,
-            }),
+            (ready, rope_frequency_base, rms_norm_epsilon, recognised) => {
+                FrozenOutcome::Interrupted(Self {
+                    read,
+                    ready,
+                    profile,
+                    entered,
+                    complete,
+                    rope_frequency_base,
+                    rms_norm_epsilon,
+                    recognised,
+                    interruption,
+                    payload_error,
+                    profile_error,
+                    panic,
+                })
+            }
         }
     }
 }
@@ -292,6 +305,11 @@ impl FrozenGgufConstruction {
 impl<'owner> FrozenPayloadSource<'owner> {
     pub const fn profile(&self) -> FrozenModelProfile {
         self.profile
+    }
+
+    /// **The model the file is recognised as by its own metadata** (ADR-0070).
+    pub const fn recognised(&self) -> &'owner crate::RecognisedModel {
+        self.recognised
     }
 
     /// The complete hash captured while the retained document was admitted.
@@ -431,6 +449,16 @@ pub mod test_support {
 
     /// Retains the actual fixture path input and all read progress in the frozen fixture.
     pub fn frozen(read: GgufReadReady<io::Empty>, profile: FrozenModelProfile) -> FrozenOutcome {
+        // the fixture's own recognition where its document is a whole model, else its profile's family with no
+        // tensor (a fixture of a few keys)
+        let recognised = crate::recognise(read.document()).unwrap_or(crate::RecognisedModel {
+            family: profile.family(),
+            blocks: 0,
+            decoder_layers: 0,
+            hidden: 0,
+            vocabulary: 0,
+            tensors: Vec::new(),
+        });
         FrozenGgufConstruction {
             read: None,
             ready: Some(read),
@@ -439,6 +467,7 @@ pub mod test_support {
             complete: true,
             rope_frequency_base: Some(1.0),
             rms_norm_epsilon: Some(1.0),
+            recognised: Some(recognised),
             interruption: None,
             payload_error: None,
             profile_error: None,
@@ -485,6 +514,10 @@ impl FrozenGguf {
     }
     pub const fn rms_norm_epsilon(&self) -> f32 {
         self.payload_source().rms_norm_epsilon()
+    }
+    /// **The model the file is recognised as by its own metadata** (ADR-0070).
+    pub const fn recognised(&self) -> &crate::RecognisedModel {
+        &self.original.recognised
     }
     pub const fn document(&self) -> &GgufDocument {
         self.original.read.document()
@@ -647,9 +680,19 @@ mod tests {
     }
 
     fn admitted<'a>(file: &'a File, document: &'a GgufDocument) -> FrozenPayloadSource<'a> {
+        // a payload loan reads no recognition: a model of no tensor stands for it
+        static NONE: crate::RecognisedModel = crate::RecognisedModel {
+            family: tenta_core_types::ModelFamily::LlamaDense,
+            blocks: 0,
+            decoder_layers: 0,
+            hidden: 0,
+            vocabulary: 0,
+            tensors: Vec::new(),
+        };
         FrozenPayloadSource {
             file,
             document,
+            recognised: &NONE,
             profile: FrozenModelProfile::BielikQ4Km,
             rope_frequency_base: 1.0,
             rms_norm_epsilon: 1.0,

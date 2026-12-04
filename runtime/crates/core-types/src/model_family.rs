@@ -66,6 +66,36 @@ impl ModelFamily {
         }
     }
 
+    /// **The `model_type` a release's `config.json` declares for this family**: the GGUF architecture but where
+    /// llama.cpp's name differs from the release's (`llama_bidirec` for the bidirectional Llama, `embedding_gemma2`).
+    #[must_use]
+    pub const fn source_model_type(self) -> &'static str {
+        match self {
+            Self::GemmaEmbedding2 => "embedding_gemma2",
+            Self::LlamaBidirectional => "llama_bidirec",
+            _ => self.architecture(),
+        }
+    }
+
+    /// **Whether the family's file is a generator, with a vocabulary head** (tied or untied): every family but the
+    /// encoders whose answer is a host projection or a classifier (EmbeddingGemma 2, the RoBERTa cross-encoder).
+    #[must_use]
+    pub const fn has_vocabulary_head(self) -> bool {
+        !matches!(self, Self::GemmaEmbedding2 | Self::RobertaPostNorm)
+    }
+
+    /// **Whether the family is served as an encoder** (embedding or reranking), never as a generator.
+    #[must_use]
+    pub const fn is_encoder(self) -> bool {
+        matches!(
+            self,
+            Self::GemmaEmbedding2
+                | Self::Qwen3Dense
+                | Self::LlamaBidirectional
+                | Self::RobertaPostNorm
+        )
+    }
+
     /// The family's key `<arch>.<suffix>`.
     #[must_use]
     pub fn key(self, suffix: &str) -> String {

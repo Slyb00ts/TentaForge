@@ -514,6 +514,77 @@ impl GgufDocument {
     }
 }
 
+/// **A file's header and tensor directory, read without its payload** (ADR-0070, [`GgufHeader::read`]): what
+/// recognition reads, with no digest, since no payload byte was read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GgufHeader {
+    pub(crate) version: u32,
+    pub(crate) file_len: u64,
+    pub(crate) data_offset: u64,
+    pub(crate) metadata: Vec<MetadataEntry>,
+    pub(crate) arrays: Vec<(String, MetadataArray)>,
+    pub(crate) tensors: Vec<TensorDescriptor>,
+}
+
+impl GgufHeader {
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub const fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub const fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+}
+
+/// **What recognition reads of a file** (ADR-0070): its metadata and its tensor directory, from a whole read
+/// ([`GgufDocument`]) or a header read ([`GgufHeader`]) alike.
+pub trait GgufMetadata {
+    /// Every metadata entry, in the file's order.
+    fn metadata_entries(&self) -> &[MetadataEntry];
+    /// The elements of the array a key holds.
+    fn array(&self, key: &str) -> Option<&MetadataArray>;
+    /// The tensor directory, in the file's order.
+    fn tensors(&self) -> &[TensorDescriptor];
+    /// The value of a key.
+    fn metadata(&self, key: &str) -> Option<&MetadataValue> {
+        self.metadata_entries()
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| &entry.value)
+    }
+}
+
+impl GgufMetadata for GgufDocument {
+    fn metadata_entries(&self) -> &[MetadataEntry] {
+        GgufDocument::metadata_entries(self)
+    }
+    fn array(&self, key: &str) -> Option<&MetadataArray> {
+        GgufDocument::array(self, key)
+    }
+    fn tensors(&self) -> &[TensorDescriptor] {
+        GgufDocument::tensors(self)
+    }
+}
+
+impl GgufMetadata for GgufHeader {
+    fn metadata_entries(&self) -> &[MetadataEntry] {
+        &self.metadata
+    }
+    fn array(&self, key: &str) -> Option<&MetadataArray> {
+        self.arrays
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, array)| array)
+    }
+    fn tensors(&self) -> &[TensorDescriptor] {
+        &self.tensors
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static ARRAY_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

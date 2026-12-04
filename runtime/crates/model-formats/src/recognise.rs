@@ -22,10 +22,10 @@
 //! The tensors' types are not judged here beyond the norms, biases and constants a family keeps in `F32`: whether a
 //! backend computes a matrix's type is its product table's answer at the load.
 
-use crate::gguf::{GgufDocument, MetadataArray, MetadataValue, QuantizationType};
+use crate::gguf::{GgufMetadata, MetadataArray, MetadataValue, QuantizationType};
 use crate::shape::{ShapeError, read_shape, refuse_foreign_geometry};
 use std::fmt;
-use tenta_core_types::{ModelFamily, ModelShape};
+use tenta_core_types::{ActivationFormat, ModelFamily, ModelShape};
 
 /// The most blocks a file may declare.
 pub const MAX_BLOCKS: usize = 1024;
@@ -176,6 +176,45 @@ impl RecognisedModel {
         self.tensors
             .iter()
             .any(|tensor| tensor.layer.is_none() && tensor.rule == rule)
+    }
+
+    /// **Whether the file carries a one-row score head for the host** (`cls.output.weight` beside a bidirectional
+    /// Llama encoder: the Nemotron reranker's), read by the serving host off the pooled hidden state.
+    #[must_use]
+    pub fn has_score_head(&self) -> bool {
+        self.family == ModelFamily::LlamaBidirectional && self.has_global("cls.output.weight")
+    }
+
+    /// **Whether the file carries a sequence classifier for the host** (`cls.dense.*` and `cls.output.*`: the RoBERTa
+    /// cross-encoder's `tanh` layer and one-logit row over the first position's final hidden state).
+    #[must_use]
+    pub fn has_classifier_head(&self) -> bool {
+        self.has_global("cls.dense.weight")
+    }
+
+    /// **Whether the file is a listwise reranker**, with a projector for the host (`projector.0`, `projector.2`).
+    #[must_use]
+    pub fn is_listwise_reranker(&self) -> bool {
+        self.has_global("projector.0.weight")
+    }
+
+    /// **The temperature a score head's logit is divided by**: one, the Nemotron reranker's `config.json`
+    /// (`"temperature": 1.0`); `None` with no score head.
+    #[must_use]
+    pub fn score_temperature(&self) -> Option<f64> {
+        self.has_score_head().then_some(1.0)
+    }
+
+    /// **The format the file's matrix products read their activations in** (TF-P02-095 S21): MXFP4 blocks for a
+    /// hybrid whose matrices are MXFP4 (the Quark W4A4 export quantizes its activations so at run time), the engine's
+    /// working precision for every other file.
+    #[must_use]
+    pub fn activation_format(&self) -> ActivationFormat {
+        if self.family == ModelFamily::Qwen35Hybrid && self.stores(QuantizationType::Mxfp4) {
+            ActivationFormat::Mxfp4Block32
+        } else {
+            ActivationFormat::Working
+        }
     }
 
     /// Whether any whole tensor of the file is stored as `quantization`.
@@ -876,7 +915,11 @@ fn key_error(key: &str, reason: impl Into<String>) -> RecognitionError {
 }
 
 /// An unsigned key at most `bound`.
-fn unsigned(document: &GgufDocument, key: &str, bound: usize) -> Result<usize, RecognitionError> {
+fn unsigned(
+    document: &dyn GgufMetadata,
+    key: &str,
+    bound: usize,
+) -> Result<usize, RecognitionError> {
     match document.metadata(key) {
         Some(MetadataValue::Unsigned(value)) => usize::try_from(*value)
             .ok()
@@ -888,7 +931,7 @@ fn unsigned(document: &GgufDocument, key: &str, bound: usize) -> Result<usize, R
 }
 
 /// A float key that is finite and positive.
-fn positive(document: &GgufDocument, key: &str) -> Result<f32, RecognitionError> {
+fn positive(document: &dyn GgufMetadata, key: &str) -> Result<f32, RecognitionError> {
     match document.metadata(key).and_then(MetadataValue::as_f64) {
         Some(value) if value.is_finite() && value > 0.0 => Ok(value as f32),
         Some(value) => Err(key_error(
@@ -901,7 +944,7 @@ fn positive(document: &GgufDocument, key: &str) -> Result<f32, RecognitionError>
 
 /// An array of unsigned widths (or one width every block's), each at most [`MAX_WIDTH`], one a block.
 fn widths(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     key: &str,
     blocks: usize,
 ) -> Result<Vec<usize>, RecognitionError> {
@@ -934,7 +977,7 @@ fn widths(
 
 /// The sliding-window pattern: one boolean a block, `true` for a sliding layer.
 fn sliding_pattern(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     key: &str,
     blocks: usize,
 ) -> Result<Vec<bool>, RecognitionError> {
@@ -950,7 +993,7 @@ fn sliding_pattern(
 }
 
 /// **The family `general.architecture` names** (`llama` split by its causal key).
-fn family_of(document: &GgufDocument) -> Result<ModelFamily, RecognitionError> {
+fn family_of(document: &dyn GgufMetadata) -> Result<ModelFamily, RecognitionError> {
     let Some(MetadataValue::String(name)) = document.metadata("general.architecture") else {
         return Err(RecognitionError::MissingArchitecture);
     };
@@ -976,7 +1019,10 @@ fn family_of(document: &GgufDocument) -> Result<ModelFamily, RecognitionError> {
 }
 
 /// **A declared rotary scaling is computed or refused, never ignored** (ADR-0070, decision 3).
-fn rotary_scaling(document: &GgufDocument, family: ModelFamily) -> Result<(), RecognitionError> {
+fn rotary_scaling(
+    document: &dyn GgufMetadata,
+    family: ModelFamily,
+) -> Result<(), RecognitionError> {
     let prefix = family.key("rope.scaling.");
     for entry in document.metadata_entries() {
         if !entry.key.starts_with(&prefix) {
@@ -1009,7 +1055,7 @@ fn rotary_scaling(document: &GgufDocument, family: ModelFamily) -> Result<(), Re
 }
 
 /// The rows of a global two-dimensional tensor.
-fn rows_of(document: &GgufDocument, name: &str) -> Result<usize, RecognitionError> {
+fn rows_of(document: &dyn GgufMetadata, name: &str) -> Result<usize, RecognitionError> {
     let tensor = document
         .tensors()
         .iter()
@@ -1046,7 +1092,7 @@ fn bounded(what: &str, value: usize) -> Result<usize, RecognitionError> {
 
 /// **The geometry of a family the shared shape reader reads** (every family but the two Gemma ones).
 fn plain_geometry(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     family: ModelFamily,
     shape: &ModelShape,
 ) -> Result<Geometry, RecognitionError> {
@@ -1149,7 +1195,7 @@ fn plain_geometry(
 /// **The geometry of a Gemma family**: a sliding-window pattern, two head widths, key heads (a count, or one a block),
 /// feed-forward widths (one, or one a block), shared key/value layers at the end and per-layer inputs.
 fn gemma_geometry(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     family: ModelFamily,
 ) -> Result<Geometry, RecognitionError> {
     let key = |suffix: &str| family.key(suffix);
@@ -1379,7 +1425,7 @@ const fn companion_needs(part: TensorPart) -> Option<QuantizationType> {
 /// # Errors
 ///
 /// The first thing that does not fit the family the file names, by name.
-pub fn recognise(document: &GgufDocument) -> Result<RecognisedModel, RecognitionError> {
+pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, RecognitionError> {
     let family = family_of(document)?;
     rotary_scaling(document, family)?;
     refuse_foreign_geometry(document, family)?;

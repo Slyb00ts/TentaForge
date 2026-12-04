@@ -13,7 +13,7 @@
 //! (the Apple GPU's dense engine, ADR-0016 amendment of 2026-12-02, slice 7); every other refuses it by name.
 
 use sha2::{Digest, Sha256};
-use tenta_core_types::{ContentHash, FrozenModelProfile, SchemaId};
+use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, GEMMA4_ARCHITECTURE, GEMMA4_F16,
     GEMMA4_F32, GEMMA4_Q4_0, GEMMA4_Q6_K, GEMMA4_TEXT_PROFILE_NAME, Gemma4Metadata,
@@ -41,12 +41,6 @@ fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
         SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
-}
-
-/// **Whether `profile` is a Gemma 4 text file** (its resident profile is `gemma4-text`, kind 16).
-#[must_use]
-pub const fn is_gemma4_text(profile: FrozenModelProfile) -> bool {
-    profile.is_gemma4_text()
 }
 
 /// The registered `gemma4-text` profile, version 1.
@@ -341,20 +335,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_gemma4_e2b_and_e4b_are_gemma4_text_files() {
-        for profile in FrozenModelProfile::ALL {
+    fn only_the_gemma4_family_loads_as_gemma4_text() {
+        for family in tenta_core_types::ModelFamily::ALL {
             assert_eq!(
-                is_gemma4_text(profile),
-                matches!(
-                    profile,
-                    FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0
-                ),
-                "{profile:?}"
-            );
-            assert_eq!(
-                is_gemma4_text(profile),
-                crate::model::resident_profile_kind(profile)
-                    == tenta_execution_artifact::ResidentProfileKind::Gemma4Text
+                family == tenta_core_types::ModelFamily::Gemma4Text,
+                crate::model::resident_profile_kind(family, &[])
+                    == tenta_execution_artifact::ResidentProfileKind::Gemma4Text,
+                "{family:?}"
             );
         }
         assert_eq!(encoding_of(QuantizationType::Q4_0), Some(108));

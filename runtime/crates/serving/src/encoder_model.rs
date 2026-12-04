@@ -687,7 +687,7 @@ impl ScoreRow {
     /// temperature the admitted identity pins from its release's `config.json`. Refused for an
     /// identity with no score head.
     pub fn from_admitted(model: &crate::model::AdmittedModel) -> ServingResult<Self> {
-        let Some(temperature) = model.profile().score_temperature() else {
+        let Some(temperature) = model.recognised().score_temperature() else {
             return Err(ServingRefusal::ConfigurationValueMissing {
                 key: "a score head on this model",
             });
@@ -787,7 +787,7 @@ impl FirstPositionClassifier {
     /// shapes (`[hidden, hidden]`, `[hidden]`, `[hidden, 1]`, `[1]` as GGUF lists them, the fastest
     /// dimension first). Refused for an identity with no classifier head.
     pub fn from_admitted(model: &crate::model::AdmittedModel) -> ServingResult<Self> {
-        if !model.profile().has_classifier_head() {
+        if !model.recognised().has_classifier_head() {
             return Err(ServingRefusal::ConfigurationValueMissing {
                 key: "a first-position classifier on this model",
             });

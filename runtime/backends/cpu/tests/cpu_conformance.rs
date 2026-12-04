@@ -1406,7 +1406,7 @@ fn resident_answers(
         .flat_map(|value| [value as u32, (value >> 32) as u32])
         .collect(),
     ];
-    if !model.profile().has_vocabulary_head() {
+    if !model.recognised().family.has_vocabulary_head() {
         let poison = 0x7fc0_a5a5;
         let mut selected = [f32::from_bits(poison)];
         let refusal = adapter
@@ -1517,7 +1517,7 @@ fn resident_answers(
         );
         answers.push(values.iter().map(|value| value.to_bits()).collect());
     }
-    if model.profile().has_vocabulary_head() {
+    if model.recognised().family.has_vocabulary_head() {
         let mut value = [f32::NAN];
         assert_eq!(
             adapter

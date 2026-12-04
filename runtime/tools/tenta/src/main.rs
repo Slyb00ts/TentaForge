@@ -20501,19 +20501,19 @@ fn options_of(arguments: &Arguments, models: &[DeclaredModel]) -> precision::Opt
 }
 
 /// **The precision line and the start-up record of `models`** (one model of a server of several, or every model of a
-/// server of one): their resolve over their own profiles, their pass and their plan.
+/// server of one): their resolve over their own classes, their pass and their plan.
 fn precision_of(
     arguments: &Arguments,
     models: &[DeclaredModel],
 ) -> Result<(String, precision::Startup, Option<precision::Withdrawn>), String> {
     let takes = matches!(arguments.command, Command::Run | Command::Serve)
         && arguments.backend.takes_precision();
-    let mut profiles = Vec::new();
+    let mut classes = Vec::new();
     let mut may_stream = false;
     // the files' lengths and the least host room the prediction read, for the card's word on it later
     let (mut lengths, mut host_room) = (Vec::new(), None::<Option<u64>>);
-    // whether every declared model is a file identified by length as an encoder (a graph, an unreadable file or a file of no
-    // frozen length is not): only then does `exact` ask for the encoders' `f32` attention, which no other load computes
+    // whether every declared model is a file whose header names an encoder family (a graph, an unreadable file or an
+    // unrecognised one is not): only then does `exact` ask for the encoders' `f32` attention, which no other load computes
     let mut all_encoders = !models.is_empty();
     for declared in models {
         if is_graph_model(&declared.path) {
@@ -20524,14 +20524,17 @@ fn precision_of(
             all_encoders = false;
             continue;
         };
-        let identified = tenta_serving::AdmittedModel::profiles_of_length(metadata.len());
-        all_encoders &= !identified.is_empty()
-            && identified.iter().all(|profile| {
-                profile.is_embedding_gemma2()
-                    || profile.is_qwen3_encoder()
-                    || profile.is_llama_bidirectional_encoder()
-            });
-        profiles.extend(identified);
+        // the file's class, read from its header alone (ADR-0070); a file its metadata does not recognise is no
+        // class here, and admission refuses it by name later
+        let class = tenta_serving::ModelClass::read(&declared.path).ok();
+        all_encoders &= class.is_some_and(|class| {
+            use tenta_serving::ModelFamily::{GemmaEmbedding2, LlamaBidirectional, Qwen3Dense};
+            matches!(
+                class.family,
+                GemmaEmbedding2 | Qwen3Dense | LlamaBidirectional
+            )
+        });
+        classes.extend(class);
         if takes {
             let room = match declared_host_budget(arguments, declared) {
                 Ok(Some(budget)) => Some(budget),
@@ -20548,7 +20551,7 @@ fn precision_of(
     }
     let mut resolved = precision::resolve(
         &options_of(arguments, models),
-        &profiles,
+        &classes,
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
     )?;
@@ -20572,21 +20575,21 @@ fn precision_of(
             // one card (no span, no member), hybrid models only
             arguments.member.is_none()
                 && arguments.devices.len() <= 1
-                && backend::single_wide_hybrid(arguments.backend, &profiles),
+                && backend::single_wide_hybrid(arguments.backend, &classes),
             backend::group_interior_snapshots(
                 arguments.backend,
                 arguments.speculation && arguments.drafter,
             ),
         ) {
             (Some(rows), "wide-exact-pass")
-        } else if let Some(rows) = backend::wide_encoder_pass(arguments.backend, &profiles) {
+        } else if let Some(rows) = backend::wide_encoder_pass(arguments.backend, &classes) {
             (Some(rows), "wide-encoder-pass")
-        } else if let Some(rows) = backend::apple_tested_pass(arguments.backend, &profiles) {
+        } else if let Some(rows) = backend::apple_tested_pass(arguments.backend, &classes) {
             (Some(rows), "apple-tested-pass")
         } else if let Some(rows) = backend::nvidia_gemma4_pass(
             arguments.backend,
             arguments.member.is_none() && arguments.devices.len() <= 1,
-            &profiles,
+            &classes,
         ) {
             (Some(rows), "gemma4-wide-pass")
         } else {
@@ -20641,19 +20644,19 @@ fn precision_of(
             resolved.kv_cache.1.as_str(),
             resolved.exchange_word(),
             if takes {
-                precision::auto_reason(&profiles)
+                precision::auto_reason(&classes)
             } else {
                 "command-is-exact"
             },
             auto_prompt,
-            precision::quality_profile(prompt, decode, kv_cache, &profiles),
+            precision::quality_profile(prompt, decode, kv_cache, &classes),
             precision::decode_activation_word(&resolved, &plan),
         );
         (
             line,
             precision::Startup {
                 resolved,
-                models: profiles.clone(),
+                models: classes.clone(),
                 pass: chunk,
                 plan,
             },
@@ -21479,9 +21482,10 @@ mod tests {
             admission.refusal().map(|cause| cause.to_string())
         );
         let model = admission.model().expect("admitted Gemma 4");
-        assert!(tenta_serving::gemma4_artifact::is_gemma4_text(
-            model.profile()
-        ));
+        assert_eq!(
+            model.recognised().family,
+            tenta_serving::ModelFamily::Gemma4Text
+        );
         let shape = tenta_serving::gemma4_artifact::gemma4_load_snapshot(model)
             .expect("the load snapshot")
             .shape;

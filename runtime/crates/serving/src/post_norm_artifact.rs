@@ -13,7 +13,7 @@
 //! `cls.*` from the same file.
 
 use sha2::{Digest, Sha256};
-use tenta_core_types::{ContentHash, FrozenModelProfile, SchemaId};
+use tenta_core_types::{ContentHash, SchemaId};
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, POST_NORM_ARCHITECTURE,
     POST_NORM_PROFILE_NAME, PostNormMetadata, PostNormSourceSpan, ResidentMetadata,
@@ -38,12 +38,6 @@ fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
         SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
-}
-
-/// **Whether `profile` is a post-norm encoder** (its resident profile is `post-norm-encoder`, kind 15).
-#[must_use]
-pub const fn is_post_norm(profile: FrozenModelProfile) -> bool {
-    matches!(profile, FrozenModelProfile::PolishRerankerRobertaV3F32)
 }
 
 /// The registered `post-norm-encoder` profile, version 1.
@@ -271,17 +265,13 @@ mod tests {
     use crate::producer::ManifestProducer;
 
     #[test]
-    fn only_the_polish_reranker_is_a_post_norm_encoder() {
-        for profile in FrozenModelProfile::ALL {
+    fn only_the_roberta_family_loads_as_a_post_norm_encoder() {
+        for family in tenta_core_types::ModelFamily::ALL {
             assert_eq!(
-                is_post_norm(profile),
-                profile == FrozenModelProfile::PolishRerankerRobertaV3F32,
-                "{profile:?}"
-            );
-            assert_eq!(
-                is_post_norm(profile),
-                crate::model::resident_profile_kind(profile)
-                    == tenta_execution_artifact::ResidentProfileKind::PostNormEncoder
+                family == tenta_core_types::ModelFamily::RobertaPostNorm,
+                crate::model::resident_profile_kind(family, &[])
+                    == tenta_execution_artifact::ResidentProfileKind::PostNormEncoder,
+                "{family:?}"
             );
         }
     }

@@ -1496,7 +1496,7 @@ impl Stepping {
         );
         let model = Rc::clone(original.model().expect("the admitted model"));
         // a Gemma 4 text file's load snapshot is its resident metadata's, as the server takes it
-        let snapshot_repr = if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+        let snapshot_repr = if model.recognised().family == tenta_serving::ModelFamily::Gemma4Text {
             tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model).expect("a snapshot repr")
         } else {
             snapshot_repr(&model.snapshot().expect("a snapshot")).expect("a snapshot repr")

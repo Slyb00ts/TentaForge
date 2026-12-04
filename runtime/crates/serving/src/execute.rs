@@ -7334,7 +7334,7 @@ impl AdapterModelStepExecutor {
         if self
             .model
             .as_ref()
-            .is_some_and(|model| !model.profile().has_vocabulary_head())
+            .is_some_and(|model| !model.recognised().family.has_vocabulary_head())
         {
             return Err(ServingRefusal::ExecutorRefused {
                 subject: "vocabulary-head operation",

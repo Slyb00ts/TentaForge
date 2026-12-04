@@ -4,7 +4,7 @@
 // Example: let shape = read_shape(&document, ModelFamily::Qwen35Hybrid)?;
 // =============================================================================
 
-use crate::gguf::{GgufDocument, MetadataValue};
+use crate::gguf::{GgufMetadata, MetadataValue};
 use tenta_core_types::{ModelFamily, ModelShape, RecurrenceShape};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ impl std::fmt::Display for ShapeError {
 
 impl std::error::Error for ShapeError {}
 
-fn unsigned(document: &GgufDocument, key: &str) -> Result<usize, ShapeError> {
+fn unsigned(document: &dyn GgufMetadata, key: &str) -> Result<usize, ShapeError> {
     match document.metadata(key) {
         Some(MetadataValue::Unsigned(value)) => {
             usize::try_from(*value).map_err(|_| ShapeError::Missing(key.to_owned()))
@@ -42,14 +42,14 @@ fn unsigned(document: &GgufDocument, key: &str) -> Result<usize, ShapeError> {
     }
 }
 
-fn optional_unsigned(document: &GgufDocument, key: &str) -> Result<Option<usize>, ShapeError> {
+fn optional_unsigned(document: &dyn GgufMetadata, key: &str) -> Result<Option<usize>, ShapeError> {
     match document.metadata(key) {
         None => Ok(None),
         Some(_) => unsigned(document, key).map(Some),
     }
 }
 
-fn floating(document: &GgufDocument, key: &str) -> Result<f32, ShapeError> {
+fn floating(document: &dyn GgufMetadata, key: &str) -> Result<f32, ShapeError> {
     match document.metadata(key) {
         Some(value) => value
             .as_f64()
@@ -59,7 +59,7 @@ fn floating(document: &GgufDocument, key: &str) -> Result<f32, ShapeError> {
     }
 }
 
-fn gemma_full_kv_heads(document: &GgufDocument) -> Result<usize, ShapeError> {
+fn gemma_full_kv_heads(document: &dyn GgufMetadata) -> Result<usize, ShapeError> {
     let key = |suffix: &str| format!("gemma-embedding2.{suffix}");
     let Some(crate::MetadataArray::Int32(heads)) = document.array(&key("attention.head_count_kv"))
     else {
@@ -120,7 +120,7 @@ fn gemma_full_kv_heads(document: &GgufDocument) -> Result<usize, ShapeError> {
 /// count of zero, indexer key heads that do not divide its heads, and a table layer or drafter
 /// that is not below the decoder layers.
 fn read_stream(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     key: &dyn Fn(&str) -> String,
     layers: usize,
 ) -> Result<Option<tenta_core_types::StreamShape>, ShapeError> {
@@ -185,7 +185,7 @@ fn read_stream(
 ///
 /// A missing block count, or a block [`read_shape`] would refuse.
 pub fn read_stream_shape(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     architecture: &str,
 ) -> Result<Option<tenta_core_types::StreamShape>, ShapeError> {
     let key = |suffix: &str| format!("{architecture}.{suffix}");
@@ -195,13 +195,14 @@ pub fn read_stream_shape(
 
 /// **Refuses a key of another family's geometry** (ADR-0070): a recurrence (`full_attention_interval`, `ssm.*`) outside
 /// the hybrid, prediction blocks (`nextn_predict_layers`) outside the hybrid, routed experts (`expert_*`,
-/// `leading_dense_block_count`) outside OLMoE. Each family reads only its own keys.
+/// `leading_dense_block_count`) outside OLMoE, and a residual-stream block (`stream.*`, Flash-Next's, which no family
+/// is) anywhere. Each family reads only its own keys.
 ///
 /// # Errors
 ///
 /// [`ShapeError::Foreign`] naming the first such key.
 pub(crate) fn refuse_foreign_geometry(
-    document: &GgufDocument,
+    document: &dyn GgufMetadata,
     family: ModelFamily,
 ) -> Result<(), ShapeError> {
     let prefix = format!("{}.", family.architecture());
@@ -212,7 +213,10 @@ pub(crate) fn refuse_foreign_geometry(
         let recurrence = suffix == "full_attention_interval" || suffix.starts_with("ssm.");
         let prediction = suffix == "nextn_predict_layers";
         let experts = suffix.starts_with("expert_") || suffix == "leading_dense_block_count";
-        if (recurrence && !family.has_recurrence())
+        // the residual-stream block is Flash-Next's alone, read by `read_stream_shape`; no family reads one
+        let stream = suffix.starts_with("stream.");
+        if stream
+            || (recurrence && !family.has_recurrence())
             || (prediction && !family.has_prediction_blocks())
             || (experts && !family.routes_experts())
         {
@@ -222,7 +226,10 @@ pub(crate) fn refuse_foreign_geometry(
     Ok(())
 }
 
-pub fn read_shape(document: &GgufDocument, family: ModelFamily) -> Result<ModelShape, ShapeError> {
+pub fn read_shape(
+    document: &dyn GgufMetadata,
+    family: ModelFamily,
+) -> Result<ModelShape, ShapeError> {
     refuse_foreign_geometry(document, family)?;
     let architecture = family.architecture();
     let key = |suffix: &str| format!("{architecture}.{suffix}");
@@ -401,7 +408,8 @@ pub fn read_shape(document: &GgufDocument, family: ModelFamily) -> Result<ModelS
             })
         }
     };
-    let stream = read_stream(document, &key, layers)?;
+    // refused above (`stream.*` is foreign to every family): Flash-Next's block reads through `read_stream_shape`
+    let stream = None;
     Ok(ModelShape {
         kv_layout: None,
         moe,
@@ -451,6 +459,7 @@ pub fn read_shape(document: &GgufDocument, family: ModelFamily) -> Result<ModelS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GgufDocument;
     use crate::gguf::{GgufLimits, ValueType};
     use std::io::Cursor;
 
@@ -569,14 +578,16 @@ mod tests {
                 }
             })
         };
-        let read = |document: &GgufDocument| read_shape(document, ModelFamily::GemmaEmbedding2);
-        assert_eq!(read(&gemma_document(|_| {})).unwrap().stream, None);
+        let read = |document: &dyn GgufMetadata| read_stream_shape(document, "gemma-embedding2");
+        assert_eq!(read(&gemma_document(|_| {})).unwrap(), None);
+        assert_eq!(read(&with_stream(Some(("present", 0)))).unwrap(), None);
+        // a family's file declares no stream block: Flash-Next's is read through `read_stream_shape` alone
+        assert!(matches!(
+            read_shape(&with_stream(None), ModelFamily::GemmaEmbedding2),
+            Err(ShapeError::Foreign(key)) if key.starts_with("gemma-embedding2.stream.")
+        ));
         assert_eq!(
-            read(&with_stream(Some(("present", 0)))).unwrap().stream,
-            None
-        );
-        assert_eq!(
-            read(&with_stream(None)).unwrap().stream,
+            read(&with_stream(None)).unwrap(),
             Some(tenta_core_types::StreamShape {
                 branches: 4,
                 branch_rank: 320,

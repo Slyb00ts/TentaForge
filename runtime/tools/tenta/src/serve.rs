@@ -3597,7 +3597,7 @@ impl ServingPorts {
             } else {
                 None
             },
-            listwise_projector: if model.profile().is_listwise_reranker() {
+            listwise_projector: if model.recognised().is_listwise_reranker() {
                 Some(
                     tenta_serving::encoder_model::ListwiseProjector::from_admitted(model)
                         .map_err(refusal_as_io)?,
@@ -3605,7 +3605,7 @@ impl ServingPorts {
             } else {
                 None
             },
-            score_row: if model.profile().has_score_head() {
+            score_row: if model.recognised().has_score_head() {
                 Some(
                     tenta_serving::encoder_model::ScoreRow::from_admitted(model)
                         .map_err(refusal_as_io)?,
@@ -3613,7 +3613,7 @@ impl ServingPorts {
             } else {
                 None
             },
-            classifier: if model.profile().has_classifier_head() {
+            classifier: if model.recognised().has_classifier_head() {
                 Some(
                     tenta_serving::encoder_model::FirstPositionClassifier::from_admitted(model)
                         .map_err(refusal_as_io)?,
