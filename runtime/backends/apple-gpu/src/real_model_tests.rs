@@ -6332,6 +6332,21 @@ fn diagnostic_bielik_7b_verify_time() {
 }
 
 #[test]
+#[ignore = "diagnostic: reads the 0.5 GB Qwen3.5 0.8B file and times verifies; run with --ignored --nocapture"]
+fn diagnostic_qwen35_verify_time() {
+    run_diagnostic_verify_time(&qwen35("Qwen3.5-0.8B-Q4_K_M.gguf"), "qwen35-0.8b");
+}
+
+#[test]
+#[ignore = "diagnostic: reads the 16 GB Qwen3.8 27B file and times verifies; run with --ignored --nocapture"]
+fn diagnostic_qwen38_27b_verify_time() {
+    run_diagnostic_verify_time(
+        &PathBuf::from(tenta_test_models::path(QWEN38_27B_STOCK)),
+        "qwen38-27b",
+    );
+}
+
+#[test]
 #[ignore = "diagnostic: reads the 3.2 GB Gemma 4 E2B file and times verifies; run with --ignored --nocapture"]
 fn diagnostic_gemma4_e2b_verify_time() {
     run_diagnostic_verify_time(

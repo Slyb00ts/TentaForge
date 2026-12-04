@@ -747,22 +747,30 @@ pub(crate) fn engine_buffers(
 /// **The least bytes of the split attention's partials an engine keeps from pass to pass** (the memory contract's C1.3,
 /// 2026-11-19): the partials grow with the rows' context (a record a row, query head and chunk of 64 positions), not with
 /// the pass. Kept up to this bound they cover a decode step of one row to about 21,000 positions of the Qwen 3.8 27B
-/// (12,480 B a chunk) and every batch whose rows' contexts sum to that; the hybrid engine keeps its partials at this
-/// bound, the dense engine's programs at [`verify_partials_bytes`] where that is more. A pass that needs more than its
+/// (12,480 B a chunk) and every batch whose rows' contexts sum to that; the dense and hybrid engines keep theirs at
+/// [`verify_partials_bytes`] where that is more. A pass that needs more than its
 /// engine keeps cuts its own for the pass alone, where a step is long enough that an allocation is no part of it.
 pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
 
 /// **The split attention's partials an engine of `shape` keeps over a window of `positions`**: a dense program's priced
-/// verify ([`verify_partials_bytes`], Gemma 4's over its widest head), [`PASS_PARTIALS_KEPT_BYTES`] for every other
-/// engine. A fitted pool prices its engine at one block a seat, so it adds what the window's partials take past that
+/// verify ([`verify_partials_bytes`], Gemma 4's over its widest head) and the hybrid engine's,
+/// [`PASS_PARTIALS_KEPT_BYTES`] for an encoder. A fitted pool prices its engine at one block a seat, so it adds what the window's partials take past that
 /// block's ([`seat_plan`]). `None` past sixty-four bits.
 fn kept_partials_bytes(shape: &ModelShapeRepr, positions: u64) -> Option<u64> {
     if let Some((_, block)) = tenta_pool_runtime::closed_gemma4(shape) {
         let widths = Gemma4PassWidths::of(&block)?;
         return verify_partials_bytes(u64::from(block.query_heads), widths.widest_head, positions);
     }
-    if crate::encoder_layout::EncoderFamily::of(shape).is_some() || shape.recurrence_present != 0 {
+    if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
         return Some(PASS_PARTIALS_KEPT_BYTES);
+    }
+    if shape.recurrence_present != 0 {
+        let (widths, _) = hybrid_widths_of(shape)?;
+        return verify_partials_bytes(
+            u64::try_from(widths.query_heads).ok()?,
+            u64::try_from(widths.head_dim).ok()?,
+            positions,
+        );
     }
     verify_partials_bytes(
         shape.query_heads,
@@ -775,7 +783,7 @@ fn kept_partials_bytes(shape: &ModelShapeRepr, positions: u64) -> Option<u64> {
 /// host test holds them equal), here where the placement is priced on every target.
 pub(crate) const PARTIALS_CHUNK_POSITIONS: u64 = 64;
 
-/// **The split attention's partials a dense engine keeps from pass to pass, priced** (the verify's partials, the
+/// **The split attention's partials a dense or hybrid engine keeps from pass to pass, priced** (the verify's partials, the
 /// coordinator's ruling of 2026-12-04): the partials of a verify of [`VERIFY_MAX_ROWS`] rows side by side at the end of
 /// the served window of `positions` (a record a row, query head of `width` and chunk of 64 positions, `query_heads` heads,
 /// one run's alignment of 256 bytes), or [`PASS_PARTIALS_KEPT_BYTES`] where that is more. A verify keeps its rows side by
@@ -1022,8 +1030,8 @@ pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr
 ///   the report's headroom and the engine's own buffers with every seat at one block (`working_set`
 ///   at [`METAL_BLOCK_POSITIONS`] positions: every seat's recurrent state among them, and those
 ///   blocks counted twice, which errs by a block a seat towards a smaller pool) and the split
-///   attention's partials past that block's at the window ([`kept_partials_bytes`], a dense program's
-///   priced verify), in whole blocks, at most the whole;
+///   attention's partials past that block's at the window ([`kept_partials_bytes`], a dense or hybrid
+///   engine's priced verify), in whole blocks, at most the whole;
 /// - `one budget` (ABI 50): the whole as an address range, under one budget of `pool_value` bytes
 ///   ([`SeatPlan::budget`]) that the dense and hybrid engines cut their caches within and draw every
 ///   record from. An encoder cuts its one input from the range (`encoder_layout::pass_pool_blocks`);
@@ -1458,18 +1466,23 @@ pub(crate) fn hybrid_engine_buffers(
     // Every id's row of the block table, one entry of slack each (`tenta_cache::BlockTable`).
     buffers.push(block_table_bytes(seats, positions)?);
     buffers.extend(pick_buffers(seats)?);
-    buffers.extend(hybrid_pass_scratch_buffers(widths, chunk)?);
+    buffers.extend(hybrid_pass_scratch_buffers(widths, chunk, positions)?);
     Some(buffers)
 }
 
 /// **The hybrid pass's scratch, kept from pass to pass** (`crate::hybrid` `scratch`, the memory contract's C1.3), each role
 /// at the widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`], [`PASS_ANSWER_ROWS`]), in bytes
-/// before page rounding: what [`hybrid_engine_buffers`] prices for it. A drafter that borrows a role and needs it wider is charged the difference with its own part
+/// before page rounding: what [`hybrid_engine_buffers`] prices for it, the split attention's partials at a verify's
+/// priced bound over a window of `positions` ([`verify_partials_bytes`]). A drafter that borrows a role and needs it wider is charged the difference with its own part
 /// (`crate::dspine::dspine_lent_growth_bytes`).
-pub(crate) fn hybrid_pass_scratch_buffers(widths: &HybridWidths, chunk: u64) -> Option<Vec<u64>> {
+pub(crate) fn hybrid_pass_scratch_buffers(
+    widths: &HybridWidths,
+    chunk: u64,
+    positions: u64,
+) -> Option<Vec<u64>> {
     // the row roles at the widest pass; the last normed rows and the logits at the widest answer, a verify
     // call's rows or a batched step of every seat; the tokens and the rotary table; the half copy of the widest product
-    // input; the post-norm rows the MTP head follows; the split attention's partials up to their kept bound; a placeholder
+    // input; the post-norm rows the MTP head follows; the split attention's partials at a verify's priced bound; a placeholder
     // for the capture, the W8A8 scratch and the image rows, each of which a pass that uses it cuts for itself alone.
     let word = |elements: usize| u64::try_from(elements).ok()?.checked_mul(4);
     let pass = pass_rows(chunk);
@@ -1493,9 +1506,13 @@ pub(crate) fn hybrid_pass_scratch_buffers(widths: &HybridWidths, chunk: u64) -> 
             .checked_mul(pass)?,
     );
     buffers.push(word(widths.hidden)?.checked_mul(pass)?);
-    // the split attention's partials at their kept bound, then the placeholders of the capture, the W8A8 scratch and
-    // the image rows
-    buffers.push(PASS_PARTIALS_KEPT_BYTES);
+    // the split attention's partials at a verify's priced bound, then the placeholders of the capture, the W8A8 scratch
+    // and the image rows
+    buffers.push(verify_partials_bytes(
+        u64::try_from(widths.query_heads).ok()?,
+        u64::try_from(widths.head_dim).ok()?,
+        positions,
+    )?);
     buffers.extend([PASS_PLACEHOLDER_BYTES; 6]);
     Some(buffers)
 }
@@ -1690,7 +1707,7 @@ fn working_set_and_parts(
     };
     // the pass's kept scratch closes every engine's list
     let pass_len = match (&hybrid_widths, encoder) {
-        (Some((widths, _)), _) => hybrid_pass_scratch_buffers(widths, chunk)
+        (Some((widths, _)), _) => hybrid_pass_scratch_buffers(widths, chunk, positions)
             .ok_or_else(past_sixty_four)?
             .len(),
         (None, Some(family)) => family

@@ -898,16 +898,18 @@ pub(crate) fn qwen35_shape(
 #[test]
 fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
     use tenta_device::plugin::repr::KvBlockBytesRepr as Kv;
-    // the split attention's partials at their kept bound and a page for each of the six placeholders (the capture, the
-    // W8A8 scratch's three roles, the image map and rows): seven allocations more, so a decode step makes none
-    const KEPT_PER_PASS: u64 = (4 << 20) + 6 * 16_384;
+    // the split attention's partials at a verify's priced bound over the window of 1,024 (32 rows x query heads x 16
+    // chunks x (256 + 2) x 4 + 256, in pages: 0.8B 4,243,456, 4B 8,470,528) and a page for each of the six placeholders
+    // (the capture, the W8A8 scratch's three roles, the image map and rows): seven allocations more, so a decode step
+    // makes none
+    const PLACEHOLDERS: u64 = 6 * 16_384;
     for (name, shape, cache_layers, half, bytes, allocations, verify) in [
         (
             "0.8B",
             qwen35_shape(24, 1_024, 3_584, 8, 2, 16),
             6,
             16_384,
-            119_046_144 + 507_904 + 126_140_416 + 3_670_016 + 2_097_152 + KEPT_PER_PASS,
+            119_046_144 + 507_904 + 126_140_416 + 3_670_016 + 2_097_152 + 4_243_456 + PLACEHOLDERS,
             77 + 2 + 7,
             18 * 1_425_408,
         ),
@@ -916,7 +918,13 @@ fn the_recurrent_placement_figures_are_the_hybrid_engines_own() {
             qwen35_shape(32, 2_560, 9_216, 16, 4, 32),
             8,
             32_768,
-            250_822_656 + 1_294_336 + 126_140_416 + 9_437_184 + 5_242_880 + KEPT_PER_PASS,
+            250_822_656
+                + 1_294_336
+                + 126_140_416
+                + 9_437_184
+                + 5_242_880
+                + 8_470_528
+                + PLACEHOLDERS,
             93 + 2 + 7,
             24 * 2_228_224,
         ),
