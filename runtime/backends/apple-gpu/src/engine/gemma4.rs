@@ -417,6 +417,14 @@ impl Gemma4Program {
     }
 }
 
+/// **The most rows of one dispatch of Gemma 4's prompt walk** (2026-12-04, measured on the M5 Max,
+/// `evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`): a pass of 512 rows walks its attention in pieces of
+/// 256, one after another. One walk of 512 rows took 1,882 ms of device time over a 32K prompt where two of 256 took
+/// 1,250 (the full layers' keys and values read by twice the tiles at once), and pieces of 128 took 1,490. A piece is
+/// the attention a pass of its rows computes, each row walked to its own position, so no bit moves
+/// (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`).
+const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 256;
+
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to theirs, every other whatever it asked.
 const fn kept_bound(role: usize) -> u64 {
     if role == 15 {
@@ -495,7 +503,8 @@ fn layer_attention(
         };
         if !verify && span.count >= ATTENTION_PROMPT_MIN_ROWS {
             let piece_rows =
-                crate::kv_stream::prompt_attention_pieces(tokens, query_heads, width, bound);
+                crate::kv_stream::prompt_attention_pieces(tokens, query_heads, width, bound)
+                    .min(GEMMA4_PROMPT_ATTENTION_ROWS);
             let mut done = 0_u32;
             while done < tokens {
                 let piece = (tokens - done).min(piece_rows);

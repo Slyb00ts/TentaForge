@@ -2485,7 +2485,11 @@ pub(crate) fn wide_encoder_pass(
 /// (`kv_stream::prompt_attention_pieces`; a streamed run's prompt attention is not cut): its tests passed, rested 2K
 /// -0.7 %, 8K -1.7 %, 32K -0.9 % against 256
 /// (`evidence/TF-P02-104/apple-prompt-attention-pieces-20261125.md`). The Qwen 3.6 NVFP4, which lost its cells uncut
-/// (+12.2 % at 32K), joined on its own tests and the cut: 2K -2.0 %, 8K -2.6 %, 32K -4.0 % against 256.
+/// (+12.2 % at 32K), joined on its own tests and the cut: 2K -2.0 %, 8K -2.6 %, 32K -4.0 % against 256. Gemma 4 E2B
+/// joined on its engine's tests (`gemma4_engine_tests::a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`:
+/// passes of 512, of 64, and 320 then 512; `a_gemma4_rows_bits_do_not_depend_on_the_pass`), its attention walked in pieces of 256 rows
+/// (`GEMMA4_PROMPT_ATTENTION_ROWS`): served cold, sustained, 2K 0.121-0.126 -> 0.105-0.108 s, 8K 0.463-0.564 -> 0.401-0.408 s,
+/// 32K 2.74-3.48 -> 2.50 s, 120K level within the rounds' spread (`evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`).
 pub(crate) fn apple_tested_pass(
     backend: Backend,
     profiles: &[tenta_serving::FrozenModelProfile],
@@ -2543,6 +2547,7 @@ const APPLE_512_PASS_TESTED: &[tenta_serving::FrozenModelProfile] = &[
     tenta_serving::FrozenModelProfile::Qwen3827BMxfp4,
     tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km,
     tenta_serving::FrozenModelProfile::Qwen36Nvfp4,
+    tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0,
 ];
 
 /// **Whether the wide exact pass is safe for one NVIDIA card of this process** (the second
@@ -5167,6 +5172,11 @@ pub(crate) mod drafter_sizing_tests {
             assert_eq!(apple_tested_pass(apple, &[P::Qwen35_08BQ4Km]), None);
             assert_eq!(apple_tested_pass(apple, &[P::Qwen3827BMxfp4]), Some(512));
             assert_eq!(apple_tested_pass(apple, &[P::Qwen36Nvfp4]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[P::Gemma4E2bQatQ4_0]), Some(512));
+            assert_eq!(
+                apple_tested_pass(apple, &[P::Gemma4E2bQatQ4_0, P::Qwen35_08BQ4Km]),
+                None
+            );
             assert_eq!(
                 apple_tested_pass(apple, &[P::Bielik7BQ4Km, P::BielikQ4Km]),
                 Some(512)
