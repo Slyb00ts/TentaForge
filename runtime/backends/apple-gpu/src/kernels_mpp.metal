@@ -967,6 +967,9 @@ inline void chunk_score_block(thread const Query &q_frag, thread const Rows &row
         #pragma unroll
         for (uint ri = 0; ri < 2; ++ri) {
             uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
+#ifdef ATTENTION_PROBE_ONE_ROW
+            position &= ~31u;
+#endif
             key_ref[nn * 2 + ri] = rows.key(position, kv_head);
         }
     }
@@ -1176,6 +1179,9 @@ inline void chunk_value_refs(thread const Rows &rows, uint kv_head, uint chunk_f
             #pragma unroll
             for (uint ri = 0; ri < 2; ++ri) {
                 uint position = min(chunk_first + 32 * sb + ik * 16 + fm + 8 * ri, total_positions - 1);
+#ifdef ATTENTION_PROBE_ONE_ROW
+                position &= ~31u;
+#endif
                 refs[sb][ik][ri] = rows.value(position, kv_head);
             }
         }
@@ -2346,7 +2352,9 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                 shared_scores[simd_group][lane][e] = s[e];
             }
         }
+#ifndef ATTENTION_PROBE_NO_BARRIERS
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
         for (uint taken = 0; taken < 2; ++taken) {
             const uint chunk_first = pair_first + taken * CHUNK_POSITIONS;
             if (chunk_first >= own_limit) {
@@ -2363,7 +2371,19 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
             half p[2][16];
             float m[2];
             float l[2];
+#ifndef ATTENTION_PROBE_NO_SOFTMAX
             chunk_probabilities(s, p, m, l);
+#else
+            #pragma unroll
+            for (uint e = 0; e < 16; ++e) {
+                p[0][e] = half(s[0][e]);
+                p[1][e] = half(s[1][e]);
+            }
+            m[0] = s[0][0];
+            m[1] = s[1][0];
+            l[0] = 1.0f;
+            l[1] = 1.0f;
+#endif
             float keep[2];
             float take[2];
             // a chunk wholly below a row's window is not that row's: its decode never computes it either
@@ -2416,7 +2436,9 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
             }
         }
         // the next pair's scores overwrite these only after every group has read them
+#ifndef ATTENTION_PROBE_NO_BARRIERS
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {

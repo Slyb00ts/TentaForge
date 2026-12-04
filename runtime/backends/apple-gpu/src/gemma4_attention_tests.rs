@@ -928,10 +928,15 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 }
 
 /// **The prompt walk's speed on a full layer of E2B** (diagnostic, prints `PROMPTWALK`; never a gate): one seat of 32,768
-/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, middle and end, and a
-/// sliding layer's pass at the end. Best of the second half of 12 runs, with the FLOPs of the scores and the values the
-/// causal rows read (`4 · heads · head · seen`), and a digest of the output bits, so a walk's rewrite is held to its bits
-/// as it is timed.
+/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, middle and end, a sliding
+/// layer's pass at the end, a full layer's at 120K, and the end's pass of one query head alone (32 threadgroups, fewer
+/// than the device's cores: the walk's own latency). Best of the second half of 12 runs, with the FLOPs of the scores
+/// and the values the causal rows read (`4 · heads · head · seen`), and a digest of the output bits, so a walk's rewrite
+/// is held to its bits as it is timed.
+///
+/// Each case runs on the kernel and on probe libraries that take a part of the walk away
+/// (`KernelSet::compile_probing`, `ATTENTION_PROBE_*`): what the walk costs without that part. The probes' answers are
+/// not attention, and a probe changes the code the compiler makes of the rest, so a part's cost is read only roughly.
 #[test]
 #[ignore = "a timing diagnostic"]
 fn gemma4_prompt_walk_speed() {
@@ -945,52 +950,110 @@ fn gemma4_prompt_walk_speed() {
     let blocks = POSITIONS / BLOCK + 3;
     let pool = Pool::new(rows.row_elements(), blocks, &[POSITIONS / BLOCK], 0x5157);
     let buffers = PoolBuffers::new(&opened.device, &pool);
-    for (label, layer, first) in [
-        ("full, start", full, 0),
-        ("full, middle", full, WINDOW_32K / 2 - PASS),
-        ("full, end", full, WINDOW_32K - PASS),
-        ("sliding, end", sliding, WINDOW_32K - PASS),
-        ("full, 120K", full, 122_880 - PASS),
+    for (probe, defines) in [
+        ("kernel", None),
+        (
+            "no score ops",
+            Some("#define ATTENTION_PROBE_NO_SCORE_OPS 1\n"),
+        ),
+        (
+            "no key loads",
+            Some("#define ATTENTION_PROBE_NO_KEY_LOADS 1\n"),
+        ),
+        (
+            "no value ops",
+            Some("#define ATTENTION_PROBE_NO_VALUE_OPS 1\n"),
+        ),
+        (
+            "no value loads",
+            Some("#define ATTENTION_PROBE_NO_VALUE_LOADS 1\n"),
+        ),
+        (
+            "no loads",
+            Some(
+                "#define ATTENTION_PROBE_NO_KEY_LOADS 1\n#define ATTENTION_PROBE_NO_VALUE_LOADS 1\n",
+            ),
+        ),
+        ("no softmax", Some("#define ATTENTION_PROBE_NO_SOFTMAX 1\n")),
+        (
+            "no barriers",
+            Some("#define ATTENTION_PROBE_NO_BARRIERS 1\n"),
+        ),
+        (
+            "ops alone",
+            Some(concat!(
+                "#define ATTENTION_PROBE_NO_KEY_LOADS 1\n#define ATTENTION_PROBE_NO_VALUE_LOADS 1\n",
+                "#define ATTENTION_PROBE_NO_SOFTMAX 1\n#define ATTENTION_PROBE_NO_BARRIERS 1\n"
+            )),
+        ),
+        (
+            "one row a sub-block",
+            Some("#define ATTENTION_PROBE_ONE_ROW 1\n"),
+        ),
     ] {
-        let queries = queries(PASS, layer, 0x77);
-        let queries = &queries[..];
-        let walk = shape_of(&pool, layer, first, PASS);
-        let query = filled(&opened.device, &f32_bytes(queries));
-        let mut output = filled(&opened.device, &f32_bytes(&vec![0.0; queries.len()]));
-        let mut best = f64::MAX;
-        for run in 0..12 {
-            let report = opened
-                .device
-                .run(&[opened
-                    .kernels
-                    .gemma4_attention_prompt(
-                        walk,
-                        (&query, &buffers.tables[0]),
-                        (&buffers.keys, &buffers.values),
-                        &mut output,
-                        None::<&mut MetalBuffer>,
-                    )
-                    .expect("a dispatch")])
-                .expect("it runs");
-            if run >= 6 {
-                best = best.min(report.gpu_seconds);
+        let probing;
+        let kernels = match defines {
+            None => &opened.kernels,
+            Some(text) => {
+                probing = crate::kernels::KernelSet::compile_probing(&opened.device, Some(text))
+                    .expect("a probe library");
+                &probing
             }
+        };
+        for (label, layer, first, heads) in [
+            ("full, start", full, 0, HEADS),
+            ("full, middle", full, WINDOW_32K / 2 - PASS, HEADS),
+            ("full, end", full, WINDOW_32K - PASS, HEADS),
+            ("sliding, end", sliding, WINDOW_32K - PASS, HEADS),
+            ("full, 120K", full, 122_880 - PASS, HEADS),
+            ("full, end, one head", full, WINDOW_32K - PASS, 1),
+        ] {
+            let queries = queries(PASS, layer, 0x77);
+            let walk = Gemma4AttentionShape::new(
+                pool.paging(),
+                (heads as u32, layer.key_heads as u32, layer.head as u32),
+                PASS as u32,
+                first as u32,
+                layer.place.offset as u32,
+                layer.window.map(|window| window as u32),
+            )
+            .expect("a shape");
+            let query = filled(&opened.device, &f32_bytes(&queries));
+            let mut output = filled(&opened.device, &f32_bytes(&vec![0.0; queries.len()]));
+            let mut best = f64::MAX;
+            for run in 0..12 {
+                let report = opened
+                    .device
+                    .run(&[kernels
+                        .gemma4_attention_prompt(
+                            walk,
+                            (&query, &buffers.tables[0]),
+                            (&buffers.keys, &buffers.values),
+                            &mut output,
+                            None::<&mut MetalBuffer>,
+                        )
+                        .expect("a dispatch")])
+                    .expect("it runs");
+                if run >= 6 {
+                    best = best.min(report.gpu_seconds);
+                }
+            }
+            let seen: f64 = (first..first + PASS)
+                .map(|position| match layer.window {
+                    Some(window) => (position + 1).min(window) as f64,
+                    None => (position + 1) as f64,
+                })
+                .sum();
+            let flops = 4.0 * heads as f64 * layer.head as f64 * seen;
+            let bits = read_f32s(&output);
+            let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+                (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+            });
+            println!(
+                "PROMPTWALK [{probe}] {label}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
+                best * 1e3,
+                flops / best / 1e12
+            );
         }
-        let seen: f64 = (first..first + PASS)
-            .map(|position| match layer.window {
-                Some(window) => (position + 1).min(window) as f64,
-                None => (position + 1) as f64,
-            })
-            .sum();
-        let flops = 4.0 * HEADS as f64 * layer.head as f64 * seen;
-        let bits = read_f32s(&output);
-        let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
-            (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
-        });
-        println!(
-            "PROMPTWALK {label}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
-            best * 1e3,
-            flops / best / 1e12
-        );
     }
 }
