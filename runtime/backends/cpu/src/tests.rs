@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 59] = [
+    let expectations: [PredicateCase; 60] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -484,6 +484,12 @@ fn probe_reports_no_false_support() {
             true,
             "the CPU runs a graph call at its enqueue and keeps its outputs to the collect (ABI 67, ADR-0013 amendment \
              of 2026-12-01 on graph calls in flight)",
+        ),
+        (
+            CapabilityPredicate::PromptChunkRun,
+            false,
+            "the CPU declares no group 48: a seat's prompt chunks are its steps one word each (ABI 72, ADR-0013 \
+             amendment of 2026-12-04 on the prompt chunk run)",
         ),
     ];
     for (predicate, expected, why) in expectations {

@@ -78,7 +78,7 @@ pub(crate) fn execute_whisper(
     host.admit_model_roads()?;
     let opened_ms = started.elapsed().as_millis();
     // **Requests transcribed at once** (TF-P02-081): only a backend that batches the decoder rows
-    // of several seats (AMD, NVIDIA, Apple: eight to a pass) is given more than one, and the cross
+    // of several seats (AMD, NVIDIA, Apple) is given more than one, and the cross
     // regions of all seats must stay within the addressing the programs use (AMD 4 GiB of byte
     // offsets, NVIDIA 8 GiB: its cross kernels index 2^32 half-precision elements). The count is a
     // fixed policy, `whisper_seats`, and then what the card holds under `--vram`
@@ -314,11 +314,14 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
 /// 7720, 7990 and 8259 with 18, 18, 17, 17 and 17 cells won; 4 is the largest value that wins every cell on all three
 /// metrics, at -9 to -14 % aggregate at 8 clients and -20 to -30 % at 32 clients against the earlier 32 seats, for a better
 /// median (`evidence/TF-P02-104/amd-whisper-cells-rerun-20261105.md`).
-/// **NVIDIA GB10 (sm_121a, compute capability 12.x): 8**, a row keyed by target, since a long recording's pieces take
-/// seats (ADR-0060 amendment of 2026-11-30). Against 4, alternated, with the pieces in flight: large-v3-turbo on a
-/// two-minute file 171.0 -> 197.4 audio seconds a second at one client and 195.9 -> 244.5 at eight, small 189.0 -> 231.4
-/// and 230.7 -> 295.0, an 11 s clip at eight clients 153.7 -> 171.9 and 280.9 -> 337.3, the median request shorter in
-/// every cell (`evidence/TF-P02-104/gb10-whisper-independent-windows-20261130.md`, section 3).
+/// **NVIDIA GB10 (sm_121a, compute capability 12.x): 32**, a row keyed by target, since a long recording's pieces take
+/// seats (ADR-0060 amendment of 2026-11-30): eight clients of a two-minute file are forty pieces. Against 8, alternated,
+/// two passes: small on the two-minute file at eight clients 299.0-300.1 -> 368.6-370.9 audio seconds a second (16
+/// seats: 348.9-351.4), its median request 3.09-3.11 -> 2.32-2.33 s, against faster-whisper's batched pipeline at 296.1;
+/// large-v3-turbo 246.1-247.1 -> 302.9-303.6; one client and an 11 s clip at eight clients unchanged; every text the
+/// same bytes; the card holds 1.72 GB (small) and 0.96 GB (large-v3-turbo) more of its unified memory at the seal
+/// (`evidence/TF-P02-104/gb10-whisper-thirty-two-seats-20261204.md`). It was 8 from 4
+/// (`evidence/TF-P02-104/gb10-whisper-independent-windows-20261130.md`, section 3).
 /// **NVIDIA sm_86 (the 3090, compute capability 8.6): 8**, on its own cells against 4, alternated, with the pieces in
 /// flight: large-v3-turbo on the two-minute file 206.5 -> 235.8 audio seconds a second at one client and 244.8 -> 287.2
 /// at eight, small 234.7 -> 295.7 and 308.1 -> 396.6, an 11 s clip at eight clients 167.4 -> 172.1 and 363.3 -> 427.5.
@@ -329,16 +332,18 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
 /// `card` is the NVIDIA card's compute capability, where the backend is NVIDIA's and the driver names one.
 fn seats_in_flight(backend: &str, card: Option<(u32, u32)>) -> u64 {
     match (backend, card) {
-        ("nvidia", Some((12, _) | (8, 6))) => 8,
+        ("nvidia", Some((12, _))) => 32,
+        ("nvidia", Some((8, 6))) => 8,
         _ => 4,
     }
 }
 
-/// **Requests in flight in the speech decoder: at most [`seats_in_flight`] (4, half of the eight rows a
-/// decoder pass takes, or the 8 of the GB10 and of sm_86)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a
-/// numerics switch and never a kernel or tile choice: a request's rows are computed by kernels that read neither the
-/// seat count nor which seats share a pass (every backend's batched-step test holds each seat's row to its solo
-/// row), so the transcripts are the same at every count. Why 4: with 8 seats in flight one batched pass finishes all
+/// **Requests in flight in the speech decoder: at most [`seats_in_flight`] (4, the 32 of the GB10 or the 8 of
+/// sm_86)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a numerics switch:
+/// a request's rows are computed by kernels whose bits do not depend on the seat count or on which seats share a pass
+/// (every backend's batched-step test holds each seat's row to its solo row; NVIDIA's matrix-vector product, chosen by a
+/// step's row count, is held to the tiled product's bits at every count from 1 to 32 by `tests/f16_matvec.rs` on sm_86
+/// and the GB10), so the transcripts are the same at every count. Why 4: with 8 seats in flight one batched pass finishes all
 /// clients together, so the median latency equals the tail and the median at 8 clients is worse than whisper.cpp's
 /// (M4, 10 cores: base 533 vs 485 ms, small at 32 clients 6468 vs 5043 ms) although throughput is 1.5-1.6 times
 /// ahead; with 4 the first requests finish early, and cap 4 wins aggregate, p50 and p95 against whisper.cpp at 8 and 32
@@ -420,15 +425,16 @@ mod tests {
         );
     }
 
-    /// **Four requests are in flight where the memory admits them, eight on the GB10 and on sm_86**: the cap is a row
-    /// a backend, and NVIDIA's is keyed by the card's target (compute capability 12.x is sm_121a, 8.6 is sm_86, the
-    /// 3090); a 4090 (8.9), an sm_80 card (8.0) and an NVIDIA backend whose driver names no card keep four.
+    /// **Four requests are in flight where the memory admits them, thirty-two on the GB10 and eight on sm_86**: the cap
+    /// is a row a backend, and NVIDIA's is keyed by the card's target (compute capability 12.x is sm_121a, 8.6 is sm_86,
+    /// the 3090); a 4090 (8.9), an sm_80 card (8.0) and an NVIDIA backend whose driver names no card keep four. The
+    /// addressing still bounds the GB10's row (8 GiB of cross regions of 1 GB are eight seats).
     ///
     /// **Mutation.** Give every NVIDIA card eight: the 4090's row answers 8. Key sm_86's row by the major alone: the
     /// 4090 and the 8.0 card answer 8. Key a row by the capability alone: AMD with a capability of 12 or of 8.6 answers
-    /// 8.
+    /// more than 4. Give sm_86 the GB10's row: it answers 32.
     #[test]
-    fn four_requests_are_in_flight_where_the_memory_admits_them_and_eight_on_the_gb10_and_sm_86() {
+    fn four_requests_are_in_flight_thirty_two_on_the_gb10_and_eight_on_sm_86() {
         assert_eq!(seats_in_flight("amd", None), 4);
         assert_eq!(seats_in_flight("apple-gpu", None), 4);
         assert_eq!(seats_in_flight("nvidia", Some((8, 6))), 8);
@@ -436,13 +442,15 @@ mod tests {
         assert_eq!(seats_in_flight("nvidia", Some((8, 0))), 4);
         assert_eq!(seats_in_flight("amd", Some((8, 6))), 4);
         assert_eq!(seats_in_flight("nvidia", None), 4);
-        assert_eq!(seats_in_flight("nvidia", Some((12, 1))), 8);
+        assert_eq!(seats_in_flight("nvidia", Some((12, 1))), 32);
         assert_eq!(seats_in_flight("amd", Some((12, 1))), 4);
         assert_eq!(whisper_seats("apple-gpu", None, 400_000_000), 4);
         assert_eq!(whisper_seats("amd", None, 100_000_000), 4);
         assert_eq!(whisper_seats("nvidia", Some((8, 6)), 1_000_000_000), 8);
         assert_eq!(whisper_seats("nvidia", Some((8, 9)), 1_000_000_000), 4);
         assert_eq!(whisper_seats("nvidia", Some((12, 1)), 1_000_000_000), 8);
+        assert_eq!(whisper_seats("nvidia", Some((12, 1)), 100_000_000), 32);
+        assert_eq!(whisper_seats("nvidia", Some((8, 6)), 100_000_000), 8);
     }
 
     #[test]

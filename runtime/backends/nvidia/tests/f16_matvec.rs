@@ -1,10 +1,11 @@
 // =============================================================================
-// File: sm86_f16_matvec.rs
+// File: f16_matvec.rs
 // Description: `f16_matvec_tiled` (one warp a 16-row tile, 1 to 32 tokens) against `f16_gemm_tiled` on the same tile-major
 //              half-precision weights: every output bit for bit, with and without bias and GELU, for widths that are not a
-//              whole number of either kernel's row blocks, and every token count from 1 to 32. Ignored by default (a GPU
-//              process on card 0); run by name with `--ignored`.
-// Example: CUDA_DEVICE_ORDER=PCI_BUS_ID cargo test -p tenta-backend-nvidia --test sm86_f16_matvec -- --ignored --nocapture --test-threads=1
+//              whole number of either kernel's row blocks, and every token count from 1 to 32, on the card's own target
+//              (sm_86 or the GB10's sm_121a: a Whisper step of 9 to 32 rows runs the two- and four-group kernels). Ignored by
+//              default (a GPU process on card 0); run by name with `--ignored`.
+// Example: CUDA_DEVICE_ORDER=PCI_BUS_ID cargo test -p tenta-backend-nvidia --test f16_matvec -- --ignored --nocapture --test-threads=1
 // =============================================================================
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
@@ -63,22 +64,31 @@ fn half_bits(value: f32) -> u16 {
     sign | (quotient + u32::from(up)) as u16
 }
 
+/// The target of the card the test runs on: the GB10 (compute capability 12.x) or sm_86.
+fn target_of(card: &tenta_backend_nvidia::driver::Card) -> Target {
+    if card.info().compute_capability.0 == 12 {
+        Target::Sm121a
+    } else {
+        Target::Sm86
+    }
+}
+
 #[test]
 #[ignore = "opens card 0"]
 fn the_matvec_is_the_tiled_products_bits() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    assert_eq!(card.info().compute_capability, (8, 6));
+    let target = target_of(&card);
     let map = ModuleMap::new();
     let load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         map.load(&card, &kernel.descriptor, &kernel.image)
             .expect("loads")
     };
-    let tiled = load(f16_gemm_tiled(Target::Sm86).unwrap());
+    let tiled = load(f16_gemm_tiled(target).unwrap());
     let matvec = [
-        load(f16_matvec_tiled(Target::Sm86, 1).unwrap()),
-        load(f16_matvec_tiled(Target::Sm86, 2).unwrap()),
-        load(f16_matvec_tiled(Target::Sm86, 4).unwrap()),
+        load(f16_matvec_tiled(target, 1).unwrap()),
+        load(f16_matvec_tiled(target, 2).unwrap()),
+        load(f16_matvec_tiled(target, 4).unwrap()),
     ];
     let mut rng = Rng(0x3c6e_f372_fe94_f82b);
     for (k, n) in [
@@ -159,17 +169,17 @@ fn the_matvec_is_the_tiled_products_bits() {
 fn the_output_stage_accumulates_rounds_to_half_and_cuts_segments() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    assert_eq!(card.info().compute_capability, (8, 6));
+    let target = target_of(&card);
     let map = ModuleMap::new();
     let load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         map.load(&card, &kernel.descriptor, &kernel.image)
             .expect("loads")
     };
-    let tiled = load(f16_gemm_tiled(Target::Sm86).unwrap());
+    let tiled = load(f16_gemm_tiled(target).unwrap());
     let matvec = [
-        load(f16_matvec_tiled(Target::Sm86, 1).unwrap()),
-        load(f16_matvec_tiled(Target::Sm86, 2).unwrap()),
-        load(f16_matvec_tiled(Target::Sm86, 4).unwrap()),
+        load(f16_matvec_tiled(target, 1).unwrap()),
+        load(f16_matvec_tiled(target, 2).unwrap()),
+        load(f16_matvec_tiled(target, 4).unwrap()),
     ];
     let mut rng = Rng(0x510e_527f_ade6_82d1);
     let f32s = |bytes: &[u8]| -> Vec<f32> {
@@ -328,14 +338,15 @@ fn the_output_stage_accumulates_rounds_to_half_and_cuts_segments() {
 fn the_two_stage_product_is_the_three_stage_products_bits_with_every_output_stage() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
+    let target = target_of(&card);
     let map = ModuleMap::new();
     let load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         map.load(&card, &kernel.descriptor, &kernel.image)
             .expect("loads")
     };
-    let three = load(f16_gemm_tiled(Target::Sm86).unwrap());
+    let three = load(f16_gemm_tiled(target).unwrap());
     let (stages, blocks) = f16_gemm_stages_for((8, 6));
-    let two = load(f16_gemm_variant(Target::Sm86, stages, blocks).unwrap());
+    let two = load(f16_gemm_variant(target, stages, blocks).unwrap());
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for (k, n, m) in [
         (1280usize, 1280usize, 1500usize),
