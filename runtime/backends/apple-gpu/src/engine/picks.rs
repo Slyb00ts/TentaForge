@@ -139,7 +139,8 @@ impl PickBuffers {
             record[0..4].copy_from_slice(&wanted.scale().to_le_bytes());
             record[4..8].copy_from_slice(&wanted.mass().to_le_bytes());
             record[8..12].copy_from_slice(&wanted.top_k.to_le_bytes());
-            record[12..16].copy_from_slice(&0_u32.to_le_bytes());
+            // the model's soft-cap (ABI 71; zero none), which `soft_cap_rows_f32` applies to the row before the draw
+            record[12..16].copy_from_slice(&wanted.soft_cap.to_bits().to_le_bytes());
             record[16..24].copy_from_slice(&wanted.seed.to_le_bytes());
             record[24..32].copy_from_slice(&wanted.position.to_le_bytes());
         }
@@ -177,17 +178,24 @@ impl PickBuffers {
 
 /// **Encodes the picks of a pass's rows of `logits`** (rows `vocabulary` wide) after the head
 /// product: the greedy rows' `pick_rows_f32` and the sampled rows' `sample_rows_f32`, each one
-/// dispatch ordered behind the product (the sampled records after the greedy ones). Nothing is
-/// encoded for a pass with no picked row. `params_offset` is where the list buffer's parameters
-/// start ([`PickBuffers::params_offset`]).
+/// dispatch ordered behind the product (the sampled records after the greedy ones). Where a sampled
+/// record carries a soft-cap (ABI 71, `sampled-soft-cap`), `soft_cap_rows_f32` caps the sampled rows
+/// in place between the two: a greedy row keeps the head's values, and a sampled row's values are
+/// read by its draw alone. Nothing is encoded for a pass with no picked row. `params_offset` is
+/// where the list buffer's parameters start ([`PickBuffers::params_offset`]).
 pub(crate) fn encode_picks<'s>(
     batch: &mut MetalBatch<'s>,
     kernels: &'s KernelSet,
-    (greedy, sampled): (usize, usize),
+    picks: &StagedPicks,
     vocabulary: usize,
     params_offset: usize,
     (logits, indices, records): (usize, usize, usize),
 ) -> AppleResult<()> {
+    let (greedy, sampled) = (picks.greedy.len(), picks.sampled.len());
+    let capped = picks
+        .sampled
+        .iter()
+        .any(|(_, params)| params.soft_cap.to_bits() != 0);
     if greedy > 0 {
         let shape = PickShape::new(
             narrow(greedy, "picks")?,
@@ -207,6 +215,12 @@ pub(crate) fn encode_picks<'s>(
             narrow(greedy, "indices")?,
             narrow(params_offset, "parameters")?,
         )?;
+        if capped {
+            batch.encode(move |set| {
+                let ([indices], [logits]) = set.slots([indices], [logits])?;
+                kernels.soft_cap_rows_f32(shape, logits, indices)
+            })?;
+        }
         batch.encode(move |set| {
             let ([logits, indices], [records]) = set.slots([logits, indices], [records])?;
             kernels.sample_rows_f32(shape, logits, indices, records)

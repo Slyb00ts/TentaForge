@@ -1440,7 +1440,7 @@ fn sample_params_bytes(params: &tenta_device::plugin::repr::SamplingParamsRepr) 
     bytes.extend(params.scale().to_le_bytes());
     bytes.extend(params.mass().to_le_bytes());
     bytes.extend(params.top_k.to_le_bytes());
-    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(params.soft_cap.to_bits().to_le_bytes());
     bytes.extend(params.seed.to_le_bytes());
     bytes.extend(params.position.to_le_bytes());
     bytes
@@ -1470,6 +1470,15 @@ fn device_samples(
     let shape =
         SampleShape::new(order.len() as u32, width as u32, 0, 0, params_offset).expect("a shape");
     let mut output = device.allocate(shape.output_bytes()).expect("the records");
+    let mut values = values;
+    // a capped record's row is capped in place first, as `encode_picks` orders the two
+    if params.iter().any(|params| params.soft_cap.to_bits() != 0) {
+        device
+            .run(&[kernels
+                .soft_cap_rows_f32(shape, &mut values, &list)
+                .expect("a dispatch")])
+            .expect("it runs");
+    }
     device
         .run(&[kernels
             .sample_rows_f32(shape, &values, &list, &mut output)
@@ -1566,6 +1575,217 @@ fn sample_rows_answer_the_sampled_pick_definition_bit_for_bit() {
         }
     }
     assert_eq!(checked, 12 * 8 * 3);
+}
+
+/// **`soft_cap_rows_f32` is `tenta_numerics::tenta_soft_cap` bit for bit** (`tenta-soft-cap` v2, ABI 71): every 251st
+/// binary32 (17,111,424 values: every sign, exponent and both infinities), NaNs of several payloads, both zeros, the
+/// subnormals' ends, `f32::MAX` and `MIN`, eight ulps on each side of `2^-12`, 0.625 and 9.5 times the cap (the
+/// definition's branch points), both signs, and values whose quotient lands by a half step of the subnormal grid, under caps 30 (Gemma 4's), 4, 0.5 and 0.001; every element compared by its
+/// bits. A row whose record carries no cap is left as it was.
+///
+/// **Mutation.** A fused multiply-add anywhere in the definition, `precise::tanh` in place of its steps, a quotient by
+/// the reciprocal, or the saturation taken at 9 instead of 9.5: this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_soft_cap_on_the_card_is_the_definitions_bits() {
+    use tenta_device::plugin::repr::SamplingParamsRepr;
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut sweep: Vec<f32> = (0..=u32::MAX / 251)
+        .map(|n| f32::from_bits(n * 251))
+        .collect();
+    sweep.extend([
+        0.0f32,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7F80_0001),
+        f32::from_bits(0xFFC0_1234),
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+    ]);
+    let width = 65_536_usize;
+    let mut differ_total = 0_usize;
+    for cap in [30.0_f32, 4.0, 0.5, 0.001] {
+        let mut values = sweep.clone();
+        for edge in [
+            tenta_numerics::TANH_F32_SMALL_BITS,
+            tenta_numerics::TANH_F32_NEAR_BITS,
+            tenta_numerics::TANH_F32_SATURATION_BITS,
+        ] {
+            let at = f32::from_bits(edge) * cap;
+            let (mut up, mut down) = (at, at);
+            for _ in 0..8 {
+                values.extend([up, down, -up, -down]);
+                up = up.next_up();
+                down = down.next_down();
+            }
+        }
+        // quotients that land on or beside a half step of the subnormal grid (2^-149), and a carry into the least
+        // normal: x = cap * (n + 1/2) * 2^-149 for small n, then its neighbours
+        // (exactly a tie where the cap's bits allow it, as under 4 and 30; the nearest binary32 otherwise)
+        for n in [0_u32, 1, 2, 3, 0x7f_fffe, 0x7f_ffff] {
+            let at = (f64::from(cap) * (f64::from(n) + 0.5) * 2_f64.powi(-149)) as f32;
+            values.extend([at, at.next_up(), at.next_down(), -at]);
+        }
+        values.resize(values.len().div_ceil(width) * width, 1.0);
+        let rows = values.len() / width;
+        // one more row, under no cap: it must come back as it went
+        let plain: Vec<f32> = (0..width)
+            .map(|n| f32::from_bits(n as u32 * 65_521))
+            .collect();
+        let mut buffer = filled(
+            device,
+            &values
+                .iter()
+                .chain(&plain)
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let capped = SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            soft_cap: cap,
+            seed: 1,
+            position: 0,
+        };
+        let uncapped = SamplingParamsRepr {
+            soft_cap: 0.0,
+            ..capped
+        };
+        let mut list: Vec<u8> = (0..=rows as u32).flat_map(u32::to_le_bytes).collect();
+        while !list.len().is_multiple_of(8) {
+            list.push(0);
+        }
+        let params_offset = list.len() as u32;
+        list.extend((0..rows).flat_map(|_| sample_params_bytes(&capped)));
+        list.extend(sample_params_bytes(&uncapped));
+        let list = filled(device, &list);
+        let shape =
+            SampleShape::new(rows as u32 + 1, width as u32, 0, 0, params_offset).expect("a shape");
+        device
+            .run(&[kernels
+                .soft_cap_rows_f32(shape, &mut buffer, &list)
+                .expect("a dispatch")])
+            .expect("it runs");
+        let got: Vec<f32> = buffer
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect();
+        let mut differ = 0_usize;
+        for (value, card) in values.iter().zip(&got) {
+            let want = tenta_numerics::tenta_soft_cap(*value, cap);
+            if want.to_bits() != card.to_bits() {
+                if differ < 8 {
+                    eprintln!(
+                        "cap {cap}: x {:#010x} card {:#010x} definition {:#010x}",
+                        value.to_bits(),
+                        card.to_bits(),
+                        want.to_bits()
+                    );
+                }
+                differ += 1;
+            }
+        }
+        let untouched = plain
+            .iter()
+            .zip(&got[values.len()..])
+            .all(|(want, card)| want.to_bits() == card.to_bits());
+        eprintln!(
+            "SOFTCAP cap {cap}: {} values over {rows} rows, {differ} differ, the uncapped row untouched: {untouched}",
+            values.len()
+        );
+        assert!(untouched, "cap {cap}: a row with no cap was changed");
+        differ_total += differ;
+    }
+    assert_eq!(
+        differ_total, 0,
+        "the card's soft-cap is not the definition's bits"
+    );
+}
+
+/// **A capped sampled pick is the draw of the capped row** (`SampledPickRepr::of_row`, which caps the row first): rows of
+/// fourteen kinds at widths 257 to 262,144 under caps 30, 4, 0.5 and none, several temperatures, nucleus masses and
+/// top-k bounds, drawn together in one pass beside uncapped rows and each alone; all 16 record bytes compared.
+///
+/// **Mutation.** Skip the cap, cap after the peak is found, or cap the uncapped rows of the same pass: this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_capped_sampled_pick_is_the_draw_of_the_capped_row() {
+    use tenta_device::plugin::repr::SamplingParamsRepr;
+    let opened = &open!();
+    let mut numbers = Numbers(0x5eed_5c47);
+    let sets: [(f32, f32, u32); 4] = [(1.0, 1.0, 0), (0.7, 0.95, 40), (1.5, 0.9, 0), (0.3, 0.8, 5)];
+    let mut checked = 0;
+    let mut moved = 0;
+    for (case, width) in [257_usize, 4_099, 65_537, 262_144].into_iter().enumerate() {
+        let rows: Vec<Vec<f32>> = (0..4)
+            .map(|offset| {
+                // logits of a head's range, so the cap bends them
+                pick_case(&mut numbers, width, (case as u64 * 4 + offset) % 14)
+                    .into_iter()
+                    .map(|value| value * 40.0)
+                    .collect()
+            })
+            .collect();
+        for (set, &(temperature, top_p, top_k)) in sets.iter().enumerate() {
+            let params: Vec<SamplingParamsRepr> = [30.0_f32, 4.0, 0.5, 0.0]
+                .iter()
+                .enumerate()
+                .map(|(row, &soft_cap)| SamplingParamsRepr {
+                    temperature,
+                    top_p,
+                    top_k,
+                    soft_cap,
+                    seed: numbers.next(),
+                    position: (case * 4 + set) as u64 * 4 + row as u64,
+                })
+                .collect();
+            let order = [3_u32, 1, 0, 2];
+            let together = device_samples(
+                opened,
+                &rows,
+                &order,
+                &order.map(|index| params[index as usize]),
+            );
+            for (position, &index) in order.iter().enumerate() {
+                let (row, own) = (&rows[index as usize], &params[index as usize]);
+                let want = sampled_record_of(row, own);
+                assert_eq!(
+                    together[position], want,
+                    "width {width} case {case} set {set} row {index} {own:?}"
+                );
+                let alone = device_samples(opened, &rows, &[index], &[*own]);
+                assert_eq!(alone[0], want, "width {width} set {set} row {index}: alone");
+                let raw = sampled_record_of(
+                    row,
+                    &SamplingParamsRepr {
+                        soft_cap: 0.0,
+                        ..*own
+                    },
+                );
+                moved += usize::from(own.soft_cap != 0.0 && raw != want);
+                checked += 1;
+            }
+        }
+    }
+    eprintln!("SOFTCAPPICK {checked} picks equal the definition, the cap moved {moved} draws");
+    assert_eq!(checked, 4 * 4 * 4);
+    assert!(
+        moved > 0,
+        "no draw moved under a cap: the rows do not test it"
+    );
 }
 
 /// Timing diagnostic (prints `SAMPLETIME`): 32 rows of a 248,320-wide vocabulary with a few boosted
@@ -3220,7 +3440,8 @@ fn gemm_speed() {
 /// **Diagnostic: Gemma 4 E2B's prompt products at a pass of 512 rows** (ignored; prints `G4PRODUCT`): every `Q4_0`
 /// product a layer runs before the skip (1,536 wide, query heads of 256 on a sliding layer and 512 on a full one, one key
 /// head, 6,144 feed-forward, a per-layer input of 256), and the concatenations a fused product would run (k|v, q|k|v,
-/// gate|up), the best of nine runs, at the served token tile and at 64 and 128. FLOPs: `2 M N K`.
+/// gate|up), the best of nine runs, at the served token tile and at 64 and 128. FLOPs: `2 M N K`. The warm shape runs three
+/// times first, to warm the unit before the shapes are read.
 #[test]
 #[ignore = "a timing diagnostic"]
 fn diagnostic_gemma4_products_at_512_rows() {
@@ -3230,6 +3451,8 @@ fn diagnostic_gemma4_products_at_512_rows() {
     let mut numbers = Numbers(0x5eed_4a4a);
     let tokens = 512u32;
     for (label, rows, columns) in [
+        ("warm", 6_144u32, 1_536u32),
+        ("warm", 6_144u32, 1_536u32),
         ("warm", 6_144u32, 1_536u32),
         ("q sliding", 2_048, 1_536),
         ("k or v sliding", 256, 1_536),

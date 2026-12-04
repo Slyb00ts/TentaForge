@@ -396,6 +396,11 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // engine, so the row never reaches the host (the Whisper decoder draws its rows on the host by
     // the same definition).
     capabilities.sampled_rows = facts.unified_memory;
+    // ABI 71 (ADR-0013 amendment of 2026-12-04): a record's soft-cap (Gemma 4's 30) is applied to its row before the
+    // draw, on the device by `soft_cap_rows_f32` ahead of `sample_rows_f32` (`tenta-soft-cap` v2, bit for bit, the
+    // subnormals rounded in integers where the GPU flushes them), and on the host by `SampledPickRepr::of_row` where a
+    // decoder draws its rows there.
+    capabilities.sampled_soft_cap = facts.unified_memory;
     // ABI 21 group 23 device span is declared absent: one model runs on one Metal device.
     capabilities.device_span = false;
     // ABI 22 group 24 compute-precision plan (ADR-0050): the FP8 E4M3 key-value cache pair and the

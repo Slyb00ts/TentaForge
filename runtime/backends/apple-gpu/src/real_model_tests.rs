@@ -3026,14 +3026,16 @@ fn sampled_against_rows(
 
 /// **The sampled words (ABI 45 group 42) answer the definition's pick of the row the rows words
 /// answer**, on a twin stepped through them: decode rounds of three seats with the three kinds
-/// mixed (several temperatures, nucleus masses, top-k bounds and seeds), in other orders and of one
-/// seat alone, and a verify of three runs (each kind) whose rows draw at the run's counter plus
-/// their index, then a commit and the round after it. Each sampled record is
+/// mixed (several temperatures, nucleus masses, top-k bounds and seeds, half of the sets under a
+/// soft-cap of 30 or 4, ABI 71), in other orders and of one seat alone, and a verify of three runs
+/// (each kind, one capped) whose rows draw at the run's counter plus their index, then a commit and
+/// the capped round after it. Each sampled record is
 /// `SampledPickRepr::of_row` of the twin's row under the entry's parameters; the host copies a
 /// 16-byte record a picked row and no picked logits.
 ///
-/// **Mutation.** Draw at the run's counter for every row, ignore the top-k bound, draw from another
-/// row, copy a sampled row's logits to the host or answer the records out of order: this fails.
+/// **Mutation.** Draw at the run's counter for every row, ignore the top-k bound, ignore the cap, refuse
+/// a capped record, draw from another row, copy a sampled row's logits to the host or answer the
+/// records out of order: this fails.
 fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
     use tenta_device::plugin::repr::SamplingParamsRepr;
     let _plugin = executor::plugin_lock();
@@ -3047,6 +3049,18 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
     };
     let mut direct = Stepping::open_seated(path, seating());
     let mut sampling = Stepping::open_seated(path, seating());
+    // the server asks a device's capabilities before its words: the host then admits a capped record where the device
+    // declared `sampled-soft-cap`, and refuses it where it did not
+    let declared = sampling
+        .adapter
+        .capabilities(sampling.device)
+        .expect("the capabilities");
+    assert_ne!(
+        declared.predicates
+            & (1_u64 << tenta_device::plugin::groups::CapabilityPredicate::SampledSoftCap.bit()),
+        0,
+        "the device declares sampled-soft-cap"
+    );
     let prompts: Vec<Vec<u32>> = [23_usize, 9, 40]
         .iter()
         .enumerate()
@@ -3073,21 +3087,24 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
         }
         positions[seat] = prompt.len() as u64;
     }
+    // two of the four sets carry a soft-cap (ABI 71, `sampled-soft-cap`): the row is capped on the device before its draw
     let params =
-        |temperature: f32, top_p: f32, top_k: u32, seed: u64, position: u64| SamplingParamsRepr {
-            temperature,
-            top_p,
-            top_k,
-            soft_cap: 0.0,
-            seed,
-            position,
+        |temperature: f32, top_p: f32, top_k: u32, soft_cap: f32, seed: u64, position: u64| {
+            SamplingParamsRepr {
+                temperature,
+                top_p,
+                top_k,
+                soft_cap,
+                seed,
+                position,
+            }
         };
     let none = SamplingParamsRepr::default();
     let sets = [
-        params(1.0, 0.95, 20, 7, 0),
-        params(0.7, 0.8, 0, 11, 0),
-        params(2.0, 1.0, 5, 13, 0),
-        params(1.0, 1.0, 1, 17, 0),
+        params(1.0, 0.95, 20, 0.0, 7, 0),
+        params(0.7, 0.8, 0, 30.0, 11, 0),
+        params(2.0, 1.0, 5, 0.0, 13, 0),
+        params(1.0, 1.0, 1, 4.0, 17, 0),
     ];
     // Rounds: `(order, kinds)`; a kind-2 step draws under `sets[round % 4]` at its position.
     let rounds: [(&[usize], [u8; 3]); 6] = [
@@ -3115,6 +3132,7 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
                             set.temperature,
                             set.top_p,
                             set.top_k,
+                            set.soft_cap,
                             set.seed,
                             positions[seat],
                         ),
@@ -3154,9 +3172,9 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
         .collect();
     let run_kinds = [2_u8, 1, 2];
     let run_params = [
-        params(1.0, 0.95, 20, 21, positions[0]),
+        params(1.0, 0.95, 20, 30.0, 21, positions[0]),
         none,
-        params(0.8, 0.9, 40, 23, positions[2]),
+        params(0.8, 0.9, 40, 0.0, 23, positions[2]),
     ];
     let rows = direct.verify(&runs).expect("verify_rows");
     let _ = crate::platform::take_read_bytes();
@@ -3191,7 +3209,12 @@ fn run_sampled_words_answer_the_definitions_pick(path: &std::path::Path) {
         .map(|seat| (seat as u32, tokens[seat], positions[seat]))
         .collect();
     let per_step: Vec<(u8, SamplingParamsRepr)> = (0..3)
-        .map(|seat| (2, params(1.0, 0.95, 20, 29 + seat as u64, positions[seat])))
+        .map(|seat| {
+            (
+                2,
+                params(1.0, 0.95, 20, 30.0, 29 + seat as u64, positions[seat]),
+            )
+        })
         .collect();
     let wanted: Vec<SamplingParamsRepr> = per_step.iter().map(|(_, own)| *own).collect();
     let rows = direct.rows_of(&steps).expect("step_rows");
@@ -3218,6 +3241,16 @@ fn bielik_7b_sampled_words_answer_the_definitions_pick_of_the_rows() {
 #[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored"]
 fn qwen35_sampled_words_answer_the_definitions_pick_of_the_rows() {
     run_sampled_words_answer_the_definitions_pick(&qwen35("Qwen3.5-0.8B-Q4_K_M.gguf"));
+}
+
+/// The same on Gemma 4 E2B, the model whose own cap (30) every served sampled request carries: its engine's picks
+/// (`engine/gemma4.rs`) cap and draw on the device.
+#[test]
+#[ignore = "reads the 3.2 GB Gemma 4 E2B file; run with --ignored"]
+fn gemma4_e2b_sampled_words_answer_the_definitions_pick_of_the_rows() {
+    run_sampled_words_answer_the_definitions_pick(&PathBuf::from(tenta_test_models::path(
+        "bench/gemma-4-E2B_q4_0-it.gguf",
+    )));
 }
 
 /// **The workspace-wide reads answer on a seat nobody acquired, and acquire nothing.** The host

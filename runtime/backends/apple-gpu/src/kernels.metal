@@ -1549,6 +1549,198 @@ kernel void sample_rows_f32(device const float *values [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
+// soft_cap_rows_f32: a model's final logit soft-cap (`tenta-soft-cap` v2, ABI 71) on the sampled rows of a pass, in
+// place, ahead of `sample_rows_f32`. Every step is one IEEE binary32 addition, subtraction, product or quotient rounded
+// to nearest, never fused (each function turns contraction off), in the definition's order
+// (`tenta_numerics::tenta_tanh_f32`, `tenta_soft_cap`), so each element is the host's bits. The constants are
+// `tenta_numerics::TANH_F32_*` (`soft_cap_constants_are_the_definitions` holds them to the crate's).
+// ---------------------------------------------------------------------------------------------
+
+constant uint SOFT_CAP_TANH_SMALL = 0x39800000u;
+constant uint SOFT_CAP_TANH_NEAR = 0x3f200000u;
+constant uint SOFT_CAP_TANH_SATURATION = 0x41180000u;
+constant uint SOFT_CAP_TANH_NEAR_COEFFICIENTS[6] = {0xbeaaaaabu, 0x3e088874u, 0xbd5d043cu,
+                                                    0x3cb25297u, 0xbc08a8a2u, 0x3b160f69u};
+constant uint SOFT_CAP_TANH_EXP_COEFFICIENTS[5] = {0x3f000000u, 0x3e2aaa6fu, 0x3d2aaaf5u, 0x3c09057eu, 0x3ab61bf5u};
+constant uint SOFT_CAP_TANH_INV_LN2 = 0x3fb8aa3bu;
+constant uint SOFT_CAP_TANH_LN2_HI = 0x3f317200u;
+constant uint SOFT_CAP_TANH_LN2_LO = 0x35bfbe8eu;
+
+inline float soft_cap_tanh(float t) {
+#pragma METAL fp contract(off)
+    if (isnan(t)) {
+        return t;
+    }
+    const float a = as_type<float>(as_type<uint>(t) & 0x7fffffffu);
+    float y;
+    if (a < as_type<float>(SOFT_CAP_TANH_SMALL)) {
+        y = a;
+    } else if (a >= as_type<float>(SOFT_CAP_TANH_SATURATION)) {
+        y = 1.0f;
+    } else if (a < as_type<float>(SOFT_CAP_TANH_NEAR)) {
+        const float z = a * a;
+        float p = as_type<float>(SOFT_CAP_TANH_NEAR_COEFFICIENTS[5]);
+        for (int i = 4; i >= 0; --i) {
+            p = p * z;
+            p = p + as_type<float>(SOFT_CAP_TANH_NEAR_COEFFICIENTS[i]);
+        }
+        const float w = a * z;
+        y = a + w * p;
+    } else {
+        const float u = a + a;
+        const float h = u * as_type<float>(SOFT_CAP_TANH_INV_LN2);
+        const float k = (h + 12582912.0f) - 12582912.0f;
+        const float r = (u - k * as_type<float>(SOFT_CAP_TANH_LN2_HI)) - k * as_type<float>(SOFT_CAP_TANH_LN2_LO);
+        const float s = r * r;
+        float q = as_type<float>(SOFT_CAP_TANH_EXP_COEFFICIENTS[4]);
+        for (int i = 3; i >= 0; --i) {
+            q = q * r;
+            q = q + as_type<float>(SOFT_CAP_TANH_EXP_COEFFICIENTS[i]);
+        }
+        const float scale = as_type<float>(uint(127 + int(k)) << 23);
+        const float e = (1.0f + (r + s * q)) * scale;
+        y = 1.0f - 2.0f / (e + 1.0f);
+    }
+    return as_type<float>(as_type<uint>(y) | (as_type<uint>(t) & 0x80000000u));
+}
+
+// **IEEE binary32 rounding where the device flushes subnormals.** The GPU flushes a subnormal operand or result to zero,
+// where the definition (and the host) rounds to the subnormal grid. A quotient or product whose operands are normal and
+// whose rounded result is a normal number at least `2^-125` is the device's own correctly rounded one; any other is
+// rounded here in integers: `soft_cap_round` gives the binary32 bits of `(m + sticky) * 2^e` (`sticky` a nonzero
+// remainder below the last bit of `m`), to nearest, ties to even, subnormals and overflow included.
+inline uint soft_cap_round(ulong m, int e, bool sticky, uint sign) {
+    if (m == 0ul) {
+        return sign;
+    }
+    const int top = 63 - int(clz(m));
+    const int exponent = top + e;
+    // the bits dropped: to 24 significant bits for a normal result, to the grid of 2^-149 below 2^-126
+    const int drop = exponent >= -126 ? top - 23 : -149 - e;
+    ulong kept;
+    bool up;
+    if (drop <= 0) {
+        kept = m << uint(-drop);
+        up = false;
+    } else if (drop >= 64) {
+        kept = 0ul;
+        up = drop == 64 && (m > (1ul << 63) || (m == (1ul << 63) && sticky));
+    } else {
+        kept = m >> uint(drop);
+        const ulong rest = m & ((1ul << uint(drop)) - 1ul);
+        const ulong midpoint = 1ul << uint(drop - 1);
+        up = rest > midpoint || (rest == midpoint && (sticky || (kept & 1ul) != 0ul));
+    }
+    if (up) {
+        kept += 1ul;
+    }
+    if (exponent < -126) {
+        // a subnormal result (or zero): the bits are the kept count of 2^-149, a carry into 2^23 the least normal
+        return sign | uint(kept);
+    }
+    int biased = exponent + 127;
+    if (kept >= (1ul << 24)) {
+        kept >>= 1;
+        biased += 1;
+    }
+    if (biased >= 255) {
+        return sign | 0x7f800000u;
+    }
+    return sign | (uint(biased) << 23) | (uint(kept) & 0x007fffffu);
+}
+
+// The significand and exponent of a finite nonzero binary32 `v`: `v = ±m * 2^e`, `m` below 2^24.
+inline void soft_cap_parts(uint bits, thread ulong &m, thread int &e) {
+    const uint field = (bits >> 23) & 0xffu;
+    const uint fraction = bits & 0x007fffffu;
+    if (field == 0u) {
+        m = ulong(fraction);
+        e = -149;
+    } else {
+        m = ulong(fraction | 0x00800000u);
+        e = int(field) - 150;
+    }
+}
+
+inline bool soft_cap_normal(float v) {
+    const uint field = (as_type<uint>(v) >> 23) & 0xffu;
+    return field != 0u && field != 0xffu;
+}
+
+// `x / cap` rounded as IEEE binary32 (the cap is finite and above zero, `x` finite)
+inline float soft_cap_quotient(float x, float cap) {
+#pragma METAL fp contract(off)
+    const float fast = x / cap;
+    if (soft_cap_normal(x) && soft_cap_normal(cap) && (isinf(fast) || abs(fast) >= as_type<float>(0x01000000u))) {
+        return fast;
+    }
+    const uint sign = (as_type<uint>(x) ^ as_type<uint>(cap)) & 0x80000000u;
+    if ((as_type<uint>(x) & 0x7fffffffu) == 0u) {
+        return as_type<float>(sign);
+    }
+    ulong mx, mc;
+    int ex, ec;
+    soft_cap_parts(as_type<uint>(x), mx, ex);
+    soft_cap_parts(as_type<uint>(cap), mc, ec);
+    // the dividend's leading bit at 2^23, then 40 more bits: a quotient of 39 or 40 bits and its remainder
+    const int lead = 23 - (63 - int(clz(mx)));
+    mx <<= uint(lead);
+    ex -= lead;
+    const ulong numerator = mx << 40;
+    const ulong q = numerator / mc;
+    const ulong remainder = numerator - q * mc;
+    return as_type<float>(soft_cap_round(q, ex - ec - 40, remainder != 0ul, sign));
+}
+
+// `cap * y` rounded as IEEE binary32 (both finite)
+inline float soft_cap_product(float cap, float y) {
+#pragma METAL fp contract(off)
+    const float fast = cap * y;
+    if (soft_cap_normal(cap) && soft_cap_normal(y) && (isinf(fast) || abs(fast) >= as_type<float>(0x01000000u))) {
+        return fast;
+    }
+    const uint sign = (as_type<uint>(cap) ^ as_type<uint>(y)) & 0x80000000u;
+    if ((as_type<uint>(y) & 0x7fffffffu) == 0u || (as_type<uint>(cap) & 0x7fffffffu) == 0u) {
+        return as_type<float>(sign);
+    }
+    ulong mc, my;
+    int ec, ey;
+    soft_cap_parts(as_type<uint>(cap), mc, ec);
+    soft_cap_parts(as_type<uint>(y), my, ey);
+    return as_type<float>(soft_cap_round(mc * my, ec + ey, false, sign));
+}
+
+inline float soft_cap_value(float x, float cap) {
+#pragma METAL fp contract(off)
+    // the cap's bits, not a comparison: the device would flush a subnormal cap to zero and skip it, where the
+    // definition applies it (its quotient and product then take the integer path)
+    if ((as_type<uint>(cap) & 0x7fffffffu) == 0u || !isfinite(x)) {
+        return x;
+    }
+    return soft_cap_product(cap, soft_cap_tanh(soft_cap_quotient(x, cap)));
+}
+
+// `launch` is `sample_rows_f32`'s: pick `p` (`group.y`) caps the row `list[index_base + p]` by its record's word 3 (the
+// cap's binary32 bits, zero none); a thread an element (`group.x * 256 + local`).
+kernel void soft_cap_rows_f32(device float *values [[buffer(0)]],
+                              device const uint *list [[buffer(1)]],
+                              constant SampleLaunch &launch [[buffer(2)]],
+                              uint2 at [[thread_position_in_grid]]) {
+#pragma METAL fp contract(off)
+    const uint pick = at.y;
+    if (pick >= launch.picks || at.x >= launch.width) {
+        return;
+    }
+    const SampleParams params = ((device const SampleParams *)((device const uchar *)list + launch.params_offset))[pick];
+    const float cap = as_type<float>(params.reserved);
+    if (as_type<uint>(cap) == 0u) {
+        return;
+    }
+    device float *element = values + ulong(list[launch.index_base + pick]) * launch.width + at.x;
+    *element = soft_cap_value(*element, cap);
+}
+
+// ---------------------------------------------------------------------------------------------
 // q4_k_rows_f32 / q6_k_rows_f32: dequantise the rows named by `tokens` into f32 rows (the
 // embedding gather). One threadgroup of 256 threads per token; thread t writes element t of
 // every block of the row.

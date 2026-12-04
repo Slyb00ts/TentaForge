@@ -1466,7 +1466,7 @@ impl DenseEngine {
                 encode_picks(
                     &mut batch,
                     kernels,
-                    (pick_list.greedy.len(), pick_list.sampled.len()),
+                    &pick_list,
                     vocabulary,
                     pick_params,
                     (logits, pick_indices, pick_records),

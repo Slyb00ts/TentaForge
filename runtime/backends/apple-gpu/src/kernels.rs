@@ -566,6 +566,7 @@ pub struct KernelSet {
     pick_rows_f32: MetalPipeline,
     chain_tokens_u32: MetalPipeline,
     sample_rows_f32: MetalPipeline,
+    soft_cap_rows_f32: MetalPipeline,
     q4_k_rows_f32: MetalPipeline,
     q5_k_rows_f32: MetalPipeline,
     q6_k_rows_f32: MetalPipeline,
@@ -1079,6 +1080,7 @@ impl KernelSet {
             pick_rows_f32: pipeline("pick_rows_f32")?,
             chain_tokens_u32: pipeline("chain_tokens_u32")?,
             sample_rows_f32: pipeline("sample_rows_f32")?,
+            soft_cap_rows_f32: pipeline("soft_cap_rows_f32")?,
             q4_k_rows_f32: pipeline("q4_k_rows_f32")?,
             q5_k_rows_f32: pipeline("q5_k_rows_f32")?,
             q6_k_rows_f32: pipeline("q6_k_rows_f32")?,
@@ -3310,6 +3312,52 @@ impl KernelSet {
         ))
     }
 
+    /// **Caps the sampled rows of `shape` in place** (`soft_cap_rows_f32`, `tenta-soft-cap` v2): each pick's row of
+    /// `values` by its record's soft-cap, bit for bit `tenta_numerics::tenta_soft_cap`; a record with no cap leaves its
+    /// row as it is. The list and its records are [`Self::sample_rows_f32`]'s.
+    pub(crate) fn soft_cap_rows_f32<'a>(
+        &'a self,
+        shape: SampleShape,
+        values: impl KernelOutput<'a>,
+        list: impl KernelInput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("list", list.byte_len(), shape.list_bytes())?;
+        let rows = values.byte_len() / shape.row_bytes();
+        at_least("values", values.byte_len(), shape.row_bytes())?;
+        let first = shape.index_base() as usize * 4;
+        let named = list.host_bytes()[first..first + shape.picks() as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word));
+        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
+            return Err(MetalError::InvalidShape {
+                kernel: "soft_cap_rows_f32",
+                reason: format!("row {index} is outside {rows} rows of values"),
+            });
+        }
+        Ok(MetalDispatch::checked(
+            &self.soft_cap_rows_f32,
+            vec![
+                values.bind(),
+                list.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.picks(),
+                    shape.width(),
+                    shape.record_base(),
+                    shape.index_base(),
+                    shape.params_offset(),
+                ])),
+            ],
+            [
+                (shape.width() as usize).div_ceil(256),
+                shape.picks() as usize,
+                1,
+            ],
+            [fixed_threads(&self.soft_cap_rows_f32, 256)?, 1, 1],
+        ))
+    }
+
     /// **The sampled pick of each row `list` names** (`SampledPickRepr::of_row` of the row under its
     /// own parameters, ABI 45): one threadgroup of [`SAMPLE_THREADS`] threads a pick, whatever the
     /// number of picks, so a row's record has the same bits alone and among any others. `list` holds
@@ -5146,5 +5194,65 @@ impl PromptPart {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod soft_cap_tests {
+    /// **`soft_cap_rows_f32`'s constants are `tenta-tanh-f32`'s**: each `SOFT_CAP_TANH_*` constant of the kernel source
+    /// is the binary32 bits of the definition's own (`tenta_numerics::TANH_F32_*`), in the definition's order, so the
+    /// card's soft-cap cannot drift from the host's by a coefficient.
+    #[test]
+    fn soft_cap_constants_are_the_definitions() {
+        let source = super::KERNEL_SOURCE;
+        let line = |name: &str| -> String {
+            let at = source
+                .find(&format!("constant uint {name}"))
+                .unwrap_or_else(|| panic!("{name} is in the kernel source"));
+            let end = source[at..].find(';').expect("the constant ends") + at;
+            source[at..end].to_owned()
+        };
+        let words = |text: String| -> Vec<u32> {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter_map(|word| word.strip_prefix("0x"))
+                .map(|word| {
+                    u32::from_str_radix(word.trim_end_matches('u'), 16).expect("a hex word")
+                })
+                .collect()
+        };
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_SMALL")),
+            [tenta_numerics::TANH_F32_SMALL_BITS]
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_NEAR ")),
+            [tenta_numerics::TANH_F32_NEAR_BITS]
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_SATURATION")),
+            [tenta_numerics::TANH_F32_SATURATION_BITS]
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_NEAR_COEFFICIENTS")),
+            tenta_numerics::TANH_F32_NEAR_COEFFICIENTS
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_EXP_COEFFICIENTS")),
+            tenta_numerics::TANH_F32_EXP_COEFFICIENTS
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_INV_LN2")),
+            [tenta_numerics::TANH_F32_INV_LN2_BITS]
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_LN2_HI")),
+            [tenta_numerics::TANH_F32_LN2_HI_BITS]
+        );
+        assert_eq!(
+            words(line("SOFT_CAP_TANH_LN2_LO")),
+            [tenta_numerics::TANH_F32_LN2_LO_BITS]
+        );
+        // the rounding shift of the far form, `1.5 * 2^23`
+        assert!(source.contains("(h + 12582912.0f) - 12582912.0f"));
     }
 }
