@@ -848,8 +848,15 @@ pub(crate) const fn rewinding_seats_take_stores(
 ///   pool's (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`);
 ///   and the served requests from the host store and staged from the tier answer a resident start's texts
 ///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`). One card only: Gemma 4 forms no tensor group.
+/// - The Apple GPU: yes (2026-12-04). A unified device plans no host store (role 19), so its store is the disk tier
+///   alone, one depth, under a written `--nvme`. Its Gemma 4 program reads a seat's blocks on the tier through the
+///   stream window (`kv_stream::encode_gemma4_attention`, `fa73f653e`): a seat reused below its blocks on the tier
+///   answers a resident pool's rows bit for bit, sealed or not
+///   (`real_model_tests::gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`), and a
+///   served request past the card answers a resident start's texts
+///   (`evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`).
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
-/// - The Apple GPU and NVIDIA: no. The Apple GPU loads no kind 16 yet. NVIDIA's program of its dense engine
+/// - NVIDIA: no. Its program of its dense engine
 ///   (`4a41a2c80`) attends only over the card's pool by its block tables (`DenseEngine::gemma4_launches`): the
 ///   streamed history the dense engine stages from its host store into rings is read by the Llama program's attention
 ///   alone, so a request past the card's pool has no road and the backend refuses both roles by name
@@ -859,7 +866,7 @@ pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
         Backend::Amd => true,
         Backend::Cpu => false,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => false,
+        Backend::AppleGpu => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => false,
     }

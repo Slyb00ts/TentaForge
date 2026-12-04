@@ -21278,8 +21278,9 @@ mod tests {
     /// **Every family keeps the engine it had, and Gemma 4's text block is the dense decoders'** (the owner's order of
     /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
     /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
-    /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine alone takes the
-    /// stores below its device for Gemma 4 (`backend::gemma4_text_takes_stores`, 2026-12-03).
+    /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine (2026-12-03) and
+    /// the Apple GPU's (2026-12-04) alone take the stores below their device for Gemma 4
+    /// (`backend::gemma4_text_takes_stores`).
     #[test]
     fn every_family_keeps_its_engine_and_gemma4_text_is_dense() {
         use tenta_serving::ModelFamily;
@@ -21303,9 +21304,12 @@ mod tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             crate::backend::Backend::Nvidia,
         ] {
+            let takes = backend == crate::backend::Backend::Amd;
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            let takes = takes || backend == crate::backend::Backend::AppleGpu;
             assert_eq!(
                 crate::backend::gemma4_text_takes_stores(backend),
-                backend == crate::backend::Backend::Amd,
+                takes,
                 "{backend:?}"
             );
         }
@@ -21313,7 +21317,7 @@ mod tests {
 
     /// **Gemma 4's store offers are keyed on its profile, never on its shape** (the review of d97a44251, its Medium):
     /// a shape that drifted from the closed one, or a shape the closed list cannot be read for, is still answered Gemma
-    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's alone), and the same shape under another profile is answered
+    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's and the Apple GPU's alone), and the same shape under another profile is answered
     /// the dense engines' row. A tensor group of Gemma 4 is offered none (its program runs on one card).
     ///
     /// **Mutation caught:** `seats_that_rewind_take_stores` reading the shape again (`is_gemma4_text_shape`) answers
@@ -21519,11 +21523,12 @@ mod tests {
 
     /// **Gemma 4 E2B's own load snapshot's shape through the store offers** (the review of d97a44251): the shape the
     /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered the host and
-    /// the disk store on AMD alone (`backend::gemma4_text_takes_stores`), never as a tensor group, and the CPU's dense
-    /// row would have offered it one.
+    /// the disk store on AMD and the Apple GPU alone (`backend::gemma4_text_takes_stores`; a unified device plans no
+    /// host store, so the Apple GPU's offer is the disk store's), never as a tensor group, and the CPU's dense row would
+    /// have offered it one.
     #[test]
     #[ignore = "admits Gemma 4 E2B's 3.3 GB QAT file without a device"]
-    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_alone() {
+    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_and_the_apple_gpu() {
         use crate::backend::Backend;
         let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
         assert!(path.is_file(), "Gemma 4 E2B's GGUF at {}", path.display());
@@ -21549,10 +21554,14 @@ mod tests {
         for backend in [
             Backend::Amd,
             Backend::Cpu,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Backend::AppleGpu,
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             Backend::Nvidia,
         ] {
             let amd = backend == Backend::Amd;
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            let amd = amd || backend == Backend::AppleGpu;
             assert_eq!(
                 offered_a_store_below(backend, false, true, &shape),
                 amd,
