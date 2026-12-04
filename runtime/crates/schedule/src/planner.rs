@@ -343,8 +343,9 @@ pub struct ChainAsk {
     pub async_steps: bool,
     /// The model is bound.
     pub bound: bool,
-    /// Every seat of the round is marked for the argmax.
-    pub all_argmax: bool,
+    /// Every seat of the round picks on the device: marked for the argmax, or drawing on the device where the chained
+    /// sampled picks ride (ABI 70).
+    pub all_picked: bool,
 }
 
 /// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, and no async ticket
@@ -358,7 +359,7 @@ pub const fn chain_rides(ask: ChainAsk) -> bool {
         && ask.greedy_offered
         && !ask.async_steps
         && ask.bound
-        && ask.all_argmax
+        && ask.all_picked
 }
 
 /// **Whether a round of `width` steps reads its picks on the device** (row 16): a batch always does; a lone step where
@@ -1508,7 +1509,7 @@ mod tests {
             greedy_offered: true,
             async_steps: false,
             bound: true,
-            all_argmax: true,
+            all_picked: true,
         };
         assert!(chain_rides(yes));
         assert!(!chain_rides(ChainAsk {
@@ -1516,7 +1517,7 @@ mod tests {
             ..yes
         }));
         assert!(!chain_rides(ChainAsk {
-            all_argmax: false,
+            all_picked: false,
             ..yes
         }));
         assert!(reads_picks(2, false) && reads_picks(1, true) && !reads_picks(1, false));

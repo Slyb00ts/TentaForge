@@ -35,15 +35,15 @@ const WORKER_GENERATION: &str = "TF_PLUGIN_WORKER_GENERATION";
 
 fn declared() -> PredicateSet {
     use tenta_device::plugin::groups::CapabilityPredicate::{
-        AnyCoreInference, AsyncStep, BatchedPrefill, CacheSharing, ChainedGreedy, ComputePrecision,
-        DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery, GreedyRows,
-        GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad, ModelEncode,
-        ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities, PrefixTransfer,
-        PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows, SeatImage,
-        SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft, SpeculativeSampling,
-        SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow, StateBinding, StateTiering,
-        TensorComposition, TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan,
-        TowerAttachment, UnitTiers, WeightStreaming,
+        AnyCoreInference, AsyncStep, BatchedPrefill, CacheSharing, ChainedGreedy, ChainedSampled,
+        ComputePrecision, DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery,
+        GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
+        ModelEncode, ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities,
+        PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows,
+        SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft,
+        SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow,
+        StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
+        TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
     };
     PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -85,6 +85,7 @@ fn declared() -> PredicateSet {
         .with(SpeechBatch)
         .with(ChainedGreedy)
         .with(SampledRows)
+        .with(ChainedSampled)
         .with(SpeculativeSampling)
         .with(UnitTiers)
         .with(SeatImage)

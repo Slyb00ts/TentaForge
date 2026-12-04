@@ -157,8 +157,9 @@ pub use spill_order::{SeatHold, SpillOrder, spill_order};
 pub use spill_roads::{SpillDevice, SpillHost, SpillQueue};
 pub use staged_legs::{SPILL_SETS, TierStaging};
 pub use tickets::{
-    ChainedAsk, ChainedCollected, ChainedRounds, ChainedStep, Collected, FlightSlot, StepPoll,
-    TicketAnswer, TicketBook, TicketErrors, TicketKey, TicketLimits, TicketRefusal,
+    ChainedAsk, ChainedCollected, ChainedPick, ChainedRounds, ChainedStep, ChainedWord, Collected,
+    FlightSlot, StepPoll, TicketAnswer, TicketBook, TicketErrors, TicketKey, TicketLimits,
+    TicketRefusal,
 };
 pub use views::{
     BlockMoveOrder, EngineHooks, InFlight, MoveHolds, RecordCharges, RecordDemand, RowTable,

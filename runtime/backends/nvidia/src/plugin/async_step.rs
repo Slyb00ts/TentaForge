@@ -60,7 +60,7 @@ impl TicketErrors for NvidiaTickets {
             TicketRefusal::Malformed("a chained round of no steps") => NvidiaRefusal::Empty,
             TicketRefusal::Malformed(text) => NvidiaRefusal::InvalidCall(match text {
                 "collect_step of a ticket this model does not hold"
-                | "collect_step_greedy of a ticket this model does not hold" => {
+                | "a chained collect of a ticket this model does not hold" => {
                     "a ticket this model holds"
                 }
                 "collect_step destinations that are not one vocabulary row and one presence byte per step" => {
@@ -76,7 +76,7 @@ impl TicketErrors for NvidiaTickets {
                 "the oldest chained round of this model is collected first" => {
                     "the oldest chained ticket of this model is collected first"
                 }
-                "collect_step_greedy destinations that are not one record a step" => {
+                "chained collect destinations that are not one record a step of its kind" => {
                     "one record a chained step"
                 }
                 other => other,
@@ -367,7 +367,9 @@ mod tests {
     use std::time::Duration;
     use tenta_device::plugin::repr::GreedyPickRepr;
     use tenta_pool_runtime::tickets::{CHAINED_ROUND_IN_FLIGHT, STEP_IN_FLIGHT};
-    use tenta_pool_runtime::tickets::{ChainedAsk, ChainedRounds, FlightSlot};
+    use tenta_pool_runtime::tickets::{
+        ChainedAsk, ChainedPick, ChainedRounds, ChainedWord, FlightSlot,
+    };
 
     fn given(slot: u32, token: u32, position: u64) -> ChainedAsk {
         ChainedAsk {
@@ -375,6 +377,7 @@ mod tests {
             token,
             position,
             previous: false,
+            sampled: false,
         }
     }
 
@@ -384,6 +387,7 @@ mod tests {
             token: 0,
             position,
             previous: true,
+            sampled: false,
         }
     }
 
@@ -391,8 +395,11 @@ mod tests {
         Ok(slot as usize)
     }
 
-    fn finish(records: usize) -> io::Result<(Vec<GreedyPickRepr>, Duration)> {
-        Ok((vec![GreedyPickRepr::default(); records], Duration::ZERO))
+    fn finish(records: usize) -> io::Result<(Vec<ChainedPick>, Duration)> {
+        Ok((
+            vec![ChainedPick::Greedy(GreedyPickRepr::default()); records],
+            Duration::ZERO,
+        ))
     }
 
     /// **Every refusal the shared book answers is NVIDIA's own sentence**, the variant and the text NVIDIA's book wrote
@@ -461,7 +468,7 @@ mod tests {
             ))
         );
         let steps = rounds.plan(&[given(0, 1, 4)], seat).expect("a round");
-        rounds.start((1, 1), steps, Ok(1));
+        rounds.start((1, 1), ChainedWord::Greedy, steps, Ok(1));
         assert_eq!(
             rounds.plan(&[previous(0, 7)], seat),
             Err(NvidiaRefusal::InvalidCall(
@@ -473,7 +480,7 @@ mod tests {
             Err(NvidiaRefusal::StepInFlight(CHAINED_ROUND_IN_FLIGHT))
         );
         let steps = rounds.plan(&[previous(0, 5)], seat).expect("behind it");
-        rounds.start((1, 2), steps, Ok(2));
+        rounds.start((1, 2), ChainedWord::Greedy, steps, Ok(2));
         assert_eq!(
             rounds.plan(&[given(1, 1, 0)], seat),
             Err(NvidiaRefusal::StepInFlight(CHAINED_ROUND_IN_FLIGHT))
@@ -481,23 +488,51 @@ mod tests {
         // the chained collect
         let mut one = [GreedyPickRepr::default(); 1];
         assert_eq!(
-            rounds.collect((1, 2), &mut one, |_| finish(1), device),
+            rounds.collect(
+                (1, 2),
+                ChainedWord::Greedy,
+                &mut one,
+                &mut [],
+                |_| finish(1),
+                device
+            ),
             Err(NvidiaRefusal::InvalidCall(
                 "the oldest chained ticket of this model is collected first"
             ))
         );
         assert_eq!(
-            rounds.collect((1, 1), &mut [], |_| finish(1), device),
+            rounds.collect(
+                (1, 1),
+                ChainedWord::Greedy,
+                &mut [],
+                &mut [],
+                |_| finish(1),
+                device
+            ),
             Err(NvidiaRefusal::InvalidCall("one record a chained step"))
         );
         assert_eq!(
-            rounds.collect((1, 1), &mut one, |_| finish(2), device),
+            rounds.collect(
+                (1, 1),
+                ChainedWord::Greedy,
+                &mut one,
+                &mut [],
+                |_| finish(2),
+                device
+            ),
             Err(NvidiaRefusal::InvalidCall(
                 "a pass that answered another count"
             ))
         );
         assert_eq!(
-            rounds.collect((1, 2), &mut one, |_| finish(1), device),
+            rounds.collect(
+                (1, 2),
+                ChainedWord::Greedy,
+                &mut one,
+                &mut [],
+                |_| finish(1),
+                device
+            ),
             Err(NvidiaRefusal::Driver {
                 call: "engine-pick",
                 code: -1
@@ -505,7 +540,14 @@ mod tests {
             "a round behind a failed one"
         );
         assert_eq!(
-            rounds.collect((1, 3), &mut one, |_| finish(1), device),
+            rounds.collect(
+                (1, 3),
+                ChainedWord::Greedy,
+                &mut one,
+                &mut [],
+                |_| finish(1),
+                device
+            ),
             Err(NvidiaRefusal::InvalidCall("a ticket this model holds"))
         );
         // the book's admission

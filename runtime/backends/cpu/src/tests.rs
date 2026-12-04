@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 57] = [
+    let expectations: [PredicateCase; 58] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -416,6 +416,11 @@ fn probe_reports_no_false_support() {
             CapabilityPredicate::ChainedGreedy,
             false,
             "it completes a step inside the enqueue (max_in_flight 1), so it has no overlap for a chained pick to hide (ABI 44, ADR-0013 amendment of 2026-11-06)",
+        ),
+        (
+            CapabilityPredicate::ChainedSampled,
+            false,
+            "no chained greedy step, so no chained sampled pick beside it (ABI 70, ADR-0013 amendment of 2026-12-04)",
         ),
         (
             CapabilityPredicate::SeatLifecycle,

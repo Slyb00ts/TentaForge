@@ -418,7 +418,14 @@ fn a_tickets_refusal_sets_the_record_of_its_executables_device() {
     assert_eq!(record(device).code, RefusalReasonRepr::NONE, "collect_step");
     a_stale_record(device);
     assert_eq!(
-        executor::collect_step_greedy_async(executable, 9, &mut []).err(),
+        executor::collect_chained_async(
+            executable,
+            9,
+            tenta_pool_runtime::ChainedWord::Greedy,
+            &mut [],
+            &mut [],
+        )
+        .err(),
         Some(Status::INVALID)
     );
     assert_eq!(

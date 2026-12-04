@@ -236,12 +236,12 @@ struct Scratch {
 /// Bytes of one lane's area of [`Scratch::chain_ids`]: its ids, then its sources.
 const CHAIN_IDS_LANE_BYTES: usize = 2 * CHAIN_ROWS * 4;
 
-/// **A chained greedy pass on the card** (ABI 44 group 41): its lane (and selection page), its rows, and when it was
-/// submitted.
+/// **A chained pass on the card** (ABI 44 group 41, its sampled rows ABI 70's): its lane (and selection page), each
+/// row's draw (greedy or sampled under its own parameters), and when it was submitted.
 #[derive(Debug)]
 struct ChainedPass {
     lane: usize,
-    rows: usize,
+    draws: Vec<RowDraw>,
     started: std::time::Instant,
 }
 
@@ -1162,11 +1162,13 @@ impl Gemma4Engine {
         answered
     }
 
-    /// **Queues a greedy decode pass behind the chained passes on the card, and returns without waiting** (ABI 44
-    /// group 41): `runs` are one token each, every row read and picked greedily, as [`Self::step_drawn`] steps them,
-    /// with `sources[i]` the row of the pass before it whose pick is run `i`'s token (`ChainIds` writes it on the card)
-    /// or [`CHAIN_SOURCE_NONE`] for a run's own token. The same admission, the same wave and the same programs as the
-    /// unchained step, so its picks are its bits; they are read by [`Self::complete_chained`].
+    /// **Queues a decode pass behind the chained passes on the card, and returns without waiting** (ABI 44 group 41;
+    /// its sampled rows ABI 70's): `runs` are one token each, every row read and picked on the card by its own draw
+    /// (`draws[i]`, greedy or sampled under its parameters), as [`Self::step_drawn`] steps them, with `sources[i]` the
+    /// row of the pass before it whose pick (of either kind: both write the row's selection word) is run `i`'s token
+    /// (`ChainIds` writes it on the card) or [`CHAIN_SOURCE_NONE`] for a run's own token. The same admission, the same
+    /// wave and the same programs as the unchained step, so its picks are its bits; they are read by
+    /// [`Self::complete_chained`].
     ///
     /// # Errors
     /// [`ChainRefused::Refused`] before anything reached the card (a lane still on the card is an ordinary wait, the
@@ -1177,6 +1179,7 @@ impl Gemma4Engine {
         pool: &Gemma4PoolView,
         runs: &[Gemma4Run<'_>],
         sources: &[u32],
+        draws: &[RowDraw],
     ) -> Result<(), ChainRefused> {
         let refuse = |kind: io::ErrorKind, reason: &str| {
             ChainRefused::Refused(io::Error::new(kind, reason.to_owned()))
@@ -1196,6 +1199,8 @@ impl Gemma4Engine {
         if runs.is_empty()
             || runs.len() > CHAIN_ROWS.min(PICK_RECORDS).min(GEMMA4_HEAD_ROWS)
             || sources.len() != runs.len()
+            || draws.len() != runs.len()
+            || draws.contains(&RowDraw::Row)
             || runs
                 .iter()
                 .any(|run| run.tokens.len() != 1 || run.logits != RowsRead::Last)
@@ -1205,7 +1210,7 @@ impl Gemma4Engine {
                 "a chained Gemma 4 pass of one token a run, every row picked, at most a selection page's rows",
             ));
         }
-        let previous = self.chained.back().map_or(0, |pass| pass.rows);
+        let previous = self.chained.back().map_or(0, |pass| pass.draws.len());
         if sources
             .iter()
             .any(|source| *source != CHAIN_SOURCE_NONE && *source as usize >= previous)
@@ -1230,7 +1235,6 @@ impl Gemma4Engine {
             .map(|(index, run)| (index, run.first, run.tokens[0]))
             .collect();
         let deciding: Vec<(usize, usize)> = (0..rows.len()).map(|row| (row, row)).collect();
-        let draws = vec![RowDraw::Greedy; rows.len()];
         let mut picked = Vec::new();
         let queued = paged.and_then(|()| {
             self.wave(
@@ -1238,7 +1242,7 @@ impl Gemma4Engine {
                 runs,
                 &rows,
                 &deciding,
-                &draws,
+                draws,
                 &mut picked,
                 None,
                 Some(sources),
@@ -1258,7 +1262,7 @@ impl Gemma4Engine {
         })?;
         self.chained.push_back(ChainedPass {
             lane,
-            rows: rows.len(),
+            draws: draws.to_vec(),
             started: std::time::Instant::now(),
         });
         Ok(())
@@ -1281,15 +1285,14 @@ impl Gemma4Engine {
         }
     }
 
-    /// **Waits for the oldest chained pass and reads its picks** (ABI 44 group 41): one greedy record a row, in its
-    /// runs' order, each held to its selection word as the unchained step holds it; and the time from its submission.
+    /// **Waits for the oldest chained pass and reads its picks** (ABI 44 group 41): one record a row of its draw's kind,
+    /// in its runs' order, each held to its selection word as the unchained step holds it; and the time from its
+    /// submission.
     /// A pass that failed fails every pass behind it (each is waited for, its picks dropped).
     ///
     /// # Errors
     /// No pass on the card, a wait that fails, or a record that does not name its word.
-    pub(crate) fn complete_chained(
-        &mut self,
-    ) -> io::Result<(Vec<GreedyPickRepr>, std::time::Duration)> {
+    pub(crate) fn complete_chained(&mut self) -> io::Result<(Vec<Picked>, std::time::Duration)> {
         let pass = self
             .chained
             .pop_front()
@@ -1306,17 +1309,34 @@ impl Gemma4Engine {
     }
 
     /// The records of a completed chained `pass`, read from its lane's page.
-    fn read_chained(&mut self, pass: &ChainedPass) -> io::Result<Vec<GreedyPickRepr>> {
+    fn read_chained(&mut self, pass: &ChainedPass) -> io::Result<Vec<Picked>> {
         self.selection.set_page(pass.lane)?;
         let vocabulary = self.figures.vocabulary;
         let vocabulary_word = u32::try_from(vocabulary)
             .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
-        let mut records = Vec::with_capacity(pass.rows);
-        for row in 0..pass.rows {
+        let mut records = Vec::with_capacity(pass.draws.len());
+        for (row, draw) in pass.draws.iter().enumerate() {
             let scanned = ScannedRow::new(&self.scratch.logits, row * vocabulary * 4, vocabulary);
             let token = self.selection.token(row, scanned)?;
-            let record = self.selection.pick(row)?;
-            if record.admit(vocabulary_word).is_err() || record.token != token {
+            let (record, admitted, named) = match draw {
+                RowDraw::Sampled(_) => {
+                    let record = self.selection.sampled(row)?;
+                    (
+                        Picked::Sampled(record),
+                        record.admit(vocabulary_word).is_ok(),
+                        record.token,
+                    )
+                }
+                _ => {
+                    let record = self.selection.pick(row)?;
+                    (
+                        Picked::Greedy(record),
+                        record.admit(vocabulary_word).is_ok(),
+                        record.token,
+                    )
+                }
+            };
+            if !admitted || named != token {
                 return Err(super::chunk::SelectionUnconfirmed::error(format!(
                     "chained row {row}'s pick record {record:?} does not admit or does not name the selection \
                      {token}, so the pass that produced it is not usable"

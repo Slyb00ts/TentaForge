@@ -7110,22 +7110,25 @@ fn chained_rounds(profile: &ProfileRefRepr) -> u32 {
     }
 }
 
-/// **ABI 44 group 41's `enqueue_step_greedy`**: the admission `step_greedy` makes (the seat, the
-/// executable's binding, every step's shape, a seat with unconsumed image rows refused) and a
-/// chained ticket the book admits, then the model's own round queued on the card behind the round
-/// in flight, the model back in the state and the lock released when this returns. Nothing in
+/// **ABI 44 group 41's `enqueue_step_greedy`, and ABI 70's `enqueue_step_picks`**: the admission
+/// `step_greedy` makes (the seat, the executable's binding, every step's shape, a seat with
+/// unconsumed image rows refused) and a chained ticket the book admits, then the model's own round
+/// queued on the card behind the round in flight, the model back in the state and the lock
+/// released when this returns. `draws[i]` is step `i`'s sampling parameters where it answers its
+/// sampled pick (`None` its greedy pick; every step `None` for `enqueue_step_greedy`). Nothing in
 /// flight is completed first: a round chains behind it. Every refusal has no effect; a round that
 /// fails at its submission is the ticket's failure.
-pub(crate) fn enqueue_step_greedy_async(
+pub(crate) fn enqueue_chained_async(
     executable: ExecutableHandle,
     seat: &SeatContextRepr,
     steps: &[tenta_device::plugin::repr::ChainedStepRepr],
+    draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
     ticket: u64,
+    function: GroupFunction,
 ) -> AmdPluginResult<()> {
     use super::async_step::TicketAnswer;
     let key = (executable.0.raw, ticket);
     let raw = seat.model.0.raw;
-    let function = GroupFunction::EnqueueStepGreedy;
     for step in steps {
         if step.admit(function).is_err() {
             return refused_unstepped(raw, AmdPluginRefusal::MalformedStruct("ChainedStepRepr"));
@@ -7146,7 +7149,14 @@ pub(crate) fn enqueue_step_greedy_async(
             state.tickets.admit_chained(key).map_err(ticket_refusal)?;
             state.admit_step_rows_as(executable, seat, &batched, batched.len(), function)
         },
-        |model| model.enqueue_chained(key, steps),
+        |model| {
+            let word = if function == GroupFunction::EnqueueStepPicks {
+                tenta_pool_runtime::ChainedWord::Picks
+            } else {
+                tenta_pool_runtime::ChainedWord::Greedy
+            };
+            model.enqueue_chained(key, word, steps, draws)
+        },
     );
     match answer {
         Ok(()) => {
@@ -7161,6 +7171,8 @@ pub(crate) fn enqueue_step_greedy_async(
                 AmdPluginRefusal::StepInFlight(reason) => {
                     AmdPluginRefusal::ChainedRoundBusy(reason.to_owned())
                 }
+                // the model's answer for good keeps its whole sentence (ABI 70)
+                AmdPluginRefusal::ChainedPicksAbsent => AmdPluginRefusal::ChainedPicksAbsent,
                 other if other.status() == Status::BUSY => {
                     AmdPluginRefusal::ChainedRoundBusy(other.to_string())
                 }
@@ -8038,15 +8050,20 @@ pub(crate) fn readback_for_a_test(
     Ok((cards, kinds))
 }
 
-/// **ABI 44 group 41's `collect_step_greedy`**: the oldest chained round of the executable's model
-/// waited for with the model out of the state, as a step word runs, one record a step written into
-/// `answers`, and the ticket retired. A destination of the wrong length, and a ticket that is not
-/// the model's oldest, are refused and leave the ticket live; a ticket of another word is `INVALID`;
-/// a ticket whose model was released answers `CANCELLED`.
-pub(crate) fn collect_step_greedy_async(
+/// **ABI 44 group 41's `collect_step_greedy`, and ABI 70's `collect_step_picks`**: the oldest
+/// chained round of the executable's model waited for with the model out of the state, as a step
+/// word runs, one record a step written into the destination of its kind (`greedy`, `sampled`; no
+/// sampled destination for `collect_step_greedy`), and the ticket retired. A destination of the
+/// wrong length, and a ticket that is not the model's oldest, are refused and leave the ticket
+/// live; a ticket of another word (`word` names the collect's, which must match the enqueue's) is
+/// `INVALID` and stays live; a ticket whose model was released answers
+/// `CANCELLED`.
+pub(crate) fn collect_chained_async(
     executable: ExecutableHandle,
     ticket: u64,
-    answers: &mut [tenta_device::plugin::repr::GreedyPickRepr],
+    word: tenta_pool_runtime::ChainedWord,
+    greedy: &mut [tenta_device::plugin::repr::GreedyPickRepr],
+    sampled: &mut [tenta_device::plugin::repr::SampledPickRepr],
 ) -> Result<u64, Status> {
     use super::async_step::{RELEASED_MODEL, TicketAnswer};
     let key = (executable.0.raw, ticket);
@@ -8063,8 +8080,11 @@ pub(crate) fn collect_step_greedy_async(
             }
         }
     };
-    let (collected, mut guard) =
-        step_unlocked_as(raw, |_| Ok(()), |model| model.collect_chained(key, answers));
+    let (collected, mut guard) = step_unlocked_as(
+        raw,
+        |_| Ok(()),
+        |model| model.collect_chained(key, word, greedy, sampled),
+    );
     let held = guard
         .models
         .get(&raw)

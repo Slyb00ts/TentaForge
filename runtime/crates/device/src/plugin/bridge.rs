@@ -7311,6 +7311,9 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // for (ABI 67)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::TensorGraphAsync.bit());
+        // and chained sampled picks: the bridge carries the chained greedy words only (ABI 70)
+        blob.predicates &=
+            !(1_u64 << crate::plugin::groups::CapabilityPredicate::ChainedSampled.bit());
         Ok(blob)
     }
 
@@ -10046,6 +10049,31 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         // worker's adapter holds the per-seat rule (live tickets) for the bridge client.
         let _: Unit = self.call(Opcode::EnqueueStepGreedy, encoder)?;
         Ok(())
+    }
+
+    fn enqueue_step_picks(
+        &mut self,
+        _executable: ExecutableHandle,
+        _seat: &SeatContextRepr,
+        _steps: &[crate::plugin::repr::ChainedStepRepr],
+        _kinds: &[u8],
+        _params: &[crate::plugin::repr::SamplingParamsRepr],
+        _ticket: u64,
+    ) -> PluginResult<()> {
+        // a lost worker answers as itself, an alive one that the words are absent
+        self.admit_local(GroupFunction::EnqueueStepPicks)?;
+        Err(chained_sampled_absent(GroupFunction::EnqueueStepPicks))
+    }
+
+    fn collect_step_picks(
+        &mut self,
+        _executable: ExecutableHandle,
+        _ticket: u64,
+        _greedy: &mut [crate::plugin::repr::GreedyPickRepr],
+        _sampled: &mut [crate::plugin::repr::SampledPickRepr],
+    ) -> PluginResult<u64> {
+        self.admit_local(GroupFunction::CollectStepPicks)?;
+        Err(chained_sampled_absent(GroupFunction::CollectStepPicks))
     }
 
     fn collect_step_greedy(
@@ -16877,6 +16905,16 @@ fn graph_async_absent(function: GroupFunction) -> PluginRefusal {
         group: crate::plugin::groups::FunctionGroup::TensorGraphAsync,
         function,
         capability: "tensor-graph-async (never over the worker bridge)",
+    }
+}
+
+/// **Group 41's chained pick words over the bridge** (ABI 70): absent by name, as groups 44 and 47; the refusal an
+/// undeclared word gets.
+fn chained_sampled_absent(function: GroupFunction) -> PluginRefusal {
+    PluginRefusal::CapabilityWithoutFunction {
+        group: crate::plugin::groups::FunctionGroup::ChainedGreedy,
+        function,
+        capability: "chained-sampled (never over the worker bridge)",
     }
 }
 

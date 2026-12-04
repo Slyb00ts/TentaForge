@@ -148,6 +148,11 @@ pub struct Behaviour {
     /// Every chained greedy step answers a pick that is not a token (a row of nothing but `NaN`,
     /// ABI 44): the refusal is at the second ticket's collect, never at its enqueue.
     pub chained_picks_are_not_tokens: bool,
+    /// `enqueue_step_picks` with a sampled step is refused `BUSY` with the record of a model that draws no chained
+    /// sampled pick (ABI 70, [`crate::plugin::repr::CHAINED_PICKS_ABSENT`]); each such answer is counted.
+    pub chained_picks_absent: bool,
+    /// How many rounds [`Self::chained_picks_absent`] refused.
+    pub chained_picks_absent_answers: u32,
     /// `enqueue_step_greedy` is refused `BUSY` with no effect (a dry pool, the window, a drain a
     /// backend would need, ABI 44): the host runs the round unchained.
     pub chained_enqueue_is_busy: bool,
@@ -411,6 +416,8 @@ impl Behaviour {
             step_rows_writes_a_short_row: false,
             async_tickets_fail_with: None,
             chained_picks_are_not_tokens: false,
+            chained_picks_absent: false,
+            chained_picks_absent_answers: 0,
             chained_enqueue_is_busy: false,
             seats_never_rewind: false,
             nan_rows_of_seat: None,
@@ -11181,6 +11188,12 @@ enum FixtureTicketAnswer {
     Encode { positions: u64 },
     /// An `enqueue_step_greedy`: one pick a step (ABI 44).
     Picks(Vec<crate::plugin::repr::GreedyPickRepr>),
+    /// An `enqueue_step_picks`: one greedy record a step of kind `1` and one sampled record a step of kind `2`, each in
+    /// step order (ABI 70).
+    MixedPicks(
+        Vec<crate::plugin::repr::GreedyPickRepr>,
+        Vec<crate::plugin::repr::SampledPickRepr>,
+    ),
     /// A word the device failed after accepting it.
     Failed(Status),
 }
@@ -11193,6 +11206,8 @@ struct FixtureTicket {
     answer: FixtureTicketAnswer,
     /// Whether the ticket is a chained greedy one (ABI 44): the only kind a seat may hold two of.
     chained: bool,
+    /// Whether the chained ticket is `enqueue_step_picks`'s (ABI 70), collected by its own word.
+    picks: bool,
 }
 
 /// **What the fixture refuses before it runs a word for a ticket** (ADR-0064): a ticket that is
@@ -11288,6 +11303,7 @@ extern "C" fn enqueue_step_rows(
                 slots,
                 answer,
                 chained: false,
+                picks: false,
             },
         );
         Status::OK
@@ -11341,6 +11357,7 @@ extern "C" fn enqueue_encode_features(
                 slots: vec![seat.slot],
                 answer,
                 chained: false,
+                picks: false,
             },
         );
         Status::OK
@@ -11414,8 +11431,10 @@ extern "C" fn collect_step(
                 state().async_tickets.remove(&key);
                 return *status;
             }
-            // A chained ticket is collected by its own word (ABI 44).
-            FixtureTicketAnswer::Picks(_) => return Status::INVALID,
+            // A chained ticket is collected by its own word (ABI 44, ABI 70).
+            FixtureTicketAnswer::Picks(_) | FixtureTicketAnswer::MixedPicks(..) => {
+                return Status::INVALID;
+            }
             FixtureTicketAnswer::Encode { positions } => {
                 if !destinations.is_empty() || presence.len != 0 {
                     return Status::INVALID;
@@ -11467,143 +11486,248 @@ extern "C" fn enqueue_step_greedy(
     steps: SliceRepr<crate::plugin::repr::ChainedStepRepr>,
     ticket: u64,
 ) -> Status {
-    use crate::plugin::repr::{CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr};
     ffi::guard(|| {
         let function = GroupFunction::EnqueueStepGreedy;
         if let Some(status) = refuses(function) {
             return status;
         }
-        let seat = match seat_context(seat, function) {
-            Ok(value) => value,
-            Err(status) => return status,
-        };
         let Ok(steps) = ffi::read_slice(function, steps) else {
             return Status::INVALID;
         };
-        if steps.is_empty()
-            || steps.iter().enumerate().any(|(index, step)| {
-                step.admit(function).is_err()
-                    || steps
-                        .get(..index)
-                        .is_some_and(|earlier| earlier.iter().any(|seen| seen.slot == step.slot))
-            })
+        fixture_enqueue_chained(executable, seat, &steps, None, ticket, function)
+    })
+}
+
+/// **ABI 70 `enqueue_step_picks`**: `enqueue_step_greedy` with a kind and a parameter record a step, over the same body:
+/// a step of kind `1` answers [`crate::plugin::repr::GreedyPickRepr::of_row`] of its row and one of kind `2`
+/// [`crate::plugin::repr::SampledPickRepr::of_row`] of it under its parameters, `step_sampled`'s two definitions; a
+/// `PREVIOUS_PICK` step reads its seat's previous pick of either kind.
+extern "C" fn enqueue_step_picks(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    steps: SliceRepr<crate::plugin::repr::ChainedStepRepr>,
+    kinds: SliceRepr<u8>,
+    params: SliceRepr<crate::plugin::repr::SamplingParamsRepr>,
+    ticket: u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::EnqueueStepPicks;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let Ok(steps) = ffi::read_slice(function, steps) else {
+            return Status::INVALID;
+        };
+        let kinds = match sampled_kinds(function, kinds, steps.len()) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let params = match sampled_params(function, params, steps.len()) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if crate::plugin::hosting::admit_enqueue_step_picks_request(
+            &steps, &kinds, &params, function,
+        )
+        .is_err()
         {
             return Status::INVALID;
         }
-        let workspace = (seat.workspace.0.raw, seat.workspace.0.generation);
-        let slots: Vec<u32> = steps.iter().map(|step| step.slot).collect();
-        let failing = {
-            let state = state();
-            if state.behaviour.chained_enqueue_is_busy {
+        if kinds.contains(&crate::plugin::repr::SAMPLED_KIND_SAMPLED) {
+            let mut state = state();
+            if state.behaviour.chained_picks_absent {
+                state.behaviour.chained_picks_absent_answers += 1;
+                state.last_refusal = Some((
+                    crate::plugin::repr::RefusalReasonRepr::OTHER,
+                    crate::plugin::repr::CHAINED_PICKS_ABSENT.to_owned(),
+                ));
                 return Status::BUSY;
             }
-            let key = (executable.0.raw, executable.0.generation, ticket);
-            if state.async_tickets.contains_key(&key) {
-                return Status::INVALID;
+        }
+        fixture_enqueue_chained(
+            executable,
+            seat,
+            &steps,
+            Some((&kinds, &params)),
+            ticket,
+            function,
+        )
+    })
+}
+
+/// **The body both chained enqueues share** (ABI 44, ABI 70): `draws` names each step's kind and parameters for
+/// `enqueue_step_picks`, `None` every step greedy for `enqueue_step_greedy`.
+#[allow(clippy::too_many_lines)]
+fn fixture_enqueue_chained(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    steps: &[crate::plugin::repr::ChainedStepRepr],
+    draws: Option<(&[u8], &[crate::plugin::repr::SamplingParamsRepr])>,
+    ticket: u64,
+    function: GroupFunction,
+) -> Status {
+    use crate::plugin::repr::{
+        CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr, SAMPLED_KIND_SAMPLED,
+        SampledPickRepr,
+    };
+    let seat = match seat_context(seat, function) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    if steps.is_empty()
+        || steps.iter().enumerate().any(|(index, step)| {
+            step.admit(function).is_err()
+                || steps
+                    .get(..index)
+                    .is_some_and(|earlier| earlier.iter().any(|seen| seen.slot == step.slot))
+        })
+    {
+        return Status::INVALID;
+    }
+    let workspace = (seat.workspace.0.raw, seat.workspace.0.generation);
+    let slots: Vec<u32> = steps.iter().map(|step| step.slot).collect();
+    let failing = {
+        let state = state();
+        if state.behaviour.chained_enqueue_is_busy {
+            return Status::BUSY;
+        }
+        let key = (executable.0.raw, executable.0.generation, ticket);
+        if state.async_tickets.contains_key(&key) {
+            return Status::INVALID;
+        }
+        let live_here = state
+            .async_tickets
+            .range((key.0, key.1, 0)..=(key.0, key.1, u64::MAX))
+            .count();
+        if live_here >= FIXTURE_MAX_IN_FLIGHT as usize {
+            return Status::BUSY;
+        }
+        // The amended per-seat rule: two live tickets, both chained (of either word), the second a previous pick.
+        for step in steps {
+            let (mut chained, mut other) = (0_usize, 0_usize);
+            for live in state.async_tickets.values() {
+                if live.workspace == workspace && live.slots.contains(&step.slot) {
+                    if live.chained {
+                        chained += 1;
+                    } else {
+                        other += 1;
+                    }
+                }
             }
-            let live_here = state
-                .async_tickets
-                .range((key.0, key.1, 0)..=(key.0, key.1, u64::MAX))
-                .count();
-            if live_here >= FIXTURE_MAX_IN_FLIGHT as usize {
+            if other != 0 || chained >= 2 {
                 return Status::BUSY;
             }
-            // The amended per-seat rule: two live tickets, both chained, the second a previous pick.
-            for step in &steps {
-                let (mut chained, mut other) = (0_usize, 0_usize);
-                for live in state.async_tickets.values() {
-                    if live.workspace == workspace && live.slots.contains(&step.slot) {
-                        if live.chained {
-                            chained += 1;
-                        } else {
-                            other += 1;
-                        }
-                    }
+            if step.token_source == CHAINED_TOKEN_PREVIOUS_PICK {
+                if chained == 0 || !state.chained_picks.contains_key(&(workspace, step.slot)) {
+                    return Status::INVALID;
                 }
-                if other != 0 || chained >= 2 {
-                    return Status::BUSY;
-                }
-                if step.token_source == CHAINED_TOKEN_PREVIOUS_PICK {
-                    if chained == 0 || !state.chained_picks.contains_key(&(workspace, step.slot)) {
-                        return Status::INVALID;
-                    }
-                } else if chained != 0 {
-                    return Status::BUSY;
-                }
+            } else if chained != 0 {
+                return Status::BUSY;
             }
-            state.behaviour.async_tickets_fail_with
-        };
-        let answer = match failing {
-            Some(status) => FixtureTicketAnswer::Failed(status),
-            None => {
-                let mut picks: Vec<GreedyPickRepr> = Vec::with_capacity(steps.len());
-                // The call is one batch in the log, as a `step_rows` call of these steps is.
-                let logged = state().batched_log.len();
-                for step in &steps {
-                    let ChainedStepRepr {
+        }
+        state.behaviour.async_tickets_fail_with
+    };
+    let answer = match failing {
+        Some(status) => FixtureTicketAnswer::Failed(status),
+        None => {
+            let mut greedy: Vec<GreedyPickRepr> = Vec::with_capacity(steps.len());
+            let mut sampled: Vec<SampledPickRepr> = Vec::new();
+            // The call is one batch in the log, as a `step_rows` call of these steps is.
+            let logged = state().batched_log.len();
+            for (index, step) in steps.iter().enumerate() {
+                let ChainedStepRepr {
+                    slot,
+                    token,
+                    position,
+                    token_source,
+                    ..
+                } = *step;
+                // the step's draw: `None` its greedy pick, `Some` its sampled pick under these parameters
+                let draw = draws.and_then(|(kinds, params)| {
+                    (kinds.get(index) == Some(&SAMPLED_KIND_SAMPLED))
+                        .then(|| params.get(index).copied())
+                        .flatten()
+                });
+                let token = if token_source == CHAINED_TOKEN_PREVIOUS_PICK {
+                    let previous = state().chained_picks.get(&(workspace, slot)).copied();
+                    previous.unwrap_or(GreedyPickRepr::NONE_TOKEN)
+                } else {
+                    token
+                };
+                // the record of a row of nothing but `NaN`, of the step's kind
+                let no_token = |draw: Option<crate::plugin::repr::SamplingParamsRepr>| match draw {
+                    Some(entry) => (None, Some(SampledPickRepr::of_row(&[f32::NAN], &entry))),
+                    None => (Some(GreedyPickRepr::of_row(&[f32::NAN])), None),
+                };
+                let (greedy_pick, sampled_pick) = if token == GreedyPickRepr::NONE_TOKEN {
+                    // A step whose source pick is no token answers no token and nothing else
+                    // (the no-token rows amendment of 2026-11-06): its seat's state is
+                    // undefined, the host ends the request and releases the seat. The fixture
+                    // runs nothing for it; the other rows of the call answer their own picks.
+                    no_token(draw)
+                } else {
+                    let one = BatchedStepRepr {
+                        struct_size: std::mem::size_of::<BatchedStepRepr>(),
                         slot,
                         token,
                         position,
-                        token_source,
-                        ..
-                    } = *step;
-                    let token = if token_source == CHAINED_TOKEN_PREVIOUS_PICK {
-                        let previous = state().chained_picks.get(&(workspace, slot)).copied();
-                        previous.unwrap_or(GreedyPickRepr::NONE_TOKEN)
-                    } else {
-                        token
                     };
-                    let pick = if token == GreedyPickRepr::NONE_TOKEN {
-                        // A step whose source pick is no token answers no token and nothing else
-                        // (the no-token rows amendment of 2026-11-06): its seat's state is
-                        // undefined, the host ends the request and releases the seat. The fixture
-                        // runs nothing for it; the other rows of the call answer their own picks.
-                        GreedyPickRepr::of_row(&[f32::NAN])
-                    } else {
-                        let one = BatchedStepRepr {
-                            struct_size: std::mem::size_of::<BatchedStepRepr>(),
-                            slot,
-                            token,
-                            position,
-                        };
-                        match fixture_step_rows(&seat, executable, &[one], 1, |_| true) {
-                            Ok((marks, rows)) if marks == [1] => match rows.first() {
-                                Some(_) if state().behaviour.chained_picks_are_not_tokens => {
-                                    GreedyPickRepr::of_row(&[f32::NAN])
-                                }
-                                Some(row) => GreedyPickRepr::of_row(row),
-                                None => return Status::INVALID,
+                    // a sampled step's parameters are admitted against the vocabulary, as `step_sampled` admits them
+                    let fits = |row_words: usize| {
+                        draw.is_none_or(|entry| {
+                            sampled_params_hold(&[SAMPLED_KIND_SAMPLED], &[entry], row_words)
+                        })
+                    };
+                    match fixture_step_rows(&seat, executable, &[one], 1, fits) {
+                        Ok((marks, rows)) if marks == [1] => match rows.first() {
+                            Some(_) if state().behaviour.chained_picks_are_not_tokens => {
+                                no_token(draw)
+                            }
+                            Some(row) => match draw {
+                                Some(entry) => (None, Some(SampledPickRepr::of_row(row, &entry))),
+                                None => (Some(GreedyPickRepr::of_row(row)), None),
                             },
-                            Ok(_) => return Status::INVALID,
-                            Err(status) => return status,
-                        }
-                    };
-                    state().chained_picks.insert((workspace, slot), pick.token);
-                    picks.push(pick);
-                }
-                {
-                    let mut state = state();
-                    let from = logged.min(state.batched_log.len());
-                    let call: Vec<(u32, u32, u64)> =
-                        state.batched_log.drain(from..).flatten().collect();
-                    if !call.is_empty() {
-                        state.batched_log.push(call);
+                            None => return Status::INVALID,
+                        },
+                        Ok(_) => return Status::INVALID,
+                        Err(status) => return status,
                     }
-                }
-                FixtureTicketAnswer::Picks(picks)
+                };
+                let picked = greedy_pick
+                    .map(|pick| pick.token)
+                    .or(sampled_pick.map(|pick| pick.token))
+                    .unwrap_or(GreedyPickRepr::NONE_TOKEN);
+                state().chained_picks.insert((workspace, slot), picked);
+                greedy.extend(greedy_pick);
+                sampled.extend(sampled_pick);
             }
-        };
-        state().async_tickets.insert(
-            (executable.0.raw, executable.0.generation, ticket),
-            FixtureTicket {
-                workspace,
-                slots,
-                answer,
-                chained: true,
-            },
-        );
-        Status::OK
-    })
+            {
+                let mut state = state();
+                let from = logged.min(state.batched_log.len());
+                let call: Vec<(u32, u32, u64)> =
+                    state.batched_log.drain(from..).flatten().collect();
+                if !call.is_empty() {
+                    state.batched_log.push(call);
+                }
+            }
+            if draws.is_some() {
+                FixtureTicketAnswer::MixedPicks(greedy, sampled)
+            } else {
+                FixtureTicketAnswer::Picks(greedy)
+            }
+        }
+    };
+    state().async_tickets.insert(
+        (executable.0.raw, executable.0.generation, ticket),
+        FixtureTicket {
+            workspace,
+            slots,
+            answer,
+            chained: true,
+            picks: draws.is_some(),
+        },
+    );
+    Status::OK
 }
 
 /// **ABI 44 `collect_step_greedy`**: writes one pick a step and retires the ticket; a ticket of another
@@ -11627,7 +11751,7 @@ extern "C" fn collect_step_greedy(
         let Some(live) = state().async_tickets.get(&key).cloned() else {
             return Status::INVALID;
         };
-        if !live.chained {
+        if !live.chained || live.picks {
             return Status::INVALID;
         }
         let written = match &live.answer {
@@ -11654,14 +11778,83 @@ extern "C" fn collect_step_greedy(
     })
 }
 
-/// The ABI 44 chained greedy table (group 41).
+/// **ABI 70 `collect_step_picks`**: writes a ticket of `enqueue_step_picks` into the greedy and the sampled records,
+/// each in step order, and retires it; a ticket of another word, or destinations that are not its counts, is `INVALID`
+/// and leaves the ticket live; a failed ticket answers its status and is retired.
+extern "C" fn collect_step_picks(
+    executable: ExecutableHandle,
+    ticket: u64,
+    greedy: MutSliceRepr<crate::plugin::repr::GreedyPickRepr>,
+    sampled: MutSliceRepr<crate::plugin::repr::SampledPickRepr>,
+    out: *mut u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::CollectStepPicks;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        if !can_write(out) {
+            return Status::INVALID;
+        }
+        let key = (executable.0.raw, executable.0.generation, ticket);
+        let Some(live) = state().async_tickets.get(&key).cloned() else {
+            return Status::INVALID;
+        };
+        if !live.picks {
+            return Status::INVALID;
+        }
+        let written = match &live.answer {
+            FixtureTicketAnswer::Failed(status) => {
+                state().async_tickets.remove(&key);
+                return *status;
+            }
+            FixtureTicketAnswer::MixedPicks(greedy_picks, sampled_picks) => {
+                if greedy.len != greedy_picks.len() || sampled.len != sampled_picks.len() {
+                    return Status::INVALID;
+                }
+                if (!greedy_picks.is_empty()
+                    && ffi::write_slice_within_call(function, greedy, greedy_picks).is_err())
+                    || (!sampled_picks.is_empty()
+                        && ffi::write_slice_within_call(function, sampled, sampled_picks).is_err())
+                {
+                    return Status::INVALID;
+                }
+                (greedy_picks.len() + sampled_picks.len()) as u64
+            }
+            _ => return Status::INVALID,
+        };
+        state().async_tickets.remove(&key);
+        match ffi::write_out_within_call(function, out, written) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// The ABI 44 chained greedy table (group 41), with ABI 70's chained picks.
 #[must_use]
 pub fn chained_greedy_table() -> crate::plugin::api::ChainedGreedyApi {
     crate::plugin::api::ChainedGreedyApi {
         struct_size: std::mem::size_of::<crate::plugin::api::ChainedGreedyApi>(),
         enqueue_step_greedy: Some(enqueue_step_greedy),
         collect_step_greedy: Some(collect_step_greedy),
+        enqueue_step_picks: Some(enqueue_step_picks),
+        collect_step_picks: Some(collect_step_picks),
     }
+}
+
+/// Makes the fixture's model one that draws no chained sampled pick (ABI 70): `enqueue_step_picks` with a sampled step
+/// answers `BUSY` with [`crate::plugin::repr::CHAINED_PICKS_ABSENT`]; the count of such answers starts at zero.
+pub fn chained_picks_absent(on: bool) {
+    let mut state = state();
+    state.behaviour.chained_picks_absent = on;
+    state.behaviour.chained_picks_absent_answers = 0;
+}
+
+/// How many sampled rounds [`chained_picks_absent`] refused since it was set.
+#[must_use]
+pub fn chained_picks_absent_answers() -> u32 {
+    state().behaviour.chained_picks_absent_answers
 }
 
 /// Makes every chained greedy step the fixture runs from now on answer a pick that is not a token.

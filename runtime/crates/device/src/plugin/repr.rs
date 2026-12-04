@@ -4220,6 +4220,13 @@ pub const CHAINED_TOKEN_GIVEN: u32 = 0;
 /// chained or greedy step wrote on the device; the `token` field is ignored and must be zero.
 pub const CHAINED_TOKEN_PREVIOUS_PICK: u32 = 1;
 
+/// **The group 39 record of a model that draws no chained sampled pick** (ABI 70, an `OTHER` record's whole sentence):
+/// a backend that declares `chained-sampled` answers `enqueue_step_picks` with a sampled step `BUSY` with no effect
+/// and writes exactly this where the loaded model's engine chains no sampled pick, and the host stops asking that model
+/// (its sampled rounds run unchained from then on). Any other `BUSY` is a round that cannot be queued now.
+pub const CHAINED_PICKS_ABSENT: &str =
+    "chained-picks-absent: this model's engine draws no chained sampled pick";
+
 /// **One step of a chained greedy decode (ABI 44, group 41, ADR-0013 amendment of 2026-11-06).**
 ///
 /// A [`BatchedStepRepr`] and a `token_source`: every step is a greedy step, answered as a

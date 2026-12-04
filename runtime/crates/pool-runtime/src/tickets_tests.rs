@@ -7,7 +7,7 @@
 use crate::tickets::*;
 use std::io;
 use std::time::Duration;
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
 use tenta_device::plugin::status::Status;
 
 /// AMD's limits: one plain step, two chained rounds.
@@ -301,6 +301,7 @@ fn given(slot: u32, token: u32, position: u64) -> ChainedAsk {
         token,
         position,
         previous: false,
+        sampled: false,
     }
 }
 
@@ -310,6 +311,7 @@ fn previous(slot: u32, position: u64) -> ChainedAsk {
         token: 0,
         position,
         previous: true,
+        sampled: false,
     }
 }
 
@@ -326,18 +328,21 @@ fn seat(slot: u32) -> Result<usize, Refused> {
 /// A pass on a fake card: the records it answers, or a fault.
 #[derive(Debug)]
 struct FakeRound {
-    records: Vec<GreedyPickRepr>,
+    records: Vec<ChainedPick>,
     fails: bool,
 }
 
 fn round(tokens: &[u32]) -> FakeRound {
     FakeRound {
-        records: tokens.iter().copied().map(pick).collect(),
+        records: tokens
+            .iter()
+            .map(|&token| ChainedPick::Greedy(pick(token)))
+            .collect(),
         fails: false,
     }
 }
 
-fn finish(pass: FakeRound) -> io::Result<(Vec<GreedyPickRepr>, Duration)> {
+fn finish(pass: FakeRound) -> io::Result<(Vec<ChainedPick>, Duration)> {
     if pass.fails {
         return Err(io::Error::other("a queue fault"));
     }
@@ -350,7 +355,7 @@ fn first_round(tokens: &[u32]) -> ChainedRounds<FakeRound, Test> {
     let steps = book
         .plan(&[given(0, 11, 4), given(1, 12, 9)], seat)
         .expect("a first round");
-    book.start((5, 1), steps, Ok(round(tokens)));
+    book.start((5, 1), ChainedWord::Greedy, steps, Ok(round(tokens)));
     book
 }
 
@@ -461,7 +466,7 @@ fn a_chained_round_is_admitted_by_seat_against_the_round_before_it() {
             );
         }
     }
-    book.start((5, 2), steps, Ok(round(&[31, 32])));
+    book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[31, 32])));
     let third = book
         .plan(&[given(3, 1, 0)], seat)
         .expect_err("a third round");
@@ -484,19 +489,29 @@ fn a_no_token_source_answers_its_row_alone_and_the_rounds_collect_in_order() {
     let steps = book
         .plan(&[previous(0, 5), previous(1, 10)], seat)
         .expect("a second round");
-    book.start((5, 2), steps, Ok(round(&[41, 42])));
+    book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[41, 42])));
     let mut two = [GreedyPickRepr::default(); 2];
     let not_oldest = book
-        .collect((5, 2), &mut two, finish, |error| {
-            Refused::Device(error.to_string())
-        })
+        .collect(
+            (5, 2),
+            ChainedWord::Greedy,
+            &mut two,
+            &mut [],
+            finish,
+            |error| Refused::Device(error.to_string()),
+        )
         .expect_err("the oldest first");
     assert_eq!(Test::status(&not_oldest), Status::INVALID);
     let mut one = [GreedyPickRepr::default(); 1];
     assert!(
-        book.collect((5, 1), &mut one, finish, |error| {
-            Refused::Device(error.to_string())
-        })
+        book.collect(
+            (5, 1),
+            ChainedWord::Greedy,
+            &mut one,
+            &mut [],
+            finish,
+            |error| { Refused::Device(error.to_string()) }
+        )
         .is_err(),
         "one record a step"
     );
@@ -505,9 +520,14 @@ fn a_no_token_source_answers_its_row_alone_and_the_rounds_collect_in_order() {
         "a refused collect leaves the round live"
     );
     let first = book
-        .collect((5, 1), &mut two, finish, |error| {
-            Refused::Device(error.to_string())
-        })
+        .collect(
+            (5, 1),
+            ChainedWord::Greedy,
+            &mut two,
+            &mut [],
+            finish,
+            |error| Refused::Device(error.to_string()),
+        )
         .expect("the first round");
     assert_eq!(first.steps.len(), 2);
     assert_eq!(
@@ -517,14 +537,19 @@ fn a_no_token_source_answers_its_row_alone_and_the_rounds_collect_in_order() {
     );
     assert_eq!(two[1].token, 22);
     let second = book
-        .collect((5, 2), &mut two, finish, |error| {
-            Refused::Device(error.to_string())
-        })
+        .collect(
+            (5, 2),
+            ChainedWord::Greedy,
+            &mut two,
+            &mut [],
+            finish,
+            |error| Refused::Device(error.to_string()),
+        )
         .expect("the second round answers OK");
     assert_eq!(second.steps.len(), 2);
     assert_eq!(
-        two[0],
-        no_token_record(),
+        ChainedPick::Greedy(two[0]),
+        no_token_record(false),
         "the row behind the no-token pick"
     );
     assert_eq!(two[0].candidates, 0);
@@ -534,16 +559,26 @@ fn a_no_token_source_answers_its_row_alone_and_the_rounds_collect_in_order() {
     // a GIVEN row of a seat whose last pick was no token is its own
     let mut book = first_round(&[GreedyPickRepr::NONE_TOKEN, 22]);
     let mut answered = [GreedyPickRepr::default(); 2];
-    book.collect((5, 1), &mut answered, finish, |error| {
-        Refused::Device(error.to_string())
-    })
+    book.collect(
+        (5, 1),
+        ChainedWord::Greedy,
+        &mut answered,
+        &mut [],
+        finish,
+        |error| Refused::Device(error.to_string()),
+    )
     .expect("collected");
     let steps = book.plan(&[given(0, 9, 5)], seat).expect("a given round");
-    book.start((5, 3), steps, Ok(round(&[51])));
+    book.start((5, 3), ChainedWord::Greedy, steps, Ok(round(&[51])));
     let mut lone = [GreedyPickRepr::default(); 1];
-    book.collect((5, 3), &mut lone, finish, |error| {
-        Refused::Device(error.to_string())
-    })
+    book.collect(
+        (5, 3),
+        ChainedWord::Greedy,
+        &mut lone,
+        &mut [],
+        finish,
+        |error| Refused::Device(error.to_string()),
+    )
     .expect("collected");
     assert_eq!(lone[0], pick(51));
 }
@@ -561,6 +596,7 @@ fn a_failed_round_fails_the_one_behind_and_a_settled_one_answers_its_records() {
     let steps = book.plan(&[given(0, 1, 4)], seat).expect("a round");
     book.start(
         (5, 1),
+        ChainedWord::Greedy,
         steps,
         Ok(FakeRound {
             records: Vec::new(),
@@ -568,7 +604,7 @@ fn a_failed_round_fails_the_one_behind_and_a_settled_one_answers_its_records() {
         }),
     );
     let steps = book.plan(&[previous(0, 5)], seat).expect("behind it");
-    book.start((5, 2), steps, Ok(round(&[7])));
+    book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[7])));
     assert_eq!(
         book.poll((5, 2), |at| Ok(at == 1), device),
         Some(StepPoll::Done),
@@ -576,12 +612,26 @@ fn a_failed_round_fails_the_one_behind_and_a_settled_one_answers_its_records() {
     );
     let mut one = [GreedyPickRepr::default(); 1];
     let failed = book
-        .collect((5, 1), &mut one, finish, device)
+        .collect(
+            (5, 1),
+            ChainedWord::Greedy,
+            &mut one,
+            &mut [],
+            finish,
+            device,
+        )
         .expect_err("the device's refusal");
     assert_eq!(Test::status(&failed), Status::DEVICE_LOST);
     assert_eq!(book.on_device(), 0, "the round behind is answered failed");
     let behind = book
-        .collect((5, 2), &mut one, finish, device)
+        .collect(
+            (5, 2),
+            ChainedWord::Greedy,
+            &mut one,
+            &mut [],
+            finish,
+            device,
+        )
         .expect_err("fails with the first");
     assert_eq!(Test::status(&behind), Status::DEVICE_LOST);
     assert!(
@@ -597,8 +647,15 @@ fn a_failed_round_fails_the_one_behind_and_a_settled_one_answers_its_records() {
         Some(StepPoll::Done)
     );
     let mut two = [GreedyPickRepr::default(); 2];
-    book.collect((5, 1), &mut two, |_| unreachable!(), device)
-        .expect("staged");
+    book.collect(
+        (5, 1),
+        ChainedWord::Greedy,
+        &mut two,
+        &mut [],
+        |_| unreachable!(),
+        device,
+    )
+    .expect("staged");
     assert_eq!(two, [pick(3), pick(4)]);
     // abandoned: every pass on the card completes first
     let mut book = first_round(&[3, 4]);
@@ -639,13 +696,31 @@ fn a_round_settled_by_another_word_is_chained_behind_by_its_staged_picks() {
     let steps = book
         .plan(&[previous(1, 10), previous(0, 5)], seat)
         .expect("a round behind the staged one");
-    book.start((5, 2), steps, Ok(round(&[61, 62])));
+    book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[61, 62])));
     let mut two = [GreedyPickRepr::default(); 2];
-    book.collect((5, 1), &mut two, |_| unreachable!(), device)
-        .expect("the staged round collects");
-    book.collect((5, 2), &mut two, finish, device)
-        .expect("the round behind it");
-    assert_eq!(two[0], no_token_record(), "behind the staged no-token pick");
+    book.collect(
+        (5, 1),
+        ChainedWord::Greedy,
+        &mut two,
+        &mut [],
+        |_| unreachable!(),
+        device,
+    )
+    .expect("the staged round collects");
+    book.collect(
+        (5, 2),
+        ChainedWord::Greedy,
+        &mut two,
+        &mut [],
+        finish,
+        device,
+    )
+    .expect("the round behind it");
+    assert_eq!(
+        ChainedPick::Greedy(two[0]),
+        no_token_record(false),
+        "behind the staged no-token pick"
+    );
     assert_eq!(two[1], pick(62));
 }
 
@@ -688,15 +763,195 @@ fn an_unloaded_executable_retires_its_tickets_and_a_pass_is_the_devices_until_it
 
     let mut rounds = first_round(&[3, 4]);
     let steps = rounds.plan(&[previous(0, 5)], seat).expect("behind it");
-    rounds.start((5, 2), steps, Ok(round(&[7])));
+    rounds.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[7])));
     assert_eq!(rounds.live(), 2);
     assert!(
         rounds
             .device_pass((5, 2))
-            .is_some_and(|pass| pass.records == vec![pick(7)])
+            .is_some_and(|pass| pass.records == vec![ChainedPick::Greedy(pick(7))])
     );
     assert!(rounds.device_pass((5, 9)).is_none(), "not live here");
     rounds.settle(finish, |error| Refused::Device(error.to_string()));
     assert!(rounds.device_pass((5, 1)).is_none(), "staged");
     assert_eq!((rounds.live(), rounds.on_device()), (2, 0));
+}
+
+fn sampled_pick(token: u32) -> SampledPickRepr {
+    SampledPickRepr {
+        token,
+        candidates: 3,
+        draws: 1,
+        reserved: 0,
+    }
+}
+
+/// **A round of greedy and sampled steps** (ABI 70, chained sampled picks): the collect takes one destination of each kind
+/// of the step's count, writes each record into its kind's destination in step order, reads a sampled seat's previous
+/// pick as its token like a greedy one's, answers a sampled row behind a no-token pick the sampled no-token record, and
+/// refuses a pass that answers a record of another kind than its step (failing the round).
+///
+/// **Mutation caught:** writing the records into one destination by row, answering a sampled row behind no token the
+/// greedy no-token record, or taking a record of the wrong kind.
+#[test]
+fn a_round_of_both_kinds_collects_each_kind_in_step_order() {
+    let device = |error: &io::Error| Refused::Device(error.to_string());
+    let sampled = |ask: ChainedAsk| ChainedAsk {
+        sampled: true,
+        ..ask
+    };
+    let mut book: ChainedRounds<FakeRound, Test> = ChainedRounds::new(LIMITS.chained);
+    let steps = book
+        .plan(
+            &[
+                sampled(given(0, 1, 4)),
+                given(1, 2, 9),
+                sampled(given(2, 3, 7)),
+            ],
+            seat,
+        )
+        .expect("a mixed round");
+    assert_eq!(
+        steps.iter().map(|step| step.sampled).collect::<Vec<_>>(),
+        vec![true, false, true]
+    );
+    book.start(
+        (5, 1),
+        ChainedWord::Picks,
+        steps,
+        Ok(FakeRound {
+            records: vec![
+                ChainedPick::Sampled(sampled_pick(GreedyPickRepr::NONE_TOKEN)),
+                ChainedPick::Greedy(pick(12)),
+                ChainedPick::Sampled(sampled_pick(13)),
+            ],
+            fails: false,
+        }),
+    );
+    let steps = book
+        .plan(
+            &[
+                sampled(previous(2, 8)),
+                previous(1, 10),
+                sampled(previous(0, 5)),
+            ],
+            seat,
+        )
+        .expect("a mixed round behind it");
+    book.start(
+        (5, 2),
+        ChainedWord::Picks,
+        steps,
+        Ok(FakeRound {
+            records: vec![
+                ChainedPick::Sampled(sampled_pick(23)),
+                ChainedPick::Greedy(pick(22)),
+                ChainedPick::Sampled(sampled_pick(21)),
+            ],
+            fails: false,
+        }),
+    );
+    let (mut greedy, mut drawn) = (
+        [GreedyPickRepr::default(); 2],
+        [SampledPickRepr::default(); 2],
+    );
+    assert!(
+        book.collect(
+            (5, 1),
+            ChainedWord::Picks,
+            &mut greedy,
+            &mut drawn,
+            finish,
+            device
+        )
+        .is_err(),
+        "two greedy destinations for one greedy step"
+    );
+    let mut one = [GreedyPickRepr::default(); 1];
+    book.collect(
+        (5, 1),
+        ChainedWord::Picks,
+        &mut one,
+        &mut drawn,
+        finish,
+        device,
+    )
+    .expect("the first round");
+    assert_eq!(one, [pick(12)]);
+    assert_eq!(
+        drawn,
+        [sampled_pick(GreedyPickRepr::NONE_TOKEN), sampled_pick(13)]
+    );
+    book.collect(
+        (5, 2),
+        ChainedWord::Picks,
+        &mut one,
+        &mut drawn,
+        finish,
+        device,
+    )
+    .expect("the second round");
+    assert_eq!(one, [pick(22)]);
+    assert_eq!(
+        ChainedPick::Sampled(drawn[1]),
+        no_token_record(true),
+        "seat 0's row behind its no-token pick"
+    );
+    assert_eq!(drawn[0], sampled_pick(23), "seat 2 keeps its own pick");
+    assert_eq!(drawn[1].candidates, 0);
+    // a record of another kind than its step fails the round
+    let mut book: ChainedRounds<FakeRound, Test> = ChainedRounds::new(LIMITS.chained);
+    let steps = book
+        .plan(&[sampled(given(0, 1, 4))], seat)
+        .expect("a sampled round");
+    book.start((5, 1), ChainedWord::Picks, steps, Ok(round(&[5])));
+    let mut lone = [SampledPickRepr::default(); 1];
+    let wrong = book
+        .collect(
+            (5, 1),
+            ChainedWord::Picks,
+            &mut [],
+            &mut lone,
+            finish,
+            device,
+        )
+        .expect_err("a greedy record for a sampled step");
+    assert!(matches!(wrong, Refused::Book(TicketRefusal::RecordCount)));
+}
+
+/// **A round is collected only by the word that matches the one that enqueued it** (ABI 70): `collect_step_picks` on
+/// an `enqueue_step_greedy` round and `collect_step_greedy` on an `enqueue_step_picks` round (even one of greedy steps
+/// alone) are refused `INVALID` and leave the ticket live for its own word.
+#[test]
+fn each_collect_word_takes_only_the_rounds_its_own_enqueue_word_queued() {
+    let malformed = |refused: Refused| {
+        assert!(
+            matches!(refused, Refused::Book(TicketRefusal::Malformed(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            Test::status(&refused),
+            Status::INVALID,
+            "a crossing is refused INVALID"
+        );
+    };
+    for (enqueued, crossed) in [
+        (ChainedWord::Greedy, ChainedWord::Picks),
+        (ChainedWord::Picks, ChainedWord::Greedy),
+    ] {
+        let mut book: ChainedRounds<FakeRound, Test> = ChainedRounds::new(LIMITS.chained);
+        let steps = book
+            .plan(&[given(0, 11, 4)], seat)
+            .expect("a round of one greedy step");
+        book.start((5, 1), enqueued, steps, Ok(round(&[7])));
+        let mut one = [GreedyPickRepr::default(); 1];
+        malformed(
+            book.collect((5, 1), crossed, &mut one, &mut [], finish, device)
+                .expect_err("the other word's collect"),
+        );
+        assert_eq!(book.live(), 1, "the crossing leaves the ticket live");
+        book.collect((5, 1), enqueued, &mut one, &mut [], finish, device)
+            .expect("its own word's collect");
+        assert_eq!(one, [pick(7)]);
+        assert!(!book.is_live());
+    }
 }

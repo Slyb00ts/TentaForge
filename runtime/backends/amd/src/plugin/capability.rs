@@ -572,6 +572,12 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // that round's picks on the card by `ChainIds` (`max_in_flight` 2, per seat 2, on the hybrid text
     // profiles); every other model, and a round that cannot chain now, answers `BUSY` with no effect.
     capabilities.chained_greedy = true;
+    // ABI 70 (ADR-0013 amendment of 2026-12-04): `enqueue_step_picks` chains a round of greedy and
+    // sampled picks; Gemma 4's program draws a sampled row on the card behind the pass in flight, its
+    // picks bit for bit `step_sampled`'s (`LoadedModel::chains_sampled`); every other model answers
+    // its first sampled round `BUSY` with the record `CHAINED_PICKS_ABSENT`, which the host latches
+    // for that model, and a round that cannot chain now answers `BUSY` with no effect.
+    capabilities.chained_sampled = true;
     // ABI 38 group 36 (ADR-0065 Amendment A): `attach_tower` pairs a vision tower (profile kind 10)
     // with a Qwen 3.5-family text model on the mixed engine, one whole model on one card, slot for
     // slot; its prefill substitutes the tower seat's half rows for the image pads. Offered together

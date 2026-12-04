@@ -546,6 +546,14 @@ fn every_mandatory_function_of_every_offered_group_is_present() {
             {
                 continue;
             }
+            // ABI 70's chained sampled picks under `chained-sampled` the same way.
+            if matches!(
+                function,
+                GroupFunction::EnqueueStepPicks | GroupFunction::CollectStepPicks
+            ) && !capability::amd_capabilities().chained_sampled
+            {
+                continue;
+            }
             // ABI 46's speculative words under `speculative-sampling` the same way.
             if matches!(
                 function,
@@ -605,6 +613,13 @@ fn the_two_optional_telemetry_metrics_are_the_only_null_functions_offered() {
     // And its spill (ABI 56), which `seat-spill` makes mandatory.
     if !capability::amd_capabilities().seat_spill {
         expected.push(GroupFunction::SpillSeat);
+    }
+    // Group 41's chained sampled picks (ABI 70), which `chained-sampled` makes mandatory.
+    if !capability::amd_capabilities().chained_sampled {
+        expected.extend([
+            GroupFunction::EnqueueStepPicks,
+            GroupFunction::CollectStepPicks,
+        ]);
     }
     if !capability::amd_capabilities().speculative_sampling {
         expected.extend([

@@ -2867,6 +2867,25 @@ struct ChainEntry {
     slot: RequestSlotId,
     position: u64,
     token: u32,
+    /// Whether the step answers its sampled pick (ABI 70) rather than its greedy pick.
+    sampled: bool,
+}
+
+/// **A chained step's pick, of its step's kind** (ABI 44's greedy pick, ABI 70's sampled pick).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChainPick {
+    Greedy(RowPick),
+    Sampled(SampledRowPick),
+}
+
+impl ChainPick {
+    /// The token the pick names (`NONE_TOKEN` for no token, in both kinds).
+    const fn token(&self) -> u32 {
+        match self {
+            Self::Greedy(pick) => pick.token,
+            Self::Sampled(pick) => pick.token,
+        }
+    }
 }
 
 /// **A chained greedy round accepted and not yet collected** (ABI 44 group 41, ADR-0013 amendment
@@ -2888,6 +2907,19 @@ fn chained_step(step: &BatchedStep, source: u32, token: u32, ahead: u64) -> Chai
         position: step.position + ahead,
         token_source: source,
         reserved: 0,
+    }
+}
+
+/// **The greedy pick a seat that cannot rewind adopts** ([`AdapterModelStepExecutor::settle_chain`]): such a seat
+/// rides the chain only greedy, so a sampled pick is never adopted and answers no token.
+fn adopted_pick(pick: &ChainPick) -> RowPick {
+    match pick {
+        ChainPick::Greedy(pick) => *pick,
+        ChainPick::Sampled(_) => RowPick {
+            token: GreedyPickRepr::NONE_TOKEN,
+            candidates: 0,
+            value: f32::NAN,
+        },
     }
 }
 
@@ -3040,6 +3072,10 @@ pub struct AdapterModelStepExecutor {
     chained: Option<ChainLive>,
     /// Whether the backend offers group 41, discovered as [`Self::greedy_offered`] is.
     chained_offered: Option<bool>,
+    /// Whether the backend offers group 41's chained sampled picks (ABI 70, `chained-sampled`) for this model, discovered
+    /// as [`Self::chained_offered`] is at the first round with a sampled seat, or `false` from a `BUSY` that carries
+    /// the record `CHAINED_PICKS_ABSENT` (a model whose engine draws no chained sampled pick).
+    chained_sampled_offered: Option<bool>,
     /// Whether this executor chains at all: always, except where a test turns it off to compare with the unchained road.
     chained_greedy: bool,
     /// **The slots whose request does not draft** ([`ModelStepExecutor::open_request`]): on a model
@@ -3401,6 +3437,7 @@ impl AdapterModelStepExecutor {
             pick_wanted: false,
             chained: None,
             chained_offered: None,
+            chained_sampled_offered: None,
             chained_greedy: true,
             plain_seats: Vec::new(),
             parked_ahead: Vec::new(),
@@ -4328,13 +4365,19 @@ impl AdapterModelStepExecutor {
         )
     }
 
-    /// **Whether every step of `steps` may ride the chain** (ABI 44): each seat is marked for the
-    /// argmax, on a backend that offers groups 33 and 41, with no async-ticket road in the way. One
-    /// sampling seat in the round and the round runs the ordinary road. A seat that rewinds has a
-    /// step it did not take cut back off it; a seat that cannot rewind keeps the step and its pick
-    /// instead ([`Self::settle_chain`]), so it rides only when its request does not draft (a verify
-    /// run would start at the position the kept step already folded).
+    /// **Whether every step of `steps` may ride the chain** (ABI 44): each seat picks on the device,
+    /// on a backend that offers groups 33 and 41, with no async-ticket road in the way. A seat picks
+    /// on the device when it is marked for the argmax, or when it draws on the device and the backend
+    /// offers group 42 and the chained sampled picks (ABI 70) on a model whose seats rewind; any
+    /// other seat in the round and the round runs the ordinary road. A seat that rewinds has a step
+    /// it did not take cut back off it; a seat that cannot rewind keeps the step and its pick instead
+    /// ([`Self::settle_chain`]), so it rides only when its request does not draft (a verify run would
+    /// start at the position the kept step already folded), and only greedy: a kept sampled pick is
+    /// not adopted.
     fn chain_ready(&self, steps: &[BatchedStep]) -> bool {
+        let sampled_rides = self.rewinds
+            && self.sampled_offered != Some(false)
+            && self.chained_sampled_offered != Some(false);
         // the planner's rule ([`tenta_schedule::planner::chain_rides`]) over what this adapter knows of the round
         tenta_schedule::planner::chain_rides(tenta_schedule::planner::ChainAsk {
             chained: self.chained_greedy,
@@ -4344,8 +4387,19 @@ impl AdapterModelStepExecutor {
             greedy_offered: self.greedy_offered != Some(false),
             async_steps: self.async_steps,
             bound: self.model_binding.is_some(),
-            all_argmax: steps.iter().all(|step| self.argmax_marked(step.slot)),
+            all_picked: steps.iter().all(|step| {
+                if self.sampled_seat(step.slot).is_some() {
+                    sampled_rides
+                } else {
+                    self.argmax_marked(step.slot)
+                }
+            }),
         })
+    }
+
+    /// Whether the step on `slot` answers its sampled pick in a chained round (ABI 70): its request draws on the device.
+    fn chain_draws(&self, slot: RequestSlotId) -> bool {
+        self.sampled_seat(slot).is_some()
     }
 
     /// Whether the request on `slot` was opened as one that does not draft.
@@ -4356,32 +4410,108 @@ impl AdapterModelStepExecutor {
             .unwrap_or(false)
     }
 
-    /// A lone step rides the chain only when [`Self::decode_greedy`] asked for its pick; a batch
-    /// always reads picks.
+    /// A lone step rides the chain only when [`Self::decode_greedy`] asked for its pick, or
+    /// [`Self::decode_sampled`] for its sampled pick; a batch always reads picks.
     fn pick_wanted_or_batched(&self, width: usize) -> bool {
-        tenta_schedule::planner::reads_picks(width, self.pick_wanted)
+        tenta_schedule::planner::reads_picks(width, self.pick_wanted || self.sampled_wanted)
     }
 
     /// Enqueues one chained call; `Ok(None)` is the backend declining with no effect (`BUSY`: the
     /// window boundary, a dry pool, a graph to capture) or not offering the group at all.
+    ///
+    /// `draws[index]` says whether the call's `index`-th step answers its sampled pick: a call with
+    /// one is `enqueue_step_picks` (ABI 70), each sampled step under its request's parameters at the
+    /// step's own position; a call with none is `enqueue_step_greedy`.
     fn enqueue_chained_call(
         &mut self,
         seat: &SeatContextRepr,
         steps: &[ChainedStepRepr],
+        draws: &[bool],
     ) -> ServingResult<Option<u64>> {
+        use tenta_device::plugin::repr::{
+            SAMPLED_KIND_GREEDY, SAMPLED_KIND_SAMPLED, SamplingParamsRepr,
+        };
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1);
-        match self.resources.execution().enqueue_step_greedy(
-            self.resources.executable(),
-            seat,
-            steps,
-            ticket,
-        ) {
+        let sampled = draws.contains(&true);
+        let answer = if sampled {
+            let kinds: Vec<u8> = draws
+                .iter()
+                .map(|draws| {
+                    if *draws {
+                        SAMPLED_KIND_SAMPLED
+                    } else {
+                        SAMPLED_KIND_GREEDY
+                    }
+                })
+                .collect();
+            let params: Vec<SamplingParamsRepr> = steps
+                .iter()
+                .zip(draws)
+                .map(|(step, draws)| {
+                    draws
+                        .then(|| self.sampled_seat(RequestSlotId::new(step.slot)))
+                        .flatten()
+                        .map_or_else(SamplingParamsRepr::default, |drawing| {
+                            drawing.params(step.position)
+                        })
+                })
+                .collect();
+            self.resources.execution().enqueue_step_picks(
+                self.resources.executable(),
+                seat,
+                steps,
+                &kinds,
+                &params,
+                ticket,
+            )
+        } else {
+            self.resources.execution().enqueue_step_greedy(
+                self.resources.executable(),
+                seat,
+                steps,
+                ticket,
+            )
+        };
+        match answer {
             Ok(()) => {
                 self.chained_offered = Some(true);
+                if sampled {
+                    self.chained_sampled_offered = Some(true);
+                }
                 Ok(Some(ticket))
             }
-            Err(refusal) if Self::is_busy(&refusal) => Ok(None),
+            Err(refusal) if Self::is_busy(&refusal) => {
+                // **a model whose engine draws no chained sampled pick says so once** (ABI 70): its `BUSY` carries the
+                // whole sentence of `CHAINED_PICKS_ABSENT`, and this model's sampled rounds run unchained from then on
+                if sampled && self.chained_sampled_offered.is_none() {
+                    let record = self
+                        .resources
+                        .execution()
+                        .refusal_reason(self.resources.device())
+                        .ok();
+                    if record.as_ref().is_some_and(|record| {
+                        record.code == tenta_device::plugin::repr::RefusalReasonRepr::OTHER
+                            && record.text()
+                                == Some(tenta_device::plugin::repr::CHAINED_PICKS_ABSENT)
+                    }) {
+                        self.chained_sampled_offered = Some(false);
+                    }
+                }
+                Ok(None)
+            }
+            Err(refusal)
+                if sampled
+                    && self.chained_sampled_offered.is_none()
+                    && matches!(
+                        refusal.code(),
+                        tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_GROUP
+                            | tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_FUNCTION
+                    ) =>
+            {
+                self.chained_sampled_offered = Some(false);
+                Ok(None)
+            }
             Err(refusal)
                 if self.chained_offered.is_none()
                     && matches!(
@@ -4404,36 +4534,109 @@ impl AdapterModelStepExecutor {
         }
     }
 
-    /// Waits for a chained ticket: one pick per step, or the backend's refusal.
+    /// Waits for a chained ticket: one pick per step, of its step's kind, or the backend's refusal.
     ///
-    /// `entry(index)` is the seat and position of the ticket's `index`-th step, for naming a pick
-    /// that is no token ([`crate::no_number_rows`]).
+    /// `draws[index]` says whether the ticket's `index`-th step answers its sampled pick (the ticket
+    /// was then enqueued by `enqueue_step_picks` and is collected by `collect_step_picks`, ABI 70);
+    /// `entry(index)` is its seat and position, for naming a pick that is no token
+    /// ([`crate::no_number_rows`]) and for a sampled pick's draw counter.
     fn collect_chained(
         &mut self,
         ticket: u64,
-        steps: usize,
+        draws: &[bool],
         entry: &dyn Fn(usize) -> (u32, u64),
-    ) -> Result<Vec<GreedyPickRepr>, PluginRefusal> {
-        let mut answers = vec![GreedyPickRepr::default(); steps];
-        let written = self.resources.execution().collect_step_greedy(
+    ) -> Result<Vec<ChainPick>, PluginRefusal> {
+        use tenta_device::plugin::repr::SampledPickRepr;
+        let steps = draws.len();
+        let sampled_steps = draws.iter().filter(|draws| **draws).count();
+        if sampled_steps == 0 {
+            let mut answers = vec![GreedyPickRepr::default(); steps];
+            let written = self.resources.execution().collect_step_greedy(
+                self.resources.executable(),
+                ticket,
+                &mut answers,
+            )?;
+            crate::no_number_rows::picks("collect_step_greedy", &answers, entry, || {
+                crate::no_number_rows::steps((0..steps).map(entry))
+            });
+            return if usize::try_from(written).ok() == Some(steps)
+                && answers
+                    .iter()
+                    .all(|pick| pick.admit(self.vocabulary).is_ok())
+            {
+                Ok(answers
+                    .iter()
+                    .map(|pick| ChainPick::Greedy(row_pick(pick)))
+                    .collect())
+            } else {
+                Err(PluginRefusal::MalformedBuffer {
+                    function: tenta_device::plugin::groups::GroupFunction::CollectStepGreedy,
+                })
+            };
+        }
+        let mut greedy = vec![GreedyPickRepr::default(); steps - sampled_steps];
+        let mut sampled = vec![SampledPickRepr::default(); sampled_steps];
+        let written = self.resources.execution().collect_step_picks(
             self.resources.executable(),
             ticket,
-            &mut answers,
+            &mut greedy,
+            &mut sampled,
         )?;
-        crate::no_number_rows::picks("collect_step_greedy", &answers, entry, || {
+        let vocabulary = self.vocabulary;
+        let admitted = usize::try_from(written).ok() == Some(steps)
+            && greedy.iter().all(|pick| pick.admit(vocabulary).is_ok())
+            && sampled.iter().all(|pick| pick.admit(vocabulary).is_ok());
+        let (mut next_greedy, mut next_sampled) = (greedy.iter(), sampled.iter());
+        let mut picks = Vec::with_capacity(steps);
+        for (index, draws) in draws.iter().enumerate() {
+            let pick = if *draws {
+                // the draw's counter is the position its parameters were given ([`SampledSeat::params`])
+                let (slot, position) = entry(index);
+                let counter = self
+                    .sampled_seat(RequestSlotId::new(slot))
+                    .map_or(position, |drawing| drawing.params(position).position);
+                next_sampled.next().map(|pick| {
+                    ChainPick::Sampled(SampledRowPick {
+                        token: pick.token,
+                        candidates: pick.candidates,
+                        draws: pick.draws,
+                        counter,
+                    })
+                })
+            } else {
+                next_greedy
+                    .next()
+                    .map(|pick| ChainPick::Greedy(row_pick(pick)))
+            };
+            picks.extend(pick);
+        }
+        // each record's token and candidates, in step order, for naming a pick that is no token
+        let named: Vec<GreedyPickRepr> = picks
+            .iter()
+            .map(|pick| GreedyPickRepr {
+                token: pick.token(),
+                candidates: match pick {
+                    ChainPick::Greedy(pick) => pick.candidates,
+                    ChainPick::Sampled(pick) => pick.candidates,
+                },
+                ..GreedyPickRepr::default()
+            })
+            .collect();
+        crate::no_number_rows::picks("collect_step_picks", &named, entry, || {
             crate::no_number_rows::steps((0..steps).map(entry))
         });
-        if usize::try_from(written).ok() == Some(steps)
-            && answers
-                .iter()
-                .all(|pick| pick.admit(self.vocabulary).is_ok())
-        {
-            Ok(answers)
+        if admitted && picks.len() == steps {
+            Ok(picks)
         } else {
             Err(PluginRefusal::MalformedBuffer {
-                function: tenta_device::plugin::groups::GroupFunction::CollectStepGreedy,
+                function: tenta_device::plugin::groups::GroupFunction::CollectStepPicks,
             })
         }
+    }
+
+    /// The kinds of a live round's entries: whether each answers its sampled pick.
+    fn entry_draws(entries: &[ChainEntry]) -> Vec<bool> {
+        entries.iter().map(|entry| entry.sampled).collect()
     }
 
     /// **Ends the chained round in flight, if any**: its ticket is collected.
@@ -4458,20 +4661,25 @@ impl AdapterModelStepExecutor {
         };
         // A row behind a pick that is no token answers no token and nothing else (the no-token
         // rows amendment of 2026-11-06); the other rows answer their own picks.
-        let picks = self.collect_chained(live.ticket, live.entries.len(), &|index: usize| {
-            live.entries
-                .get(index)
-                .map_or((u32::MAX, u64::MAX), |entry| {
-                    (entry.slot.get(), entry.position)
-                })
-        });
+        let picks = self.collect_chained(
+            live.ticket,
+            &Self::entry_draws(&live.entries),
+            &|index: usize| {
+                live.entries
+                    .get(index)
+                    .map_or((u32::MAX, u64::MAX), |entry| {
+                        (entry.slot.get(), entry.position)
+                    })
+            },
+        );
         if self.rewinds {
             self.rewind_entries(&live.entries);
             return;
         }
         match picks {
             Ok(picks) => {
-                let picks: Vec<RowPick> = picks.iter().map(row_pick).collect();
+                // a seat that cannot rewind rides only greedy ([`Self::chain_ready`])
+                let picks: Vec<RowPick> = picks.iter().map(adopted_pick).collect();
                 self.adopt_entries(&live.entries, &picks);
             }
             Err(_) => {
@@ -4578,9 +4786,10 @@ impl AdapterModelStepExecutor {
     /// not offer again is collected and cut back, or adopted where it cannot rewind.
     ///
     /// `Ok(None)` is "not chained, nothing moved": the live round is settled, the adopted picks are
-    /// still held, and the caller runs the ordinary road. One pick per step, in `steps` order,
+    /// still held, and the caller runs the ordinary road. One pick per step, in `steps` order, of
+    /// the step's kind (a seat that draws on the device answers its sampled pick, ABI 70),
     /// otherwise.
-    fn chain_round(&mut self, steps: &[BatchedStep]) -> ServingResult<Option<Vec<RowPick>>> {
+    fn chain_round(&mut self, steps: &[BatchedStep]) -> ServingResult<Option<Vec<ChainPick>>> {
         /// Where a step of the round is answered from.
         #[derive(Clone, Copy, PartialEq)]
         enum Source {
@@ -4638,6 +4847,14 @@ impl AdapterModelStepExecutor {
             .filter(|(_, source)| **source == Source::Fresh)
             .map(|(step, _)| step)
             .collect();
+        let draws: Vec<bool> = steps
+            .iter()
+            .map(|step| self.chain_draws(step.slot))
+            .collect();
+        let fresh_draws: Vec<bool> = fresh
+            .iter()
+            .map(|step| self.chain_draws(step.slot))
+            .collect();
         // The fresh seats' own ticket, GIVEN their tokens.
         let given = if fresh.is_empty() {
             None
@@ -4646,7 +4863,7 @@ impl AdapterModelStepExecutor {
                 .iter()
                 .map(|step| chained_step(step, CHAINED_TOKEN_GIVEN, step.token, 0))
                 .collect();
-            match self.enqueue_chained_call(&seat, &calls)? {
+            match self.enqueue_chained_call(&seat, &calls, &fresh_draws)? {
                 Some(ticket) => Some(ticket),
                 None => {
                     self.chained = live;
@@ -4667,21 +4884,24 @@ impl AdapterModelStepExecutor {
                 }
             })
             .collect();
-        let next = match self.enqueue_chained_call(&seat, &after) {
+        let next = match self.enqueue_chained_call(&seat, &after, &draws) {
             Ok(next) => next,
             Err(refusal) => {
                 if let Some(live) = &live {
-                    let _ =
-                        self.collect_chained(live.ticket, live.entries.len(), &|index: usize| {
+                    let _ = self.collect_chained(
+                        live.ticket,
+                        &Self::entry_draws(&live.entries),
+                        &|index: usize| {
                             live.entries
                                 .get(index)
                                 .map_or((u32::MAX, u64::MAX), |entry| {
                                     (entry.slot.get(), entry.position)
                                 })
-                        });
+                        },
+                    );
                 }
                 if let Some(ticket) = given {
-                    let _ = self.collect_chained(ticket, fresh.len(), &|index: usize| {
+                    let _ = self.collect_chained(ticket, &fresh_draws, &|index: usize| {
                         fresh.get(index).map_or((u32::MAX, u64::MAX), |step| {
                             (step.slot.get(), step.position)
                         })
@@ -4696,13 +4916,17 @@ impl AdapterModelStepExecutor {
         };
         // Collect: the live round's picks, the fresh seats' picks.
         let live_picks = live.as_ref().map(|live| {
-            self.collect_chained(live.ticket, live.entries.len(), &|index: usize| {
-                live.entries
-                    .get(index)
-                    .map_or((u32::MAX, u64::MAX), |entry| {
-                        (entry.slot.get(), entry.position)
-                    })
-            })
+            self.collect_chained(
+                live.ticket,
+                &Self::entry_draws(&live.entries),
+                &|index: usize| {
+                    live.entries
+                        .get(index)
+                        .map_or((u32::MAX, u64::MAX), |entry| {
+                            (entry.slot.get(), entry.position)
+                        })
+                },
+            )
         });
         // **a refused collect is read before the next word** (the shared refusal rule's assessment of 2026-11-19: the
         // device's reason record is its LAST refusal, and this road ran its other collects, the cleanup's too, before
@@ -4716,7 +4940,7 @@ impl AdapterModelStepExecutor {
             _ => None,
         };
         let given_picks = given.map(|ticket| {
-            self.collect_chained(ticket, fresh.len(), &|index: usize| {
+            self.collect_chained(ticket, &fresh_draws, &|index: usize| {
                 fresh.get(index).map_or((u32::MAX, u64::MAX), |step| {
                     (step.slot.get(), step.position)
                 })
@@ -4731,7 +4955,7 @@ impl AdapterModelStepExecutor {
             // The step after read picks that were never written: it is collected and discarded and
             // every seat of the round is uncertain.
             if let Some(next) = next {
-                let _ = self.collect_chained(next, steps.len(), &|index: usize| {
+                let _ = self.collect_chained(next, &draws, &|index: usize| {
                     steps.get(index).map_or((u32::MAX, u64::MAX), |step| {
                         (step.slot.get(), step.position + 1)
                     })
@@ -4766,20 +4990,15 @@ impl AdapterModelStepExecutor {
             );
             return Err(refused);
         }
-        let live_picks: Vec<RowPick> = live_picks
-            .and_then(Result::ok)
-            .unwrap_or_default()
-            .iter()
-            .map(row_pick)
-            .collect();
+        let live_picks: Vec<ChainPick> = live_picks.and_then(Result::ok).unwrap_or_default();
         let given_picks = given_picks.and_then(Result::ok).unwrap_or_default();
-        let mut picks: Vec<RowPick> = Vec::with_capacity(steps.len());
+        let mut picks: Vec<ChainPick> = Vec::with_capacity(steps.len());
         let mut next_fresh = given_picks.iter();
         for source in &taken {
             let pick = match source {
                 Source::Live(index) => live_picks.get(*index).copied(),
-                Source::Adopted(pick) => Some(*pick),
-                Source::Fresh => next_fresh.next().map(row_pick),
+                Source::Adopted(pick) => Some(ChainPick::Greedy(*pick)),
+                Source::Fresh => next_fresh.next().copied(),
             };
             let Some(pick) = pick else {
                 self.poison_entries(
@@ -4810,11 +5029,14 @@ impl AdapterModelStepExecutor {
                 .map(|(index, entry)| {
                     (
                         *entry,
-                        live_picks.get(index).copied().unwrap_or(RowPick {
-                            token: GreedyPickRepr::NONE_TOKEN,
-                            candidates: 0,
-                            value: f32::NAN,
-                        }),
+                        live_picks.get(index).map_or(
+                            RowPick {
+                                token: GreedyPickRepr::NONE_TOKEN,
+                                candidates: 0,
+                                value: f32::NAN,
+                            },
+                            adopted_pick,
+                        ),
                     )
                 })
                 .unzip();
@@ -4828,10 +5050,12 @@ impl AdapterModelStepExecutor {
             let entries: Vec<ChainEntry> = steps
                 .iter()
                 .zip(&picks)
-                .map(|(step, pick)| ChainEntry {
+                .zip(&draws)
+                .map(|((step, pick), draws)| ChainEntry {
                     slot: step.slot,
                     position: step.position + 1,
-                    token: pick.token,
+                    token: pick.token(),
+                    sampled: *draws,
                 })
                 .collect();
             // A row of nothing but NaN leaves its seat's step after it reading no token: that row
@@ -5225,6 +5449,12 @@ impl AdapterModelStepExecutor {
     #[cfg(test)]
     pub(crate) fn chained_discovery(&self) -> Option<bool> {
         self.chained_offered
+    }
+
+    /// What this executor has discovered about group 41's chained sampled picks (ABI 70).
+    #[cfg(test)]
+    pub(crate) fn chained_sampled_discovery(&self) -> Option<bool> {
+        self.chained_sampled_offered
     }
 
     /// Whether a chained step is in flight, and the position it runs at.
@@ -7296,7 +7526,10 @@ impl AdapterModelStepExecutor {
             && let Some(pick) = picks.pop()
         {
             self.last_slot = Some(slot);
-            self.delivered_pick = Some(pick);
+            match pick {
+                ChainPick::Greedy(pick) => self.delivered_pick = Some(pick),
+                ChainPick::Sampled(pick) => self.delivered_sampled = Some(pick),
+            }
             return Ok(Vec::new());
         }
         self.settle_chain();
@@ -10178,7 +10411,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             && let Some(picks) = self.chain_round(steps)?
         {
             for (step, pick) in steps.iter().zip(picks) {
-                self.prepared.hold_pick(*step, pick);
+                match pick {
+                    ChainPick::Greedy(pick) => self.prepared.hold_pick(*step, pick),
+                    ChainPick::Sampled(pick) => self.prepared.hold_sampled(*step, pick),
+                }
             }
             return Ok(steps.len());
         }

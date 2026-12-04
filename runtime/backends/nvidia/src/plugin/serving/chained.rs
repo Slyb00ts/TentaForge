@@ -30,7 +30,7 @@ use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use std::io;
 use std::time::Duration;
 use tenta_device::plugin::repr::{CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr};
-use tenta_pool_runtime::tickets::{ChainedAsk, ChainedRounds, StepPoll, TicketKey};
+use tenta_pool_runtime::tickets::{ChainedAsk, ChainedPick, ChainedRounds, StepPoll, TicketKey};
 
 /// **What the card holds of a chained round**: its pass, the pick slot its pick kernel writes, and when its enqueue
 /// began (the occupancy where the card answers no device time).
@@ -81,6 +81,7 @@ impl ChainedBook {
     pub(crate) fn hold_a_failed_round(&mut self, key: TicketKey) {
         self.rounds.start(
             key,
+            tenta_pool_runtime::ChainedWord::Greedy,
             Vec::new(),
             Err(NvidiaRefusal::InvalidCall("a round the test held")),
         );
@@ -95,14 +96,16 @@ impl ChainedBook {
 }
 
 /// A pass's records, as the shared book reads them.
-fn picks(records: Vec<[u32; 4]>) -> Vec<GreedyPickRepr> {
+fn picks(records: Vec<[u32; 4]>) -> Vec<ChainedPick> {
     records
         .into_iter()
-        .map(|[token, candidates, value, reserved]| GreedyPickRepr {
-            token,
-            candidates,
-            value,
-            reserved,
+        .map(|[token, candidates, value, reserved]| {
+            ChainedPick::Greedy(GreedyPickRepr {
+                token,
+                candidates,
+                value,
+                reserved,
+            })
         })
         .collect()
 }
@@ -112,7 +115,7 @@ fn picks(records: Vec<[u32; 4]>) -> Vec<GreedyPickRepr> {
 fn settle_round<E: StepEngine>(
     engine: &E,
     pass: &ChainedPass,
-) -> io::Result<(Vec<GreedyPickRepr>, Duration)> {
+) -> io::Result<(Vec<ChainedPick>, Duration)> {
     let records = engine
         .collect_greedy(&pass.flight, pass.pick_slot)
         .map_err(into_io)?;
@@ -192,6 +195,8 @@ impl<E: StepEngine> ServedModel<E> {
                 token: step.token,
                 position: step.position,
                 previous: step.token_source == CHAINED_TOKEN_PREVIOUS_PICK,
+                // the card answers no chained sampled pick (`chained-sampled` undeclared)
+                sampled: false,
             })
             .collect();
         // the staged seat's step reads the tier layer by layer and is waited: it is never chained (decision 8)
@@ -276,6 +281,7 @@ impl<E: StepEngine> ServedModel<E> {
         self.chained.next_slot += 1;
         self.chained.rounds.start(
             key,
+            tenta_pool_runtime::ChainedWord::Greedy,
             planned,
             submitted.map(|flight| ChainedPass {
                 flight,
@@ -327,7 +333,9 @@ impl<E: StepEngine> ServedModel<E> {
         let engine = &self.engine;
         let collected = self.chained.rounds.collect(
             key,
+            tenta_pool_runtime::ChainedWord::Greedy,
             answers,
+            &mut [],
             |pass| {
                 let records = engine
                     .collect_greedy(&pass.flight, pass.pick_slot)

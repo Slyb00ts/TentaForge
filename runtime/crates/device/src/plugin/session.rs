@@ -2819,6 +2819,51 @@ impl ExecutionFront {
             })
     }
 
+    /// **Accepts greedy and sampled steps under `ticket` and returns at once (ABI 70 group 41).** `kinds[i]` is `1`
+    /// for a greedy pick and `2` for a sampled pick under `params[i]`; a step may read the pick its seat's previous
+    /// chained step wrote, of either kind. A backend that does not declare `chained-sampled` answers
+    /// `CAPABILITY_WITHOUT_FUNCTION`.
+    pub fn enqueue_step_picks(
+        &self,
+        executable: &ExecutableFront,
+        seat: &crate::plugin::repr::SeatContextRepr,
+        steps: &[crate::plugin::repr::ChainedStepRepr],
+        kinds: &[u8],
+        params: &[crate::plugin::repr::SamplingParamsRepr],
+        ticket: u64,
+    ) -> PluginResult<()> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::EnqueueStepPicks,
+        )?;
+        executable.check(GroupFunction::EnqueueStepPicks)?;
+        self.session
+            .call(GroupFunction::EnqueueStepPicks, |adapter| {
+                adapter.enqueue_step_picks(executable.handle, seat, steps, kinds, params, ticket)
+            })
+    }
+
+    /// **Waits for a ticket of `enqueue_step_picks` and writes its greedy and sampled picks, then retires it (ABI 70).**
+    pub fn collect_step_picks(
+        &self,
+        executable: &ExecutableFront,
+        ticket: u64,
+        greedy: &mut [crate::plugin::repr::GreedyPickRepr],
+        sampled: &mut [crate::plugin::repr::SampledPickRepr],
+    ) -> PluginResult<u64> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::CollectStepPicks,
+        )?;
+        executable.check(GroupFunction::CollectStepPicks)?;
+        self.session
+            .call(GroupFunction::CollectStepPicks, |adapter| {
+                adapter.collect_step_picks(executable.handle, ticket, greedy, sampled)
+            })
+    }
+
     /// **Where a ticket stands (ABI 36 group 35).** Never retires the ticket.
     pub fn poll_step(
         &self,

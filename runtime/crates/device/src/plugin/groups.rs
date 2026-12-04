@@ -504,6 +504,11 @@ capability_predicates! {
     /// The adapter's encode word answers the first position's final hidden state (`ENCODE_OUTPUT_FIRST_HIDDEN`, ABI 68,
     /// ADR-0013 amendment of 2026-12-01). Declared only beside `model-encode`; it gates no group, only that output code.
     ModelEncodeFirst = 56 => "model-encode-first",
+    /// Chained sampled picks (ABI 70, ADR-0013 amendment of 2026-12-04): `enqueue_step_picks` and `collect_step_picks` in
+    /// group 41, both mandatory under it and declared only beside `chained-greedy` and `sampled-rows`. A chained step
+    /// answers its greedy or its sampled pick, each bit for bit `step_sampled`'s. A plugin that declares it absent chains
+    /// greedy steps only and a sampled step takes the unchained road; a worker-hosted plugin declares it absent.
+    ChainedSampled = 57 => "chained-sampled",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -833,6 +838,9 @@ pub enum GroupFunction {
     // The chained-greedy group's decade (ABI 44).
     EnqueueStepGreedy = 570,
     CollectStepGreedy = 571,
+    // ABI 70 appends chained sampled picks to the decade.
+    EnqueueStepPicks = 572,
+    CollectStepPicks = 573,
     // The sampled-rows group's decade (ABI 45).
     StepSampled = 580,
     VerifySampled = 581,
@@ -1062,6 +1070,8 @@ impl GroupFunction {
             Self::SynthesizeRows => "synthesize_rows",
             Self::EnqueueStepGreedy => "enqueue_step_greedy",
             Self::CollectStepGreedy => "collect_step_greedy",
+            Self::EnqueueStepPicks => "enqueue_step_picks",
+            Self::CollectStepPicks => "collect_step_picks",
             Self::StepSampled => "step_sampled",
             Self::VerifySampled => "verify_sampled",
             Self::VerifySpeculative => "verify_speculative",
@@ -1403,6 +1413,9 @@ impl GroupFunction {
             Self::EnqueueStepGreedy => DrainingAdmission::NewWork,
             // A drain, as `collect_step` is.
             Self::CollectStepGreedy => DrainingAdmission::Drain,
+            // New work and a drain, as the greedy pair are (ABI 70).
+            Self::EnqueueStepPicks => DrainingAdmission::NewWork,
+            Self::CollectStepPicks => DrainingAdmission::Drain,
             // New work, as `step_greedy` and `verify_greedy` are.
             Self::StepSampled | Self::VerifySampled => DrainingAdmission::NewWork,
             // New work, as `verify_sampled` and `draft` are.
@@ -1462,6 +1475,10 @@ impl GroupFunction {
             // words null (ABI 47).
             Self::PlanUnitTiers | Self::SetUnitHomes | Self::GetUnitTiers => {
                 Some(CapabilityPredicate::UnitTiers)
+            }
+            // A backend that chains greedy steps but no sampled one leaves both pick words null (ABI 70).
+            Self::EnqueueStepPicks | Self::CollectStepPicks => {
+                Some(CapabilityPredicate::ChainedSampled)
             }
             // A backend that hands seats out but orders their moves itself leaves the pin null (ABI 53).
             Self::PinSeat => Some(CapabilityPredicate::SeatPin),
@@ -2284,7 +2301,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
     GroupEntry {
         group: FunctionGroup::ChainedGreedy,
         name: "chained-greedy",
-        scope: "enqueue_step_greedy and collect_step_greedy: greedy decode steps accepted for a ticket, a step taking its input token from the pick the same seat's previous step wrote on the device (two live tickets a seat, only of this word), the picks written at collect (ADR-0013 amendment of 2026-11-06 on chained greedy steps)",
+        scope: "enqueue_step_greedy and collect_step_greedy: greedy decode steps accepted for a ticket, a step taking its input token from the pick the same seat's previous step wrote on the device (two live tickets a seat, only of this word), the picks written at collect (ADR-0013 amendment of 2026-11-06 on chained greedy steps); since ABI 70, under chained-sampled, enqueue_step_picks and collect_step_picks: a chained step of either kind (1 the greedy pick, 2 the sampled pick under the step's own sampling parameters), a previous pick read whichever kind wrote it, every pick bit for bit step_sampled's, records written at collect in step order within each kind (ADR-0013 amendment of 2026-12-04 on chained sampled picks)",
         // **A chain is an asynchronous greedy step**: it needs both words' own declarations.
         presence: GroupPresence::WhenAllDeclared {
             predicates: &[
@@ -2299,6 +2316,8 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
         functions: &[
             GroupFunction::EnqueueStepGreedy,
             GroupFunction::CollectStepGreedy,
+            GroupFunction::EnqueueStepPicks,
+            GroupFunction::CollectStepPicks,
         ],
     },
     GroupEntry {

@@ -35,7 +35,7 @@ use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::time::Duration;
-use tenta_device::plugin::repr::GreedyPickRepr;
+use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_device::plugin::status::Status;
 
 /// A live ticket's name: the executable's raw handle and the host's ticket number.
@@ -100,7 +100,7 @@ impl fmt::Display for TicketRefusal {
                 formatter.write_str("the chained round ahead of this one failed")
             }
             Self::RecordCount => formatter
-                .write_str("a chained pass answered another count of records than it had steps"),
+                .write_str("a chained pass answered another count of records than it had steps, or a record of another kind"),
         }
     }
 }
@@ -498,9 +498,9 @@ impl<F, E: TicketErrors> FlightSlot<F, E> {
     }
 }
 
-// ---- ABI 44 group 41: chained greedy rounds -----------------------------------------------------------------------
+// ---- ABI 44 group 41: chained rounds of greedy and (ABI 70) sampled picks -----------------------------------------
 
-/// **One step of a chained greedy ticket**, as the model admitted it.
+/// **One step of a chained ticket**, as the model admitted it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainedStep {
     /// The slot the step named, and its seat.
@@ -512,16 +512,54 @@ pub struct ChainedStep {
     /// The row of the previous ticket whose pick the step reads (`PREVIOUS_PICK`), or `None` for a step whose token the
     /// host gave.
     pub source: Option<usize>,
+    /// Whether the step answers its sampled pick (ABI 70, kind `2`) rather than its greedy pick.
+    pub sampled: bool,
 }
 
-/// **A step as the word names it**: its slot, its token, its position, and whether its token is the previous pick of
-/// its seat.
+/// **A step as the word names it**: its slot, its token, its position, whether its token is the previous pick of its
+/// seat, and whether it answers its sampled pick (ABI 70; the backend keeps the step's parameters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainedAsk {
     pub slot: u32,
     pub token: u32,
     pub position: u64,
     pub previous: bool,
+    pub sampled: bool,
+}
+
+/// **Which word enqueued a chained round** (ABI 70): `enqueue_step_greedy`'s is collected by `collect_step_greedy`
+/// only and `enqueue_step_picks`'s by `collect_step_picks` only; the other collect word is refused `INVALID` and leaves
+/// the ticket live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainedWord {
+    /// `enqueue_step_greedy` (ABI 44).
+    Greedy,
+    /// `enqueue_step_picks` (ABI 70).
+    Picks,
+}
+
+/// **A chained step's pick, of its kind** (ABI 44's greedy record, ABI 70's sampled record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainedPick {
+    Greedy(GreedyPickRepr),
+    Sampled(SampledPickRepr),
+}
+
+impl ChainedPick {
+    /// The token the pick names (`NONE_TOKEN`, `u32::MAX`, for no token, in both kinds).
+    #[must_use]
+    pub const fn token(&self) -> u32 {
+        match self {
+            Self::Greedy(pick) => pick.token,
+            Self::Sampled(pick) => pick.token,
+        }
+    }
+
+    /// Whether the pick is a sampled one.
+    #[must_use]
+    pub const fn is_sampled(&self) -> bool {
+        matches!(self, Self::Sampled(_))
+    }
 }
 
 /// Where a chained ticket's pass is.
@@ -531,7 +569,7 @@ enum ChainedState<F, R> {
     Device(F),
     /// Completed into the model's staging (another word needed the engine first): one record a step, and the device
     /// time.
-    Staged(Vec<GreedyPickRepr>, Duration),
+    Staged(Vec<ChainedPick>, Duration),
     /// Failed after it was accepted, or behind a ticket that failed.
     Failed(R),
 }
@@ -539,11 +577,12 @@ enum ChainedState<F, R> {
 #[derive(Debug)]
 struct ChainedFlight<F, R> {
     key: TicketKey,
+    word: ChainedWord,
     steps: Vec<ChainedStep>,
     state: ChainedState<F, R>,
 }
 
-/// **A model's chained greedy tickets** (ABI 44 group 41), oldest first, at most the book's
+/// **A model's chained tickets** (ABI 44 group 41, of either word since ABI 70), oldest first, at most the book's
 /// [`TicketLimits::chained`], generic over what the device holds of a pass (`F`) so the rules are tested without a
 /// device; and the `(seat, token)` picks of the ticket collected last, which a ticket behind it read on the device.
 #[derive(Debug)]
@@ -555,10 +594,18 @@ pub struct ChainedRounds<F, E: TicketErrors> {
 }
 
 /// **The record a row answers when the pick it read was no token** (the no-token rows amendment of 2026-11-06): the
-/// all-`NaN` row's record of `GreedyPickRepr::of_row`.
+/// all-`NaN` row's record of `GreedyPickRepr::of_row`, or of `SampledPickRepr::of_row` for a sampled row (whose no-token
+/// record reads no parameter).
 #[must_use]
-pub fn no_token_record() -> GreedyPickRepr {
-    GreedyPickRepr::of_row(&[f32::NAN])
+pub fn no_token_record(sampled: bool) -> ChainedPick {
+    if sampled {
+        ChainedPick::Sampled(SampledPickRepr::of_row(
+            &[f32::NAN],
+            &SamplingParamsRepr::default(),
+        ))
+    } else {
+        ChainedPick::Greedy(GreedyPickRepr::of_row(&[f32::NAN]))
+    }
 }
 
 /// What [`ChainedRounds::collect`] leaves for its seats: the steps, and the device time.
@@ -609,7 +656,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
     #[must_use]
     pub fn staged_pick(&self, row: usize) -> Option<u32> {
         match &self.flights.back()?.state {
-            ChainedState::Staged(records, _) => records.get(row).map(|record| record.token),
+            ChainedState::Staged(records, _) => records.get(row).map(ChainedPick::token),
             _ => None,
         }
     }
@@ -707,6 +754,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
                 position: ask.position,
                 reach: ask.position.saturating_add(1),
                 source,
+                sampled: ask.sampled,
             });
         }
         Ok(steps)
@@ -717,11 +765,13 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
     pub fn start(
         &mut self,
         key: TicketKey,
+        word: ChainedWord,
         steps: Vec<ChainedStep>,
         submitted: Result<F, E::Refusal>,
     ) {
         self.flights.push_back(ChainedFlight {
             key,
+            word,
             steps,
             state: match submitted {
                 Ok(flight) => ChainedState::Device(flight),
@@ -735,7 +785,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
     /// the device and answers its records.
     pub fn settle(
         &mut self,
-        mut complete: impl FnMut(F) -> io::Result<(Vec<GreedyPickRepr>, Duration)>,
+        mut complete: impl FnMut(F) -> io::Result<(Vec<ChainedPick>, Duration)>,
         refusal: impl Fn(&io::Error) -> E::Refusal,
     ) {
         let mut failed = false;
@@ -784,24 +834,29 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
         })
     }
 
-    /// **`collect_step_greedy` of `key`**: the oldest ticket only and a destination of one record a step (a refusal
-    /// of either leaves the ticket live), then its pass waited for (`complete`) or its staged records taken, a row
-    /// whose source pick was no token answered the no-token record (every other row its own pick), and the ticket
-    /// retired whatever it answers. A ticket that failed fails every ticket behind it.
+    /// **`collect_step_greedy` or `collect_step_picks` of `key`**: the oldest ticket only, collected by the word that
+    /// matches the one that enqueued it (`word`), and destinations of one record
+    /// a step of each kind, `greedy` for its greedy steps and `sampled` for its sampled ones (a refusal of either leaves
+    /// the ticket live), then its pass waited for (`complete`) or its staged records taken, each record of its step's
+    /// kind, a row whose source pick was no token answered the no-token record of its kind (every other row its own
+    /// pick), and the ticket retired whatever it answers. A ticket that failed fails every ticket behind it.
     ///
     /// # Errors
-    /// `INVALID` for a ticket that is not the oldest or destinations that are not one record a step; the pass's own
+    /// `INVALID` for a ticket that is not the oldest, the other word's collect, or destinations that are not its kinds'
+    /// records; the pass's own
     /// refusal, or the device's for a round behind a failed one.
     pub fn collect(
         &mut self,
         key: TicketKey,
-        answers: &mut [GreedyPickRepr],
-        complete: impl FnOnce(F) -> io::Result<(Vec<GreedyPickRepr>, Duration)>,
+        word: ChainedWord,
+        greedy: &mut [GreedyPickRepr],
+        sampled: &mut [SampledPickRepr],
+        complete: impl FnOnce(F) -> io::Result<(Vec<ChainedPick>, Duration)>,
         refusal: impl FnOnce(&io::Error) -> E::Refusal,
     ) -> Result<ChainedCollected, E::Refusal> {
         let Some(front) = self.flights.front() else {
             return Err(E::refusal(TicketRefusal::Malformed(
-                "collect_step_greedy of a ticket this model does not hold",
+                "a chained collect of a ticket this model does not hold",
             )));
         };
         if front.key != key {
@@ -809,14 +864,20 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
                 "the oldest chained round of this model is collected first",
             )));
         }
-        if answers.len() != front.steps.len() {
+        if front.word != word {
             return Err(E::refusal(TicketRefusal::Malformed(
-                "collect_step_greedy destinations that are not one record a step",
+                "a chained round is collected by the word that matches the one that enqueued it",
+            )));
+        }
+        let sampled_steps = front.steps.iter().filter(|step| step.sampled).count();
+        if greedy.len() != front.steps.len() - sampled_steps || sampled.len() != sampled_steps {
+            return Err(E::refusal(TicketRefusal::Malformed(
+                "chained collect destinations that are not one record a step of its kind",
             )));
         }
         let Some(flight) = self.flights.pop_front() else {
             return Err(E::refusal(TicketRefusal::Malformed(
-                "collect_step_greedy of a ticket this model does not hold",
+                "a chained collect of a ticket this model does not hold",
             )));
         };
         let answered = match flight.state {
@@ -825,11 +886,19 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
             ChainedState::Failed(failed) => Err(failed),
         };
         let (mut records, elapsed) = match answered {
-            Ok(answered) if answered.0.len() == flight.steps.len() => answered,
+            Ok(answered)
+                if answered.0.len() == flight.steps.len()
+                    && flight
+                        .steps
+                        .iter()
+                        .zip(&answered.0)
+                        .all(|(step, record)| step.sampled == record.is_sampled()) =>
+            {
+                answered
+            }
             Ok(_) => return Err(self.fail_behind(E::refusal(TicketRefusal::RecordCount))),
             Err(failed) => return Err(self.fail_behind(failed)),
         };
-        let none = no_token_record();
         for (step, record) in flight.steps.iter().zip(records.iter_mut()) {
             if step.source.is_some()
                 && self
@@ -838,16 +907,31 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
                     .find(|(seat, _)| *seat == step.seat)
                     .is_some_and(|(_, token)| *token == GreedyPickRepr::NONE_TOKEN)
             {
-                *record = none;
+                *record = no_token_record(step.sampled);
             }
         }
         self.collected = flight
             .steps
             .iter()
             .zip(&records)
-            .map(|(step, record)| (step.seat, record.token))
+            .map(|(step, record)| (step.seat, record.token()))
             .collect();
-        answers.copy_from_slice(&records);
+        // the kinds were held against the steps above, so each destination takes exactly its kind's records
+        let (mut greedy, mut sampled) = (greedy.iter_mut(), sampled.iter_mut());
+        for record in &records {
+            match record {
+                ChainedPick::Greedy(pick) => {
+                    if let Some(slot) = greedy.next() {
+                        *slot = *pick;
+                    }
+                }
+                ChainedPick::Sampled(pick) => {
+                    if let Some(slot) = sampled.next() {
+                        *slot = *pick;
+                    }
+                }
+            }
+        }
         Ok(ChainedCollected {
             steps: flight.steps,
             elapsed,
@@ -883,7 +967,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
     pub fn abandon(
         &mut self,
         key: TicketKey,
-        complete: impl FnMut(F) -> io::Result<(Vec<GreedyPickRepr>, Duration)>,
+        complete: impl FnMut(F) -> io::Result<(Vec<ChainedPick>, Duration)>,
     ) -> Vec<usize> {
         if !self.holds(key) {
             return Vec::new();

@@ -582,7 +582,19 @@ use std::fmt;
 /// answer that breaks either rule fences, on both sides and across the worker bridge (whose reply carries it after the
 /// roles). No table size, group, opcode or check changes (`PluginTables` 2352 bytes, 58 checks, 136 opcodes); ABI 68 is
 /// refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 69;
+///
+/// Version 70 (ADR-0013 amendment of 2026-12-04 on chained sampled picks) appends `enqueue_step_picks` (id 572) and
+/// `collect_step_picks` (id 573) to group 41's table (24 -> 40 bytes), mandatory under the predicate `chained-sampled`
+/// (bit 57, declared only beside `chained-greedy` and `sampled-rows`) and null without it: a chained step of kind `1`
+/// answering its greedy pick or of kind `2` its sampled pick under its own `SamplingParamsRepr` (all zero beside kind
+/// `1`; beside kind `2` admitted against the vocabulary, its position the draw's counter), a `PREVIOUS_PICK` step reading
+/// whichever pick its seat's previous chained step wrote, every pick bit for bit `step_sampled`'s, the records collected
+/// in step order within each kind, a ticket collected only by the word that matches its enqueue's (the other is
+/// `INVALID`), and a model whose engine draws no chained sampled pick answering `BUSY` with the record
+/// `CHAINED_PICKS_ABSENT`, which the host latches per model. No bridge opcode: a worker-hosted plugin declares the predicate absent. Every wrapper
+/// after group 41 moves by 16 and `PluginTables` grows 2352 -> 2368; conformance check 59
+/// `chained-sampled-follows-declaration` (59 checks), 136 opcodes; ABI 69 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 70;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

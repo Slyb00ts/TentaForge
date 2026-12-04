@@ -202,6 +202,10 @@ fn declares(
         CapabilityPredicate::RefusalReason => capabilities.refusal_reason,
         CapabilityPredicate::SpeechBatch => capabilities.speech_batch,
         CapabilityPredicate::ChainedGreedy => capabilities.chained_greedy,
+        // A chained pick is a chained greedy step with a sampled word's draw: declared only beside both (ABI 70).
+        CapabilityPredicate::ChainedSampled => {
+            capabilities.chained_sampled && capabilities.chained_greedy && capabilities.sampled_rows
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

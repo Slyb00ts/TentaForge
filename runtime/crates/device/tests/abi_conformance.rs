@@ -64,15 +64,16 @@ static POST_WAIT_DISPATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Every predicate the conforming fixture declares.
 fn declared() -> PredicateSet {
     use tenta_device::plugin::groups::CapabilityPredicate::{
-        AnyCoreInference, AsyncStep, BatchedPrefill, CacheSharing, ChainedGreedy, ComputePrecision,
-        DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery, GreedyRows,
-        GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad, ModelEncode,
-        ModelEncodeMean, ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities,
-        PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows,
-        SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft,
-        SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow,
-        StageWorkingSet, StateBinding, StateTiering, TensorComposition, TensorExchange,
-        TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
+        AnyCoreInference, AsyncStep, BatchedPrefill, CacheSharing, ChainedGreedy, ChainedSampled,
+        ComputePrecision, DeviceSpan, DiskDirectory, DurableAttemptDedupe, DurableAttemptQuery,
+        GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
+        ModelEncode, ModelEncodeMean, ModelExecutionState, ModelStepRows, PersistentTier,
+        PlacementCapabilities, PrefixTransfer, PrefixTransferAsync, RecurrentSnapshots,
+        RefusalReason, SampledRows, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
+        SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis,
+        SpeechWindow, StageWorkingSet, StateBinding, StateTiering, TensorComposition,
+        TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers,
+        WeightStreaming,
     };
     let set = PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -115,6 +116,7 @@ fn declared() -> PredicateSet {
         .with(SpeechBatch)
         .with(ChainedGreedy)
         .with(SampledRows)
+        .with(ChainedSampled)
         .with(SpeculativeSampling)
         .with(UnitTiers)
         .with(SeatImage)
@@ -124,7 +126,7 @@ fn declared() -> PredicateSet {
         .with(TensorGraphAsync);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 57);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 58);
     set
 }
 

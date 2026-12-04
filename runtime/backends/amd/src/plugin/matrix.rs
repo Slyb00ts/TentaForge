@@ -25,7 +25,8 @@ use tenta_conformance::backend_matrix::{
 use tenta_device::plugin::api::{BackendCreateInfo, BindInfoRepr, DeviceListRepr, ExecuteInfoRepr};
 use tenta_device::plugin::binding::{ExactRelocation, ExecuteRequest};
 use tenta_device::plugin::conformance::{
-    CheckOutcome, chained_greedy_follows_declaration, conformance_shape, conformance_unit_shape,
+    CheckOutcome, chained_greedy_follows_declaration, chained_sampled_follows_declaration,
+    chained_sampled_host_rules_hold, conformance_shape, conformance_unit_shape,
     precondition_digest, prefix_spill_follows_declaration,
     prefix_transfer_async_follows_declaration, refusal_reason_follows_declaration,
     seat_spill_and_stage_working_set_follow_declaration, unit_tiers_follows_declaration,
@@ -180,6 +181,9 @@ pub mod requirement {
 
     pub const CHAINED_GREEDY_DECLARED: &str = "the chained greedy words on a seat and an executable nobody holds are refused, never \
          answered and never fenced (conformance check 48)";
+
+    pub const CHAINED_SAMPLED_DECLARED: &str = "the chained sampled picks' words on a seat and an executable nobody holds are \
+         refused, never answered and never fenced, and the host's rules for them hold (conformance check 59)";
 
     pub const UNIT_TIERS_DECLARED: &str = "the unit-tier plan of the routed conformance shape is admitted or refused INVALID, and \
          a plan about no manifest or past the profile bound, homes on a load nobody began and the \
@@ -571,6 +575,42 @@ pub fn through_adapter<A: WorkerTransport>(
             world.expected_predicates() & chained_mask == chained_mask,
             &enqueued,
             &collected,
+            adapter.terminally_fenced(),
+        )),
+    );
+
+    // **Check 59** (ABI 70): the chained sampled picks' words, asked as check 48 asks the greedy ones.
+    let sampled_draw = tenta_device::plugin::repr::SamplingParamsRepr {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 0,
+        reserved: 0,
+        seed: 1,
+        position: 0,
+    };
+    let enqueued_picks = adapter.enqueue_step_picks(
+        ExecutableHandle::NULL,
+        &chained_seat,
+        &[chained_step],
+        &[tenta_device::plugin::repr::SAMPLED_KIND_SAMPLED],
+        &[sampled_draw],
+        3,
+    );
+    let mut drawn = [tenta_device::plugin::repr::SampledPickRepr::default(); 1];
+    let collected_picks =
+        adapter.collect_step_picks(ExecutableHandle::NULL, 4, &mut [], &mut drawn);
+    let sampled_mask = chained_mask
+        | (1 << CapabilityPredicate::SampledRows.bit())
+        | (1 << CapabilityPredicate::ChainedSampled.bit());
+    row(
+        ConformanceArea::CapabilityVerifier,
+        requirement::CHAINED_SAMPLED_DECLARED,
+        "chained_sampled_follows_declaration",
+        row_of(chained_sampled_follows_declaration(
+            world.expected_predicates() & sampled_mask == sampled_mask,
+            &enqueued_picks,
+            &collected_picks,
+            chained_sampled_host_rules_hold(),
             adapter.terminally_fenced(),
         )),
     );

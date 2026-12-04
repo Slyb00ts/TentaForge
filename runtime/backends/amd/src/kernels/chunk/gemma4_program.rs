@@ -394,10 +394,11 @@ impl NativePrefillEngine {
         Ok(stepped)
     }
 
-    /// **Queues a greedy decode step of Gemma 4's program behind the chained passes on the card** (ABI 44 group 41):
-    /// `tokens[i]` on `streams[i]`, whose `sources[i]` is the row of the pass before it whose pick the row reads, or
-    /// `CHAIN_SOURCE_NONE` for its own token; the admission and the preparation of [`Self::gemma4_decode_drawn`] with
-    /// every row a greedy pick, then the program's pass left on the card ([`Gemma4Engine::chained_submit`]). A pass that
+    /// **Queues a decode step of Gemma 4's program behind the chained passes on the card** (ABI 44 group 41; its sampled
+    /// rows ABI 70's): `tokens[i]` on `streams[i]`, whose `sources[i]` is the row of the pass before it whose pick the
+    /// row reads, or `CHAIN_SOURCE_NONE` for its own token, picked by `draws[i]` (greedy, or sampled under its
+    /// parameters); the admission and the preparation of [`Self::gemma4_decode_drawn`], then the program's pass left
+    /// on the card ([`Gemma4Engine::chained_submit`]). A pass that
     /// makes room on the card (a block filled back or spilled), or reads the staged seat's tier, is not chained: it
     /// waits for an ordinary step.
     ///
@@ -409,6 +410,7 @@ impl NativePrefillEngine {
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        draws: &[crate::kernels::gemma4::RowDraw],
     ) -> Result<(), crate::kernels::schedule::ChainRefused> {
         use crate::kernels::schedule::ChainRefused;
         let busy = |reason: &str| {
@@ -417,10 +419,14 @@ impl NativePrefillEngine {
                 reason.to_owned(),
             ))
         };
-        if tokens.len() != streams.len() || sources.len() != streams.len() || tokens.is_empty() {
+        if tokens.len() != streams.len()
+            || sources.len() != streams.len()
+            || draws.len() != streams.len()
+            || tokens.is_empty()
+        {
             return Err(ChainRefused::Refused(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "a chained step carries one token, one stream and one source a row",
+                "a chained step carries one token, one stream, one source and one draw a row",
             )));
         }
         if let Some(staged) = self.pool.table.staged_region()
@@ -467,7 +473,7 @@ impl NativePrefillEngine {
         }
         let view = self.gemma4_view();
         let engine = self.gemma4_engine().map_err(ChainRefused::Refused)?;
-        engine.chained_submit(&view, &stepped, sources)?;
+        engine.chained_submit(&view, &stepped, sources, draws)?;
         let seats: Vec<usize> = streams
             .iter()
             .map(|stream| stream.region as usize)
@@ -482,7 +488,7 @@ impl NativePrefillEngine {
     /// No program, no pass on the card, a wait that fails, or a pick that does not name its word.
     pub(crate) fn gemma4_complete_chained(
         &mut self,
-    ) -> io::Result<(Vec<tenta_device::plugin::repr::GreedyPickRepr>, Duration)> {
+    ) -> io::Result<(Vec<crate::kernels::gemma4::Picked>, Duration)> {
         self.gemma4_engine()?.complete_chained()
     }
 

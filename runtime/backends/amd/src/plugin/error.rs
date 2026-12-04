@@ -495,6 +495,11 @@ pub enum AmdPluginRefusal {
     /// host runs the round unchained. Recorded as the device's last reason (ABI 42 group 39), so a
     /// refused round names its cause.
     ChainedRoundBusy(String),
+    /// ABI 70 group 41: `enqueue_step_picks` with a sampled step on a model whose engine draws no
+    /// chained sampled pick. `BUSY`, unfenced: nothing moved. Recorded as the whole sentence
+    /// [`tenta_device::plugin::repr::CHAINED_PICKS_ABSENT`], which the host reads once and then
+    /// runs this model's sampled rounds unchained without asking again.
+    ChainedPicksAbsent,
 }
 
 /// **A refusal carried through an engine's `io::Error`** (a tensor group's or a span's word answered
@@ -619,7 +624,8 @@ impl AmdPluginRefusal {
             | Self::VerifyRoomHeld(_)
             | Self::SpeechSeatHeld(_)
             | Self::StepInFlight(_)
-            | Self::ChainedRoundBusy(_) => RefusalClass::Busy,
+            | Self::ChainedRoundBusy(_)
+            | Self::ChainedPicksAbsent => RefusalClass::Busy,
             Self::PrefillRowsPartial(_) | Self::PromptPartial(_) => RefusalClass::Partial,
             Self::Device(_) | Self::OpenedIdentityInconsistent(_) | Self::SpannedModelFenced(_) => {
                 RefusalClass::DeviceLost
@@ -688,6 +694,8 @@ impl AmdPluginRefusal {
             Self::ChainedRoundBusy(_) | Self::TransferPending(_) => {
                 ReasonRule::Fixed(Reason::OTHER)
             }
+            // the model's answer for good, its whole sentence (ABI 70): the host latches it
+            Self::ChainedPicksAbsent => ReasonRule::Fixed(Reason::OTHER),
             // the manager's own fault: no room and no request's error, whatever its sentence says
             Self::PoolFault(_) => ReasonRule::Fixed(Reason::OTHER),
             // a pool or a range no room can grow: the host waits on it
@@ -912,6 +920,9 @@ impl std::fmt::Display for AmdPluginRefusal {
                     formatter,
                     "a chained greedy round cannot be queued now: {reason}"
                 )
+            }
+            Self::ChainedPicksAbsent => {
+                formatter.write_str(tenta_device::plugin::repr::CHAINED_PICKS_ABSENT)
             }
             Self::SpannedModelFenced(cause) => write!(
                 formatter,

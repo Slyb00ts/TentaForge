@@ -1290,15 +1290,27 @@ impl LoadedModel {
 fn complete_chained_on(
     engine: &mut ResidentEngine,
     stages: &mut [ResidentEngine],
-) -> io::Result<(
-    Vec<tenta_device::plugin::repr::GreedyPickRepr>,
-    std::time::Duration,
-)> {
+) -> io::Result<(Vec<tenta_pool_runtime::ChainedPick>, std::time::Duration)> {
+    use tenta_pool_runtime::ChainedPick;
+    let greedy = |records: Vec<tenta_device::plugin::repr::GreedyPickRepr>| {
+        records.into_iter().map(ChainedPick::Greedy).collect()
+    };
     let complete = |engine: &mut ResidentEngine| match engine {
         ResidentEngine::Mixed(engine) => engine
             .complete_chained()
-            .map(|answer| (answer.records, answer.elapsed)),
-        ResidentEngine::Dense(engine) => engine.gemma4_complete_chained(),
+            .map(|answer| (greedy(answer.records), answer.elapsed)),
+        ResidentEngine::Dense(engine) => {
+            engine.gemma4_complete_chained().map(|(records, elapsed)| {
+                let picks = records
+                    .into_iter()
+                    .map(|record| match record {
+                        crate::kernels::gemma4::Picked::Greedy(pick) => ChainedPick::Greedy(pick),
+                        crate::kernels::gemma4::Picked::Sampled(pick) => ChainedPick::Sampled(pick),
+                    })
+                    .collect();
+                (picks, elapsed)
+            })
+        }
         _ => Err(io::Error::other(
             "a chained round on an engine that chains none",
         )),
@@ -1340,6 +1352,15 @@ impl LoadedModel {
             && self.images.is_none()
     }
 
+    /// **Whether this model's chained steps may answer sampled picks** (ABI 70): Gemma 4's program, whose wave draws a
+    /// row on the card where the vocabulary is within the sampled pick program's reach (as its unchained step does,
+    /// `gemma4_answers`). The mixed engine and a tensor group chain greedy picks only.
+    pub(crate) fn chains_sampled(&self) -> bool {
+        self.chains_steps()
+            && self.chains_gemma4()
+            && self.vocabulary <= crate::kernels::schedule::SAMPLED_PICK_MOST_ELEMENTS
+    }
+
     /// **Whether this model is Gemma 4's program whole on one card** (ABI 44 group 41): the dense engine's Gemma 4
     /// program chains its greedy steps as the mixed engine does, its pass left on the card behind the one before it.
     fn chains_gemma4(&self) -> bool {
@@ -1373,18 +1394,42 @@ impl LoadedModel {
         }
     }
 
-    /// **`enqueue_step_greedy` on this model** (ABI 44 group 41): the steps admitted against the
-    /// live rounds (`PREVIOUS_PICK` behind the newest round of its seat and at the position that
-    /// round leaves it at), every seat acquired, outside a verify and inside the window, then the
-    /// round queued on the card behind the one in flight. Every refusal before the card has no
+    /// **`enqueue_step_greedy` or `enqueue_step_picks` on this model** (ABI 44 group 41; ABI 70):
+    /// the steps admitted against the live rounds (`PREVIOUS_PICK` behind the newest round of its
+    /// seat and at the position that round leaves it at), every seat acquired, outside a verify and
+    /// inside the window, then the round queued on the card behind the one in flight. `draws[i]` is
+    /// step `i`'s sampling parameters where it answers its sampled pick (`None` its greedy pick):
+    /// a model that chains no sampled pick ([`Self::chains_sampled`]) answers a round with one an
+    /// ordinary `BUSY`, and the host runs it unchained. Every refusal before the card has no
     /// effect; a round that fails at its submission is the ticket's failure, answered at collect.
     /// The seats' written positions and occupancy move at collect.
     pub(crate) fn enqueue_chained(
         &mut self,
         key: super::async_step::TicketKey,
+        word: tenta_pool_runtime::ChainedWord,
         steps: &[tenta_device::plugin::repr::ChainedStepRepr],
+        draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
     ) -> AmdPluginResult<()> {
+        use crate::kernels::gemma4::RowDraw;
         use crate::kernels::schedule::{CHAIN_SOURCE_NONE, ChainRefused};
+        if draws.len() != steps.len() {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "a chained round of another count of draws than steps",
+            ));
+        }
+        let vocabulary = u32::try_from(self.vocabulary).unwrap_or(u32::MAX);
+        if draws
+            .iter()
+            .flatten()
+            .any(|params| params.admit(vocabulary).is_err())
+        {
+            return Err(AmdPluginRefusal::MalformedStruct("SamplingParamsRepr"));
+        }
+        // **the model's answer for good** (ABI 70): an engine that draws no chained sampled pick says
+        // so once the round is admitted, before any wait, and the host asks this model no more
+        if draws.iter().any(Option::is_some) && !self.chains_sampled() {
+            return Err(AmdPluginRefusal::ChainedPicksAbsent);
+        }
         if !self.chains_steps() {
             return Err(AmdPluginRefusal::StepInFlight(
                 "this model's engine chains no greedy step",
@@ -1398,12 +1443,14 @@ impl LoadedModel {
         self.admit_vocabulary_head()?;
         let asks: Vec<super::async_step::ChainedAsk> = steps
             .iter()
-            .map(|step| super::async_step::ChainedAsk {
+            .zip(draws)
+            .map(|(step, draw)| super::async_step::ChainedAsk {
                 slot: step.slot,
                 token: step.token,
                 position: step.position,
                 previous: step.token_source
                     == tenta_device::plugin::repr::CHAINED_TOKEN_PREVIOUS_PICK,
+                sampled: draw.is_some(),
             })
             .collect();
         let planned = self
@@ -1461,7 +1508,7 @@ impl LoadedModel {
         }
         if self.chains_on_the_group() {
             self.tensor_enqueue_chained(&tokens, &streams, &sources)?;
-            self.chained.start(key, planned, Ok(()));
+            self.chained.start(key, word, planned, Ok(()));
             return Ok(());
         }
         let submitted = match &mut self.engine {
@@ -1469,7 +1516,11 @@ impl LoadedModel {
                 engine.decode_chained_submit(&tokens, &streams, &sources)
             }
             ResidentEngine::Dense(engine) => {
-                engine.gemma4_chained_submit(&tokens, &streams, &sources)
+                let draws: Vec<RowDraw> = draws
+                    .iter()
+                    .map(|draw| draw.map_or(RowDraw::Greedy, RowDraw::Sampled))
+                    .collect();
+                engine.gemma4_chained_submit(&tokens, &streams, &sources, &draws)
             }
             _ => {
                 return Err(AmdPluginRefusal::StepInFlight(
@@ -1478,11 +1529,11 @@ impl LoadedModel {
             }
         };
         match submitted {
-            Ok(()) => self.chained.start(key, planned, Ok(())),
+            Ok(()) => self.chained.start(key, word, planned, Ok(())),
             Err(ChainRefused::Refused(error)) => return Err(chained_refusal(&error)),
             Err(ChainRefused::Failed(error)) => {
                 self.chained
-                    .start(key, planned, Err(device_refusal(&error)));
+                    .start(key, word, planned, Err(device_refusal(&error)));
             }
         }
         Ok(())
@@ -1556,21 +1607,27 @@ impl LoadedModel {
         )
     }
 
-    /// **`collect_step_greedy` of `key`** (ABI 44 group 41): the oldest round and one record a step
-    /// (a refusal of either leaves the ticket live), its pass waited for and its records answered,
-    /// and its seats moved as `step_greedy` moves them on return: each written through its step's
-    /// position, reporting the pass's device time. A failed round leaves its seats unknown.
+    /// **`collect_step_greedy` or `collect_step_picks` of `key`** (ABI 44 group 41; ABI 70): the
+    /// oldest round and one record a step of its kind, `greedy` for its greedy steps and `sampled`
+    /// for its sampled ones (a refusal of either leaves the ticket live), its pass waited for and
+    /// its records answered, and its seats moved as `step_greedy` moves them on return: each
+    /// written through its step's position, reporting the pass's device time. A failed round leaves
+    /// its seats unknown.
     pub(crate) fn collect_chained(
         &mut self,
         key: super::async_step::TicketKey,
-        answers: &mut [tenta_device::plugin::repr::GreedyPickRepr],
+        word: tenta_pool_runtime::ChainedWord,
+        greedy: &mut [tenta_device::plugin::repr::GreedyPickRepr],
+        sampled: &mut [tenta_device::plugin::repr::SampledPickRepr],
     ) -> AmdPluginResult<u64> {
         let seats = self.chained.seats_of(key);
         let (engine, stages) = (&mut self.engine, &mut self.stages);
         let mut card_failed = false;
         let collected = self.chained.collect(
             key,
-            answers,
+            word,
+            greedy,
+            sampled,
             |()| {
                 let answered = complete_chained_on(engine, stages);
                 card_failed = answered.is_err();

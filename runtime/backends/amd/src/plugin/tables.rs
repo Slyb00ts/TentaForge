@@ -4558,7 +4558,7 @@ pub fn async_step_table() -> tenta_device::plugin::api::AsyncStepApi {
 }
 
 // ABI 44 group 41 (ADR-0013 amendments of 2026-11-06): chained greedy rounds. The tickets and the
-// rounds in flight are the executor's ([`executor::enqueue_step_greedy_async`],
+// rounds in flight are the executor's ([`executor::enqueue_chained_async`],
 // [`tenta_pool_runtime::ChainedRounds`]); these are the C words.
 
 /// `enqueue_step_greedy` (function 570): the steps copied and admitted, and the round queued on the
@@ -4581,7 +4581,15 @@ extern "C" fn enqueue_step_greedy(
         if steps.is_empty() {
             return Status::INVALID;
         }
-        match executor::enqueue_step_greedy_async(executable, &seat, &steps, ticket) {
+        let draws = vec![None; steps.len()];
+        match executor::enqueue_chained_async(
+            executable,
+            &seat,
+            &steps,
+            &draws,
+            ticket,
+            GroupFunction::EnqueueStepGreedy,
+        ) {
             Ok(()) => Status::OK,
             Err(refusal) => refusal.status(),
         }
@@ -4601,7 +4609,13 @@ extern "C" fn collect_step_greedy(
             return Status::INVALID;
         }
         let Some(collected) = ffi::with_out_values(answers, |records| {
-            executor::collect_step_greedy_async(executable, ticket, records)
+            executor::collect_chained_async(
+                executable,
+                ticket,
+                tenta_pool_runtime::ChainedWord::Greedy,
+                records,
+                &mut [],
+            )
         }) else {
             return Status::INVALID;
         };
@@ -4619,7 +4633,90 @@ pub fn chained_greedy_table() -> tenta_device::plugin::api::ChainedGreedyApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::ChainedGreedyApi>(),
         enqueue_step_greedy: Some(enqueue_step_greedy),
         collect_step_greedy: Some(collect_step_greedy),
+        enqueue_step_picks: Some(enqueue_step_picks),
+        collect_step_picks: Some(collect_step_picks),
     }
+}
+
+/// `enqueue_step_picks` (function 572, ABI 70): `enqueue_step_greedy` with a kind and a parameter
+/// record a step, admitted by the hosts' own `admit_enqueue_step_picks_request`; a step of kind `2`
+/// answers its sampled pick under its parameters. A model that chains no sampled pick answers a
+/// round with one `BUSY` with no effect.
+extern "C" fn enqueue_step_picks(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    steps: SliceRepr<tenta_device::plugin::repr::ChainedStepRepr>,
+    kinds: SliceRepr<u8>,
+    params: SliceRepr<SamplingParams>,
+    ticket: u64,
+) -> Status {
+    core_ffi::guard(|| {
+        let function = GroupFunction::EnqueueStepPicks;
+        let seat = match model_in(seat) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let Ok(steps) = core_ffi::read_slice(function, steps) else {
+            return Status::INVALID;
+        };
+        let Ok(kinds) = core_ffi::read_slice(function, kinds) else {
+            return Status::INVALID;
+        };
+        let Ok(params) = core_ffi::read_slice(function, params) else {
+            return Status::INVALID;
+        };
+        if tenta_device::plugin::hosting::admit_enqueue_step_picks_request(
+            &steps, &kinds, &params, function,
+        )
+        .is_err()
+        {
+            return Status::INVALID;
+        }
+        let draws: Vec<Option<SamplingParams>> = kinds
+            .iter()
+            .zip(&params)
+            .map(|(kind, params)| {
+                (*kind == tenta_device::plugin::repr::SAMPLED_KIND_SAMPLED).then_some(*params)
+            })
+            .collect();
+        match executor::enqueue_chained_async(executable, &seat, &steps, &draws, ticket, function) {
+            Ok(()) => Status::OK,
+            Err(refusal) => refusal.status(),
+        }
+    })
+}
+
+/// `collect_step_picks` (function 573, ABI 70): waits for the oldest round, writes one record a
+/// step into the destination of its kind, then retires the ticket. Destinations of the wrong
+/// lengths are refused and leave the ticket live.
+extern "C" fn collect_step_picks(
+    executable: ExecutableHandle,
+    ticket: u64,
+    greedy: MutSliceRepr<GreedyPick>,
+    sampled: MutSliceRepr<SampledPick>,
+    out: *mut u64,
+) -> Status {
+    core_ffi::guard(|| {
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let collected = with_out_picks(greedy, |records| {
+            with_out_sampled(sampled, |drawn| {
+                executor::collect_chained_async(
+                    executable,
+                    ticket,
+                    tenta_pool_runtime::ChainedWord::Picks,
+                    records,
+                    drawn,
+                )
+            })
+        });
+        match collected {
+            Some(Some(Ok(delivered))) => answer(out, delivered),
+            Some(Some(Err(status))) => status,
+            _ => Status::INVALID,
+        }
+    })
 }
 
 // ---- ABI 42 group 39: why a device refused -------------------------------------------------------

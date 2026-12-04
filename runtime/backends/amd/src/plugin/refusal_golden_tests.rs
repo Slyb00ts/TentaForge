@@ -103,6 +103,7 @@ fn label(refusal: &AmdPluginRefusal) -> &'static str {
         R::SpeechSeatHeld(_) => "SpeechSeatHeld",
         R::StepInFlight(_) => "StepInFlight",
         R::ChainedRoundBusy(_) => "ChainedRoundBusy",
+        R::ChainedPicksAbsent => "ChainedPicksAbsent",
     }
 }
 
@@ -270,6 +271,7 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
         R::SpeechSeatHeld(text("a seat that holds a cross region")),
         R::StepInFlight("a plain step is in flight"),
         R::ChainedRoundBusy(text("card 1: a seat that cannot chain")),
+        R::ChainedPicksAbsent,
     ]
 }
 
@@ -1012,6 +1014,7 @@ variant:SpeechInputRefused	invalid	other	"the speech word refused: image-rows-pa
 variant:SpeechSeatHeld	busy	-	-	"the speech seat is held: a seat that holds a cross region"
 variant:StepInFlight	busy	other	"a step is in flight: a plain step is in flight"	"a step is in flight: a plain step is in flight"
 variant:ChainedRoundBusy	busy	other	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"
+variant:ChainedPicksAbsent	busy	other	"chained-picks-absent: this model's engine draws no chained sampled pick"	"chained-picks-absent: this model's engine draws no chained sampled pick"
 device_refusal:other	device-lost	other	"device refused: a queue fault"	"device refused: a queue fault"
 load_refusal:other	device-lost	other	"device refused: a queue fault"	"device refused: a queue fault"
 verify_refusal:other	device-lost	other	"device refused: a queue fault"	"device refused: a queue fault"
@@ -1414,6 +1417,8 @@ prefill_rows_failure:StepInFlight:false	busy	other	"a step is in flight: a plain
 prefill_rows_failure:StepInFlight:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a step is in flight: a plain step is in flight"	"a batched prefill failed after it began to run and its seats are abandoned: a step is in flight: a plain step is in flight"
 prefill_rows_failure:ChainedRoundBusy:false	busy	other	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"	"a chained greedy round cannot be queued now: card 1: a seat that cannot chain"
 prefill_rows_failure:ChainedRoundBusy:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a chained greedy round cannot be queued now: card 1: a seat that cannot chain"	"a batched prefill failed after it began to run and its seats are abandoned: a chained greedy round cannot be queued now: card 1: a seat that cannot chain"
+prefill_rows_failure:ChainedPicksAbsent:false	busy	other	"chained-picks-absent: this model's engine draws no chained sampled pick"	"chained-picks-absent: this model's engine draws no chained sampled pick"
+prefill_rows_failure:ChainedPicksAbsent:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: chained-picks-absent: this model's engine draws no chained sampled pick"	"a batched prefill failed after it began to run and its seats are abandoned: chained-picks-absent: this model's engine draws no chained sampled pick"
 graph:Invalid("content hash")	invalid	other	"the graph call is malformed: content hash"
 graph:Unsupported("profile version")	unsupported	other	"the graph load is not run here: profile version"
 graph:Unsupported("a Cast between these types")	unsupported	unsupported-format	"the graph load is not run here: a Cast between these types"

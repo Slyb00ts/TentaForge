@@ -1712,6 +1712,33 @@ pub trait TrustedModelTransport {
         answers: &mut [crate::plugin::repr::GreedyPickRepr],
     ) -> PluginResult<u64>;
 
+    /// **[`Self::enqueue_step_greedy`] with a kind and a parameter record a step** (ABI 70): `kinds[i]` is `1` for a
+    /// step answering its greedy pick and `2` for one answering its sampled pick under `params[i]`. Refused before any
+    /// effect: everything [`admit_enqueue_step_picks_request`] refuses (`MalformedBuffer`) and every rule of
+    /// [`Self::enqueue_step_greedy`], whose per-seat rule counts the tickets of both chained words alike. The backend's
+    /// own `BUSY` passes through.
+    fn enqueue_step_picks(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        steps: &[crate::plugin::repr::ChainedStepRepr],
+        kinds: &[u8],
+        params: &[crate::plugin::repr::SamplingParamsRepr],
+        ticket: u64,
+    ) -> PluginResult<()>;
+
+    /// **Waits for a ticket of [`Self::enqueue_step_picks`] and writes its picks** (ABI 70): one greedy record a step of
+    /// kind `1` into `greedy` and one sampled record a step of kind `2` into `sampled`, each in step order, then retires
+    /// it. A ticket of another word is `INVALID`; destinations that are not the ticket's counts are `MalformedBuffer`
+    /// and leave it live; an answer of another count, or a record that breaks its own `admit`, fences.
+    fn collect_step_picks(
+        &mut self,
+        executable: ExecutableHandle,
+        ticket: u64,
+        greedy: &mut [crate::plugin::repr::GreedyPickRepr],
+        sampled: &mut [crate::plugin::repr::SampledPickRepr],
+    ) -> PluginResult<u64>;
+
     // ---- a vision tower lent to a text model (ABI 38 group 36, ADR-0065) ---------------------
 
     /// **Pairs a vision tower model with a text model**, slot for slot of their workspaces: text
@@ -2067,6 +2094,9 @@ enum AsyncTicketKind {
     Encode,
     /// An `enqueue_step_greedy` of this many steps (ABI 44).
     Chained(usize),
+    /// An `enqueue_step_picks` of this many greedy and this many sampled steps (ABI 70): a chained ticket to the per-seat
+    /// rule, collected by its own word.
+    Picks(usize, usize),
 }
 
 struct ProbeOwner {
@@ -2644,7 +2674,10 @@ impl InProcessAdapter {
         let mut other = 0;
         for ticket in self.async_tickets.values() {
             if ticket.seat.workspace == workspace && ticket.slots.contains(&slot) {
-                if matches!(ticket.kind, AsyncTicketKind::Chained(_)) {
+                if matches!(
+                    ticket.kind,
+                    AsyncTicketKind::Chained(_) | AsyncTicketKind::Picks(..)
+                ) {
                     chained += 1;
                 } else {
                     other += 1;
@@ -10131,8 +10164,8 @@ impl TrustedModelTransport for InProcessAdapter {
                     return Err(PluginRefusal::MalformedBuffer { function });
                 }
             }
-            // A chained ticket is collected by its own word (ABI 44).
-            AsyncTicketKind::Chained(_) => {
+            // A chained ticket is collected by its own word (ABI 44, ABI 70).
+            AsyncTicketKind::Chained(_) | AsyncTicketKind::Picks(..) => {
                 return Err(PluginRefusal::PluginRefused {
                     function,
                     status: crate::plugin::status::Status::INVALID,
@@ -10173,7 +10206,9 @@ impl TrustedModelTransport for InProcessAdapter {
                 }
                 Ok(written)
             }
-            AsyncTicketKind::Chained(_) => Err(PluginRefusal::MalformedBuffer { function }),
+            AsyncTicketKind::Chained(_) | AsyncTicketKind::Picks(..) => {
+                Err(PluginRefusal::MalformedBuffer { function })
+            }
             AsyncTicketKind::Encode => {
                 // As the synchronous word: an encoder that reports no positions, or more than the
                 // region the model declares, has left a seat the host cannot describe.
@@ -10298,6 +10333,137 @@ impl TrustedModelTransport for InProcessAdapter {
         // **An `OK` answer holds its rule or fences** (as `step_greedy`'s): one record a step, each
         // admitted against no vocabulary bound (no row is carried).
         if written != steps as u64 || answers.iter().any(|answer| answer.admit(u32::MAX).is_err()) {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        Ok(written)
+    }
+
+    fn enqueue_step_picks(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        steps: &[crate::plugin::repr::ChainedStepRepr],
+        kinds: &[u8],
+        params: &[crate::plugin::repr::SamplingParamsRepr],
+        ticket: u64,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::EnqueueStepPicks;
+        let invalid = || PluginRefusal::PluginRefused {
+            function,
+            status: crate::plugin::status::Status::INVALID,
+        };
+        let busy = || PluginRefusal::PluginRefused {
+            function,
+            status: crate::plugin::status::Status::BUSY,
+        };
+        // A ticket in use is `INVALID` whatever the seat holds (ADR-0064).
+        if self
+            .async_tickets
+            .contains_key(&(executable.0.raw, executable.0.generation, ticket))
+        {
+            return Err(invalid());
+        }
+        // not `admit_seat_call`, for `enqueue_step_greedy`'s reason
+        self.require(function)?;
+        seat.admit(function)?;
+        self.admit_seat_owner(
+            seat.model,
+            seat.workspace,
+            seat.security,
+            seat.device_incarnation,
+            function,
+        )?;
+        let (greedy, sampled) = admit_enqueue_step_picks_request(steps, kinds, params, function)?;
+        // **The per-seat rule of ABI 44**, the tickets of both chained words counted alike: two live a seat, the second
+        // a `PREVIOUS_PICK` step behind the first.
+        for step in steps {
+            let (chained, other) = self.live_tickets_of_slot(seat.workspace, step.slot);
+            if other != 0 || chained >= 2 {
+                return Err(busy());
+            }
+            if step.token_source == crate::plugin::repr::CHAINED_TOKEN_PREVIOUS_PICK {
+                if chained == 0 {
+                    return Err(invalid());
+                }
+            } else if chained != 0 {
+                return Err(busy());
+            }
+        }
+        self.admit_new_ticket(executable, ticket, function)?;
+        let enqueue = self
+            .chained_greedy_table()?
+            .enqueue_step_picks
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let (steps_slice, kinds_slice, params_slice) = (
+            SliceRepr::of(steps),
+            SliceRepr::of(kinds),
+            SliceRepr::of(params),
+        );
+        // The steps, kinds and parameters are copied by the backend before this returns.
+        ffi::call(function, || {
+            enqueue(
+                executable,
+                seat,
+                steps_slice,
+                kinds_slice,
+                params_slice,
+                ticket,
+            )
+        })
+        .map_err(|error| self.fenced_if_uncertain(error))?;
+        self.async_tickets.insert(
+            (executable.0.raw, executable.0.generation, ticket),
+            AsyncTicket {
+                kind: AsyncTicketKind::Picks(greedy, sampled),
+                seat: *seat,
+                slots: steps.iter().map(|step| step.slot).collect(),
+            },
+        );
+        Ok(())
+    }
+
+    fn collect_step_picks(
+        &mut self,
+        executable: ExecutableHandle,
+        ticket: u64,
+        greedy: &mut [crate::plugin::repr::GreedyPickRepr],
+        sampled: &mut [crate::plugin::repr::SampledPickRepr],
+    ) -> PluginResult<u64> {
+        let function = GroupFunction::CollectStepPicks;
+        self.require_cleanup(function)?;
+        let live = self.live_ticket(executable, ticket, function)?;
+        let AsyncTicketKind::Picks(greedy_steps, sampled_steps) = live.kind else {
+            return Err(PluginRefusal::PluginRefused {
+                function,
+                status: crate::plugin::status::Status::INVALID,
+            });
+        };
+        // **One record a step of each kind**, admitted before any write.
+        if greedy.len() != greedy_steps || sampled.len() != sampled_steps {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let collect = self
+            .chained_greedy_table()?
+            .collect_step_picks
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let lost = self.loss_scope(&live.seat);
+        let (greedy_slice, sampled_slice) = (MutSliceRepr::of(greedy), MutSliceRepr::of(sampled));
+        let answer = ffi::call_out_unwitnessed(function, 0_u64, |out| {
+            collect(executable, ticket, greedy_slice, sampled_slice, out)
+        });
+        let written = match answer {
+            Ok(value) => value,
+            Err(error) => {
+                self.retire_collected(executable, ticket, &error);
+                return Err(self.settle_loss(function, error, lost));
+            }
+        };
+        self.async_tickets
+            .remove(&(executable.0.raw, executable.0.generation, ticket));
+        // **An `OK` answer holds its rule or fences**: one record a step, each admitted by its own rule against no
+        // vocabulary bound (no row is carried).
+        if !admit_step_picks_answer(written, greedy, sampled) {
             self.fence_post_callback();
             return Err(PluginRefusal::MalformedBuffer { function });
         }
@@ -12272,6 +12438,48 @@ pub fn admit_enqueue_step_greedy_request(
         }
     }
     Ok(())
+}
+
+/// **What a caller may ask an `enqueue_step_picks` for, checked before the call (ABI 70)**, in both hosting modes by
+/// this one function: everything [`admit_enqueue_step_greedy_request`] refuses of the steps, then one kind and one
+/// parameter record a step, each kind `1` (its parameters all zero) or `2` (its parameters admitted as `step_sampled`
+/// admits them where no row is carried; its `position` is the draw's counter, the host's as `step_sampled`'s is).
+/// Answers the greedy and the sampled steps counted, the records the collect owes.
+pub fn admit_enqueue_step_picks_request(
+    steps: &[crate::plugin::repr::ChainedStepRepr],
+    kinds: &[u8],
+    params: &[crate::plugin::repr::SamplingParamsRepr],
+    function: GroupFunction,
+) -> PluginResult<(usize, usize)> {
+    use crate::plugin::repr::{SAMPLED_KIND_GREEDY, SAMPLED_KIND_SAMPLED};
+    let malformed = || PluginRefusal::MalformedBuffer { function };
+    admit_enqueue_step_greedy_request(steps, function)?;
+    if kinds.len() != steps.len() || params.len() != steps.len() {
+        return Err(malformed());
+    }
+    let (mut greedy, mut sampled) = (0_usize, 0_usize);
+    for (kind, entry) in kinds.iter().zip(params) {
+        match *kind {
+            SAMPLED_KIND_GREEDY if entry.is_zero() => greedy += 1,
+            SAMPLED_KIND_SAMPLED if entry.admit(u32::MAX).is_ok() => {
+                sampled += 1;
+            }
+            _ => return Err(malformed()),
+        }
+    }
+    Ok((greedy, sampled))
+}
+
+/// **What a `collect_step_picks` may answer, checked after the call (ABI 70)**: the records of every step, and each
+/// record admitted by its own rule against no vocabulary bound (no row is carried).
+pub(crate) fn admit_step_picks_answer(
+    written: u64,
+    greedy: &[crate::plugin::repr::GreedyPickRepr],
+    sampled: &[crate::plugin::repr::SampledPickRepr],
+) -> bool {
+    written == (greedy.len() + sampled.len()) as u64
+        && greedy.iter().all(|record| record.admit(u32::MAX).is_ok())
+        && sampled.iter().all(|record| record.admit(u32::MAX).is_ok())
 }
 
 /// **What a caller may ask a `synthesize` for, checked before the call (ABI 35)**, in both hosting

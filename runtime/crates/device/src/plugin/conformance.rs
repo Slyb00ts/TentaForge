@@ -324,11 +324,19 @@ pub enum ConformanceCheck {
     /// the load refused `BUSY` while two are in flight, the two collected in the other order, and the first answers the
     /// bytes of the run alone.
     TensorGraphAsyncAnswersTheRun,
+    /// **Check 59 (ABI 70): the chained pick words follow their declaration.** With `async-step`, `greedy-rows`,
+    /// `chained-greedy`, `sampled-rows` and `chained-sampled` declared, `enqueue_step_picks` and `collect_step_picks`
+    /// refuse a seat and an executable nobody holds and a ticket nobody enqueued, never fencing; with any undeclared (and
+    /// always over the worker bridge) the host refuses them as undeclared capabilities. The **hostile case**: the host's
+    /// admission of an enqueue refuses a kind of zero or past two, parameters that are not zero beside a greedy pick,
+    /// inadmissible parameters beside a sampled pick and kind or parameter counts that are not the steps', and admits the well-formed mix; and its answer admission refuses
+    /// another count and a record that breaks its own rule.
+    ChainedSampledFollowsDeclaration,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 58] = [
+    pub const ALL: [Self; 59] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -427,6 +435,8 @@ impl ConformanceCheck {
         // Checks 57 and 58, appended in their turn (ABI 67).
         Self::TensorGraphAsyncFollowsDeclaration,
         Self::TensorGraphAsyncAnswersTheRun,
+        // Check 59, appended in its turn (ABI 70).
+        Self::ChainedSampledFollowsDeclaration,
     ];
 
     #[must_use]
@@ -506,6 +516,7 @@ impl ConformanceCheck {
             Self::DiskDirectoryFollowsDeclaration => "disk-directory-follows-declaration",
             Self::TensorGraphAsyncFollowsDeclaration => "tensor-graph-async-follows-declaration",
             Self::TensorGraphAsyncAnswersTheRun => "tensor-graph-async-answers-the-run",
+            Self::ChainedSampledFollowsDeclaration => "chained-sampled-follows-declaration",
         }
     }
 
@@ -842,6 +853,14 @@ impl ConformanceCheck {
                 "that a call in flight on a real load is answered. The words asked of a seat no load minted are refused for \
                  its ownership: what is checked is that they follow the declaration and that nothing fences; check 58 runs \
                  them on the conformance graph (ADR-0013 amendment of 2026-12-01 on graph calls in flight).",
+            ),
+            Self::ChainedSampledFollowsDeclaration => Some(
+                "that a chained pick is `step_sampled`'s pick of the same step. The suite loads no model, so every call is \
+                 refused for its handle or its ticket before the backend is reached. What IS checked: that the words follow \
+                 the declaration, that nothing fences, and the host's own admission of hostile calls and answers. A mixed \
+                 round of greedy and sampled seats chained behind itself against the unchained `step_sampled` is asked of \
+                 the fixture by the device crate's own tests in both hosting modes, and of each backend that declares the \
+                 predicate by its own card test (ADR-0013 amendment of 2026-12-04 on chained sampled picks).",
             ),
             Self::TensorGraphAsyncAnswersTheRun => Some(
                 "that the device ran the two calls at once, or that a backend's own seats hold every graph's bits in either \
@@ -1205,7 +1224,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b10_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1241,6 +1260,8 @@ impl ConformanceWorld {
             // the fixture moves a whole image over registered regions at the enqueue.
             // Bit fifty-four is ABI 66's disk directory, declared beside bit twelve because group 46's presence is
             // `WhenAllDeclared` over the pair: the fixture keeps the directory a load was set.
+            // Bit fifty-seven is ABI 70's chained sampled picks, declared beside bits forty-three and forty-four: the
+            // fixture answers a chained step's greedy or sampled pick over its synchronous step.
             // Discovery, memory-and-copy and some core-inference profile: bits zero, one and three
             // of `ComplianceScopeFlags`.
             expected_scopes: 0b0000_1011,
@@ -4311,6 +4332,100 @@ pub fn chained_greedy_follows_declaration(
         }
     }
     CheckOutcome::Held
+}
+
+/// **What check 59 admits** (ABI 70), in check 22's terms for each word: `enqueue_step_picks` on a seat context and an
+/// executable nobody holds, and `collect_step_picks` of a ticket nobody enqueued (undeclared, the host's
+/// undeclared-capability refusal is the only admissible answer; declared, the host's refusal of the handle or the
+/// ticket; never a fence), and the hostile case: the host's rules ([`chained_sampled_host_rules_hold`]) must have held.
+pub fn chained_sampled_follows_declaration(
+    declared: bool,
+    enqueue: &PluginResult<()>,
+    collect: &PluginResult<u64>,
+    host_rules_hold: bool,
+    fenced: bool,
+) -> CheckOutcome {
+    let outcome = chained_greedy_follows_declaration(declared, enqueue, collect, fenced);
+    if outcome != CheckOutcome::Held {
+        return outcome;
+    }
+    if !host_rules_hold {
+        return CheckOutcome::Unrefused;
+    }
+    CheckOutcome::Held
+}
+
+/// **The host's rules for `enqueue_step_picks` and `collect_step_picks`, asked with hostile calls (check 59)**: every
+/// enqueue the list holds must be refused `MalformedBuffer` before a plugin is reached, the well-formed mix admitted
+/// with its counts, and the answer admission must refuse another count and a record that breaks its own rule. Answers
+/// whether every one held.
+pub fn chained_sampled_host_rules_hold() -> bool {
+    use crate::plugin::groups::GroupFunction;
+    use crate::plugin::hosting::{admit_enqueue_step_picks_request, admit_step_picks_answer};
+    use crate::plugin::repr::{
+        CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr,
+        SampledPickRepr, SamplingParamsRepr,
+    };
+    let word = GroupFunction::EnqueueStepPicks;
+    let step = |slot: u32, position: u64, source: u32| ChainedStepRepr {
+        struct_size: std::mem::size_of::<ChainedStepRepr>(),
+        slot,
+        token: if source == CHAINED_TOKEN_GIVEN { 1 } else { 0 },
+        position,
+        token_source: source,
+        reserved: 0,
+    };
+    let steps = [
+        step(0, 4, CHAINED_TOKEN_GIVEN),
+        step(1, 9, CHAINED_TOKEN_PREVIOUS_PICK),
+        step(2, 3, CHAINED_TOKEN_GIVEN),
+    ];
+    let zero = SamplingParamsRepr::default();
+    let draw = |position: u64| SamplingParamsRepr {
+        temperature: 0.8,
+        top_p: 0.9,
+        top_k: 0,
+        reserved: 0,
+        seed: 7,
+        position,
+    };
+    let refused = |kinds: &[u8], params: &[SamplingParamsRepr]| {
+        admit_enqueue_step_picks_request(&steps, kinds, params, word)
+            == Err(PluginRefusal::MalformedBuffer { function: word })
+    };
+    let cold = SamplingParamsRepr {
+        temperature: 0.0,
+        ..draw(9)
+    };
+    let hostile = [
+        // A kind of zero (a row: a chained step answers a pick) and a kind past two.
+        refused(&[0, 2, 1], &[zero, draw(9), zero]),
+        refused(&[1, 3, 1], &[zero, draw(9), zero]),
+        // Parameters beside a greedy pick that are not zero.
+        refused(&[1, 2, 1], &[draw(4), draw(9), zero]),
+        // Inadmissible parameters beside a sampled pick.
+        refused(&[1, 2, 1], &[zero, cold, zero]),
+        // Kind or parameter counts that are not the steps'.
+        refused(&[1, 2], &[zero, draw(9), zero]),
+        refused(&[1, 2, 1], &[zero, draw(9)]),
+    ];
+    let well_formed =
+        admit_enqueue_step_picks_request(&steps, &[1, 2, 2], &[zero, draw(9), draw(3)], word)
+            == Ok((1, 2));
+    let row = [1.0_f32, 2.0, 3.0, 4.0];
+    let greedy = [GreedyPickRepr::of_row(&row)];
+    let sampled = [
+        SampledPickRepr::of_row(&row, &draw(9)),
+        SampledPickRepr::of_row(&row, &draw(3)),
+    ];
+    let broken = [SampledPickRepr {
+        reserved: 1,
+        ..sampled[0]
+    }];
+    let answers = admit_step_picks_answer(3, &greedy, &sampled)
+        && !admit_step_picks_answer(2, &greedy, &sampled)
+        && !admit_step_picks_answer(2, &greedy, &broken);
+    hostile.iter().all(|held| *held) && well_formed && answers
 }
 
 /// **What check 43 admits** (ABI 38), in check 22's terms for each call: `attach_tower` on text
@@ -7461,14 +7576,15 @@ fn run_held<B>(
     );
 
     let capabilities = adapter.capabilities(device);
-    // over the worker bridge the asynchronous transfers (ABI 54) and graph calls in flight (ABI 67) are absent whatever
-    // the plugin declares
+    // over the worker bridge the asynchronous transfers (ABI 54), graph calls in flight (ABI 67) and chained sampled
+    // picks (ABI 70) are absent whatever the plugin declares
     let expected_predicates = match mode {
         HostingMode::InProcess => world.expected_predicates,
         HostingMode::WorkerProcess => {
             world.expected_predicates
                 & !(1 << CapabilityPredicate::PrefixTransferAsync.bit())
                 & !(1 << CapabilityPredicate::TensorGraphAsync.bit())
+                & !(1 << CapabilityPredicate::ChainedSampled.bit())
         }
     };
     record(
@@ -9231,6 +9347,57 @@ fn run_held<B>(
             not_applicable: None,
         });
     }
+    // **Check 59 (ABI 70)**: the chained pick words on a seat context and an executable nobody holds, and the collect
+    // of a ticket nobody enqueued; absent over the bridge whatever the plugin declares.
+    let chained_sampled_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let executable = crate::plugin::repr::ExecutableHandle::NULL;
+        let step = crate::plugin::repr::ChainedStepRepr {
+            struct_size: std::mem::size_of::<crate::plugin::repr::ChainedStepRepr>(),
+            slot: 0,
+            token: 1,
+            position: 0,
+            token_source: crate::plugin::repr::CHAINED_TOKEN_GIVEN,
+            reserved: 0,
+        };
+        let draw = crate::plugin::repr::SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            reserved: 0,
+            seed: 1,
+            position: 0,
+        };
+        let enqueue = adapter.enqueue_step_picks(executable, &seat, &[step], &[2], &[draw], 1);
+        let mut sampled = [crate::plugin::repr::SampledPickRepr::default(); 1];
+        let collect = adapter.collect_step_picks(executable, 2, &mut [], &mut sampled);
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::AsyncStep.bit())
+            | (1 << CapabilityPredicate::GreedyRows.bit())
+            | (1 << CapabilityPredicate::ChainedGreedy.bit())
+            | (1 << CapabilityPredicate::ChainedSampled.bit());
+        chained_sampled_follows_declaration(
+            expected_predicates & mask == mask,
+            &enqueue,
+            &collect,
+            chained_sampled_host_rules_hold(),
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::ChainedSampledFollowsDeclaration,
+        outcome: chained_sampled_outcome,
+        not_applicable: None,
+    });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is
     // the last, so a backend whose placement report is inadmissible — a zero granule, more free
     // than total — has had every check recorded; the teardown below would only fail on the fence

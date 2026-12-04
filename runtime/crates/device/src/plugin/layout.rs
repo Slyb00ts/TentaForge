@@ -377,7 +377,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2352, 8),
+    pinned("PluginTables", 2368, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -493,8 +493,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
     pinned("OptionalApiTable<SpeechBatchApi>", 24, 8),
     pinned("SpeechBatchApi", 16, 8),
     pinned("ChainedStepRepr", 32, 8),
-    pinned("OptionalApiTable<ChainedGreedyApi>", 32, 8),
-    pinned("ChainedGreedyApi", 24, 8),
+    pinned("OptionalApiTable<ChainedGreedyApi>", 48, 8),
+    pinned("ChainedGreedyApi", 40, 8),
     pinned("SamplingParamsRepr", 32, 8),
     pinned("SampledPickRepr", 16, 4),
     pinned("OptionalApiTable<SampledRowsApi>", 48, 8),
@@ -832,7 +832,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2368);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -941,12 +941,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, chained_greedy), 2072);
         // ABI 45 appends group 42's wrapper at the old end, 2048; the structure grows by its 32
         // bytes to 2080 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2104);
+        // ABI 70 appends `enqueue_step_picks` and `collect_step_picks` inside group 41's table (24 -> 40 bytes, its
+        // wrapper 32 -> 48), so every wrapper after it moves by 16 and the structure grows 2352 -> 2368.
+        assert_eq!(std::mem::offset_of!(PluginTables, sampled_rows), 2120);
         // ABI 46 appends two words to group 42's table (24 -> 40 bytes, its wrapper 32 -> 48), the
         // last wrapper, so the structure grows 2080 -> 2096 and every offset is unchanged.
         // ABI 49 appends group 43's wrapper at the old end, 2120; the structure grows by its 40
         // bytes to 2160 and every earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2152);
+        assert_eq!(std::mem::offset_of!(PluginTables, seat_image), 2168);
         // ABI 54 appends group 44's wrapper at the old end, 2168; the structure grows by its 96 bytes to 2264 and every
         // earlier offset is unchanged.
         // ABI 59 appends `spill_prefix` inside group 28's table (40 -> 48 bytes, its wrapper 48 -> 56), so every wrapper
@@ -954,13 +956,13 @@ mod tests {
         // structure 2280 -> 2288.
         assert_eq!(
             std::mem::offset_of!(PluginTables, prefix_transfer_async),
-            2192
+            2208
         );
         // ABI 66 appends group 46's wrapper at the old end, 2288; the structure grows by its 24 bytes to 2312 and every
         // earlier offset is unchanged.
-        assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2288);
+        assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2304);
         // ABI 67 appends group 47's wrapper at the old end, 2312; the structure grows by its 40 bytes to 2352.
-        assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2312);
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2328);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1131,11 +1133,14 @@ mod tests {
         assert_eq!(offset_of!(ChainedStepRepr, position), 16);
         assert_eq!(offset_of!(ChainedStepRepr, token_source), 24);
         assert_eq!(offset_of!(ChainedStepRepr, reserved), 28);
-        assert_eq!(size_of::<ChainedGreedyApi>(), 24);
+        assert_eq!(size_of::<ChainedGreedyApi>(), 40);
         assert_eq!(align_of::<ChainedGreedyApi>(), 8);
         assert_eq!(offset_of!(ChainedGreedyApi, enqueue_step_greedy), 8);
         assert_eq!(offset_of!(ChainedGreedyApi, collect_step_greedy), 16);
-        assert_eq!(size_of::<OptionalApiTable<ChainedGreedyApi>>(), 32);
+        // ABI 70's two words, appended
+        assert_eq!(offset_of!(ChainedGreedyApi, enqueue_step_picks), 24);
+        assert_eq!(offset_of!(ChainedGreedyApi, collect_step_picks), 32);
+        assert_eq!(size_of::<OptionalApiTable<ChainedGreedyApi>>(), 48);
         assert_eq!(offset_of!(OptionalApiTable<ChainedGreedyApi>, table), 8);
     }
 

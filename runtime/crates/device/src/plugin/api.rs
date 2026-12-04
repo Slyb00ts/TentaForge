@@ -1672,16 +1672,40 @@ api_table! {
     /// **Chained greedy steps (ABI 44, ADR-0013 amendment of 2026-11-06).**
     ///
     /// Present with `model-artifact-load and model-execution-state and async-step and
-    /// greedy-rows and chained-greedy`; both words are mandatory under it.
+    /// greedy-rows and chained-greedy`; the two greedy words are mandatory under it.
     ///
     /// * `enqueue_step_greedy` accepts steps of one or two rounds of greedy decode: every step is
     ///   answered as a pick, and a step may take its input token from the pick the same seat's
     ///   previous step wrote on the device (`PREVIOUS_PICK`), so a seat may hold two live tickets.
     /// * `collect_step_greedy` waits for a ticket and writes one [`GreedyPickRepr`] per step, in
     ///   step order, and retires the ticket. `poll_step` (group 35) polls either word's ticket.
+    ///
+    /// **ABI 70 appends two words, mandatory under `chained-sampled`** (and null without it; ADR-0013
+    /// amendment of 2026-12-04):
+    ///
+    /// * `enqueue_step_picks` is `enqueue_step_greedy` with a kind and a parameter record a step:
+    ///   `kinds` one byte a step (`1` the greedy pick, `2` the sampled pick), `params` one
+    ///   [`SamplingParamsRepr`] a step, all zero beside kind `1` and, beside kind `2`, admitted
+    ///   against the vocabulary, its `position` the draw's counter as `step_sampled`'s is (the host's,
+    ///   not the step's position). A `PREVIOUS_PICK` step reads the pick
+    ///   its seat's previous chained step wrote, of either kind and either word; a seat holds two
+    ///   live chained tickets of either word, as before.
+    /// * `collect_step_picks` waits for a ticket of that word and writes one [`GreedyPickRepr`] a
+    ///   step of kind `1` into `greedy` and one [`SampledPickRepr`] a step of kind `2` into
+    ///   `sampled`, each in step order, and retires the ticket. Each pick is bit for bit
+    ///   `step_sampled`'s for the same steps ([`SampledPickRepr::of_row`] under the step's own
+    ///   parameters), so a chained sampled text is the unchained one at the same seed. `poll_step`
+    ///   polls these tickets too; a ticket of one collect word is `INVALID` to the other and stays
+    ///   live.
+    /// * **A model whose engine draws no chained sampled pick** answers a round with a sampled step
+    ///   `BUSY` with no effect and writes the group 39 record [`super::repr::CHAINED_PICKS_ABSENT`]
+    ///   (`OTHER`, that whole sentence); the host reads it and asks that model no more, so the
+    ///   predicate is the device's and the answer the model's.
     ChainedGreedyApi, "ChainedGreedyApi", FunctionGroup::ChainedGreedy, {
         enqueue_step_greedy: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<ChainedStepRepr>, u64) -> Status => GroupFunction::EnqueueStepGreedy,
         collect_step_greedy: extern "C" fn(ExecutableHandle, u64, MutSliceRepr<GreedyPickRepr>, *mut u64) -> Status => GroupFunction::CollectStepGreedy,
+        enqueue_step_picks: extern "C" fn(ExecutableHandle, *const SeatContextRepr, SliceRepr<ChainedStepRepr>, SliceRepr<u8>, SliceRepr<SamplingParamsRepr>, u64) -> Status => GroupFunction::EnqueueStepPicks,
+        collect_step_picks: extern "C" fn(ExecutableHandle, u64, MutSliceRepr<GreedyPickRepr>, MutSliceRepr<SampledPickRepr>, *mut u64) -> Status => GroupFunction::CollectStepPicks,
     }
 }
 

@@ -8003,6 +8003,267 @@ fn batched_greedy_seats_ride_the_chain_through_leaving_joining_and_a_lone_round(
     );
 }
 
+/// **Greedy and sampled seats chain as one round and answer the unchained road's picks** (ABI 70, chained sampled
+/// picks): one greedy seat and two seats drawing on the device under other temperatures, bounds, seeds and offsets ride
+/// the chain in batched rounds, through a sampled seat leaving and a lone sampled round, then with every chained enqueue
+/// declined for a stretch (the round runs the unchained road) and resumed. Every pick equals the unchained executor's,
+/// each sampled pick is `SampledPickRepr::of_row` of the row under the seat's own parameters, and the chain rode the
+/// mixed rounds and the lone sampled round.
+///
+/// **Mutation caught.** Giving a chained sampled step its parameters at the position before its own, or collecting a
+/// mixed round's sampled records in the greedy destination's order, moves a pick and fails the equality; answering a
+/// sampled seat's chained step greedy fails the `of_row` check.
+#[test]
+fn greedy_and_sampled_seats_chain_as_one_round_and_answer_the_unchained_picks() {
+    use crate::execute::{BatchedStep, DecodedRow, SampledSeat};
+    use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
+    use tenta_request_runtime::sample::DeviceDraw;
+    let vocab = 8_u32;
+    let slots = [
+        RequestSlotId::new(0),
+        RequestSlotId::new(1),
+        RequestSlotId::new(2),
+    ];
+    let draws = [
+        None,
+        Some(SampledSeat {
+            draw: DeviceDraw {
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 0,
+                seed: 7,
+            },
+            offset: 0,
+        }),
+        Some(SampledSeat {
+            draw: DeviceDraw {
+                temperature: 1.3,
+                top_p: 1.0,
+                top_k: 5,
+                seed: 11,
+            },
+            offset: 3,
+        }),
+    ];
+    let mut runs: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    for chained in [false, true] {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 4);
+        executor.set_chained_greedy(chained);
+        executor.set_rewinds(true);
+        for (slot, drawing) in slots.iter().zip(&draws) {
+            executor.reserve_seat(*slot, 64).expect("seat reserved");
+            match drawing {
+                Some(drawing) => executor.select_sampled_picks(*slot, Some(*drawing)),
+                None => executor.select_row_argmax(*slot, true),
+            }
+        }
+        let mut state: Vec<Option<(u32, u64)>> = vec![Some((2, 4)), Some((5, 9)), Some((1, 6))];
+        let mut run = Vec::new();
+        let mut lone_chained = false;
+        for round in 0..20_u32 {
+            // seat 2 leaves at round 5, seat 0 sits out rounds 7 and 8 (a lone sampled round), and every chained
+            // enqueue is declined in rounds 11 to 13
+            if round == 5 {
+                state[2] = None;
+            }
+            if round == 11 {
+                fixture::chained_enqueue_is_busy(true);
+            }
+            if round == 14 {
+                fixture::chained_enqueue_is_busy(false);
+            }
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .filter(|(slot, _)| !((7..9).contains(&round) && slot.get() == 0))
+                .filter_map(|(slot, held)| {
+                    held.map(|(token, position)| BatchedStep {
+                        slot: *slot,
+                        token,
+                        position,
+                    })
+                })
+                .collect();
+            if steps.len() > 1 {
+                executor.decode_batched(&steps).expect("the batch");
+                if chained && !(11..14).contains(&round) {
+                    assert!(
+                        executor.chain_in_flight().is_some(),
+                        "round {round}: the round after is already in flight"
+                    );
+                }
+            }
+            for step in &steps {
+                let row = expected_row(vocab, step.slot.get(), step.token, step.position);
+                let token = match draws[step.slot.get() as usize] {
+                    Some(drawing) => {
+                        let pick = match executor
+                            .decode_sampled(step.slot, step.token, step.position)
+                            .expect("a sampled step")
+                        {
+                            DecodedRow::Sampled(pick) => pick,
+                            other => panic!("a drawing seat was answered {other:?}"),
+                        };
+                        let params = drawing.params(step.position);
+                        let want = SampledPickRepr::of_row(&row, &params);
+                        assert_eq!(
+                            (pick.token, pick.candidates, pick.draws, pick.counter),
+                            (want.token, want.candidates, want.draws, params.position),
+                            "round {round} slot {}",
+                            step.slot.get()
+                        );
+                        run.push((step.slot.get(), pick.token, pick.draws));
+                        pick.token
+                    }
+                    None => {
+                        let pick = match executor
+                            .decode_greedy(step.slot, step.token, step.position)
+                            .expect("a greedy step")
+                        {
+                            DecodedRow::Pick(pick) => pick,
+                            other => panic!("a marked seat was answered {other:?}"),
+                        };
+                        assert_eq!(pick.token, GreedyPickRepr::of_row(&row).token);
+                        run.push((step.slot.get(), pick.token, pick.value.to_bits()));
+                        pick.token
+                    }
+                };
+                if chained && steps.len() == 1 {
+                    lone_chained |= executor.chain_in_flight().is_some();
+                }
+                state[step.slot.get() as usize] = Some((token, step.position + 1));
+            }
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        assert_eq!(
+            executor.chain_in_flight(),
+            None,
+            "the release settled the chain"
+        );
+        if chained {
+            assert_eq!(executor.chained_sampled_discovery(), Some(true));
+            assert!(lone_chained, "the lone sampled round rode the chain");
+        } else {
+            assert_eq!(executor.chained_sampled_discovery(), None);
+        }
+        runs.push(run);
+        fixture.shutdown();
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "chained rounds of both kinds answer the unchained road's picks"
+    );
+}
+
+/// **A model whose engine draws no chained sampled pick is asked once** (ABI 70, the review of 569b117d2): the
+/// fixture answers a sampled round `BUSY` with the record `CHAINED_PICKS_ABSENT`, the host latches the model, every
+/// later sampled round runs unchained without asking, and the picks are the unchained road's; a greedy round still
+/// chains.
+#[test]
+fn a_model_that_draws_no_chained_sampled_pick_is_asked_once_and_answers_the_unchained_picks() {
+    use crate::execute::{BatchedStep, DecodedRow, SampledSeat};
+    use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
+    use tenta_request_runtime::sample::DeviceDraw;
+    let vocab = 8_u32;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    let drawing = SampledSeat {
+        draw: DeviceDraw {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            seed: 7,
+        },
+        offset: 0,
+    };
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 4);
+    fixture::chained_picks_absent(true);
+    executor.set_chained_greedy(true);
+    executor.set_rewinds(true);
+    executor.reserve_seat(slots[0], 64).expect("seat reserved");
+    executor.select_row_argmax(slots[0], true);
+    executor.reserve_seat(slots[1], 64).expect("seat reserved");
+    executor.select_sampled_picks(slots[1], Some(drawing));
+    let mut state: Vec<Option<(u32, u64)>> = vec![Some((2, 4)), Some((5, 9))];
+    let mut greedy_chained = false;
+    for round in 0..12_u32 {
+        // the sampled seat leaves at round 8: the greedy seat's lone rounds chain
+        if round == 8 {
+            state[1] = None;
+        }
+        let steps: Vec<BatchedStep> = slots
+            .iter()
+            .zip(&state)
+            .filter_map(|(slot, held)| {
+                held.map(|(token, position)| BatchedStep {
+                    slot: *slot,
+                    token,
+                    position,
+                })
+            })
+            .collect();
+        if steps.len() > 1 {
+            executor.decode_batched(&steps).expect("the batch");
+            assert_eq!(
+                executor.chain_in_flight(),
+                None,
+                "round {round}: a sampled round of this model runs unchained"
+            );
+        }
+        for step in &steps {
+            let row = expected_row(vocab, step.slot.get(), step.token, step.position);
+            let token = if step.slot.get() == 1 {
+                let pick = match executor
+                    .decode_sampled(step.slot, step.token, step.position)
+                    .expect("a sampled step")
+                {
+                    DecodedRow::Sampled(pick) => pick,
+                    other => panic!("a drawing seat was answered {other:?}"),
+                };
+                let want = SampledPickRepr::of_row(&row, &drawing.params(step.position));
+                assert_eq!(
+                    (pick.token, pick.draws),
+                    (want.token, want.draws),
+                    "round {round}"
+                );
+                pick.token
+            } else {
+                let pick = match executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                {
+                    DecodedRow::Pick(pick) => pick,
+                    other => panic!("a marked seat was answered {other:?}"),
+                };
+                assert_eq!(
+                    pick.token,
+                    GreedyPickRepr::of_row(&row).token,
+                    "round {round}"
+                );
+                if steps.len() == 1 {
+                    greedy_chained |= executor.chain_in_flight().is_some();
+                }
+                pick.token
+            };
+            state[step.slot.get() as usize] = Some((token, step.position + 1));
+        }
+    }
+    assert_eq!(executor.chained_sampled_discovery(), Some(false));
+    assert_eq!(
+        fixture::chained_picks_absent_answers(),
+        1,
+        "the model was asked one sampled round, then never again"
+    );
+    assert!(greedy_chained, "a greedy round of the model still chains");
+    for slot in slots {
+        executor.release_seat(slot).expect("released");
+    }
+    fixture::chained_picks_absent(false);
+    fixture.shutdown();
+}
+
 /// **The chain's decisions a set of greedy rounds takes are today's** (ADR-0069 step 6, the review of S6-0: `chain_ready`
 /// and `planner::chain_rides` live only in the adapter, which the scripted worlds never reach). Three greedy seats through
 /// the chained adapter, a seat leaving at round 6 (rounds 6 to 8 a lone seat, whose step reads its pick on the device) and

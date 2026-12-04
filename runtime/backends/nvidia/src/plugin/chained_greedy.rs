@@ -144,5 +144,8 @@ pub(crate) fn chained_greedy_table() -> ChainedGreedyApi {
         struct_size: std::mem::size_of::<ChainedGreedyApi>(),
         enqueue_step_greedy: Some(enqueue_step_greedy),
         collect_step_greedy: Some(collect_step_greedy),
+        // chained sampled picks (ABI 70) are not computed here: `chained-sampled` is undeclared
+        enqueue_step_picks: None,
+        collect_step_picks: None,
     }
 }
