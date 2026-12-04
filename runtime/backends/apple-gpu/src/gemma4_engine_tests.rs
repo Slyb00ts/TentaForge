@@ -606,9 +606,97 @@ fn a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
                 "{length} tokens in {name}: the last row or a decode step differs from passes of 512"
             );
         }
+        // one call of the whole prompt: its passes run behind one another on the device (`prefill_pipelined`), where
+        // each call above ran one pass and waited for it
+        for chunk in [PASS, 64] {
+            assert!(
+                engine.prompt_pipelines(0, tokens.len()),
+                "{length} tokens: the prompt would not take the pipelined road"
+            );
+            let mut rows = vec![bits(
+                &engine
+                    .step_from(device, &arena, 0, 0, &tokens, chunk, Pick::Logits)
+                    .expect("the prompt in one call")
+                    .rows,
+            )];
+            for &token in &decodes {
+                rows.push(bits(
+                    &engine
+                        .step(device, &arena, 0, &[token], Pick::Logits)
+                        .expect("a decode step")
+                        .rows,
+                ));
+            }
+            assert!(
+                rows == want,
+                "{length} tokens in one call of passes of {chunk}: the last row or a decode step differs from a \
+                 call a pass"
+            );
+        }
         println!(
-            "{length} tokens: the last row and {} decode steps the same in passes of 512, of 64, and 320 then 512",
+            "{length} tokens: the last row and {} decode steps the same in passes of 512, of 64, and 320 then 512, \
+             a call a pass or one call of passes of 512 or 64",
             decodes.len()
+        );
+    }
+}
+
+/// **A prompt pass that fails while the passes behind it are on the device has the effect of a prompt stopped there**:
+/// a prompt of three passes and a deciding one in one call, a device fault injected at the completion of each pass in
+/// turn (`fault_at_prompt_pass`; the first with the second on the device, the second with the third, the third with the
+/// deciding pass behind it). The call fails, the seat holds the passes before the fault and no position past them, and
+/// the prompt resumed from there answers the last row of the whole prompt run unhurt, bit for bit.
+///
+/// **Mutation.** Commit a pass's positions at its enqueue and keep them past a fault, or answer the deciding pass where a
+/// pass before it failed: the held positions or the call's answer are wrong, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let tokens = prompt(73, 3 * PASS + 37);
+    let window = tokens
+        .len()
+        .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    let want = bits(
+        &engine
+            .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits)
+            .expect("the prompt")
+            .rows,
+    );
+    for fault in 0..3 {
+        engine.fault_at_prompt_pass = Some(fault);
+        let refused = engine.step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits);
+        engine.fault_at_prompt_pass = None;
+        assert!(
+            refused.is_err(),
+            "a fault at pass {fault}: the call answered"
+        );
+        assert_eq!(
+            engine.seats().held(0),
+            fault * PASS,
+            "a fault at pass {fault}: the seat holds positions no completed pass wrote"
+        );
+        let resumed = engine
+            .step_from(
+                device,
+                &arena,
+                0,
+                fault * PASS,
+                &tokens[fault * PASS..],
+                PASS,
+                Pick::Logits,
+            )
+            .expect("the prompt resumed");
+        assert!(
+            bits(&resumed.rows) == want,
+            "a fault at pass {fault}: the resumed prompt's last row differs from the prompt run unhurt"
+        );
+        println!(
+            "a fault at prompt pass {fault}: refused, the seat held {} positions, the resumed prompt bit for bit",
+            fault * PASS
         );
     }
 }
@@ -967,6 +1055,40 @@ fn gemma4_prompt_profile_by_kernel() {
     crate::device::profile_report(&format!(
         "Gemma 4 {DECODE_STEPS} decode steps after 2,048 tokens"
     ));
+}
+
+/// **A Gemma 4 prompt's time on one seat** (diagnostic, never a gate; no instrument, so the passes are the engine's own
+/// command buffers): a random prompt of 2,048, 2,049, 8,192, 8,193 and 32,768 tokens from position 0 in passes of 512, five times
+/// each, the best and the median wall time and the tokens a second. Beside the profile's table (which splits every
+/// dispatch), it gives what a served prompt pays on the device.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib gemma4_prompt_time -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_prompt_time() {
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    // the scoreboard's cells: a chat's 2,049, 8,193 and 32,768 rendered tokens, and the powers of two beside them
+    for tokens in [2_048, 2_049, 8_192, 8_193, 32_768] {
+        let (mut engine, weights) = load(device, image, 1, tokens + 1);
+        let arena = arena(&weights);
+        let prompt = prompt(7, tokens);
+        let mut walls = Vec::new();
+        // each run steps the seat from position 0 again
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            engine
+                .step_from(device, &arena, 0, 0, &prompt, PASS, Pick::Nothing)
+                .expect("the prompt");
+            walls.push(started.elapsed().as_secs_f64());
+        }
+        walls.sort_by(f64::total_cmp);
+        println!(
+            "GEMMA4PROMPTTIME {tokens} tokens in passes of {PASS}: best {:.4} s ({:.0} tokens a second), median {:.4} s",
+            walls[0],
+            tokens as f64 / walls[0],
+            walls[walls.len() / 2]
+        );
+    }
 }
 
 /// The decode steps [`gemma4_prompt_profile_by_kernel`] and [`gemma4_decode_step_time`] take.

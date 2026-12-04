@@ -782,7 +782,7 @@ impl DenseEngine {
         let key_values = kv_heads as usize * widest_head as usize;
         let pick_list = stage_picks(picked)?;
         let held_picks = match chain {
-            Some(round) => self.chain_lanes.lane(round.lane)?.picks.take(),
+            Some(round) => self.lanes_of(round).lane(round.lane)?.picks.take(),
             None => self.picks.take(),
         };
         let picks = PickBuffers::staged(held_picks, device, self.pool.seats(), &pick_list)?;
@@ -827,7 +827,9 @@ impl DenseEngine {
             macro_rules! upload {
                 ($role:expr, $bytes:expr) => {
                     match chain {
-                        Some(round) => self.chain_lanes.upload(device, round.lane, $role, $bytes),
+                        Some(round) => self
+                            .lanes_of(round)
+                            .upload(device, round.lane, $role, $bytes),
                         None => self.scratch.upload(device, $role, $bytes),
                     }
                 };
@@ -863,6 +865,7 @@ impl DenseEngine {
 
             // **a chained round's tokens from the picks of the round before it**, on the device, first
             if let Some(round) = chain
+                && !round.prompt
                 && let Some(previous) = this.chain_lanes.reads_previous(round)?
             {
                 let (sources, records) = previous;
@@ -1497,14 +1500,14 @@ impl DenseEngine {
         for (role, buffer) in set.drain(base..).enumerate() {
             match chain {
                 Some(round) if super::chained::LANE_ROLES.contains(&role) => {
-                    self.chain_lanes.keep(round.lane, role, buffer);
+                    self.lanes_of(round).keep(round.lane, role, buffer);
                 }
                 _ => self.scratch.keep_within(role, buffer, kept_bound(role)),
             }
         }
         let picks = PickBuffers::take_back(&mut set, pick_capacity);
         match chain {
-            Some(round) => self.chain_lanes.lane(round.lane)?.picks = picks,
+            Some(round) => self.lanes_of(round).lane(round.lane)?.picks = picks,
             None => self.picks = picks,
         }
         self.caches = set;

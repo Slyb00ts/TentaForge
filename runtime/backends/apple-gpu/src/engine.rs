@@ -15,7 +15,7 @@
 //! shares one; the rest run as separate command buffers, which is correct and not yet fast (B8
 //! measures it).
 
-use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
+use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalInFlight, MetalView, MetalViewMut};
 use crate::hybrid::{DflashDrive, FLUSH_LAYERS, FLUSH_MAX_ROWS};
 use crate::kernels::KernelSet;
 use crate::kv_stream;
@@ -251,6 +251,12 @@ pub(crate) struct DenseEngine {
     /// **A chained round's own buffers** (ABI 44 group 41): the host's words of a pass and its pick buffers, one lane a
     /// round in flight, so the round behind reads the one before it on the device.
     chain_lanes: chained::ChainLanes,
+    /// **A prompt's passes left on the device behind one another** ([`Self::prefill`]): the host's words of each pass,
+    /// one lane a pass in flight, apart from the decode rounds' lanes.
+    prompt_lanes: chained::ChainLanes,
+    /// Tests: the prompt pass (counted from zero) whose completion answers a device fault ([`Self::prefill`]).
+    #[cfg(test)]
+    pub(crate) fault_at_prompt_pass: Option<usize>,
     /// **The DFlash block-diffusion drafter, when attached** (TF-P02-104, the Bielik drafters).
     dflash: Option<Box<crate::hybrid::DflashState>>,
     /// The captured residual rows of the last pass, made when a DFlash drafter is attached.
@@ -558,6 +564,9 @@ impl DenseEngine {
             pending: vec![None; seats_total],
             picks: Some(picks),
             chain_lanes: chained::ChainLanes::default(),
+            prompt_lanes: chained::ChainLanes::default(),
+            #[cfg(test)]
+            fault_at_prompt_pass: None,
             dflash: None,
             capture: None,
             dflash_ring_bytes: 0,
@@ -1396,6 +1405,9 @@ impl DenseEngine {
             ));
         }
         let passes = tokens.len().div_ceil(chunk);
+        if passes > 1 && self.prompt_pipelines(seat, tokens.len()) {
+            return self.prefill_pipelined(device, arena, seat, tokens, chunk, pick);
+        }
         let mut answers = None;
         for (index, pass) in tokens.chunks(chunk).enumerate() {
             let deciding = if index + 1 == passes {
@@ -1406,6 +1418,154 @@ impl DenseEngine {
             answers = Some(self.step(device, arena, seat, pass, deciding)?);
         }
         answers.ok_or_else(|| AppleRefusal::NotComputed("an empty prompt".to_owned()))
+    }
+
+    /// **Whether a prompt of `count` tokens at `seat`'s next position runs its passes behind one another**
+    /// ([`Self::prefill_pipelined`]): Gemma 4's program, on a pool with no store below the device and no block of the
+    /// prompt left to back (a pass would map past what the passes on the device read, nothing more).
+    pub(crate) fn prompt_pipelines(&self, seat: usize, count: usize) -> bool {
+        matches!(self.program, EngineProgram::Gemma4(_))
+            && self.stream.is_none()
+            && !self.pool.jobs().has_store()
+            && self
+                .pool
+                .backing_for(&[(seat, self.pool.held(seat) + count)])
+                .is_none()
+    }
+
+    /// **A prompt's passes, each encoded while the one before it runs**: every pass but the last is committed and left
+    /// on the device (a chained pass in a prompt lane of its own, [`chained::ChainRound`]'s `prompt`), at most
+    /// [`chained::CHAIN_LANES`] of them at once, and the last, deciding pass runs as [`Self::step`] behind them. The
+    /// queue runs them in order over the engine's buffers (its hazard tracking); the host's words of a pass (its tokens
+    /// and angle tables) are its lane's, written again only once that lane's pass completed, and what the scratch lets
+    /// go of is held until every pass completed. **The bits are the passes' own**: the same programs in the same order.
+    ///
+    /// **A pass that fails** leaves the seat holding the passes completed before it, and every pass behind it no
+    /// effect: the positions it and they wrote are past what the seat holds, and the answer is the first failure. The
+    /// host waits for every pass it committed before it answers. The seat's device time is the sum of every pass's.
+    fn prefill_pipelined(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        tokens: &[u32],
+        chunk: usize,
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
+        let pieces: Vec<&[u32]> = tokens.chunks(chunk).collect();
+        let Some((last, ahead)) = pieces.split_last() else {
+            return Err(AppleRefusal::NotComputed("an empty prompt".to_owned()));
+        };
+        let held_before = self.scratch.holds_dropped();
+        self.scratch.hold_dropped(true);
+        // the passes on the device, oldest first: each one's index and the positions the seat holds once it completed
+        let mut flights: std::collections::VecDeque<(usize, MetalInFlight, usize)> =
+            std::collections::VecDeque::with_capacity(chained::CHAIN_LANES);
+        let mut completed = self.pool.held(seat);
+        // the device time of the passes left on the device, summed
+        let mut ahead_seconds = 0.0_f64;
+        let mut failure: Option<AppleRefusal> = None;
+        let finish = |engine: &Self,
+                      (index, flight, end): (usize, MetalInFlight, usize),
+                      (completed, seconds): (&mut usize, &mut f64),
+                      failure: &mut Option<AppleRefusal>| {
+            let report = flight.finish().map_err(AppleRefusal::from);
+            #[cfg(test)]
+            let report = match engine.fault_at_prompt_pass {
+                Some(at) if at == index => Err(AppleRefusal::NotComputed(format!(
+                    "an injected device fault at prompt pass {index}"
+                ))),
+                _ => report,
+            };
+            #[cfg(not(test))]
+            let _ = (index, engine);
+            match report {
+                Ok(report) if failure.is_none() => {
+                    *completed = end;
+                    *seconds += report.gpu_seconds;
+                }
+                Ok(_) => {}
+                Err(refusal) => {
+                    failure.get_or_insert(refusal);
+                }
+            }
+        };
+        for (index, piece) in ahead.iter().enumerate() {
+            if flights.len() == chained::CHAIN_LANES
+                && let Some(oldest) = flights.pop_front()
+            {
+                finish(
+                    self,
+                    oldest,
+                    (&mut completed, &mut ahead_seconds),
+                    &mut failure,
+                );
+            }
+            if failure.is_some() {
+                break;
+            }
+            let round = chained::ChainRound {
+                lane: index % chained::CHAIN_LANES,
+                sources: vec![crate::kernels::CHAIN_SOURCE_GIVEN],
+                prompt: true,
+            };
+            let end = self.pool.held(seat) + piece.len();
+            match self.gemma4_pass(
+                device,
+                arena,
+                &[(seat, piece)],
+                false,
+                &[Pick::Nothing],
+                Some(&round),
+            ) {
+                Ok(chained::PassOutcome::Chained(flight)) => {
+                    flights.push_back((index, flight, end))
+                }
+                Ok(chained::PassOutcome::Answered(_)) => {
+                    failure = Some(AppleRefusal::NotComputed(
+                        "a prompt pass left on the device answered on the host".to_owned(),
+                    ));
+                }
+                Err(refusal) => failure = Some(refusal),
+            }
+            if failure.is_some() {
+                break;
+            }
+        }
+        // the deciding pass, behind every pass on the device, while none has failed yet
+        let answer = if failure.is_none() {
+            Some(self.step(device, arena, seat, last, pick))
+        } else {
+            None
+        };
+        // the queue ran every pass before the deciding one: each is complete, or failed
+        while let Some(oldest) = flights.pop_front() {
+            finish(
+                self,
+                oldest,
+                (&mut completed, &mut ahead_seconds),
+                &mut failure,
+            );
+        }
+        if !held_before {
+            self.scratch.hold_dropped(false);
+        }
+        match (failure, answer) {
+            (None, Some(answer)) => {
+                // the deciding pass recorded its own device time; the seat's is every pass's
+                let deciding = self.pool.occupancy(seat) as f64 / 1e9;
+                self.pool.set_occupancy(seat, deciding + ahead_seconds);
+                answer
+            }
+            (failure, answer) => {
+                // the seat holds the passes completed before the first failure, never a position a later pass wrote
+                self.pool.set_held(seat, completed);
+                Err(failure.unwrap_or_else(|| match answer {
+                    Some(Err(refusal)) => refusal,
+                    _ => AppleRefusal::NotComputed("a prompt pass answered nothing".to_owned()),
+                }))
+            }
+        }
     }
 
     /// Marks the passes that follow as a prompt chunk's or not ([`Self::prompt_rows`]).

@@ -139,6 +139,11 @@ impl PassScratch {
         }
     }
 
+    /// Whether the scratch holds what it lets go of ([`Self::hold_dropped`]).
+    pub(crate) fn holds_dropped(&self) -> bool {
+        self.held.is_some()
+    }
+
     /// Drops `buffer`, or holds it while a chained round may read it.
     fn retire(&mut self, buffer: MetalBuffer) {
         match self.held.as_mut() {

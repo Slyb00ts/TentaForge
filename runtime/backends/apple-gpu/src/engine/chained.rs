@@ -38,10 +38,13 @@ pub(crate) enum PassOutcome {
 }
 
 /// **A chained round's lane and the source of each row**: the record of the round before it the row reads its token
-/// from, or [`CHAIN_SOURCE_GIVEN`].
+/// from, or [`CHAIN_SOURCE_GIVEN`]. A prompt pass left on the device behind the one before it (`prompt`,
+/// [`DenseEngine::prefill`]) takes a lane of the engine's prompt lanes, never one a decode round's picks may still be
+/// read from.
 pub(crate) struct ChainRound {
     pub(crate) lane: usize,
     pub(crate) sources: Vec<u32>,
+    pub(crate) prompt: bool,
 }
 
 /// One lane: the sources of its round's rows, the host's words of its pass (by [`LANE_ROLES`]) and its pick buffers.
@@ -203,6 +206,15 @@ impl ChainPass {
 }
 
 impl DenseEngine {
+    /// The lanes `round` takes: the decode rounds' or the prompt passes'.
+    pub(super) fn lanes_of(&mut self, round: &ChainRound) -> &mut ChainLanes {
+        if round.prompt {
+            &mut self.prompt_lanes
+        } else {
+            &mut self.chain_lanes
+        }
+    }
+
     /// **Why this engine cannot take a chained round of steps reaching `reaches` now**, or `None`: a program other than
     /// Gemma 4's, a pool with a store below the device (its steps may fill or spill blocks on the host), and a pool that
     /// would have to back more blocks (the host runs that round unchained, and the next one chains).
@@ -276,6 +288,7 @@ impl DenseEngine {
                     })
                 })
                 .collect::<AppleResult<_>>()?,
+            prompt: false,
         };
         self.chain_lanes.write_sources(device, &round)?;
         // what the scratch lets go of from here is held until every round has completed
