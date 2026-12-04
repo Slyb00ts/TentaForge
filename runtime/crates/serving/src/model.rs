@@ -1899,7 +1899,7 @@ fn end_tokens_disagreement(
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) mod tests {
     use super::*;
-    use tenta_core_types::FrozenModelProfile;
+    use tenta_core_types::{ReleasePin, releases};
     use tenta_device::plugin::repr::ContentHashRepr;
 
     use std::fs::{OpenOptions, remove_file};
@@ -2709,155 +2709,137 @@ pub(crate) mod tests {
             GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput, recognise,
         };
         // the kind each former identity's file loaded under, the golden the recognition is held to
-        const fn frozen_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
+        fn frozen_profile_kind(profile: ReleasePin) -> ResidentProfileKind {
             match profile {
-                FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
+                releases::BIELIK_11B_Q4_K_M | releases::BIELIK_7B_Q4_K_M => {
                     ResidentProfileKind::DenseNative
                 }
-                FrozenModelProfile::EmbeddingGemma2Q8
-                | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
-                | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
-                | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
-                | FrozenModelProfile::EmbeddingGemma2Bf16Q8
-                | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
-                | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-                | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-                | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-                | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
-                    ResidentProfileKind::GemmaEmbedding2
-                }
-                FrozenModelProfile::Qwen3827BQ4Km => ResidentProfileKind::Qwen38Mixed,
+                releases::EMBEDDINGGEMMA2_Q8_0
+                | releases::EMBEDDINGGEMMA2_UD_Q4_K_XL
+                | releases::EMBEDDINGGEMMA2_UD_Q5_K_XL
+                | releases::EMBEDDINGGEMMA2_UD_Q6_K_XL_Q8_PLE
+                | releases::EMBEDDINGGEMMA2_BF16_Q8_0
+                | releases::EMBEDDINGGEMMA2_SAFETENSORS_Q8_0
+                | releases::EMBEDDINGGEMMA2_MLX_4BIT
+                | releases::EMBEDDINGGEMMA2_MLX_5BIT
+                | releases::EMBEDDINGGEMMA2_MLX_6BIT
+                | releases::EMBEDDINGGEMMA2_MLX_8BIT => ResidentProfileKind::GemmaEmbedding2,
+                releases::QWEN38_27B_Q4_K_M => ResidentProfileKind::Qwen38Mixed,
                 // The Quark W4A4 export (ADR-0016 amendment of 2026-10-16, TF-P02-095).
-                FrozenModelProfile::Qwen3827BMxfp4 => ResidentProfileKind::Qwen38Mxfp4,
+                releases::QWEN38_27B_MXFP4 => ResidentProfileKind::Qwen38Mxfp4,
                 // The NVFP4 profile keeps each matrix's own encoding, NVFP4 or `Q8_0`, with a tensor scale
                 // beside each scaled NVFP4 matrix (ADR-0016 amendment of 2026-11-12, TF-P02-139).
-                FrozenModelProfile::Qwen36Nvfp4 | FrozenModelProfile::Qwen3827BNvfp4 => {
+                releases::QWEN36_27B_NVFP4 | releases::QWEN38_27B_NVFP4 => {
                     ResidentProfileKind::Qwen36Nvfp4Mixed
                 }
                 // The dense `qwen3` block with per-head norms, a tied head and `Q5_K` weights has its
                 // own ADR-0016 profile (amendment of 2026-10-04); it is never read as `DenseNative`.
                 // The converted `Q8_0` files are the same block in the same profile, with `Q8_0` planes.
-                FrozenModelProfile::JinaV5SmallQ5Km
-                | FrozenModelProfile::Qwen3Reranker06BQ5Km
-                | FrozenModelProfile::JinaV5SmallRetrievalQ8
-                | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-                | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-                | FrozenModelProfile::Qwen3Reranker06BQ8
-                | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-                | FrozenModelProfile::JinaRerankerV3Q8
-                | FrozenModelProfile::JinaRerankerV3MlxQ8
-                | FrozenModelProfile::Qwen3Reranker4BQ8
-                | FrozenModelProfile::Qwen3Reranker4BBf16 => ResidentProfileKind::Qwen3Dense,
+                releases::JINA_V5_SMALL_Q5_K_M
+                | releases::QWEN3_RERANKER_06B_Q5_K_M
+                | releases::JINA_V5_SMALL_RETRIEVAL_Q8_0
+                | releases::JINA_V5_SMALL_RETRIEVAL_MLX_4BIT
+                | releases::JINA_V5_SMALL_RETRIEVAL_MLX_8BIT
+                | releases::QWEN3_RERANKER_06B_Q8_0
+                | releases::JINA_V5_SMALL_TEXT_MATCHING_Q8_0
+                | releases::JINA_RERANKER_V3_Q8_0
+                | releases::JINA_RERANKER_V3_MLX_Q8_0
+                | releases::QWEN3_RERANKER_4B_Q8_0
+                | releases::QWEN3_RERANKER_4B_BF16 => ResidentProfileKind::Qwen3Dense,
                 // The Llama block run bidirectionally, with no Q/K norm, a tied `Q8_0` head and the
                 // Llama-3 rotary divisors as a constant, has its own profile (ADR-0016 amendment of
                 // 2026-10-07, PM decision D); the reranker's score row stays on the host.
-                FrozenModelProfile::NemotronEmbed1bQ8 | FrozenModelProfile::NemotronRerank1bQ8 => {
+                releases::NEMOTRON_EMBED_1B_Q8_0 | releases::NEMOTRON_RERANK_1B_Q8_0 => {
                     ResidentProfileKind::LlamaBidirectional
                 }
                 // The small Qwen3.5 hybrids: the 27B's block, `Q5_K` and a tied head (amendment of
                 // 2026-10-06).
-                FrozenModelProfile::Qwen35_08BQ4Km
-                | FrozenModelProfile::Qwen35_4BQ4Km
-                | FrozenModelProfile::Qwen3827BStockQ4Km => ResidentProfileKind::Qwen35Hybrid,
+                releases::QWEN35_08B_Q4_K_M
+                | releases::QWEN35_4B_Q4_K_M
+                | releases::QWEN38_27B_STOCK_Q4_K_M => ResidentProfileKind::Qwen35Hybrid,
                 // OLMoE-1B-7B (ADR-0066): the routed-experts profile (kind 11). Its manifest and load
                 // snapshot are `moe_artifact`'s, and whether a backend may load it is the host's
                 // per-backend decision (`moe_artifact::routed_admission`, ADR-0066 amendment Q3).
-                FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
+                releases::OLMOE_1B_7B_Q4_K_M => ResidentProfileKind::RoutedExperts,
                 // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
-                FrozenModelProfile::PolishRerankerRobertaV3F32 => {
-                    ResidentProfileKind::PostNormEncoder
-                }
+                releases::POLISH_RERANKER_ROBERTA_V3_F32 => ResidentProfileKind::PostNormEncoder,
                 // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): kind 16. Its manifest and load snapshot are
                 // `gemma4_artifact`'s; every backend refuses the profile at its load until its engine lands.
-                FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
+                releases::GEMMA4_E2B_QAT_Q4_0 | releases::GEMMA4_E4B_QAT_Q4_0 => {
                     ResidentProfileKind::Gemma4Text
                 }
+                other => panic!("{} has no recorded kind", other.label()),
             }
         }
         let releases = [
-            (
-                "bench/bielik-7b-Q4_K_M.gguf",
-                FrozenModelProfile::Bielik7BQ4Km,
-            ),
-            (
-                "bench/bielik-11b-Q4_K_M.gguf",
-                FrozenModelProfile::BielikQ4Km,
-            ),
-            (
-                "bench/qwen36-27b-NVFP4.gguf",
-                FrozenModelProfile::Qwen36Nvfp4,
-            ),
-            (
-                "bench/qwen38-27b-Q4_K_M.gguf",
-                FrozenModelProfile::Qwen3827BQ4Km,
-            ),
+            ("bench/bielik-7b-Q4_K_M.gguf", releases::BIELIK_7B_Q4_K_M),
+            ("bench/bielik-11b-Q4_K_M.gguf", releases::BIELIK_11B_Q4_K_M),
+            ("bench/qwen36-27b-NVFP4.gguf", releases::QWEN36_27B_NVFP4),
+            ("bench/qwen38-27b-Q4_K_M.gguf", releases::QWEN38_27B_Q4_K_M),
             (
                 "bench-stock/qwen38-27b-stock-Q4_K_M.gguf",
-                FrozenModelProfile::Qwen3827BStockQ4Km,
+                releases::QWEN38_27B_STOCK_Q4_K_M,
             ),
             (
                 "bench/qwen38-27b-mxfp4-w4a4.gguf",
-                FrozenModelProfile::Qwen3827BMxfp4,
+                releases::QWEN38_27B_MXFP4,
             ),
             (
                 "a49/fp8-out/qwen38-27b-nvfp4.gguf",
-                FrozenModelProfile::Qwen3827BNvfp4,
+                releases::QWEN38_27B_NVFP4,
             ),
             (
                 "bench/Qwen3.5-0.8B-Q4_K_M.gguf",
-                FrozenModelProfile::Qwen35_08BQ4Km,
+                releases::QWEN35_08B_Q4_K_M,
             ),
-            (
-                "bench/Qwen3.5-4B-Q4_K_M.gguf",
-                FrozenModelProfile::Qwen35_4BQ4Km,
-            ),
+            ("bench/Qwen3.5-4B-Q4_K_M.gguf", releases::QWEN35_4B_Q4_K_M),
             (
                 "bench/jina-v5-small-retrieval-Q5_K_M.gguf",
-                FrozenModelProfile::JinaV5SmallQ5Km,
+                releases::JINA_V5_SMALL_Q5_K_M,
             ),
             (
                 "bench/Qwen3-Reranker-0.6B-q5_k_m.gguf",
-                FrozenModelProfile::Qwen3Reranker06BQ5Km,
+                releases::QWEN3_RERANKER_06B_Q5_K_M,
             ),
             (
                 "hf-embed/converted/jina-reranker-v3-Q8_0.gguf",
-                FrozenModelProfile::JinaRerankerV3Q8,
+                releases::JINA_RERANKER_V3_Q8_0,
             ),
             (
                 "hf-embed/converted/jina-reranker-v3-mlx-Q8_0.gguf",
-                FrozenModelProfile::JinaRerankerV3MlxQ8,
+                releases::JINA_RERANKER_V3_MLX_Q8_0,
             ),
             (
                 "hf-embed/converted/llama-nemotron-embed-1b-v2-Q8_0.gguf",
-                FrozenModelProfile::NemotronEmbed1bQ8,
+                releases::NEMOTRON_EMBED_1B_Q8_0,
             ),
             (
                 "hf-embed/converted/llama-nemotron-rerank-1b-v2-Q8_0.gguf",
-                FrozenModelProfile::NemotronRerank1bQ8,
+                releases::NEMOTRON_RERANK_1B_Q8_0,
             ),
             (
                 "bench/embeddinggemma-2-Q8_0-canonical.gguf",
-                FrozenModelProfile::EmbeddingGemma2Q8,
+                releases::EMBEDDINGGEMMA2_Q8_0,
             ),
             (
                 "bench/embeddinggemma-2-mlx-4bit.gguf",
-                FrozenModelProfile::EmbeddingGemma2Mlx4Bit,
+                releases::EMBEDDINGGEMMA2_MLX_4BIT,
             ),
             (
                 "olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
-                FrozenModelProfile::Olmoe1b7bQ4Km,
+                releases::OLMOE_1B_7B_Q4_K_M,
             ),
             (
                 "bench/polish-reranker-roberta-v3-f32.gguf",
-                FrozenModelProfile::PolishRerankerRobertaV3F32,
+                releases::POLISH_RERANKER_ROBERTA_V3_F32,
             ),
             (
                 "bench/gemma-4-E2B_q4_0-it.gguf",
-                FrozenModelProfile::Gemma4E2bQatQ4_0,
+                releases::GEMMA4_E2B_QAT_Q4_0,
             ),
             (
                 "bench/gemma-4-E4B_q4_0-it.gguf",
-                FrozenModelProfile::Gemma4E4bQatQ4_0,
+                releases::GEMMA4_E4B_QAT_Q4_0,
             ),
         ];
         let mut read = 0;
@@ -2914,25 +2896,25 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 model.has_score_head(),
-                profile == FrozenModelProfile::NemotronRerank1bQ8,
+                profile == releases::NEMOTRON_RERANK_1B_Q8_0,
                 "{name}"
             );
             assert_eq!(
                 model.has_classifier_head(),
-                profile == FrozenModelProfile::PolishRerankerRobertaV3F32,
+                profile == releases::POLISH_RERANKER_ROBERTA_V3_F32,
                 "{name}"
             );
             assert_eq!(
                 model.is_listwise_reranker(),
                 matches!(
                     profile,
-                    FrozenModelProfile::JinaRerankerV3Q8 | FrozenModelProfile::JinaRerankerV3MlxQ8
+                    releases::JINA_RERANKER_V3_Q8_0 | releases::JINA_RERANKER_V3_MLX_Q8_0
                 ),
                 "{name}"
             );
             assert_eq!(
                 model.activation_format() == ActivationFormat::Mxfp4Block32,
-                profile == FrozenModelProfile::Qwen3827BMxfp4,
+                profile == releases::QWEN38_27B_MXFP4,
                 "{name}"
             );
             read += 1;

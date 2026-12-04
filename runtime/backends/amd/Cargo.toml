@@ -241,15 +241,11 @@ tenta-cache = { path = "../../crates/cache", default-features = false }
 # (`kernels::schedule::pool_device`), so one seat and key/value pool manager runs over every
 # backend's primitives. A leaf of no backend; it depends on `tenta-cache` alone.
 tenta-pool-runtime = { path = "../../crates/pool-runtime" }
-# The frozen model profiles only. `BIELIK_ROPE_FREQUENCY_BASE` used to be a second literal of the
-# number `FrozenModelProfile::BielikQ4Km::rope_frequency_base` declares, with nothing tying the two
-# together; it is now derived from that declaration, so this crate reads the profile at compile time.
-#
-# It is taken from the leaf and not from `tenta-model-formats`, which used to carry the type. This
-# crate parses no format: it knows a few constants about the frozen files. Depending on the reader
-# for them made `tenta` reach the format crate through this allowlisted crate rather than through
-# `tenta-serving` — `E139`, the conduit half — and the lead ruled on 2026-08-21 that opening a model
-# file is admission and must go through the one entry.
+# The workspace's identity vocabulary (content hashes, schema ids, model shapes, encoding codes,
+# attestation). It is taken from the leaf and not from `tenta-model-formats`: this crate parses no
+# format, and depending on the reader made `tenta` reach the format crate through this allowlisted
+# crate rather than through `tenta-serving` — `E139`, the conduit half — and the lead ruled on
+# 2026-08-21 that opening a model file is admission and must go through the one entry.
 tenta-core-types = { path = "../../crates/core-types" }
 # The plugin boundary of `TF-P02-011`. A backend depends on the device crate; the device crate
 # depends on no backend, and its own test proves that. This edge adds nothing to the measured

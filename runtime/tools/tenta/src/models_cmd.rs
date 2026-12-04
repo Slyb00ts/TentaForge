@@ -196,7 +196,7 @@ fn row_of(root: &Path, found: &Item) -> Row {
     }
 }
 
-/// **Whether an entry is complete in the cache**: a converted entry by its marker (its identity is the frozen profile's, which cannot change under it); any other by
+/// **Whether an entry is complete in the cache**: a converted entry by its marker (its identity is the release pin's, which cannot change under it); any other by
 /// the marker holding the fingerprint of the entry's present pins, so a pin set that grew is fetched again.
 fn is_cached(root: &Path, entry: &'static ModelEntry) -> bool {
     if matches!(entry.source, Acquire::HostedThenConvert) {
@@ -205,7 +205,7 @@ fn is_cached(root: &Path, entry: &'static ModelEntry) -> bool {
     plan_for(entry).is_ok_and(|plan| state_of(root, &plan) == State::Verified)
 }
 
-/// What the marker of a converted entry holds: the served file's length and digest, which the frozen profile fixes.
+/// What the marker of a converted entry holds: the served file's length and digest, which the release pin fixes.
 fn converted_marker(entry: &ModelEntry) -> Option<String> {
     Some(format!(
         "{}:{}",
@@ -786,8 +786,8 @@ fn pull_converted(
     }
     let served = entry.served_file();
     let profile = entry
-        .profile
-        .ok_or_else(|| PullRefusal::NoPin(format!("{} has no profile", entry.id)))?;
+        .release
+        .ok_or_else(|| PullRefusal::NoPin(format!("{} has no release pin", entry.id)))?;
     // the project's own copy of the served file first, when one is configured
     if tenta_catalog::HOSTED.configured() {
         let plan = plan_for(entry)?;

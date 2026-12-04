@@ -3236,7 +3236,7 @@ mod ownership_tests {
         let result = GgufDocument::read(&mut original, None);
         assert!(result.is_ok(), "{:?}", original.refusal());
         let document = original.document().expect("whole document");
-        let profile = crate::FrozenModelProfile::BielikQ4Km;
+        let profile = crate::releases::BIELIK_11B_Q4_K_M;
         assert_eq!(document.sha256(), profile.sha256());
         assert_eq!(document.file_len(), profile.file_len());
         assert_eq!(document.tensors().len(), profile.tensor_count());

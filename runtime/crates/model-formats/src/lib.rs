@@ -62,9 +62,8 @@ pub use json::{JsonError, JsonNumber, JsonValue};
 pub use profile::{
     ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen,
 };
-// `FrozenModelProfile` is defined in `tenta-core-types` and re-exported here, so every reader of
-// this crate keeps the one path it has always used and there is still exactly one definition of the
-// rotary frequency base in the workspace.
+// The catalogued releases' pins are defined in `tenta-core-types` and re-exported here for the tests and
+// tools that read a file and its golden through this crate (ADR-0070: no admission reads them).
 pub use mlx::{
     MlxError, MlxMode, MlxQuantization, MlxQuantizedTensor, MlxSetting, mlx_quantized_tensors,
     read_mlx_quantization,
@@ -81,7 +80,7 @@ pub use safetensors::{
     SafetensorsDocument, SafetensorsDtype, SafetensorsError, SafetensorsLimits, SafetensorsTensor,
 };
 pub use shape::{ShapeError, read_shape, read_stream_shape};
-pub use tenta_core_types::FrozenModelProfile;
+pub use tenta_core_types::{ReleasePin, releases};
 pub use whisper_ggml::{
     WHISPER_GGML_MAGIC, WhisperGgmlConstruction, WhisperGgmlError, WhisperGgmlInput,
     WhisperGgmlInterrupted, WhisperGgmlLimits, WhisperGgmlOutcome, WhisperGgmlReady,

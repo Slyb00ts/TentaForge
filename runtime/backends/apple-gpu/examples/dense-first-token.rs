@@ -435,11 +435,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         // empty thinking block.
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
-            let qwen35 = matches!(
-                model.profile(),
-                tenta_core_types::FrozenModelProfile::Qwen35_08BQ4Km
-                    | tenta_core_types::FrozenModelProfile::Qwen35_4BQ4Km
-            );
+            let qwen35 = model.class().family == tenta_core_types::ModelFamily::Qwen35Hybrid;
             let framed = if qwen35 {
                 format!(
                     "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",

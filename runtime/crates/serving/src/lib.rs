@@ -387,7 +387,7 @@ pub use stats::{
 };
 pub use stream::{EVENT_STREAM_MEDIA_TYPE, EventStreamTransport, asks_for_event_stream};
 pub use template::{CHAT_TEMPLATE_KEY, ModelDeclaredTemplate};
-pub use tenta_model_formats::FrozenModelProfile;
+pub use tenta_model_formats::{ReleasePin, releases};
 pub use tenta_whisper::Task as SpeechTask;
 pub use tenta_whisper::format::TranscriptionFormat;
 // `TF-P02-055`: one shape for both families, so the engines stop each assembling their own.

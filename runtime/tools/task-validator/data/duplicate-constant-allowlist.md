@@ -102,8 +102,8 @@ The two further copies of `144` under other names in `tenta-kernel-forge` are un
 Exposed by `TF-P02-036` when the constant check was added. None is fixed here — this card's scope
 is the gate — and every one of them belongs to `TF-P02-030`. The tree already has the pattern that
 resolves them: `BIELIK_ROPE_FREQUENCY_BASE` in `backends/amd/src/kernels/bielik/mod.rs` used to be
-a second independent literal and is now derived from `FrozenModelProfile::BielikQ4Km`, so a change
-to the declaration moves the copy with it or fails to compile.
+a second independent literal; since ADR-0070 the rotary base is the file's own, read at admission,
+and no copy of it is written anywhere.
 
 Q8_0_BLOCK_BYTES | 34 | tenta-backend-amd, tenta-quant = DEBT as above, `34`
 Q8_STEP_BYTES | 16 + 256 | tenta-backend-amd, tenta-kernel-forge = DEBT one step of the resident `Q8_0` layout — eight scales then the 256 bytes they scale — written `16 + 256` in `tenta-kernel-forge` and again in `tenta-backend-amd` (it was in `tenta` until `TF-P02-055` step five moved the engine). The emitter and the program that runs what it emits must agree on this or the walk reads the wrong bytes

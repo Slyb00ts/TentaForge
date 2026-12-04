@@ -2038,7 +2038,7 @@ mod b1_corpus_tests {
 
     struct Authentic {
         path: &'static str,
-        profile: tenta_core_types::FrozenModelProfile,
+        profile: tenta_core_types::ReleasePin,
         events: u64,
         golden: ConstructionCharge,
         reserve_before: ConstructionCharge,
@@ -2199,7 +2199,7 @@ mod b1_corpus_tests {
     fn authentic_bielik_7b_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"),
-            profile: tenta_core_types::FrozenModelProfile::Bielik7BQ4Km,
+            profile: tenta_core_types::releases::BIELIK_7B_Q4_K_M,
             events: 497,
             golden: usage(495, 8638, 3_122_808, 0),
             reserve_before: usage(7, 168, 24_741, 0),
@@ -2219,7 +2219,7 @@ mod b1_corpus_tests {
     fn authentic_qwen_36_nvfp4_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/qwen36-27b-NVFP4.gguf"),
-            profile: tenta_core_types::FrozenModelProfile::Qwen36Nvfp4,
+            profile: tenta_core_types::releases::QWEN36_27B_NVFP4,
             events: 740,
             golden: usage(738, 12_840, 17_498_664, 0),
             reserve_before: usage(10, 276, 77_733, 0),
@@ -2238,7 +2238,7 @@ mod b1_corpus_tests {
     fn authentic_qwen_38_from_gguf_controls() {
         authentic_controls(&Authentic {
             path: tenta_test_models::path("bench/qwen38-27b-Q4_K_M.gguf"),
-            profile: tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
+            profile: tenta_core_types::releases::QWEN38_27B_Q4_K_M,
             events: 739,
             golden: usage(737, 12_810, 10_816_551, 0),
             reserve_before: usage(9, 246, 50_576, 0),

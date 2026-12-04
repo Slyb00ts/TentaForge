@@ -6,7 +6,7 @@
 //! reference quantizer: the scale is the block's largest magnitude divided by 127, computed in
 //! `f32`; each code is `value / scale` rounded half away from zero; the stored scale is that `f32`
 //! scale rounded to the nearest half-precision value, ties to even. The conversion is lossy and is
-//! recorded as such where it is admitted (`tenta_core_types::frozen_model::WeightLineage`).
+//! recorded as such where it is admitted (`tenta_core_types::release_pin::WeightLineage`).
 
 use crate::{Q8_0_BLOCK_BYTES, Q8_0_ELEMENTS};
 

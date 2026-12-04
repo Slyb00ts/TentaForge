@@ -24,8 +24,8 @@ use crate::tokenizer::{
 use crate::vocabulary::TokenKind;
 use sha2::{Digest, Sha256};
 use tenta_model_formats::{
-    FrozenModelProfile, GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput,
-    GgufReadOutcome,
+    GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome, ReleasePin,
+    releases,
 };
 
 const PAD: u32 = 0;
@@ -577,14 +577,14 @@ fn gemma4_without_framing_is_the_framed_sequence_minus_bos_and_eos() {
 
 /// Google's QAT `Q4_0` GGUF of Gemma 4 E2B, pinned by its frozen profile.
 /// The two Gemma 4 text files and their profiles: E2B and E4B (slice 9), one vocabulary, one tokenizer.
-fn gemma4_files() -> [(FrozenModelProfile, &'static str); 2] {
+fn gemma4_files() -> [(ReleasePin, &'static str); 2] {
     [
         (
-            FrozenModelProfile::Gemma4E2bQatQ4_0,
+            releases::GEMMA4_E2B_QAT_Q4_0,
             tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"),
         ),
         (
-            FrozenModelProfile::Gemma4E4bQatQ4_0,
+            releases::GEMMA4_E4B_QAT_Q4_0,
             tenta_test_models::path("bench/gemma-4-E4B_q4_0-it.gguf"),
         ),
     ]
@@ -601,7 +601,7 @@ fn gemma4_e2b() -> Option<Tokenizer> {
 }
 
 /// The tokenizer a Gemma 4 text file declares, read through its frozen profile as serving admits it.
-fn gemma4_tokenizer(profile: FrozenModelProfile, path: &str) -> Option<Tokenizer> {
+fn gemma4_tokenizer(profile: ReleasePin, path: &str) -> Option<Tokenizer> {
     use crate::tokenizer::{TokenizerConstructionOutcome, TokenizerOpenInput};
     if !std::path::Path::new(path).exists() {
         eprintln!("skipped: {profile:?}'s GGUF is not present at {path}");
@@ -781,7 +781,7 @@ fn gemma4_e2b_and_e4b_reproduce_llama_cpp_on_the_chat_corpus() {
 /// One Gemma 4 file's tokenizer against the chat corpus's recorded ids (E2B's recording: E4B's vocabulary, merges and
 /// template are E2B's).
 fn chat_corpus_answers_llama_cpp(
-    profile: FrozenModelProfile,
+    profile: ReleasePin,
     tokenizer: &Tokenizer,
     cases: &[ChatCase],
     client_user_defined_rows: &[&str],

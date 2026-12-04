@@ -39,7 +39,7 @@ use tenta_execution_artifact::BindingSchemaExpectation;
 use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
 use tenta_serving::producer::ManifestProducer;
 
-/// The frozen OLMoE file (`FrozenModelProfile::Olmoe1b7bQ4Km`).
+/// The frozen OLMoE file (`releases::OLMOE_1B_7B_Q4_K_M`).
 fn model_file() -> &'static str {
     tenta_test_models::path("olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf")
 }

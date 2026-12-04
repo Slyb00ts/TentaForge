@@ -1,7 +1,7 @@
 // =============================================================================
 // File: convert_hybrid.rs
-// Description: Converts a published safetensors release of the Qwen 3.8 27B hybrid into the exact GGUF its frozen profile names: AMD's Quark W4A4 MXFP4 export (every code and E8M0 scale carried unchanged, TF-P02-095, ADR-0016 amendment of 2026-10-16) and the compressed-tensors NVFP4 export (every NVFP4 code and E4M3 block scale, every FP8 E4M3 code and BF16 channel scale and every BF16 matrix carried unchanged, TF-P02-139); the value heads put in the tiled order the hybrid engines read.
-// Example: let report = convert_quark_mxfp4(profile, lineage, source_dir, &out)?;
+// Description: Converts a published safetensors release of the Qwen 3.8 27B hybrid into the exact GGUF its frozen release names: AMD's Quark W4A4 MXFP4 export (every code and E8M0 scale carried unchanged, TF-P02-095, ADR-0016 amendment of 2026-10-16) and the compressed-tensors NVFP4 export (every NVFP4 code and E4M3 block scale, every FP8 E4M3 code and BF16 channel scale and every BF16 matrix carried unchanged, TF-P02-139); the value heads put in the tiled order the hybrid engines read.
+// Example: let report = convert_quark_mxfp4(release, lineage, source_dir, &out)?;
 // =============================================================================
 
 //! **One name map, two releases.** Both releases publish the Hugging Face `Qwen3_5` names of the
@@ -36,7 +36,7 @@
 //! `F8_E4M3 [rows, columns]` codes and their `BF16 [rows, 1]` channel scale move byte for byte.
 //! ggml has no FP8 type, so the codes are carried as GGUF `I8` (one byte an element, as the MLX
 //! files carry their code words as `I32`) and the scale beside them as `<name>.weight_scale`
-//! (`BF16 [rows]`, row `r` the scale of code row `r`); the frozen profile gives the pair its one
+//! (`BF16 [rows]`, row `r` the scale of code row `r`); the frozen release gives the pair its one
 //! meaning, registry identity `fp8-e4m3-channel`: weight `[r, c]` is `e4m3(code[r, c]) · scale[r]`.
 //! Their activations are dynamic (`input_activations: dynamic, strategy token`, FP8 E4M3 a token),
 //! so the release holds no activation scale for them. The 16-bit matrices (`in_proj_a`,
@@ -61,7 +61,7 @@
 //!
 //! **The same file from a published GGUF ([`rebuild_quark_mxfp4`]).** The conversion's donor is a
 //! file the project holds, so a download cannot repeat it. A published GGUF of the same export
-//! (llama.cpp's own conversion, pinned by `FrozenModelProfile::rebuilt_from`) holds every text
+//! (llama.cpp's own conversion, pinned by `ReleasePin::rebuilt_from`) holds every text
 //! tensor in the bytes above, but for `ssm_a`, which llama.cpp computes in single precision: the
 //! rebuild takes each element back to the release's 16-bit `A_log` and computes it as above. It
 //! drops the multi-token-prediction block, lays the directory out in the donor's order, keeps the
@@ -84,7 +84,7 @@ use tenta_model_formats::{
     PlannedTensor, QuantizationType, SafetensorsDtype, WrittenValue, write_gguf,
 };
 
-use crate::FrozenModelProfile;
+use crate::ReleasePin;
 use crate::convert::{
     ConversionReport, Hashing, SourceTensor, hex, read_hf_tokenizer_bytes, refused,
     retained_gguf_metadata, source_tensors, stored_bytes, verify_pinned_release,
@@ -885,29 +885,29 @@ const NVFP4_TRANSFORMATION: &str = "compressed-nvfp4/2: every nvfp4-pack-quantiz
      release's key and value cache scales not read; metadata and tokenizer retained from the pinned \
      Q4_K_M GGUF, the chat template the release's own";
 
-/// **The Quark MXFP4 export converted** into the profile's GGUF; see the module documentation.
+/// **The Quark MXFP4 export converted** into the release's GGUF; see the module documentation.
 pub fn convert_quark_mxfp4(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
 ) -> ServingResult<ConversionReport> {
-    convert(profile, lineage, source, output, Release::QuarkMxfp4)
+    convert(release, lineage, source, output, Release::QuarkMxfp4)
 }
 
-/// **A compressed-tensors NVFP4 export converted** into the profile's GGUF; see the module
+/// **A compressed-tensors NVFP4 export converted** into the release's GGUF; see the module
 /// documentation.
 pub fn convert_compressed_nvfp4(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
 ) -> ServingResult<ConversionReport> {
-    convert(profile, lineage, source, output, Release::CompressedNvfp4)
+    convert(release, lineage, source, output, Release::CompressedNvfp4)
 }
 
 fn convert(
-    profile: FrozenModelProfile,
+    pin: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
@@ -1035,7 +1035,7 @@ fn convert(
         bytes: written,
         sha256,
         tensors: planned.len(),
-        matches_profile: written == profile.file_len() && sha256 == profile.sha256(),
+        matches_profile: written == pin.file_len() && sha256 == pin.sha256(),
     })
 }
 
@@ -1240,11 +1240,11 @@ pub(crate) fn read_gguf(
     Ok(original)
 }
 
-/// **The published GGUF of the Quark export rebuilt into the profile's file**; see the module
+/// **The published GGUF of the Quark export rebuilt into the release's file**; see the module
 /// documentation. `source` holds the one file `published` pins; the report says whether the
-/// written bytes are the profile's identity, and admission accepts nothing else.
+/// written bytes are the release's identity, and admission accepts nothing else.
 pub fn rebuild_quark_mxfp4(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     published: &PublishedRebuild,
     source: &Path,
@@ -1276,7 +1276,7 @@ pub fn rebuild_quark_mxfp4(
         bytes,
         sha256,
         tensors,
-        matches_profile: bytes == profile.file_len() && sha256 == profile.sha256(),
+        matches_profile: bytes == release.file_len() && sha256 == release.sha256(),
     })
 }
 
@@ -1454,9 +1454,9 @@ mod tests {
         else {
             panic!("the test file was not read");
         };
-        let lineage = FrozenModelProfile::Qwen3827BMxfp4
+        let lineage = tenta_core_types::releases::QWEN38_27B_MXFP4
             .lineage()
-            .expect("the converted profile");
+            .expect("the converted release");
         let output = directory.join("served.gguf");
         let (bytes, sha256, tensors) =
             rebuild_from_document(source.document(), &published, lineage, &output)
@@ -1568,28 +1568,28 @@ mod tests {
     }
 
     /// **The published file rebuilds the frozen file**: the pinned GGUF under the test-models
-    /// directory comes out as the profile's exact length and SHA-256 (37 GB read and written, so it
+    /// directory comes out as the release's exact length and SHA-256 (37 GB read and written, so it
     /// runs when asked).
     #[test]
     #[ignore = "reads the 19 GB published file and writes the 18 GB served file"]
     fn the_published_quark_file_rebuilds_the_frozen_file() {
-        let profile = FrozenModelProfile::Qwen3827BMxfp4;
-        let published = profile.rebuilt_from().expect("a published file");
+        let release = &tenta_core_types::releases::QWEN38_27B_MXFP4;
+        let published = release.rebuilt_from().expect("a published file");
         let source = Path::new(tenta_test_models::path("bench"));
         let output = source.join("qwen38-27b-mxfp4-rebuilt.gguf");
         let report = rebuild_quark_mxfp4(
-            profile,
-            profile.lineage().expect("a lineage"),
+            release,
+            release.lineage().expect("a lineage"),
             published,
             source,
             &output,
         )
         .expect("rebuilt");
         drop(std::fs::remove_file(&output));
-        assert_eq!(report.tensors, profile.tensor_count());
+        assert_eq!(report.tensors, release.tensor_count());
         assert_eq!(
             (report.bytes, hex(&report.sha256)),
-            (profile.file_len(), hex(&profile.sha256()))
+            (release.file_len(), hex(&release.sha256()))
         );
         assert!(report.matches_profile);
     }

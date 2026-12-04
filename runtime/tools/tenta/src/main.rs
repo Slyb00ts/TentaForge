@@ -29,10 +29,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tenta_serving::{
     CellRatio, ContextTokens, DeclaredWarmup, EnvironmentField, EnvironmentLabel,
-    EnvironmentRecord, FrozenModelProfile, FrozenReference, GateResult, HostEnvironment,
-    MeanStatistics, Measurement, MeasurementConditions, MeasurementProtocol, MetricKind,
-    PowerMilliwatts, Recorded, Reduction, ReferenceAnswerControl, ReferenceCell, Reported,
-    ServingCell, ServingQuantity, ServingReduction, TrialSet, UnavailableReason,
+    EnvironmentRecord, FrozenReference, GateResult, HostEnvironment, MeanStatistics, Measurement,
+    MeasurementConditions, MeasurementProtocol, MetricKind, PowerMilliwatts, Recorded, Reduction,
+    ReferenceAnswerControl, ReferenceCell, ReleasePin, Reported, ServingCell, ServingQuantity,
+    ServingReduction, TrialSet, UnavailableReason, releases,
 };
 // The two reports the start-up lines are read off: ABI 12's placement ledger and group 15's
 // placement report, built by the backend's own conversions and carried across the ABI.
@@ -8194,7 +8194,7 @@ fn admit_reference_cell(
 /// stem cannot be used, and why a stem is not a name anyway.
 fn measurement_label(model: &tenta_serving::AdmittedModel) -> io::Result<EnvironmentLabel> {
     let content = model.source_sha256();
-    if let Some(release) = FrozenModelProfile::ALL
+    if let Some(release) = releases::ALL
         .into_iter()
         .find(|release| release.sha256() == content)
     {
@@ -8211,50 +8211,10 @@ fn measurement_label(model: &tenta_serving::AdmittedModel) -> io::Result<Environ
     })
 }
 
-/// The canonical label of one catalogued release, as a measurement record names it.
-///
-/// Exhaustive with no wildcard: a release added later has to be given a label deliberately rather
-/// than inheriting one. The labels are the ones `ADR-0003` and the gate card already use for the
-/// three models of the matrix.
-fn release_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel> {
-    let name = match profile {
-        FrozenModelProfile::BielikQ4Km => "bielik-11b",
-        FrozenModelProfile::Bielik7BQ4Km => "bielik-7b",
-        FrozenModelProfile::Qwen3827BQ4Km => "qwen38-27b",
-        FrozenModelProfile::Qwen3827BStockQ4Km => "qwen38-27b-stock",
-        FrozenModelProfile::Qwen3827BMxfp4 => "qwen38-27b-mxfp4",
-        FrozenModelProfile::Qwen3827BNvfp4 => "qwen38-27b-nvfp4",
-        FrozenModelProfile::Qwen36Nvfp4 => "qwen36-27b",
-        FrozenModelProfile::JinaV5SmallQ5Km => "jina-v5-small",
-        FrozenModelProfile::Qwen3Reranker06BQ5Km => "qwen3-reranker-06b",
-        FrozenModelProfile::JinaV5SmallRetrievalQ8 => "jina-v5-small-q8",
-        FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit => "jina-v5-small-mlx-4bit",
-        FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit => "jina-v5-small-mlx-8bit",
-        FrozenModelProfile::Qwen3Reranker06BQ8 => "qwen3-reranker-06b-q8",
-        FrozenModelProfile::JinaV5SmallTextMatchingQ8 => "jina-v5-small-text-matching-q8",
-        FrozenModelProfile::JinaRerankerV3Q8 => "jina-reranker-v3-q8",
-        FrozenModelProfile::JinaRerankerV3MlxQ8 => "jina-reranker-v3-mlx-q8",
-        FrozenModelProfile::Qwen3Reranker4BQ8 => "qwen3-reranker-4b-q8",
-        FrozenModelProfile::Qwen3Reranker4BBf16 => "qwen3-reranker-4b-bf16",
-        FrozenModelProfile::NemotronEmbed1bQ8 => "nemotron-embed-1b-q8",
-        FrozenModelProfile::NemotronRerank1bQ8 => "nemotron-rerank-1b-q8",
-        FrozenModelProfile::Qwen35_08BQ4Km => "qwen35-08b",
-        FrozenModelProfile::Qwen35_4BQ4Km => "qwen35-4b",
-        FrozenModelProfile::Olmoe1b7bQ4Km => "olmoe-1b-7b",
-        FrozenModelProfile::EmbeddingGemma2Q8 => "embeddinggemma-2-q8",
-        FrozenModelProfile::EmbeddingGemma2UdQ4KXl => "embeddinggemma-2-ud-q4-k-xl",
-        FrozenModelProfile::EmbeddingGemma2UdQ5KXl => "embeddinggemma-2-ud-q5-k-xl",
-        FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple => "embeddinggemma-2-ud-q6-k-xl-q8-ple",
-        FrozenModelProfile::EmbeddingGemma2Bf16Q8 => "embeddinggemma-2-bf16-q8",
-        FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 => "embeddinggemma-2-safetensors-q8",
-        FrozenModelProfile::EmbeddingGemma2Mlx4Bit => "embeddinggemma-2-mlx-4bit",
-        FrozenModelProfile::EmbeddingGemma2Mlx5Bit => "embeddinggemma-2-mlx-5bit",
-        FrozenModelProfile::EmbeddingGemma2Mlx6Bit => "embeddinggemma-2-mlx-6bit",
-        FrozenModelProfile::EmbeddingGemma2Mlx8Bit => "embeddinggemma-2-mlx-8bit",
-        FrozenModelProfile::PolishRerankerRobertaV3F32 => "polish-reranker-roberta-v3",
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => "gemma-4-e2b-qat-q4-0",
-        FrozenModelProfile::Gemma4E4bQatQ4_0 => "gemma-4-e4b-qat-q4-0",
-    };
+/// The canonical label of one catalogued release, as a measurement record names it: the pin's own (`ADR-0003`'s and
+/// the gate card's for the models of the matrix).
+fn release_label(release: &ReleasePin) -> io::Result<EnvironmentLabel> {
+    let name = release.label();
     EnvironmentLabel::new(name).map_err(|error| {
         io::Error::other(format!("{name} is not a label a record can carry: {error}"))
     })
@@ -20469,14 +20429,14 @@ fn load_graph_at<'d, 'l>(
 }
 
 /// **The precision this process computes in** (TF-P02-095 S21): `--precision` and its three
-/// parts resolved against each model's declared default (`FrozenModelProfile::default_precision`),
+/// parts resolved against each model's declared default (its activation format's),
 /// kept as the compute-precision plan every load asks for (ABI 22 group 24), and printed. The
 /// backend answers each load's plan (`tenta precision_plan`) and, after the load and the drafter's
 /// attach, its effective plan, which [`confirm_precision`] prints and checks.
 ///
-/// The models are identified by length alone here, which is identification's first half: the
-/// default is a start-up decision that precedes admission, and admission still proves the file. A
-/// file of no frozen length takes no part; admission refuses it later.
+/// The models are recognised from their headers alone here (ADR-0070): the default is a start-up
+/// decision that precedes admission, and admission still reads the whole file. A file its header
+/// does not recognise takes no part; admission refuses it later.
 ///
 /// **A model-chosen FP8 prompt is withdrawn where the weights may stream from disk** (M1): an
 /// engine whose weights stream computes the exact products, and the 2,048-row pass the FP8 prompt
@@ -25918,36 +25878,35 @@ mod tests {
         assert!(against.contains("already yes-no"), "{against}");
     }
 
-    /// Every frozen model has its own canonical label, and no two share one.
-    ///
-    /// A record accounts a number against a model by this name, and the frozen rule is read per
-    /// model — so two profiles answering one label would fold two models' cells into one geometric
-    /// mean without anything saying so.
+    /// **Every catalogued release names itself to a record, and no two share a label** (ADR-0070): a record accounts a
+    /// number against a model by this name, so two releases answering one label would fold two models' cells into one
+    /// geometric mean without anything saying so. The matrix's models keep `ADR-0003`'s labels.
     #[test]
-    fn every_frozen_model_names_itself_to_a_record() {
-        let profiles = [
-            FrozenModelProfile::BielikQ4Km,
-            FrozenModelProfile::Bielik7BQ4Km,
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::Qwen36Nvfp4,
-        ];
-        let mut labels: Vec<String> = profiles
+    fn every_release_names_itself_to_a_record() {
+        let mut labels: Vec<String> = releases::ALL
             .iter()
-            .map(|profile| {
-                release_label(*profile)
-                    .expect("every frozen model has a label")
+            .map(|release| {
+                release_label(release)
+                    .expect("every release has a label a record can carry")
                     .as_str()
                     .to_owned()
             })
             .collect();
-        assert_eq!(labels.len(), 4);
         labels.sort();
         labels.dedup();
         assert_eq!(
             labels.len(),
-            4,
-            "two frozen models share one label: {labels:?}"
+            releases::ALL.len(),
+            "two releases share one label"
         );
+        for (release, label) in [
+            (&releases::BIELIK_11B_Q4_K_M, "bielik-11b"),
+            (&releases::BIELIK_7B_Q4_K_M, "bielik-7b"),
+            (&releases::QWEN38_27B_Q4_K_M, "qwen38-27b"),
+            (&releases::QWEN36_27B_NVFP4, "qwen36-27b"),
+        ] {
+            assert_eq!(release.label(), label);
+        }
     }
 
     /// One pass of the serving gate needs room for the prompt, the profile's continuation and the

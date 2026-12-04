@@ -1,26 +1,18 @@
 // =============================================================================
-// File: frozen_model.rs
-// Description: The exact identities of the frozen P01 model files, deleted with ADR-0070's series; a file's numbers
-//              (rotary base, epsilon, end tokens) are read from the file and never written here.
-// Example: let family = FrozenModelProfile::BielikQ4Km.family();
+// File: release_pin.rs
+// Description: The catalogued releases' pins (ADR-0070): each served file's exact length, SHA-256 and tensor count, its
+//              record label, family, source lineage and converter recipe, for downloads, converters and test goldens.
+// Example: let bytes = tenta_core_types::releases::BIELIK_7B_Q4_K_M.file_len();
 // =============================================================================
 
-//! A frozen profile is an **identity**, not a description: a length, a digest, a tensor count, an
-//! architecture name and a rotary frequency base that a file either matches exactly or is not that
-//! model. Nothing here reads a file — reading one is `tenta-model-formats`'s work, and admission
-//! against these constants lives there with it.
+//! A release pin is **what a download, a conversion and a golden test check a file against**, and nothing else: since
+//! ADR-0070 admission recognises a file by its own metadata, whatever its bytes, and compares no pin. A pin is the
+//! catalogue's (`tenta-catalog` points at it for every entry it downloads) and the converters' (a conversion writes the
+//! pin's exact bytes or says it did not); a test names a file and checks its golden against the pin.
 //!
-//! It sits in this crate because more than one crate has to agree about these numbers and none of
-//! them should have to reach the format reader to learn them. `runtime/backends/amd` knows the
-//! rotary base of the Bielik family and parses no format; before 2026-08-22 it took that number by
-//! depending on `tenta-model-formats`, which made the `tenta` binary reach the format crate beside
-//! the serving core rather than through it (`E139`, the conduit half). The constants moved down to
-//! the leaf; the reader stayed where it was.
-//!
-//! **What is no longer here** (ADR-0070, commit 2). `TF-P01-021` found the serving path building Bielik's rotary
-//! table from a literal `500_000.0` while the file said `1_000_000.0`; the fix then was one constant every consumer
-//! compared with the file. A fine-tune may declare another base, so the number is now the file's alone
-//! (`tenta_model_formats::declared_rope_frequency_base`), and the values the former releases declare are golden tests.
+//! It sits in this leaf crate because the catalogue, the converters in `tenta-serving` and the tests of several crates
+//! all read the same numbers, and none of them should have to reach another to learn them. A file's numbers (rotary
+//! base, epsilon, end tokens) are read from the file and never written here.
 
 const BIELIK_SHA256: [u8; 32] =
     hex_digest(b"c16841621efe93c7c8ebf1b374709a96276f3741e649f83ed90131a7b5ad23a8");
@@ -1052,728 +1044,15 @@ const GEMMA_EMBEDDING2_UD_Q6_K_XL_LINEAGE: WeightLineage = WeightLineage {
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrozenModelProfile {
-    BielikQ4Km,
-    /// The 40-layer Bielik of the same mix, kept as its own entry because the frozen contract is
-    /// an exact identity and the two files are different files.
-    Bielik7BQ4Km,
-    Qwen36Nvfp4,
-    /// Qwen 3.8 27B in the `Q4_K_M` mix. Sixty-four blocks of which every fourth is gated full
-    /// attention and the rest are gated linear recurrence, so the file carries two block layouts
-    /// and three quantizations at once.
-    Qwen3827BQ4Km,
-    /// The stock `Q4_K_M` of the same model as published by `lmstudio-community` (866 tensors: the
-    /// 851 text tensors and the multi-token-prediction block 64), the file the Apple backend runs.
-    Qwen3827BStockQ4Km,
-    /// **Qwen 3.8 27B in AMD's Quark W4A4 MXFP4 export** (`amd/Qwen3.8-27B-Quark-AWQ-MXFP4`,
-    /// TF-P02-095), converted exactly: the `Q4_K_M` model's hybrid block, every decoder matrix MXFP4
-    /// (E2M1 codes under an E8M0 scale per 32) with activations quantized MXFP4 per 32 at run time,
-    /// the embedding and head BF16 as published.
-    Qwen3827BMxfp4,
-    /// **Qwen 3.8 27B from unsloth's NVFP4 safetensors export** (`unsloth/Qwen3.8-27B-NVFP4`,
-    /// TF-P02-139), converted: the `Q4_K_M` model's hybrid block under the `amd-qwen36-nvfp4`
-    /// resident profile, layers 0-55's feed-forward matrices NVFP4 exactly as published (E2M1
-    /// codes, an E4M3 scale per 16, a tensor scale), every other matrix, the embedding and the
-    /// head `Q8_0` from the release's E4M3 or BF16.
-    Qwen3827BNvfp4,
-    /// Jina embeddings v5 small, retrieval adapter, in the `Q5_K_M` mix (TF-P02-079). A dense
-    /// `qwen3` block — per-head query and key norms, a tied head — run as an encoder: its answer is
-    /// the last position's hidden state, never a generated token.
-    JinaV5SmallQ5Km,
-    /// Qwen3-Reranker 0.6B in the `Q5_K_M` mix (TF-P02-079). The same dense `qwen3` block; its
-    /// answer is the last position's `yes` and `no` logits.
-    Qwen3Reranker06BQ5Km,
-    /// Jina embeddings v5 small, retrieval adapter, from **jina's MLX repository at 4 bits**,
-    /// converted exactly (ADR-0016 amendment of 2026-10-07, MLX serving): every matrix MLX's own
-    /// affine codes, scales and biases, unchanged. The same block and answer as
-    /// [`Self::JinaV5SmallRetrievalQ8`].
-    JinaV5SmallRetrievalMlx4Bit,
-    /// The same at **8 bits**, from the same repository and revision.
-    JinaV5SmallRetrievalMlx8Bit,
-    /// Jina embeddings v5 small, retrieval adapter, **converted from its pinned BF16 safetensors
-    /// release to `Q8_0`** (TF-P02-079 slice 4, PM decisions 1 and 2 of 2026-10-06). The same block
-    /// and answer as [`Self::JinaV5SmallQ5Km`]; its weights' history is [`Self::lineage`].
-    JinaV5SmallRetrievalQ8,
-    /// Qwen3-Reranker 0.6B **converted from its pinned BF16 safetensors release to `Q8_0`**
-    /// (TF-P02-079 slice 4). The same block and answer as [`Self::Qwen3Reranker06BQ5Km`].
-    Qwen3Reranker06BQ8,
-    /// Jina embeddings v5 small, **text-matching** adapter, converted to `Q8_0`: its own weights,
-    /// the retrieval model's shape and answer.
-    JinaV5SmallTextMatchingQ8,
-    /// **jina-reranker-v3** converted to `Q8_0`: a listwise reranker over the dense `qwen3` block.
-    /// Its answer is the hidden state at each document's marker and at the query's, through the
-    /// projector the file carries as two `F32` tensors, scored by cosine on the host.
-    JinaRerankerV3Q8,
-    /// jina-reranker-v3 **from jina's MLX repository** (the same BF16 weights, the projector in a
-    /// separate F32 file), converted to `Q8_0`.
-    JinaRerankerV3MlxQ8,
-    /// Qwen3-Reranker 4B converted to `Q8_0`: 36 layers of width 2560, 32 query heads.
-    Qwen3Reranker4BQ8,
-    /// **Qwen3.5 0.8B** in the `Q4_K_M` mix, `unsloth/Qwen3.5-0.8B-GGUF` at
-    /// `6ab461498e2023f6e3c1baea90a8f0fe38ab64d0` (ADR-0016 amendment of 2026-10-06, TF-P02-077):
-    /// the 27B's hybrid block — every fourth layer gated full attention, the rest the gated delta
-    /// rule — at 24 layers of width 1024, with `Q5_K` matrices and the head tied to its `Q6_K`
-    /// embedding.
-    Qwen35_08BQ4Km,
-    /// **Qwen3.5 4B** in the `Q4_K_M` mix, `unsloth/Qwen3.5-4B-GGUF` at
-    /// `e87f176479d0855a907a41277aca2f8ee7a09523`: the same block at 32 layers of width 2560, 32
-    /// recurrent value heads over 16 key heads.
-    Qwen35_4BQ4Km,
-    /// **NVIDIA llama-nemotron-embed-1b-v2** converted to `Q8_0` (TF-P02-079, PM decision C): a
-    /// Llama 3.2 1B block run **bidirectionally** — every position sees every other — with Llama-3
-    /// rotary scaling, answered as the mean of every position's final hidden state. Admitted under
-    /// its own named tolerance, recorded in its lineage.
-    NemotronEmbed1bQ8,
-    /// **NVIDIA llama-nemotron-rerank-1b-v2** converted to `Q8_0`: the same block; its answer is the
-    /// mean of every position's final hidden state through a one-row score head the file carries
-    /// as `F32` for the host.
-    NemotronRerank1bQ8,
-    /// The pinned ggml-org Gemma text Q8 GGUF with its BF16 per-layer projection converted to Q8.
-    EmbeddingGemma2Q8,
-    /// **The `unsloth` EmbeddingGemma 2 `UD-Q4_K_XL` file as published** (TF-P02-089, ADR-0016
-    /// amendment of 2026-10-07: the K-quant row set), `unsloth/embeddinggemma-2-GGUF` at
-    /// `031f0d4b35536f69ab3509d4893c923264fcf253`. The same 413 tensors as the Q8 file, mixed:
-    /// F32 norms, `Q8_0` for the per-layer gate and projection, `Q4_K` for the matrices and the
-    /// embedding, `Q5_K` for the per-layer input projection and `Q6_K` for `output.weight`.
-    EmbeddingGemma2UdQ4KXl,
-    /// **The `unsloth` EmbeddingGemma 2 `UD-Q5_K_XL` file as published** (TF-P02-089), the same
-    /// revision: `Q5_K` for the embedding and the matrices (twelve layers' `attn_v` and `ffn_down`
-    /// promoted to `Q6_K`), `Q6_K` for the per-layer input projection and `output.weight`, `Q8_0`
-    /// for the per-layer gate and projection, `F32` norms.
-    EmbeddingGemma2UdQ5KXl,
-    /// **The `unsloth` `UD-Q6_K_XL` file with its one BF16 tensor converted to `Q8_0`**
-    /// (TF-P02-089, ADR-0016 amendment of 2026-10-07 section 7, option A): `per_layer_model_proj`,
-    /// the file's only 16-bit tensor, becomes `Q8_0` and every other tensor (`Q6_K` embedding and
-    /// matrices and head, `Q8_0` gates and projections, `F32` norms) is copied byte for byte.
-    EmbeddingGemma2UdQ6KXlQ8Ple,
-    /// **The `ggml-org` EmbeddingGemma 2 BF16 GGUF converted** (TF-P02-089, ADR-0016 amendment of
-    /// 2026-10-07 section 7, option A): every BF16 matrix, the embedding and the per-layer
-    /// projection become `Q8_0` (the rounding `llama-quantize` makes), the host's `output.weight`
-    /// is widened to `F32` exactly, the `F32` norms are copied. The same weights as the published
-    /// `Q8_0` file's, from the 16-bit source.
-    EmbeddingGemma2Bf16Q8,
-    /// **The official `google/embeddinggemma-2` safetensors converted** (TF-P02-089, option A):
-    /// the text model's 413 tensors out of the composite release's file, every matrix, the
-    /// embedding and the per-layer projection `Q8_0`, `output.weight` widened to `F32`, the norms
-    /// and the layer scalars widened to `F32`; the metadata and the tokenizer are the `ggml-org` BF16
-    /// GGUF's, verified against the same release, pinned beside the weights.
-    EmbeddingGemma2SafetensorsQ8,
-    /// **The `mlx-community/embeddinggemma-2-4bit` MLX release converted exactly** (TF-P02-089,
-    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
-    /// per-layer projection and the host's `output.weight` as MLX's own 4-bit affine codes with
-    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
-    EmbeddingGemma2Mlx4Bit,
-    /// **The `mlx-community/embeddinggemma-2-5bit` MLX release converted exactly** (TF-P02-089,
-    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
-    /// per-layer projection and the host's `output.weight` as MLX's own 5-bit affine codes with
-    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
-    EmbeddingGemma2Mlx5Bit,
-    /// **The `mlx-community/embeddinggemma-2-6bit` MLX release converted exactly** (TF-P02-089,
-    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
-    /// per-layer projection and the host's `output.weight` as MLX's own 6-bit affine codes with
-    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
-    EmbeddingGemma2Mlx6Bit,
-    /// **The `mlx-community/embeddinggemma-2-8bit` MLX release converted exactly** (TF-P02-089,
-    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
-    /// per-layer projection and the host's `output.weight` as MLX's own 8-bit affine codes with
-    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
-    EmbeddingGemma2Mlx8Bit,
-    /// **OLMoE-1B-7B-0924-Instruct in the `Q4_K_M` mix** (ADR-0066): sixteen layers of dense
-    /// attention (16 heads of 128, every head its own key head, a norm over the whole projected
-    /// query and key) and a routed feed-forward of 64 experts, 8 used a token. 195 tensors: twelve
-    /// a layer (the experts' three are three-dimensional, `[in, out, 64]`), the embedding, the
-    /// output norm and an untied head.
-    Olmoe1b7bQ4Km,
-    /// **`sdadas/polish-reranker-roberta-v3` with its weights as released** (TF-P02-104, ADR-0043 amendment of
-    /// 2026-12-01): a RoBERTa-large post-norm cross-encoder, 24 layers of width 1024, learned absolute positions
-    /// and no rotary. Every tensor `F32` as published; its one token type folded into the word table. Its answer is
-    /// the first position's final hidden state through the two-layer classifier the file carries for the host.
-    PolishRerankerRobertaV3F32,
-    /// **Gemma 4 E2B, instruction-tuned, Google's QAT `Q4_0` GGUF as published** (ADR-0016 amendment of
-    /// 2026-12-02, `google/gemma-4-E2B-it-qat-q4_0-gguf` at `675cff42a74c774d6cb76f76d8eacb49b48c9b93`): the text
-    /// model only, 35 causal layers of width 1,536 (four sliding of 512 positions, then one full, seven times; the
-    /// last 20 read the keys and values of an earlier layer and carry none), per-layer embeddings, a head tied to
-    /// the `Q6_K` word table and soft-capped at 30. Admitted by identity; no engine serves it yet.
-    Gemma4E2bQatQ4_0,
-    /// **Qwen3-Reranker 4B with every weight as released** (owner decision of 2026-12-02): the same release, block,
-    /// tensor names, shapes and yes/no answer as [`Self::Qwen3Reranker4BQ8`], every matrix and the tied embedding
-    /// `BF16` byte for byte, every norm widened to `F32` exactly. The identical-weights twin a comparison against
-    /// PyTorch reads; no backend declares its `BF16` encoder product yet, so a load is refused by name.
-    Qwen3Reranker4BBf16,
-    /// **Gemma 4 E4B, instruction-tuned, Google's QAT `Q4_0` GGUF as published** (ADR-0016 amendment of
-    /// 2026-12-02, slice 9; `google/gemma-4-E4B-it-qat-q4_0-gguf` at `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`):
-    /// E2B's architecture, tokenizer and template at 42 causal layers of width 2,560 (five sliding of 512
-    /// positions, then one full, seven times; the last 18 read the keys and values of layers 22 and 23), one
-    /// feed-forward width of 10,240, 8 query heads over 2 key/value heads, and a per-layer table 10,752 wide.
-    Gemma4E4bQatQ4_0,
-}
-
-impl FrozenModelProfile {
-    /// **The family this identity's file is recognised as** (ADR-0070): what admission checks its file against now that
-    /// the per-release allowlists are gone.
-    #[must_use]
-    pub const fn family(self) -> crate::ModelFamily {
-        use crate::ModelFamily;
-        match self {
-            Self::BielikQ4Km | Self::Bielik7BQ4Km => ModelFamily::LlamaDense,
-            Self::NemotronEmbed1bQ8 | Self::NemotronRerank1bQ8 => ModelFamily::LlamaBidirectional,
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => ModelFamily::Qwen35Hybrid,
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => ModelFamily::Qwen3Dense,
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => ModelFamily::GemmaEmbedding2,
-            Self::Olmoe1b7bQ4Km => ModelFamily::OlmoeRouted,
-            Self::PolishRerankerRobertaV3F32 => ModelFamily::RobertaPostNorm,
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => ModelFamily::Gemma4Text,
-        }
-    }
-
-    /// **Where this file's weights came from and what was done to them**, for a file this runtime
-    /// converted from a pinned safetensors or GGUF release; `None` for a file admitted as published.
-    ///
-    /// The conversion is lossy (`Q8_0`), so it is admitted only as a recorded transformation: the
-    /// exact source files by length and SHA-256, the transformation, and the quality profile it was
-    /// measured against (ARCH-NUMERICS-QUANTIZATION; PM decision 1 of 2026-10-06). The converted file
-    /// itself is then an exact identity like any other frozen file — its length and digest below —
-    /// so the lineage is visible only through admission of that identity.
-    #[must_use]
-    pub const fn lineage(self) -> Option<&'static WeightLineage> {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => Some(&POLISH_RERANKER_LINEAGE),
-            Self::JinaV5SmallRetrievalQ8 => Some(&JINA_V5_SMALL_RETRIEVAL_LINEAGE),
-            Self::Qwen3827BMxfp4 => Some(&QWEN_38_27B_MXFP4_LINEAGE),
-            Self::Qwen3827BNvfp4 => Some(&QWEN_38_27B_NVFP4_LINEAGE),
-            Self::JinaV5SmallRetrievalMlx4Bit => Some(&JINA_V5_SMALL_RETRIEVAL_MLX_4BIT_LINEAGE),
-            Self::JinaV5SmallRetrievalMlx8Bit => Some(&JINA_V5_SMALL_RETRIEVAL_MLX_8BIT_LINEAGE),
-            Self::Qwen3Reranker06BQ8 => Some(&QWEN3_RERANKER_06B_LINEAGE),
-            Self::JinaV5SmallTextMatchingQ8 => Some(&JINA_V5_SMALL_TEXT_MATCHING_LINEAGE),
-            Self::JinaRerankerV3Q8 => Some(&JINA_RERANKER_V3_LINEAGE),
-            Self::JinaRerankerV3MlxQ8 => Some(&JINA_RERANKER_V3_MLX_LINEAGE),
-            Self::Qwen3Reranker4BQ8 => Some(&QWEN3_RERANKER_4B_LINEAGE),
-            Self::Qwen3Reranker4BBf16 => Some(&QWEN3_RERANKER_4B_BF16_LINEAGE),
-            Self::NemotronEmbed1bQ8 => Some(&NEMOTRON_EMBED_LINEAGE),
-            Self::NemotronRerank1bQ8 => Some(&NEMOTRON_RERANK_LINEAGE),
-            Self::EmbeddingGemma2Q8 => Some(&GEMMA_EMBEDDING2_Q8_LINEAGE),
-            Self::EmbeddingGemma2UdQ6KXlQ8Ple => Some(&GEMMA_EMBEDDING2_UD_Q6_K_XL_LINEAGE),
-            Self::EmbeddingGemma2Bf16Q8 => Some(&GEMMA_EMBEDDING2_BF16_LINEAGE),
-            Self::EmbeddingGemma2SafetensorsQ8 => Some(&GEMMA_EMBEDDING2_SAFETENSORS_LINEAGE),
-            Self::EmbeddingGemma2Mlx4Bit => Some(&GEMMA_EMBEDDING2_MLX_4BIT_LINEAGE),
-            Self::EmbeddingGemma2Mlx5Bit => Some(&GEMMA_EMBEDDING2_MLX_5BIT_LINEAGE),
-            Self::EmbeddingGemma2Mlx6Bit => Some(&GEMMA_EMBEDDING2_MLX_6BIT_LINEAGE),
-            Self::EmbeddingGemma2Mlx8Bit => Some(&GEMMA_EMBEDDING2_MLX_8BIT_LINEAGE),
-            Self::EmbeddingGemma2UdQ4KXl | Self::EmbeddingGemma2UdQ5KXl => None,
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km
-            | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0
-            | Self::Gemma4E4bQatQ4_0 => None,
-        }
-    }
-
-    /// **The published file a download rebuilds this profile's served file from**, where its
-    /// lineage's own sources are not all on the hub; `None` where the lineage is what a download
-    /// converts, or where the file is admitted as published.
-    #[must_use]
-    pub const fn rebuilt_from(self) -> Option<&'static PublishedRebuild> {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => None,
-            Self::Qwen3827BMxfp4 => Some(&QWEN_38_27B_MXFP4_PUBLISHED),
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BNvfp4
-            | Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8
-            | Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit
-            | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0
-            | Self::Gemma4E4bQatQ4_0 => None,
-        }
-    }
-
-    pub const fn file_len(self) -> u64 {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => POLISH_RERANKER_F32.0,
-            Self::BielikQ4Km => 6_724_051_584,
-            Self::Bielik7BQ4Km => 4_501_556_256,
-            Self::Qwen36Nvfp4 => 18_207_473_312,
-            Self::Qwen3827BQ4Km => 18_973_870_432,
-            Self::Qwen3827BStockQ4Km => 16_810_714_336,
-            Self::Qwen3827BMxfp4 => QWEN_38_27B_MXFP4.0,
-            Self::Qwen3827BNvfp4 => QWEN_38_27B_NVFP4.0,
-            Self::JinaV5SmallQ5Km => 444_415_360,
-            Self::Qwen3Reranker06BQ5Km => 445_856_096,
-            Self::JinaV5SmallRetrievalQ8 => JINA_V5_SMALL_RETRIEVAL_Q8_LEN,
-            Self::JinaV5SmallRetrievalMlx4Bit => JINA_V5_SMALL_RETRIEVAL_MLX_4BIT.0,
-            Self::JinaV5SmallRetrievalMlx8Bit => JINA_V5_SMALL_RETRIEVAL_MLX_8BIT.0,
-            Self::Qwen3Reranker06BQ8 => QWEN3_RERANKER_06B_Q8_LEN,
-            Self::JinaV5SmallTextMatchingQ8 => JINA_V5_SMALL_TEXT_MATCHING_Q8.0,
-            Self::JinaRerankerV3Q8 => JINA_RERANKER_V3_Q8.0,
-            Self::JinaRerankerV3MlxQ8 => JINA_RERANKER_V3_MLX_Q8.0,
-            Self::Qwen3Reranker4BQ8 => QWEN3_RERANKER_4B_Q8.0,
-            Self::Qwen3Reranker4BBf16 => QWEN3_RERANKER_4B_BF16.0,
-            Self::Qwen35_08BQ4Km => 532_517_120,
-            Self::Qwen35_4BQ4Km => 2_740_937_888,
-            Self::NemotronEmbed1bQ8 => NEMOTRON_EMBED_Q8.0,
-            Self::NemotronRerank1bQ8 => NEMOTRON_RERANK_Q8.0,
-            Self::EmbeddingGemma2Q8 => 303_957_984,
-            Self::EmbeddingGemma2UdQ4KXl => 175_673_856,
-            Self::EmbeddingGemma2UdQ5KXl => 210_055_680,
-            Self::EmbeddingGemma2UdQ6KXlQ8Ple => 242_914_560,
-            Self::EmbeddingGemma2Bf16Q8 => 305_113_120,
-            Self::EmbeddingGemma2SafetensorsQ8 => 305_113_312,
-            Self::EmbeddingGemma2Mlx4Bit => 168521952,
-            Self::EmbeddingGemma2Mlx5Bit => 202387680,
-            Self::EmbeddingGemma2Mlx6Bit => 236253408,
-            Self::EmbeddingGemma2Mlx8Bit => 303984832,
-            Self::Olmoe1b7bQ4Km => 4_213_512_672,
-            Self::Gemma4E2bQatQ4_0 => 3_349_516_256,
-            Self::Gemma4E4bQatQ4_0 => 5_154_941_280,
-        }
-    }
-
-    pub const fn sha256(self) -> [u8; 32] {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => POLISH_RERANKER_F32.1,
-            Self::BielikQ4Km => BIELIK_SHA256,
-            Self::Bielik7BQ4Km => BIELIK_7B_SHA256,
-            Self::Qwen36Nvfp4 => QWEN_SHA256,
-            Self::Qwen3827BQ4Km => QWEN_38_27B_SHA256,
-            Self::Qwen3827BStockQ4Km => QWEN_38_27B_STOCK_SHA256,
-            Self::Qwen3827BMxfp4 => QWEN_38_27B_MXFP4.1,
-            Self::Qwen3827BNvfp4 => QWEN_38_27B_NVFP4.1,
-            Self::JinaV5SmallQ5Km => JINA_V5_SMALL_SHA256,
-            Self::Qwen3Reranker06BQ5Km => QWEN3_RERANKER_SHA256,
-            Self::JinaV5SmallRetrievalQ8 => JINA_V5_SMALL_RETRIEVAL_Q8_SHA256,
-            Self::JinaV5SmallRetrievalMlx4Bit => JINA_V5_SMALL_RETRIEVAL_MLX_4BIT.1,
-            Self::JinaV5SmallRetrievalMlx8Bit => JINA_V5_SMALL_RETRIEVAL_MLX_8BIT.1,
-            Self::Qwen3Reranker06BQ8 => QWEN3_RERANKER_06B_Q8_SHA256,
-            Self::JinaV5SmallTextMatchingQ8 => JINA_V5_SMALL_TEXT_MATCHING_Q8.1,
-            Self::JinaRerankerV3Q8 => JINA_RERANKER_V3_Q8.1,
-            Self::JinaRerankerV3MlxQ8 => JINA_RERANKER_V3_MLX_Q8.1,
-            Self::Qwen3Reranker4BQ8 => QWEN3_RERANKER_4B_Q8.1,
-            Self::Qwen3Reranker4BBf16 => QWEN3_RERANKER_4B_BF16.1,
-            Self::Qwen35_08BQ4Km => QWEN35_08B_SHA256,
-            Self::Qwen35_4BQ4Km => QWEN35_4B_SHA256,
-            Self::NemotronEmbed1bQ8 => NEMOTRON_EMBED_Q8.1,
-            Self::NemotronRerank1bQ8 => NEMOTRON_RERANK_Q8.1,
-            Self::EmbeddingGemma2Q8 => {
-                hex_digest(b"1adbe4eb7d262c31f1a6a0cb2524871bc11351ec93d213041795fa1829b44522")
-            }
-            Self::EmbeddingGemma2UdQ4KXl => {
-                hex_digest(b"ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493")
-            }
-            Self::EmbeddingGemma2UdQ5KXl => {
-                hex_digest(b"a9d7a3b7eb421113f05e964e10882676f10fff83811b7876d5bb983db7c7ac41")
-            }
-            Self::EmbeddingGemma2UdQ6KXlQ8Ple => {
-                hex_digest(b"189c2427bdce956a79714da413953748e860591be3180aca91cf9684a1063930")
-            }
-            Self::EmbeddingGemma2Bf16Q8 => {
-                hex_digest(b"43eddd0c42c12d6eae7ddd68f4fdf5bb47ea2d5f335b727fee7ec6db05840bf0")
-            }
-            Self::EmbeddingGemma2SafetensorsQ8 => {
-                hex_digest(b"aa3e66f30848b1f55b09be82d156d3ca1d0435986389fe44f8dc5c55f5b680b0")
-            }
-            Self::EmbeddingGemma2Mlx4Bit => {
-                hex_digest(b"5f8fe6fd2915e12955e19aa474c965db6657022ffb5679bee3b2ba7b3783bca6")
-            }
-            Self::EmbeddingGemma2Mlx5Bit => {
-                hex_digest(b"04487642063884c7484c95b5c90f07726d5bf038445336cc2e029d1818517098")
-            }
-            Self::EmbeddingGemma2Mlx6Bit => {
-                hex_digest(b"0bb585a2be92f16aadc6484244eae61e94e3d278dd68bf9feb79e911accd0001")
-            }
-            Self::EmbeddingGemma2Mlx8Bit => {
-                hex_digest(b"b12193ddbdb2b58a2a91a48abe9f0f11921f114c5c572fd1d2ace5e9c7721dc1")
-            }
-            Self::Olmoe1b7bQ4Km => OLMOE_1B_7B_SHA256,
-            Self::Gemma4E2bQatQ4_0 => GEMMA4_E2B_QAT_Q4_0_SHA256,
-            Self::Gemma4E4bQatQ4_0 => GEMMA4_E4B_QAT_Q4_0_SHA256,
-        }
-    }
-
-    pub const fn tensor_count(self) -> usize {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => 392,
-            Self::BielikQ4Km => 453,
-            Self::Bielik7BQ4Km => 363,
-            Self::Qwen36Nvfp4 => 1_378,
-            // the same 851 text tensors as the `Q4_K_M` file, in its order
-            Self::Qwen3827BQ4Km | Self::Qwen3827BMxfp4 => 851,
-            // the 851 text tensors and the tensor scale of each of the 168 NVFP4 matrices
-            Self::Qwen3827BNvfp4 => 1_420,
-            // the 851 text tensors and block 64's 15 (attention, feed-forward and the four `nextn.*`)
-            Self::Qwen3827BStockQ4Km => 866,
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8 => 310,
-            // 28 layers of four norms and seven matrices, each matrix three tensors (its codes,
-            // scales and biases), the embedding's three and the output norm.
-            Self::JinaV5SmallRetrievalMlx4Bit | Self::JinaV5SmallRetrievalMlx8Bit => 704,
-            // The 28 layers' 310 tensors and the projector's two.
-            Self::JinaRerankerV3Q8 | Self::JinaRerankerV3MlxQ8 => 312,
-            // 36 layers of 11 tensors, the embedding and the output norm.
-            Self::Qwen3Reranker4BQ8 | Self::Qwen3Reranker4BBf16 => 398,
-            // 18 recurrent layers of 14 tensors, 6 attention layers of 11, the embedding and the
-            // output norm (no `output.weight`: the head is tied).
-            Self::Qwen35_08BQ4Km => 320,
-            // 24 recurrent layers of 14, 8 attention layers of 11, and the same two.
-            Self::Qwen35_4BQ4Km => 426,
-            // 16 layers of 9 tensors, the embedding, the output norm and the rotary divisors.
-            Self::NemotronEmbed1bQ8 => 147,
-            // ... and the score head.
-            Self::NemotronRerank1bQ8 => 148,
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8 => 413,
-            // the 194 `F32` norms and scalars and the 219 matrices a codes, scales and biases tensor each
-            Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => 851,
-            // 16 layers of 12 tensors (the three expert tensors are three-dimensional), the
-            // embedding, the output norm and the untied head.
-            Self::Olmoe1b7bQ4Km => 195,
-            // 35 layers of 14 tensors, the 15 layers that own keys and values three more (`attn_k`,
-            // `attn_v`, `attn_k_norm`), and six outside the layers: the word table, the per-layer token
-            // table, its projection and norm, the output norm and the full layers' `rope_freqs`.
-            Self::Gemma4E2bQatQ4_0 => 541,
-            Self::Gemma4E4bQatQ4_0 => 666,
-        }
-    }
-
-    /// **The architecture prefix every metadata key of this family carries.**
-    ///
-    /// The two families declare the same key set and differ only in this word: `llama.block_count`
-    /// against `qwen35.block_count`, and so on for the width, the head counts, the rotary base and
-    /// the epsilon. The keys below are written out one by one because each carries its own reason
-    /// for existing; a key that has no reason beyond "the shape needs it" is read through this
-    /// instead, so a third family costs one line here rather than one arm in every accessor.
-    pub const fn architecture(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2",
-            Self::Olmoe1b7bQ4Km => "olmoe",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4",
-        }
-    }
-
-    /// Metadata key carrying this profile's query-head count.
-    ///
-    /// A **shape** rather than an identity constant, so unlike the rotary base and the epsilon there
-    /// is no expected value beside it: what the file says is what the model has, and the file's
-    /// identity is already proven by its digest. The key travels with the profile for the same
-    /// reason the other two do — the architecture prefix differs between the families.
-    pub const fn attention_head_count_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.attention.head_count",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.attention.head_count",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.attention.head_count",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.head_count",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.head_count",
-            Self::Olmoe1b7bQ4Km => "olmoe.attention.head_count",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.head_count",
-        }
-    }
-
-    /// Metadata key carrying the longest context this file was trained for.
-    ///
-    /// **The only limit this runtime imposes on itself.** Everything else a deployment can hold is a
-    /// consequence of memory; how far back a request may look is a property of the model, and the
-    /// file says what it is. A command that names no extent takes this one.
-    pub const fn context_length_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.context_length",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.context_length",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.context_length",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.context_length",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.context_length",
-            Self::Olmoe1b7bQ4Km => "olmoe.context_length",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.context_length",
-        }
-    }
-
-    /// Metadata key carrying this profile's model width.
-    pub const fn embedding_length_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.embedding_length",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.embedding_length",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.embedding_length",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.embedding_length",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.embedding_length",
-            Self::Olmoe1b7bQ4Km => "olmoe.embedding_length",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.embedding_length",
-        }
-    }
-
-    /// Metadata key carrying this profile's grouped key-and-value head count.
-    pub const fn kv_head_count_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.attention.head_count_kv",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.attention.head_count_kv",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.attention.head_count_kv",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.head_count_kv",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.head_count_kv",
-            Self::Olmoe1b7bQ4Km => "olmoe.attention.head_count_kv",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.head_count_kv",
-        }
-    }
-
-    /// Metadata key carrying the elements one key head occupies.
-    pub const fn key_length_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.attention.key_length",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.attention.key_length",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.attention.key_length",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.key_length",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.key_length",
-            Self::Olmoe1b7bQ4Km => "olmoe.attention.key_length",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.key_length",
-        }
-    }
-}
-
 /// Decodes a 64-character hexadecimal digest written in the source into the thirty-two bytes it
 /// spells, so that a reader can compare the literal against `sha256sum` output directly.
 ///
 /// `clippy::indexing_slicing` and `clippy::panic` are denied for this crate and are allowed here
 /// with a proof rather than a preference. Both this function and [`hex_nibble`] are private, and the
-/// only callers are the four `const` digests above, so every index and the one `panic!` is evaluated
-/// by the compiler: an index past the end or a character that is not a hexadecimal digit fails the
-/// build. Neither is reachable at run time, because no run-time caller exists — `pub` would change
-/// that, which is why they are not.
+/// only callers are the `const` digests of this module, so every index and the one `panic!` is
+/// evaluated by the compiler: an index past the end or a character that is not a hexadecimal digit
+/// fails the build. Neither is reachable at run time, because no run-time caller exists — `pub`
+/// would change that, which is why they are not.
 #[allow(clippy::indexing_slicing)]
 const fn hex_digest(input: &[u8; 64]) -> [u8; 32] {
     let mut output = [0; 32];
@@ -1795,135 +1074,741 @@ const fn hex_nibble(byte: u8) -> u8 {
     }
 }
 
-impl FrozenModelProfile {
-    /// **Every frozen profile, in declaration order.** [`Self::ordinal`] is an exhaustive `match`, so a variant added to the enum does not compile until it
-    /// has an ordinal, and `every_profile_is_listed_once_in_order` holds this list to those ordinals: nothing that walks the profiles (the model catalogue)
-    /// can miss one.
-    pub const ALL: [Self; 36] = [
-        Self::BielikQ4Km,
-        Self::Bielik7BQ4Km,
-        Self::Qwen36Nvfp4,
-        Self::Qwen3827BQ4Km,
-        Self::Qwen3827BStockQ4Km,
-        Self::Qwen3827BMxfp4,
-        Self::JinaV5SmallQ5Km,
-        Self::Qwen3Reranker06BQ5Km,
-        Self::JinaV5SmallRetrievalMlx4Bit,
-        Self::JinaV5SmallRetrievalMlx8Bit,
-        Self::JinaV5SmallRetrievalQ8,
-        Self::Qwen3Reranker06BQ8,
-        Self::JinaV5SmallTextMatchingQ8,
-        Self::JinaRerankerV3Q8,
-        Self::JinaRerankerV3MlxQ8,
-        Self::Qwen3Reranker4BQ8,
-        Self::Qwen35_08BQ4Km,
-        Self::Qwen35_4BQ4Km,
-        Self::NemotronEmbed1bQ8,
-        Self::NemotronRerank1bQ8,
-        Self::EmbeddingGemma2Q8,
-        Self::EmbeddingGemma2UdQ4KXl,
-        Self::EmbeddingGemma2UdQ5KXl,
-        Self::EmbeddingGemma2UdQ6KXlQ8Ple,
-        Self::EmbeddingGemma2Bf16Q8,
-        Self::EmbeddingGemma2SafetensorsQ8,
-        Self::EmbeddingGemma2Mlx4Bit,
-        Self::EmbeddingGemma2Mlx5Bit,
-        Self::EmbeddingGemma2Mlx6Bit,
-        Self::EmbeddingGemma2Mlx8Bit,
-        Self::Olmoe1b7bQ4Km,
-        Self::Qwen3827BNvfp4,
-        Self::PolishRerankerRobertaV3F32,
-        Self::Gemma4E2bQatQ4_0,
-        Self::Qwen3Reranker4BBf16,
-        Self::Gemma4E4bQatQ4_0,
-    ];
+/// **How a converted release's served file is written from its pinned sources** (ADR-0070): the converters' recipe,
+/// read by `tenta_serving::convert_pinned_release` and nothing else. What is done to the numbers is the lineage's
+/// [`WeightTransformation`]; the recipe says which converter writes the file and the few choices it makes per release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversionRecipe {
+    /// A dense `qwen3` or bidirectional Llama encoder from its safetensors or MLX release. `last_position_pooling`: the
+    /// file declares llama.cpp's `qwen3.pooling_type` 3, an embedding model that pools its last position (Jina v5); a
+    /// reranker declares none.
+    Encoder { last_position_pooling: bool },
+    /// The post-norm RoBERTa encoder, every tensor `F32` as released.
+    PostNormEncoder,
+    /// EmbeddingGemma 2 from the official safetensors, under the BF16 GGUF's metadata.
+    GemmaSafetensors,
+    /// EmbeddingGemma 2 from an MLX release, exactly.
+    GemmaMlx,
+    /// EmbeddingGemma 2 canonicalized from a published GGUF.
+    GemmaGguf(GemmaGguf),
+    /// Qwen 3.8 27B from AMD's Quark MXFP4 export.
+    QuarkMxfp4,
+    /// Qwen 3.8 27B from a compressed-tensors NVFP4 export.
+    CompressedNvfp4,
+}
 
-    /// The position of this profile in [`Self::ALL`].
+/// **What a published EmbeddingGemma 2 GGUF keeps as it is.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemmaGguf {
+    /// The `ggml-org` `Q8_0` file: its `Q8_0` and `F32` tensors.
+    KeepQ8,
+    /// The `unsloth` `UD-Q6_K_XL` file: its `Q6_K` matrices too.
+    KeepQ6K,
+    /// The `ggml-org` BF16 file: only its `F32` tensors; every BF16 matrix goes to `Q8_0`.
+    FromBf16,
+}
+
+/// **One catalogued release's pin** (ADR-0070): the exact length, SHA-256 and tensor count of the file the
+/// catalogue serves, the label a measurement record names it by, its family, and for a converted file the lineage
+/// of its sources and the converter's recipe. Read by the downloader, the converters and the tests' goldens; never
+/// by admission, which recognises a file by its own metadata whatever its bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReleasePin {
+    label: &'static str,
+    family: crate::ModelFamily,
+    bytes: u64,
+    sha256: [u8; 32],
+    tensors: usize,
+    lineage: Option<&'static WeightLineage>,
+    rebuilt_from: Option<&'static PublishedRebuild>,
+    recipe: Option<ConversionRecipe>,
+}
+
+impl ReleasePin {
+    /// The label a measurement record names this release by (`ADR-0003`'s labels for the matrix's models).
     #[must_use]
-    pub const fn ordinal(self) -> usize {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => 32,
-            Self::BielikQ4Km => 0,
-            Self::Bielik7BQ4Km => 1,
-            Self::Qwen36Nvfp4 => 2,
-            Self::Qwen3827BQ4Km => 3,
-            Self::Qwen3827BStockQ4Km => 4,
-            Self::Qwen3827BMxfp4 => 5,
-            Self::JinaV5SmallQ5Km => 6,
-            Self::Qwen3Reranker06BQ5Km => 7,
-            Self::JinaV5SmallRetrievalMlx4Bit => 8,
-            Self::JinaV5SmallRetrievalMlx8Bit => 9,
-            Self::JinaV5SmallRetrievalQ8 => 10,
-            Self::Qwen3Reranker06BQ8 => 11,
-            Self::JinaV5SmallTextMatchingQ8 => 12,
-            Self::JinaRerankerV3Q8 => 13,
-            Self::JinaRerankerV3MlxQ8 => 14,
-            Self::Qwen3Reranker4BQ8 => 15,
-            Self::Qwen35_08BQ4Km => 16,
-            Self::Qwen35_4BQ4Km => 17,
-            Self::NemotronEmbed1bQ8 => 18,
-            Self::NemotronRerank1bQ8 => 19,
-            Self::EmbeddingGemma2Q8 => 20,
-            Self::EmbeddingGemma2UdQ4KXl => 21,
-            Self::EmbeddingGemma2UdQ5KXl => 22,
-            Self::EmbeddingGemma2UdQ6KXlQ8Ple => 23,
-            Self::EmbeddingGemma2Bf16Q8 => 24,
-            Self::EmbeddingGemma2SafetensorsQ8 => 25,
-            Self::EmbeddingGemma2Mlx4Bit => 26,
-            Self::EmbeddingGemma2Mlx5Bit => 27,
-            Self::EmbeddingGemma2Mlx6Bit => 28,
-            Self::EmbeddingGemma2Mlx8Bit => 29,
-            Self::Olmoe1b7bQ4Km => 30,
-            Self::Qwen3827BNvfp4 => 31,
-            Self::Gemma4E2bQatQ4_0 => 33,
-            Self::Gemma4E4bQatQ4_0 => 35,
-            Self::Qwen3Reranker4BBf16 => 34,
-        }
+    pub const fn label(&self) -> &'static str {
+        self.label
     }
+
+    /// The family the release's file is recognised as.
+    #[must_use]
+    pub const fn family(&self) -> crate::ModelFamily {
+        self.family
+    }
+
+    /// The architecture prefix of the release's metadata keys.
+    #[must_use]
+    pub const fn architecture(&self) -> &'static str {
+        self.family.architecture()
+    }
+
+    /// The served file's exact length.
+    #[must_use]
+    pub const fn file_len(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The served file's exact SHA-256.
+    #[must_use]
+    pub const fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// The served file's tensor count.
+    #[must_use]
+    pub const fn tensor_count(&self) -> usize {
+        self.tensors
+    }
+
+    /// **Where a converted file's weights came from and what was done to them**: the exact source files by length
+    /// and SHA-256, the transformation and the quality profile it was measured against; `None` for a file served as
+    /// published.
+    #[must_use]
+    pub const fn lineage(&self) -> Option<&'static WeightLineage> {
+        self.lineage
+    }
+
+    /// **The published file a download rebuilds the served file from**, where the lineage's own sources are not all
+    /// on the hub.
+    #[must_use]
+    pub const fn rebuilt_from(&self) -> Option<&'static PublishedRebuild> {
+        self.rebuilt_from
+    }
+
+    /// The converter's recipe, for a converted file.
+    #[must_use]
+    pub const fn recipe(&self) -> Option<ConversionRecipe> {
+        self.recipe
+    }
+}
+
+/// **The catalogued releases' pins.**
+pub mod releases {
+    use super::{ConversionRecipe, GemmaGguf, ReleasePin, hex_digest};
+
+    pub const BIELIK_11B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "bielik-11b",
+        family: crate::ModelFamily::LlamaDense,
+        bytes: 6_724_051_584,
+        sha256: super::BIELIK_SHA256,
+        tensors: 453,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// The 40-layer Bielik of the same mix, kept as its own entry because the frozen contract is
+    /// an exact identity and the two files are different files.
+    pub const BIELIK_7B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "bielik-7b",
+        family: crate::ModelFamily::LlamaDense,
+        bytes: 4_501_556_256,
+        sha256: super::BIELIK_7B_SHA256,
+        tensors: 363,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    pub const QWEN36_27B_NVFP4: ReleasePin = ReleasePin {
+        label: "qwen36-27b",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: 18_207_473_312,
+        sha256: super::QWEN_SHA256,
+        tensors: 1_378,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// Qwen 3.8 27B in the `Q4_K_M` mix. Sixty-four blocks of which every fourth is gated full
+    /// attention and the rest are gated linear recurrence, so the file carries two block layouts
+    /// and three quantizations at once.
+    pub const QWEN38_27B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "qwen38-27b",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: 18_973_870_432,
+        sha256: super::QWEN_38_27B_SHA256,
+        tensors: 851,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// The stock `Q4_K_M` of the same model as published by `lmstudio-community` (866 tensors: the
+    /// 851 text tensors and the multi-token-prediction block 64), the file the Apple backend runs.
+    pub const QWEN38_27B_STOCK_Q4_K_M: ReleasePin = ReleasePin {
+        label: "qwen38-27b-stock",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: 16_810_714_336,
+        sha256: super::QWEN_38_27B_STOCK_SHA256,
+        tensors: 866,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **Qwen 3.8 27B in AMD's Quark W4A4 MXFP4 export** (`amd/Qwen3.8-27B-Quark-AWQ-MXFP4`,
+    /// TF-P02-095), converted exactly: the `Q4_K_M` model's hybrid block, every decoder matrix MXFP4
+    /// (E2M1 codes under an E8M0 scale per 32) with activations quantized MXFP4 per 32 at run time,
+    /// the embedding and head BF16 as published.
+    pub const QWEN38_27B_MXFP4: ReleasePin = ReleasePin {
+        label: "qwen38-27b-mxfp4",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: super::QWEN_38_27B_MXFP4.0,
+        sha256: super::QWEN_38_27B_MXFP4.1,
+        tensors: 851,
+        lineage: Some(&super::QWEN_38_27B_MXFP4_LINEAGE),
+        rebuilt_from: Some(&super::QWEN_38_27B_MXFP4_PUBLISHED),
+        recipe: Some(ConversionRecipe::QuarkMxfp4),
+    };
+
+    /// Jina embeddings v5 small, retrieval adapter, in the `Q5_K_M` mix (TF-P02-079). A dense
+    /// `qwen3` block — per-head query and key norms, a tied head — run as an encoder: its answer is
+    /// the last position's hidden state, never a generated token.
+    pub const JINA_V5_SMALL_Q5_K_M: ReleasePin = ReleasePin {
+        label: "jina-v5-small",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: 444_415_360,
+        sha256: super::JINA_V5_SMALL_SHA256,
+        tensors: 310,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// Qwen3-Reranker 0.6B in the `Q5_K_M` mix (TF-P02-079). The same dense `qwen3` block; its
+    /// answer is the last position's `yes` and `no` logits.
+    pub const QWEN3_RERANKER_06B_Q5_K_M: ReleasePin = ReleasePin {
+        label: "qwen3-reranker-06b",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: 445_856_096,
+        sha256: super::QWEN3_RERANKER_SHA256,
+        tensors: 310,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// Jina embeddings v5 small, retrieval adapter, from **jina's MLX repository at 4 bits**,
+    /// converted exactly (ADR-0016 amendment of 2026-10-07, MLX serving): every matrix MLX's own
+    /// affine codes, scales and biases, unchanged. The same block and answer as
+    /// [`Self::JinaV5SmallRetrievalQ8`].
+    pub const JINA_V5_SMALL_RETRIEVAL_MLX_4BIT: ReleasePin = ReleasePin {
+        label: "jina-v5-small-mlx-4bit",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_V5_SMALL_RETRIEVAL_MLX_4BIT.0,
+        sha256: super::JINA_V5_SMALL_RETRIEVAL_MLX_4BIT.1,
+        tensors: 704,
+        lineage: Some(&super::JINA_V5_SMALL_RETRIEVAL_MLX_4BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: true,
+        }),
+    };
+
+    /// The same at **8 bits**, from the same repository and revision.
+    pub const JINA_V5_SMALL_RETRIEVAL_MLX_8BIT: ReleasePin = ReleasePin {
+        label: "jina-v5-small-mlx-8bit",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_V5_SMALL_RETRIEVAL_MLX_8BIT.0,
+        sha256: super::JINA_V5_SMALL_RETRIEVAL_MLX_8BIT.1,
+        tensors: 704,
+        lineage: Some(&super::JINA_V5_SMALL_RETRIEVAL_MLX_8BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: true,
+        }),
+    };
+
+    /// Jina embeddings v5 small, retrieval adapter, **converted from its pinned BF16 safetensors
+    /// release to `Q8_0`** (TF-P02-079 slice 4, PM decisions 1 and 2 of 2026-10-06). The same block
+    /// and answer as [`Self::JinaV5SmallQ5Km`]; its weights' history is [`Self::lineage`].
+    pub const JINA_V5_SMALL_RETRIEVAL_Q8_0: ReleasePin = ReleasePin {
+        label: "jina-v5-small-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_V5_SMALL_RETRIEVAL_Q8_LEN,
+        sha256: super::JINA_V5_SMALL_RETRIEVAL_Q8_SHA256,
+        tensors: 310,
+        lineage: Some(&super::JINA_V5_SMALL_RETRIEVAL_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: true,
+        }),
+    };
+
+    /// Qwen3-Reranker 0.6B **converted from its pinned BF16 safetensors release to `Q8_0`**
+    /// (TF-P02-079 slice 4). The same block and answer as [`Self::Qwen3Reranker06BQ5Km`].
+    pub const QWEN3_RERANKER_06B_Q8_0: ReleasePin = ReleasePin {
+        label: "qwen3-reranker-06b-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::QWEN3_RERANKER_06B_Q8_LEN,
+        sha256: super::QWEN3_RERANKER_06B_Q8_SHA256,
+        tensors: 310,
+        lineage: Some(&super::QWEN3_RERANKER_06B_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// Jina embeddings v5 small, **text-matching** adapter, converted to `Q8_0`: its own weights,
+    /// the retrieval model's shape and answer.
+    pub const JINA_V5_SMALL_TEXT_MATCHING_Q8_0: ReleasePin = ReleasePin {
+        label: "jina-v5-small-text-matching-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_V5_SMALL_TEXT_MATCHING_Q8.0,
+        sha256: super::JINA_V5_SMALL_TEXT_MATCHING_Q8.1,
+        tensors: 310,
+        lineage: Some(&super::JINA_V5_SMALL_TEXT_MATCHING_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: true,
+        }),
+    };
+
+    /// **jina-reranker-v3** converted to `Q8_0`: a listwise reranker over the dense `qwen3` block.
+    /// Its answer is the hidden state at each document's marker and at the query's, through the
+    /// projector the file carries as two `F32` tensors, scored by cosine on the host.
+    pub const JINA_RERANKER_V3_Q8_0: ReleasePin = ReleasePin {
+        label: "jina-reranker-v3-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_RERANKER_V3_Q8.0,
+        sha256: super::JINA_RERANKER_V3_Q8.1,
+        tensors: 312,
+        lineage: Some(&super::JINA_RERANKER_V3_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// jina-reranker-v3 **from jina's MLX repository** (the same BF16 weights, the projector in a
+    /// separate F32 file), converted to `Q8_0`.
+    pub const JINA_RERANKER_V3_MLX_Q8_0: ReleasePin = ReleasePin {
+        label: "jina-reranker-v3-mlx-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::JINA_RERANKER_V3_MLX_Q8.0,
+        sha256: super::JINA_RERANKER_V3_MLX_Q8.1,
+        tensors: 312,
+        lineage: Some(&super::JINA_RERANKER_V3_MLX_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// Qwen3-Reranker 4B converted to `Q8_0`: 36 layers of width 2560, 32 query heads.
+    pub const QWEN3_RERANKER_4B_Q8_0: ReleasePin = ReleasePin {
+        label: "qwen3-reranker-4b-q8",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::QWEN3_RERANKER_4B_Q8.0,
+        sha256: super::QWEN3_RERANKER_4B_Q8.1,
+        tensors: 398,
+        lineage: Some(&super::QWEN3_RERANKER_4B_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// **Qwen3.5 0.8B** in the `Q4_K_M` mix, `unsloth/Qwen3.5-0.8B-GGUF` at
+    /// `6ab461498e2023f6e3c1baea90a8f0fe38ab64d0` (ADR-0016 amendment of 2026-10-06, TF-P02-077):
+    /// the 27B's hybrid block — every fourth layer gated full attention, the rest the gated delta
+    /// rule — at 24 layers of width 1024, with `Q5_K` matrices and the head tied to its `Q6_K`
+    /// embedding.
+    pub const QWEN35_08B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "qwen35-08b",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: 532_517_120,
+        sha256: super::QWEN35_08B_SHA256,
+        tensors: 320,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **Qwen3.5 4B** in the `Q4_K_M` mix, `unsloth/Qwen3.5-4B-GGUF` at
+    /// `e87f176479d0855a907a41277aca2f8ee7a09523`: the same block at 32 layers of width 2560, 32
+    /// recurrent value heads over 16 key heads.
+    pub const QWEN35_4B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "qwen35-4b",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: 2_740_937_888,
+        sha256: super::QWEN35_4B_SHA256,
+        tensors: 426,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **NVIDIA llama-nemotron-embed-1b-v2** converted to `Q8_0` (TF-P02-079, PM decision C): a
+    /// Llama 3.2 1B block run **bidirectionally** — every position sees every other — with Llama-3
+    /// rotary scaling, answered as the mean of every position's final hidden state. Admitted under
+    /// its own named tolerance, recorded in its lineage.
+    pub const NEMOTRON_EMBED_1B_Q8_0: ReleasePin = ReleasePin {
+        label: "nemotron-embed-1b-q8",
+        family: crate::ModelFamily::LlamaBidirectional,
+        bytes: super::NEMOTRON_EMBED_Q8.0,
+        sha256: super::NEMOTRON_EMBED_Q8.1,
+        tensors: 147,
+        lineage: Some(&super::NEMOTRON_EMBED_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// **NVIDIA llama-nemotron-rerank-1b-v2** converted to `Q8_0`: the same block; its answer is the
+    /// mean of every position's final hidden state through a one-row score head the file carries
+    /// as `F32` for the host.
+    pub const NEMOTRON_RERANK_1B_Q8_0: ReleasePin = ReleasePin {
+        label: "nemotron-rerank-1b-q8",
+        family: crate::ModelFamily::LlamaBidirectional,
+        bytes: super::NEMOTRON_RERANK_Q8.0,
+        sha256: super::NEMOTRON_RERANK_Q8.1,
+        tensors: 148,
+        lineage: Some(&super::NEMOTRON_RERANK_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// The pinned ggml-org Gemma text Q8 GGUF with its BF16 per-layer projection converted to Q8.
+    pub const EMBEDDINGGEMMA2_Q8_0: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-q8",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 303_957_984,
+        sha256: hex_digest(b"1adbe4eb7d262c31f1a6a0cb2524871bc11351ec93d213041795fa1829b44522"),
+        tensors: 413,
+        lineage: Some(&super::GEMMA_EMBEDDING2_Q8_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaGguf(GemmaGguf::KeepQ8)),
+    };
+
+    /// **The `unsloth` EmbeddingGemma 2 `UD-Q4_K_XL` file as published** (TF-P02-089, ADR-0016
+    /// amendment of 2026-10-07: the K-quant row set), `unsloth/embeddinggemma-2-GGUF` at
+    /// `031f0d4b35536f69ab3509d4893c923264fcf253`. The same 413 tensors as the Q8 file, mixed:
+    /// F32 norms, `Q8_0` for the per-layer gate and projection, `Q4_K` for the matrices and the
+    /// embedding, `Q5_K` for the per-layer input projection and `Q6_K` for `output.weight`.
+    pub const EMBEDDINGGEMMA2_UD_Q4_K_XL: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-ud-q4-k-xl",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 175_673_856,
+        sha256: hex_digest(b"ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493"),
+        tensors: 413,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **The `unsloth` EmbeddingGemma 2 `UD-Q5_K_XL` file as published** (TF-P02-089), the same
+    /// revision: `Q5_K` for the embedding and the matrices (twelve layers' `attn_v` and `ffn_down`
+    /// promoted to `Q6_K`), `Q6_K` for the per-layer input projection and `output.weight`, `Q8_0`
+    /// for the per-layer gate and projection, `F32` norms.
+    pub const EMBEDDINGGEMMA2_UD_Q5_K_XL: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-ud-q5-k-xl",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 210_055_680,
+        sha256: hex_digest(b"a9d7a3b7eb421113f05e964e10882676f10fff83811b7876d5bb983db7c7ac41"),
+        tensors: 413,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **The `unsloth` `UD-Q6_K_XL` file with its one BF16 tensor converted to `Q8_0`**
+    /// (TF-P02-089, ADR-0016 amendment of 2026-10-07 section 7, option A): `per_layer_model_proj`,
+    /// the file's only 16-bit tensor, becomes `Q8_0` and every other tensor (`Q6_K` embedding and
+    /// matrices and head, `Q8_0` gates and projections, `F32` norms) is copied byte for byte.
+    pub const EMBEDDINGGEMMA2_UD_Q6_K_XL_Q8_PLE: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-ud-q6-k-xl-q8-ple",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 242_914_560,
+        sha256: hex_digest(b"189c2427bdce956a79714da413953748e860591be3180aca91cf9684a1063930"),
+        tensors: 413,
+        lineage: Some(&super::GEMMA_EMBEDDING2_UD_Q6_K_XL_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaGguf(GemmaGguf::KeepQ6K)),
+    };
+
+    /// **The `ggml-org` EmbeddingGemma 2 BF16 GGUF converted** (TF-P02-089, ADR-0016 amendment of
+    /// 2026-10-07 section 7, option A): every BF16 matrix, the embedding and the per-layer
+    /// projection become `Q8_0` (the rounding `llama-quantize` makes), the host's `output.weight`
+    /// is widened to `F32` exactly, the `F32` norms are copied. The same weights as the published
+    /// `Q8_0` file's, from the 16-bit source.
+    pub const EMBEDDINGGEMMA2_BF16_Q8_0: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-bf16-q8",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 305_113_120,
+        sha256: hex_digest(b"43eddd0c42c12d6eae7ddd68f4fdf5bb47ea2d5f335b727fee7ec6db05840bf0"),
+        tensors: 413,
+        lineage: Some(&super::GEMMA_EMBEDDING2_BF16_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaGguf(GemmaGguf::FromBf16)),
+    };
+
+    /// **The official `google/embeddinggemma-2` safetensors converted** (TF-P02-089, option A):
+    /// the text model's 413 tensors out of the composite release's file, every matrix, the
+    /// embedding and the per-layer projection `Q8_0`, `output.weight` widened to `F32`, the norms
+    /// and the layer scalars widened to `F32`; the metadata and the tokenizer are the `ggml-org` BF16
+    /// GGUF's, verified against the same release, pinned beside the weights.
+    pub const EMBEDDINGGEMMA2_SAFETENSORS_Q8_0: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-safetensors-q8",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 305_113_312,
+        sha256: hex_digest(b"aa3e66f30848b1f55b09be82d156d3ca1d0435986389fe44f8dc5c55f5b680b0"),
+        tensors: 413,
+        lineage: Some(&super::GEMMA_EMBEDDING2_SAFETENSORS_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaSafetensors),
+    };
+
+    /// **The `mlx-community/embeddinggemma-2-4bit` MLX release converted exactly** (TF-P02-089,
+    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
+    /// per-layer projection and the host's `output.weight` as MLX's own 4-bit affine codes with
+    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
+    pub const EMBEDDINGGEMMA2_MLX_4BIT: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-mlx-4bit",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 168521952,
+        sha256: hex_digest(b"5f8fe6fd2915e12955e19aa474c965db6657022ffb5679bee3b2ba7b3783bca6"),
+        tensors: 851,
+        lineage: Some(&super::GEMMA_EMBEDDING2_MLX_4BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaMlx),
+    };
+
+    /// **The `mlx-community/embeddinggemma-2-5bit` MLX release converted exactly** (TF-P02-089,
+    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
+    /// per-layer projection and the host's `output.weight` as MLX's own 5-bit affine codes with
+    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
+    pub const EMBEDDINGGEMMA2_MLX_5BIT: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-mlx-5bit",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 202387680,
+        sha256: hex_digest(b"04487642063884c7484c95b5c90f07726d5bf038445336cc2e029d1818517098"),
+        tensors: 851,
+        lineage: Some(&super::GEMMA_EMBEDDING2_MLX_5BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaMlx),
+    };
+
+    /// **The `mlx-community/embeddinggemma-2-6bit` MLX release converted exactly** (TF-P02-089,
+    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
+    /// per-layer projection and the host's `output.weight` as MLX's own 6-bit affine codes with
+    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
+    pub const EMBEDDINGGEMMA2_MLX_6BIT: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-mlx-6bit",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 236253408,
+        sha256: hex_digest(b"0bb585a2be92f16aadc6484244eae61e94e3d278dd68bf9feb79e911accd0001"),
+        tensors: 851,
+        lineage: Some(&super::GEMMA_EMBEDDING2_MLX_6BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaMlx),
+    };
+
+    /// **The `mlx-community/embeddinggemma-2-8bit` MLX release converted exactly** (TF-P02-089,
+    /// ADR-0016 amendment of 2026-10-07, MLX serving): every text matrix, the embedding, the
+    /// per-layer projection and the host's `output.weight` as MLX's own 8-bit affine codes with
+    /// their scales and biases beside them, unchanged; the norms and layer scalars widened to `F32`.
+    pub const EMBEDDINGGEMMA2_MLX_8BIT: ReleasePin = ReleasePin {
+        label: "embeddinggemma-2-mlx-8bit",
+        family: crate::ModelFamily::GemmaEmbedding2,
+        bytes: 303984832,
+        sha256: hex_digest(b"b12193ddbdb2b58a2a91a48abe9f0f11921f114c5c572fd1d2ace5e9c7721dc1"),
+        tensors: 851,
+        lineage: Some(&super::GEMMA_EMBEDDING2_MLX_8BIT_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::GemmaMlx),
+    };
+
+    /// **OLMoE-1B-7B-0924-Instruct in the `Q4_K_M` mix** (ADR-0066): sixteen layers of dense
+    /// attention (16 heads of 128, every head its own key head, a norm over the whole projected
+    /// query and key) and a routed feed-forward of 64 experts, 8 used a token. 195 tensors: twelve
+    /// a layer (the experts' three are three-dimensional, `[in, out, 64]`), the embedding, the
+    /// output norm and an untied head.
+    pub const OLMOE_1B_7B_Q4_K_M: ReleasePin = ReleasePin {
+        label: "olmoe-1b-7b",
+        family: crate::ModelFamily::OlmoeRouted,
+        bytes: 4_213_512_672,
+        sha256: super::OLMOE_1B_7B_SHA256,
+        tensors: 195,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **Qwen 3.8 27B from unsloth's NVFP4 safetensors export** (`unsloth/Qwen3.8-27B-NVFP4`,
+    /// TF-P02-139), converted: the `Q4_K_M` model's hybrid block under the `amd-qwen36-nvfp4`
+    /// resident profile, layers 0-55's feed-forward matrices NVFP4 exactly as published (E2M1
+    /// codes, an E4M3 scale per 16, a tensor scale), every other matrix, the embedding and the
+    /// head `Q8_0` from the release's E4M3 or BF16.
+    pub const QWEN38_27B_NVFP4: ReleasePin = ReleasePin {
+        label: "qwen38-27b-nvfp4",
+        family: crate::ModelFamily::Qwen35Hybrid,
+        bytes: super::QWEN_38_27B_NVFP4.0,
+        sha256: super::QWEN_38_27B_NVFP4.1,
+        tensors: 1_420,
+        lineage: Some(&super::QWEN_38_27B_NVFP4_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::CompressedNvfp4),
+    };
+
+    /// **`sdadas/polish-reranker-roberta-v3` with its weights as released** (TF-P02-104, ADR-0043 amendment of
+    /// 2026-12-01): a RoBERTa-large post-norm cross-encoder, 24 layers of width 1024, learned absolute positions
+    /// and no rotary. Every tensor `F32` as published; its one token type folded into the word table. Its answer is
+    /// the first position's final hidden state through the two-layer classifier the file carries for the host.
+    pub const POLISH_RERANKER_ROBERTA_V3_F32: ReleasePin = ReleasePin {
+        label: "polish-reranker-roberta-v3",
+        family: crate::ModelFamily::RobertaPostNorm,
+        bytes: super::POLISH_RERANKER_F32.0,
+        sha256: super::POLISH_RERANKER_F32.1,
+        tensors: 392,
+        lineage: Some(&super::POLISH_RERANKER_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::PostNormEncoder),
+    };
+
+    /// **Gemma 4 E2B, instruction-tuned, Google's QAT `Q4_0` GGUF as published** (ADR-0016 amendment of
+    /// 2026-12-02, `google/gemma-4-E2B-it-qat-q4_0-gguf` at `675cff42a74c774d6cb76f76d8eacb49b48c9b93`): the text
+    /// model only, 35 causal layers of width 1,536 (four sliding of 512 positions, then one full, seven times; the
+    /// last 20 read the keys and values of an earlier layer and carry none), per-layer embeddings, a head tied to
+    /// the `Q6_K` word table and soft-capped at 30. Admitted by identity; no engine serves it yet.
+    pub const GEMMA4_E2B_QAT_Q4_0: ReleasePin = ReleasePin {
+        label: "gemma-4-e2b-qat-q4-0",
+        family: crate::ModelFamily::Gemma4Text,
+        bytes: 3_349_516_256,
+        sha256: super::GEMMA4_E2B_QAT_Q4_0_SHA256,
+        tensors: 541,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **Qwen3-Reranker 4B with every weight as released** (owner decision of 2026-12-02): the same release, block,
+    /// tensor names, shapes and yes/no answer as [`Self::Qwen3Reranker4BQ8`], every matrix and the tied embedding
+    /// `BF16` byte for byte, every norm widened to `F32` exactly. The identical-weights twin a comparison against
+    /// PyTorch reads; no backend declares its `BF16` encoder product yet, so a load is refused by name.
+    pub const QWEN3_RERANKER_4B_BF16: ReleasePin = ReleasePin {
+        label: "qwen3-reranker-4b-bf16",
+        family: crate::ModelFamily::Qwen3Dense,
+        bytes: super::QWEN3_RERANKER_4B_BF16.0,
+        sha256: super::QWEN3_RERANKER_4B_BF16.1,
+        tensors: 398,
+        lineage: Some(&super::QWEN3_RERANKER_4B_BF16_LINEAGE),
+        rebuilt_from: None,
+        recipe: Some(ConversionRecipe::Encoder {
+            last_position_pooling: false,
+        }),
+    };
+
+    /// **Gemma 4 E4B, instruction-tuned, Google's QAT `Q4_0` GGUF as published** (ADR-0016 amendment of
+    /// 2026-12-02, slice 9; `google/gemma-4-E4B-it-qat-q4_0-gguf` at `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`):
+    /// E2B's architecture, tokenizer and template at 42 causal layers of width 2,560 (five sliding of 512
+    /// positions, then one full, seven times; the last 18 read the keys and values of layers 22 and 23), one
+    /// feed-forward width of 10,240, 8 query heads over 2 key/value heads, and a per-layer table 10,752 wide.
+    pub const GEMMA4_E4B_QAT_Q4_0: ReleasePin = ReleasePin {
+        label: "gemma-4-e4b-qat-q4-0",
+        family: crate::ModelFamily::Gemma4Text,
+        bytes: 5_154_941_280,
+        sha256: super::GEMMA4_E4B_QAT_Q4_0_SHA256,
+        tensors: 666,
+        lineage: None,
+        rebuilt_from: None,
+        recipe: None,
+    };
+
+    /// **Every catalogued release**, in the order the catalogue was first written in.
+    pub const ALL: [&ReleasePin; 36] = [
+        &BIELIK_11B_Q4_K_M,
+        &BIELIK_7B_Q4_K_M,
+        &QWEN36_27B_NVFP4,
+        &QWEN38_27B_Q4_K_M,
+        &QWEN38_27B_STOCK_Q4_K_M,
+        &QWEN38_27B_MXFP4,
+        &JINA_V5_SMALL_Q5_K_M,
+        &QWEN3_RERANKER_06B_Q5_K_M,
+        &JINA_V5_SMALL_RETRIEVAL_MLX_4BIT,
+        &JINA_V5_SMALL_RETRIEVAL_MLX_8BIT,
+        &JINA_V5_SMALL_RETRIEVAL_Q8_0,
+        &QWEN3_RERANKER_06B_Q8_0,
+        &JINA_V5_SMALL_TEXT_MATCHING_Q8_0,
+        &JINA_RERANKER_V3_Q8_0,
+        &JINA_RERANKER_V3_MLX_Q8_0,
+        &QWEN3_RERANKER_4B_Q8_0,
+        &QWEN35_08B_Q4_K_M,
+        &QWEN35_4B_Q4_K_M,
+        &NEMOTRON_EMBED_1B_Q8_0,
+        &NEMOTRON_RERANK_1B_Q8_0,
+        &EMBEDDINGGEMMA2_Q8_0,
+        &EMBEDDINGGEMMA2_UD_Q4_K_XL,
+        &EMBEDDINGGEMMA2_UD_Q5_K_XL,
+        &EMBEDDINGGEMMA2_UD_Q6_K_XL_Q8_PLE,
+        &EMBEDDINGGEMMA2_BF16_Q8_0,
+        &EMBEDDINGGEMMA2_SAFETENSORS_Q8_0,
+        &EMBEDDINGGEMMA2_MLX_4BIT,
+        &EMBEDDINGGEMMA2_MLX_5BIT,
+        &EMBEDDINGGEMMA2_MLX_6BIT,
+        &EMBEDDINGGEMMA2_MLX_8BIT,
+        &OLMOE_1B_7B_Q4_K_M,
+        &QWEN38_27B_NVFP4,
+        &POLISH_RERANKER_ROBERTA_V3_F32,
+        &GEMMA4_E2B_QAT_Q4_0,
+        &QWEN3_RERANKER_4B_BF16,
+        &GEMMA4_E4B_QAT_Q4_0,
+    ];
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [FrozenModelProfile; 29] = [
-        FrozenModelProfile::BielikQ4Km,
-        FrozenModelProfile::Bielik7BQ4Km,
-        FrozenModelProfile::Qwen36Nvfp4,
-        FrozenModelProfile::Qwen3827BQ4Km,
-        FrozenModelProfile::Qwen3827BMxfp4,
-        FrozenModelProfile::Qwen3827BNvfp4,
-        FrozenModelProfile::JinaV5SmallQ5Km,
-        FrozenModelProfile::Qwen3Reranker06BQ5Km,
-        FrozenModelProfile::JinaV5SmallRetrievalQ8,
-        FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit,
-        FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit,
-        FrozenModelProfile::Qwen3Reranker06BQ8,
-        FrozenModelProfile::JinaV5SmallTextMatchingQ8,
-        FrozenModelProfile::JinaRerankerV3Q8,
-        FrozenModelProfile::JinaRerankerV3MlxQ8,
-        FrozenModelProfile::Qwen3Reranker4BQ8,
-        FrozenModelProfile::Qwen3Reranker4BBf16,
-        FrozenModelProfile::EmbeddingGemma2Q8,
-        FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
-        FrozenModelProfile::EmbeddingGemma2UdQ5KXl,
-        FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple,
-        FrozenModelProfile::EmbeddingGemma2Bf16Q8,
-        FrozenModelProfile::EmbeddingGemma2SafetensorsQ8,
-        FrozenModelProfile::EmbeddingGemma2Mlx4Bit,
-        FrozenModelProfile::EmbeddingGemma2Mlx5Bit,
-        FrozenModelProfile::EmbeddingGemma2Mlx6Bit,
-        FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
-        FrozenModelProfile::Gemma4E2bQatQ4_0,
-        FrozenModelProfile::Gemma4E4bQatQ4_0,
-    ];
-
-    /// **`ALL` lists every profile once, at its ordinal.**
+    /// **Every release is listed once, and no two share a label, a digest or a length and digest** (ADR-0070): the
+    /// catalogue walks [`releases::ALL`], a record names a release by its label, and a download checks a digest.
     #[test]
-    fn every_profile_is_listed_once_in_order() {
-        for (at, profile) in FrozenModelProfile::ALL.iter().enumerate() {
-            assert_eq!(profile.ordinal(), at, "{profile:?}");
+    fn every_release_is_listed_once_with_its_own_label_and_digest() {
+        let mut labels = std::collections::BTreeSet::new();
+        let mut digests = std::collections::BTreeSet::new();
+        for release in releases::ALL {
+            assert!(labels.insert(release.label()), "{}", release.label());
+            assert!(digests.insert(release.sha256()), "{}", release.label());
+            assert!(
+                release.file_len() > 0 && release.tensor_count() > 0,
+                "{}",
+                release.label()
+            );
         }
+        assert_eq!(labels.len(), 36);
+    }
+
+    /// **A converted release names its recipe, a published one none** (ADR-0070): the converters dispatch on the
+    /// recipe, and a recipe without a lineage would convert from nothing.
+    #[test]
+    fn a_release_has_a_recipe_exactly_where_it_has_a_lineage() {
+        for release in releases::ALL {
+            assert_eq!(
+                release.recipe().is_some(),
+                release.lineage().is_some(),
+                "{}",
+                release.label()
+            );
+        }
+        assert_eq!(
+            releases::JINA_V5_SMALL_RETRIEVAL_Q8_0.recipe(),
+            Some(ConversionRecipe::Encoder {
+                last_position_pooling: true
+            })
+        );
+        assert_eq!(
+            releases::QWEN3_RERANKER_06B_Q8_0.recipe(),
+            Some(ConversionRecipe::Encoder {
+                last_position_pooling: false
+            })
+        );
     }
 
     /// **Only MXFP4 activations declare a default precision with a quality profile** (TF-P02-095 S21): the
@@ -1952,9 +1837,15 @@ mod tests {
     /// so length and digest together must differ.
     #[test]
     fn every_profile_has_its_own_identity() {
-        for (index, profile) in ALL.iter().enumerate() {
-            for other in &ALL[index + 1..] {
-                assert_ne!(profile.sha256(), other.sha256(), "{profile:?} {other:?}");
+        for (index, profile) in releases::ALL.iter().enumerate() {
+            for other in &releases::ALL[index + 1..] {
+                assert_ne!(
+                    profile.sha256(),
+                    other.sha256(),
+                    "{} {}",
+                    profile.label(),
+                    other.label()
+                );
             }
         }
     }
@@ -1964,12 +1855,12 @@ mod tests {
     /// published profile records none.
     #[test]
     fn a_converted_profile_records_its_pinned_release() {
-        for profile in ALL {
+        for &&profile in &releases::ALL {
             let Some(lineage) = profile.lineage() else {
                 assert!(
                     profile.family() != crate::ModelFamily::Qwen3Dense
-                        || profile == FrozenModelProfile::JinaV5SmallQ5Km
-                        || profile == FrozenModelProfile::Qwen3Reranker06BQ5Km
+                        || profile == releases::JINA_V5_SMALL_Q5_K_M
+                        || profile == releases::QWEN3_RERANKER_06B_Q5_K_M
                 );
                 continue;
             };
@@ -1978,10 +1869,10 @@ mod tests {
                 // BF16 files, the `unsloth` `UD-Q6_K_XL` file)
                 if matches!(
                     profile,
-                    FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-                        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-                        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-                        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
+                    releases::EMBEDDINGGEMMA2_MLX_4BIT
+                        | releases::EMBEDDINGGEMMA2_MLX_5BIT
+                        | releases::EMBEDDINGGEMMA2_MLX_6BIT
+                        | releases::EMBEDDINGGEMMA2_MLX_8BIT
                 ) {
                     assert_eq!(lineage.files.len(), 2);
                     assert_eq!(lineage.files[0].path, "model.safetensors");
@@ -1991,7 +1882,7 @@ mod tests {
                     assert_eq!(profile.tensor_count(), 851);
                     continue;
                 }
-                if profile == FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 {
+                if profile == releases::EMBEDDINGGEMMA2_SAFETENSORS_Q8_0 {
                     // the official safetensors and the BF16 GGUF whose metadata it keeps
                     assert_eq!(lineage.files.len(), 2);
                     assert_eq!(lineage.files[0].path, "model.safetensors");
@@ -2002,13 +1893,11 @@ mod tests {
                 }
                 assert_eq!(lineage.files.len(), 1);
                 let (path, bytes) = match profile {
-                    FrozenModelProfile::EmbeddingGemma2Q8 => {
-                        ("embeddinggemma-2-Q8_0.gguf", 309_855_456)
-                    }
-                    FrozenModelProfile::EmbeddingGemma2Bf16Q8 => {
+                    releases::EMBEDDINGGEMMA2_Q8_0 => ("embeddinggemma-2-Q8_0.gguf", 309_855_456),
+                    releases::EMBEDDINGGEMMA2_BF16_Q8_0 => {
                         ("embeddinggemma-2-BF16.gguf", 557_950_176)
                     }
-                    FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple => {
+                    releases::EMBEDDINGGEMMA2_UD_Q6_K_XL_Q8_PLE => {
                         ("embeddinggemma-2-UD-Q6_K_XL.gguf", 248_812_032)
                     }
                     other => panic!("{other:?} is published, not converted"),
@@ -2019,7 +1908,7 @@ mod tests {
                 assert_eq!(profile.tensor_count(), 413);
                 continue;
             }
-            if profile == FrozenModelProfile::Qwen3827BMxfp4 {
+            if profile == releases::QWEN38_27B_MXFP4 {
                 // the Quark export's weights, configuration, tokenizer and template, and the
                 // frozen `Q4_K_M` file whose metadata it keeps, under the export's revision
                 assert_eq!(
@@ -2039,11 +1928,11 @@ mod tests {
                     ]
                 );
                 let donor = &lineage.files[4];
-                assert_eq!(donor.bytes, FrozenModelProfile::Qwen3827BQ4Km.file_len());
-                assert_eq!(donor.sha256, FrozenModelProfile::Qwen3827BQ4Km.sha256());
+                assert_eq!(donor.bytes, releases::QWEN38_27B_Q4_K_M.file_len());
+                assert_eq!(donor.sha256, releases::QWEN38_27B_Q4_K_M.sha256());
                 continue;
             }
-            if profile == FrozenModelProfile::Qwen3827BNvfp4 {
+            if profile == releases::QWEN38_27B_NVFP4 {
                 // the release's two members and their index, its configuration, tokenizer and
                 // template, and the frozen `Q4_K_M` file whose metadata it keeps
                 assert_eq!(
@@ -2065,12 +1954,24 @@ mod tests {
                     ]
                 );
                 let donor = &lineage.files[6];
-                assert_eq!(donor.bytes, FrozenModelProfile::Qwen3827BQ4Km.file_len());
-                assert_eq!(donor.sha256, FrozenModelProfile::Qwen3827BQ4Km.sha256());
+                assert_eq!(donor.bytes, releases::QWEN38_27B_Q4_K_M.file_len());
+                assert_eq!(donor.sha256, releases::QWEN38_27B_Q4_K_M.sha256());
                 continue;
             }
-            assert_eq!(profile.family(), crate::ModelFamily::Qwen3Dense);
             assert_eq!(lineage.revision.len(), 40);
+            if profile.family() == crate::ModelFamily::RobertaPostNorm {
+                // the Polish reranker: every tensor `F32` as released
+                assert_eq!(lineage.transformation, WeightTransformation::F32AsReleased);
+                continue;
+            }
+            assert!(
+                matches!(
+                    profile.family(),
+                    crate::ModelFamily::Qwen3Dense | crate::ModelFamily::LlamaBidirectional
+                ),
+                "{}",
+                profile.label()
+            );
             for required in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
                 assert!(
                     lineage.files.iter().any(|file| file.path == required),
@@ -2101,7 +2002,7 @@ mod tests {
                 lineage.transformation,
                 if exact {
                     WeightTransformation::MlxAffineExact
-                } else if profile == FrozenModelProfile::Qwen3Reranker4BBf16 {
+                } else if profile == releases::QWEN3_RERANKER_4B_BF16 {
                     WeightTransformation::Bf16AsReleased
                 } else {
                     WeightTransformation::Q8_0FromSixteenBit
@@ -2114,17 +2015,16 @@ mod tests {
     /// tensor count and keys of the published file, and its family.
     #[test]
     fn gemma4_e2b_is_the_published_qat_file() {
-        let gemma = FrozenModelProfile::Gemma4E2bQatQ4_0;
+        let gemma = releases::GEMMA4_E2B_QAT_Q4_0;
         assert_eq!(gemma.file_len(), 3_349_516_256);
         assert_eq!(gemma.sha256()[0], 0xfa);
         assert_eq!(gemma.sha256()[31], 0x34);
         assert_eq!(gemma.tensor_count(), 541);
         assert_eq!(gemma.architecture(), "gemma4");
         assert_eq!(gemma.family().source_model_type(), "gemma4");
-        assert_eq!(gemma.context_length_key(), "gemma4.context_length");
         assert!(gemma.lineage().is_none());
-        let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
-        for profile in FrozenModelProfile::ALL {
+        let e4b = releases::GEMMA4_E4B_QAT_Q4_0;
+        for &&profile in &releases::ALL {
             let text = profile == gemma || profile == e4b;
             assert_eq!(
                 profile.family() == crate::ModelFamily::Gemma4Text,
@@ -2138,19 +2038,17 @@ mod tests {
     /// digest and tensor count of the published file; every key E2B's.
     #[test]
     fn gemma4_e4b_is_the_published_qat_file() {
-        let e2b = FrozenModelProfile::Gemma4E2bQatQ4_0;
-        let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
+        let e2b = releases::GEMMA4_E2B_QAT_Q4_0;
+        let e4b = releases::GEMMA4_E4B_QAT_Q4_0;
         assert_eq!(e4b.file_len(), 5_154_941_280);
         assert_eq!(e4b.sha256()[0], 0x67);
         assert_eq!(e4b.sha256()[31], 0xee);
         assert_eq!(e4b.tensor_count(), 666);
-        assert_eq!(e4b.ordinal(), 35);
         assert_eq!(e4b.architecture(), e2b.architecture());
         assert_eq!(
             e4b.family().source_model_type(),
             e2b.family().source_model_type()
         );
-        assert_eq!(e4b.context_length_key(), e2b.context_length_key());
         assert!(e4b.lineage().is_none());
     }
 
@@ -2169,12 +2067,12 @@ mod tests {
     #[test]
     fn the_six_frozen_identities_are_six_distinct_identities() {
         let profiles = [
-            FrozenModelProfile::BielikQ4Km,
-            FrozenModelProfile::Bielik7BQ4Km,
-            FrozenModelProfile::Qwen36Nvfp4,
-            FrozenModelProfile::Qwen3827BQ4Km,
-            FrozenModelProfile::JinaV5SmallQ5Km,
-            FrozenModelProfile::Qwen3Reranker06BQ5Km,
+            releases::BIELIK_11B_Q4_K_M,
+            releases::BIELIK_7B_Q4_K_M,
+            releases::QWEN36_27B_NVFP4,
+            releases::QWEN38_27B_Q4_K_M,
+            releases::JINA_V5_SMALL_Q5_K_M,
+            releases::QWEN3_RERANKER_06B_Q5_K_M,
         ];
         let mut lengths = std::collections::BTreeSet::new();
         let mut digests = std::collections::BTreeSet::new();
@@ -2189,18 +2087,18 @@ mod tests {
             );
             assert!(profile.tensor_count() > 0);
         }
-        assert_eq!(FrozenModelProfile::BielikQ4Km.file_len(), 6_724_051_584);
-        assert_eq!(FrozenModelProfile::Qwen3827BQ4Km.tensor_count(), 851);
-        assert_eq!(FrozenModelProfile::BielikQ4Km.architecture(), "llama");
-        assert_eq!(FrozenModelProfile::Qwen36Nvfp4.architecture(), "qwen35");
-        assert_eq!(FrozenModelProfile::JinaV5SmallQ5Km.architecture(), "qwen3");
-        assert_eq!(FrozenModelProfile::Qwen3Reranker06BQ5Km.tensor_count(), 310);
+        assert_eq!(releases::BIELIK_11B_Q4_K_M.file_len(), 6_724_051_584);
+        assert_eq!(releases::QWEN38_27B_Q4_K_M.tensor_count(), 851);
+        assert_eq!(releases::BIELIK_11B_Q4_K_M.architecture(), "llama");
+        assert_eq!(releases::QWEN36_27B_NVFP4.architecture(), "qwen35");
+        assert_eq!(releases::JINA_V5_SMALL_Q5_K_M.architecture(), "qwen3");
+        assert_eq!(releases::QWEN3_RERANKER_06B_Q5_K_M.tensor_count(), 310);
         assert_eq!(
-            FrozenModelProfile::JinaV5SmallQ5Km.family(),
+            releases::JINA_V5_SMALL_Q5_K_M.family(),
             crate::ModelFamily::Qwen3Dense
         );
         assert_ne!(
-            FrozenModelProfile::Qwen3827BQ4Km.family(),
+            releases::QWEN38_27B_Q4_K_M.family(),
             crate::ModelFamily::Qwen3Dense
         );
     }

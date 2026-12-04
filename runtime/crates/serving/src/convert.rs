@@ -1,7 +1,7 @@
 // =============================================================================
 // File: convert.rs
-// Description: Converts a pinned Hugging Face safetensors release into the exact GGUF file its frozen profile names — through Q8_0 from 16 bits, or byte for byte from MLX affine — recording the transformation as the file's lineage (TF-P02-079 slice 4, PM decisions 1 and 2 of 2026-10-06; ADR-0016 amendment of 2026-10-07, MLX serving).
-// Example: let report = convert_pinned_release(FrozenModelProfile::Qwen3Reranker06BQ8, source_dir, &out)?;
+// Description: Converts a pinned Hugging Face safetensors release into the exact GGUF file its frozen release names — through Q8_0 from 16 bits, or byte for byte from MLX affine — recording the transformation as the file's lineage (TF-P02-079 slice 4, PM decisions 1 and 2 of 2026-10-06; ADR-0016 amendment of 2026-10-07, MLX serving).
+// Example: let report = convert_pinned_release(releases::QWEN3_RERANKER_06B_Q8_0, source_dir, &out)?;
 // =============================================================================
 
 //! **Why a converted file, and not a second admission path.** A 16-bit model is served as `Q8_0`
@@ -9,7 +9,7 @@
 //! (decision 2). The conversion is the one lossy step, so it happens once, here, from source files
 //! proven byte for byte against [`tenta_core_types::WeightLineage`], into a file whose bytes are a
 //! pure function of those sources. That file is then an exact frozen identity — length and SHA-256
-//! in [`FrozenModelProfile`] — admitted, tokenized, produced and served on the same path as every
+//! in [`ReleasePin`] — admitted, tokenized, produced and served on the same path as every
 //! other model. There is no road from an unpinned directory to a served model.
 //!
 //! **What the converted file holds.**
@@ -20,14 +20,14 @@
 //! - the vocabulary from `tokenizer.json`, laid out as `llama.cpp` lays it out, the special tokens
 //!   from `tokenizer_config.json` (falling back to `config.json`'s ids) and the chat template;
 //! - the lineage under `tentaforge.lineage.*`: repository, revision, every source file with its
-//!   length and SHA-256, the transformation and the quality profile.
+//!   length and SHA-256, the transformation and the quality release.
 //!
 //! **An MLX release is converted exactly** ([`WeightTransformation::MlxAffineExact`], ADR-0016
 //! amendment of 2026-10-07): each affine weight becomes three tensors holding MLX's own bytes — its
 //! `u32` code words as `I32` (`<name>.weight`, the same 32 bits), its scales and biases in their
 //! own dtype (`<name>.scales`, `<name>.biases`) — and each norm is widened exactly. Nothing is
 //! decoded or re-quantized; the setting (bits, group, scale dtype) is what the three tensors' shapes
-//! and dtype say, which the resident codec holds to a row of its profile. The file is this
+//! and dtype say, which the resident codec holds to a row of its release. The file is this
 //! runtime's admission container, not a llama.cpp model: no other GGUF reader computes MLX affine.
 //!
 //! **A 16-bit release kept as released** ([`WeightTransformation::Bf16AsReleased`], owner decision of
@@ -41,14 +41,14 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use tenta_core_types::{WeightLineage, WeightTransformation};
+use tenta_core_types::{ConversionRecipe, GemmaGguf, WeightLineage, WeightTransformation};
 use tenta_model_formats::{
     HfConfig, PlannedTensor, QuantizationType, SafetensorsDocument, SafetensorsDtype,
     SafetensorsLimits, WrittenValue, read_hf_config, read_hf_tokenizer, read_hf_tokenizer_config,
     write_gguf,
 };
 
-use crate::FrozenModelProfile;
+use crate::ReleasePin;
 use crate::error::{ServingRefusal, ServingResult};
 
 /// What one conversion wrote.
@@ -58,7 +58,7 @@ pub struct ConversionReport {
     pub bytes: u64,
     pub sha256: [u8; 32],
     pub tensors: usize,
-    /// Whether the written file is exactly the profile's pinned identity.
+    /// Whether the written file is exactly the release's pinned identity.
     pub matches_profile: bool,
 }
 
@@ -785,7 +785,7 @@ fn gemma_published_name(gguf: &str) -> Option<String> {
 /// projection as `Q8_0`, `output.weight` widened to `F32`, the norms and layer scalars widened to
 /// `F32`. The vision and audio towers are not read.
 fn convert_gemma_safetensors(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
@@ -904,7 +904,7 @@ fn convert_gemma_safetensors(
         bytes: written,
         sha256,
         tensors: planned.len(),
-        matches_profile: written == profile.file_len() && sha256 == profile.sha256(),
+        matches_profile: written == release.file_len() && sha256 == release.sha256(),
     })
 }
 
@@ -915,7 +915,7 @@ fn convert_gemma_safetensors(
 /// pinned BF16 GGUF's directory; the norms and layer scalars are widened to `F32`. The metadata and
 /// the tokenizer are that GGUF's. The vision and audio towers are not read.
 fn convert_gemma_mlx(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
@@ -1050,28 +1050,32 @@ fn convert_gemma_mlx(
         bytes: written,
         sha256,
         tensors: planned.len(),
-        matches_profile: written == profile.file_len() && sha256 == profile.sha256(),
+        matches_profile: written == release.file_len() && sha256 == release.sha256(),
     })
 }
 
 fn canonicalize_gemma_gguf(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
 ) -> ServingResult<ConversionReport> {
     // What a published file may keep as it is: the `ggml-org` `Q8_0` file stores `Q8_0` and `F32`;
     // the `UD-Q6_K_XL` file adds its `Q6_K` matrices (TF-P02-089).
-    let kept: &[QuantizationType] = if profile == FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple {
-        &[
+    let Some(ConversionRecipe::GemmaGguf(recipe)) = release.recipe() else {
+        return Err(refused(format!(
+            "{} is not converted from a published Gemma GGUF",
+            release.label()
+        )));
+    };
+    let kept: &[QuantizationType] = match recipe {
+        GemmaGguf::KeepQ6K => &[
             QuantizationType::F32,
             QuantizationType::Q8_0,
             QuantizationType::Q6K,
-        ]
-    } else if profile == FrozenModelProfile::EmbeddingGemma2Bf16Q8 {
-        &[QuantizationType::F32]
-    } else {
-        &[QuantizationType::F32, QuantizationType::Q8_0]
+        ],
+        GemmaGguf::FromBf16 => &[QuantizationType::F32],
+        GemmaGguf::KeepQ8 => &[QuantizationType::F32, QuantizationType::Q8_0],
     };
     verify_pinned_release(lineage, source)?;
     let pinned = match lineage.files {
@@ -1102,7 +1106,7 @@ fn canonicalize_gemma_gguf(
             "the pinned source is not the complete Gemma text GGUF",
         ));
     }
-    let from_bf16 = profile == FrozenModelProfile::EmbeddingGemma2Bf16Q8;
+    let from_bf16 = recipe == GemmaGguf::FromBf16;
     let mut changed = 0;
     let planned = document
         .tensors()
@@ -1155,12 +1159,13 @@ fn canonicalize_gemma_gguf(
         ("tentaforge.lineage.repository".to_owned(), WrittenValue::String(lineage.repository.to_owned())),
         ("tentaforge.lineage.revision".to_owned(), WrittenValue::String(lineage.revision.to_owned())),
         ("tentaforge.lineage.files".to_owned(), WrittenValue::StringArray(vec![format!("{} {} {}", pinned.path, pinned.bytes, hex(&pinned.sha256))])),
-        ("tentaforge.lineage.transformation".to_owned(), WrittenValue::String(if profile == FrozenModelProfile::EmbeddingGemma2Bf16Q8 {
-            "q8_0-from-16-bit/1: every BF16 matrix, the embedding and per_layer_model_proj.weight to Q8_0 (lossy); output.weight BF16 widened to F32 (exact); every F32 tensor copied byte for byte; original metadata retained"
-        } else if profile == FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple {
-            "q8_0-from-16-bit/1: per_layer_model_proj.weight BF16 to Q8_0 (lossy); every other tensor copied byte for byte; original metadata retained"
-        } else {
-            "q8_0-from-16-bit/1: per_layer_model_proj.weight BF16 to Q8_0 (lossy); every existing Q8_0 and F32 tensor copied byte for byte; original metadata retained"
+        ("tentaforge.lineage.transformation".to_owned(), WrittenValue::String(match recipe {
+            GemmaGguf::FromBf16 =>
+            "q8_0-from-16-bit/1: every BF16 matrix, the embedding and per_layer_model_proj.weight to Q8_0 (lossy); output.weight BF16 widened to F32 (exact); every F32 tensor copied byte for byte; original metadata retained",
+            GemmaGguf::KeepQ6K =>
+            "q8_0-from-16-bit/1: per_layer_model_proj.weight BF16 to Q8_0 (lossy); every other tensor copied byte for byte; original metadata retained",
+            GemmaGguf::KeepQ8 =>
+            "q8_0-from-16-bit/1: per_layer_model_proj.weight BF16 to Q8_0 (lossy); every existing Q8_0 and F32 tensor copied byte for byte; original metadata retained",
         }.to_owned())),
         ("tentaforge.lineage.quality".to_owned(), WrittenValue::String(format!("{}; {}; worst measured {} on the CPU reference; {}", lineage.quality.evaluation, lineage.quality.rule, lineage.quality.measured_worst, lineage.quality.evidence))),
     ]);
@@ -1254,74 +1259,81 @@ fn canonicalize_gemma_gguf(
     })
 }
 
-/// **Writes the profile's served file at `output` from what a download fetched into `source`**:
-/// the published file the profile is rebuilt from where it names one
-/// ([`FrozenModelProfile::rebuilt_from`]), else the pinned release of its lineage
+/// **Writes the release's served file at `output` from what a download fetched into `source`**:
+/// the published file the release is rebuilt from where it names one
+/// ([`ReleasePin::rebuilt_from`]), else the pinned release of its lineage
 /// ([`convert_pinned_release`]). Either way the report says whether the written bytes are the
-/// profile's pinned identity. A rebuild is written for one conversion: a profile that names a
+/// release's pinned identity. A rebuild is written for one conversion: a release that names a
 /// published file and has no rebuild of its own is refused by name before anything is read.
 pub fn convert_fetched(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     source: &Path,
     output: &Path,
 ) -> ServingResult<ConversionReport> {
-    let Some(published) = profile.rebuilt_from() else {
-        return convert_pinned_release(profile, source, output);
+    let Some(published) = release.rebuilt_from() else {
+        return convert_pinned_release(release, source, output);
     };
-    match profile.lineage() {
+    match release.lineage() {
         Some(lineage) if lineage.transformation == WeightTransformation::QuarkMxfp4Exact => {
-            crate::convert_hybrid::rebuild_quark_mxfp4(profile, lineage, published, source, output)
+            crate::convert_hybrid::rebuild_quark_mxfp4(release, lineage, published, source, output)
         }
         _ => Err(refused(format!(
-            "{profile:?} names a published file to be rebuilt from and no rebuild is written for it"
+            "{} names a published file to be rebuilt from and no rebuild is written for it",
+            release.label()
         ))),
     }
 }
 
-/// Converts the pinned release in `source` into the profile's canonical GGUF at `output`.
+/// Converts the pinned release in `source` into the release's canonical GGUF at `output`.
 ///
-/// Every source file is proven against the profile's lineage before anything is read for meaning.
+/// Every source file is proven against the release's lineage before anything is read for meaning.
 /// The file is written beside `output` and renamed into place only when complete. The report says
-/// whether the written bytes are the profile's pinned identity, which the downloader and the
+/// whether the written bytes are the release's pinned identity, which the downloader and the
 /// converters check (ADR-0070: admission compares no pin).
 pub fn convert_pinned_release(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     source: &Path,
     output: &Path,
 ) -> ServingResult<ConversionReport> {
-    let lineage = profile.lineage().ok_or_else(|| {
+    let lineage = release.lineage().ok_or_else(|| {
         refused(format!(
-            "{profile:?} is admitted as published, not converted"
+            "{} is admitted as published, not converted",
+            release.label()
         ))
     })?;
-    if lineage.transformation == WeightTransformation::F32AsReleased {
-        return crate::convert_post_norm::convert_post_norm_encoder(
-            profile, lineage, source, output,
-        );
-    }
-    if profile == FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 {
-        return convert_gemma_safetensors(profile, lineage, source, output);
-    }
-    if lineage.transformation == WeightTransformation::QuarkMxfp4Exact {
-        return crate::convert_hybrid::convert_quark_mxfp4(profile, lineage, source, output);
-    }
-    if lineage.transformation == WeightTransformation::CompressedNvfp4 {
-        return crate::convert_hybrid::convert_compressed_nvfp4(profile, lineage, source, output);
-    }
-    if matches!(
-        profile,
-        FrozenModelProfile::EmbeddingGemma2Mlx4Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
-    ) {
-        return convert_gemma_mlx(profile, lineage, source, output);
-    }
-    if profile.family() == tenta_core_types::ModelFamily::GemmaEmbedding2 {
-        let mut report = canonicalize_gemma_gguf(profile, lineage, source, output)?;
-        report.matches_profile =
-            report.bytes == profile.file_len() && report.sha256 == profile.sha256();
-        return Ok(report);
+    let Some(recipe) = release.recipe() else {
+        return Err(refused(format!(
+            "{} names a lineage and no conversion recipe",
+            release.label()
+        )));
+    };
+    match recipe {
+        ConversionRecipe::PostNormEncoder => {
+            return crate::convert_post_norm::convert_post_norm_encoder(
+                release, lineage, source, output,
+            );
+        }
+        ConversionRecipe::GemmaSafetensors => {
+            return convert_gemma_safetensors(release, lineage, source, output);
+        }
+        ConversionRecipe::QuarkMxfp4 => {
+            return crate::convert_hybrid::convert_quark_mxfp4(release, lineage, source, output);
+        }
+        ConversionRecipe::CompressedNvfp4 => {
+            return crate::convert_hybrid::convert_compressed_nvfp4(
+                release, lineage, source, output,
+            );
+        }
+        ConversionRecipe::GemmaMlx => {
+            return convert_gemma_mlx(release, lineage, source, output);
+        }
+        ConversionRecipe::GemmaGguf(_) => {
+            let mut report = canonicalize_gemma_gguf(release, lineage, source, output)?;
+            report.matches_profile =
+                report.bytes == release.file_len() && report.sha256 == release.sha256();
+            return Ok(report);
+        }
+        ConversionRecipe::Encoder { .. } => {}
     }
     let (exact, as_released) = match lineage.transformation {
         WeightTransformation::Q8_0FromSixteenBit => (false, false),
@@ -1345,14 +1357,14 @@ pub fn convert_pinned_release(
 
     let config = read_hf_config(&read_source(source, "config.json")?)
         .map_err(|error| refused(format!("config.json: {error}")))?;
-    if config.model_type != profile.family().source_model_type() {
+    if config.model_type != release.family().source_model_type() {
         return Err(refused(format!(
-            "config.json declares `{}`, the profile is `{}`",
+            "config.json declares `{}`, the release is `{}`",
             config.model_type,
-            profile.family().source_model_type()
+            release.family().source_model_type()
         )));
     }
-    let llama = profile.family() == tenta_core_types::ModelFamily::LlamaBidirectional;
+    let llama = release.family() == tenta_core_types::ModelFamily::LlamaBidirectional;
     let tokenizer = read_hf_tokenizer(&read_source(source, "tokenizer.json")?, config.vocab_size)
         .map_err(|error| refused(format!("tokenizer.json: {error}")))?;
     let (split, pre) = if llama {
@@ -1424,7 +1436,8 @@ pub fn convert_pinned_release(
     if exact {
         if llama || score_head || listwise {
             return Err(refused(format!(
-                "{profile:?}: an exact MLX conversion is defined for the qwen3 encoder block only"
+                "{}: an exact MLX conversion is defined for the qwen3 encoder block only",
+                release.label()
             )));
         }
         plan = mlx_affine_plan(plan, &|published| {
@@ -1434,7 +1447,8 @@ pub fn convert_pinned_release(
     if as_released {
         if llama || score_head || listwise {
             return Err(refused(format!(
-                "{profile:?}: a BF16 release kept as released is defined for the qwen3 encoder block only"
+                "{}: a BF16 release kept as released is defined for the qwen3 encoder block only",
+                release.label()
             )));
         }
         plan = bf16_as_released_plan(plan);
@@ -1527,7 +1541,7 @@ pub fn convert_pinned_release(
         }
     }
 
-    let architecture = profile.architecture();
+    let architecture = release.architecture();
     let key = |suffix: &str| format!("{architecture}.{suffix}");
     let u32_of = |value: u64, name: &str| {
         u32::try_from(value).map_err(|_| refused(format!("{name} does not fit 32 bits")))
@@ -1599,13 +1613,11 @@ pub fn convert_pinned_release(
     // encoder's task from the file, never from its release): 3 is llama.cpp's `LLAMA_POOLING_TYPE_LAST`, the last
     // position's state Jina v5's own GGUF names too. A reranker's file declares none, which llama.cpp reads as a causal
     // model's logits (the yes/no cross-encoder).
-    if matches!(
-        profile,
-        FrozenModelProfile::JinaV5SmallRetrievalQ8
-            | FrozenModelProfile::JinaV5SmallTextMatchingQ8
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
-            | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
-    ) {
+    if release.recipe()
+        == Some(ConversionRecipe::Encoder {
+            last_position_pooling: true,
+        })
+    {
         let at = metadata
             .iter()
             .position(|(key, _)| key == "tokenizer.ggml.model")
@@ -1630,7 +1642,7 @@ pub fn convert_pinned_release(
     }
     let mut report = write_converted(output, &metadata, &planned, &used, &computed)?;
     report.matches_profile =
-        report.bytes == profile.file_len() && report.sha256 == profile.sha256();
+        report.bytes == release.file_len() && report.sha256 == release.sha256();
     Ok(report)
 }
 
@@ -1889,11 +1901,11 @@ mod tests {
     #[test]
     #[ignore = "reads the pinned Gemma Q8 GGUF and writes its canonical first-cell identity"]
     fn canonicalize_real_gemma_q8_gguf() {
-        let lineage = tenta_core_types::FrozenModelProfile::EmbeddingGemma2Q8
+        let lineage = tenta_core_types::releases::EMBEDDINGGEMMA2_Q8_0
             .lineage()
             .expect("the original GGUF lineage");
         let report = super::canonicalize_gemma_gguf(
-            tenta_core_types::FrozenModelProfile::EmbeddingGemma2Q8,
+            &tenta_core_types::releases::EMBEDDINGGEMMA2_Q8_0,
             lineage,
             std::path::Path::new(tenta_test_models::path(
                 "bench/ggml-org__embeddinggemma-2-GGUF",
@@ -2191,8 +2203,8 @@ mod tests {
     #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file and its release"]
     fn a_bf16_release_keeps_every_matrix_byte_for_byte() {
         use sha2::{Digest, Sha256};
-        let profile = tenta_core_types::FrozenModelProfile::Qwen3Reranker4BBf16;
-        let lineage = profile.lineage().expect("a converted profile");
+        let release = tenta_core_types::releases::QWEN3_RERANKER_4B_BF16;
+        let lineage = release.lineage().expect("a converted release");
         let converted = std::path::Path::new(tenta_test_models::path(
             "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf",
         ));
@@ -2223,8 +2235,8 @@ mod tests {
             panic!("no completed read");
         };
         let document = ready.document();
-        assert_eq!(document.file_len(), profile.file_len());
-        assert_eq!(document.sha256(), profile.sha256());
+        assert_eq!(document.file_len(), release.file_len());
+        assert_eq!(document.sha256(), release.sha256());
         let sources = super::source_tensors(lineage, &source).expect("the pinned release");
         let digest_of = |gguf: &str| {
             let index = document

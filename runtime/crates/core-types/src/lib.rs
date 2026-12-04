@@ -35,11 +35,11 @@ pub mod capability;
 pub mod download;
 pub mod encoding_code;
 pub mod error;
-pub mod frozen_model;
 pub mod hash;
 pub mod identity;
 pub mod marker;
 pub mod model_family;
+pub mod release_pin;
 pub mod seat;
 pub mod shape;
 pub mod trust;
@@ -52,11 +52,6 @@ pub use capability::{CapabilityId, CapabilitySet};
 pub use error::{
     CoreError, CoreResult, Supported, Unsupported, UnsupportedReason, UnsupportedSubject,
 };
-pub use frozen_model::{
-    ActivationFormat, FrozenModelProfile, PinnedSourceFile, PrecisionLineage,
-    PrecisionQualityProfile, PublishedRebuild, WeightLineage, WeightQualityProfile,
-    WeightTransformation,
-};
 pub use hash::{AuthorityDomainId, ContentHash, SchemaId};
 pub use identity::{
     DeviceId, IdentityKind, MemorySpaceId, PhysicalDeviceId, RequestId, SecurityContextId,
@@ -64,6 +59,11 @@ pub use identity::{
 };
 pub use marker::{first_marker_match, held_suffix_offset};
 pub use model_family::ModelFamily;
+pub use release_pin::{
+    ActivationFormat, ConversionRecipe, GemmaGguf, PinnedSourceFile, PrecisionLineage,
+    PrecisionQualityProfile, PublishedRebuild, ReleasePin, WeightLineage, WeightQualityProfile,
+    WeightTransformation, releases,
+};
 // `TF-P02-055`: one shape for both model families, in the crate every engine can reach.
 pub use shape::{
     AttentionWidths, KV_LAYOUT_MAX_LAYERS, KvLayout, LayerKind, LayerKv, ModelShape, MoeShape,

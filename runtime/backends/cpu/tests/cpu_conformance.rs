@@ -49,7 +49,7 @@ use tenta_plan::{BindingSchema, BindingSchemaId, BindingSchemaVersion};
 use tenta_schedule::mixed::mixed_plan;
 use tenta_schedule::plane::Kind;
 use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, ProducedManifest};
-use tenta_serving::{AdmittedModel, AdmittedModelSnapshot, FrozenModelProfile};
+use tenta_serving::{AdmittedModel, AdmittedModelSnapshot, ReleasePin, releases};
 
 /// The variable that turns a run of this binary into a worker process.
 const WORKER_PORT: &str = "TF_CPU_WORKER_PORT";
@@ -1579,17 +1579,17 @@ fn actual_resident_encoders_answer_identically_in_process_and_worker() {
     for (variable, expected, lengths) in [
         (
             "TF_CPU_GEMMA_Q8",
-            FrozenModelProfile::EmbeddingGemma2Q8,
+            releases::EMBEDDINGGEMMA2_Q8_0,
             &[1, 256, 512][..],
         ),
         (
             "TF_CPU_NEMOTRON_EMBED_Q8",
-            FrozenModelProfile::NemotronEmbed1bQ8,
+            releases::NEMOTRON_EMBED_1B_Q8_0,
             &[1][..],
         ),
         (
             "TF_CPU_NEMOTRON_RERANK_Q8",
-            FrozenModelProfile::NemotronRerank1bQ8,
+            releases::NEMOTRON_RERANK_1B_Q8_0,
             &[1][..],
         ),
     ] {
@@ -1691,7 +1691,7 @@ fn actual_gemma_native_seal_refuses_unassociated_snapshot_shapes() {
     let model = production.model().expect("actual admitted model");
     assert_eq!(
         model.source_sha256(),
-        FrozenModelProfile::EmbeddingGemma2Q8.sha256()
+        releases::EMBEDDINGGEMMA2_Q8_0.sha256()
     );
     let produced = production.produced().expect("actual canonical production");
     let foreign = ManifestProducer::produce(model, &alternate).expect("alternate production");
@@ -1756,7 +1756,7 @@ fn actual_dense_qwen3_consumers_execute_or_refuse_policy_identically_in_both_hos
     );
     let produced = production.produced().expect("actual canonical manifest");
     let foreign = ManifestProducer::produce(model, &alternate).expect("actual alternate manifest");
-    let budget_refusal = model.source_sha256() == FrozenModelProfile::Qwen3Reranker4BQ8.sha256();
+    let budget_refusal = model.source_sha256() == releases::QWEN3_RERANKER_4B_Q8_0.sha256();
     host::reset();
     let mut adapter = hosting::in_process_adapter(1).expect("in-process CPU adapter");
     let here = resident_answers(
@@ -1830,7 +1830,7 @@ fn cosine(left: &[f32], right: &[f32]) -> f64 {
 /// through a worker process; the two must agree bit for bit. Returns the probe answers.
 fn k_quant_answers(
     path: &std::path::Path,
-    expected: FrozenModelProfile,
+    expected: ReleasePin,
     probes: &[Probe],
 ) -> Vec<Vec<f32>> {
     let canonical = ManifestProducer::decoder_binding_schema().expect("canonical schema");
@@ -1972,7 +1972,7 @@ fn actual_dense_qwen3_k_quant_files_answer_the_reference_in_both_hosting_modes()
             "TF_CPU_JINA_Q5KM",
             tenta_test_models::path("bench/jina-v5-small-retrieval-Q5_K_M.gguf"),
         ),
-        FrozenModelProfile::JinaV5SmallQ5Km,
+        releases::JINA_V5_SMALL_Q5_K_M,
         &probes,
     );
     let mut worst = 1.0_f64;
@@ -2021,7 +2021,7 @@ fn actual_dense_qwen3_k_quant_files_answer_the_reference_in_both_hosting_modes()
             "TF_CPU_QWEN3_RERANKER_Q5KM",
             tenta_test_models::path("bench/Qwen3-Reranker-0.6B-q5_k_m.gguf"),
         ),
-        FrozenModelProfile::Qwen3Reranker06BQ5Km,
+        releases::QWEN3_RERANKER_06B_Q5_K_M,
         &probes,
     );
     let mut largest = 0.0_f64;
@@ -2079,19 +2079,19 @@ fn actual_gemma_k_quant_files_encode_identically_in_both_hosting_modes() {
             tenta_test_models::path(
                 "tf-model-cache/embeddinggemma2-ud-q4kxl/embeddinggemma-2-UD-Q4_K_XL.gguf",
             ),
-            FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
+            releases::EMBEDDINGGEMMA2_UD_Q4_K_XL,
         ),
         (
             "TF_CPU_GEMMA_UD_Q5",
             tenta_test_models::path(
                 "tf-model-cache/embeddinggemma2-ud-q5kxl/embeddinggemma-2-UD-Q5_K_XL.gguf",
             ),
-            FrozenModelProfile::EmbeddingGemma2UdQ5KXl,
+            releases::EMBEDDINGGEMMA2_UD_Q5_K_XL,
         ),
         (
             "TF_CPU_GEMMA_UD_Q6",
             tenta_test_models::path("bench/embeddinggemma-2-UD-Q6_K_XL-q8-ple.gguf"),
-            FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple,
+            releases::EMBEDDINGGEMMA2_UD_Q6_K_XL_Q8_PLE,
         ),
     ] {
         let answers = k_quant_answers(&local_model(variable, default), expected, &probes);

@@ -249,7 +249,7 @@ reach is argued and not the crate.
     `tenta-sin` v1) the host's rotary angle tables are computed with; `tenta-serving`
     reaches it through `tenta-schedule::rotary`, the one definition of a rotary's angles every engine
     reads (ADR-0016 amendment of 2026-12-02, slice 5). Pure functions, no step of `ARCH-REQUEST-FLOW`.
-    conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at `FrozenModelProfile` for the length and SHA-256 of every
+    conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at a `ReleasePin` for the length and SHA-256 of every
     served file and does not copy them. Every crate reaches it and it holds no step of the request flow (TF-P02-137).
     conduit tenta-fetch -> tenta-core-types = the same vocabulary, reached through `tenta-catalog` (TF-P02-137); the downloader names none of it.
     conduit tenta-backend-cpu -> tenta-core-types = the workspace's identity vocabulary, on the

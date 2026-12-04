@@ -1,7 +1,7 @@
 // =============================================================================
 // File: convert_post_norm.rs
 // Description: The Polish reranker's release (RoBERTa, F32 safetensors, Unigram) into its canonical GGUF.
-// Example: convert_pinned_release(FrozenModelProfile::PolishRerankerRobertaV3F32, source, output)
+// Example: convert_pinned_release(releases::POLISH_RERANKER_ROBERTA_V3_F32, source, output)
 // =============================================================================
 
 //! **`sdadas/polish-reranker-roberta-v3` into one GGUF** (ADR-0043 amendment of 2026-12-01, TF-P02-104).
@@ -27,7 +27,7 @@ use tenta_model_formats::{
     TOKEN_TYPE_USER_DEFINED, WrittenValue, read_hf_json, read_hf_unigram_tokenizer,
 };
 
-use crate::FrozenModelProfile;
+use crate::ReleasePin;
 use crate::convert::{
     ConversionReport, Encoding, SourceTensor, read_source, refused, source_tensors,
     verify_pinned_release, widened, write_converted,
@@ -213,9 +213,9 @@ fn copied_plan(shape: &Shape) -> Vec<(String, String, Vec<u64>)> {
     plan
 }
 
-/// Converts the pinned release in `source` into the profile's canonical GGUF at `output`.
+/// Converts the pinned release in `source` into the release's canonical GGUF at `output`.
 pub(crate) fn convert_post_norm_encoder(
-    profile: FrozenModelProfile,
+    release: &ReleasePin,
     lineage: &WeightLineage,
     source: &Path,
     output: &Path,
@@ -286,7 +286,7 @@ pub(crate) fn convert_post_norm_encoder(
         u32::try_from(value).map_err(|_| refused(format!("{name} does not fit 32 bits")))
     };
     let head_width = shape.width / shape.heads;
-    let architecture = profile.architecture();
+    let architecture = release.architecture();
     let key = |suffix: &str| format!("{architecture}.{suffix}");
     let metadata: Vec<(String, WrittenValue)> = vec![
         ("general.architecture".to_owned(), WrittenValue::String(architecture.to_owned())),
@@ -428,6 +428,6 @@ pub(crate) fn convert_post_norm_encoder(
 
     let mut report = write_converted(output, &metadata, &planned, &used, &[words, positions])?;
     report.matches_profile =
-        report.bytes == profile.file_len() && report.sha256 == profile.sha256();
+        report.bytes == release.file_len() && report.sha256 == release.sha256();
     Ok(report)
 }

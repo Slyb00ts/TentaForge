@@ -4146,7 +4146,7 @@ mod tests {
     use tenta_execution_artifact::{
         AdmittedSourceDescriptor, BindingSchemaExpectation, ExecutionManifest, ResidentMetadata,
     };
-    use tenta_model_formats::FrozenModelProfile;
+    use tenta_model_formats::{ReleasePin, releases};
     use tenta_plan::{BindingSchemaId, BindingSchemaVersion};
 
     fn test_schema() -> BindingSchema {
@@ -4168,10 +4168,7 @@ mod tests {
 
     /// Admits the file at `path` as `profile`, produces its manifest, checks it through the codec
     /// and the upload, and answers the manifest and its decoded resident metadata.
-    fn run_real_producer(
-        path: &Path,
-        profile: FrozenModelProfile,
-    ) -> (ProducedManifest, ResidentMetadata) {
+    fn run_real_producer(path: &Path, profile: ReleasePin) -> (ProducedManifest, ResidentMetadata) {
         let mut original = crate::model::ModelAdmissionBody::prepare();
         assert!(
             crate::model::AdmittedModel::admit(&mut original, path),
@@ -4502,7 +4499,7 @@ mod tests {
         let model = original.model().expect("admitted reranker");
         assert_eq!(
             model.source().sha256(),
-            FrozenModelProfile::Qwen3Reranker4BBf16.sha256()
+            releases::QWEN3_RERANKER_4B_BF16.sha256()
         );
         let shape = model.declared_shape().expect("the dense qwen3 shape");
         assert_eq!(shape.layers, 36);
@@ -4746,7 +4743,7 @@ mod tests {
         let model = original.model().expect("admitted reranker");
         assert_eq!(
             model.source().sha256(),
-            FrozenModelProfile::Qwen3Reranker4BQ8.sha256()
+            releases::QWEN3_RERANKER_4B_Q8_0.sha256()
         );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         for backend in [
@@ -4796,7 +4793,7 @@ mod tests {
         let model = original.model().expect("admitted reranker");
         assert_eq!(
             model.source().sha256(),
-            FrozenModelProfile::PolishRerankerRobertaV3F32.sha256()
+            releases::POLISH_RERANKER_ROBERTA_V3_F32.sha256()
         );
         assert!(
             model
@@ -4864,7 +4861,7 @@ mod tests {
         let model = original.model().expect("admitted Gemma 4");
         assert_eq!(
             model.source().sha256(),
-            FrozenModelProfile::Gemma4E2bQatQ4_0.sha256()
+            releases::GEMMA4_E2B_QAT_Q4_0.sha256()
         );
         assert!(
             model
@@ -5025,7 +5022,7 @@ mod tests {
         let model = original.model().expect("admitted Gemma 4 E4B");
         assert_eq!(
             model.source().sha256(),
-            FrozenModelProfile::Gemma4E4bQatQ4_0.sha256()
+            releases::GEMMA4_E4B_QAT_Q4_0.sha256()
         );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
@@ -5064,7 +5061,7 @@ mod tests {
             Path::new(tenta_test_models::path(
                 "bench/embeddinggemma-2-Q8_0-canonical.gguf",
             )),
-            FrozenModelProfile::EmbeddingGemma2Q8,
+            releases::EMBEDDINGGEMMA2_Q8_0,
         );
         assert_eq!(metadata.metadata_version, 2);
         assert_eq!(metadata.sources.len(), 412);
@@ -5388,7 +5385,7 @@ mod tests {
     fn synthetic_metadata(
         directory: &[TensorDescriptor],
         profile: ProducerProfile,
-        frozen: FrozenModelProfile,
+        frozen: ReleasePin,
         shape: tenta_core_types::ModelShape,
         selected: bool,
     ) -> ServingResult<(ResidentMetadata, ResidentMetadataContext<'static>)> {
@@ -5609,7 +5606,7 @@ mod tests {
         let (metadata, context) = synthetic_metadata(
             &directory,
             ProducerProfile::GemmaEmbedding2,
-            FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
+            releases::EMBEDDINGGEMMA2_UD_Q4_K_XL,
             shape,
             true,
         )
@@ -5655,7 +5652,7 @@ mod tests {
         let (q5_metadata, q5_context) = synthetic_metadata(
             &q5_embedding,
             ProducerProfile::GemmaEmbedding2,
-            FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
+            releases::EMBEDDINGGEMMA2_UD_Q4_K_XL,
             shape,
             true,
         )
@@ -5769,9 +5766,9 @@ mod tests {
                 &directory,
                 ProducerProfile::GemmaEmbedding2,
                 if bits == 4 {
-                    FrozenModelProfile::EmbeddingGemma2Mlx4Bit
+                    releases::EMBEDDINGGEMMA2_MLX_4BIT
                 } else {
-                    FrozenModelProfile::EmbeddingGemma2Mlx8Bit
+                    releases::EMBEDDINGGEMMA2_MLX_8BIT
                 },
                 shape,
                 true,
@@ -5834,7 +5831,7 @@ mod tests {
         let (metadata, context) = synthetic_metadata(
             &directory,
             ProducerProfile::GemmaEmbedding2,
-            FrozenModelProfile::EmbeddingGemma2Q8,
+            releases::EMBEDDINGGEMMA2_Q8_0,
             shape,
             true,
         )
@@ -5878,7 +5875,7 @@ mod tests {
             synthetic_metadata(
                 &directory,
                 ProducerProfile::GemmaEmbedding2,
-                FrozenModelProfile::EmbeddingGemma2Q8,
+                releases::EMBEDDINGGEMMA2_Q8_0,
                 shape,
                 false
             )
@@ -5897,7 +5894,7 @@ mod tests {
             synthetic_metadata(
                 &wrong,
                 ProducerProfile::GemmaEmbedding2,
-                FrozenModelProfile::EmbeddingGemma2Q8,
+                releases::EMBEDDINGGEMMA2_Q8_0,
                 shape,
                 true
             )
@@ -5938,8 +5935,8 @@ mod tests {
     #[test]
     fn the_producer_lays_out_both_nemotron_files_as_the_codec_admits() {
         for (frozen, score_head) in [
-            (crate::FrozenModelProfile::NemotronEmbed1bQ8, false),
-            (crate::FrozenModelProfile::NemotronRerank1bQ8, true),
+            (crate::releases::NEMOTRON_EMBED_1B_Q8_0, false),
+            (crate::releases::NEMOTRON_RERANK_1B_Q8_0, true),
         ] {
             let directory = nemotron_directory(score_head);
             assert_eq!(directory.len(), frozen.tensor_count());
@@ -6000,7 +5997,7 @@ mod tests {
         let (unselected, context) = synthetic_metadata(
             &nemotron_directory(true),
             ProducerProfile::LlamaBidirectional,
-            crate::FrozenModelProfile::NemotronRerank1bQ8,
+            crate::releases::NEMOTRON_RERANK_1B_Q8_0,
             NEMOTRON_SHAPE,
             false,
         )
@@ -6108,12 +6105,12 @@ mod tests {
     fn the_producer_lays_out_an_mlx_file_as_the_codec_admits() {
         for (frozen, bits, step) in [
             (
-                crate::FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit,
+                crate::releases::JINA_V5_SMALL_RETRIEVAL_MLX_4BIT,
                 4,
                 16 + 64,
             ),
             (
-                crate::FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit,
+                crate::releases::JINA_V5_SMALL_RETRIEVAL_MLX_8BIT,
                 8,
                 16 + 128,
             ),
@@ -7602,7 +7599,7 @@ mod tests {
     fn producer_emits_and_decodes_a_dense_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf")),
-            FrozenModelProfile::Bielik7BQ4Km,
+            releases::BIELIK_7B_Q4_K_M,
         );
     }
 
@@ -7611,7 +7608,7 @@ mod tests {
     fn producer_emits_and_decodes_a_dense_11b_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/bielik-11b-Q4_K_M.gguf")),
-            FrozenModelProfile::BielikQ4Km,
+            releases::BIELIK_11B_Q4_K_M,
         );
     }
 
@@ -7620,7 +7617,7 @@ mod tests {
     fn producer_emits_and_decodes_a_qwen35_0_8b_hybrid_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/Qwen3.5-0.8B-Q4_K_M.gguf")),
-            FrozenModelProfile::Qwen35_08BQ4Km,
+            releases::QWEN35_08B_Q4_K_M,
         );
     }
 
@@ -7629,7 +7626,7 @@ mod tests {
     fn producer_emits_and_decodes_a_qwen35_4b_hybrid_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/Qwen3.5-4B-Q4_K_M.gguf")),
-            FrozenModelProfile::Qwen35_4BQ4Km,
+            releases::QWEN35_4B_Q4_K_M,
         );
     }
 
@@ -7638,7 +7635,7 @@ mod tests {
     fn producer_emits_and_decodes_a_mixed_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/qwen38-27b-Q4_K_M.gguf")),
-            FrozenModelProfile::Qwen3827BQ4Km,
+            releases::QWEN38_27B_Q4_K_M,
         );
     }
 
@@ -7647,7 +7644,7 @@ mod tests {
     fn producer_emits_and_decodes_an_nvfp4_manifest_from_the_retained_file() {
         run_real_producer(
             Path::new(tenta_test_models::path("bench/qwen36-27b-NVFP4.gguf")),
-            FrozenModelProfile::Qwen36Nvfp4,
+            releases::QWEN36_27B_NVFP4,
         );
     }
 
@@ -7658,7 +7655,7 @@ mod tests {
             Path::new(tenta_test_models::path(
                 "bench/jina-v5-small-retrieval-Q5_K_M.gguf",
             )),
-            FrozenModelProfile::JinaV5SmallQ5Km,
+            releases::JINA_V5_SMALL_Q5_K_M,
         );
     }
 
@@ -7669,7 +7666,7 @@ mod tests {
             Path::new(tenta_test_models::path(
                 "bench/Qwen3-Reranker-0.6B-q5_k_m.gguf",
             )),
-            FrozenModelProfile::Qwen3Reranker06BQ5Km,
+            releases::QWEN3_RERANKER_06B_Q5_K_M,
         );
     }
 
@@ -7737,7 +7734,7 @@ mod tests {
             Path::new(tenta_test_models::path(
                 "hf-embed/converted/llama-nemotron-embed-1b-v2-Q8_0.gguf",
             )),
-            FrozenModelProfile::NemotronEmbed1bQ8,
+            releases::NEMOTRON_EMBED_1B_Q8_0,
         );
         check_nemotron_manifest(&produced, &metadata);
     }
@@ -7750,7 +7747,7 @@ mod tests {
         let path = Path::new(tenta_test_models::path(
             "hf-embed/converted/llama-nemotron-rerank-1b-v2-Q8_0.gguf",
         ));
-        let (produced, metadata) = run_real_producer(path, FrozenModelProfile::NemotronRerank1bQ8);
+        let (produced, metadata) = run_real_producer(path, releases::NEMOTRON_RERANK_1B_Q8_0);
         check_nemotron_manifest(&produced, &metadata);
         // The overlapped pass leaves the same tensor out as the sequential one.
         let mut original = OriginalModelProduction::prepare(
