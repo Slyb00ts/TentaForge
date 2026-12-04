@@ -1777,14 +1777,32 @@ fn decode_product_bandwidth_by_shape() {
     let Opened {
         device, kernels, ..
     } = &open!();
-    for format in [BlockFormat::Q4K, BlockFormat::Q6K] {
-        for (rows, columns) in [
-            (14_336_u32, 4_096_u32),
-            (4_096, 14_336),
-            (4_096, 4_096),
-            (1_024, 4_096),
-            (32_000, 4_096),
-        ] {
+    let large = [
+        (14_336_u32, 4_096_u32),
+        (4_096, 14_336),
+        (4_096, 4_096),
+        (1_024, 4_096),
+        (32_000, 4_096),
+    ];
+    // Gemma 4 E2B's Q4_0 products: q, o, gate and up, down, k and v, the per-layer gate and projection
+    let gemma4 = [
+        (2_048_u32, 1_536_u32),
+        (4_096, 1_536),
+        (1_536, 2_048),
+        (1_536, 4_096),
+        (6_144, 1_536),
+        (12_288, 1_536),
+        (1_536, 6_144),
+        (1_536, 12_288),
+        (256, 1_536),
+        (1_536, 256),
+    ];
+    for (format, shapes) in [
+        (BlockFormat::Q4K, &large[..]),
+        (BlockFormat::Q6K, &large[..]),
+        (BlockFormat::Q40, &gemma4[..]),
+    ] {
+        for &(rows, columns) in shapes {
             let shape = GemvShape::new(format, rows, columns).expect("a shape");
             let bytes = shape.weight_bytes();
             let copies = (1_500_000_000 / bytes).clamp(2, 64);
@@ -1796,7 +1814,13 @@ fn decode_product_bandwidth_by_shape() {
                 })
                 .collect();
             let weights: Vec<MetalBuffer> = (0..copies).map(|_| filled(device, &content)).collect();
-            let input = filled(device, &vec![0x3c_u8; columns as usize * 2]);
+            // the served tile: a format whose tile reads the float activations reads a float row
+            let floats = kernels.nax_decode_reads_f32(format);
+            let input = if floats {
+                filled(device, &f32_bytes(&vec![1.0_f32; columns as usize]))
+            } else {
+                filled(device, &vec![0x3c_u8; columns as usize * 2])
+            };
             let mut outputs: Vec<MetalBuffer> = (0..copies)
                 .map(|_| filled(device, &vec![0_u8; rows as usize * 4]))
                 .collect();
@@ -1806,9 +1830,12 @@ fn decode_product_bandwidth_by_shape() {
                     .iter()
                     .zip(outputs.iter_mut())
                     .map(|(w, o)| {
-                        kernels
-                            .gemv_nax_decode(shape, 1, w, &input, o)
-                            .expect("a dispatch")
+                        if floats {
+                            kernels.gemv_nax_decode_f32(shape, 1, w, &input, o)
+                        } else {
+                            kernels.gemv_nax_decode(shape, 1, w, &input, o)
+                        }
+                        .expect("a dispatch")
                     })
                     .collect();
                 best = best.min(device.run(&dispatches).expect("ran").gpu_seconds / copies as f64);

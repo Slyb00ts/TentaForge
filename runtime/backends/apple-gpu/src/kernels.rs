@@ -477,6 +477,8 @@ struct MppKernels {
     nax_decode_q8step_s16: MetalPipeline,
     nax_decode_q40: MetalPipeline,
     nax_decode_q40_s16: MetalPipeline,
+    nax_decode_q40_f32: MetalPipeline,
+    nax_decode_q40_s16_f32: MetalPipeline,
     nax_decode_f16: MetalPipeline,
     nax_decode_f16_s16: MetalPipeline,
     nax_decode_affine: MetalPipeline,
@@ -970,6 +972,8 @@ impl KernelSet {
                     nax_decode_q8step_s16: pipeline("nax_decode_q8step_s16")?,
                     nax_decode_q40: pipeline("nax_decode_q40")?,
                     nax_decode_q40_s16: pipeline("nax_decode_q40_s16")?,
+                    nax_decode_q40_f32: pipeline("nax_decode_q40_f32")?,
+                    nax_decode_q40_s16_f32: pipeline("nax_decode_q40_s16_f32")?,
                     nax_decode_f16: pipeline("nax_decode_f16")?,
                     nax_decode_f16_s16: pipeline("nax_decode_f16_s16")?,
                     nax_decode_affine: pipeline("nax_decode_affine")?,
@@ -2408,6 +2412,38 @@ impl KernelSet {
         if spreads { split / 2 } else { split }
     }
 
+    /// **Whether the decode tile of `format` reads float activations** ([`Self::gemv_nax_decode_f32`]): `Q4_0`, whose
+    /// products are Gemma 4's, and whose conversions were a fifth of its one-row step's dispatches.
+    pub fn nax_decode_reads_f32(&self, format: BlockFormat) -> bool {
+        self.mpp.is_some() && format == BlockFormat::Q40
+    }
+
+    /// **The decode tile over float activations** (`nax_decode_q40_f32`): [`Self::gemv_nax_decode`] where the tile
+    /// rounds each activation to half as it loads it, the rounding `convert_f16` makes, so no conversion runs before
+    /// it and every row is the bits of the product over the half copy
+    /// (`the_decode_tile_over_float_activations_answers_the_half_copys_bits`). Only where
+    /// [`Self::nax_decode_reads_f32`] says so.
+    pub fn gemv_nax_decode_f32<'a>(
+        &'a self,
+        shape: GemvShape,
+        tokens: u32,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if !self.nax_decode_reads_f32(shape.format()) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode_f32",
+                reason: format!(
+                    "{:?} has no decode tile over float activations",
+                    shape.format()
+                ),
+            });
+        }
+        let simd_groups = self.decode_simd_groups(shape);
+        self.gemv_nax_decode_tile(shape, tokens, simd_groups, true, weights, input, output)
+    }
+
     /// [`Self::gemv_nax_decode`] with the decode tile's SIMD groups named (tests price and check the spread).
     pub(crate) fn gemv_nax_decode_spread<'a>(
         &'a self,
@@ -2418,6 +2454,38 @@ impl KernelSet {
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.gemv_nax_decode_tile(shape, tokens, simd_groups, false, weights, input, output)
+    }
+
+    /// The decode tile over half activations, or (`floats`, a format of [`Self::nax_decode_reads_f32`]) over float
+    /// ones: one choice of pipeline, split, words and grid for both, so the two tiles of a matrix differ only by the
+    /// activations' load.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_nax_decode_tile<'a>(
+        &'a self,
+        shape: GemvShape,
+        tokens: u32,
+        simd_groups: usize,
+        floats: bool,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        // a float activation is four bytes where a half is two
+        if floats && !self.nax_decode_reads_f32(shape.format()) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: format!(
+                    "{:?} has no decode tile over float activations",
+                    shape.format()
+                ),
+            });
+        }
+        let input_bytes = if floats {
+            shape.input_bytes()
+        } else {
+            shape.input_bytes() / 2
+        };
         let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
             kernel: "gemv_nax_decode",
             reason: "the matrix-unit kernels did not compile".to_owned(),
@@ -2465,6 +2533,8 @@ impl KernelSet {
                 (BlockFormat::Q6K, true) => &mpp.nax_decode_q6k_s8,
                 (BlockFormat::Q8Step, false) => &mpp.nax_decode_q8step,
                 (BlockFormat::Q8Step, true) => &mpp.nax_decode_q8step_s16,
+                (BlockFormat::Q40, false) if floats => &mpp.nax_decode_q40_f32,
+                (BlockFormat::Q40, true) if floats => &mpp.nax_decode_q40_s16_f32,
                 (BlockFormat::Q40, false) => &mpp.nax_decode_q40,
                 (BlockFormat::Q40, true) => &mpp.nax_decode_q40_s16,
                 (BlockFormat::F16, false) => &mpp.nax_decode_f16,
@@ -2499,11 +2569,7 @@ impl KernelSet {
         // SIMD groups, `VECTOR_STEP_ROWS_*` token rows a threadgroup); the tile spreads its K groups over `simd_groups`.
         if let Some(at) = vector {
             at_least("weights", weights.byte_len(), shape.weight_bytes())?;
-            at_least(
-                "input",
-                input.byte_len(),
-                shape.input_bytes() / 2 * tokens as usize,
-            )?;
+            at_least("input", input.byte_len(), input_bytes * tokens as usize)?;
             at_least(
                 "output",
                 output.byte_len(),
@@ -2539,11 +2605,7 @@ impl KernelSet {
             ));
         }
         at_least("weights", weights.byte_len(), shape.weight_bytes())?;
-        at_least(
-            "input",
-            input.byte_len(),
-            shape.input_bytes() / 2 * tokens as usize,
-        )?;
+        at_least("input", input.byte_len(), input_bytes * tokens as usize)?;
         at_least(
             "output",
             output.byte_len(),

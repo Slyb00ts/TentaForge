@@ -699,6 +699,25 @@ impl DenseEngine {
                     && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
                 {
                     let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?;
+                    // A tile that reads the float activations makes no conversion: a product that starts its group
+                    // waits for the activations' writer, one that shares them does not wait for the one before.
+                    if self.kernels.nax_decode_reads_f32(format) {
+                        macro_rules! product {
+                            () => {
+                                move |set| {
+                                    let ([source], [output]) = set.slots([input], [output])?;
+                                    self.kernels
+                                        .gemv_nax_decode_f32(shape, rows, weights, source, output)
+                                }
+                            };
+                        }
+                        if convert {
+                            batch.encode(product!())?;
+                        } else {
+                            batch.encode_unordered(product!())?;
+                        }
+                        return Ok(());
+                    }
                     // A product that made the conversion waits for it; one that shares it does
                     // not wait for the product that came before.
                     let mut ordered = convert;
@@ -776,6 +795,30 @@ impl DenseEngine {
                 let prefill = !decode
                     && self.matrix_decode
                     && self.kernels.mpp_gemm_serves(format, rows, columns);
+                // the decode tile that reads the float activations, as a layer held in memory takes it
+                if decode && self.kernels.nax_decode_reads_f32(format) {
+                    macro_rules! product {
+                        () => {
+                            move |set| {
+                                let ([source, slot], [output]) =
+                                    set.slots([input, index], [output])?;
+                                self.kernels.gemv_nax_decode_f32(
+                                    GemvShape::new(format, plane_rows, columns)?,
+                                    rows,
+                                    MetalView::new(slot, offset, plane.bytes)?,
+                                    source,
+                                    output,
+                                )
+                            }
+                        };
+                    }
+                    if convert {
+                        batch.encode(product!())?;
+                    } else {
+                        batch.encode_unordered(product!())?;
+                    }
+                    return Ok(());
+                }
                 if decode || prefill {
                     let mut ordered = convert;
                     if !self.half_ready.get() {
@@ -1865,12 +1908,14 @@ impl DenseEngine {
                 let mut norm_done = false;
                 // Whether a product of `plane` reads the half copy of its input from the matrix-unit decode kernel: the
                 // norm before it may then write the copy itself.
+                // A tile that reads the float activations (`nax_decode_reads_f32`) reads no copy.
                 let reads_half = |plane: Plane| {
                     this.matrix_decode
                         && (this.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
                         && format_of(plane.kind).is_ok_and(|format| {
-                            u32::try_from(plane.columns)
-                                .is_ok_and(|columns| kernels.nax_decode_serves(format, columns))
+                            !kernels.nax_decode_reads_f32(format)
+                                && u32::try_from(plane.columns)
+                                    .is_ok_and(|columns| kernels.nax_decode_serves(format, columns))
                         })
                 };
                 for (index, source) in (next..end).zip(sources) {

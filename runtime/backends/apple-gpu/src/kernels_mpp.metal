@@ -4226,15 +4226,20 @@ struct NaxdShared<SPLIT, 8> {
     }                                                                                             \
     NAXD_GROUP_EXCHANGE
 
+// Four activations of a row as half: a half row as it lies, a float row each rounded to half on the load, the rounding
+// `f32_to_f16` makes, so a product that reads the float row answers the bits of one that reads its half copy.
+inline half4 naxd_half4(device const half *at) { return *(device const half4 *)at; }
+inline half4 naxd_half4(device const float *at) { return half4(*(device const float4 *)at); }
+
 // The lane's four activations of each token row `a_row[ri]` at k, into the A fragment's half `kh` of K (at 8 tokens,
 // into `naxd_shared.left` where the hand layout puts them: K position 16 * kh + fn + j, row fm).
 #define NAXD_LOAD_A(k, kh)                                                                        \
     if constexpr (naxd_ri == 1) {                                                                 \
         *(threadgroup half4 *)(&naxd_shared.left[kgroup][fm * 32 + 16 * (kh) + fn]) =             \
-            *(device const half4 *)(input + ulong(a_row[0]) * columns + (k) + fn);                \
+            naxd_half4(input + ulong(a_row[0]) * columns + (k) + fn);                             \
     } else {                                                                                      \
         _Pragma("unroll") for (uint ri = 0; ri < naxd_ri; ++ri) {                                 \
-            half4 a = *(device const half4 *)(input + ulong(a_row[ri]) * columns + (k) + fn);     \
+            half4 a = naxd_half4(input + ulong(a_row[ri]) * columns + (k) + fn);                  \
             const uint at = ((kh) * naxd_ri + ri) * 4;                                            \
             NAXD_A[at + 0] = a.x;                                                                 \
             NAXD_A[at + 1] = a.y;                                                                 \
@@ -4467,9 +4472,11 @@ kernel void nax_decode_q8step_t(device const uchar *weights [[buffer(0)]],
 // The file's `Q4_0` step (`MPP_FORMAT_Q40`): eight 18-byte blocks, a 32-wide sub-block `s` the block at `18 * s`. A
 // lane's four values of a `kh` are elements `e0 .. e0 + 3` (`e0 = 2 * fn + 4 * kh`), the low nibbles of codes `e0 ..`
 // below 16 and the high nibbles of codes `e0 - 16 ..` from 16; each is `half(q - 8) * d`, the prompt product's stage.
-template <uint SPLIT>
+// `In` is the activations' type: half (`nax_decode_q40`, the copy `f32_to_f16` made) or float (`nax_decode_q40_f32`,
+// rounded on the load by `naxd_half4`, so no conversion runs before the product; the same bits).
+template <uint SPLIT, typename In = half>
 kernel void nax_decode_q40_t(device const uchar *weights [[buffer(0)]],
-                             device const half *input [[buffer(1)]],
+                             device const In *input [[buffer(1)]],
                              device float *output [[buffer(2)]],
                              constant GemmParams &params [[buffer(3)]],
                              uint2 tile [[threadgroup_position_in_grid]],
@@ -4868,6 +4875,22 @@ template [[host_name("nax_decode_q40")]] kernel void nax_decode_q40_t<4>(device 
     uint simd_gid [[simdgroup_index_in_threadgroup]]);
 template [[host_name("nax_decode_q40_s16")]] kernel void nax_decode_q40_t<16>(device const uchar *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_q40_f32")]] kernel void nax_decode_q40_t<4, float>(device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant GemmParams &params [[buffer(3)]],
+    uint2 tile [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]]);
+template [[host_name("nax_decode_q40_s16_f32")]] kernel void nax_decode_q40_t<16, float>(device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
     device float *output [[buffer(2)]],
     constant GemmParams &params [[buffer(3)]],
     uint2 tile [[threadgroup_position_in_grid]],

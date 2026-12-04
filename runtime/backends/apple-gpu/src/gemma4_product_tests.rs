@@ -226,3 +226,73 @@ fn the_gemma4_products_hold_every_e2b_shape() {
         }
     }
 }
+
+/// **The decode tile over float activations answers the half copy's bits** (`nax_decode_q40_f32`): activations that are
+/// not halves (random floats, some below half's normal range), each Q4_0 shape of E2B, a matrix past the small split's
+/// bound (a split of four) and a row count that is not a tile's, one to 128 token rows (the pass ceiling). The tile
+/// that rounds each activation on its load writes every output's bits as `convert_f16` and the half tile do, so Gemma
+/// 4's step makes no conversion before a Q4_0 product.
+///
+/// **Mutation.** Round the load toward zero (`half4(float4)` to a truncating conversion) or read the float row at the
+/// half row's stride: an output differs and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_decode_tile_over_float_activations_answers_the_half_copys_bits() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    if !kernels.nax_decode_reads_f32(BlockFormat::Q40) {
+        eprintln!("\n!!!!!! SKIPPED, NOT PASSED: no matrix-unit product on this device\n");
+        return;
+    }
+    let mut numbers = Numbers(0x6e4a_f032);
+    let mut shapes = E2B_Q4_0.to_vec();
+    // past `NAXD_SMALL_BYTES` (37.7 MB: the split of four), and a row count that ends no tile
+    shapes.extend([(32_768_u32, 2_048_u32), (101, 512)]);
+    for (rows, columns) in shapes {
+        let (bytes, _) = q4_0_plane(&mut numbers, rows, columns);
+        let weights = filled(device, &bytes);
+        let shape = GemvShape::new(BlockFormat::Q40, rows, columns).expect("a shape");
+        for tokens in [1_u32, 5, 16, 17, 31, 32, 48, 128] {
+            let input: Vec<f32> = (0..tokens * columns)
+                .map(|index| {
+                    let value = numbers.signed_unit() * 3.0;
+                    // every seventh a value below half's normal range: the load rounds it as the conversion does
+                    if index % 7 == 0 { value * 1e-6 } else { value }
+                })
+                .collect();
+            let source = filled(device, &f32_bytes(&input));
+            let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+            let mut through_half = filled(device, &vec![0xff_u8; (tokens * rows) as usize * 4]);
+            let mut direct = filled(device, &vec![0xff_u8; (tokens * rows) as usize * 4]);
+            device
+                .run(&[kernels
+                    .convert_f16(tokens * columns, &source, &mut half)
+                    .expect("a conversion")])
+                .expect("it converts");
+            device
+                .run(&[kernels
+                    .gemv_nax_decode(shape, tokens, &weights, &half, &mut through_half)
+                    .expect("the half tile")])
+                .expect("it runs");
+            device
+                .run(&[kernels
+                    .gemv_nax_decode_f32(shape, tokens, &weights, &source, &mut direct)
+                    .expect("the float tile")])
+                .expect("it runs");
+            let (expected, answered) = (read_f32s(&through_half), read_f32s(&direct));
+            assert!(
+                expected.iter().all(|value| value.is_finite()),
+                "finite rows"
+            );
+            for (index, (want, got)) in expected.iter().zip(&answered).enumerate() {
+                assert_eq!(
+                    want.to_bits(),
+                    got.to_bits(),
+                    "{tokens}x{rows}x{columns}: output {index}"
+                );
+            }
+        }
+        eprintln!("{rows}x{columns}: the float tile answers the half tile's bits");
+    }
+}

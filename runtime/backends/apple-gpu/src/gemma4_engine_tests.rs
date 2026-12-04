@@ -931,4 +931,64 @@ fn gemma4_prompt_profile_by_kernel() {
             ));
         }
     }
+    // one seat's decode after a prompt of 2,048 tokens: the table of 64 steps
+    let (mut engine, weights) = load(device, image, 1, 2_048 + DECODE_STEPS + 1);
+    let arena = arena(&weights);
+    let tokens = prompt(9, 2_048);
+    engine
+        .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Nothing)
+        .expect("the prompt");
+    crate::device::profile_report("Gemma 4 prompt of 2,048 tokens (before the decode)");
+    let mut token = 1_000_u32;
+    for _ in 0..DECODE_STEPS {
+        let row = engine
+            .step(device, &arena, 0, &[token], Pick::Logits)
+            .expect("a decode step")
+            .rows;
+        token = argmax(&row) as u32;
+    }
+    crate::device::profile_report(&format!(
+        "Gemma 4 {DECODE_STEPS} decode steps after 2,048 tokens"
+    ));
+}
+
+/// The decode steps [`gemma4_prompt_profile_by_kernel`] and [`gemma4_decode_step_time`] take.
+const DECODE_STEPS: usize = 64;
+
+/// **A Gemma 4 decode step's served time on one seat** (diagnostic, never a gate; no instrument, so the steps are the
+/// engine's own command buffers): after a prompt of 2,048 tokens, 64 greedy steps, the mean wall time a step and the
+/// tokens a second it makes. Run it apart from the profile, whose instrument splits every dispatch.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib gemma4_decode_step_time -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_decode_step_time() {
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048 + 2 * DECODE_STEPS + 1);
+    let arena = arena(&weights);
+    let tokens = prompt(9, 2_048);
+    engine
+        .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Nothing)
+        .expect("the prompt");
+    let mut token = 1_000_u32;
+    // a first run of steps warms the pipelines; the second is timed
+    for round in 0..2 {
+        let started = std::time::Instant::now();
+        let mut device_nanos = 0_u64;
+        for _ in 0..DECODE_STEPS {
+            let row = engine
+                .step(device, &arena, 0, &[token], Pick::Logits)
+                .expect("a decode step")
+                .rows;
+            device_nanos += crate::pool_view::ArenaHost::pool(&engine).occupancy(0);
+            token = argmax(&row) as u32;
+        }
+        let seconds = started.elapsed().as_secs_f64() / DECODE_STEPS as f64;
+        println!(
+            "GEMMA4DECODE round {round}: {:.3} ms a step ({:.3} ms of it the device's command buffers), {:.1} tokens a second",
+            seconds * 1e3,
+            device_nanos as f64 / DECODE_STEPS as f64 / 1e6,
+            1.0 / seconds
+        );
+    }
 }
