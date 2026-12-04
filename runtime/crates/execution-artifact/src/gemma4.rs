@@ -613,12 +613,9 @@ impl Gemma4Metadata {
             query_heads: self.query_heads as usize,
             kv_heads: self.widest_kv_heads() as usize,
             head_dim,
-            kv_elements: self
-                .layers
-                .iter()
-                .map(|layer| layer.kv_heads as usize * layer.head_width as usize)
-                .max()
-                .unwrap_or(0),
+            // the widest heads times the widest head, as `ModelShapeRepr` holds its figures (never a price: the 12B's 8
+            // sliding heads of 256 and 1 full head of 512 state 4,096 where no layer holds more than 2,048)
+            kv_elements: self.widest_kv_heads() as usize * head_dim,
             rotary_dim: head_dim,
             rope_base: f32::from_bits(rope_base),
             epsilon: f32::from_bits(self.epsilon_bits),

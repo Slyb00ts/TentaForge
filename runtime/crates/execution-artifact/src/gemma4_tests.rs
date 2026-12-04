@@ -786,6 +786,8 @@ fn the_large_blocks_name_their_files_tensors() {
         assert!(gemma4_source_tensor(&block, GEMMA4_TABLE_SOURCE).is_err());
         let shape = block.model_shape().expect("a shape");
         assert_eq!(shape.kv_elements_per_position(), elements);
+        // the wire shape's widest figures hold `ModelShapeRepr`'s rule
+        assert_eq!(shape.kv_elements, shape.kv_heads * shape.head_dim);
         let bytes = block.to_bytes();
         let mut reader = Reader {
             bytes: &bytes,

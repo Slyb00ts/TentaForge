@@ -51,7 +51,7 @@ use std::sync::atomic::Ordering;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_VALUES_FROM_KEYS,
     Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
@@ -127,21 +127,23 @@ struct Layer {
     place: RowPlace,
     /// The head width of its attention.
     head: usize,
+    /// Its key/value heads.
+    kv_heads: usize,
     query: Plane,
-    /// An owning layer's key and value planes and its key norm.
-    key_value: Option<(Plane, Plane, Vec<f32>)>,
+    /// An owning layer's key plane, its value plane (none where its values are read from its keys: the key projection
+    /// before the key's norm and rotary) and its key norm.
+    key_value: Option<(Plane, Option<Plane>, Vec<f32>)>,
     output: Plane,
     gate: Plane,
     up: Plane,
     down: Plane,
-    input_gate: Plane,
-    projection: Plane,
+    /// The per-layer input's gate, projection and norm, where the model has a per-layer input.
+    per_layer_input: Option<(Plane, Plane, Vec<f32>)>,
     attention_norm: Vec<f32>,
     query_norm: Vec<f32>,
     post_attention_norm: Vec<f32>,
     feed_forward_norm: Vec<f32>,
     post_feed_forward_norm: Vec<f32>,
-    post_norm: Vec<f32>,
     output_scale: f32,
 }
 
@@ -152,16 +154,13 @@ pub(crate) struct Gemma4Body {
     /// The layers that own keys and values: the first ones, packed into the key/value pool's rows.
     owning: usize,
     query_heads: usize,
-    kv_heads: usize,
     window: usize,
     per_layer: usize,
     /// The `Q6_K` word table, also the tied head.
     embedding: Plane,
-    /// The `Q6_K` per-layer token table, one row a token of every layer's per-layer input.
-    table: Plane,
-    /// The `F16` per-layer input projection.
-    projection: Plane,
-    projection_norm: Vec<f32>,
+    /// The `Q6_K` per-layer token table (one row a token of every layer's per-layer input), the `F16` per-layer input
+    /// projection and its norm, where the model has a per-layer input (E2B and E4B; the 12B and 31B have none).
+    per_layer_tables: Option<(Plane, Plane, Vec<f32>)>,
     output_norm: Vec<f32>,
     embedding_scale: f32,
     epsilon: f32,
@@ -433,13 +432,8 @@ impl DenseProgram {
         block
             .admit()
             .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
-        let kv_heads = block
-            .uniform_kv_heads()
-            .filter(|_| block.e_series_shape())
-            .ok_or_else(|| invalid(GEMMA4_LARGE_SHAPE_REFUSED))?;
         let size = |value: u32| value as usize;
-        let (hidden, query_heads, kv_heads) =
-            (size(block.hidden), size(block.query_heads), size(kv_heads));
+        let (hidden, query_heads) = (size(block.hidden), size(block.query_heads));
         let (vocabulary, per_layer) = (size(block.vocabulary), size(block.per_layer_input));
         let all = block.layers.len();
         let owning = block.owning_layers() as usize;
@@ -478,12 +472,27 @@ impl DenseProgram {
             let producer = size(row.producer);
             let owns = producer == index;
             let queries = query_heads * head;
+            let kv_heads = size(row.kv_heads);
             let keys = kv_heads * head;
             let key_value = if owns {
+                let value = if row.values == GEMMA4_VALUES_FROM_KEYS {
+                    None
+                } else {
+                    Some(sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?)
+                };
                 Some((
                     sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
-                    sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    value,
                     sources.vector(&name("attn_k_norm.weight"), head)?,
+                ))
+            } else {
+                None
+            };
+            let per_layer_input = if per_layer > 0 {
+                Some((
+                    sources.matrix(&name("inp_gate.weight"), Q4_0_SOURCE, per_layer, hidden)?,
+                    sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                    sources.vector(&name("post_norm.weight"), hidden)?,
                 ))
             } else {
                 None
@@ -500,6 +509,7 @@ impl DenseProgram {
                 producer,
                 place,
                 head,
+                kv_heads,
                 query: sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?,
                 key_value,
                 output: sources.matrix(
@@ -521,19 +531,12 @@ impl DenseProgram {
                     hidden,
                     feed_forward,
                 )?,
-                input_gate: sources.matrix(
-                    &name("inp_gate.weight"),
-                    Q4_0_SOURCE,
-                    per_layer,
-                    hidden,
-                )?,
-                projection: sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                per_layer_input,
                 attention_norm: sources.vector(&name("attn_norm.weight"), hidden)?,
                 query_norm: sources.vector(&name("attn_q_norm.weight"), head)?,
                 post_attention_norm: sources.vector(&name("post_attention_norm.weight"), hidden)?,
                 feed_forward_norm: sources.vector(&name("ffn_norm.weight"), hidden)?,
                 post_feed_forward_norm: sources.vector(&name("post_ffw_norm.weight"), hidden)?,
-                post_norm: sources.vector(&name("post_norm.weight"), hidden)?,
                 output_scale: output_scale[0],
             });
         }
@@ -552,19 +555,25 @@ impl DenseProgram {
             ));
         }
         let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
-        let table = sources.matrix(
-            tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
-            GEMMA4_Q6_K,
-            vocabulary,
-            all * per_layer,
-        )?;
-        let projection = sources.matrix(
-            "per_layer_model_proj.weight",
-            GEMMA4_F16,
-            all * per_layer,
-            hidden,
-        )?;
-        let projection_norm = sources.vector("per_layer_proj_norm.weight", per_layer)?;
+        let per_layer_tables = if per_layer > 0 {
+            Some((
+                sources.matrix(
+                    tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
+                    GEMMA4_Q6_K,
+                    vocabulary,
+                    all * per_layer,
+                )?,
+                sources.matrix(
+                    "per_layer_model_proj.weight",
+                    GEMMA4_F16,
+                    all * per_layer,
+                    hidden,
+                )?,
+                sources.vector("per_layer_proj_norm.weight", per_layer)?,
+            ))
+        } else {
+            None
+        };
         let output_norm = sources.vector("output_norm.weight", hidden)?;
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
             half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
@@ -581,13 +590,10 @@ impl DenseProgram {
             layers,
             owning,
             query_heads,
-            kv_heads,
             window: size(block.sliding_window),
             per_layer,
             embedding,
-            table,
-            projection,
-            projection_norm,
+            per_layer_tables,
             output_norm: output_norm.clone(),
             embedding_scale: f32::from_bits(block.embedding_scale_bits),
             epsilon,
@@ -622,7 +628,7 @@ impl DenseProgram {
                 .max()
                 .unwrap_or(0),
             query_heads,
-            kv_heads,
+            kv_heads: size(block.widest_kv_heads()),
             head_dim: widest,
             kv_elements: rows.row_elements(),
             epsilon,
@@ -640,19 +646,18 @@ impl DenseProgram {
 impl Gemma4Body {
     /// Every matrix lies inside a weights arena of `weights_len` bytes.
     pub(crate) fn admit_arena(&self, weights_len: usize) -> io::Result<()> {
-        let mut planes = vec![self.embedding, self.table, self.projection];
+        let mut planes = vec![self.embedding];
+        if let Some((table, projection, _)) = &self.per_layer_tables {
+            planes.extend([*table, *projection]);
+        }
         for layer in &self.layers {
-            planes.extend([
-                layer.query,
-                layer.output,
-                layer.gate,
-                layer.up,
-                layer.down,
-                layer.input_gate,
-                layer.projection,
-            ]);
+            planes.extend([layer.query, layer.output, layer.gate, layer.up, layer.down]);
+            if let Some((gate, projection, _)) = &layer.per_layer_input {
+                planes.extend([*gate, *projection]);
+            }
             if let Some((key, value, _)) = &layer.key_value {
-                planes.extend([*key, *value]);
+                planes.push(*key);
+                planes.extend(value.iter().copied());
             }
         }
         for plane in planes {
@@ -750,7 +755,7 @@ impl Gemma4Body {
         });
     }
 
-    /// The per-layer inputs of the wave's rows ([`per_layer_inputs`]).
+    /// The per-layer inputs of the wave's rows ([`per_layer_inputs`]); none where the model has no per-layer input.
     fn per_layer_inputs(
         &self,
         program: &DenseProgram,
@@ -758,12 +763,15 @@ impl Gemma4Body {
         state: &[f32],
         tokens: &[u32],
     ) -> io::Result<Vec<f32>> {
+        let Some((table, projection, norm)) = &self.per_layer_tables else {
+            return Ok(Vec::new());
+        };
         per_layer_inputs(
             program.isa,
             PerLayerInput {
-                projection: self.projection.bytes(weights)?,
-                table: &|token| self.table.row(weights, token as usize),
-                norm: &self.projection_norm,
+                projection: projection.bytes(weights)?,
+                table: &|token| table.row(weights, token as usize),
+                norm,
                 epsilon: self.epsilon,
                 hidden: program.hidden,
                 per_layer: self.per_layer,
@@ -788,7 +796,7 @@ impl Gemma4Body {
         records: &[&KvRecord],
         rows: &[(usize, usize)],
         place: RowPlace,
-        head: usize,
+        (head, kv_heads): (usize, usize),
         window: Option<usize>,
     ) -> io::Result<Vec<f32>> {
         let layer = place.row;
@@ -806,7 +814,7 @@ impl Gemma4Body {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let out = shared(rows.len() * width);
-        let group = heads / self.kv_heads;
+        let group = heads / kv_heads;
         let longest = rows
             .iter()
             .map(|row| visible_positions(row.1, window))
@@ -962,7 +970,7 @@ impl Gemma4Body {
             let n = current.len();
             let head = layer.head;
             let queries = self.query_heads * head;
-            let kv_width = self.kv_heads * head;
+            let kv_width = layer.kv_heads * head;
             let angles = if layer.sliding {
                 &sliding_angles
             } else {
@@ -971,13 +979,24 @@ impl Gemma4Body {
             let pairs2 = angles.len() / n.max(1);
             let normed = self.normed(&state, &layer.attention_norm);
             match &layer.key_value {
-                Some((key_plane, value_plane, _)) => Self::products(
+                Some((key_plane, Some(value_plane), _)) => Self::products(
                     weights,
                     &[&layer.query, key_plane, value_plane],
                     &normed,
                     n,
                     &mut [&mut query, &mut key, &mut value],
                 )?,
+                Some((key_plane, None, _)) => {
+                    Self::products(
+                        weights,
+                        &[&layer.query, key_plane],
+                        &normed,
+                        n,
+                        &mut [&mut query, &mut key],
+                    )?;
+                    // values read from the keys: the key projection before its norm and rotary
+                    value.clone_from(&key);
+                }
                 None => Self::products(weights, &[&layer.query], &normed, n, &mut [&mut query])?,
             }
             each_row(&mut query, queries, &|row, to| {
@@ -1041,7 +1060,7 @@ impl Gemma4Body {
                 &records,
                 &held_rows,
                 layer.place,
-                head,
+                (head, layer.kv_heads),
                 layer.sliding.then_some(self.window),
             )?;
             Self::products(
@@ -1070,23 +1089,19 @@ impl Gemma4Body {
             Self::products(weights, &[&layer.down], &gate, n, &mut [&mut projected])?;
             self.add_normed(&mut state, &projected, &layer.post_feed_forward_norm);
             // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added
-            let mut gated = Vec::new();
-            Self::products(weights, &[&layer.input_gate], &state, n, &mut [&mut gated])?;
-            let per_layer = self.per_layer;
-            each_row(&mut gated, per_layer, &|row, to| {
-                let input = &inputs[row * width + ordinal * per_layer..][..per_layer];
-                for (value, input) in to.iter_mut().zip(input) {
-                    *value = gelu_tanh(*value) * *input;
-                }
-            });
-            Self::products(
-                weights,
-                &[&layer.projection],
-                &gated,
-                n,
-                &mut [&mut projected],
-            )?;
-            self.add_normed(&mut state, &projected, &layer.post_norm);
+            if let Some((input_gate, projection, post_norm)) = &layer.per_layer_input {
+                let mut gated = Vec::new();
+                Self::products(weights, &[input_gate], &state, n, &mut [&mut gated])?;
+                let per_layer = self.per_layer;
+                each_row(&mut gated, per_layer, &|row, to| {
+                    let input = &inputs[row * width + ordinal * per_layer..][..per_layer];
+                    for (value, input) in to.iter_mut().zip(input) {
+                        *value = gelu_tanh(*value) * *input;
+                    }
+                });
+                Self::products(weights, &[projection], &gated, n, &mut [&mut projected])?;
+                self.add_normed(&mut state, &projected, post_norm);
+            }
             for value in &mut state {
                 *value *= layer.output_scale;
             }

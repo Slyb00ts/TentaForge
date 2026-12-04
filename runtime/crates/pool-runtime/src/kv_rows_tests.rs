@@ -227,12 +227,15 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
 /// **A kind-16 shape is recognised from its placement words alone, and no other registered shape is**: E2B's wire shape
 /// answers its honest shape (its layout, so 9 rows of 512) and its block; every other registered shape answers `None`.
 ///
-/// **Mutation caught:** the comparison dropped (every shape answers E2B), or the honest shape replaced by the wire one
-/// (no layout: 35 rows).
+/// **Mutation caught:** the comparison dropped (every shape answers E2B), the honest shape replaced by the wire one
+/// (no layout: 35 rows), or a wire shape whose key/value elements are not its heads times its head (the 12B's, read
+/// from its widest layer alone).
 #[test]
 fn a_closed_gemma4_shape_is_found_from_its_placement_words_alone() {
     let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
     for (shape, block) in &closed {
+        // every closed shape crosses the placement words: its wire figures hold `ModelShapeRepr`'s rules
+        repr_of(shape).admit().expect("a wire shape the words read");
         let (honest, found) = closed_gemma4(&repr_of(shape)).expect("a closed shape");
         assert_eq!(&honest, shape);
         assert_eq!(&found, block);

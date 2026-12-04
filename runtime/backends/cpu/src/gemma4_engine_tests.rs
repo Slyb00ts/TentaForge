@@ -519,7 +519,7 @@ fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest
     }
 }
 
-/// **The oracle's own last-bit spread**: each Gemma 4 file's logits (E2B, then E4B, slice 9) with the last bit of every
+/// **The oracle's own last-bit spread**: each Gemma 4 file's logits (E2B, then E4B, slice 9, then the 12B) with the last bit of every
 /// third norm value flipped, at each of the fault's three phases (the largest is a row's drift, 2026-12-04), against
 /// the oracle's own, as a relative error to a row's largest magnitude, and whether any
 /// greedy token moves; prompts of 1 and 8 tokens, and one of 530 with four decode tokens (the same tokens as AMD's card
@@ -531,6 +531,7 @@ fn the_oracles_own_drift_when_a_norms_last_bit_moves() {
     for file in [
         "bench/gemma-4-E2B_q4_0-it.gguf",
         "bench/gemma-4-E4B_q4_0-it.gguf",
+        "bench/gemma-4-12b-it-qat-q4_0.gguf",
     ] {
         let path = tenta_test_models::path(file);
         if std::path::Path::new(path).is_file() {
