@@ -3,7 +3,7 @@
 // Description: `group_steps`, device-free: which dispatches of a backend's list run as one (an
 //              elementwise chain, a head with its epilogue), by the planner's one rule, and that the
 //              grouped list over its plan computes every value the list computes (the ADR-0045
-//              amendment of 2026-11-30, grouped steps).
+//              amendments of 2026-11-30, grouped steps, and of 2026-12-04, gathers read through).
 // Example: cargo test -p tenta-schedule --test grouped_steps
 // =============================================================================
 
@@ -99,8 +99,8 @@ fn members(grouping: &StepGrouping) -> Vec<Vec<usize>> {
         .collect()
 }
 
-use GroupRole::{Elementwise, Head, Other};
-use GroupSource::{Member, Value};
+use GroupRole::{Elementwise, Gather, Head, Other};
+use GroupSource::{Gathered, Member, Value};
 
 const ROW: &[u64] = &[1, 16];
 
@@ -421,7 +421,32 @@ fn check(program: &GraphProgram, steps: &[GroupStep], grouping: &StepGrouping) {
             .iter()
             .find(|group| group.iter().any(|member| member.step == index))
     };
+    // the copies a group reads through: no dispatch, their results never stored
+    let read_through: Vec<usize> = grouping
+        .groups
+        .iter()
+        .flatten()
+        .flat_map(|member| &member.operands)
+        .filter_map(|operand| match operand {
+            Gathered(gather) => Some(*gather),
+            _ => None,
+        })
+        .collect();
+    for gather in &read_through {
+        assert_eq!(steps[*gather].role, Gather, "dispatch {gather} is no copy");
+        let result = steps[*gather].result.unwrap();
+        assert!(
+            !matches!(
+                grouping.arena.locations[result as usize],
+                ValueLocation::Arena(_)
+            ),
+            "the copy {gather}'s result is stored"
+        );
+    }
     for (index, step) in steps.iter().enumerate() {
+        if read_through.contains(&index) {
+            continue;
+        }
         match group_of(index) {
             None => {
                 let operands: Vec<u64> = step
@@ -445,6 +470,10 @@ fn check(program: &GraphProgram, steps: &[GroupStep], grouping: &StepGrouping) {
                         .map(|operand| match operand {
                             GroupSource::Member(at) => registers[*at],
                             GroupSource::Value(value) => load(&arena, *value),
+                            // the copy's tag over its operand as the group's place finds it
+                            GroupSource::Gathered(gather) => {
+                                tag(*gather, &[load(&arena, steps[*gather].step.reads[0])])
+                            }
                         })
                         .collect();
                     let result = steps[member.step].result.unwrap();
@@ -459,6 +488,157 @@ fn check(program: &GraphProgram, steps: &[GroupStep], grouping: &StepGrouping) {
             Some(_) => {}
         }
     }
+}
+
+/// **A copy read through** (the ADR-0045 amendment of 2026-12-04): the top-down step of a feature
+/// pyramid, a small map copied up to a wide one (a nearest Resize, [`GroupRole::Gather`]) and added
+/// to the wide stream. The Add reads the copy's operand through the copy (`Gathered`); the copy is no
+/// dispatch and its result has no place; a lone Add that reads a copy through is a group of one. The
+/// copy stays a dispatch where its result is read twice, is an output port, or the backend does not
+/// take the read; a copy whose operand is written again before the group's place is not read
+/// through, and the list still computes its values.
+///
+/// One member may read the same copy twice; a head whose backend refuses a read through keeps its
+/// member, which reads the copy's result from memory as before the rule.
+///
+/// **Mutation.** Let a copy whose result has a second reader be read through: the second reader finds
+/// no stored result. Skip the operand's later writers: the last list reads the operand's second
+/// writing. Drop the retry with a plain read: the headed list groups nothing.
+#[test]
+fn a_copy_is_read_through_where_one_member_reads_it() {
+    const SMALL: &[u64] = &[1, 4];
+    // 0 the input (wide), 1 the small map, 2 its copy, 3 and 4 the stream, 5 the port
+    let (program, loose) = program_of(&[ROW, SMALL, ROW, ROW, ROW, ROW]);
+    let steps = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Elementwise, &[0], 3),
+        step(Elementwise, &[3, 2], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let before = tight(&program, &loose, &steps);
+    let grouping = group_steps(&program, &before, &BTreeMap::new(), &steps, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[2, 3]]);
+    assert_eq!(grouping.groups[0][1].operands, [Member(0), Gathered(1)]);
+    assert!(grouping.arena.arena_bytes_per_seat <= before.arena_bytes_per_seat);
+    check(&program, &steps, &grouping);
+
+    // a lone Add that reads a copy through
+    let lone = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Elementwise, &[0, 2], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let before = tight(&program, &loose, &lone);
+    let grouping = group_steps(&program, &before, &BTreeMap::new(), &lone, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[2]]);
+    assert_eq!(grouping.groups[0][0].operands, [Value(0), Gathered(1)]);
+    check(&program, &lone, &grouping);
+
+    // the backend does not take the read: no group of one
+    let refused = group_steps(&program, &before, &BTreeMap::new(), &lone, 8, |group| {
+        group
+            .iter()
+            .all(|member| member.operands.iter().all(|o| !matches!(o, Gathered(_))))
+    })
+    .unwrap();
+    assert!(refused.groups.is_empty());
+
+    // one member reads the copy twice (`Mul(r, r)`)
+    let square = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Elementwise, &[2, 2], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let before = tight(&program, &loose, &square);
+    let grouping = group_steps(&program, &before, &BTreeMap::new(), &square, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[2]]);
+    assert_eq!(grouping.groups[0][0].operands, [Gathered(1), Gathered(1)]);
+    check(&program, &square, &grouping);
+
+    // a head whose epilogue the backend takes but not through a copy: the Add reads the copy's
+    // result from memory, as before the rule, and the head keeps its epilogue
+    let headed = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Head, &[0], 3),
+        step(Elementwise, &[3, 2], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let no_copy_behind_a_head = |group: &[GroupMember]| {
+        !(headed[group[0].step].role == Head
+            && group
+                .iter()
+                .any(|member| member.operands.iter().any(|o| matches!(o, Gathered(_)))))
+    };
+    let before = tight(&program, &loose, &headed);
+    let grouping = group_steps(
+        &program,
+        &before,
+        &BTreeMap::new(),
+        &headed,
+        8,
+        no_copy_behind_a_head,
+    )
+    .unwrap();
+    assert_eq!(members(&grouping), [[2, 3]]);
+    assert_eq!(grouping.groups[0][1].operands, [Member(0), Value(2)]);
+    check(&program, &headed, &grouping);
+
+    // the copy's result read twice
+    let twice = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Elementwise, &[0], 3),
+        step(Elementwise, &[3, 2], 4),
+        step(Other, &[4, 2], 5),
+    ];
+    let (program6, loose6) = program_of(&[ROW, SMALL, ROW, ROW, ROW, ROW]);
+    let before = tight(&program6, &loose6, &twice);
+    let grouping = group_steps(&program6, &before, &BTreeMap::new(), &twice, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[2, 3]]);
+    assert_eq!(grouping.groups[0][1].operands, [Member(0), Value(2)]);
+    check(&program6, &twice, &grouping);
+
+    // the copy's result is an output port
+    let (mut ported, loose) = program_of(&[ROW, SMALL, ROW, ROW, ROW, ROW]);
+    let before = tight(&ported, &loose, &steps);
+    ported.outputs = vec![2, 5];
+    let grouping = group_steps(&ported, &before, &BTreeMap::new(), &steps, 8, |_| true).unwrap();
+    assert!(
+        grouping
+            .groups
+            .iter()
+            .flatten()
+            .all(|member| member.operands.iter().all(|o| !matches!(o, Gathered(_)))),
+        "a port is stored"
+    );
+
+    // the copy's operand written again before the group's place
+    let (program7, loose7) = program_of(&[ROW, SMALL, ROW, ROW, ROW, ROW, ROW]);
+    let rewritten = [
+        step(Other, &[0], 1),
+        step(Gather, &[1], 2),
+        step(Elementwise, &[0], 3),
+        step(Other, &[0], 1),
+        step(Elementwise, &[3, 2], 4),
+        step(Other, &[4, 1], 5),
+        to_port(Other, &[5], 6),
+    ];
+    let grouping = group_steps(&program7, &loose7, &BTreeMap::new(), &rewritten, 8, |_| {
+        true
+    })
+    .unwrap();
+    assert!(
+        grouping
+            .groups
+            .iter()
+            .flatten()
+            .all(|member| member.operands.iter().all(|o| !matches!(o, Gathered(_)))),
+        "value 1 is written again: {grouping:?}"
+    );
 }
 
 /// A small generator (xorshift): the lists below are the same on every run.
@@ -496,9 +676,10 @@ fn random_lists_compute_what_they_computed() {
         let mut steps = Vec::new();
         for index in 0..count {
             let result = index as u32 + 1;
-            let role = match draw.next(10) {
+            let role = match draw.next(12) {
                 0 => Head,
                 1 | 2 => Other,
+                3 => Gather,
                 _ => Elementwise,
             };
             // an elementwise operation reads operands of its result's dimensions (or the input)
@@ -515,7 +696,7 @@ fn random_lists_compute_what_they_computed() {
                 }
             };
             let mut reads = vec![near(&mut draw)];
-            if draw.next(2) == 0 {
+            if role != Gather && draw.next(2) == 0 {
                 reads.push(near(&mut draw));
             }
             steps.push(step(role, &reads, result));
@@ -539,7 +720,15 @@ fn random_lists_compute_what_they_computed() {
         .unwrap();
         assert!(grouping.arena.arena_bytes_per_seat <= before.arena_bytes_per_seat);
         for group in &grouping.groups {
-            assert!((2..=longest).contains(&group.len()));
+            assert!((1..=longest).contains(&group.len()));
+            assert!(
+                group.len() >= 2
+                    || group[0]
+                        .operands
+                        .iter()
+                        .any(|operand| matches!(operand, Gathered(_))),
+                "a group of one reads a copy through"
+            );
             assert!(
                 group[1..]
                     .iter()

@@ -862,7 +862,7 @@ fn the_elementwise_kernels_answer_the_binary32_kernel_rounded_once() {
     check(
         &card,
         "chain",
-        &|widths| chain_f32(target, "graph_chain_half", 2, &steps, widths),
+        &|widths| chain_f32(target, "graph_chain_half", 2, &[], &steps, widths),
         &[
             Operand::Act(in0),
             Operand::Act(in1),

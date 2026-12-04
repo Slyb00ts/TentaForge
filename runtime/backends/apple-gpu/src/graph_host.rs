@@ -954,6 +954,8 @@ pub(crate) fn chain_plan(head_is_convolution: bool, ops: &[ChainMember]) -> Opti
         };
         let side = match side {
             None => ChainSide::None,
+            // this backend states no copy a group reads through
+            Some((GroupSource::Gathered(_), _)) => return None,
             Some((GroupSource::Value(_), mode)) => {
                 mode?;
                 ChainSide::Memory

@@ -3765,9 +3765,12 @@ pub(crate) fn emit_chain_steps(
 
 /// Builds a **fused elementwise chain**: the steps run in order for each result element, each exactly the operation of the kernel it replaces
 /// (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, [`emit_erf_f32`], `add.rn` then `sqrt.rn` for [`ChainOp::SqrtPlus`]), the intermediate held in a register instead of a round trip through memory. Pointers
-/// `in0 .. in{inputs-1} out`, words `[inner, period, outer]` for each input ([`chain_operand_words`]) then `total`; every input element is read at
-/// `(i / outer) * period + (i / inner) % period`. Launch: the graph kernels' launch configuration over `total`.
-/// `widths` are the stored widths of `in0 .. in{inputs-1}` and `out` ([`Stored`]).
+/// `in0 .. in{inputs-1} out`, then the four tables `t{k}_0 .. t{k}_3` of each tabled input `k`; words `[inner, period, outer]` for each input
+/// ([`chain_operand_words`]) then `total`. An input is read at `(i / outer) * period + (i / inner) % period` for the result element `i`; a
+/// **tabled** input (`tabled[k]`, the ADR-0045 amendment of 2026-12-04, a copy read through) is the operand of a [`gather_f32`] the chain reads
+/// through, its words that gather's `d1 d2 d3` and its element `T0[c0] + T1[c1] + T2[c2] + T3[c3]` as the gather reads it, so the chain sees
+/// the bits the gather would have stored. `tabled` may be shorter than `inputs` (empty: none). Launch: the graph kernels' launch configuration
+/// over `total`. `widths` are the stored widths of `in0 .. in{inputs-1}` and `out` ([`Stored`]).
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
@@ -3775,11 +3778,18 @@ pub fn chain_f32(
     target: Target,
     name: &str,
     inputs: usize,
+    tabled: &[bool],
     steps: &[ChainStep],
     widths: &[Stored],
 ) -> Result<PtxKernel, EmitError> {
+    let is_tabled = |k: usize| tabled.get(k) == Some(&true);
     let mut pointers: Vec<String> = (0..inputs).map(|k| format!("in{k}")).collect();
     pointers.push("out".to_owned());
+    for k in (0..inputs).filter(|k| is_tabled(*k)) {
+        for t in 0..4 {
+            pointers.push(format!("t{k}_{t}"));
+        }
+    }
     let mut words: Vec<String> = Vec::new();
     for k in 0..inputs {
         for w in ["inner", "period", "outer"] {
@@ -3802,11 +3812,20 @@ pub fn chain_f32(
         let inner = k.ld_param(&format!("inner{which}"))?;
         let period = k.ld_param(&format!("period{which}"))?;
         let outer = k.ld_param(&format!("outer{which}"))?;
-        let (q, r, hi, at) = (r32(k), r32(k), r32(k), r32(k));
-        k.line(format!("div.u32 {q}, {idx}, {inner};"));
-        k.line(format!("rem.u32 {r}, {q}, {period};"));
-        k.line(format!("div.u32 {hi}, {idx}, {outer};"));
-        k.line(format!("mad.lo.u32 {at}, {hi}, {period}, {r};"));
+        let at = if is_tabled(which) {
+            let mut tables = [base; 4];
+            for (t, slot) in tables.iter_mut().enumerate() {
+                *slot = k.ld_param(&format!("t{which}_{t}"))?;
+            }
+            gather_index(k, idx, [inner, period, outer], tables)
+        } else {
+            let (q, r, hi, at) = (r32(k), r32(k), r32(k), r32(k));
+            k.line(format!("div.u32 {q}, {idx}, {inner};"));
+            k.line(format!("rem.u32 {r}, {q}, {period};"));
+            k.line(format!("div.u32 {hi}, {idx}, {outer};"));
+            k.line(format!("mad.lo.u32 {at}, {hi}, {period}, {r};"));
+            at
+        };
         let value = f32r(k);
         let address = stored_address(k, base, at, width_of(widths, which));
         emit_load(k, "", value, &address.to_string(), width_of(widths, which));
@@ -8452,7 +8471,7 @@ mod tests {
                     rhs: ChainSrc::Acc,
                 },
             ];
-            let kernel = chain_f32(target, "graph_chain_hs_test", 1, &steps, &[]).unwrap();
+            let kernel = chain_f32(target, "graph_chain_hs_test", 1, &[], &steps, &[]).unwrap();
             let text = kernel.image.text();
             assert!(text.contains("0x3E2AAAAB") && text.contains("0x3F000000"));
             assert_eq!(text.matches("setp.gt.f32").count(), 2);
@@ -8496,7 +8515,7 @@ mod tests {
             },
         ];
         for target in [Target::Sm86, Target::Sm121a] {
-            let kernel = chain_f32(target, "graph_chain_bn_test", 5, &steps, &[]).unwrap();
+            let kernel = chain_f32(target, "graph_chain_bn_test", 5, &[], &steps, &[]).unwrap();
             let text = kernel.image.text();
             let order: Vec<usize> = [
                 "sub.rn.f32".to_owned(),
@@ -8549,7 +8568,7 @@ mod tests {
                     rhs: ChainSrc::Acc,
                 },
             ];
-            let kernel = chain_f32(target, "graph_chain_test", 3, &steps, &[]).unwrap();
+            let kernel = chain_f32(target, "graph_chain_test", 3, &[], &steps, &[]).unwrap();
             assert_eq!(kernel.descriptor.args.len(), 3 + 1 + 3 * 3 + 1);
             let text = kernel.image.text();
             assert!(
@@ -9152,7 +9171,7 @@ mod tests {
             (Box::new(|w| matmul_tiled_f32(target, w)), 3, true),
             (Box::new(|w| matmul_f32(target, w)), 3, true),
             (
-                Box::new(|w| chain_f32(target, "graph_chain_probe", 2, &tail.steps, w)),
+                Box::new(|w| chain_f32(target, "graph_chain_probe", 2, &[], &tail.steps, w)),
                 3,
                 true,
             ),

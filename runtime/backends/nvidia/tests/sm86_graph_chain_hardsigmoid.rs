@@ -139,13 +139,13 @@ fn a_chain_with_a_hard_sigmoid_step_answers_the_standalone_bits() {
     ];
     let chain_alone = load(
         &card,
-        chain_f32(target, "graph_chain_hardsigmoid_alone", 1, &alone, &[]).unwrap(),
+        chain_f32(target, "graph_chain_hardsigmoid_alone", 1, &[], &alone, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();
     let chain_swish = load(
         &card,
-        chain_f32(target, "graph_chain_hardswish", 1, &swish, &[]).unwrap(),
+        chain_f32(target, "graph_chain_hardswish", 1, &[], &swish, &[]).unwrap(),
         &mut keep,
     )
     .unwrap();

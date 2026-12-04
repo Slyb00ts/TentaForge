@@ -804,12 +804,12 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
         (
             "onnx/yunet/face_detection_yunet_2023mar.onnx",
             &[],
-            [100, 85, 100, 85],
+            [100, 83, 100, 83],
         ),
         (
             "onnx/ppocrv5/ppocrv5_det.onnx",
             DET_BINDINGS,
-            [337, 94, 333, 90],
+            [337, 91, 333, 87],
         ),
         (
             "onnx/ppocrv5/ppocrv5_rec.onnx",

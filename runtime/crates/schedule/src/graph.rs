@@ -4363,6 +4363,11 @@ pub enum GroupRole {
     /// A dispatch whose program can run elementwise operations on each element of its result before
     /// it stores it (a convolution with an epilogue).
     Head,
+    /// A copy by position: each element of its result is one element of its one operand, chosen by
+    /// the element's position alone (a nearest Resize). It is a member of no group, but a group's
+    /// elementwise member that is its result's only reader may read its operand through it
+    /// ([`GroupSource::Gathered`]), so the copy is never stored.
+    Gather,
     /// Anything else: a member of no group.
     Other,
 }
@@ -4385,6 +4390,10 @@ pub enum GroupSource {
     Value(u32),
     /// The result of the group's member at this index, which the group never stores.
     Member(usize),
+    /// The result of the [`GroupRole::Gather`] dispatch at this index of the list, read through
+    /// that copy from its operand: the group runs the copy neither as a dispatch nor stores its
+    /// result, and reads the copy's operand where the copy read it.
+    Gathered(usize),
 }
 
 /// One dispatch of a group and its operands in the dispatch's own order (a head's are its reads).
@@ -4422,6 +4431,16 @@ pub struct StepGrouping {
 /// (through every view), is written once, is stored in the plan as its own bytes and is no output
 /// port, and no dispatch between a member and the last member writes a value that member reads
 /// (the group runs at its last member's place, and the plan keeps every value to its last reader).
+///
+/// **A copy read through** (the ADR-0045 amendment of 2026-12-04, gathers read through): an
+/// elementwise member's operand that is the result of a [`GroupRole::Gather`] dispatch earlier in
+/// the list is read through that copy ([`GroupSource::Gathered`]) where the member is the copy's
+/// only reader, the copy's result is written once, is stored in the plan as its own bytes and is no
+/// output port, and nothing after the copy writes the copy's operand. The copy is then no dispatch
+/// of the list and its result is never stored; a group of one member is taken where it reads a copy
+/// through. A member whose read through makes its prefix one the backend does not take reads the
+/// copy's result from memory, as before the rule. A copy moves each element unchanged, so the
+/// values are the list's.
 ///
 /// **The values are the list's.** A group computes on each element what its members computed, in
 /// their order, on the operands at their positions; the results it no longer stores are read by
@@ -4476,6 +4495,14 @@ where
             writers.entry(root_of(value)).or_default().push(index);
         }
     }
+    // the copy at `gather`'s operand: not written between the copy and the group's last member
+    let source_of = |gather: usize| -> Option<u32> {
+        let step = steps.get(gather)?;
+        match step.step.reads.as_slice() {
+            [source] => Some(*source),
+            _ => None,
+        }
+    };
     let whole = |members: &[GroupMember]| -> bool {
         let Some((last, earlier)) = members.split_last() else {
             return false;
@@ -4497,7 +4524,7 @@ where
                     .is_none_or(|by| by.iter().all(|reader| inside(*reader)))
                 // it runs at the last member's place: nothing in between writes what it reads
                 && member.operands.iter().all(|operand| match operand {
-                    GroupSource::Member(_) => true,
+                    GroupSource::Member(_) | GroupSource::Gathered(_) => true,
                     GroupSource::Value(read) => {
                         writers.get(&root_of(*read)).is_none_or(|by| {
                             by.iter()
@@ -4507,22 +4534,80 @@ where
                 })
         })
     };
+    // the copy whose result `read` is, where the elementwise dispatch `reader` may read it through it
+    let gather_of = |read: u32, reader: usize, taken: &[bool]| -> Option<usize> {
+        let root = root_of(read);
+        let &[gather] = writers.get(&root)?.as_slice() else {
+            return None;
+        };
+        let step = steps.get(gather)?;
+        (gather < reader
+            && step.role == GroupRole::Gather
+            && taken.get(gather) == Some(&false)
+            && step.result == Some(root)
+            && step.step.write == Some(root)
+            && root_of(root) == root
+            && !ports.contains(&root)
+            // nothing after the copy writes its operand, so the group's place reads what the copy read
+            && source_of(gather).is_some_and(|source| {
+                writers
+                    .get(&root_of(source))
+                    .is_none_or(|by| by.iter().all(|writer| *writer < gather))
+            })
+            && readers
+                .get(&root)
+                .is_some_and(|by| by.as_slice() == [reader]))
+        .then_some(gather)
+    };
+    let gathers_of = |members: &[GroupMember]| -> Vec<usize> {
+        members
+            .iter()
+            .flat_map(|member| &member.operands)
+            .filter_map(|operand| match operand {
+                GroupSource::Gathered(gather) => Some(*gather),
+                _ => None,
+            })
+            .collect()
+    };
+    let useful = |members: &[GroupMember]| members.len() >= 2 || !gathers_of(members).is_empty();
     let mut taken = vec![false; steps.len()];
     let mut groups: Vec<Vec<GroupMember>> = Vec::new();
     for (first, head) in steps.iter().enumerate() {
-        if taken.get(first) != Some(&false) || head.role == GroupRole::Other {
+        if taken.get(first) != Some(&false)
+            || matches!(head.role, GroupRole::Other | GroupRole::Gather)
+        {
             continue;
         }
+        let elementwise = head.role == GroupRole::Elementwise;
         let mut members = vec![GroupMember {
             step: first,
             operands: head
                 .step
                 .reads
                 .iter()
-                .map(|value| GroupSource::Value(*value))
+                .map(|value| {
+                    elementwise
+                        .then(|| gather_of(*value, first, &taken))
+                        .flatten()
+                        .map_or(GroupSource::Value(*value), GroupSource::Gathered)
+                })
                 .collect(),
         }];
-        let mut best = 1;
+        // a read through that the backend does not take is read from memory, as before the rule
+        let plain = |member: &mut GroupMember| {
+            let reads = steps
+                .get(member.step)
+                .map_or(&[][..], |step| step.step.reads.as_slice());
+            for (operand, read) in member.operands.iter_mut().zip(reads) {
+                if matches!(operand, GroupSource::Gathered(_)) {
+                    *operand = GroupSource::Value(*read);
+                }
+            }
+        };
+        if !gathers_of(&members).is_empty() && !(whole(&members) && takes(&members)) {
+            members.iter_mut().for_each(plain);
+        }
+        let mut best = usize::from(useful(&members) && whole(&members) && takes(&members));
         while members.len() < most {
             let Some(last) = members.last().and_then(|member| steps.get(member.step)) else {
                 break;
@@ -4562,21 +4647,37 @@ where
                         .position(|member| {
                             steps.get(member.step).and_then(|step| step.result) == Some(root)
                         })
-                        .map_or(GroupSource::Value(*read), GroupSource::Member)
+                        .map_or_else(
+                            || {
+                                gather_of(*read, next, &taken)
+                                    .map_or(GroupSource::Value(*read), GroupSource::Gathered)
+                            },
+                            GroupSource::Member,
+                        )
                 })
                 .collect();
             members.push(GroupMember {
                 step: next,
                 operands,
             });
+            let read_through = members
+                .last()
+                .is_some_and(|member| !gathers_of(std::slice::from_ref(member)).is_empty());
+            if read_through && !(whole(&members) && takes(&members)) {
+                members.last_mut().into_iter().for_each(plain);
+            }
             if whole(&members) && takes(&members) {
                 best = members.len();
             }
         }
-        if best >= 2 {
+        if best >= 1 {
             members.truncate(best);
-            for member in &members {
-                if let Some(slot) = taken.get_mut(member.step) {
+            for at in members
+                .iter()
+                .map(|member| member.step)
+                .chain(gathers_of(&members))
+            {
+                if let Some(slot) = taken.get_mut(at) {
                     *slot = true;
                 }
             }
@@ -4587,27 +4688,37 @@ where
     let reads_of = |members: &[GroupMember]| -> Vec<u32> {
         let mut reads = Vec::new();
         for source in members.iter().flat_map(|member| &member.operands) {
-            if let GroupSource::Value(value) = source
-                && !reads.contains(value)
+            let value = match source {
+                GroupSource::Value(value) => Some(*value),
+                GroupSource::Gathered(gather) => source_of(*gather),
+                GroupSource::Member(_) => None,
+            };
+            if let Some(value) = value
+                && !reads.contains(&value)
             {
-                reads.push(*value);
+                reads.push(value);
             }
         }
         reads
     };
     let stated = |chosen: &[bool]| -> Vec<PlacedStep> {
         let mut group_of: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut read_through = std::collections::BTreeSet::new();
         for (index, members) in groups.iter().enumerate() {
             if chosen.get(index) == Some(&true) {
                 for member in members {
                     group_of.insert(member.step, index);
                 }
+                read_through.extend(gathers_of(members));
             }
         }
         steps
             .iter()
             .enumerate()
             .filter_map(|(index, step)| {
+                if read_through.contains(&index) {
+                    return None;
+                }
                 let Some(members) = group_of.get(&index).and_then(|group| groups.get(*group))
                 else {
                     return Some(step.step.clone());

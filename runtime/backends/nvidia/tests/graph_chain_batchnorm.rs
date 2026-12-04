@@ -127,6 +127,7 @@ fn five_chain_steps_answer_the_batch_normalization_kernels_bits() {
                 target,
                 &format!("graph_chain_bn_{bits:08x}"),
                 5,
+                &[],
                 &steps(bits),
                 &[],
             )

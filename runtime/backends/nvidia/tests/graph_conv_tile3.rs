@@ -550,7 +550,7 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
                 .unwrap();
                 let chain_kernel = load(
                     &card,
-                    chain_f32(target, "graph_chain_test", classes.len(), steps, &[]).unwrap(),
+                    chain_f32(target, "graph_chain_test", classes.len(), &[], steps, &[]).unwrap(),
                     &mut keep,
                 )
                 .unwrap();

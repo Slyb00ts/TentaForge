@@ -831,6 +831,15 @@ fn plan_graph_list(
         })()
         .unwrap_or(false)
     };
+    // a value stored as binary16, as `state_widths` states a write
+    let half_stored = |value: u32| {
+        let root = root_of(&views, value);
+        half_roots.contains(&root)
+            && matches!(
+                fused.arena.locations.get(root as usize),
+                Some(ValueLocation::Arena(_))
+            )
+    };
     let roles: Vec<GroupRole> = (0..placed.len())
         .map(|at| {
             // a layer norm over the channels is a member of no group
@@ -840,6 +849,14 @@ fn plan_graph_list(
                 .is_some_and(|node| norms.contains(&node));
             if placed[at].copy != PlacedCopy::None || column_norm {
                 GroupRole::Other
+            } else if matches!(op_at(at), Some(GraphOp::Resize { linear: false, .. }))
+                && placed[at].reads.len() == 1
+                && (placed[at].stored_width.is_none() || half_stored(placed[at].reads[0]))
+            {
+                // a nearest Resize runs `kernels::gather_f32`: a group's chain may read its operand through its tables. A copy that
+                // stores binary16 from an operand held in `f32` rounds what it moves, so it is read through only where its operand is
+                // binary16 as well
+                GroupRole::Gather
             } else if head_at(at, largest) && head_at(at, &smallest) {
                 GroupRole::Head
             } else if form_at(at, largest).is_some() && form_at(at, &smallest).is_some() {
@@ -938,10 +955,24 @@ fn plan_graph_list(
                 // the group is one dispatch at its last member's place: it reads every value its members read from memory
                 let mut reads: Vec<u32> = Vec::new();
                 for operand in members.iter().flat_map(|member| &member.operands) {
-                    if let GroupSource::Value(value) = operand
-                        && !reads.contains(value)
+                    let value = match operand {
+                        GroupSource::Value(value) => Some(*value),
+                        // a copy read through: the group reads the copy's operand, and the copy is no dispatch
+                        GroupSource::Gathered(gather) => {
+                            if let Some(flag) = gone.get_mut(*gather) {
+                                *flag = true;
+                            }
+                            unstored.extend(placed.get(*gather).and_then(|step| step.write));
+                            placed
+                                .get(*gather)
+                                .and_then(|step| step.reads.first().copied())
+                        }
+                        GroupSource::Member(_) => None,
+                    };
+                    if let Some(value) = value
+                        && !reads.contains(&value)
                     {
-                        reads.push(*value);
+                        reads.push(value);
                     }
                 }
                 if let Some(step) = list.get_mut(last.step) {
@@ -2171,7 +2202,14 @@ fn tail_class(words: [u32; 3], total: u64, filters: u64, hw: u64) -> Option<conv
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupInput {
     Head,
-    Memory { member: usize, operand: usize },
+    Memory {
+        member: usize,
+        operand: usize,
+    },
+    /// The operand of the nearest Resize at this index of the stated list, read through its tables (`GroupSource::Gathered`).
+    Gathered {
+        gather: usize,
+    },
 }
 
 /// **The chain a group of the shared planner runs**: the inputs its steps number (each with the three words it is read by), the steps, and
@@ -2244,6 +2282,20 @@ fn group_chain(
                     }
                     Held::Step((*ends.get(*from)?)?)
                 }
+                // a copy read through: the operand has the stream's elements, and no Conv's epilogue reads through a gather
+                GroupSource::Gathered(gather) => {
+                    if words != identity || head {
+                        return None;
+                    }
+                    // a copy read twice (`Mul(r, r)`) is one input
+                    let input = GroupInput::Gathered { gather: *gather };
+                    let known = inputs.iter().position(|(known, _)| *known == input);
+                    Held::In(known.unwrap_or_else(|| {
+                        inputs.push((input, identity));
+                        named.push(None);
+                        inputs.len() - 1
+                    }))
+                }
                 GroupSource::Value(value) => {
                     // the member's own read at this position names the same value
                     if values.get(at)?.get(position) != Some(value) {
@@ -2302,6 +2354,7 @@ fn group_chain(
                 .map(|(input, words)| match input {
                     GroupInput::Head => Some(conv_mma::TailInput::Conv),
                     GroupInput::Memory { .. } => tail_class(*words, total, filters, ho * wo),
+                    GroupInput::Gathered { .. } => None,
                 })
                 .collect::<Option<Vec<_>>>()?,
         )
@@ -2356,15 +2409,17 @@ fn chain_kernel(
     target: Target,
     built: &mut BTreeMap<String, Arc<Function>>,
     inputs: usize,
+    tabled: &[bool],
     steps: &[kernels::ChainStep],
     widths: &[kernels::Stored],
 ) -> Result<Arc<Function>, NvidiaGraphError> {
-    let signature = format!("chain:{inputs}:{steps:?}{}", width_key(widths));
+    let signature = format!("chain:{inputs}:{tabled:?}:{steps:?}{}", width_key(widths));
     cached_kernel(card, built, signature, |count| {
         kernels::chain_f32(
             target,
             &format!("graph_chain_{count}"),
             inputs,
+            tabled,
             steps,
             widths,
         )
@@ -2712,21 +2767,46 @@ fn grouped_launches(
         let chain = group_chain(&group.members, &forms, &group.values, &out, group.head)
             .ok_or_else(refused)?;
         let total = out.iter().product::<u64>();
-        // every input in memory, where its member's own dispatch read it (the head's result is a register)
-        let reads: Vec<Operand> = chain
-            .inputs
-            .iter()
-            .filter_map(|(input, _)| match input {
-                GroupInput::Head => None,
-                GroupInput::Memory { member, operand } => Some(
-                    members
-                        .get(*member)
-                        .and_then(|launch| launch.reads.get(*operand))
-                        .copied(),
-                ),
-            })
-            .collect::<Option<_>>()
-            .ok_or_else(refused)?;
+        // every input in memory, where its member's own dispatch read it (the head's result is a register); an input read through a
+        // nearest Resize is that Resize's operand, read by its words and tables, and the Resize is no launch
+        let mut reads: Vec<Operand> = Vec::with_capacity(chain.inputs.len());
+        let mut input_words: Vec<[u32; 3]> = Vec::with_capacity(chain.inputs.len());
+        let mut tables = Vec::new();
+        let mut tabled = Vec::with_capacity(chain.inputs.len());
+        for (input, words) in &chain.inputs {
+            match input {
+                GroupInput::Head => {}
+                GroupInput::Memory { member, operand } => {
+                    reads.push(
+                        members
+                            .get(*member)
+                            .and_then(|launch| launch.reads.get(*operand))
+                            .copied()
+                            .ok_or_else(refused)?,
+                    );
+                    input_words.push(*words);
+                    tabled.push(false);
+                }
+                GroupInput::Gathered { gather } => {
+                    let resize = slots
+                        .get_mut(*gather)
+                        .and_then(Option::take)
+                        .ok_or_else(refused)?;
+                    let (Which::Gather, Some(source), [d1, d2, d3, _], 4) = (
+                        resize.kernel,
+                        resize.reads.first().copied(),
+                        resize.words.as_slice(),
+                        resize.tables.len(),
+                    ) else {
+                        return Err(refused());
+                    };
+                    reads.push(source);
+                    input_words.push([*d1, *d2, *d3]);
+                    tables.extend(resize.tables);
+                    tabled.push(true);
+                }
+            }
+        }
         let last_at = group
             .members
             .last()
@@ -2757,14 +2837,14 @@ fn grouped_launches(
             )?);
             conv
         } else {
-            let mut words: Vec<u32> = chain.inputs.iter().flat_map(|(_, words)| *words).collect();
+            let mut words: Vec<u32> = input_words.into_iter().flatten().collect();
             words.push(word(total)?);
             let mut launch = Launch {
                 kernel: Which::Chain,
                 words,
                 reads,
                 write,
-                tables: Vec::new(),
+                tables,
                 total,
                 shared: 0,
                 ew: None,
@@ -2778,6 +2858,7 @@ fn grouped_launches(
                 target,
                 &mut built,
                 chain.inputs.len(),
+                &tabled,
                 &chain.steps,
                 &stored_widths(&launch),
             )?);
@@ -2843,6 +2924,7 @@ fn grouped_launches(
                 target,
                 &mut built,
                 inputs,
+                &[],
                 &steps,
                 &stored_widths(&launch),
             )?);
@@ -3097,6 +3179,8 @@ fn launch_all(
             Which::Chain => {
                 args.extend(reads.iter().map(Arg::View));
                 args.push(Arg::View(&write));
+                // the tables of each input read through a gather, in the inputs' order
+                args.extend(launch.tables.iter().map(Arg::Ptr));
             }
             Which::AddPeriodic | Which::MulPeriodic | Which::SubPeriodic | Which::DivPeriodic => {
                 args.extend([

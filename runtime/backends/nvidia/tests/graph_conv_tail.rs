@@ -308,7 +308,7 @@ fn check_shape(
         )?;
         let chain_kernel = load(
             card,
-            chain_f32(target, "graph_chain_test", classes.len(), &steps, &[])
+            chain_f32(target, "graph_chain_test", classes.len(), &[], &steps, &[])
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
@@ -521,7 +521,7 @@ fn check_tail_kernel(
         let fused = load(card, build(&tail), &mut keep)?;
         let chain_kernel = load(
             card,
-            chain_f32(target, "graph_chain_test", classes.len(), &steps, &[])
+            chain_f32(target, "graph_chain_test", classes.len(), &[], &steps, &[])
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
