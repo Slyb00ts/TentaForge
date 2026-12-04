@@ -931,18 +931,20 @@ inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread c
 // keeps its own body, since `chunk_scores_within` written over these two moved the bits of other kernels' decode partials
 // (the compiler fuses a product into the sum after it in one shape of the code and not in the other, 2026-12-04). The
 // Gemma 4 goldens hold the walk to the bits the whole-width walk over `chunk_scores_within` gave.
-// A lane's query fragment: in its registers (`half[D / 16][8]`) or in threadgroup memory, each lane's eight halves of a
-// sixteen-wide step at `rows[step][lane]` (the same halves, so the same scores).
-struct SharedQuery {
-    threadgroup const half (*rows)[32][8];
-    uint lane;
-};
+// A lane's query fragment: in its registers (`half[D / 16][8]`) or read where the query lies (`DeviceQuery`), each
+// lane's eight halves of a sixteen-wide step (the same halves, so the same scores).
 template <uint N>
 inline half query_at(thread const half (&q)[N][8], uint step, uint e) {
     return q[step][e];
 }
-inline half query_at(thread const SharedQuery &q, uint step, uint e) {
-    return q.rows[step][q.lane][e];
+// **A lane's query fragments read where the query lies** (`chunk_query`'s halves of the same floats, converted at use):
+// rows `fm` and `fm + 8`, columns `16 step + fn ..+ 4`.
+struct DeviceQuery {
+    device const float *rows[2];
+    uint fn;
+};
+inline half query_at(thread const DeviceQuery &q, uint step, uint e) {
+    return half(q.rows[e >> 2][step * 16 + q.fn + (e & 3)]);
 }
 
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
@@ -2263,9 +2265,11 @@ inline device float *gemma4_prompt_carry(device float *carry, constant PromptPar
 // group reduces the same scores in the same order, and a column group's values are independent of every other's, so
 // each element has the bits a SIMD group walking all the columns gave it, and a row's prompt bits stay its decode's.
 // A lane holds a quarter of the accumulators (64 floats at width 512, where the whole width held 256 and spilled).
-// Under the hand layout the rows' query fragments live once in threadgroup memory (2026-12-04, 16 KB at width 512), each lane reading its own
-// eight halves of a step as it scores: held in every lane's registers they took 128 of them, and the walk at 32K
-// positions ran 2.2 times slower (`gemma4_prompt_walk_speed`); the same halves, so the same scores.
+// Under the hand layout each lane reads its query fragments where the query lies, converting each float to half as it
+// scores (`DeviceQuery`, the halves `chunk_query` makes): held in every lane's registers they took 128 of them, and the
+// walk at 32K positions ran 2.2 times slower; held once in threadgroup memory (16 KB at width 512) they cost the core
+// threadgroups, and the walk at the 32K end ran 6 % slower (`gemma4_prompt_walk_speed`). The same halves, so the same
+// scores.
 // Under HALF each output value is also written as the half copy the output product reads (`f32_to_f16`'s rounding of
 // the same float), at the same element of `half_output`.
 template <uint D, bool HALF>
@@ -2284,11 +2288,6 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
     EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
     threadgroup float shared_scores[NAX_SIMD_GROUPS][32][16];
-#if MATRIX_HAND_LAYOUT
-    // the rows' query fragments, each lane's as `chunk_query` makes it, held once for the four groups (off the hand
-    // layout the exchange's 16 KB leave no room for them, and each lane holds its own)
-    threadgroup half shared_query[D / 16][32][8];
-#endif
     // a threadgroup's tile: uniform over its groups, so every barrier below is reached by all of them
     const uint first_token = group.y * 16;
     if (first_token >= params.tokens) {
@@ -2319,20 +2318,8 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
         row_pointer[ri] = query + (ulong(min(row_token[ri], params.tokens - 1)) * query_heads + head) * D;
     }
 #if MATRIX_HAND_LAYOUT
-    if (simd_group == 0) {
-        half q_frag[D / 16][8];
-        chunk_query<D>(row_pointer, fn, q_frag);
-        #pragma unroll
-        for (uint id = 0; id < D / 16; ++id) {
-            #pragma unroll
-            for (uint e = 0; e < 8; ++e) {
-                shared_query[id][lane][e] = q_frag[id][e];
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const SharedQuery q_frag{shared_query, lane};
-    typedef SharedQuery PromptQuery;
+    const DeviceQuery q_frag{{row_pointer[0], row_pointer[1]}, fn};
+    typedef DeviceQuery PromptQuery;
 #else
     half q_frag[D / 16][8];
     chunk_query<D>(row_pointer, fn, q_frag);
