@@ -3217,6 +3217,76 @@ fn gemm_speed() {
     }
 }
 
+/// **Diagnostic: Gemma 4 E2B's prompt products at a pass of 512 rows** (ignored; prints `G4PRODUCT`): every `Q4_0`
+/// product a layer runs before the skip (1,536 wide, query heads of 256 on a sliding layer and 512 on a full one, one key
+/// head, 6,144 feed-forward, a per-layer input of 256), and the concatenations a fused product would run (k|v, q|k|v,
+/// gate|up), the best of nine runs, at the served token tile and at 64 and 128. FLOPs: `2 M N K`.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn diagnostic_gemma4_products_at_512_rows() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_4a4a);
+    let tokens = 512u32;
+    for (label, rows, columns) in [
+        ("warm", 6_144u32, 1_536u32),
+        ("q sliding", 2_048, 1_536),
+        ("k or v sliding", 256, 1_536),
+        ("k|v sliding", 512, 1_536),
+        ("q|k|v sliding", 2_560, 1_536),
+        ("q full", 4_096, 1_536),
+        ("k or v full", 512, 1_536),
+        ("k|v full", 1_024, 1_536),
+        ("q|k|v full", 5_120, 1_536),
+        ("o sliding", 1_536, 2_048),
+        ("o full", 1_536, 4_096),
+        ("gate or up", 6_144, 1_536),
+        ("gate|up", 12_288, 1_536),
+        ("down", 1_536, 6_144),
+        ("per-layer gate", 256, 1_536),
+        ("per-layer projection", 1_536, 256),
+    ] {
+        let matrix = block_matrix(&mut numbers, BlockFormat::Q40, rows, columns);
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| numbers.signed_unit())
+            .collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(tokens * columns, &source, &mut half)
+                .expect("a conversion")])
+            .expect("it runs");
+        let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+        let shape = GemmShape::new(BlockFormat::Q40, tokens, rows, columns).expect("a shape");
+        let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+        let served = kernels.token_tile_of(shape);
+        for (index, tile) in [served, 64, 128].into_iter().enumerate() {
+            let mut best = f64::MAX;
+            for _ in 0..9 {
+                let report = device
+                    .run(&[kernels
+                        .gemm_mpp_f16_tiled(shape, tile, &weights, &half, &mut output)
+                        .expect("a dispatch")])
+                    .expect("it runs");
+                best = best.min(report.gpu_seconds);
+            }
+            let library = if index == 0 {
+                format!("served (tile {tile})")
+            } else {
+                format!("tile {tile}")
+            };
+            eprintln!(
+                "G4PRODUCT {label} {library}: {tokens} x {rows} x {columns}: {:.4} ms, {:.1} TFLOPS",
+                best * 1e3,
+                flops / best / 1e12
+            );
+        }
+    }
+}
+
 /// **Diagnostic: Qwen3-Reranker 4B's products at a pass of 8,192 rows** (ignored; prints `RRPRODUCT`): the served BF16
 /// prompt product at each of the layer's shapes (q, k and v, o, gate and up, down: 2,560 hidden, 32 query and 8 key
 /// heads of 128, 9,728 feed-forward), the best of nine runs (the first shape is a warm one), then the same shape forced to each token tile (64 and 128),
