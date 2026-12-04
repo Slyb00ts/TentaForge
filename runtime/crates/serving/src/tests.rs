@@ -10443,6 +10443,75 @@ fn a_second_request_reuses_what_the_seat_already_holds() {
     );
 }
 
+/// **A live seat is reused on the grid a prefix-cache hit attaches on** (`ExecutorFlowRuntime::seat_grid`): with a reuse
+/// grid of 16 declared under a chunk of 32 and no live grid, a seat holding 48 tokens of a prompt gives all 48, as a
+/// cache hit of the same prompt would; with no reuse grid it gives the chunk grid's 32, and a live grid an operator wrote
+/// still cuts it. On the chunk grid alone, Gemma 4 E2B's tiered seat on the Apple GPU reused 7,680 positions where the
+/// hit it stood in for gave 8,064 (`evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`).
+///
+/// A seat that cannot rewind keeps the chunk: it is reused whole, and a finer grid would take an end of a pass no backend
+/// promised exact there.
+///
+/// **Mutation.** Cut the seat on `live_grid.unwrap_or(chunk)` again, in either road: the declared grid's case answers 32
+/// or the two roads disagree. Drop the rewind check: the last case answers 48.
+#[test]
+fn a_live_seat_is_reused_on_the_prefix_grid_a_hit_attaches_on() {
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    let context = tenta_core_types::SecurityContextId::new(SECOND_CONTEXT).expect("a context");
+    let reuse = |declared: usize, live: usize, rewinds: bool| {
+        let steps = ScriptedSteps::new(vec![0; 64]);
+        let steps = if rewinds {
+            steps
+        } else {
+            steps.not_rewinding()
+        };
+        let mut world = ConcurrentWorld::over(steps).expect("a one-seat world");
+        rebuilt_runtime(&mut world, |runtime| {
+            runtime.on_radix_grid(declared).on_live_grid(live)
+        });
+        run_one(&mut world, &long_generation()).expect("a first request");
+        let tokens: Vec<u32> = (0..48_u32).map(|at| at % 5).collect();
+        world
+            .runtime
+            .note_seat_residency(slot, crate::fixture::tenant(), context, tokens.clone());
+        let mut continuing = tokens;
+        continuing.extend([1, 2, 3, 4]);
+        let chosen =
+            world
+                .runtime
+                .reusable_prefix(slot, crate::fixture::tenant(), context, &continuing, 32);
+        // the open's offer is the number that chose the seat
+        let (offered, _) = world.runtime.best_prefix_for_test(
+            slot,
+            crate::execute::RequestIdentity {
+                tenant: crate::fixture::tenant(),
+                context,
+            },
+            &continuing,
+            32,
+        );
+        assert_eq!(offered, chosen, "the open's offer is the seat's choice");
+        chosen
+    };
+    assert_eq!(
+        reuse(16, 0, true),
+        48,
+        "the seat is cut on the declared reuse grid"
+    );
+    assert_eq!(
+        reuse(0, 0, true),
+        32,
+        "with no reuse grid the seat is cut on the chunk"
+    );
+    assert_eq!(reuse(16, 32, true), 32, "a written live grid cuts the seat");
+    // a seat that cannot rewind is reused whole, on the chunk: 48 is off it, so nothing
+    assert_eq!(
+        reuse(16, 0, false),
+        0,
+        "a seat that cannot rewind stays on the chunk"
+    );
+}
+
 /// **A whole idle seat of a recurrent model is reused only at a length on a group origin** (Spark's FLA design review,
 /// 2026-11-21: a seat that cannot rewind continues at its held positions, and the next prompt pass, which a backend
 /// refuses by name where it starts off a 16-token group origin, starts there): on any reuse grid that is a multiple of

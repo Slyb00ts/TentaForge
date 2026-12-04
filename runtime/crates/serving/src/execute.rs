@@ -21902,6 +21902,26 @@ impl ExecutorFlowRuntime {
         .then_some(store.grid)
     }
 
+    /// **The grid a live seat's reuse is cut on**: the live grid where one was declared, else, for a seat that rewinds,
+    /// the grid a prefix-cache hit attaches on ([`Self::prefix_grid`]), and for a seat that cannot rewind the chunk. A
+    /// backend whose prompt kernels give the same bits for any cut of a prompt on its reuse grid (ADR-0052 amendment)
+    /// answers a rewinding seat cut there as it answers a cache hit of the same positions, a cold run's bits; on the
+    /// chunk grid alone, a seat whose published prefix had been evicted reused less than the hit it stood in for (Gemma 4
+    /// E2B on the Apple GPU under the disk tier: 7,680 of the 8,064 a hit gave,
+    /// `evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`). A seat that cannot rewind is reused whole, so
+    /// its previous request's last pass ended at the cut: a finer grid would take an end of a pass no backend promised
+    /// exact there (`SnapshotStore::cut_exact`), and it keeps the chunk. The seat pool's choice, the open's offer and the
+    /// seat image's rule all ask it, so the number that chose a seat is the number the flow is given.
+    fn seat_grid(&self, chunk: usize) -> usize {
+        self.live_grid.unwrap_or_else(|| {
+            if self.seats_rewind() {
+                self.prefix_grid(chunk)
+            } else {
+                chunk
+            }
+        })
+    }
+
     /// **The grid a shared prefix ends on for a prefill chunk of `chunk`**: the declared one when it
     /// is narrower than the chunk, divides it and is whole blocks, and the tree holds blocks; the
     /// chunk otherwise. A tree of snapshots (ADR-0053) stays on the chunk: a snapshot is taken where
@@ -22155,7 +22175,7 @@ impl ExecutorFlowRuntime {
         }
         // The live seat is rounded to whichever grid this composition declared; a parked prefix is
         // bytes and stays on the chunk grid, because that is the grid its blocks were written on.
-        let live = self.reusable_tokens(slot, asking, tokens, self.live_grid.unwrap_or(chunk));
+        let live = self.reusable_tokens(slot, asking, tokens, self.seat_grid(chunk));
         if !self.seats_rewind() {
             return (live, None);
         }
@@ -22677,10 +22697,10 @@ impl ExecutorFlowRuntime {
         );
     }
 
-    /// **The grid a seat image stands on**: the live grid, else the chunk the last open prefilled on, else one cache
+    /// **The grid a seat image stands on**: [`Self::seat_grid`] of the chunk the last open prefilled on, or of one cache
     /// block before any open. Every question about a seat image asks this one, whoever calls it with whatever chunk.
     fn seat_image_grid(&self) -> usize {
-        self.live_grid.unwrap_or(match self.opened_chunk.get() {
+        self.seat_grid(match self.opened_chunk.get() {
             0 => crate::prefix_cache::SHARED_BLOCK_TOKENS,
             chunk => chunk,
         })
@@ -26393,10 +26413,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
             .tier_candidate(asking, plan.accepted.tokens(), grid, device_best)
             .filter(|_| !staged);
         // **An image that stands in the seat already is the seat's own offer, at the image's end** (the Apple GPU's
-        // first asynchronous imports, the Mac's finding of 2026-11-24): the seat's offer is cut on the live grid (the
-        // chunk) and the tier's on the prefix grid, so where the prefix grid is the narrower an image that ends off the
-        // chunk grid offered more than the very seat it had just landed in, and every pass emptied the seat and
-        // imported the image again (422 imports and 61 s to a first token). Where the seat's record begins with the
+        // first asynchronous imports, the Mac's finding of 2026-11-24): the seat's offer was cut on the chunk grid and
+        // the tier's on the prefix grid, so where the prefix grid is the narrower an image that ends off the chunk grid
+        // offered more than the very seat it had just landed in, and every pass emptied the seat and imported the image
+        // again (422 imports and 61 s to a first token). The seat's offer is cut on the prefix grid now too
+        // ([`Self::seat_grid`]); a live grid an operator wrote still cuts it, so the rule stays. Where the seat's record begins with the
         // image's positions and prompt kernels wrote every one of them from position zero
         // ([`Self::seat_stands_at`]), importing the image would write the same positions onto themselves: the request
         // opens from the seat at the image's end, as the import's landing would have left it, and nothing moves.
@@ -27183,7 +27204,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
             slot,
             RequestIdentity { tenant, context },
             tokens,
-            chunk_tokens,
+            self.seat_grid(chunk_tokens),
         );
         // **A seat a prompt continues is used now** (whole-context LRU): the driver asks this as the
         // request is seated, so the context it is about to reuse is the newest, not the oldest.
