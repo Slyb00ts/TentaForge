@@ -4,7 +4,7 @@
 //              2026-12-02, slice 7): its logits held to the CPU oracle within twice the oracle's own drift, a row's bits
 //              alone and in a batch (past the prefill skip too), whole and cut, a verify's rows a step's and its partial
 //              commit a rewind, the golden digests of the opened device class, and the refusals a Gemma 4 engine answers
-//              by name before any effect.
+//              by name before any effect. The oracle, the batch and the cut tests run on E4B too.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_engine -- --include-ignored
 // =============================================================================
 
@@ -12,8 +12,8 @@
 //! serving crate's resident metadata, every source's bytes as stored) and cut into the dense engine directly
 //! (`DenseEngine::new` over the image's metadata, an arena of its weights); prompts run through the engine's own roads
 //! (`step_from` in passes of the given width, `step` and `step_batch`), several multi-row runs through one pass by the
-//! test road `gemma4_runs`. Every test opens the Metal device and reads the E2B file, so each is ignored; a missing file
-//! skips by name.
+//! test road `gemma4_runs`. Every test opens the Metal device and reads the E2B file; three run on the E4B file as well,
+//! as separate tests, so each is ignored; a missing file skips by name.
 
 use super::*;
 use crate::engine::gemma4::{
@@ -29,8 +29,9 @@ use std::sync::OnceLock;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 
-/// The model file under the test-models directory.
+/// The model files under the test-models directory: E2B, and E4B (the same program at its own widths, two key heads).
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 
 /// The seats of the engines that batch, and the positions each seat's window holds.
 const SEATS: usize = 3;
@@ -56,7 +57,7 @@ const DRIFT_FACTOR: f32 = 2.0;
 /// The real-text prompt of the ruling (E2B's tokens of a short English sentence, the beginning of text first).
 const TEXT_PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
 
-/// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the decoder binding) and
+/// **The image a load of a Gemma 4 file carries**: its resident metadata (the serving crate's, the decoder binding) and
 /// its weights and constants spans, every source's bytes read from the file as stored.
 struct Image {
     metadata: ResidentMetadata,
@@ -65,11 +66,11 @@ struct Image {
 }
 
 impl Image {
-    fn read() -> Option<Self> {
+    fn read(model: &str) -> Option<Self> {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
-        let path = tenta_test_models::path(MODEL);
+        let path = tenta_test_models::path(model);
         if !std::path::Path::new(path).exists() {
             return None;
         }
@@ -127,13 +128,23 @@ impl Image {
         })
     }
 
-    /// The image, read once a process; `None` (and the test skipped by name) where the file is absent.
+    /// The E2B image, read once a process; `None` (and the test skipped by name) where the file is absent.
     fn get() -> Option<&'static Self> {
         static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
-        let image = IMAGE.get_or_init(Self::read).as_ref();
+        Self::kept(&IMAGE, MODEL)
+    }
+
+    /// The E4B image, as [`Self::get`].
+    fn e4b() -> Option<&'static Self> {
+        static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+        Self::kept(&IMAGE, MODEL_E4B)
+    }
+
+    fn kept(cell: &'static OnceLock<Option<Image>>, model: &str) -> Option<&'static Self> {
+        let image = cell.get_or_init(|| Self::read(model)).as_ref();
         if image.is_none() {
             eprintln!(
-                "\n!!!!!! SKIPPED, NOT PASSED: the E2B file is not under the test-models directory\n"
+                "\n!!!!!! SKIPPED, NOT PASSED: {model} is not under the test-models directory\n"
             );
         }
         image
@@ -310,6 +321,18 @@ fn run(
 #[ignore = "opens the Metal device"]
 fn gemma4_e2b_answers_the_oracle_within_twice_its_drift() {
     let Some(image) = Image::get() else { return };
+    answers_the_oracle_within_twice_its_drift(image);
+}
+
+/// [`gemma4_e2b_answers_the_oracle_within_twice_its_drift`] on E4B (42 layers, two key heads, its own widths).
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_e4b_answers_the_oracle_within_twice_its_drift() {
+    let Some(image) = Image::e4b() else { return };
+    answers_the_oracle_within_twice_its_drift(image);
+}
+
+fn answers_the_oracle_within_twice_its_drift(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
     let arena = arena(&weights);
@@ -446,6 +469,18 @@ fn gemma4_e2b_answers_the_oracle_within_twice_its_drift() {
 #[ignore = "opens the Metal device"]
 fn a_gemma4_rows_bits_do_not_depend_on_the_pass() {
     let Some(image) = Image::get() else { return };
+    rows_bits_do_not_depend_on_the_pass(image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on E4B (42 layers, two key heads, its own widths).
+#[test]
+#[ignore = "opens the Metal device"]
+fn an_e4b_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::e4b() else { return };
+    rows_bits_do_not_depend_on_the_pass(image);
+}
+
+fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
     let arena = arena(&weights);
@@ -553,6 +588,18 @@ fn a_gemma4_rows_bits_do_not_depend_on_the_pass() {
 #[ignore = "opens the Metal device"]
 fn a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     let Some(image) = Image::get() else { return };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on E4B (42 layers, two key heads, its own widths).
+#[test]
+#[ignore = "opens the Metal device"]
+fn an_e4b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::e4b() else { return };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+fn rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
     let Opened { device, .. } = &open!();
     let longest = CUT_PROMPTS[CUT_PROMPTS.len() - 1];
     let decodes = prompt(61, 5)[1..].to_vec();
