@@ -710,12 +710,16 @@ fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
 }
 
 /// **Gemma 4's post norm answers the kernels it replaces, bit for bit** (`gemma4_post_norm_f32`): for each of its four
-/// variants (the next norm or not, the layer's scale or not), rows of the hidden width and of a head's (1, 3 and 37
-/// rows, the stream's values large beside the norm's so a fused multiply-add would show), the sum and the next norm
-/// are the bits of `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn.
+/// variants (the next norm or not, the layer's scale or not), rows of the hidden width and of a head's, which a
+/// thread's registers hold, of 1,000 (threads holding four columns beside threads holding three) and of 2,600
+/// columns, past what a thread holds (the loop's road), 1, 3 and 37 rows, the stream's values
+/// large beside the norm's so a fused multiply-add would show, the sum and the next norm are the bits of
+/// `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn.
 ///
 /// **Mutation.** Fuse the norm's product into the residual's sum (`fma(x * inverse, weight, h)`): a sum differs and
 /// this fails. (`gemma4_added`'s contract pragma is a guard: without it this compiler leaves the sum unfused here.)
+/// The held road's next norm read from the row's `x` instead of its sum fails here and in the golden digests
+/// (`evidence/TF-P02-104/apple-gemma4-post-norm-held-20261204.md`).
 #[test]
 #[ignore = "opens the Metal device"]
 fn gemma4_post_norm_answers_the_kernels_it_replaces() {
@@ -724,7 +728,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
     } = &open!();
     let mut numbers = Numbers(0x6e4a_9057);
     let mut checked = 0;
-    for columns in [HIDDEN, PER_LAYER] {
+    for columns in [HIDDEN, PER_LAYER, 1_000, 2_600] {
         for rows in [1_usize, 3, 37] {
             let count = rows * columns;
             let mut values = |scale: f32| -> Vec<f32> {
@@ -816,7 +820,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
             }
         }
     }
-    assert_eq!(checked, 24);
+    assert_eq!(checked, 48);
 }
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**

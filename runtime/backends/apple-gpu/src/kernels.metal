@@ -364,6 +364,10 @@ struct Gemma4PostNormParams {
     float scale;
 };
 
+// The columns a thread of the post norm holds in registers: a row of at most this many a thread is read once, every
+// read issued before the first reduction (Gemma 4 E2B's 1,536 over 256 threads: six).
+constant uint GEMMA4_POST_NORM_HELD = 8;
+
 template <bool SCALED, bool NEXT>
 kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
                                  device const float *weight [[buffer(1)]],
@@ -380,6 +384,63 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
                                  uint simd_groups [[simdgroups_per_threadgroup]]) {
     threadgroup float partial[32];
     const ulong base = ulong(row) * params.columns;
+    if (params.columns <= threads * GEMMA4_POST_NORM_HELD) {
+        // a row this thread's columns hold in registers: every read is issued at once, the sums read back from them
+        float xs[GEMMA4_POST_NORM_HELD];
+        float hs[GEMMA4_POST_NORM_HELD];
+        float ws[GEMMA4_POST_NORM_HELD];
+        float ns[GEMMA4_POST_NORM_HELD];
+        #pragma unroll
+        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+            const uint column = thread_index + i * threads;
+            if (column < params.columns) {
+                xs[i] = x[base + column];
+                hs[i] = h[base + column];
+                ws[i] = weight[column];
+                if (NEXT) {
+                    ns[i] = next_weight[column];
+                }
+            }
+        }
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+            if (thread_index + i * threads < params.columns) {
+                sum += xs[i] * xs[i];
+            }
+        }
+        const float inverse =
+            gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+        float next_sum = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+            const uint column = thread_index + i * threads;
+            if (column < params.columns) {
+                const float norm = xs[i] * inverse * ws[i];
+                float value = gemma4_added(hs[i], norm);
+                if (SCALED) {
+                    value = value * params.scale;
+                }
+                sum_out[base + column] = value;
+                hs[i] = value;
+                if (NEXT) {
+                    next_sum += value * value;
+                }
+            }
+        }
+        if (NEXT) {
+            const float next_inverse =
+                gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+            #pragma unroll
+            for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+                const uint column = thread_index + i * threads;
+                if (column < params.columns) {
+                    normed[base + column] = hs[i] * next_inverse * ns[i];
+                }
+            }
+        }
+        return;
+    }
     float sum = 0.0f;
     for (uint column = thread_index; column < params.columns; column += threads) {
         float value = x[base + column];

@@ -1457,7 +1457,8 @@ impl KernelSet {
     /// next.0` into `next.1`. Every value is the one [`Self::rms_norm_f32`], [`Self::residual_add_f32`],
     /// [`Self::scale_in_place`] and [`Self::rms_norm_f32`] give in turn: the same per-thread order of squares over the
     /// same threadgroup width, each product and sum rounded on its own
-    /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). Contiguous rows.
+    /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). A row of at most eight columns a thread is held in
+    /// registers, every read issued before the first reduction; a wider one is walked by the loop. Contiguous rows.
     #[allow(clippy::too_many_arguments)]
     pub fn gemma4_post_norm_f32<'a, W: KernelInput<'a>, N: KernelOutput<'a>>(
         &'a self,
