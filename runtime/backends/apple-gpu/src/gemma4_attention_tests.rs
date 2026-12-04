@@ -368,26 +368,35 @@ const RUNS: [(usize, usize, usize); 4] =
 /// **The attention answers the reference within 2^-7 of the values' largest magnitude, and a row the same bits on
 /// every road**, every layer read at the place `KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head:
 /// 9 rows of 512, two sliding layers a row at elements 0 and 256, a full layer a row whole): owning layers of both
-/// kinds and shared layers at their producer's place, the sliding window of 512.
+/// kinds and shared layers at their producer's place, the sliding window of 512; then the same layout with two key
+/// heads, where a one-row run's spread partials take a threadgroup a key head.
 ///
 /// **Mutation.** A window one position longer (`visible − window` read as `visible − window − 1`) moves the rows past
-/// the window's first edge; a layer read at offset 0 whatever its place answers another layer's keys.
+/// the window's first edge; a layer read at offset 0 whatever its place answers another layer's keys; a one-row run's
+/// SIMD groups past the first that leave SIMD group 0's weights unread (the spread partials, zero weights) answer columns
+/// past the first 64 of no number of the reference.
 #[test]
 #[ignore = "opens the Metal device"]
 fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
     let opened = &open!();
     let (shape, rows) = layout(35, 15, 1);
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
-    for layer in [0_usize, 1, 4, 13, 14, 15, 19] {
+    let (two_heads, two_rows) = layout(35, 15, 2);
+    // E2B's one key head at every kind of layer, then two key heads (a threadgroup a key head of the one-row runs)
+    for (shape, rows, layer) in [0_usize, 1, 4, 13, 14, 15, 19]
+        .map(|layer| (&shape, &rows, layer))
+        .into_iter()
+        .chain([0_usize, 4, 19].map(|layer| (&two_heads, &two_rows, layer)))
+    {
         let kv = shape.layer_kv(layer).expect("an attention layer");
-        let reading = reading(&shape, &rows, layer);
+        let reading = reading(shape, rows, layer);
         assert_eq!(
             rows.place(kv.producer),
             Some(reading.place),
             "layer {layer}"
         );
         let pool = Pool::new(
-            512,
+            rows.row_elements(),
             128,
             &[8, 50, 70],
             0x6e4a_a000 + reading.place.row as u64,
@@ -401,7 +410,8 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
             moved += differing;
         }
         println!(
-            "gemma4_attention layer={layer} owns={} place={}+{} head={} window={:?} worst_relative={worst_relative:.3e} roads_differing={moved}",
+            "gemma4_attention key_heads={} layer={layer} owns={} place={}+{} head={} window={:?} worst_relative={worst_relative:.3e} roads_differing={moved}",
+            reading.key_heads,
             kv.owns(layer),
             reading.place.row,
             reading.place.offset,

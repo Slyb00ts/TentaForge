@@ -1686,8 +1686,9 @@ kernel void attention_prefill_paged(device const float *query [[buffer(0)]],
                                      EXCHANGE_FOR(simd_group), lane);
 }
 
-// KV heads of one chunk a decode threadgroup takes, so the threadgroup reads the chunk's whole cache rows; each
-// (chunk, head) is computed alone, so the count moves no bit (the host's `ATTENTION_CHUNK_GROUP`).
+// The SIMD groups of a decode chunk's threadgroup: the shared partials' KV heads of one chunk (so the threadgroup reads
+// the chunk's whole cache rows), Gemma 4's value columns of one KV head's chunk; each (chunk, head) and each column is
+// computed alone, so the count moves no bit (the host's `ATTENTION_CHUNK_GROUP`).
 constant uint CHUNK_GROUP_SIMDS = 4;
 // Decode rows of one chunk a threadgroup takes (the host's `ATTENTION_CHUNK_ROWS`): the rows of a verify run read each
 // key and value tile of the chunk once for all of them, through the core's cache, instead of once a row.
@@ -2309,11 +2310,14 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     }
 }
 
-// One chunk of decode row `group.z` (row `r` at position `history + r`): the SIMD group's sixteen fragment rows are the
-// query heads of a KV head (the rest repeat the last head and are not written), a threadgroup the KV heads of one chunk,
-// so a row's window is spread over a threadgroup a chunk. A chunk wholly below the row's window, or past its position,
-// writes no record. Record: [m, l, values[D]].
-template <uint D>
+// One chunk of decode row `group.z` (row `r` at position `history + r`): a SIMD group's sixteen fragment rows are the
+// query heads of a KV head (the rest repeat the last head and are not written). A threadgroup takes the KV heads of one
+// chunk, one a SIMD group; under SPREAD it takes KV head `group.y` alone: SIMD group 0 scores the chunk and hands its
+// weights to the others through threadgroup memory, and every SIMD group answers its own pairs of 32 value columns, so a
+// one-row pass, whose lone KV head left three of four groups idle, spreads a chunk's columns over the threadgroup. Each column's sum is the
+// same either way. A chunk wholly below the row's window, or past its position, writes no record. Record: [m, l,
+// values[D]].
+template <uint D, bool SPREAD>
 kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
                                       device const uchar *keys [[buffer(1)]],
                                       device const uchar *values [[buffer(2)]],
@@ -2326,7 +2330,7 @@ kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
     EXCHANGE_DECLARE(CHUNK_GROUP_SIMDS)
     const uint chunk = group.x;
-    const uint kv_head = group.y * CHUNK_GROUP_SIMDS + simd_group;
+    const uint kv_head = SPREAD ? group.y : group.y * CHUNK_GROUP_SIMDS + simd_group;
     const uint row_index = group.z;
     const uint positions = params.history + row_index + 1;
     const uint chunk_first = chunk * CHUNK_POSITIONS;
@@ -2351,29 +2355,55 @@ kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
         low[ri] = row_low;
         row_pointer[ri] = query + (ulong(row_index) * params.query_heads + fragment_head[ri]) * D;
     }
-    half q_frag[D / 16][8];
-    chunk_query<D>(row_pointer, fn, q_frag);
     const float scale2 = params.scale * 1.44269504089f;
     half p[2][16];
     float m[2];
     float l[2];
-    chunk_scores_within<D, decltype(rows), true, true, NoStage, true>(
-        q_frag, rows, kv_head, chunk_first, positions, low, visible, scale2, fm, fn, exchange, p, m, l);
+    // under SPREAD: SIMD group 0's weights, a lane's 32 halves at `lane * 32`, read by the others alike
+    threadgroup half shared_weights[SPREAD ? 32 * 32 : 1];
+    if (!SPREAD || simd_group == 0) {
+        half q_frag[D / 16][8];
+        chunk_query<D>(row_pointer, fn, q_frag);
+        chunk_scores_within<D, decltype(rows), true, true, NoStage, true>(
+            q_frag, rows, kv_head, chunk_first, positions, low, visible, scale2, fm, fn, exchange, p, m, l);
+    }
+    if (SPREAD) {
+        if (simd_group == 0) {
+            #pragma unroll
+            for (uint i = 0; i < 32; ++i) {
+                shared_weights[lane * 32 + i] = p[i / 16][i % 16];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_group != 0) {
+            #pragma unroll
+            for (uint i = 0; i < 32; ++i) {
+                p[i / 16][i % 16] = shared_weights[lane * 32 + i];
+            }
+        }
+    }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
         device float *record =
             partials + ((ulong(row_index) * params.query_heads + fragment_head[ri]) * params.chunks + chunk) * (D + 2);
-        if (fm + 8 * ri < per_group && fn == 0) {
+        if (fm + 8 * ri < per_group && fn == 0 && (!SPREAD || simd_group == 0)) {
             record[0] = m[ri];
             record[1] = l[ri];
         }
     }
     typename decltype(rows)::ValueRef value_refs[2][2][2];
     chunk_value_refs(rows, kv_head, chunk_first, positions, fm, value_refs);
+    // the pairs of value columns this SIMD group answers: every pair, or under SPREAD `2 * simd_group`, then every
+    // `2 * CHUNK_GROUP_SIMDS` on
+    const uint first_pair = SPREAD ? 2 * simd_group : 0;
+    constexpr uint pair_step = SPREAD ? 2 * CHUNK_GROUP_SIMDS : 2;
+    if (first_pair >= D / 32) {
+        return;
+    }
     half4 v_next[8];
-    chunk_values_step_load(value_refs, fn, 0, 0, v_next);
+    chunk_values_step_load(value_refs, fn, first_pair, 0, v_next);
     #pragma unroll
-    for (uint c = 0; c < D / 32; c += 2) {
+    for (uint c = first_pair; c < D / 32; c += pair_step) {
         float o[2][16];
         #pragma unroll
         for (uint g = 0; g < 2; ++g) {
@@ -2391,8 +2421,8 @@ kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
             }
             if (step + 1 < 4) {
                 chunk_values_step_load(value_refs, fn, c, step + 1, v_next);
-            } else if (c + 2 < D / 32) {
-                chunk_values_step_load(value_refs, fn, c + 2, 0, v_next);
+            } else if (c + pair_step < D / 32) {
+                chunk_values_step_load(value_refs, fn, c + pair_step, 0, v_next);
             }
             chunk_values_step_ops(p, v_now, step, fm, fn, exchange, o);
         }
@@ -2453,6 +2483,13 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
     }
 }
 
+#define GEMMA4_ATTENTION_PARTIALS(name, width, spread)                                               \
+    template [[host_name(name)]] kernel void gemma4_attention_partials<width, spread>(               \
+        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
+        device const uchar *values [[buffer(2)]], device float *partials [[buffer(3)]],              \
+        device const uint *table [[buffer(4)]], constant ChunkParams &params [[buffer(5)]],          \
+        constant Gemma4Reading &reading [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]], \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define GEMMA4_ATTENTION_INSTANCES(width)                                                            \
     template [[host_name("gemma4_attention_prompt_" #width)]] kernel void                            \
     gemma4_attention_prompt<width>(                                                                  \
@@ -2461,13 +2498,8 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
         device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]], \
         constant Gemma4Reading &reading [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]); \
-    template [[host_name("gemma4_attention_partials_" #width)]] kernel void                          \
-    gemma4_attention_partials<width>(                                                                \
-        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
-        device const uchar *values [[buffer(2)]], device float *partials [[buffer(3)]],              \
-        device const uint *table [[buffer(4)]], constant ChunkParams &params [[buffer(5)]],          \
-        constant Gemma4Reading &reading [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]], \
-        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+    GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_" #width, width, false)                    \
+    GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_spread_" #width, width, true)
 GEMMA4_ATTENTION_INSTANCES(256)
 GEMMA4_ATTENTION_INSTANCES(512)
 

@@ -942,12 +942,17 @@ fn block_matrix(numbers: &mut Numbers, format: BlockFormat, rows: u32, columns: 
             }
             BlockFormat::Q6K => block[208..210].copy_from_slice(&numbers.scale_half()),
             BlockFormat::Q80 => block[0..2].copy_from_slice(&numbers.scale_half()),
+            // the file's step: eight 18-byte blocks, each a half scale and sixteen bytes of codes
+            BlockFormat::Q40 => {
+                for sub in block.as_chunks_mut::<18>().0 {
+                    sub[0..2].copy_from_slice(&numbers.scale_half());
+                }
+            }
             BlockFormat::Q8Step => unreachable!("the resident Q8 step is made by the transcode"),
             BlockFormat::Affine(_)
             | BlockFormat::Bf16
             | BlockFormat::Mxfp4
             | BlockFormat::Nvfp4
-            | BlockFormat::Q40
             | BlockFormat::F16 => {
                 unreachable!("resident tests use independently packed residents")
             }
@@ -4057,8 +4062,9 @@ fn interleaved_rows(matrix: &[u8], rows: u32, columns: u32) -> Vec<u8> {
 }
 
 /// **The decode tile's SIMD-group spread moves no bit** (`decode_simd_groups`): every count of SIMD groups dividing the
-/// matrix's K groups (8, 4, 2, 1) gives every output row of the one-group-a-SIMD-group tile bit for bit, for the K-quant formats,
-/// one, three and seventeen token rows, row after row and block-interleaved (`group_shift` 5, a resident model's
+/// matrix's K groups (8, 4, 2, 1) gives every output row of the one-group-a-SIMD-group tile bit for bit, for the K-quant formats
+/// and `Q4_0` (Gemma 4's K of 6,144, 1,536 and 12,288: 24, 6 and 48 steps over sixteen groups, the last 4.4 MB, past
+/// the rule's 4 MB), one, three and seventeen token rows, row after row and block-interleaved (`group_shift` 5, a resident model's
 /// layout), on the Qwen3.5 4B widths (K of 2,560 and 9,216: ten and thirty-six blocks over eight groups, uneven) and
 /// on 4,096. The spread the engine picks is one of these counts, so its rows are the prompt product's
 /// (`the_prompt_product_and_the_decode_tile_sum_in_one_order`).
@@ -4084,6 +4090,9 @@ fn the_decode_tile_spread_moves_no_bit() {
         (BlockFormat::Q5K, 40, 4_096),
         (BlockFormat::Q6K, 64, 9_216),
         (BlockFormat::Q6K, 33, 2_560),
+        (BlockFormat::Q40, 64, 6_144),
+        (BlockFormat::Q40, 40, 1_536),
+        (BlockFormat::Q40, 640, 12_288),
     ] {
         let matrix = block_matrix(&mut numbers, format, rows, columns);
         let interleaved = interleaved_rows(&matrix, rows, columns);
@@ -4353,41 +4362,80 @@ fn decode_tile_big_matrix_speed() {
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
 fn decode_chain_spread_at_the_27b_shapes() {
+    decode_chain_spread(
+        "27B",
+        0x5eed_27b0,
+        &[
+            (BlockFormat::Q4K, 5_120, 5_120),
+            (BlockFormat::Q4K, 17_408, 5_120),
+            (BlockFormat::Q4K, 5_120, 17_408),
+            (BlockFormat::Q6K, 5_120, 17_408),
+            (BlockFormat::Q4K, 10_240, 5_120),
+            (BlockFormat::Q6K, 10_240, 5_120),
+            (BlockFormat::Q4K, 6_144, 5_120),
+            (BlockFormat::Q4K, 5_120, 6_144),
+            (BlockFormat::Q4K, 12_288, 5_120),
+            (BlockFormat::Q4K, 1_024, 5_120),
+        ],
+        &[1],
+    );
+}
+
+/// **The decode tile in a chain at Gemma 4 E2B's `Q4_0` shapes** ([`decode_chain_spread`]): the query, key and value,
+/// output, gate and up, down, per-layer gate and projection products of a layer. A diagnostic, not a check.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn decode_chain_spread_at_the_gemma4_e2b_shapes() {
+    decode_chain_spread(
+        "E2B",
+        0x5eed_e2b0,
+        &[
+            (BlockFormat::Q40, 2_048, 1_536),
+            (BlockFormat::Q40, 256, 1_536),
+            (BlockFormat::Q40, 1_536, 2_048),
+            (BlockFormat::Q40, 6_144, 1_536),
+            (BlockFormat::Q40, 1_536, 6_144),
+            (BlockFormat::Q40, 1_536, 12_288),
+            (BlockFormat::Q40, 12_288, 1_536),
+            (BlockFormat::Q40, 1_536, 256),
+        ],
+        &[1, 8],
+    );
+}
+
+/// `LAYERS` products of `tokens` rows of each `(format, rows, columns)` on distinct weights as one run of dependent
+/// dispatches, at every SIMD-group count up to 16 the split admits, the best of the second half of the passes printed
+/// under `label`.
+fn decode_chain_spread(label: &str, seed: u64, shapes: &[(BlockFormat, u32, u32)], tokens: &[u32]) {
     const LAYERS: usize = 24;
     const PASSES: usize = 60;
     let Opened {
         device, kernels, ..
     } = &open!();
-    let mut numbers = Numbers(0x5eed_27b0);
-    for (format, rows, columns) in [
-        (BlockFormat::Q4K, 5_120u32, 5_120u32),
-        (BlockFormat::Q4K, 17_408, 5_120),
-        (BlockFormat::Q4K, 5_120, 17_408),
-        (BlockFormat::Q6K, 5_120, 17_408),
-        (BlockFormat::Q4K, 10_240, 5_120),
-        (BlockFormat::Q6K, 10_240, 5_120),
-        (BlockFormat::Q4K, 6_144, 5_120),
-        (BlockFormat::Q4K, 5_120, 6_144),
-        (BlockFormat::Q4K, 12_288, 5_120),
-        (BlockFormat::Q4K, 1_024, 5_120),
-    ] {
+    let mut numbers = Numbers(seed);
+    for (&(format, rows, columns), &tokens) in shapes
+        .iter()
+        .flat_map(|shape| tokens.iter().map(move |tokens| (shape, tokens)))
+    {
         let shape = GemvShape::new(format, rows, columns).expect("a shape");
         let split = kernels.product_split_of(format, shape.weight_bytes());
         let matrix = block_matrix(&mut numbers, format, rows, columns);
         let layers: Vec<_> = (0..LAYERS).map(|_| filled(device, &matrix)).collect();
-        let input: Vec<f32> = (0..columns).map(|_| numbers.signed_unit()).collect();
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| numbers.signed_unit())
+            .collect();
         let source = filled(device, &f32_bytes(&input));
-        let mut half = filled(device, &vec![0_u8; columns as usize * 2]);
+        let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
         device
             .run(&[kernels
-                .convert_f16(columns, &source, &mut half)
+                .convert_f16(tokens * columns, &source, &mut half)
                 .expect("a conversion")])
             .expect("it converts");
         let mut outputs: Vec<_> = (0..LAYERS)
-            .map(|_| filled(device, &f32_bytes(&vec![0.0; rows as usize])))
+            .map(|_| filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize])))
             .collect();
         let default_groups = kernels.decode_simd_groups(shape);
-        let mut groups_list: Vec<usize> = (0..=3)
+        let mut groups_list: Vec<usize> = (0..=4)
             .map(|p| 1usize << p)
             .filter(|g| *g <= split && split % g == 0)
             .collect();
@@ -4400,7 +4448,7 @@ fn decode_chain_spread_at_the_27b_shapes() {
                     .zip(outputs.iter_mut())
                     .map(|(weights, output)| {
                         kernels
-                            .gemv_nax_decode_spread(shape, 1, groups, weights, &half, output)
+                            .gemv_nax_decode_spread(shape, tokens, groups, weights, &half, output)
                             .expect("a dispatch")
                     })
                     .collect();
@@ -4412,7 +4460,7 @@ fn decode_chain_spread_at_the_27b_shapes() {
             times.sort_by(f64::total_cmp);
             let each = times[0] / LAYERS as f64;
             eprintln!(
-                "27B {format:?} {rows}x{columns} split={split} groups={groups}{}: {:.1} us a product, {:.0} GB/s",
+                "{label} {format:?} {rows}x{columns} tokens={tokens} split={split} groups={groups}{}: {:.1} us a product, {:.0} GB/s",
                 if groups == default_groups {
                     " (default)"
                 } else {

@@ -245,6 +245,10 @@ const NAXD_SPLIT_SMALL_AFFINE: usize = 8;
 const NAXD_SPLIT_SMALL_FP4: usize = 8;
 const NAXD_SMALL_BYTES: usize = 36_000_000;
 
+/// The least weight bytes of a `Q4_0` matrix whose decode tile runs half its split's SIMD groups
+/// ([`KernelSet::decode_simd_groups`]).
+const Q40_SPREAD_BYTES: usize = 4_000_000;
+
 /// The rows a multi-row matrix-vector dispatch takes at most.
 pub const GEMV_ROWS_MAX: u32 = 8;
 
@@ -268,13 +272,27 @@ struct Gemma4AttentionPipelines {
     width: u32,
     prompt: MetalPipeline,
     partials: MetalPipeline,
+    /// The decode partials of a pass of at most [`GEMMA4_SPREAD_ROWS_MOST`] rows: a threadgroup a KV head, its SIMD
+    /// groups the chunk's value columns (the same bits as [`Self::partials`]).
+    partials_spread: MetalPipeline,
 }
+
+/// **The most rows of a seat's decode run whose Gemma 4 partials spread a chunk's value columns over a threadgroup**: a
+/// one-row run (every seat's decode step, whatever the pass's seat count) leaves three of a threadgroup's four SIMD groups
+/// idle on a lone KV head; spread, SIMD group 0 scores the chunk and the four answer its columns
+/// (`evidence/TF-P02-104/apple-gemma4-attention-columns-20261204.md`). A verify's run of several rows keeps the kernel
+/// that takes a chunk's KV heads a SIMD group each: it is not measured spread. The choice is the run's own length, and
+/// either kernel answers every column's bits (`the_gemma4_attention_answers_the_reference_alone_and_in_a_batch` holds a
+/// row alone, spread, to the same row in a run and in a prompt).
+pub(crate) const GEMMA4_SPREAD_ROWS_MOST: u32 = 1;
 
 /// `CHUNK_POSITIONS` in the source: the positions of one attention chunk, cut from position 0.
 pub const ATTENTION_CHUNK_POSITIONS: usize = 64;
 
-/// `CHUNK_GROUP_SIMDS` in the source: the KV heads of one decode chunk a threadgroup of the chunk partials takes, one a
-/// SIMD group, so it reads the chunk's whole cache rows. Each (chunk, head) is computed alone, so the count moves no bit.
+/// `CHUNK_GROUP_SIMDS` in the source: the SIMD groups of a threadgroup of the chunk partials. The shared partials take
+/// the KV heads of one decode chunk, one a SIMD group, so a threadgroup reads the chunk's whole cache rows; Gemma 4's
+/// one-row runs take one KV head of the chunk, SIMD group 0 scoring it for all, and spread its value columns over them.
+/// Each (chunk, head) and each column is computed alone, so the count moves no bit.
 const ATTENTION_CHUNK_GROUP: usize = 4;
 
 /// `CHUNK_ROW_GROUP` in the source: the decode rows of one chunk a threadgroup of the verify partials takes, so the
@@ -883,6 +901,9 @@ impl KernelSet {
                                 width,
                                 prompt: pipeline(&format!("gemma4_attention_prompt_{width}"))?,
                                 partials: pipeline(&format!("gemma4_attention_partials_{width}"))?,
+                                partials_spread: pipeline(&format!(
+                                    "gemma4_attention_partials_spread_{width}"
+                                ))?,
                             })
                         })
                         .collect::<Result<Vec<_>, MetalError>>()?,
@@ -2671,7 +2692,7 @@ impl KernelSet {
     /// eight, a K of 1,024 (four blocks: half the groups are empty) gains nothing (3584x1024: 8.0 against 8.2).
     /// Q5_K gains at 96 to 192 tiles (4096x2560 24.5 against 30.0, 6144x1024 13.4 against 16.0) and not beside
     /// them (2560x4096 27.2 against 26.5, 8192x2560 50.9 against 46.8). A device without the hand layout keeps a
-    /// SIMD group a K group. Evidence: `evidence/TF-P02-104/small-product-bandwidth-20261105.md`.
+    /// SIMD group a K group, and so does a `Q4_0` matrix there (its rule below is measured on the M5 Max only). Evidence: `evidence/TF-P02-104/small-product-bandwidth-20261105.md`.
     pub(crate) fn decode_simd_groups(&self, shape: GemvShape) -> usize {
         if self.step_order(shape.format()) {
             return STEP_ORDER_GROUPS;
@@ -2686,7 +2707,15 @@ impl KernelSet {
                 }
                 BlockFormat::Q5K => (96..=192).contains(&tiles),
                 _ => false,
-            };
+            }
+            // a Q4_0 matrix of at least 4 MB split sixteen ways runs eight SIMD groups of two K groups each: on the
+            // M5 Max, Gemma 4 E2B's chains (`decode_chain_spread_at_the_gemma4_e2b_shapes`) 6144x1536 15.1 us against
+            // 16.1 at sixteen, 1536x6144 17.3 against 19.3, 1536x12288 31.6 against 33.7, 12288x1536 27.7 against 28.0;
+            // its smaller matrices are level (2048x1536 6.3 and 6.3, 1536x2048 7.0 and 6.9)
+            || (self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
+                && shape.format() == BlockFormat::Q40
+                && split == NAXD_SPLIT_SMALL
+                && shape.weight_bytes() >= Q40_SPREAD_BYTES);
         if spreads { split / 2 } else { split }
     }
 
@@ -3879,8 +3908,16 @@ impl KernelSet {
             (keys.byte_len(), values.byte_len()),
         )?;
         at_least("partials", partials.byte_len(), shape.partials_bytes())?;
+        // spread: a threadgroup a (chunk, KV head, row), its SIMD groups the chunk's value columns; else a threadgroup a
+        // chunk's KV heads of a row, a SIMD group each
+        let spread = shape.tokens() <= GEMMA4_SPREAD_ROWS_MOST;
+        let pipeline = if spread {
+            &entry.partials_spread
+        } else {
+            &entry.partials
+        };
         Ok(MetalDispatch::checked(
-            &entry.partials,
+            pipeline,
             vec![
                 query.bind(),
                 keys.bind(),
@@ -3892,11 +3929,15 @@ impl KernelSet {
             ],
             [
                 shape.chunks(),
-                (shape.kv_heads() as usize).div_ceil(ATTENTION_CHUNK_GROUP),
+                if spread {
+                    shape.kv_heads() as usize
+                } else {
+                    (shape.kv_heads() as usize).div_ceil(ATTENTION_CHUNK_GROUP)
+                },
                 shape.tokens() as usize,
             ],
             [
-                fixed_threads(&entry.partials, SIMD_WIDTH * ATTENTION_CHUNK_GROUP)?,
+                fixed_threads(pipeline, SIMD_WIDTH * ATTENTION_CHUNK_GROUP)?,
                 1,
                 1,
             ],
