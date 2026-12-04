@@ -1445,20 +1445,6 @@ impl DenseEngine {
         &mut self.pool
     }
 
-    /// **Whether this engine's passes read a seat's blocks on the disk tier**: the Llama-family walk does (its stream
-    /// window); Gemma 4's program reads no stage window yet, so the tier is refused by name before a store is attached.
-    ///
-    /// # Errors
-    /// [`AppleRefusal::PrecisionRefused`] naming why, for Gemma 4.
-    pub(crate) fn admit_disk_tier(&self) -> AppleResult<()> {
-        match self.program {
-            EngineProgram::Dense(_) => Ok(()),
-            EngineProgram::Gemma4(_) => Err(AppleRefusal::PrecisionRefused(
-                gemma4::GEMMA4_DISK_TIER_REFUSED.to_owned(),
-            )),
-        }
-    }
-
     /// Tests: the stream window, where the disk tier is attached.
     #[cfg(test)]
     pub(crate) const fn stream_window(&self) -> Option<&kv_stream::StreamWindow> {
@@ -1467,7 +1453,8 @@ impl DenseEngine {
 
     /// **Cuts the stream window** (ADR-0069 B3; the dense engine under the disk tier, the amendment of 2026-11-25) once
     /// the pool has its disk store, for passes of at most `rows` rows: one attention layer's blocks
-    /// ([`kv_stream::StreamWindow::for_steps`], the hybrid engine's figures over this engine's widths).
+    /// ([`kv_stream::StreamWindow::for_steps`], the hybrid engine's figures over this engine's widths), Gemma 4's one
+    /// pool row's (`kv_stream::encode_gemma4_attention`).
     ///
     /// # Errors
     /// A pool with no store, or a buffer the device refuses.
@@ -1476,7 +1463,6 @@ impl DenseEngine {
         device: &MetalDevice,
         rows: usize,
     ) -> AppleResult<()> {
-        self.admit_disk_tier()?;
         // Gemma 4's walk keeps its own carry at its widest head; the Llama-family walk its own at the head
         let (head, carry_bytes): (u32, fn(usize, usize, usize) -> usize) = match &self.program {
             EngineProgram::Dense(_) => (self.head_width, crate::shape::prompt_carry_bytes),

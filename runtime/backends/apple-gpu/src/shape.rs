@@ -1277,6 +1277,13 @@ impl Gemma4AttentionShape {
         self.paging
     }
 
+    /// **The same walk over another arena of the pool's rows** (ADR-0069 B3): the stream window's or the tier's
+    /// mapping, a block of `paging` holding a pool row's block as the pool's does (the same row, so the same place).
+    #[must_use]
+    pub const fn with_paging(self, paging: KvPaging) -> Self {
+        Self { paging, ..self }
+    }
+
     pub const fn query_heads(self) -> u32 {
         self.query_heads
     }

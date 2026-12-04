@@ -17,8 +17,8 @@
 
 use super::*;
 use crate::engine::gemma4::{
-    GEMMA4_DISK_TIER_REFUSED, GEMMA4_DRAFTER_REFUSED, GEMMA4_FP8_CACHE_REFUSED,
-    GEMMA4_LLAMA_ONLY_REFUSED, GEMMA4_W8A8_REFUSED,
+    GEMMA4_DRAFTER_REFUSED, GEMMA4_FP8_CACHE_REFUSED, GEMMA4_LLAMA_ONLY_REFUSED,
+    GEMMA4_W8A8_REFUSED,
 };
 use crate::engine::{ArenaView, DenseEngine, Pick};
 use crate::hybrid::DrafterHost as _;
@@ -804,14 +804,6 @@ fn a_gemma4_engine_refuses_by_name_before_any_effect() {
         Err(AppleRefusal::PrecisionRefused(why)) if why == GEMMA4_W8A8_REFUSED
     ));
     engine.set_prompt_int8(false).expect("off answers");
-    assert!(matches!(
-        engine.admit_disk_tier(),
-        Err(AppleRefusal::PrecisionRefused(why)) if why == GEMMA4_DISK_TIER_REFUSED
-    ));
-    assert!(matches!(
-        engine.cut_stream_window(device, 64),
-        Err(AppleRefusal::PrecisionRefused(why)) if why == GEMMA4_DISK_TIER_REFUSED
-    ));
     assert_eq!(engine.drafter_blocked(), Some(GEMMA4_DRAFTER_REFUSED));
     assert!(matches!(
         engine.dense_plan(),

@@ -732,7 +732,8 @@ impl StreamedPass {
     /// **Stages round `round`'s blocks of cached layer `layer` into the window** (both sides, every block of the plan's
     /// staged runs but those the pass reads in place: a card block copied out of the pool's arena, a store block read
     /// and unsealed from the tier), through the pool's copy queue, and waits their copies. Answers the blocks staged. `layer` is the pool's ordinal of an attention layer (its arenas
-    /// are the queue's places `2 layer` and `2 layer + 1`; a hybrid's recurrent layers hold none and are not counted).
+    /// are the queue's places `2 layer` and `2 layer + 1`; a hybrid's recurrent layers hold none and are not counted), or
+    /// for Gemma 4 the pool row the layer reads (`KvRows`: the row's arenas are `2 row` and `2 row + 1`).
     ///
     /// # Errors
     /// The queue's refusal or its failure, or copies that do not land within the queue's stall.
@@ -1340,3 +1341,479 @@ pub(crate) fn encode_layer<'s>(
 #[cfg(test)]
 #[path = "kv_stream_tests.rs"]
 mod tests;
+
+/// **One dispatch unit of Gemma 4's attention in a layer** (the engine's `RunAttention`, seen by the stream): a prompt
+/// walk over a run's rows or the decode partials of a run's rows, their bytes in the query and output roles, and a
+/// decode's partials place.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gemma4Unit {
+    pub(crate) run: usize,
+    /// The pass's row the unit's run starts at (its window table row).
+    pub(crate) row: usize,
+    pub(crate) shape: crate::shape::Gemma4AttentionShape,
+    pub(crate) at: usize,
+    pub(crate) length: usize,
+    /// `Some(place)` for the decode partials, `None` for the prompt walk.
+    pub(crate) partials_at: Option<usize>,
+}
+
+impl Gemma4Unit {
+    /// **The chunk a unit's rows first see** (a sliding layer's window from its first row, 0 for a full layer): a part
+    /// that ends at or below it is read by none of the unit's rows.
+    fn first_seen(&self) -> u32 {
+        let visible = self.shape.history() + 1;
+        let low = match self.shape.window() {
+            Some(window) if visible > window => visible - window,
+            _ => 0,
+        };
+        low / CHUNK * CHUNK
+    }
+}
+
+/// **Each streamed prompt walk's carry** in a Gemma 4 pass (`crate::kernels::gemma4_prompt_carry_bytes` of its shape,
+/// on 256-byte bounds), and the bytes of all of them: one region a walk unit of a streamed run, every layer's walks
+/// reusing it in turn.
+pub(crate) fn gemma4_carries(
+    stream: &StreamedPass,
+    units: &[Gemma4Unit],
+) -> (Vec<Option<(usize, usize)>>, usize) {
+    let mut end = 0;
+    let carries = units
+        .iter()
+        .map(|unit| {
+            (stream.from(unit.run).is_some() && unit.partials_at.is_none()).then(|| {
+                let bytes = crate::kernels::gemma4_prompt_carry_bytes(unit.shape);
+                let at = end;
+                end = (at + bytes).next_multiple_of(256);
+                (at, bytes)
+            })
+        })
+        .collect();
+    (carries, end)
+}
+
+/// The slots of a Gemma 4 layer's attention in a pass's set.
+#[derive(Clone, Copy)]
+pub(crate) struct Gemma4Slots {
+    /// The pool row's keys and values (`2 row`, `2 row + 1`).
+    pub(crate) keys: usize,
+    pub(crate) values: usize,
+    pub(crate) query: usize,
+    pub(crate) attended: usize,
+    pub(crate) partials: usize,
+    /// The half copy the output product reads, where the pass writes it.
+    pub(crate) half: Option<usize>,
+}
+
+/// **A Gemma 4 layer's streamed attention** (ADR-0069 B3 over `KvRows`): the pass's plan, the window, the store, the
+/// carry's slot and the units' carries, the pool row the layer reads (its arenas `2 row`, `2 row + 1`) and the
+/// layer's ordinal among the pass's loads.
+pub(crate) struct Gemma4Streamed<'q, 's> {
+    pub(crate) stream: &'s StreamedPass,
+    pub(crate) window: &'s StreamWindow,
+    pub(crate) store: &'q mut PoolStore,
+    pub(crate) carry: usize,
+    pub(crate) carries: &'s [Option<(usize, usize)>],
+    pub(crate) row: usize,
+    pub(crate) layer: usize,
+}
+
+/// **Gemma 4's attention of one layer over a streamed pass** (ADR-0069 B3; the dense engine's `encode_layer`, for
+/// `KvRows`): each streamed unit reads its resident prefix in place, then the window's parts round by round, then its
+/// resident tail, with the prompt walk's carry between its parts and the decode partials of each part into the one
+/// record of its chunk; the combines come last. A unit of a run read in place takes its one resident dispatch. Every
+/// row's chunks are walked in the one ascending order, so every row has the resident pass's bits.
+///
+/// **A sliding layer reads only its window**: a round whose parts lie wholly below the first chunk every unit of it
+/// sees is neither staged nor dispatched (its rows read nothing there, so no record or carry moves; the first part a
+/// unit takes is its first).
+///
+/// # Errors
+/// A slot or view the set refuses, the stage's refusal, a figure past a word.
+pub(crate) fn encode_gemma4_attention<'s>(
+    batch: &mut MetalBatch<'s>,
+    kernels: &'s KernelSet,
+    paging: KvPaging,
+    units: &'s [Gemma4Unit],
+    tables: &[MetalView<'s>],
+    slots: Gemma4Slots,
+    streamed: Gemma4Streamed<'_, 's>,
+) -> AppleResult<()> {
+    let Gemma4Slots {
+        keys,
+        values,
+        query,
+        attended,
+        partials: partials_slot,
+        half,
+    } = slots;
+    let Gemma4Streamed {
+        stream,
+        window,
+        store,
+        carry: carry_slot,
+        carries,
+        row,
+        layer,
+    } = streamed;
+    let table_of = |run: usize| tables.get(run).copied().ok_or(AppleRefusal::OutOfRange);
+    let carry_of = |unit: usize| carries.get(unit).copied().flatten();
+    // one dispatch of `unit` over `[begin, end)` of the arena `(paging, table, keys, values)`
+    macro_rules! dispatch {
+        ($first:ident, $index:expr, $unit:expr, $paging:expr, $table:expr, $keys:expr, $values:expr, $part:expr) => {{
+            let (index, unit): (usize, Gemma4Unit) = ($index, $unit);
+            let shape = unit.shape.with_paging($paging);
+            let (at, length) = (unit.at, unit.length);
+            let table = $table;
+            match unit.partials_at {
+                Some(partials_at) => {
+                    let (begin, end, _, _) = $part;
+                    let partials_length = shape.partials_bytes();
+                    encode_grouped!(batch, $first, |set| {
+                        let ([query, keys, values], [partials]) =
+                            set.slots([query, $keys, $values], [partials_slot])?;
+                        kernels.gemma4_attention_partials_in_part(
+                            shape,
+                            (MetalView::new(query, at, length)?, table),
+                            (keys, values),
+                            MetalViewMut::new(partials, partials_at, partials_length)?,
+                            (begin, end),
+                        )
+                    });
+                }
+                None => {
+                    let (begin, end, is_first, is_last) = $part;
+                    let (carry_at, carry_bytes) =
+                        carry_of(index).ok_or(AppleRefusal::OutOfRange)?;
+                    let part = PromptPart::of(begin, end, is_first, is_last, shape.tokens());
+                    match half {
+                        Some(half_slot) => encode_grouped!(batch, $first, |set| {
+                            let ([query, keys, values], [output, carry, copy]) = set.slots(
+                                [query, $keys, $values],
+                                [attended, carry_slot, half_slot],
+                            )?;
+                            kernels.gemma4_attention_prompt_in_part(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (keys, values),
+                                (
+                                    MetalViewMut::new(output, at, length)?,
+                                    Some(MetalViewMut::new(copy, at / 2, length / 2)?),
+                                ),
+                                (part, Some(MetalViewMut::new(carry, carry_at, carry_bytes)?)),
+                            )
+                        }),
+                        None => encode_grouped!(batch, $first, |set| {
+                            let ([query, keys, values], [output, carry]) =
+                                set.slots([query, $keys, $values], [attended, carry_slot])?;
+                            kernels.gemma4_attention_prompt_in_part(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (keys, values),
+                                (
+                                    MetalViewMut::new(output, at, length)?,
+                                    None::<MetalViewMut<'_>>,
+                                ),
+                                (part, Some(MetalViewMut::new(carry, carry_at, carry_bytes)?)),
+                            )
+                        }),
+                    }
+                }
+            }
+        }};
+    }
+    // whether a unit has taken a part yet: its first is the walk's first (from 0) or follows its resident prefix
+    let mut started: Vec<bool> = units
+        .iter()
+        .map(|unit| stream.from(unit.run).is_some_and(|from| from > 0))
+        .collect();
+    // **the resident dispatches**: a unit of a run read in place whole; a streamed unit's resident prefix
+    let mut first_dispatch = true;
+    for (index, unit) in units.iter().enumerate() {
+        let table = table_of(unit.run)?;
+        match stream.from(unit.run) {
+            None => match unit.partials_at {
+                Some(_) => dispatch!(
+                    first_dispatch,
+                    index,
+                    *unit,
+                    paging,
+                    table,
+                    keys,
+                    values,
+                    (0, u32::MAX, true, true)
+                ),
+                None => {
+                    let shape = unit.shape;
+                    let (at, length) = (unit.at, unit.length);
+                    match half {
+                        Some(half_slot) => encode_grouped!(batch, first_dispatch, |set| {
+                            let ([query, keys, values], [output, copy]) =
+                                set.slots([query, keys, values], [attended, half_slot])?;
+                            kernels.gemma4_attention_prompt(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (keys, values),
+                                MetalViewMut::new(output, at, length)?,
+                                Some(MetalViewMut::new(copy, at / 2, length / 2)?),
+                            )
+                        }),
+                        None => encode_grouped!(batch, first_dispatch, |set| {
+                            let ([query, keys, values], [output]) =
+                                set.slots([query, keys, values], [attended])?;
+                            kernels.gemma4_attention_prompt(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (keys, values),
+                                MetalViewMut::new(output, at, length)?,
+                                None::<MetalViewMut<'_>>,
+                            )
+                        }),
+                    }
+                }
+            },
+            Some(0) => {}
+            Some(from) => {
+                dispatch!(
+                    first_dispatch,
+                    index,
+                    *unit,
+                    paging,
+                    table,
+                    keys,
+                    values,
+                    (0, from, true, false)
+                );
+            }
+        }
+    }
+    let window_paging = paging.with_blocks(window.slots)?;
+    // **the in-place read**: the row's keys and values arenas in the tier's mapping, over the tier's slots
+    let mapped = match window.mapped.as_ref().and_then(|tier| tier.buffer.as_ref()) {
+        Some(buffer) => {
+            let geometry = store.disk.geometry();
+            let slots = geometry.slots;
+            let at_of = |side: usize| {
+                geometry
+                    .offset(
+                        ArenaId(u32::try_from(2 * row + side).unwrap_or(u32::MAX)),
+                        0,
+                    )
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or(AppleRefusal::OutOfRange)
+            };
+            Some((
+                paging.with_blocks(slots)?,
+                MetalView::new(buffer, at_of(0)?, slots as usize * paging.key_block_bytes())?,
+                MetalView::new(
+                    buffer,
+                    at_of(1)?,
+                    slots as usize * paging.value_block_bytes(),
+                )?,
+            ))
+        }
+        None => None,
+    };
+    for (index, (round, attended_runs)) in stream
+        .plan
+        .rounds
+        .iter()
+        .zip(&stream.round_runs)
+        .enumerate()
+    {
+        // each unit of an attended run: its part of the span in this round, `(unit, begin, end, is_last)`
+        let mut parts = Vec::new();
+        for (unit_index, unit) in units.iter().enumerate() {
+            if !attended_runs.contains(&unit.run) {
+                continue;
+            }
+            let from = stream.from(unit.run).ok_or(AppleRefusal::OutOfRange)?;
+            let tail = stream.tail(unit.run);
+            let (begin, end, is_last) = match round.part {
+                None => (from, tail.unwrap_or(u32::MAX), tail.is_none()),
+                Some(part) => (
+                    part.first,
+                    if part.is_last {
+                        tail.unwrap_or(u32::MAX)
+                    } else {
+                        part.end
+                    },
+                    part.is_last && tail.is_none(),
+                ),
+            };
+            // a part wholly below every row's window: nothing of it is read
+            if !is_last && end <= unit.first_seen() {
+                continue;
+            }
+            parts.push((unit_index, begin, end, is_last));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        // **the part read in place** (a decode unit's leading tier blocks, whole chunks), before the round's cut
+        let mut first_dispatch = true;
+        for part in &mut parts {
+            let (unit_index, begin, end, is_last) = *part;
+            let unit = units[unit_index];
+            let (Some((in_end, in_table)), Some((map_paging, map_keys, map_values))) = (
+                stream.in_place.get(unit.run).and_then(Option::as_ref),
+                mapped,
+            ) else {
+                continue;
+            };
+            let until = end.min(*in_end);
+            if begin >= until {
+                continue;
+            }
+            // the plan reads in place only a decode run's span (fewer rows than a prompt walk takes)
+            if unit.partials_at.is_none() {
+                return Err(refused(
+                    "a Gemma 4 prompt walk over blocks the stream plan reads in place, refused before its dispatch"
+                        .to_owned(),
+                ));
+            }
+            #[cfg(test)]
+            READ_IN_PLACE_BLOCKS.fetch_add(
+                u64::from((until - begin).div_ceil(paging.block_positions())),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let in_table = MetalView::new(in_table, 0, in_table.byte_len())?;
+            let shape = unit.shape.with_paging(map_paging);
+            let (at, length) = (unit.at, unit.length);
+            let partials_at = unit.partials_at.ok_or(AppleRefusal::OutOfRange)?;
+            let partials_length = shape.partials_bytes();
+            encode_grouped!(batch, first_dispatch, |set| {
+                let ([query], [partials]) = set.slots([query], [partials_slot])?;
+                kernels.gemma4_attention_partials_in_part(
+                    shape,
+                    (MetalView::new(query, at, length)?, in_table),
+                    (map_keys, map_values),
+                    MetalViewMut::new(partials, partials_at, partials_length)?,
+                    (begin, until),
+                )
+            });
+            *part = (unit_index, until, end, is_last);
+        }
+        // **the read-ahead** (the dense engine's rule): the window is staged again only once its last reader completed
+        let load = stream.plan.load_of(layer, index);
+        let into = KvStreamPlan::window_of(load);
+        let (window_keys, window_values) = (&window.keys[into], &window.values[into]);
+        if round.write_back.is_empty() && !round.fresh_group {
+            batch.flush()?;
+            if let Some((serial, reader)) = stream.readers.get()[into]
+                && serial == batch.serial()
+            {
+                batch.wait_committed(reader)?;
+            }
+        } else {
+            batch.flush_and_wait()?;
+        }
+        stream.stage(store, round, row, into, paging)?;
+        let mut first_dispatch = true;
+        for (unit_index, begin, end, is_last) in parts {
+            if begin >= end {
+                continue;
+            }
+            let unit = units[unit_index];
+            let table = stream.window_table(unit.row)?;
+            let is_first = !std::mem::replace(&mut started[unit_index], true);
+            let window_keys = MetalView::new(window_keys, 0, window_keys.byte_len())?;
+            let window_values = MetalView::new(window_values, 0, window_values.byte_len())?;
+            match unit.partials_at {
+                Some(partials_at) => {
+                    let shape = unit.shape.with_paging(window_paging);
+                    let (at, length) = (unit.at, unit.length);
+                    let partials_length = shape.partials_bytes();
+                    encode_grouped!(batch, first_dispatch, |set| {
+                        let ([query], [partials]) = set.slots([query], [partials_slot])?;
+                        kernels.gemma4_attention_partials_in_part(
+                            shape,
+                            (MetalView::new(query, at, length)?, table),
+                            (window_keys, window_values),
+                            MetalViewMut::new(partials, partials_at, partials_length)?,
+                            (begin, end),
+                        )
+                    });
+                }
+                None => {
+                    let shape = unit.shape.with_paging(window_paging);
+                    let (at, length) = (unit.at, unit.length);
+                    let (carry_at, carry_bytes) =
+                        carry_of(unit_index).ok_or(AppleRefusal::OutOfRange)?;
+                    let part = PromptPart::of(begin, end, is_first, is_last, shape.tokens());
+                    match half {
+                        Some(half_slot) => encode_grouped!(batch, first_dispatch, |set| {
+                            let ([query], [output, carry, copy]) =
+                                set.slots([query], [attended, carry_slot, half_slot])?;
+                            kernels.gemma4_attention_prompt_in_part(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (window_keys, window_values),
+                                (
+                                    MetalViewMut::new(output, at, length)?,
+                                    Some(MetalViewMut::new(copy, at / 2, length / 2)?),
+                                ),
+                                (part, Some(MetalViewMut::new(carry, carry_at, carry_bytes)?)),
+                            )
+                        }),
+                        None => encode_grouped!(batch, first_dispatch, |set| {
+                            let ([query], [output, carry]) =
+                                set.slots([query], [attended, carry_slot])?;
+                            kernels.gemma4_attention_prompt_in_part(
+                                shape,
+                                (MetalView::new(query, at, length)?, table),
+                                (window_keys, window_values),
+                                (
+                                    MetalViewMut::new(output, at, length)?,
+                                    None::<MetalViewMut<'_>>,
+                                ),
+                                (part, Some(MetalViewMut::new(carry, carry_at, carry_bytes)?)),
+                            )
+                        }),
+                    }
+                }
+            }
+        }
+        let mut readers = stream.readers.get();
+        readers[into] = Some((batch.serial(), batch.committed()));
+        stream.readers.set(readers);
+    }
+    // each streamed unit's resident tail, its last part, through its card table
+    let mut first_dispatch = true;
+    for (index, unit) in units.iter().enumerate() {
+        let Some(until) = stream.tail(unit.run) else {
+            continue;
+        };
+        let is_first = !std::mem::replace(&mut started[index], true);
+        let table = table_of(unit.run)?;
+        dispatch!(
+            first_dispatch,
+            index,
+            *unit,
+            paging,
+            table,
+            keys,
+            values,
+            (until, u32::MAX, is_first, true)
+        );
+    }
+    // the combines, in the one ascending order
+    let mut first_dispatch = true;
+    for unit in units {
+        let Some(partials_at) = unit.partials_at else {
+            continue;
+        };
+        let shape = unit.shape;
+        let (at, length) = (unit.at, unit.length);
+        let partials_length = shape.partials_bytes();
+        encode_grouped!(batch, first_dispatch, |set| {
+            let ([partials], [output]) = set.slots([partials_slot], [attended])?;
+            kernels.gemma4_attention_combine(
+                shape,
+                MetalView::new(partials, partials_at, partials_length)?,
+                MetalViewMut::new(output, at, length)?,
+            )
+        });
+    }
+    Ok(())
+}

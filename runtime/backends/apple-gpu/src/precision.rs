@@ -516,12 +516,6 @@ pub(crate) fn resolve_plan_of(
                 )
                 && entry.parameters[2..] == [0, 0] =>
         {
-            if shape.is_some_and(|shape| tenta_pool_runtime::closed_gemma4(shape).is_some()) {
-                return refuse(
-                    entry,
-                    "does not compute for Gemma 4 (its program of the Metal dense engine reads no key/value disk tier)",
-                );
-            }
             (Some(entry.parameters[0]), entry.parameters[1])
         }
         Some(entry) => {

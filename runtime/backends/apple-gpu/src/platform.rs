@@ -1329,8 +1329,6 @@ mod imp {
                 // a pool whose seats rewind holds the tier too (ADR-0069's amendment of 2026-11-25): its steps ask the
                 // shared write word before each pass (`crate::pool_spill::write_ready`)
                 Self::Dense(engine) => {
-                    // Gemma 4's program reads no stage window: refused before the store is attached
-                    engine.admit_disk_tier()?;
                     crate::pool_spill::attach_disk_store(
                         &mut **engine,
                         directory,

@@ -50,9 +50,6 @@ pub(crate) const GEMMA4_PASS_ROLES: usize = crate::placement::GEMMA4_PASS_SCRATC
 pub(crate) const GEMMA4_LLAMA_ONLY_REFUSED: &str = "an operation of the Llama-family program, which Gemma 4's program of the Metal dense engine does not run";
 /// The W8A8 prompt product is the Llama-family program's.
 pub(crate) const GEMMA4_W8A8_REFUSED: &str = "Gemma 4's program of the Metal dense engine has no W8A8 prompt product (int8 prompt activations)";
-/// The disk tier's stream window is the Llama-family walk's.
-pub(crate) const GEMMA4_DISK_TIER_REFUSED: &str =
-    "Gemma 4's program of the Metal dense engine reads no key/value disk tier (no stream window)";
 /// The pool's cache is half precision: Gemma 4's attention reads half rows (`--kv-cache fp8` is refused by the block word
 /// first).
 pub(crate) const GEMMA4_FP8_CACHE_REFUSED: &str =
@@ -481,7 +478,7 @@ fn layer_attention(
     (query_heads, kv_heads): (u32, u32),
     (width, offset, window): (u32, u32, Option<u32>),
     spans: &[Span],
-    verify: bool,
+    (verify, pieces): (bool, bool),
 ) -> AppleResult<(Vec<RunAttention>, usize)> {
     let row_bytes = query_heads as usize * width as usize * 4;
     let bound = crate::capability::prompt_attention_bound();
@@ -503,9 +500,13 @@ fn layer_attention(
             )
         };
         if !verify && span.count >= ATTENTION_PROMPT_MIN_ROWS {
-            let piece_rows =
+            // a streamed pass walks a run whole: its carry is the run's, one region a walk
+            let piece_rows = if pieces {
                 crate::kv_stream::prompt_attention_pieces(tokens, query_heads, width, bound)
-                    .min(GEMMA4_PROMPT_ATTENTION_ROWS);
+                    .min(GEMMA4_PROMPT_ATTENTION_ROWS)
+            } else {
+                tokens
+            };
             let mut done = 0_u32;
             while done < tokens {
                 let piece = (tokens - done).min(piece_rows);
@@ -657,6 +658,20 @@ impl DenseEngine {
         let headless = Pick::none_answered(picked);
         crate::platform::count_headless(headless);
         let paging = self.pool.paging();
+        // **a pass whose seats hold blocks on the disk tier reads them through the stream window** (ADR-0069 B3): the
+        // shared plan of its rows, or nothing where no seat is on disk (today's dispatches); a streamed pass walks every
+        // layer over the whole runs (no skip, no pieces)
+        let stream_runs: Vec<(usize, usize, usize)> = infos
+            .iter()
+            .map(|info| (info.seat, info.first, info.count))
+            .collect();
+        let pass_stream = crate::kv_stream::StreamedPass::of(
+            device,
+            &self.pool,
+            self.stream_window.as_ref(),
+            &stream_runs,
+        )?;
+        let streamed = pass_stream.is_some();
         // the runs before the skip, and after it (each run's last row alone, one after another)
         let full_spans: Vec<Span> = infos
             .iter()
@@ -680,7 +695,7 @@ impl DenseEngine {
             // where the skip compacts the rows: a pass of one row a run has nothing to compact
             let skip_at = program
                 .skip_from
-                .filter(|_| !verify && program.skip && (count > answered || headless));
+                .filter(|_| !verify && !streamed && program.skip && (count > answered || headless));
             let mut plans = Vec::with_capacity(layer_count);
             let mut partials_bytes = 0_usize;
             for (index, layer) in program.layers.iter().enumerate() {
@@ -701,7 +716,7 @@ impl DenseEngine {
                         layer.sliding.then_some(program.window),
                     ),
                     spans,
-                    verify,
+                    (verify, !streamed),
                 )?;
                 partials_bytes = partials_bytes.max(bytes);
                 plans.push(plan);
@@ -734,6 +749,65 @@ impl DenseEngine {
                 program.widest_feed_forward(),
             )
         };
+        // **a streamed pass's units and carries** (`kv_stream::Gemma4Unit`, one a run's walk or partials) for every
+        // layer, the carry the widest layer asks
+        let units: Vec<Vec<crate::kv_stream::Gemma4Unit>> = plans
+            .iter()
+            .map(|plan| {
+                plan.iter()
+                    .map(|attention| match *attention {
+                        RunAttention::Piece {
+                            run,
+                            shape,
+                            at,
+                            length,
+                            ..
+                        } => crate::kv_stream::Gemma4Unit {
+                            run,
+                            row: infos[run].offset,
+                            shape,
+                            at,
+                            length,
+                            partials_at: None,
+                        },
+                        RunAttention::Decode {
+                            run,
+                            shape,
+                            at,
+                            length,
+                            partials_at,
+                        } => crate::kv_stream::Gemma4Unit {
+                            run,
+                            row: infos[run].offset,
+                            shape,
+                            at,
+                            length,
+                            partials_at: Some(partials_at),
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+        let carries: Vec<Vec<Option<(usize, usize)>>> = match &pass_stream {
+            Some(stream) => units
+                .iter()
+                .map(|layer| crate::kv_stream::gemma4_carries(stream, layer).0)
+                .collect(),
+            None => Vec::new(),
+        };
+        let carry_bytes = match &pass_stream {
+            Some(stream) => units
+                .iter()
+                .map(|layer| crate::kv_stream::gemma4_carries(stream, layer).1)
+                .max()
+                .unwrap_or(0),
+            None => 0,
+        };
+        // the carry and the store are taken out for the pass and given back after it, whatever it answers
+        let mut carry = match (&pass_stream, self.stream_window.as_mut()) {
+            (Some(_), Some(window)) => Some(window.take_carry(device, carry_bytes)?),
+            _ => None,
+        };
         let sliding_width = self.gemma4()?.sliding_frequencies.len() * 2;
         let full_width = self.gemma4()?.full_frequencies.len() * 2;
         let queries = query_heads as usize * widest_head as usize;
@@ -751,6 +825,12 @@ impl DenseEngine {
             .collect();
 
         // the set: the pool's rows (keys of row `r` at `2r`, values at `2r + 1`), the pick buffers, the pass's roles
+        // the store is taken where nothing after can refuse before the pass's closure gives it back
+        let mut store = if streamed {
+            self.pool.jobs_mut().take_store()
+        } else {
+            None
+        };
         let mut set = std::mem::take(&mut self.caches);
         let pick_capacity = picks.lend(&mut set);
         let base = set.len();
@@ -763,6 +843,8 @@ impl DenseEngine {
         let (token_slot, sliding_slot, partials_slot, half_slot, full_slot) =
             (slot(11), slot(12), slot(13), slot(14), slot(15));
         let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
+        // a streamed pass's carry, the set's last
+        let carry_slot = slot(19);
         let outcome = (|| -> AppleResult<(PassOutcome, f64)> {
             let rows_of = |elements: usize| (elements * count * 4).max(4);
             for (role, bytes) in [
@@ -809,13 +891,27 @@ impl DenseEngine {
             for role in 16..19 {
                 set.push(self.scratch.take(device, role, rows_of(wide))?);
             }
+            if let Some(buffer) = carry.take() {
+                set.push(buffer);
+            }
 
             let this: &Self = self;
             let program = this.gemma4()?;
             let kernels = &this.kernels;
+            // a streamed run's card table (its append's, its resident prefix's and tail's), every other run's pool row
             let tables: Vec<MetalView<'_>> = infos
                 .iter()
-                .map(|info| this.pool.row(info.seat))
+                .enumerate()
+                .map(|(run, info)| {
+                    match pass_stream.as_ref().and_then(|stream| {
+                        stream
+                            .card_table(run)
+                            .filter(|_| stream.from(run).is_some())
+                    }) {
+                        Some(table) => Ok(table),
+                        None => this.pool.row(info.seat),
+                    }
+                })
                 .collect::<AppleResult<_>>()?;
             let epsilon = program.epsilon;
             let rows = narrow(count, "tokens")?;
@@ -1096,85 +1192,122 @@ impl DenseEngine {
                     .iter()
                     .all(|attention| matches!(attention, RunAttention::Piece { .. }))
                     && this.arena_product_reads_half(layer.output, n_rows);
-                let mut first_dispatch = true;
-                for attention in plan {
-                    match *attention {
-                        RunAttention::Piece {
-                            run,
-                            shape,
-                            at,
-                            length,
-                            follows,
-                        } => {
-                            // a run's pieces each wait for the one before; the runs' first pieces stand side by side
-                            let table = tables[run];
-                            macro_rules! walk {
-                                ($encode:ident) => {
-                                    batch.$encode(move |set| {
-                                        let ([query, keys, values], [output, copy]) = set
-                                            .slots([query, keys, values], [attended, half_slot])?;
-                                        let copy = if given {
-                                            Some(MetalViewMut::new(copy, at / 2, length / 2)?)
-                                        } else {
-                                            None
-                                        };
-                                        kernels.gemma4_attention_prompt(
-                                            shape,
-                                            (MetalView::new(query, at, length)?, table),
-                                            (keys, values),
-                                            MetalViewMut::new(output, at, length)?,
-                                            copy,
-                                        )
-                                    })?
-                                };
+                if let Some(stream) = pass_stream.as_ref() {
+                    let (Some(window), Some(store)) = (this.stream_window.as_ref(), store.as_mut())
+                    else {
+                        return Err(AppleRefusal::NotComputed(
+                            "a streamed pass with no stream window or no disk store".to_owned(),
+                        ));
+                    };
+                    crate::kv_stream::encode_gemma4_attention(
+                        &mut batch,
+                        kernels,
+                        paging,
+                        &units[index],
+                        &tables,
+                        crate::kv_stream::Gemma4Slots {
+                            keys,
+                            values,
+                            query,
+                            attended,
+                            partials: partials_slot,
+                            half: given.then_some(half_slot),
+                        },
+                        crate::kv_stream::Gemma4Streamed {
+                            stream,
+                            window,
+                            store,
+                            carry: carry_slot,
+                            carries: &carries[index],
+                            row: layer.place.row,
+                            layer: index,
+                        },
+                    )?;
+                } else {
+                    let mut first_dispatch = true;
+                    for attention in plan {
+                        match *attention {
+                            RunAttention::Piece {
+                                run,
+                                shape,
+                                at,
+                                length,
+                                follows,
+                            } => {
+                                // a run's pieces each wait for the one before; the runs' first pieces stand side by side
+                                let table = tables[run];
+                                macro_rules! walk {
+                                    ($encode:ident) => {
+                                        batch.$encode(move |set| {
+                                            let ([query, keys, values], [output, copy]) = set
+                                                .slots(
+                                                    [query, keys, values],
+                                                    [attended, half_slot],
+                                                )?;
+                                            let copy = if given {
+                                                Some(MetalViewMut::new(copy, at / 2, length / 2)?)
+                                            } else {
+                                                None
+                                            };
+                                            kernels.gemma4_attention_prompt(
+                                                shape,
+                                                (MetalView::new(query, at, length)?, table),
+                                                (keys, values),
+                                                MetalViewMut::new(output, at, length)?,
+                                                copy,
+                                            )
+                                        })?
+                                    };
+                                }
+                                if follows || std::mem::take(&mut first_dispatch) {
+                                    walk!(encode);
+                                } else {
+                                    walk!(encode_unordered);
+                                }
                             }
-                            if follows || std::mem::take(&mut first_dispatch) {
-                                walk!(encode);
-                            } else {
-                                walk!(encode_unordered);
+                            RunAttention::Decode {
+                                run,
+                                shape,
+                                at,
+                                length,
+                                partials_at,
+                            } => {
+                                let table = tables[run];
+                                let partials_length = shape.partials_bytes();
+                                grouped(&mut batch, &mut first_dispatch, move |set| {
+                                    let ([query, keys, values], [partials]) =
+                                        set.slots([query, keys, values], [partials_slot])?;
+                                    kernels.gemma4_attention_partials(
+                                        shape,
+                                        (MetalView::new(query, at, length)?, table),
+                                        (keys, values),
+                                        MetalViewMut::new(partials, partials_at, partials_length)?,
+                                    )
+                                })?;
                             }
                         }
-                        RunAttention::Decode {
-                            run,
+                    }
+                    let mut first_dispatch = true;
+                    for attention in plan {
+                        if let RunAttention::Decode {
                             shape,
                             at,
                             length,
                             partials_at,
-                        } => {
-                            let table = tables[run];
+                            ..
+                        } = *attention
+                        {
                             let partials_length = shape.partials_bytes();
                             grouped(&mut batch, &mut first_dispatch, move |set| {
-                                let ([query, keys, values], [partials]) =
-                                    set.slots([query, keys, values], [partials_slot])?;
-                                kernels.gemma4_attention_partials(
+                                let ([partials], [output]) =
+                                    set.slots([partials_slot], [attended])?;
+                                kernels.gemma4_attention_combine(
                                     shape,
-                                    (MetalView::new(query, at, length)?, table),
-                                    (keys, values),
-                                    MetalViewMut::new(partials, partials_at, partials_length)?,
+                                    MetalView::new(partials, partials_at, partials_length)?,
+                                    MetalViewMut::new(output, at, length)?,
                                 )
                             })?;
                         }
-                    }
-                }
-                let mut first_dispatch = true;
-                for attention in plan {
-                    if let RunAttention::Decode {
-                        shape,
-                        at,
-                        length,
-                        partials_at,
-                        ..
-                    } = *attention
-                    {
-                        let partials_length = shape.partials_bytes();
-                        grouped(&mut batch, &mut first_dispatch, move |set| {
-                            let ([partials], [output]) = set.slots([partials_slot], [attended])?;
-                            kernels.gemma4_attention_combine(
-                                shape,
-                                MetalView::new(partials, partials_at, partials_length)?,
-                                MetalViewMut::new(output, at, length)?,
-                            )
-                        })?;
                     }
                 }
                 if given {
@@ -1426,6 +1559,20 @@ impl DenseEngine {
                 gpu_seconds,
             ))
         })();
+        // the streamed pass's carry and store go back first (the carry is the set's last)
+        if streamed && set.len() > carry_slot {
+            let buffer = set.remove(carry_slot);
+            if let Some(window) = self.stream_window.as_mut() {
+                window.keep_carry(buffer);
+            }
+        }
+        if let Some(store) = store.take() {
+            self.pool.jobs_mut().set_store(store);
+        }
+        // a pass refused before its set held the carry keeps it all the same
+        if let (Some(buffer), Some(window)) = (carry.take(), self.stream_window.as_mut()) {
+            window.keep_carry(buffer);
+        }
         for (role, buffer) in set.drain(base..).enumerate() {
             match chain {
                 Some(round) if super::chained::LANE_ROLES.contains(&role) => {

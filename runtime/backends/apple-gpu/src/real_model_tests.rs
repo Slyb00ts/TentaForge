@@ -13006,6 +13006,8 @@ fn bielik_7b_streamed_from_disk_gives_the_logits_held_whole() {
 #[ignore = "reads the 4.5 GB Bielik 7B file twice; run with --ignored"]
 fn bielik_7b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows() {
     let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
+        &bielik_7b(),
+        256 << 20,
         tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_NONE,
     );
     assert_eq!(
@@ -13022,22 +13024,69 @@ fn bielik_7b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_row
 #[ignore = "reads the 4.5 GB Bielik 7B file twice; run with --ignored"]
 fn bielik_7b_a_seat_reused_below_its_blocks_on_a_sealed_tier_answers_the_resident_rows() {
     let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
+        &bielik_7b(),
+        256 << 20,
         tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_AES_256_GCM,
     );
     assert_eq!(in_place, Some(false), "a sealed tier is never mapped");
     assert_eq!(read, 0, "nothing of a sealed tier is read in place");
 }
 
-/// The script of the two tests above over a tier sealed as `seal` says: every row compared with a pool that holds
-/// everything. Answers whether the dense window read the tier in place and the blocks it read so.
+/// **Gemma 4 E2B's seat reused below its blocks on the tier answers the resident rows, bit for bit** (ADR-0069 B3 over
+/// `KvRows`, `kv_stream::encode_gemma4_attention`): the script of
+/// [`bielik_7b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`] on Gemma 4's program, its pool's
+/// nine rows a block, a budget of about 130 blocks, so the 3,000-token prompt's oldest blocks leave for the tier. The
+/// sliding layers read only their window of 512 (a round wholly below it is neither staged nor dispatched), the full
+/// layers every block; the prompt's walks carry between their parts, the decode rows' partials take the tier's leading
+/// blocks in place. Every row is compared with a pool that holds everything.
+///
+/// **Mutation.** Mark a part after a skipped round as not the walk's first, or skip a round a full layer reads: the rows
+/// differ. Read a sliding layer's window part from the window of the round before: the rows differ.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows() {
+    let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        40 << 20,
+        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_NONE,
+    );
+    assert_eq!(
+        in_place,
+        Some(true),
+        "an unsealed tier is mapped at the cut"
+    );
+    assert!(read > 0, "blocks of the tier were read in place: {read}");
+}
+
+/// [`gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`] over a sealed tier: every block
+/// of the tier takes the copy road, and the rows are the same.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_a_seat_reused_below_its_blocks_on_a_sealed_tier_answers_the_resident_rows() {
+    let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        40 << 20,
+        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_AES_256_GCM,
+    );
+    assert_eq!(in_place, Some(false), "a sealed tier is never mapped");
+    assert_eq!(read, 0, "nothing of a sealed tier is read in place");
+}
+
+/// The script of the tests above for the model at `path` under a tiered budget of `budget` bytes, over a tier sealed as
+/// `seal` says: every row compared with a pool that holds everything. Answers whether the dense window read the tier in
+/// place and the blocks it read so.
 #[allow(clippy::too_many_lines)]
-fn dense_tier_reuses_answer_the_resident_rows(seal: u64) -> (Option<bool>, u64) {
+fn dense_tier_reuses_answer_the_resident_rows(
+    path: &std::path::Path,
+    budget: u64,
+    seal: u64,
+) -> (Option<bool>, u64) {
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let path = bielik_7b();
+    let path = path.to_path_buf();
     let prompt: Vec<u32> = (0..3_000_u32)
         .map(|index| 1 + (index * 7) % 31_000)
         .collect();
@@ -13176,7 +13225,7 @@ fn dense_tier_reuses_answer_the_resident_rows(seal: u64) -> (Option<bool>, u64) 
             [2 << 30, seal, 0, 0],
         ),
     ];
-    let mut tiered = Stepping::open_seated_planned(&path, seating(256 << 20), &plan);
+    let mut tiered = Stepping::open_seated_planned(&path, seating(budget), &plan);
     let read_before =
         crate::kv_stream::READ_IN_PLACE_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
     let run = script(&mut tiered, &prompt);
@@ -13186,8 +13235,9 @@ fn dense_tier_reuses_answer_the_resident_rows(seal: u64) -> (Option<bool>, u64) 
     drop(tiered);
     executor::reset();
     eprintln!(
-        "real_model bielik-7b dense tier seal={seal}: reference waits={:?} seat={:?}; tiered waits={:?} seat={:?}; {} \
+        "real_model {} dense tier seal={seal}: reference waits={:?} seat={:?}; tiered waits={:?} seat={:?}; {} \
          rows; read_in_place={in_place:?} blocks_read_in_place={read}",
+        path.display(),
         reference.waits,
         reference.seat,
         run.waits,
