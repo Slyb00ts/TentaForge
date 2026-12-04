@@ -1273,11 +1273,15 @@ mod tests {
         // Admission now also proves the rotary frequency base, so an otherwise matching identity
         // must carry it. A file that omits it is refused, which its own test covers.
         document.metadata.push(MetadataEntry {
-            key: profile.rope_frequency_base_key().to_owned(),
+            key: "llama.rope.freq_base".to_owned(),
             value_type: ValueType::Float32,
-            value: MetadataValue::Float(f64::from(profile.rope_frequency_base())),
+            value: MetadataValue::Float(1_000_000.0),
         });
-        crate::validate_frozen_profile(document, profile).expect("matching identity");
+        // a matching identity reaches the file's recognition (ADR-0070), which a fixture of one repeated tensor is not
+        assert!(matches!(
+            crate::validate_frozen_profile(document, profile),
+            Err(crate::ProfileError::Recognition(_))
+        ));
 
         document.file_len -= 1;
         assert_eq!(

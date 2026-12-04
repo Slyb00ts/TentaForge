@@ -1,8 +1,8 @@
 // =============================================================================
 // File: frozen_model.rs
-// Description: The exact identities of the frozen P01 model files, and the one declaration of each
-//              family's rotary frequency base.
-// Example: let base = FrozenModelProfile::BielikQ4Km.rope_frequency_base();
+// Description: The exact identities of the frozen P01 model files, deleted with ADR-0070's series; a file's numbers
+//              (rotary base, epsilon, end tokens) are read from the file and never written here.
+// Example: let family = FrozenModelProfile::BielikQ4Km.family();
 // =============================================================================
 
 //! A frozen profile is an **identity**, not a description: a length, a digest, a tensor count, an
@@ -17,11 +17,10 @@
 //! the serving core rather than through it (`E139`, the conduit half). The constants moved down to
 //! the leaf; the reader stayed where it was.
 //!
-//! **The one rule this type exists to keep.** `TF-P01-021` found the serving path building Bielik's
-//! rotary table from a literal `500_000.0` while the file, the typed architecture contract and the
-//! operator engine all said `1_000_000.0`, and nothing compared the four. The fix was to give the
-//! number exactly one definition. [`FrozenModelProfile::rope_frequency_base`] is that definition,
-//! and it is still the only place in the workspace where the value is written down.
+//! **What is no longer here** (ADR-0070, commit 2). `TF-P01-021` found the serving path building Bielik's rotary
+//! table from a literal `500_000.0` while the file said `1_000_000.0`; the fix then was one constant every consumer
+//! compared with the file. A fine-tune may declare another base, so the number is now the file's alone
+//! (`tenta_model_formats::declared_rope_frequency_base`), and the values the former releases declare are golden tests.
 
 const BIELIK_SHA256: [u8; 32] =
     hex_digest(b"c16841621efe93c7c8ebf1b374709a96276f3741e649f83ed90131a7b5ad23a8");
@@ -1192,6 +1191,48 @@ pub enum FrozenModelProfile {
 }
 
 impl FrozenModelProfile {
+    /// **The family this identity's file is recognised as** (ADR-0070): what admission checks its file against now that
+    /// the per-release allowlists are gone.
+    #[must_use]
+    pub const fn family(self) -> crate::ModelFamily {
+        use crate::ModelFamily;
+        match self {
+            Self::BielikQ4Km | Self::Bielik7BQ4Km => ModelFamily::LlamaDense,
+            Self::NemotronEmbed1bQ8 | Self::NemotronRerank1bQ8 => ModelFamily::LlamaBidirectional,
+            Self::Qwen36Nvfp4
+            | Self::Qwen3827BQ4Km
+            | Self::Qwen3827BStockQ4Km
+            | Self::Qwen3827BMxfp4
+            | Self::Qwen3827BNvfp4
+            | Self::Qwen35_08BQ4Km
+            | Self::Qwen35_4BQ4Km => ModelFamily::Qwen35Hybrid,
+            Self::JinaV5SmallQ5Km
+            | Self::Qwen3Reranker06BQ5Km
+            | Self::JinaV5SmallRetrievalQ8
+            | Self::JinaV5SmallRetrievalMlx4Bit
+            | Self::JinaV5SmallRetrievalMlx8Bit
+            | Self::Qwen3Reranker06BQ8
+            | Self::JinaV5SmallTextMatchingQ8
+            | Self::JinaRerankerV3Q8
+            | Self::JinaRerankerV3MlxQ8
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen3Reranker4BBf16 => ModelFamily::Qwen3Dense,
+            Self::EmbeddingGemma2Q8
+            | Self::EmbeddingGemma2UdQ4KXl
+            | Self::EmbeddingGemma2UdQ5KXl
+            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
+            | Self::EmbeddingGemma2Bf16Q8
+            | Self::EmbeddingGemma2SafetensorsQ8
+            | Self::EmbeddingGemma2Mlx4Bit
+            | Self::EmbeddingGemma2Mlx5Bit
+            | Self::EmbeddingGemma2Mlx6Bit
+            | Self::EmbeddingGemma2Mlx8Bit => ModelFamily::GemmaEmbedding2,
+            Self::Olmoe1b7bQ4Km => ModelFamily::OlmoeRouted,
+            Self::PolishRerankerRobertaV3F32 => ModelFamily::RobertaPostNorm,
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => ModelFamily::Gemma4Text,
+        }
+    }
+
     /// Whether generation and selected vocabulary logits are defined for this identity.
     #[must_use]
     pub const fn has_vocabulary_head(self) -> bool {
@@ -1209,37 +1250,6 @@ impl FrozenModelProfile {
                 | Self::EmbeddingGemma2Mlx6Bit
                 | Self::EmbeddingGemma2Mlx8Bit
         )
-    }
-
-    /// **The tokens besides the end-of-sequence token that end a generated turn**, each with the spelling the
-    /// file must give it; admission refuses a file whose vocabulary spells one otherwise. Empty for a profile
-    /// whose file declares its own (`tokenizer.ggml.eot_token_id`, `tokenizer.ggml.eom_token_id`) or ends a run
-    /// on its end-of-sequence token alone.
-    ///
-    /// Gemma 4's file declares neither key, and its release's `generation_config.json` ends on three ids: `1`
-    /// (`<eos>`, the file's end-of-sequence token), `106` (`<turn|>`, which closes every turn of the chat
-    /// template) and `50` (`<|tool_response>`, which the template writes after a model turn's tool call, where
-    /// the model yields to the tool).
-    #[must_use]
-    pub const fn turn_stop_tokens(self) -> &'static [(u32, &'static str)] {
-        match self {
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => {
-                &[(106, "<turn|>"), (50, "<|tool_response>")]
-            }
-            _ => &[],
-        }
-    }
-
-    /// **The end-of-sequence token the profile expects its file to declare**, with its spelling; admission
-    /// refuses a file whose `tokenizer.ggml.eos_token_id` or vocabulary says otherwise. `None` for a profile
-    /// that takes the file's declaration as it stands. Gemma 4's release's `generation_config.json` ends on
-    /// `1` (`<eos>`) besides its turn stops.
-    #[must_use]
-    pub const fn expected_end_of_sequence(self) -> Option<(u32, &'static str)> {
-        match self {
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => Some((1, "<eos>")),
-            _ => None,
-        }
     }
 
     /// **Whether this is a Gemma 4 text identity** (ADR-0016 amendment of 2026-12-02): admitted by its exact
@@ -1920,199 +1930,6 @@ impl FrozenModelProfile {
             Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.key_length",
         }
     }
-
-    /// Metadata key carrying this profile's RMS-normalization epsilon.
-    ///
-    /// Beside the rotary base for the same reason: the architecture prefix differs between the two
-    /// families, so the key travels with the profile.
-    pub const fn rms_norm_epsilon_key(self) -> &'static str {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => "roberta.attention.layer_norm_epsilon",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.attention.layer_norm_rms_epsilon",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.attention.layer_norm_rms_epsilon",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.attention.layer_norm_rms_epsilon",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.layer_norm_rms_epsilon",
-            Self::Olmoe1b7bQ4Km => "olmoe.attention.layer_norm_rms_epsilon",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => {
-                "gemma4.attention.layer_norm_rms_epsilon"
-            }
-        }
-    }
-
-    /// RMS-normalization epsilon this frozen identity must declare.
-    ///
-    /// **This is the only place the value is written down**, exactly as with
-    /// [`Self::rope_frequency_base`], and for the same reason: until `TF-P02-047` the Bielik engine
-    /// carried `1.0e-5` as a literal in five places and never read the file at all. The file agrees
-    /// — which is why nothing had gone wrong yet — but the two families do **not** agree with each
-    /// other: Bielik declares `1e-5` and Qwen declares `1e-6`, so a literal that was right for one
-    /// engine was already wrong for the other, and only the second engine reading its own file kept
-    /// that from mattering.
-    pub const fn rms_norm_epsilon(self) -> f32 {
-        match self {
-            Self::PolishRerankerRobertaV3F32 => 1.0e-5,
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8
-            | Self::Olmoe1b7bQ4Km => 1.0e-5,
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km
-            | Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16
-            | Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit
-            | Self::Gemma4E2bQatQ4_0
-            | Self::Gemma4E4bQatQ4_0 => 1.0e-6,
-        }
-    }
-
-    /// Metadata key carrying this profile's rotary frequency base. The architecture prefix differs
-    /// between the two families, so the key travels with the profile instead of being written out
-    /// at each call site.
-    pub const fn rope_frequency_base_key(self) -> &'static str {
-        match self {
-            // a key the file must not declare ([`Self::has_rotary`])
-            Self::PolishRerankerRobertaV3F32 => "roberta.rope.freq_base",
-            Self::BielikQ4Km
-            | Self::Bielik7BQ4Km
-            | Self::NemotronEmbed1bQ8
-            | Self::NemotronRerank1bQ8 => "llama.rope.freq_base",
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => "qwen35.rope.freq_base",
-            Self::JinaV5SmallQ5Km
-            | Self::Qwen3Reranker06BQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaV5SmallTextMatchingQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16 => "qwen3.rope.freq_base",
-            Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.rope.freq_base",
-            Self::Olmoe1b7bQ4Km => "olmoe.rope.freq_base",
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.rope.freq_base",
-        }
-    }
-
-    /// Rotary frequency base this frozen identity must declare.
-    ///
-    /// **This is the only place the value is written down.** Admission refuses a file that declares
-    /// anything else, and every consumer reads the file's value through
-    /// `FrozenGguf::rope_frequency_base`, so a table can no longer be built from a literal held
-    /// beside the loader. Before this was so, the serving path built Bielik's rotary table from
-    /// `500_000.0` while the file, the typed architecture contract and the operator engine all said
-    /// `1_000_000.0`, and nothing compared the four: the two halves of the correctness matrix shared
-    /// the defect, so they agreed with each other and not with the model.
-    pub const fn rope_frequency_base(self) -> f32 {
-        match self {
-            // no rotary: learned absolute positions; the key is absent and admission requires it so ([`Self::has_rotary`])
-            Self::PolishRerankerRobertaV3F32 => 0.0,
-            Self::BielikQ4Km | Self::Bielik7BQ4Km => 1_000_000.0,
-            // Llama 3.2's base; its Llama-3 scaling travels as `rope_freqs.weight`.
-            Self::NemotronEmbed1bQ8 | Self::NemotronRerank1bQ8 => 500_000.0,
-            Self::Qwen36Nvfp4
-            | Self::Qwen3827BQ4Km
-            | Self::Qwen3827BStockQ4Km
-            | Self::Qwen3827BMxfp4
-            | Self::Qwen3827BNvfp4
-            | Self::Qwen35_08BQ4Km
-            | Self::Qwen35_4BQ4Km => 10_000_000.0,
-            // The two `qwen3` files declare different bases: the embedding model was trained on a
-            // longer rotary period than the reranker's base model.
-            Self::JinaV5SmallQ5Km
-            | Self::JinaV5SmallRetrievalQ8
-            | Self::JinaV5SmallRetrievalMlx4Bit
-            | Self::JinaV5SmallRetrievalMlx8Bit
-            | Self::JinaV5SmallTextMatchingQ8 => 3_500_000.0,
-            Self::Qwen3Reranker06BQ5Km
-            | Self::Qwen3Reranker06BQ8
-            | Self::JinaRerankerV3Q8
-            | Self::JinaRerankerV3MlxQ8
-            | Self::Qwen3Reranker4BQ8
-            | Self::Qwen3Reranker4BBf16
-            | Self::EmbeddingGemma2Q8
-            | Self::EmbeddingGemma2UdQ4KXl
-            | Self::EmbeddingGemma2UdQ5KXl
-            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
-            | Self::EmbeddingGemma2Bf16Q8
-            | Self::EmbeddingGemma2SafetensorsQ8
-            | Self::EmbeddingGemma2Mlx4Bit
-            | Self::EmbeddingGemma2Mlx5Bit
-            | Self::EmbeddingGemma2Mlx6Bit
-            | Self::EmbeddingGemma2Mlx8Bit => 1_000_000.0,
-            Self::Olmoe1b7bQ4Km => 10_000.0,
-            // the full layers' base; the sliding layers' 10,000 is `gemma4.rope.freq_base_swa`, read with
-            // the rest of the layer shape by the resident layout (ADR-0016 amendment of 2026-12-02, slice 2)
-            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => 1_000_000.0,
-        }
-    }
 }
 
 /// Decodes a 64-character hexadecimal digest written in the source into the thirty-two bytes it
@@ -2469,8 +2286,7 @@ mod tests {
     }
 
     /// **Gemma 4 E2B's QAT file is its own identity** (ADR-0016 amendment of 2026-12-02): the length, digest,
-    /// tensor count and keys of the published file, the full layers' rotary base, and the two turn stops beside
-    /// its end-of-sequence token.
+    /// tensor count and keys of the published file, and its family.
     #[test]
     fn gemma4_e2b_is_the_published_qat_file() {
         let gemma = FrozenModelProfile::Gemma4E2bQatQ4_0;
@@ -2481,29 +2297,16 @@ mod tests {
         assert_eq!(gemma.architecture(), "gemma4");
         assert_eq!(gemma.source_model_type(), "gemma4");
         assert_eq!(gemma.context_length_key(), "gemma4.context_length");
-        assert_eq!(gemma.rope_frequency_base().to_bits(), 0x4974_2400);
-        assert_eq!(gemma.rms_norm_epsilon().to_bits(), 1.0e-6_f32.to_bits());
         assert!(gemma.has_vocabulary_head() && gemma.has_rotary() && gemma.lineage().is_none());
-        assert_eq!(
-            gemma.turn_stop_tokens(),
-            &[(106, "<turn|>"), (50, "<|tool_response>")]
-        );
-        assert_eq!(gemma.expected_end_of_sequence(), Some((1, "<eos>")));
         let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
         for profile in FrozenModelProfile::ALL {
             let text = profile == gemma || profile == e4b;
             assert_eq!(profile.is_gemma4_text(), text, "{profile:?}");
-            assert_eq!(profile.turn_stop_tokens().is_empty(), !text, "{profile:?}");
-            assert_eq!(
-                profile.expected_end_of_sequence().is_none(),
-                !text,
-                "{profile:?}"
-            );
         }
     }
 
     /// **Gemma 4 E4B's QAT file is its own identity** (ADR-0016 amendment of 2026-12-02, slice 9): the length,
-    /// digest and tensor count of the published file; every key, stop and constant E2B's.
+    /// digest and tensor count of the published file; every key E2B's.
     #[test]
     fn gemma4_e4b_is_the_published_qat_file() {
         let e2b = FrozenModelProfile::Gemma4E2bQatQ4_0;
@@ -2516,20 +2319,7 @@ mod tests {
         assert_eq!(e4b.architecture(), e2b.architecture());
         assert_eq!(e4b.source_model_type(), e2b.source_model_type());
         assert_eq!(e4b.context_length_key(), e2b.context_length_key());
-        assert_eq!(
-            e4b.rope_frequency_base().to_bits(),
-            e2b.rope_frequency_base().to_bits()
-        );
-        assert_eq!(
-            e4b.rms_norm_epsilon().to_bits(),
-            e2b.rms_norm_epsilon().to_bits()
-        );
         assert!(e4b.has_vocabulary_head() && e4b.has_rotary() && e4b.lineage().is_none());
-        assert_eq!(e4b.turn_stop_tokens(), e2b.turn_stop_tokens());
-        assert_eq!(
-            e4b.expected_end_of_sequence(),
-            e2b.expected_end_of_sequence()
-        );
     }
 
     /// Moved here with the digests it decodes, unchanged, when the profiles left
@@ -2540,59 +2330,6 @@ mod tests {
         assert_eq!(BIELIK_SHA256[31], 0xa8);
         assert_eq!(QWEN_SHA256[0], 0xd6);
         assert_eq!(QWEN_SHA256[31], 0x3a);
-    }
-
-    /// The number `TF-P01-021` exists for, pinned by its exact bit pattern rather than by a decimal
-    /// rendering: two different floats can print the same, and the defect was a factor of two.
-    ///
-    /// This is not a second declaration. It is the assertion that the one declaration still answers
-    /// what it answered before it moved crates, and it fails if a later edit changes the value on
-    /// its way past.
-    #[test]
-    fn the_rotary_frequency_base_is_the_one_the_frozen_files_declare() {
-        assert_eq!(
-            FrozenModelProfile::BielikQ4Km
-                .rope_frequency_base()
-                .to_bits(),
-            0x4974_2400,
-        );
-        assert_eq!(
-            FrozenModelProfile::BielikQ4Km.rope_frequency_base(),
-            1_000_000.0
-        );
-        // The two Bielik files are different files and the same family, so they share the base and
-        // the key. Asserted rather than assumed: the backend derives one constant from the first
-        // and uses it for both.
-        assert_eq!(
-            FrozenModelProfile::Bielik7BQ4Km
-                .rope_frequency_base()
-                .to_bits(),
-            FrozenModelProfile::BielikQ4Km
-                .rope_frequency_base()
-                .to_bits()
-        );
-        assert_eq!(
-            FrozenModelProfile::Qwen3827BQ4Km
-                .rope_frequency_base()
-                .to_bits(),
-            0x4B18_9680,
-        );
-        assert_eq!(
-            FrozenModelProfile::Qwen36Nvfp4.rope_frequency_base(),
-            10_000_000.0
-        );
-
-        // Half the declared base is what the serving path built Bielik's table from for a whole
-        // round of measurements. The families must not share a magnitude or a key either, or a
-        // profile read with the other family's key would find a plausible number.
-        assert_ne!(
-            FrozenModelProfile::BielikQ4Km.rope_frequency_base(),
-            FrozenModelProfile::BielikQ4Km.rope_frequency_base() / 2.0
-        );
-        assert_ne!(
-            FrozenModelProfile::BielikQ4Km.rope_frequency_base_key(),
-            FrozenModelProfile::Qwen3827BQ4Km.rope_frequency_base_key()
-        );
     }
 
     /// The identities the frozen contract is: six profiles, six lengths, six digests, no two the
@@ -2628,18 +2365,5 @@ mod tests {
         assert_eq!(FrozenModelProfile::Qwen3Reranker06BQ5Km.tensor_count(), 310);
         assert!(FrozenModelProfile::JinaV5SmallQ5Km.is_qwen3_encoder());
         assert!(!FrozenModelProfile::Qwen3827BQ4Km.is_qwen3_encoder());
-        // The bases the two `qwen3` files declare, pinned by their bit patterns.
-        assert_eq!(
-            FrozenModelProfile::JinaV5SmallQ5Km
-                .rope_frequency_base()
-                .to_bits(),
-            0x4A55_9F80
-        );
-        assert_eq!(
-            FrozenModelProfile::Qwen3Reranker06BQ5Km
-                .rope_frequency_base()
-                .to_bits(),
-            0x4974_2400
-        );
     }
 }

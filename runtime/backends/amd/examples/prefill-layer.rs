@@ -31,10 +31,9 @@ fn model_file() -> &'static str {
 /// longest.
 const CONTEXTS: &[usize] = &[64, 128, 256];
 const EPSILON: f32 = 1.0e-5;
-/// Rotary frequency base of the profile this example admits, taken from the single place the
-/// workspace declares it. Admission proves the file agrees, so this cannot drift from the
-/// table the serving path builds.
-const ROPE_BASE: f32 = FrozenModelProfile::BielikQ4Km.rope_frequency_base();
+/// The rotary base the Bielik file this example opens declares (ADR-0070: no constant states it; `main` holds the
+/// file to this value before it builds a table from it).
+const ROPE_BASE: f32 = 1_000_000.0;
 /// The feed-forward width of the file this example opens. It is the model's, not the engine's: see
 /// `NativePrefillEngine::feed_forward`.
 const FEED_FORWARD: usize = 14_336;
@@ -453,6 +452,11 @@ fn main() -> io::Result<()> {
     // The rotation this probe checks against `rotary` on the host has to come from the same
     // base. This call was missing, and the engine used to run without it and rotate every
     // position by zero; it now refuses, which is how the omission was found.
+    if model.rope_frequency_base().to_bits() != ROPE_BASE.to_bits() {
+        return Err(io::Error::other(
+            "the file declares another rotary base than this example's",
+        ));
+    }
     engine.build_rotary_table(ROPE_BASE)?;
 
     // **The three contexts `TF-P02-031` asks for.** The same twelve checkpoints at three chunk

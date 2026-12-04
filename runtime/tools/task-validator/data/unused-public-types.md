@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-04, ADR-0070 commit 1 (a file recognised by its own metadata).** `tenta-model-formats` 67 -> **71**:
+  `recognise`'s `RecognisedModel`, `RecognisedTensor`, `TensorPart` and `RecognitionError`, which the serving host and
+  the backends' product tables name in the series' later commits, each lowering this number. `tenta-architectures` 10 ->
+  **9**: its own two-entry `ModelFamily` is deleted for `tenta-core-types`' one.
 - **2026-12-03, ADR-0016 amendment of 2026-12-02, Gemma 4 slice 6 (NVIDIA's dense program).** `tenta-execution-artifact`
   16 -> **15**: NVIDIA's Gemma 4 program reads its tables through `ResidentMetadataSource`. The scanner is unchanged.
 - **2026-12-02, ADR-0016 amendment of 2026-12-02, Gemma 4 text slice 4 (the shared runtime).** `tenta-placement-host`
@@ -1169,7 +1173,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `task-validator` — 2
 - `tenta` — 21
 - `tenta-adapters` — 16
-- `tenta-architectures` — 10
+- `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
 - `tenta-backend-amd` — 440
@@ -1194,7 +1198,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 67
+- `tenta-model-formats` — 71
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0

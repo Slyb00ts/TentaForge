@@ -17,6 +17,7 @@
 use std::any::Any;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use tenta_core_types::ModelFamily;
 use tenta_graph::{
     ChargeAmount, ConstructionChargeEvent, ConstructionChargeRequest, ConstructionChargeSite,
     ConstructionCharges, ConstructionInterrupted, ConstructionPhase, GraphError,
@@ -30,12 +31,6 @@ use tenta_model_formats::{
     FrozenModelProfile, GgufDocument, MetadataValue, ProfileError, QuantizationType, ValueType,
     validate_frozen_profile,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelFamily {
-    Bielik,
-    Qwen36,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionWeights {
@@ -743,7 +738,7 @@ fn read_architecture(
     let m = lookups.metadata_entries;
     let architecture_key = ChargeAmount::count("general.architecture".len());
     let prefix_length = ChargeAmount::count(profile.architecture().len());
-    let rotary_key = ChargeAmount::count(profile.rope_frequency_base_key().len());
+    let rotary_key = ChargeAmount::count(profile.family().key("rope.freq_base").len());
     lookups.charge(
         Event::ProfileCall,
         0,
@@ -1139,12 +1134,12 @@ fn read_architecture(
                 .into());
             }
             FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
-                ModelFamily::Bielik
+                ModelFamily::LlamaDense
             }
             FrozenModelProfile::Qwen36Nvfp4
             | FrozenModelProfile::Qwen3827BQ4Km
             | FrozenModelProfile::Qwen3827BMxfp4
-            | FrozenModelProfile::Qwen3827BNvfp4 => ModelFamily::Qwen36,
+            | FrozenModelProfile::Qwen3827BNvfp4 => ModelFamily::Qwen35Hybrid,
             FrozenModelProfile::JinaV5SmallQ5Km
             | FrozenModelProfile::Qwen3Reranker06BQ5Km
             | FrozenModelProfile::JinaV5SmallRetrievalQ8
@@ -1599,7 +1594,7 @@ mod tests {
 
     pub(super) fn synthetic_architecture(mixer: LayerMixer) -> P01Architecture {
         P01Architecture {
-            family: ModelFamily::Qwen36,
+            family: ModelFamily::Qwen35Hybrid,
             source_sha256: [1; 32],
             context_length: 16,
             embedding_length: 32,

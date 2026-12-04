@@ -39,6 +39,7 @@ pub mod frozen_model;
 pub mod hash;
 pub mod identity;
 pub mod marker;
+pub mod model_family;
 pub mod seat;
 pub mod shape;
 pub mod trust;
@@ -62,6 +63,7 @@ pub use identity::{
     StepCommitAnchor, StepCommitId, StepId, TenantId, TensorId,
 };
 pub use marker::{first_marker_match, held_suffix_offset};
+pub use model_family::ModelFamily;
 // `TF-P02-055`: one shape for both model families, in the crate every engine can reach.
 pub use shape::{
     AttentionWidths, KV_LAYOUT_MAX_LAYERS, KvLayout, LayerKind, LayerKv, ModelShape, MoeShape,

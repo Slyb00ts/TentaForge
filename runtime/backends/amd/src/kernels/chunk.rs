@@ -14244,13 +14244,16 @@ pub(crate) mod tests {
         );
     }
 
+    /// The rotary base the Bielik files declare (golden; ADR-0070 reads it from the file).
+    const BIELIK_ROPE_BASE: f32 = 1_000_000.0;
+
     /// The rotation the serving path builds has to be the rotation the exact CPU reference defines,
     /// for the base admission proved. The device table is unreachable from a test, so this checks
     /// the coefficients that go into it: rotating a vector with them by hand must reproduce
     /// `tenta_reference::rotary_interleaved` to within f32 rounding.
     #[test]
     fn the_rotary_coefficients_are_the_exact_references_rotation() {
-        let base = tenta_model_formats::FrozenModelProfile::BielikQ4Km.rope_frequency_base();
+        let base = BIELIK_ROPE_BASE;
         let input: Vec<f32> = (0..ROTARY_PAIRS * 2)
             .map(|index| ((index % 29) as f32 - 14.0) / 8.0)
             .collect();
@@ -14277,7 +14280,7 @@ pub(crate) mod tests {
     /// long before a token does. This is the defect `TF-P01-021` found, at the arithmetic.
     #[test]
     fn half_the_declared_base_is_a_different_rotation() {
-        let base = tenta_model_formats::FrozenModelProfile::BielikQ4Km.rope_frequency_base();
+        let base = BIELIK_ROPE_BASE;
         let correct: Vec<(f32, f32)> = rotary_coefficients(base, 511).collect();
         let defective: Vec<(f32, f32)> = rotary_coefficients(base / 2.0, 511).collect();
         let moved = correct

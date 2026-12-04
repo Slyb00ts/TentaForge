@@ -651,13 +651,22 @@ fn gemma4_tokenizer(profile: FrozenModelProfile, path: &str) -> Option<Tokenizer
     );
     // The chat file states `add_bos_token` and no `add_eos_token`: a beginning and no end.
     assert!(contract.add_bos && !contract.add_eos);
-    // The stops: the end-of-sequence token and the profile's two turn stops, spelled and kinded as the
-    // file has them (`<|tool_response>` is a piece the model's tooling added, the other two are markers).
+    // The stops: the end-of-sequence token and the family's two turn stops, found by spelling at the ids this
+    // release gives them and kinded as the file has them (`<|tool_response>` is a piece the model's tooling
+    // added, the other two are markers).
     let vocabulary = tokenizer.vocabulary();
-    let stops = [(EOS, "<eos>")]
+    let family = profile.family();
+    let spellings = family
+        .end_of_sequence_spelling()
         .into_iter()
-        .chain(profile.turn_stop_tokens().iter().copied());
-    for (id, spelling) in stops {
+        .chain(family.turn_stop_spellings().iter().copied());
+    assert_eq!(family.turn_stop_spellings().len(), 2);
+    for (spelling, id) in spellings.zip([EOS, 106, 50]) {
+        assert_eq!(
+            vocabulary.token_for(spelling.as_bytes()),
+            Some(id),
+            "{spelling}"
+        );
         assert_eq!(
             vocabulary.token_spelling(id),
             Ok(spelling.as_bytes()),

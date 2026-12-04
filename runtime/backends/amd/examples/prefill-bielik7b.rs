@@ -29,10 +29,9 @@ const FEED_FORWARD: usize = 11_264;
 const QUERY_HEADS: usize = 32;
 const CHECK_TOKENS: usize = 64;
 const EPSILON: f32 = 1.0e-5;
-/// Rotary frequency base of the profile this example admits, taken from the single place the
-/// workspace declares it. Admission proves the file agrees, so this cannot drift from the
-/// table the serving path builds.
-const ROPE_BASE: f32 = FrozenModelProfile::Bielik7BQ4Km.rope_frequency_base();
+/// The rotary base the Bielik file this example opens declares (ADR-0070: no constant states it; `main` holds the
+/// file to this value before it builds a table from it).
+const ROPE_BASE: f32 = 1_000_000.0;
 const HEAD_ELEMENTS: usize = 128;
 
 fn pseudo_random(seed: u64, index: usize) -> f32 {
@@ -330,6 +329,11 @@ fn main() -> io::Result<()> {
     engine.load_norm_weights(&plans)?;
     // Same base the host rotation below uses. Missing until the engine started refusing a run
     // whose coefficients were never written.
+    if model.rope_frequency_base().to_bits() != ROPE_BASE.to_bits() {
+        return Err(io::Error::other(
+            "the file declares another rotary base than this example's",
+        ));
+    }
     engine.build_rotary_table(ROPE_BASE)?;
     let states: Vec<Vec<f32>> = (0..CHECK_TOKENS)
         .map(|token| {

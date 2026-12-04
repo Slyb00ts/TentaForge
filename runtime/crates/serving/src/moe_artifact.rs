@@ -132,8 +132,9 @@ pub fn moe_block(
         Some(MetadataValue::String(value)) if value == MOE_ARCHITECTURE => {}
         _ => return Err(refusal("general.architecture is not olmoe")),
     }
-    let shape = tenta_model_formats::read_shape(document, FrozenModelProfile::Olmoe1b7bQ4Km)
-        .map_err(|error| refusal(format!("the file's shape: {error:?}")))?;
+    let shape =
+        tenta_model_formats::read_shape(document, tenta_core_types::ModelFamily::OlmoeRouted)
+            .map_err(|error| refusal(format!("the file's shape: {error:?}")))?;
     let block = MoeMetadata::olmoe();
     if shape.moe != Some(block.moe_shape()) {
         return Err(refusal(

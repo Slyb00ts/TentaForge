@@ -9,7 +9,7 @@ use crate::gguf::frozen::{
 };
 use crate::{
     FrozenModelProfile, GgufDocument, GgufError, ProfileError, TensorDescriptor,
-    frozen_rms_norm_epsilon, frozen_rope_frequency_base, validate_frozen_profile,
+    declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen_profile,
 };
 use std::fmt;
 use std::fs::File;
@@ -161,14 +161,14 @@ impl FrozenGguf {
                     original.profile_error = Some(cause);
                     return Err(FrozenInterrupted::Profile);
                 }
-                match frozen_rope_frequency_base(document, original.profile) {
+                match declared_rope_frequency_base(document, original.profile.family()) {
                     Ok(value) => original.rope_frequency_base = Some(value),
                     Err(cause) => {
                         original.profile_error = Some(cause);
                         return Err(FrozenInterrupted::Profile);
                     }
                 }
-                match frozen_rms_norm_epsilon(document, original.profile) {
+                match declared_rms_norm_epsilon(document, original.profile.family()) {
                     Ok(value) => original.rms_norm_epsilon = Some(value),
                     Err(cause) => {
                         original.profile_error = Some(cause);
@@ -349,7 +349,7 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// the architecture prefix the profile names, and a model with no recurrence is a schedule of
     /// full attention rather than a separate kind of thing.
     pub fn shape(&self) -> Result<tenta_core_types::ModelShape, PayloadError> {
-        crate::read_shape(self.document, self.profile)
+        crate::read_shape(self.document, self.profile.family())
             .map_err(|error| PayloadError::Shape(error.to_string()))
     }
 

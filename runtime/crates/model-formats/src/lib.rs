@@ -15,6 +15,7 @@ mod hf;
 mod json;
 mod mlx;
 mod profile;
+mod recognise;
 mod safetensors;
 mod shape;
 mod whisper_ggml;
@@ -59,7 +60,7 @@ pub use hf::{
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
 pub use profile::{
-    ProfileError, frozen_rms_norm_epsilon, frozen_rope_frequency_base, validate_frozen_profile,
+    ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen_profile,
 };
 // `FrozenModelProfile` is defined in `tenta-core-types` and re-exported here, so every reader of
 // this crate keeps the one path it has always used and there is still exactly one definition of the
@@ -67,6 +68,10 @@ pub use profile::{
 pub use mlx::{
     MlxError, MlxMode, MlxQuantization, MlxQuantizedTensor, MlxSetting, mlx_quantized_tensors,
     read_mlx_quantization,
+};
+pub use recognise::{
+    MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor, RecognitionError,
+    TensorPart, recognise,
 };
 pub use safetensors::{
     SafetensorsBudget, SafetensorsCollectionLimits, SafetensorsFileSet, SafetensorsMember,

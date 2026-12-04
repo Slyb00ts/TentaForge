@@ -1,11 +1,11 @@
 // =============================================================================
 // File: shape.rs
-// Description: Reading a model's declared shape out of its own metadata, under the architecture prefix its profile names. The shape itself is `tenta_core_types::ModelShape`; this is the half that knows GGUF.
-// Example: let shape = read_shape(&document, profile)?;
+// Description: Reading a model's declared shape out of its own metadata, under the architecture prefix its family names. The shape itself is `tenta_core_types::ModelShape`; this is the half that knows GGUF.
+// Example: let shape = read_shape(&document, ModelFamily::Qwen35Hybrid)?;
 // =============================================================================
 
 use crate::gguf::{GgufDocument, MetadataValue};
-use tenta_core_types::{FrozenModelProfile, ModelShape, RecurrenceShape};
+use tenta_core_types::{ModelFamily, ModelShape, RecurrenceShape};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShapeError {
@@ -13,6 +13,9 @@ pub enum ShapeError {
     Missing(String),
     /// Two declarations of the same fact disagree.
     Inconsistent(&'static str),
+    /// A key of another family's geometry (a recurrence, prediction blocks, routed experts) that this family's file
+    /// must not declare (ADR-0070): read, it would turn the file into a shape its tensors were never checked against.
+    Foreign(String),
 }
 
 impl std::fmt::Display for ShapeError {
@@ -20,6 +23,10 @@ impl std::fmt::Display for ShapeError {
         match self {
             Self::Missing(key) => write!(formatter, "{key} is missing or has the wrong type"),
             Self::Inconsistent(what) => write!(formatter, "the model declares {what}"),
+            Self::Foreign(key) => write!(
+                formatter,
+                "{key} belongs to another family's geometry; this family's file declares none"
+            ),
         }
     }
 }
@@ -168,7 +175,7 @@ fn read_stream(
     Ok(Some(stream))
 }
 
-/// Reads the shape a file declares, under the architecture prefix its profile names.
+/// Reads the shape a file declares, under the architecture prefix its family names.
 /// **The residual-stream block a file of architecture `architecture` declares**, read by the one
 /// rule [`read_shape`] reads it by (ABI 47, ADR-0068 section 13.1): for a file no frozen profile
 /// names yet, as the routed-stream producer reads Qwen3.8-Flash-Next's converted file. The decoder
@@ -186,17 +193,44 @@ pub fn read_stream_shape(
     read_stream(document, &key, layers)
 }
 
-pub fn read_shape(
+/// **Refuses a key of another family's geometry** (ADR-0070): a recurrence (`full_attention_interval`, `ssm.*`) outside
+/// the hybrid, prediction blocks (`nextn_predict_layers`) outside the hybrid, routed experts (`expert_*`,
+/// `leading_dense_block_count`) outside OLMoE. Each family reads only its own keys.
+///
+/// # Errors
+///
+/// [`ShapeError::Foreign`] naming the first such key.
+pub(crate) fn refuse_foreign_geometry(
     document: &GgufDocument,
-    profile: FrozenModelProfile,
-) -> Result<ModelShape, ShapeError> {
-    let architecture = profile.architecture();
+    family: ModelFamily,
+) -> Result<(), ShapeError> {
+    let prefix = format!("{}.", family.architecture());
+    for entry in document.metadata_entries() {
+        let Some(suffix) = entry.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let recurrence = suffix == "full_attention_interval" || suffix.starts_with("ssm.");
+        let prediction = suffix == "nextn_predict_layers";
+        let experts = suffix.starts_with("expert_") || suffix == "leading_dense_block_count";
+        if (recurrence && !family.has_recurrence())
+            || (prediction && !family.has_prediction_blocks())
+            || (experts && !family.routes_experts())
+        {
+            return Err(ShapeError::Foreign(entry.key.clone()));
+        }
+    }
+    Ok(())
+}
+
+pub fn read_shape(document: &GgufDocument, family: ModelFamily) -> Result<ModelShape, ShapeError> {
+    refuse_foreign_geometry(document, family)?;
+    let architecture = family.architecture();
     let key = |suffix: &str| format!("{architecture}.{suffix}");
     // **An absent key width is the model width over the query heads** for the one family that writes
     // none (OLMoE, ADR-0066: sixteen heads of 2,048 / 16); every other profile still requires the key.
     let head_dim = match optional_unsigned(document, &key("attention.key_length"))? {
         Some(width) => width,
-        None if profile == FrozenModelProfile::Olmoe1b7bQ4Km => {
+        None if family == ModelFamily::OlmoeRouted => {
             let heads = unsigned(document, &key("attention.head_count"))?;
             unsigned(document, &key("embedding_length"))?
                 .checked_div(heads)
@@ -212,10 +246,10 @@ pub fn read_shape(
             ));
         }
         Some(_) => {}
-        None if profile == FrozenModelProfile::Olmoe1b7bQ4Km => {}
+        None if family == ModelFamily::OlmoeRouted => {}
         None => return Err(ShapeError::Missing(key("attention.value_length"))),
     }
-    let kv_heads = if profile.is_embedding_gemma2() {
+    let kv_heads = if family == ModelFamily::GemmaEmbedding2 {
         gemma_full_kv_heads(document)?
     } else {
         unsigned(document, &key("attention.head_count_kv"))?
@@ -225,7 +259,7 @@ pub fn read_shape(
     // writes no `rope.dimension_count` (TF-P02-079). A key of any other type is still refused.
     // **A shape with learned absolute positions rotates nothing** (the post-norm encoder, ADR-0043 amendment of
     // 2026-12-01): its file states no rotary key, so its rotary width is zero and its base the identity's own.
-    let rotary_dim = if profile.has_rotary() {
+    let rotary_dim = if family.has_rotary() {
         optional_unsigned(document, &key("rope.dimension_count"))?.unwrap_or(head_dim)
     } else {
         0
@@ -233,7 +267,12 @@ pub fn read_shape(
     // **The recurrence is present exactly when the file declares its interval.** A dense
     // transformer declares no `ssm.*` and no interval, and that is the whole of the difference
     // between the two families as far as a plan builder is concerned.
-    let recurrence = match optional_unsigned(document, &key("full_attention_interval"))? {
+    let interval = if family.has_recurrence() {
+        Some(unsigned(document, &key("full_attention_interval"))?)
+    } else {
+        None
+    };
+    let recurrence = match interval {
         None => None,
         Some(0) => {
             return Err(ShapeError::Inconsistent(
@@ -300,7 +339,12 @@ pub fn read_shape(
     // (ADR-0066): the experts a layer holds, the ones a token uses, the width of one, shared
     // experts when declared, and how many layers are routed (every layer after the leading dense
     // ones; a file that declares none of those has every layer routed).
-    let moe = match optional_unsigned(document, &key("expert_count"))? {
+    let experts = if family.routes_experts() {
+        Some(unsigned(document, &key("expert_count"))?)
+    } else {
+        None
+    };
+    let moe = match experts {
         None => None,
         Some(0) => {
             return Err(ShapeError::Inconsistent("an expert count of zero"));
@@ -371,24 +415,18 @@ pub fn read_shape(
             .checked_mul(head_dim)
             .ok_or(ShapeError::Inconsistent("a cache row wider than memory"))?,
         rotary_dim,
-        rope_base: if profile.has_rotary() {
+        // learned absolute positions rotate nothing: no base
+        rope_base: if family.has_rotary() {
             floating(document, &key("rope.freq_base"))?
         } else {
-            profile.rope_frequency_base()
+            0.0
         },
         // a post-norm encoder's LayerNorm epsilon travels under its own key
-        epsilon: floating(
-            document,
-            &if profile.has_rotary() {
-                key("attention.layer_norm_rms_epsilon")
-            } else {
-                profile.rms_norm_epsilon_key().to_owned()
-            },
-        )?,
+        epsilon: floating(document, &key(family.epsilon_suffix()))?,
         context: unsigned(document, &key("context_length"))?,
         // **A tied head reads its vocabulary off the embedding**: a file with no `output.weight`
         // projects through `token_embd.weight` (TF-P02-079), whose rows are the same tokens.
-        vocabulary: if profile.is_embedding_gemma2() {
+        vocabulary: if family == ModelFamily::GemmaEmbedding2 {
             &["token_embd.weight"][..]
         } else {
             &["output.weight", "token_embd.weight"][..]
@@ -531,8 +569,7 @@ mod tests {
                 }
             })
         };
-        let read =
-            |document: &GgufDocument| read_shape(document, FrozenModelProfile::EmbeddingGemma2Q8);
+        let read = |document: &GgufDocument| read_shape(document, ModelFamily::GemmaEmbedding2);
         assert_eq!(read(&gemma_document(|_| {})).unwrap().stream, None);
         assert_eq!(
             read(&with_stream(Some(("present", 0)))).unwrap().stream,
@@ -578,7 +615,7 @@ mod tests {
     #[test]
     fn gemma_vocabulary_is_read_from_embedding_and_attention_is_declared_per_layer() {
         let document = gemma_document(|_| {});
-        let shape = read_shape(&document, FrozenModelProfile::EmbeddingGemma2Q8).unwrap();
+        let shape = read_shape(&document, ModelFamily::GemmaEmbedding2).unwrap();
         assert_eq!(shape.vocabulary, 32);
         // a file's shape states no per-layer key/value layout (ADR-0016 amendment of 2026-12-02, slice 4): only kind
         // 16's block does, so every pricing road reads a file's shape as before
@@ -619,7 +656,7 @@ mod tests {
                 };
             });
             assert!(
-                read_shape(&document, FrozenModelProfile::EmbeddingGemma2Q8).is_err(),
+                read_shape(&document, ModelFamily::GemmaEmbedding2).is_err(),
                 "change {change}"
             );
         }
@@ -796,11 +833,11 @@ mod tests {
     }
 
     /// **A post-norm encoder's shape rotates nothing and reads its LayerNorm epsilon** (the Polish
-    /// reranker): rotary width zero, the identity's base of zero, the epsilon from
+    /// reranker): rotary width zero, a base of zero, the epsilon from
     /// `attention.layer_norm_epsilon`; a file with no epsilon is refused.
     #[test]
     fn a_post_norm_encoder_has_no_rotary_and_its_own_epsilon() {
-        let profile = FrozenModelProfile::PolishRerankerRobertaV3F32;
+        let profile = ModelFamily::RobertaPostNorm;
         let shape = read_shape(
             roberta(&[("roberta.attention.layer_norm_epsilon", 1.0e-5)]).document(),
             profile,
@@ -824,7 +861,7 @@ mod tests {
     /// **A prediction head is a block of the file and not a layer of the decoder.**
     #[test]
     fn prediction_heads_are_not_decoder_layers() {
-        let profile = FrozenModelProfile::Qwen36Nvfp4;
+        let profile = ModelFamily::Qwen35Hybrid;
         assert_eq!(
             read_shape(qwen35(64, None).document(), profile)
                 .expect("shape")
@@ -858,8 +895,10 @@ mod tests {
             .expect("original encoded metadata key")
     }
 
+    /// **A hybrid file without its interval is refused, never read as a dense model** (ADR-0070): each family reads only
+    /// its own geometry, and the hybrid's requires its recurrence.
     #[test]
-    fn absent_recurrence_interval_remains_dense() {
+    fn a_hybrid_without_its_interval_is_refused() {
         let original = qwen35_with(64, None, false, |bytes| {
             let at = metadata_offset(bytes, "qwen35.full_attention_interval");
             let end = at + "qwen35.full_attention_interval".len() + 8;
@@ -868,11 +907,9 @@ mod tests {
             count.copy_from_slice(&bytes[16..24]);
             bytes[16..24].copy_from_slice(&(u64::from_le_bytes(count) - 1).to_le_bytes());
         });
-        assert!(
-            read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4)
-                .expect("absent interval is a dense declaration")
-                .recurrence
-                .is_none()
+        assert_eq!(
+            read_shape(original.document(), ModelFamily::Qwen35Hybrid),
+            Err(ShapeError::Missing("qwen35.full_attention_interval".into()))
         );
     }
 
@@ -880,14 +917,14 @@ mod tests {
     fn a_tied_head_reads_its_vocabulary_off_the_embedding() {
         let tied = qwen35_headed("token_embd.weight", 64, None, false, |_| {});
         assert_eq!(
-            read_shape(tied.document(), FrozenModelProfile::Qwen36Nvfp4)
+            read_shape(tied.document(), ModelFamily::Qwen35Hybrid)
                 .expect("a tied head")
                 .vocabulary,
             1
         );
         let neither = qwen35_headed("blk.0.ffn_up.weight", 64, None, false, |_| {});
         assert_eq!(
-            read_shape(neither.document(), FrozenModelProfile::Qwen36Nvfp4),
+            read_shape(neither.document(), ModelFamily::Qwen35Hybrid),
             Err(ShapeError::Inconsistent(
                 "no output head this runtime can read a vocabulary from"
             ))
@@ -904,7 +941,7 @@ mod tests {
             count.copy_from_slice(&bytes[16..24]);
             bytes[16..24].copy_from_slice(&(u64::from_le_bytes(count) - 1).to_le_bytes());
         });
-        let shape = read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4)
+        let shape = read_shape(original.document(), ModelFamily::Qwen35Hybrid)
             .expect("an absent rotary width is declared by the head width");
         assert_eq!(shape.rotary_dim, shape.head_dim);
         assert_eq!(shape.rotary_dim, 256);
@@ -918,7 +955,7 @@ mod tests {
             bytes[at..at + 4].copy_from_slice(&(ValueType::Float32 as u32).to_le_bytes());
         });
         assert_eq!(
-            read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4),
+            read_shape(original.document(), ModelFamily::Qwen35Hybrid),
             Err(ShapeError::Missing(
                 "qwen35.rope.dimension_count".to_owned()
             ))
@@ -933,7 +970,7 @@ mod tests {
             bytes[at..at + 4].copy_from_slice(&(ValueType::Float32 as u32).to_le_bytes());
         });
         assert_eq!(
-            read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4),
+            read_shape(original.document(), ModelFamily::Qwen35Hybrid),
             Err(ShapeError::Missing(
                 "qwen35.full_attention_interval".to_owned()
             ))
@@ -955,7 +992,7 @@ mod tests {
             replace_unsigned64(bytes, "qwen35.ssm.time_step_rank", u64::MAX);
         });
         assert_eq!(
-            read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4),
+            read_shape(original.document(), ModelFamily::Qwen35Hybrid),
             Err(ShapeError::Inconsistent(
                 "a recurrence width wider than memory"
             ))
@@ -970,7 +1007,7 @@ mod tests {
             replace_unsigned64(bytes, "qwen35.attention.head_count", u64::MAX);
         });
         assert_eq!(
-            read_shape(original.document(), FrozenModelProfile::Qwen36Nvfp4),
+            read_shape(original.document(), ModelFamily::Qwen35Hybrid),
             Err(ShapeError::Inconsistent("a cache row wider than memory"))
         );
     }
