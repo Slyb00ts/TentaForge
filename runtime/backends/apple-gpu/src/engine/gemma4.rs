@@ -51,8 +51,6 @@ pub(crate) const GEMMA4_W8A8_REFUSED: &str = "Gemma 4's program of the Metal den
 /// The disk tier's stream window is the Llama-family walk's.
 pub(crate) const GEMMA4_DISK_TIER_REFUSED: &str =
     "Gemma 4's program of the Metal dense engine reads no key/value disk tier (no stream window)";
-/// No verify pass: Gemma 4 is served without a drafter.
-pub(crate) const GEMMA4_VERIFY_REFUSED: &str = "Gemma 4's program of the Metal dense engine runs no verify pass (it is served without a drafter)";
 /// The pool's cache is half precision: Gemma 4's attention reads half rows (`--kv-cache fp8` is refused by the block word
 /// first).
 pub(crate) const GEMMA4_FP8_CACHE_REFUSED: &str =
@@ -440,12 +438,16 @@ enum RunAttention {
         length: usize,
         follows: bool,
     },
+    /// The decode partials and their combine over a run's rows (or a verify's piece of them). `in_turn`: a verify's
+    /// piece whose partials share one region with the other pieces of the layer, so its partials and its combine are
+    /// encoded in order, one piece after another.
     Decode {
         run: usize,
         shape: Gemma4AttentionShape,
         at: usize,
         length: usize,
         partials_at: usize,
+        in_turn: bool,
     },
 }
 
@@ -459,12 +461,18 @@ struct Span {
 }
 
 /// **Every run's attention of a layer** of heads of `width` at the pool place `offset` (a sliding layer's `window`):
-/// the shapes and the partials' places, and the partials' bytes the layer asks.
+/// the shapes and the partials' places, and the partials' bytes the layer asks. A verify (`verify`) reads every run as
+/// a step's rows do (the partials and their combine, never the prompt walk), so each of its rows is a step's bits; where
+/// its runs' partials together pass the kept bound ([`crate::placement::PASS_PARTIALS_KEPT_BYTES`], the priced role
+/// 15), each run is cut into pieces of rows within it (one row at least) taken in turn over one region, so a verify's
+/// partials are never more than that bound or one row's. A row's partials and combine read its own position alone, so
+/// a piece answers its rows' bits.
 fn layer_attention(
     paging: crate::shape::KvPaging,
     (query_heads, kv_heads): (u32, u32),
     (width, offset, window): (u32, u32, Option<u32>),
     spans: &[Span],
+    verify: bool,
 ) -> AppleResult<(Vec<RunAttention>, usize)> {
     let row_bytes = query_heads as usize * width as usize * 4;
     let bound = crate::capability::prompt_attention_bound();
@@ -485,7 +493,7 @@ fn layer_attention(
                 window,
             )
         };
-        if span.count >= ATTENTION_PROMPT_MIN_ROWS {
+        if !verify && span.count >= ATTENTION_PROMPT_MIN_ROWS {
             let piece_rows =
                 crate::kv_stream::prompt_attention_pieces(tokens, query_heads, width, bound);
             let mut done = 0_u32;
@@ -508,11 +516,53 @@ fn layer_attention(
                 at: span.offset * row_bytes,
                 length: span.count * row_bytes,
                 partials_at: partials_end,
+                in_turn: false,
             });
             partials_end += decode.partials_bytes().next_multiple_of(256);
         }
     }
-    Ok((out, partials_end))
+    let kept = crate::placement::PASS_PARTIALS_KEPT_BYTES as usize;
+    if !verify || partials_end <= kept {
+        return Ok((out, partials_end));
+    }
+    // **a verify past the kept bound: each run in pieces of rows within it, in turn over one region**
+    let mut pieces = Vec::with_capacity(out.len());
+    let mut widest = 0_usize;
+    for (run, span) in spans.iter().enumerate() {
+        let (tokens, history) = (
+            narrow(span.count, "tokens")?,
+            narrow(span.first, "position")?,
+        );
+        let shape = |tokens: u32, history: u32| {
+            Gemma4AttentionShape::new(
+                paging,
+                (query_heads, kv_heads, width),
+                tokens,
+                history,
+                offset,
+                window,
+            )
+        };
+        // a row's partials at the run's farthest position bound every row's of the run
+        let one_row = shape(1, history + tokens - 1)?.partials_bytes().max(1);
+        let piece_rows = narrow((kept / one_row).max(1), "piece rows")?;
+        let mut done = 0_u32;
+        while done < tokens {
+            let piece = (tokens - done).min(piece_rows);
+            let decode = shape(piece, history + done)?;
+            pieces.push(RunAttention::Decode {
+                run,
+                shape: decode,
+                at: (span.offset + done as usize) * row_bytes,
+                length: piece as usize * row_bytes,
+                partials_at: 0,
+                in_turn: true,
+            });
+            widest = widest.max(decode.partials_bytes().next_multiple_of(256));
+            done += piece;
+        }
+    }
+    Ok((pieces, widest))
 }
 
 /// Encodes `build` ordered where it is the first of its group, beside the group's others after.
@@ -559,7 +609,7 @@ impl DenseEngine {
             .iter()
             .map(|&(seat, _, tokens)| (seat, tokens))
             .collect();
-        self.run_gemma4_pass(device, arena, &runs, picked)
+        self.run_gemma4_pass(device, arena, &runs, false, picked)
     }
 
     /// Turns the prefill skip off or on (tests: the rows read answer the same bits either way).
@@ -580,15 +630,18 @@ impl DenseEngine {
         }
     }
 
-    /// **One pass of Gemma 4's program over one run per seat** (`run_pass`'s, never a verify): the shared admission and
-    /// commit around Gemma 4's walk ([`Gemma4Program`]'s order), the last row of each run answered by the engine's
-    /// picks; a pass whose picks answer nothing runs no head and stops at the skip.
+    /// **One pass of Gemma 4's program over one run per seat** (`run_pass`'s): the shared admission and commit around
+    /// Gemma 4's walk ([`Gemma4Program`]'s order), the last row of each run answered by the engine's picks; a pass whose
+    /// picks answer nothing runs no head and stops at the skip. **A verify** (`verify`) answers every row of every run,
+    /// in run then row order, each bit for bit what a step of that token at that position answers: the multi-row
+    /// products, a step's attention for every run, no skip.
     #[allow(clippy::too_many_lines)]
     pub(super) fn run_gemma4_pass(
         &mut self,
         device: &MetalDevice,
         arena: &ArenaView<'_>,
         runs: &[(usize, &[u32])],
+        verify: bool,
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
         let (infos, tokens) = self.admit_pass(device, runs)?;
@@ -597,7 +650,7 @@ impl DenseEngine {
         self.half_ready.set(false);
         self.half_given.set(false);
         self.i8_ready.set(false);
-        self.rows_mode = runs.len() > 1;
+        self.rows_mode = verify || runs.len() > 1;
         let figures = self.gemma4()?.figures();
         let Figures {
             hidden,
@@ -610,7 +663,7 @@ impl DenseEngine {
             ..
         } = figures;
         let wide = layer_count * per_layer;
-        let answered = runs.len();
+        let answered = if verify { count } else { runs.len() };
         let picked = picked.get(..answered.min(picked.len())).unwrap_or(&[]);
         let headless = Pick::none_answered(picked);
         crate::platform::count_headless(headless);
@@ -638,7 +691,7 @@ impl DenseEngine {
             // where the skip compacts the rows: a pass of one row a run has nothing to compact
             let skip_at = program
                 .skip_from
-                .filter(|_| program.skip && (count > answered || headless));
+                .filter(|_| !verify && program.skip && (count > answered || headless));
             let mut plans = Vec::with_capacity(layer_count);
             let mut partials_bytes = 0_usize;
             for (index, layer) in program.layers.iter().enumerate() {
@@ -659,6 +712,7 @@ impl DenseEngine {
                         layer.sliding.then_some(program.window),
                     ),
                     spans,
+                    verify,
                 )?;
                 partials_bytes = partials_bytes.max(bytes);
                 plans.push(plan);
@@ -1053,6 +1107,39 @@ impl DenseEngine {
                             at,
                             length,
                             partials_at,
+                            in_turn: true,
+                        } => {
+                            // a verify's piece over the shared region: its partials, then its combine, in order
+                            let table = tables[run];
+                            let partials_length = shape.partials_bytes();
+                            batch.encode(move |set| {
+                                let ([query, keys, values], [partials]) =
+                                    set.slots([query, keys, values], [partials_slot])?;
+                                kernels.gemma4_attention_partials(
+                                    shape,
+                                    (MetalView::new(query, at, length)?, table),
+                                    (keys, values),
+                                    MetalViewMut::new(partials, partials_at, partials_length)?,
+                                )
+                            })?;
+                            batch.encode(move |set| {
+                                let ([partials], [output]) =
+                                    set.slots([partials_slot], [attended])?;
+                                kernels.gemma4_attention_combine(
+                                    shape,
+                                    MetalView::new(partials, partials_at, partials_length)?,
+                                    MetalViewMut::new(output, at, length)?,
+                                )
+                            })?;
+                            first_dispatch = true;
+                        }
+                        RunAttention::Decode {
+                            run,
+                            shape,
+                            at,
+                            length,
+                            partials_at,
+                            in_turn: false,
                         } => {
                             let table = tables[run];
                             let partials_length = shape.partials_bytes();
@@ -1076,6 +1163,7 @@ impl DenseEngine {
                         at,
                         length,
                         partials_at,
+                        in_turn: false,
                         ..
                     } = *attention
                     {
@@ -1204,12 +1292,24 @@ impl DenseEngine {
                 let last_norm = RmsNormShape::new(1, narrow(hidden, "width")?, epsilon)?;
                 let output_norm = &this.output_norm;
                 let mut first_dispatch = true;
-                for (run, info) in infos.iter().enumerate() {
-                    let last = if compacted {
-                        run
-                    } else {
-                        info.offset + info.count - 1
-                    };
+                // the rows answered, each with its place among the answers: every row of a verify, else each run's last
+                let answer_rows: Vec<(usize, usize)> = if verify {
+                    (0..count).map(|row| (row, row)).collect()
+                } else {
+                    infos
+                        .iter()
+                        .enumerate()
+                        .map(|(run, info)| {
+                            let last = if compacted {
+                                run
+                            } else {
+                                info.offset + info.count - 1
+                            };
+                            (run, last)
+                        })
+                        .collect()
+                };
+                for (run, last) in answer_rows {
                     grouped(&mut batch, &mut first_dispatch, move |set| {
                         let ([input], [output]) = set.slots([hidden_slot], [last_normed])?;
                         kernels.rms_norm_f32(

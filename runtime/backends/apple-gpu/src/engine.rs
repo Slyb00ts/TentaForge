@@ -1524,12 +1524,7 @@ impl DenseEngine {
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
         if matches!(self.program, EngineProgram::Gemma4(_)) {
-            if verify {
-                return Err(AppleRefusal::NotComputed(
-                    gemma4::GEMMA4_VERIFY_REFUSED.to_owned(),
-                ));
-            }
-            return self.run_gemma4_pass(device, arena, runs, picked);
+            return self.run_gemma4_pass(device, arena, runs, verify, picked);
         }
         let (infos, tokens) = self.admit_pass(device, runs)?;
         let count = tokens.len();
@@ -2340,12 +2335,6 @@ impl DenseEngine {
 
     /// What a verify of `tokens` from `first` on `seat` must satisfy, decided before anything moves.
     fn check_verify(&self, seat: usize, first: usize, tokens: &[u32]) -> AppleResult<()> {
-        // **Gemma 4 is served without a drafter, so with no verify pass** (refused by name before anything moves)
-        if matches!(self.program, EngineProgram::Gemma4(_)) {
-            return Err(AppleRefusal::NotComputed(
-                gemma4::GEMMA4_VERIFY_REFUSED.to_owned(),
-            ));
-        }
         self.pool.admit(seat)?;
         if self.verify_pending(seat) {
             return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));

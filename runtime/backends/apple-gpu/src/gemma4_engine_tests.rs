@@ -2,8 +2,9 @@
 // File: gemma4_engine_tests.rs
 // Description: Gemma 4 E2B's text decoder as a program of the Apple GPU's dense engine (ADR-0016 amendment of
 //              2026-12-02, slice 7): its logits held to the CPU oracle within twice the oracle's own drift, a row's bits
-//              alone and in a batch (past the prefill skip too), whole and cut, the golden digests of the opened device
-//              class, and the refusals a Gemma 4 engine answers by name before any effect.
+//              alone and in a batch (past the prefill skip too), whole and cut, a verify's rows a step's and its partial
+//              commit a rewind, the golden digests of the opened device class, and the refusals a Gemma 4 engine answers
+//              by name before any effect.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_engine -- --include-ignored
 // =============================================================================
 
@@ -17,7 +18,7 @@
 use super::*;
 use crate::engine::gemma4::{
     GEMMA4_DISK_TIER_REFUSED, GEMMA4_DRAFTER_REFUSED, GEMMA4_FP8_CACHE_REFUSED,
-    GEMMA4_LLAMA_ONLY_REFUSED, GEMMA4_VERIFY_REFUSED, GEMMA4_W8A8_REFUSED,
+    GEMMA4_LLAMA_ONLY_REFUSED, GEMMA4_W8A8_REFUSED,
 };
 use crate::engine::{ArenaView, DenseEngine, Pick};
 use crate::hybrid::DrafterHost as _;
@@ -655,13 +656,12 @@ fn gemma4_e2b_answers_its_device_classs_golden_digests() {
     }
 }
 
-/// **What a Gemma 4 engine refuses by name, before any effect**: a cache in FP8 at the cut; a verify pass alone and in a
-/// batch (a seat holding 7 positions still holds 7); the W8A8 prompt product (turned off it answers); the disk tier and
-/// its stream window; a DFlash drafter; the Llama-family plan. A step after them answers the bits of the same step on an
-/// engine that was never asked.
+/// **What a Gemma 4 engine refuses by name, before any effect**: a cache in FP8 at the cut; the W8A8 prompt product
+/// (turned off it answers); the disk tier and its stream window; a DFlash drafter; the Llama-family plan. A step after
+/// them answers the bits of the same step on an engine that was never asked.
 ///
-/// **Mutation.** Let `check_verify` run the walk before it refuses, or the disk tier attach a store first: the seat moves
-/// or the step after answers other bits, and this fails.
+/// **Mutation.** Let the disk tier attach a store first, or `set_prompt_int8` turn the product on before it refuses: the
+/// step after answers other bits, and this fails.
 #[test]
 #[ignore = "opens the Metal device"]
 fn a_gemma4_engine_refuses_by_name_before_any_effect() {
@@ -694,21 +694,6 @@ fn a_gemma4_engine_refuses_by_name_before_any_effect() {
     engine
         .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Nothing)
         .expect("the prompt");
-    let verify = |outcome: Result<_, AppleRefusal>| {
-        assert!(
-            matches!(&outcome, Err(AppleRefusal::NotComputed(why)) if why == GEMMA4_VERIFY_REFUSED),
-            "{:?}",
-            outcome.map(|_| ())
-        );
-    };
-    verify(engine.verify_from(device, &arena, 0, 7, &[5, 6], &[Pick::Logits; 2]));
-    verify(engine.verify_batch(
-        device,
-        &arena,
-        &[(0, 7, &[5_u32, 6][..]), (1, 0, &[7_u32, 8][..])],
-        &[Pick::Logits; 4],
-    ));
-    assert_eq!(engine.seats().held(0), 7, "a refused verify moved the seat");
     assert!(matches!(
         engine.set_prompt_int8(true),
         Err(AppleRefusal::PrecisionRefused(why)) if why == GEMMA4_W8A8_REFUSED
@@ -732,4 +717,169 @@ fn a_gemma4_engine_refuses_by_name_before_any_effect() {
         .expect("the step after the refusals")
         .rows;
     assert_eq!(bits(&got), bits(&want[1]), "the step after the refusals");
+}
+
+/// **A verify's rows are a step's, and its partial commit rewinds** (group 22, the n-gram speculation's word): on a seat
+/// holding 500 positions, a verify of 32 rows (500 to 531, across the sliding window's 512, the most rows a verify takes)
+/// answers every row bit for bit what 32 single steps of the same tokens answer, logits and greedy picks; a verify of 5
+/// rows the same. A commit of 3 of the 5 rows leaves the seat at 503, and a step of another token there answers the bits
+/// of a seat that stepped those 3 tokens and that token alone. A verify of two seats in one pass answers each seat's rows
+/// of its verify alone.
+///
+/// **Mutation.** Leave the pool's held positions at a verify's end on a partial commit (`commit_verified` without its
+/// truncation): the seat holds 532 where it must hold 500, and this fails (run). A verify of 32 rows here passes the
+/// partials' kept bound on the full layers, so it is cut into pieces of 28 and 4 rows: a piece read from its run's first
+/// position instead of its own fails at row 28 (run). Answering each run's last row alone fails the row count. A verify that takes the prompt walk for its 32 rows, or the single-row products, still answers these
+/// bits on the M5 (both run): the step's road is kept for a verify as the Llama program keeps it, not because these rows
+/// tell them apart.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_gemma4_verify_answers_a_steps_rows_and_its_partial_commit_rewinds() {
+    const HELD: usize = 500;
+    const ROWS: usize = 32;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
+    let arena = arena(&weights);
+    let vocabulary = image.vocabulary();
+    let held = prompt(51, HELD);
+    let drafted = prompt(52, ROWS + 1)[1..].to_vec();
+    // the reference: one step a token, logits and greedy picks
+    let steps = |engine: &mut DenseEngine, seat: usize, tokens: &[u32], pick: Pick| {
+        engine
+            .step_from(device, &arena, seat, 0, &held, PASS, Pick::Nothing)
+            .expect("the prompt");
+        tokens
+            .iter()
+            .map(|&token| {
+                engine
+                    .step(device, &arena, seat, &[token], pick)
+                    .expect("a step")
+            })
+            .collect::<Vec<_>>()
+    };
+    let want_rows: Vec<Vec<u32>> = steps(&mut engine, 0, &drafted, Pick::Logits)
+        .iter()
+        .map(|answer| bits(&answer.rows))
+        .collect();
+    let want_picks: Vec<_> = steps(&mut engine, 0, &drafted, Pick::Greedy)
+        .into_iter()
+        .flat_map(|answer| answer.picks)
+        .collect();
+    for rows in [ROWS, 5] {
+        engine
+            .step_from(device, &arena, 0, 0, &held, PASS, Pick::Nothing)
+            .expect("the prompt");
+        let got = engine
+            .verify_from(
+                device,
+                &arena,
+                0,
+                HELD,
+                &drafted[..rows],
+                &vec![Pick::Logits; rows],
+            )
+            .expect("the verify");
+        assert_eq!(got.rows.len(), rows * vocabulary);
+        for (row, want) in want_rows.iter().take(rows).enumerate() {
+            assert_eq!(
+                &bits(&got.rows[row * vocabulary..(row + 1) * vocabulary]),
+                want,
+                "row {row} of a verify of {rows}"
+            );
+        }
+        engine.commit_verified(0, 0).expect("the commit of none");
+        assert_eq!(engine.seats().held(0), HELD);
+        let picked = engine
+            .verify_from(
+                device,
+                &arena,
+                0,
+                HELD,
+                &drafted[..rows],
+                &vec![Pick::Greedy; rows],
+            )
+            .expect("the picked verify");
+        assert_eq!(
+            picked.picks,
+            want_picks[..rows],
+            "the picks of a verify of {rows}"
+        );
+        engine.commit_verified(0, rows).expect("the whole commit");
+        assert_eq!(engine.seats().held(0), HELD + rows);
+    }
+    println!(
+        "a verify of {ROWS} and of 5 rows from {HELD}: every row's logits and pick a step's bits"
+    );
+
+    // a partial commit: 3 of 5 kept, then another token at 503
+    const OTHER: u32 = 4_321;
+    engine
+        .step_from(device, &arena, 0, 0, &held, PASS, Pick::Nothing)
+        .expect("the prompt");
+    engine
+        .verify_from(device, &arena, 0, HELD, &drafted[..5], &[Pick::Logits; 5])
+        .expect("the verify");
+    engine.commit_verified(0, 3).expect("the partial commit");
+    assert_eq!(engine.seats().held(0), HELD + 3);
+    let after = engine
+        .step(device, &arena, 0, &[OTHER], Pick::Logits)
+        .expect("the step after the commit");
+    let mut alone = drafted[..3].to_vec();
+    alone.push(OTHER);
+    let want = steps(&mut engine, 1, &alone, Pick::Logits);
+    assert_eq!(
+        bits(&after.rows),
+        bits(&want[3].rows),
+        "the step after a commit of 3 of 5"
+    );
+    println!(
+        "a commit of 3 of 5 rows, then another token: the bits of a seat that stepped those tokens alone"
+    );
+
+    // two seats' verifies in one pass
+    let others = prompt(53, 8)[1..].to_vec();
+    let alone_of = |engine: &mut DenseEngine, seat: usize, tokens: &[u32]| {
+        engine
+            .step_from(device, &arena, seat, 0, &held, PASS, Pick::Nothing)
+            .expect("the prompt");
+        let rows = engine
+            .verify_from(
+                device,
+                &arena,
+                seat,
+                HELD,
+                tokens,
+                &vec![Pick::Logits; tokens.len()],
+            )
+            .expect("the verify alone")
+            .rows;
+        engine.commit_verified(seat, 0).expect("the commit");
+        bits(&rows)
+    };
+    let first = alone_of(&mut engine, 0, &drafted[..ROWS]);
+    let second = alone_of(&mut engine, 1, &others);
+    let both = engine
+        .verify_batch(
+            device,
+            &arena,
+            &[(0, HELD, &drafted[..ROWS]), (1, HELD, &others[..])],
+            &vec![Pick::Logits; ROWS + others.len()],
+        )
+        .expect("the verify of two seats");
+    let both = bits(&both.rows);
+    assert_eq!(
+        both[..ROWS * vocabulary],
+        first[..],
+        "seat 0's verify beside seat 1's"
+    );
+    assert_eq!(
+        both[ROWS * vocabulary..],
+        second[..],
+        "seat 1's verify beside seat 0's"
+    );
+    println!(
+        "a verify of {ROWS} rows beside one of {} rows in one pass: each seat's verify alone, bit for bit",
+        others.len()
+    );
 }
