@@ -427,7 +427,7 @@ const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 256;
 
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to theirs, every other whatever it asked.
 const fn kept_bound(role: usize) -> u64 {
-    if role == 15 {
+    if role == 13 {
         crate::placement::PASS_PARTIALS_KEPT_BYTES
     } else {
         u64::MAX
@@ -472,7 +472,7 @@ struct Span {
 /// the shapes and the partials' places, and the partials' bytes the layer asks. A verify (`verify`) reads every run as
 /// a step's rows do (the partials and their combine, never the prompt walk), so each of its rows is a step's bits; where
 /// its runs' partials together pass the kept bound ([`crate::placement::PASS_PARTIALS_KEPT_BYTES`], the priced role
-/// 15), each run is cut into pieces of rows within it (one row at least) taken in turn over one region, so a verify's
+/// 13), each run is cut into pieces of rows within it (one row at least) taken in turn over one region, so a verify's
 /// partials are never more than that bound or one row's. A row's partials and combine read its own position alone, so
 /// a piece answers its rows' bits.
 fn layer_attention(
@@ -769,13 +769,12 @@ impl DenseEngine {
         let (pick_indices, pick_records) = (base - 2, base - 1);
         let slot = |offset: usize| base + offset;
         let (mut hidden_slot, mut spare_slot, normed) = (slot(0), slot(1), slot(2));
-        let (query, key, value, attended, projected) =
-            (slot(3), slot(4), slot(5), slot(6), slot(7));
+        let (query, attended, projected) = (slot(3), slot(4), slot(5));
         let (gate, up, activated, last_normed, logits) =
-            (slot(8), slot(9), slot(10), slot(11), slot(12));
+            (slot(6), slot(7), slot(8), slot(9), slot(10));
         let (token_slot, sliding_slot, partials_slot, half_slot, full_slot) =
-            (slot(13), slot(14), slot(15), slot(16), slot(17));
-        let (inputs_slot, wide_a, wide_b) = (slot(18), slot(19), slot(20));
+            (slot(11), slot(12), slot(13), slot(14), slot(15));
+        let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
         let outcome = (|| -> AppleResult<(PassAnswers, f64)> {
             let rows_of = |elements: usize| (elements * count * 4).max(4);
             for (role, bytes) in [
@@ -783,42 +782,40 @@ impl DenseEngine {
                 (1, rows_of(hidden)),
                 (2, rows_of(hidden)),
                 (3, rows_of(queries)),
-                (4, rows_of(key_values)),
-                (5, rows_of(key_values)),
-                (6, rows_of(queries)),
-                (7, rows_of(hidden)),
-                (8, rows_of(widest_ff.max(key_values).max(per_layer))),
-                (9, rows_of(widest_ff.max(key_values))),
-                (10, rows_of(widest_ff.max(per_layer))),
-                (11, (hidden * answered * 4).max(4)),
-                (12, (vocabulary * answered * 4).max(4)),
+                (4, rows_of(queries)),
+                (5, rows_of(hidden)),
+                (6, rows_of(widest_ff.max(key_values).max(per_layer))),
+                (7, rows_of(widest_ff.max(key_values))),
+                (8, rows_of(widest_ff.max(per_layer))),
+                (9, (hidden * answered * 4).max(4)),
+                (10, (vocabulary * answered * 4).max(4)),
             ] {
                 set.push(self.scratch.take(device, role, bytes)?);
             }
             set.push(
                 self.scratch.upload(
                     device,
-                    13,
+                    11,
                     &tokens
                         .iter()
                         .flat_map(|token| token.to_le_bytes())
                         .collect::<Vec<_>>(),
                 )?,
             );
-            set.push(self.scratch.upload(device, 14, &sliding_table)?);
+            set.push(self.scratch.upload(device, 12, &sliding_table)?);
             set.push(self.scratch.take_within(
                 device,
-                15,
+                13,
                 partials_bytes.max(4),
-                kept_bound(15),
+                kept_bound(13),
             )?);
             set.push(self.scratch.take(
                 device,
-                16,
+                14,
                 (hidden.max(queries).max(widest_ff) * count * 2).max(4),
             )?);
-            set.push(self.scratch.upload(device, 17, &full_table)?);
-            for role in 18..21 {
+            set.push(self.scratch.upload(device, 15, &full_table)?);
+            for role in 16..19 {
                 set.push(self.scratch.take(device, role, rows_of(wide))?);
             }
 
@@ -1007,51 +1004,27 @@ impl DenseEngine {
                         )?;
                     }
                 }
+                // the query's head norm and rotary in one dispatch
                 let query_heads_norm = RmsNormShape::new(n_rows * query_heads, head, epsilon)?;
                 let query_norm = &layer.query_norm;
-                batch.encode(move |set| {
-                    let ([input], [output]) = set.slots([attended], [query])?;
-                    kernels.rms_norm_f32(query_heads_norm, input, query_norm, output)
-                })?;
                 let query_rotary =
                     RotaryShape::new(n_rows, query_heads, head, head, RotaryPairing::Split)?;
                 batch.encode(move |set| {
-                    let ([table], [values]) = set.slots([angles], [query])?;
-                    kernels.gemma4_rotary_f32(
+                    let ([input, table], [output]) = set.slots([attended, angles], [query])?;
+                    kernels.gemma4_head_norm_rotary_f32(
+                        query_heads_norm,
                         query_rotary,
-                        values,
+                        input,
+                        query_norm,
                         MetalView::new(table, angles_at, angles_length)?,
+                        output,
                     )
                 })?;
                 if let Some((_, _, key_norm)) = &layer.key_value {
-                    let key_heads_norm = RmsNormShape::new(n_rows * kv_heads, head, epsilon)?;
+                    // each run's keys (norm, rotary) and values (norm) written into the layer's place of its seat's
+                    // blocks, one dispatch each: an owning layer runs before the skip, so every row of every run
                     let ones = &program.ones;
-                    batch.encode(move |set| {
-                        let ([input], [output]) = set.slots([gate], [key])?;
-                        kernels.rms_norm_f32(key_heads_norm, input, key_norm, output)
-                    })?;
-                    batch.encode_unordered(move |set| {
-                        let ([input], [output]) = set.slots([up], [value])?;
-                        kernels.rms_norm_f32(
-                            key_heads_norm,
-                            input,
-                            MetalView::new(ones, 0, head_usize * 4)?,
-                            output,
-                        )
-                    })?;
-                    let key_rotary =
-                        RotaryShape::new(n_rows, kv_heads, head, head, RotaryPairing::Split)?;
-                    batch.encode(move |set| {
-                        let ([table], [values]) = set.slots([angles], [key])?;
-                        kernels.gemma4_rotary_f32(
-                            key_rotary,
-                            values,
-                            MetalView::new(table, angles_at, angles_length)?,
-                        )
-                    })?;
-                    // the rows' keys and values at the layer's place of their seats' blocks (an owning layer runs
-                    // before the skip, so every row of every run)
-                    let kv_row_bytes = kv_heads as usize * head_usize * 4;
+                    let head_bytes = head_usize * 4;
                     let mut first_dispatch = true;
                     for (run, info) in infos.iter().enumerate() {
                         let append = Gemma4AttentionShape::new(
@@ -1062,21 +1035,46 @@ impl DenseEngine {
                             narrow(layer.place.offset, "place")?,
                             None,
                         )?;
+                        let run_rows = narrow(info.count, "tokens")?;
+                        let heads_norm = RmsNormShape::new(run_rows * kv_heads, head, epsilon)?;
+                        let key_rotary =
+                            RotaryShape::new(run_rows, kv_heads, head, head, RotaryPairing::Split)?;
                         let table = tables[run];
+                        let kv_row_bytes = kv_heads as usize * head_bytes;
                         let (at, length) = (info.offset * kv_row_bytes, info.count * kv_row_bytes);
-                        for (source_slot, cache) in
-                            [(key, 2 * layer.place.row), (value, 2 * layer.place.row + 1)]
-                        {
-                            grouped(&mut batch, &mut first_dispatch, move |set| {
-                                let ([source], [plane]) = set.slots([source_slot], [cache])?;
-                                kernels.gemma4_kv_append(
-                                    append,
-                                    MetalView::new(source, at, length)?,
-                                    table,
-                                    plane,
-                                )
-                            })?;
-                        }
+                        let (angles_run, angles_run_length) = (
+                            angles_at + info.offset * head_bytes,
+                            info.count * head_bytes,
+                        );
+                        let (keys, values) = (2 * layer.place.row, 2 * layer.place.row + 1);
+                        grouped(&mut batch, &mut first_dispatch, move |set| {
+                            let ([source, angle_table], [plane]) =
+                                set.slots([gate, angles], [keys])?;
+                            kernels.gemma4_head_norm_pool(
+                                heads_norm,
+                                Some((
+                                    key_rotary,
+                                    MetalView::new(angle_table, angles_run, angles_run_length)?,
+                                )),
+                                append,
+                                MetalView::new(source, at, length)?,
+                                key_norm,
+                                table,
+                                plane,
+                            )
+                        })?;
+                        grouped(&mut batch, &mut first_dispatch, move |set| {
+                            let ([source], [plane]) = set.slots([up], [values])?;
+                            kernels.gemma4_head_norm_pool(
+                                heads_norm,
+                                None,
+                                append,
+                                MetalView::new(source, at, length)?,
+                                MetalView::new(ones, 0, head_bytes)?,
+                                table,
+                                plane,
+                            )
+                        })?;
                     }
                 }
                 // the attention over the producer's place: the walks and the partials, then the combines

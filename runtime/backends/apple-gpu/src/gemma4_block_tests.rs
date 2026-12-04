@@ -818,3 +818,78 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
     }
     assert_eq!(checked, 24);
 }
+
+/// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**
+/// (`gemma4_head_norm_rotary_f32`, the pool's variants by the engine's tests): the query's eight heads and a key's one, of the sliding width (256) and the full
+/// (512), at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then `gemma4_rotary_f32`.
+///
+/// **Mutation.** Fuse the rotary's products into its sums (`fma(low, cosine, -high * sine)`), or read the pairs of
+/// another row of the table: a bit differs and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_head_norm_answers_the_kernels_it_replaces() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x6e4a_4041);
+    let mut checked = 0;
+    for width in [256_usize, 512] {
+        for heads in [8_usize, 1] {
+            for rows in [1_usize, 3, 17] {
+                let count = rows * heads * width;
+                let input: Vec<f32> = (0..count).map(|_| numbers.signed_unit() * 6.0).collect();
+                let weight: Vec<f32> = (0..width).map(|_| 1.0 + numbers.signed_unit()).collect();
+                let frequencies: Vec<f64> = (0..width / 2)
+                    .map(|pair| 10_000_f64.powf(-2.0 * pair as f64 / width as f64))
+                    .collect();
+                let positions: Vec<u32> = (0..rows as u32).map(|row| 37 + row * 4_099).collect();
+                let rotary = RotaryShape::new(
+                    rows as u32,
+                    heads as u32,
+                    width as u32,
+                    width as u32,
+                    RotaryPairing::Split,
+                )
+                .expect("a shape");
+                let table = rotary.table_of(&frequencies, &positions).expect("a table");
+                let norm = RmsNormShape::new((rows * heads) as u32, width as u32, EPSILON)
+                    .expect("a shape");
+                let (input, weight, table) = (
+                    filled(device, &f32_bytes(&input)),
+                    filled(device, &f32_bytes(&weight)),
+                    filled(device, &f32_bytes(&table)),
+                );
+                let mut turned = filled(device, &vec![0_u8; count * 4]);
+                device
+                    .run(&[kernels
+                        .rms_norm_f32(norm, &input, &weight, &mut turned)
+                        .expect("a norm")])
+                    .expect("it runs");
+                device
+                    .run(&[kernels
+                        .gemma4_rotary_f32(rotary, &mut turned, &table)
+                        .expect("a rotary")])
+                    .expect("it runs");
+                let mut fused = filled(device, &vec![0xff_u8; count * 4]);
+                device
+                    .run(&[kernels
+                        .gemma4_head_norm_rotary_f32(
+                            norm, rotary, &input, &weight, &table, &mut fused,
+                        )
+                        .expect("the one dispatch")])
+                    .expect("it runs");
+                let (want, got) = (read_f32s(&turned), read_f32s(&fused));
+                assert!(want.iter().all(|value| value.is_finite()), "finite");
+                for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{rows} rows of {heads} heads of {width}: element {index}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 12);
+}

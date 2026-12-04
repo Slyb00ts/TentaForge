@@ -2537,6 +2537,95 @@ kernel void gemma4_kv_append_f16(device const float *source [[buffer(0)]],
     cache[paged.row(position) * params.row_elements + params.offset + index % params.width] = half(source[index]);
 }
 
+// gemma4_head_norm_f32: Gemma 4's head norms in one dispatch with what follows them, one threadgroup a head of a row:
+// `rms_norm_f32` of the head by `weight` (its threadgroup width, order of squares and reduction), under ROTATE then
+// `gemma4_rotary_f32` by the row's `(cos, sin)` pairs (each product rounded before the sum, `gemma4_turned`), and the
+// result written to `output` as rows of `heads` heads, or under POOL as `gemma4_kv_append_f16` writes it: rounded to half
+// at the row of the paged `cache` its position names, at the layer's `offset`. Every value is the bits the kernels give
+// in turn: the query's norm and rotary, the key's norm, rotary and append, the value's norm and append.
+inline float2 gemma4_turned(float low, float high, float cosine, float sine) {
+#pragma METAL fp contract(off)
+    return float2(low * cosine - high * sine, high * cosine + low * sine);
+}
+
+struct Gemma4HeadNormParams {
+    uint head_width;
+    float epsilon;
+    uint heads;
+    uint pairs;
+    uint row_elements;
+    uint offset;
+    uint first_position;
+    uint block_positions;
+};
+
+template <bool ROTATE, bool POOL>
+kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
+                                 device const float *weight [[buffer(1)]],
+                                 device const float *angles [[buffer(2)]],
+                                 device float *output [[buffer(3)]],
+                                 device const uint *table [[buffer(4)]],
+                                 device half *cache [[buffer(5)]],
+                                 constant Gemma4HeadNormParams &params [[buffer(6)]],
+                                 uint segment [[threadgroup_position_in_grid]],
+                                 uint thread_index [[thread_index_in_threadgroup]],
+                                 uint threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]],
+                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float normed[512];
+    const uint width = params.head_width;
+    const ulong base = ulong(segment) * width;
+    float sum = 0.0f;
+    for (uint column = thread_index; column < width; column += threads) {
+        float value = input[base + column];
+        sum += value * value;
+    }
+    const float inverse = gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, width, params.epsilon);
+    for (uint column = thread_index; column < width; column += threads) {
+        normed[column] = input[base + column] * inverse * weight[column];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ROTATE) {
+        const ulong row = segment / params.heads;
+        for (uint pair = thread_index; pair < params.pairs; pair += threads) {
+            const ulong entry = (row * params.pairs + pair) * 2;
+            const float2 turned =
+                gemma4_turned(normed[pair], normed[pair + params.pairs], angles[entry], angles[entry + 1]);
+            normed[pair] = turned.x;
+            normed[pair + params.pairs] = turned.y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (POOL) {
+        const PagedCache paged = {table, params.block_positions};
+        const uint row = segment / params.heads;
+        const uint head = segment % params.heads;
+        const ulong at = paged.row(params.first_position + row) * params.row_elements + params.offset + head * width;
+        for (uint column = thread_index; column < width; column += threads) {
+            cache[at + column] = half(normed[column]);
+        }
+    } else {
+        for (uint column = thread_index; column < width; column += threads) {
+            output[base + column] = normed[column];
+        }
+    }
+}
+
+#define GEMMA4_HEAD_NORM(name, rotate, pool)                                                                       \
+    template [[host_name(name)]] kernel void gemma4_head_norm_f32<rotate, pool>(                                  \
+        device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]],                        \
+        device const float *angles [[buffer(2)]], device float *output [[buffer(3)]],                             \
+        device const uint *table [[buffer(4)]], device half *cache [[buffer(5)]],                                 \
+        constant Gemma4HeadNormParams &params [[buffer(6)]], uint segment [[threadgroup_position_in_grid]],       \
+        uint thread_index [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],               \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],              \
+        uint simd_groups [[simdgroups_per_threadgroup]]);
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true)
+
 // ---------------------------------------------------------------------------------------------
 // kv_append_paged_fp8:`positions` rows of `row_elements` from `source` as E4M3 codes into a paged
 // FP8 cache (see e4m3_from_float), one scale a position and key head of `head_width` elements:

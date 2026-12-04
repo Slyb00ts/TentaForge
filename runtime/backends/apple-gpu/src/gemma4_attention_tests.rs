@@ -730,3 +730,161 @@ fn the_gemma4_kv_write_stores_half_rows_at_their_place() {
         assert_eq!(wrong, 0, "{name}");
     }
 }
+
+/// **Gemma 4's key and value head norms written into the pool answer the kernels they replace, bit for bit**
+/// (`gemma4_head_norm_pool`): for each run, `rms_norm_f32` then `gemma4_rotary_f32` (the key) and `gemma4_kv_append`
+/// into one copy of the pool, the one dispatch into another, and the two whole planes compared, so a write outside
+/// the run's rows shows too. E2B's second sliding layer (one key head of 256) and the two-key-head layout's full layer
+/// (two of 512), runs of three seats whose blocks lie shuffled, from position zero and from far into a seat, the
+/// source and the angle table read through views that begin past rows of other values.
+///
+/// **Mutation.** Write a head at the next position's row, or read the angles of the run's first row for every row:
+/// a plane differs and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
+    use crate::device::MetalView;
+    use crate::shape::{RmsNormShape, RotaryPairing, RotaryShape};
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let runs = [
+        (0_usize, 0_usize, 0_usize),
+        (0, 17, 17),
+        (1, 509, 515),
+        (2, 900, 916),
+    ];
+    let mut checked = 0;
+    for (layers, owning, key_heads, layer) in
+        [(35_usize, 15_usize, 1_usize, 1_usize), (10, 6, 2, 4)]
+    {
+        let (shape, rows) = layout(layers, owning, key_heads);
+        let reading = reading(&shape, &rows, layer);
+        let pool = Pool::new(rows.row_elements(), 128, &[8, 50, 70], 0x6e4a_a410);
+        let (mut want, mut got) = (
+            PoolBuffers::new(device, &pool),
+            PoolBuffers::new(device, &pool),
+        );
+        let head = reading.head;
+        let width = key_heads * head;
+        let mut numbers = Numbers(0x6e4a_a411);
+        let frequencies: Vec<f64> = (0..head / 2)
+            .map(|pair| 1_000_000_f64.powf(-2.0 * pair as f64 / head as f64))
+            .collect();
+        for (seat, first, last) in runs {
+            let tokens = last - first + 1;
+            // the run's rows begin past three rows of other values, as a run of a pass of several does
+            let skipped = 3;
+            let append = Gemma4AttentionShape::new(
+                pool.paging(),
+                (HEADS as u32, key_heads as u32, head as u32),
+                tokens as u32,
+                first as u32,
+                reading.place.offset as u32,
+                None,
+            )
+            .expect("a shape");
+            let norm =
+                RmsNormShape::new((tokens * key_heads) as u32, head as u32, 1e-6).expect("a norm");
+            let rotary = RotaryShape::new(
+                tokens as u32,
+                key_heads as u32,
+                head as u32,
+                head as u32,
+                RotaryPairing::Split,
+            )
+            .expect("a rotary");
+            let positions: Vec<u32> = (0..skipped + tokens)
+                .map(|row| (first + row) as u32)
+                .rev()
+                .collect();
+            let angles = RotaryShape::new(
+                (skipped + tokens) as u32,
+                key_heads as u32,
+                head as u32,
+                head as u32,
+                RotaryPairing::Split,
+            )
+            .expect("a rotary")
+            .table_of(&frequencies, &positions)
+            .expect("a table");
+            let angles = filled(device, &f32_bytes(&angles));
+            let (angles_at, angles_length) = (skipped * head * 4, tokens * head * 4);
+            for side in [true, false] {
+                let source: Vec<f32> = (0..(skipped + tokens) * width)
+                    .map(|_| numbers.signed_unit() * 5.0)
+                    .collect();
+                let weight: Vec<f32> = (0..head).map(|_| 1.0 + numbers.signed_unit()).collect();
+                let (source, weight) = (
+                    filled(device, &f32_bytes(&source)),
+                    filled(device, &f32_bytes(&weight)),
+                );
+                let (at, length) = (skipped * width * 4, tokens * width * 4);
+                let input = MetalView::new(&source, at, length).expect("a view");
+                let mut normed = filled(device, &vec![0_u8; length]);
+                device
+                    .run(&[kernels
+                        .rms_norm_f32(norm, input, &weight, &mut normed)
+                        .expect("a norm")])
+                    .expect("it runs");
+                if side {
+                    device
+                        .run(&[kernels
+                            .gemma4_rotary_f32(
+                                rotary,
+                                &mut normed,
+                                MetalView::new(&angles, angles_at, angles_length).expect("a view"),
+                            )
+                            .expect("a rotary")])
+                        .expect("it runs");
+                }
+                let (want_plane, got_plane) = if side {
+                    (&mut want.keys, &mut got.keys)
+                } else {
+                    (&mut want.values, &mut got.values)
+                };
+                device
+                    .run(&[kernels
+                        .gemma4_kv_append(append, &normed, &want.tables[seat], want_plane)
+                        .expect("an append")])
+                    .expect("it runs");
+                device
+                    .run(&[kernels
+                        .gemma4_head_norm_pool(
+                            norm,
+                            side.then(|| {
+                                (
+                                    rotary,
+                                    MetalView::new(&angles, angles_at, angles_length)
+                                        .expect("a view"),
+                                )
+                            }),
+                            append,
+                            MetalView::new(&source, at, length).expect("a view"),
+                            &weight,
+                            &got.tables[seat],
+                            got_plane,
+                        )
+                        .expect("the one dispatch")])
+                    .expect("it runs");
+                checked += 1;
+            }
+        }
+        for (name, want, got) in [
+            ("keys", &want.keys, &got.keys),
+            ("values", &want.values, &got.values),
+        ] {
+            let differing = want
+                .as_bytes()
+                .iter()
+                .zip(got.as_bytes())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                differing, 0,
+                "{key_heads} key heads of {head}: {name} differ in {differing} bytes"
+            );
+        }
+    }
+    assert_eq!(checked, 16);
+}

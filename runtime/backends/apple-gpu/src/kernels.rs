@@ -530,6 +530,8 @@ pub struct KernelSet {
     residual_rms_norm_f32: MetalPipeline,
     /// `gemma4_post_norm_f32` and its three variants: plain, `NEXT`, `SCALED`, both.
     gemma4_post_norm: [MetalPipeline; 4],
+    /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone.
+    gemma4_head_norm: [MetalPipeline; 3],
     residual_rms_norm_f16_f32: MetalPipeline,
     rms_norm_f16_f32: MetalPipeline,
     norm_add_norm_f32: MetalPipeline,
@@ -561,7 +563,9 @@ pub struct KernelSet {
     kv_append_rows_f16: MetalPipeline,
     encoder_elementwise_f32: MetalPipeline,
     gemma4_gelu_gate_f32: MetalPipeline,
+    #[cfg(test)]
     gemma4_rotary_f32: MetalPipeline,
+    #[cfg(test)]
     gemma4_kv_append_f16: MetalPipeline,
     encoder_mean_f32: MetalPipeline,
     affine_rows_f32: MetalPipeline,
@@ -1013,6 +1017,11 @@ impl KernelSet {
             fill_u32: pipeline("fill_u32")?,
             rms_norm_f32: pipeline("rms_norm_f32")?,
             residual_rms_norm_f32: pipeline("residual_rms_norm_f32")?,
+            gemma4_head_norm: [
+                pipeline("gemma4_head_norm_rotary_f32")?,
+                pipeline("gemma4_head_norm_rotary_pool_f32")?,
+                pipeline("gemma4_head_norm_pool_f32")?,
+            ],
             gemma4_post_norm: [
                 pipeline("gemma4_post_norm_f32")?,
                 pipeline("gemma4_post_norm_next_f32")?,
@@ -1051,7 +1060,9 @@ impl KernelSet {
             kv_append_rows_f16: pipeline("kv_append_rows_f16")?,
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
             gemma4_gelu_gate_f32: pipeline("gemma4_gelu_gate_f32")?,
+            #[cfg(test)]
             gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
+            #[cfg(test)]
             gemma4_kv_append_f16: pipeline("gemma4_kv_append_f16")?,
             encoder_mean_f32: pipeline("encoder_mean_f32")?,
             affine_rows_f32: pipeline("affine_rows_f32")?,
@@ -1484,6 +1495,187 @@ impl KernelSet {
                 ])),
             ],
             [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Gemma 4's head norm and rotary in one dispatch** (`gemma4_head_norm_rotary_f32`): `output` is
+    /// [`Self::rms_norm_f32`] of each head of `input` by `weight` (`norm.rows()` heads of `norm.columns()`), then
+    /// `gemma4_rotary_f32` of it by `angles` (`rotary`'s rows, heads and pairs), every value the bits the two
+    /// give in turn: the norm's threadgroup width (a pipeline that cannot hold it is refused), order of squares and
+    /// reduction, and the rotary's rounded products (`gemma4_head_norm_answers_the_kernels_it_replaces`).
+    pub fn gemma4_head_norm_rotary_f32<'a>(
+        &'a self,
+        norm: RmsNormShape,
+        rotary: RotaryShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        angles: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        Self::admit_head_rotary(norm, rotary)?;
+        at_least("angles", angles.byte_len(), rotary.table_bytes())?;
+        at_least("output", output.byte_len(), norm.matrix_bytes())?;
+        self.head_norm_dispatch(
+            0,
+            norm,
+            [rotary.heads(), rotary.pairs(), 0, 0, 0, 0],
+            input,
+            weight,
+            [
+                angles.bind(),
+                output.bind(),
+                MetalBinding::Inline(vec![0; 4]),
+                // an unread half: the placeholder of one element
+                MetalBinding::Inline(vec![0; 2]),
+            ],
+        )
+    }
+
+    /// **Gemma 4's key or value head norm written into the pool** (`gemma4_head_norm_rotary_pool_f32`,
+    /// `gemma4_head_norm_pool_f32`): [`Self::rms_norm_f32`] of each head of `input` (one run's `append.tokens()` rows of
+    /// `append.kv_heads()` heads), under `rotary` then `gemma4_rotary_f32`, then `gemma4_kv_append`'s
+    /// rounding to half at the rows of the seat's `table` from `append`'s first position: one dispatch where the key
+    /// took three and the value two, every element the bits they write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_head_norm_pool<'a>(
+        &'a self,
+        norm: RmsNormShape,
+        rotary: Option<(RotaryShape, crate::device::MetalView<'a>)>,
+        append: Gemma4AttentionShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        plane: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let paging = append.paging();
+        paging.admit_table(table.host_bytes(), append.positions())?;
+        at_least("plane", plane.byte_len(), paging.key_cache_bytes())?;
+        if norm.rows() != append.tokens() * append.kv_heads() || norm.columns() != append.width() {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_head_norm_pool",
+                reason: format!(
+                    "{} heads of {} against {} rows of {} heads of {}",
+                    norm.rows(),
+                    norm.columns(),
+                    append.tokens(),
+                    append.kv_heads(),
+                    append.width()
+                ),
+            });
+        }
+        let (variant, pairs, angles) = match rotary {
+            Some((rotary, angles)) => {
+                Self::admit_head_rotary(norm, rotary)?;
+                if rotary.heads() != append.kv_heads() || rotary.rows() != append.tokens() {
+                    return Err(MetalError::InvalidShape {
+                        kernel: "gemma4_head_norm_pool",
+                        reason: format!(
+                            "a rotary of {} rows of {} heads against {} rows of {} key heads",
+                            rotary.rows(),
+                            rotary.heads(),
+                            append.tokens(),
+                            append.kv_heads()
+                        ),
+                    });
+                }
+                at_least("angles", angles.byte_len(), rotary.table_bytes())?;
+                (1, rotary.pairs(), angles.bind())
+            }
+            None => (2, 0, MetalBinding::Inline(vec![0; 4])),
+        };
+        self.head_norm_dispatch(
+            variant,
+            norm,
+            [
+                append.kv_heads(),
+                pairs,
+                paging.row_elements(),
+                append.offset(),
+                append.history(),
+                paging.block_positions(),
+            ],
+            input,
+            weight,
+            [
+                angles,
+                MetalBinding::Inline(vec![0; 4]),
+                table.bind(),
+                plane.bind(),
+            ],
+        )
+    }
+
+    /// A head norm's rows against its rotary: split pairs of the norm's width, as many rows of heads.
+    fn admit_head_rotary(norm: RmsNormShape, rotary: RotaryShape) -> Result<(), MetalError> {
+        if rotary.pairing() != RotaryPairing::Split
+            || norm.input_stride() != norm.columns()
+            || norm.columns() != rotary.head_width()
+            || rotary.head_width() != 2 * rotary.pairs()
+            || norm.rows() != rotary.rows() * rotary.heads()
+            || norm.columns() > 512
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_head_norm_f32",
+                reason: format!(
+                    "{} heads of {} against {} rows of {} heads of {} split in {} pairs",
+                    norm.rows(),
+                    norm.columns(),
+                    rotary.rows(),
+                    rotary.heads(),
+                    rotary.head_width(),
+                    rotary.pairs()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// One `gemma4_head_norm_f32` dispatch of `variant` (rows, rotary pool, pool): the words after the width and the
+    /// epsilon, and the bindings after the input and the weight.
+    fn head_norm_dispatch<'a>(
+        &'a self,
+        variant: usize,
+        norm: RmsNormShape,
+        words_after: [u32; 6],
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        rest: [MetalBinding<'a>; 4],
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if norm.columns() > 512 || norm.input_stride() != norm.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_head_norm_f32",
+                reason: format!("heads of {} (512 at most, contiguous)", norm.columns()),
+            });
+        }
+        at_least("input", input.byte_len(), norm.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), norm.weight_bytes())?;
+        let pipeline = &self.gemma4_head_norm[variant];
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        if pipeline.max_threads_per_threadgroup() < threads {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_head_norm_f32",
+                reason: format!(
+                    "the pipeline holds {} threads where the norm it replaces runs {threads}",
+                    pipeline.max_threads_per_threadgroup()
+                ),
+            });
+        }
+        let mut all = vec![norm.columns(), norm.epsilon().to_bits()];
+        all.extend(words_after);
+        let [angles, output, table, cache] = rest;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                input.bind(),
+                weight.bind(),
+                angles,
+                output,
+                table,
+                cache,
+                MetalBinding::Inline(words(&all)),
+            ],
+            [norm.rows() as usize, 1, 1],
             [threads, 1, 1],
         ))
     }
@@ -2856,7 +3048,10 @@ impl KernelSet {
 
     /// **Gemma 4's rotary**: `values` turned in place by the host's angle table ([`RotaryShape::table_of`]), the
     /// pairs split (`p` with `p + pairs`), each product rounded before the sum as the CPU oracle's `rotate_halves`
-    /// rounds it (no fused multiply-add). A subnormal may be flushed (the device's class, exact-or-flush).
+    /// rounds it (no fused multiply-add). A subnormal may be flushed (the device's class, exact-or-flush). The pass
+    /// turns its heads in [`Self::gemma4_head_norm_rotary_f32`] and [`Self::gemma4_head_norm_pool`]; this kernel is the
+    /// bit oracle their tests hold them to, test-only.
+    #[cfg(test)]
     pub fn gemma4_rotary_f32<'a>(
         &'a self,
         shape: RotaryShape,
@@ -3679,10 +3874,12 @@ impl KernelSet {
 
     /// **Gemma 4's key/value write**: `tokens` rows of `kv_heads × width` floats (`shape`'s) from `source`, rounded to
     /// half, at the seat's positions `history ..` and the layer's offset within the pool's rows; nothing else of the
-    /// plane is written. One plane a dispatch.
+    /// plane is written. One plane a dispatch. The pass writes its keys and values in [`Self::gemma4_head_norm_pool`];
+    /// this kernel is the bit oracle its tests hold it to, test-only.
     ///
     /// # Errors
     /// [`MetalError::InvalidShape`] for a table entry past the pool and a buffer shorter than the shape.
+    #[cfg(test)]
     pub fn gemma4_kv_append<'a>(
         &'a self,
         shape: Gemma4AttentionShape,

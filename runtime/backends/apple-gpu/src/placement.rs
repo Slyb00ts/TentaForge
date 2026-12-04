@@ -271,13 +271,14 @@ impl Gemma4PassWidths {
 }
 
 /// **The dense engine's Gemma 4 pass scratch, kept from pass to pass** (the memory contract's C1.3), each role at the
-/// widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`]), in bytes before page rounding, in
-/// role order ([`GEMMA4_PASS_SCRATCH_ROLES`]): the hidden row, its spare and the normed rows; the queries, keys and values
-/// (the widest layer's); the attended heads (the raw queries first); the projected row; the gate (the raw keys and the
-/// per-layer gate too), the up (the raw values too) and the activated feed-forward (the gated per-layer input too); the last normed
-/// rows and the logits at the widest answer ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the
-/// decode attention's partials at their kept bound; the half copy of the widest product input; the full layers' angle
-/// table; the per-layer inputs and the two per-layer rows they are made in. `None` past sixty-four bits.
+/// widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`]), in bytes before page rounding,
+/// in role order ([`GEMMA4_PASS_SCRATCH_ROLES`]): the hidden row, its spare and the normed rows; the queries (the
+/// widest layer's; the keys and values are normed into the pool from the raw rows); the attended heads (the raw queries
+/// first); the projected row; the gate (the raw keys and the per-layer gate too), the up (the raw values too) and the
+/// activated feed-forward (the gated per-layer input too); the last normed rows and the logits at the widest answer
+/// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at their kept
+/// bound; the half copy of the widest product input; the full layers' angle table; the per-layer inputs and the two
+/// per-layer rows they are made in. `None` past sixty-four bits.
 pub(crate) fn gemma4_pass_scratch_buffers(
     block: &tenta_execution_artifact::Gemma4Metadata,
     chunk: u64,
@@ -290,8 +291,6 @@ pub(crate) fn gemma4_pass_scratch_buffers(
         rows(widths.hidden)?,
         rows(widths.hidden)?,
         rows(widths.queries)?,
-        rows(widths.key_values)?,
-        rows(widths.key_values)?,
         rows(widths.queries)?,
         rows(widths.hidden)?,
         rows(
@@ -324,9 +323,9 @@ pub(crate) fn gemma4_pass_scratch_buffers(
 }
 
 /// **The Gemma 4 pass's role of each entry of [`gemma4_pass_scratch_buffers`]**: in the set's order, the decode
-/// attention's partials (role `15`) kept up to their bound, every other role whatever a pass asked.
-pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 21] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+/// attention's partials (role `13`) kept up to their bound, every other role whatever a pass asked.
+pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 19] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
 ];
 
 /// **The vectors the dense engine uploads for Gemma 4's program**, in elements, in the order it uploads them: each
