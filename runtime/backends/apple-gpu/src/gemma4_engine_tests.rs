@@ -49,7 +49,8 @@ const CUT_PROMPTS: [usize; 2] = [2_560, 8_450];
 /// **The bound of a row against the oracle's, as a factor of the oracle's own drift on that row** (the coordinator's
 /// ruling of 2026-12-03, NVIDIA's `DRIFT_FACTOR`): a row's largest absolute difference over that row's largest oracle
 /// magnitude, within twice the same measure of the oracle against itself with the last bit of every third value its
-/// norms answer flipped (`gemma4_oracle::model_logits_with_norms_flipped`).
+/// norms answer flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the largest of the fault's three phases
+/// (2026-12-04).
 const DRIFT_FACTOR: f32 = 2.0;
 
 /// The real-text prompt of the ruling (E2B's tokens of a short English sentence, the beginning of text first).
@@ -334,20 +335,36 @@ fn gemma4_e2b_answers_the_oracle_within_twice_its_drift() {
             &fed,
         )
         .expect("the oracle");
-        let flipped = gemma4_oracle::model_logits_with_norms_flipped(
-            &image.metadata,
-            &image.constants,
-            &image.weights,
-            SEAT_WINDOW,
-            prompt,
-            &fed,
-        )
-        .expect("the oracle with a norm's last bit flipped");
+        // a row's drift is the largest of the norms' fault's three phases (2026-12-04)
+        let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
+            .map(|phase| {
+                gemma4_oracle::model_logits_with_norms_flipped(
+                    &image.metadata,
+                    &image.constants,
+                    &image.weights,
+                    SEAT_WINDOW,
+                    prompt,
+                    &fed,
+                    phase,
+                )
+                .expect("the oracle with a norm's last bit flipped")
+            })
+            .collect();
         assert_eq!(rows.len(), oracle.len(), "prompt {index}: the rows");
-        let drift: Vec<(f32, f32)> = flipped
+        let drift: Vec<(f32, f32)> = oracle
             .iter()
-            .zip(&oracle)
-            .map(|(moved, held)| (difference(moved, held).0, gap_change(moved, held)))
+            .enumerate()
+            .map(|(row, held)| {
+                flipped.iter().map(|run| &run[row]).fold(
+                    (0.0_f32, 0.0_f32),
+                    |(drift, change), moved| {
+                        (
+                            drift.max(difference(moved, held).0),
+                            change.max(gap_change(moved, held)),
+                        )
+                    },
+                )
+            })
             .collect();
         assert!(
             drift.iter().any(|(relative, _)| *relative > 0.0),

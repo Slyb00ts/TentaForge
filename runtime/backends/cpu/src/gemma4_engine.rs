@@ -723,8 +723,8 @@ impl Gemma4Body {
             );
         });
         #[cfg(feature = "drift-control")]
-        if crate::gemma4_oracle::NORM_LAST_BIT_FLIPPED.get() {
-            for value in out.iter_mut().skip(1).step_by(3) {
+        if let Some(phase) = crate::gemma4_oracle::NORM_LAST_BIT_FLIPPED.get() {
+            for value in out.iter_mut().skip(phase).step_by(3) {
                 *value = f32::from_bits(value.to_bits() ^ 1);
             }
         }

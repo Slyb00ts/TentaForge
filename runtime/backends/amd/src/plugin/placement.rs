@@ -2703,7 +2703,8 @@ mod tests {
     }
 
     /// **A Gemma 4 text shape's pool block is its rows'** (ADR-0016 amendment of 2026-12-02, slice 5): the block word
-    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`), never the wire shape's 35 layers of 512, and
+    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`; E4B's 16 rows of 1,024), never the wire shape's
+    /// 35 layers of 512, and
     /// refuses a narrow pair by name; every other placement word (`shape_of`, their one door) refuses the shape by the
     /// sentence that names the roads it has, and Bielik's shape still answers.
     ///
@@ -2712,18 +2713,21 @@ mod tests {
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
         use KvBlockBytesRepr as Kv;
-        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
-        {
+        // E2B: 9 rows of 512; E4B: 16 rows of 1,024
+        let expected = [(9, 512), (16, 1024)];
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        assert_eq!(closed.len(), expected.len());
+        for ((shape, _), (count, width)) in closed.into_iter().zip(expected) {
             let block = kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16)
                 .expect("the block");
             let rows = tenta_pool_runtime::KvRows::of(&shape).expect("the rows");
-            assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
-            assert_eq!(block.cache_layers, 9);
-            assert_eq!(block.key_bytes_per_block, 16 * 512 * 2);
-            assert_eq!(block.value_bytes_per_block, 16 * 512 * 2);
+            assert_eq!((rows.rows(), rows.row_elements()), (count, width));
+            assert_eq!(block.cache_layers as usize, count);
+            assert_eq!(block.key_bytes_per_block, 16 * width as u64 * 2);
+            assert_eq!(block.value_bytes_per_block, 16 * width as u64 * 2);
             assert_eq!(
                 block.key_slack_bytes,
-                crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * 512 * 2
+                crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * width as u64 * 2
             );
             assert!(matches!(
                 kv_block_bytes(&repr(&shape), Kv::ENCODING_INT4, Kv::ENCODING_FP16),

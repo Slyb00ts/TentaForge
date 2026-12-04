@@ -848,6 +848,10 @@ const QWEN35_4B_SHA256: [u8; 32] =
 /// `675cff42a74c774d6cb76f76d8eacb49b48c9b93`; ADR-0016 amendment of 2026-12-02).
 const GEMMA4_E2B_QAT_Q4_0_SHA256: [u8; 32] =
     hex_digest(b"fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634");
+/// `gemma-4-E4B_q4_0-it.gguf`'s SHA-256 (`google/gemma-4-E4B-it-qat-q4_0-gguf` at
+/// `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`; ADR-0016 amendment of 2026-12-02, slice 9).
+const GEMMA4_E4B_QAT_Q4_0_SHA256: [u8; 32] =
+    hex_digest(b"676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee");
 
 const GEMMA_EMBEDDING2_Q8_LINEAGE: WeightLineage = WeightLineage {
     repository: "ggml-org/embeddinggemma-2-GGUF",
@@ -1179,6 +1183,12 @@ pub enum FrozenModelProfile {
     /// `BF16` byte for byte, every norm widened to `F32` exactly. The identical-weights twin a comparison against
     /// PyTorch reads; no backend declares its `BF16` encoder product yet, so a load is refused by name.
     Qwen3Reranker4BBf16,
+    /// **Gemma 4 E4B, instruction-tuned, Google's QAT `Q4_0` GGUF as published** (ADR-0016 amendment of
+    /// 2026-12-02, slice 9; `google/gemma-4-E4B-it-qat-q4_0-gguf` at `4b4a2c1d584be7264f87aac328a1bc739ce81b6c`):
+    /// E2B's architecture, tokenizer and template at 42 causal layers of width 2,560 (five sliding of 512
+    /// positions, then one full, seven times; the last 18 read the keys and values of layers 22 and 23), one
+    /// feed-forward width of 10,240, 8 query heads over 2 key/value heads, and a per-layer table 10,752 wide.
+    Gemma4E4bQatQ4_0,
 }
 
 impl FrozenModelProfile {
@@ -1213,7 +1223,9 @@ impl FrozenModelProfile {
     #[must_use]
     pub const fn turn_stop_tokens(self) -> &'static [(u32, &'static str)] {
         match self {
-            Self::Gemma4E2bQatQ4_0 => &[(106, "<turn|>"), (50, "<|tool_response>")],
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => {
+                &[(106, "<turn|>"), (50, "<|tool_response>")]
+            }
             _ => &[],
         }
     }
@@ -1225,7 +1237,7 @@ impl FrozenModelProfile {
     #[must_use]
     pub const fn expected_end_of_sequence(self) -> Option<(u32, &'static str)> {
         match self {
-            Self::Gemma4E2bQatQ4_0 => Some((1, "<eos>")),
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => Some((1, "<eos>")),
             _ => None,
         }
     }
@@ -1235,7 +1247,7 @@ impl FrozenModelProfile {
     /// engine lands.
     #[must_use]
     pub const fn is_gemma4_text(self) -> bool {
-        matches!(self, Self::Gemma4E2bQatQ4_0)
+        matches!(self, Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0)
     }
 
     /// Whether this is the Gemma text embedding identity, with a host projection and no vocabulary head.
@@ -1379,7 +1391,8 @@ impl FrozenModelProfile {
             | Self::Qwen35_08BQ4Km
             | Self::Qwen35_4BQ4Km
             | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0 => None,
+            | Self::Gemma4E2bQatQ4_0
+            | Self::Gemma4E4bQatQ4_0 => None,
         }
     }
 
@@ -1423,7 +1436,8 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit
             | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0 => None,
+            | Self::Gemma4E2bQatQ4_0
+            | Self::Gemma4E4bQatQ4_0 => None,
         }
     }
 
@@ -1467,7 +1481,8 @@ impl FrozenModelProfile {
             | Self::Qwen35_08BQ4Km
             | Self::Qwen35_4BQ4Km
             | Self::Olmoe1b7bQ4Km
-            | Self::Gemma4E2bQatQ4_0 => ActivationFormat::Working,
+            | Self::Gemma4E2bQatQ4_0
+            | Self::Gemma4E4bQatQ4_0 => ActivationFormat::Working,
         }
     }
 
@@ -1525,6 +1540,7 @@ impl FrozenModelProfile {
             Self::EmbeddingGemma2Mlx8Bit => 303984832,
             Self::Olmoe1b7bQ4Km => 4_213_512_672,
             Self::Gemma4E2bQatQ4_0 => 3_349_516_256,
+            Self::Gemma4E4bQatQ4_0 => 5_154_941_280,
         }
     }
 
@@ -1585,6 +1601,7 @@ impl FrozenModelProfile {
             }
             Self::Olmoe1b7bQ4Km => OLMOE_1B_7B_SHA256,
             Self::Gemma4E2bQatQ4_0 => GEMMA4_E2B_QAT_Q4_0_SHA256,
+            Self::Gemma4E4bQatQ4_0 => GEMMA4_E4B_QAT_Q4_0_SHA256,
         }
     }
 
@@ -1639,6 +1656,7 @@ impl FrozenModelProfile {
             // `attn_v`, `attn_k_norm`), and six outside the layers: the word table, the per-layer token
             // table, its projection and norm, the output norm and the full layers' `rope_freqs`.
             Self::Gemma4E2bQatQ4_0 => 541,
+            Self::Gemma4E4bQatQ4_0 => 666,
         }
     }
 
@@ -1685,7 +1703,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2",
             Self::Olmoe1b7bQ4Km => "olmoe",
-            Self::Gemma4E2bQatQ4_0 => "gemma4",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4",
         }
     }
 
@@ -1731,7 +1749,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.head_count",
             Self::Olmoe1b7bQ4Km => "olmoe.attention.head_count",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.attention.head_count",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.head_count",
         }
     }
 
@@ -1776,7 +1794,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.context_length",
             Self::Olmoe1b7bQ4Km => "olmoe.context_length",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.context_length",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.context_length",
         }
     }
 
@@ -1817,7 +1835,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.embedding_length",
             Self::Olmoe1b7bQ4Km => "olmoe.embedding_length",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.embedding_length",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.embedding_length",
         }
     }
 
@@ -1858,7 +1876,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.head_count_kv",
             Self::Olmoe1b7bQ4Km => "olmoe.attention.head_count_kv",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.attention.head_count_kv",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.head_count_kv",
         }
     }
 
@@ -1899,7 +1917,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.key_length",
             Self::Olmoe1b7bQ4Km => "olmoe.attention.key_length",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.attention.key_length",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.attention.key_length",
         }
     }
 
@@ -1943,7 +1961,9 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.attention.layer_norm_rms_epsilon",
             Self::Olmoe1b7bQ4Km => "olmoe.attention.layer_norm_rms_epsilon",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.attention.layer_norm_rms_epsilon",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => {
+                "gemma4.attention.layer_norm_rms_epsilon"
+            }
         }
     }
 
@@ -1992,7 +2012,8 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx5Bit
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit
-            | Self::Gemma4E2bQatQ4_0 => 1.0e-6,
+            | Self::Gemma4E2bQatQ4_0
+            | Self::Gemma4E4bQatQ4_0 => 1.0e-6,
         }
     }
 
@@ -2036,7 +2057,7 @@ impl FrozenModelProfile {
             | Self::EmbeddingGemma2Mlx6Bit
             | Self::EmbeddingGemma2Mlx8Bit => "gemma-embedding2.rope.freq_base",
             Self::Olmoe1b7bQ4Km => "olmoe.rope.freq_base",
-            Self::Gemma4E2bQatQ4_0 => "gemma4.rope.freq_base",
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => "gemma4.rope.freq_base",
         }
     }
 
@@ -2089,7 +2110,7 @@ impl FrozenModelProfile {
             Self::Olmoe1b7bQ4Km => 10_000.0,
             // the full layers' base; the sliding layers' 10,000 is `gemma4.rope.freq_base_swa`, read with
             // the rest of the layer shape by the resident layout (ADR-0016 amendment of 2026-12-02, slice 2)
-            Self::Gemma4E2bQatQ4_0 => 1_000_000.0,
+            Self::Gemma4E2bQatQ4_0 | Self::Gemma4E4bQatQ4_0 => 1_000_000.0,
         }
     }
 }
@@ -2128,7 +2149,7 @@ impl FrozenModelProfile {
     /// **Every frozen profile, in declaration order.** [`Self::ordinal`] is an exhaustive `match`, so a variant added to the enum does not compile until it
     /// has an ordinal, and `every_profile_is_listed_once_in_order` holds this list to those ordinals: nothing that walks the profiles (the model catalogue)
     /// can miss one.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::BielikQ4Km,
         Self::Bielik7BQ4Km,
         Self::Qwen36Nvfp4,
@@ -2164,6 +2185,7 @@ impl FrozenModelProfile {
         Self::PolishRerankerRobertaV3F32,
         Self::Gemma4E2bQatQ4_0,
         Self::Qwen3Reranker4BBf16,
+        Self::Gemma4E4bQatQ4_0,
     ];
 
     /// The position of this profile in [`Self::ALL`].
@@ -2204,6 +2226,7 @@ impl FrozenModelProfile {
             Self::Olmoe1b7bQ4Km => 30,
             Self::Qwen3827BNvfp4 => 31,
             Self::Gemma4E2bQatQ4_0 => 33,
+            Self::Gemma4E4bQatQ4_0 => 35,
             Self::Qwen3Reranker4BBf16 => 34,
         }
     }
@@ -2213,7 +2236,7 @@ impl FrozenModelProfile {
 mod tests {
     use super::*;
 
-    const ALL: [FrozenModelProfile; 28] = [
+    const ALL: [FrozenModelProfile; 29] = [
         FrozenModelProfile::BielikQ4Km,
         FrozenModelProfile::Bielik7BQ4Km,
         FrozenModelProfile::Qwen36Nvfp4,
@@ -2242,6 +2265,7 @@ mod tests {
         FrozenModelProfile::EmbeddingGemma2Mlx6Bit,
         FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
         FrozenModelProfile::Gemma4E2bQatQ4_0,
+        FrozenModelProfile::Gemma4E4bQatQ4_0,
     ];
 
     /// **`ALL` lists every profile once, at its ordinal.**
@@ -2465,19 +2489,47 @@ mod tests {
             &[(106, "<turn|>"), (50, "<|tool_response>")]
         );
         assert_eq!(gemma.expected_end_of_sequence(), Some((1, "<eos>")));
+        let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
         for profile in FrozenModelProfile::ALL {
-            assert_eq!(profile.is_gemma4_text(), profile == gemma, "{profile:?}");
-            assert_eq!(
-                profile.turn_stop_tokens().is_empty(),
-                profile != gemma,
-                "{profile:?}"
-            );
+            let text = profile == gemma || profile == e4b;
+            assert_eq!(profile.is_gemma4_text(), text, "{profile:?}");
+            assert_eq!(profile.turn_stop_tokens().is_empty(), !text, "{profile:?}");
             assert_eq!(
                 profile.expected_end_of_sequence().is_none(),
-                profile != gemma,
+                !text,
                 "{profile:?}"
             );
         }
+    }
+
+    /// **Gemma 4 E4B's QAT file is its own identity** (ADR-0016 amendment of 2026-12-02, slice 9): the length,
+    /// digest and tensor count of the published file; every key, stop and constant E2B's.
+    #[test]
+    fn gemma4_e4b_is_the_published_qat_file() {
+        let e2b = FrozenModelProfile::Gemma4E2bQatQ4_0;
+        let e4b = FrozenModelProfile::Gemma4E4bQatQ4_0;
+        assert_eq!(e4b.file_len(), 5_154_941_280);
+        assert_eq!(e4b.sha256()[0], 0x67);
+        assert_eq!(e4b.sha256()[31], 0xee);
+        assert_eq!(e4b.tensor_count(), 666);
+        assert_eq!(e4b.ordinal(), 35);
+        assert_eq!(e4b.architecture(), e2b.architecture());
+        assert_eq!(e4b.source_model_type(), e2b.source_model_type());
+        assert_eq!(e4b.context_length_key(), e2b.context_length_key());
+        assert_eq!(
+            e4b.rope_frequency_base().to_bits(),
+            e2b.rope_frequency_base().to_bits()
+        );
+        assert_eq!(
+            e4b.rms_norm_epsilon().to_bits(),
+            e2b.rms_norm_epsilon().to_bits()
+        );
+        assert!(e4b.has_vocabulary_head() && e4b.has_rotary() && e4b.lineage().is_none());
+        assert_eq!(e4b.turn_stop_tokens(), e2b.turn_stop_tokens());
+        assert_eq!(
+            e4b.expected_end_of_sequence(),
+            e2b.expected_end_of_sequence()
+        );
     }
 
     /// Moved here with the digests it decodes, unchanged, when the profiles left

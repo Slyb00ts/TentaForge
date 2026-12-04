@@ -476,6 +476,20 @@ const PIN_GEMMA_4_E2B_QAT_Q4_0: Repository = Repository {
     }],
 };
 
+/// `gemma-4-E4B_q4_0-it.gguf` of `google/gemma-4-E4B-it-qat-q4_0-gguf` (ADR-0016 amendment of 2026-12-02, slice 9):
+/// Apache-2.0 and not gated; its length and SHA-256 equal the profile's pin.
+const PIN_GEMMA_4_E4B_QAT_Q4_0: Repository = Repository {
+    name: "google/gemma-4-E4B-it-qat-q4_0-gguf",
+    revision: "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "gemma-4-E4B_q4_0-it.gguf",
+        bytes: 5_154_941_280,
+        sha256: "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+    }],
+};
+
 /// `Qwen3.5-4B-Q4_K_M.gguf` of `unsloth/Qwen3.5-4B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
 const PIN_QWEN3_5_4B_Q4KM: Repository = Repository {
     name: "unsloth/Qwen3.5-4B-GGUF",
@@ -974,6 +988,14 @@ pub const CATALOGUE: &[ModelEntry] = &[
         "gemma4",
         P::Gemma4E2bQatQ4_0,
         PIN_GEMMA_4_E2B_QAT_Q4_0,
+    ),
+    // Gemma 4 E4B's QAT file (the amendment's slice 9).
+    direct_from(
+        "gemma-4-e4b-it-qat-q4_0",
+        Chat,
+        "gemma4",
+        P::Gemma4E4bQatQ4_0,
+        PIN_GEMMA_4_E4B_QAT_Q4_0,
     ),
     // embeddings
     direct_from(

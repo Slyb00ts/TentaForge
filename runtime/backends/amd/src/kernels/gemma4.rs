@@ -41,7 +41,8 @@ use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
     GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GEMMA4_SPREAD_REGION_BYTES, GatherArguments,
     GeluArguments, Gemma4Kernel, NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments,
-    TiledAttentionRecord, gemma4_row_entry, tiled_attention_arguments, tiled_attention_workgroups,
+    TiledAttentionRecord, gemma4_row_entry, tiled_attention, tiled_attention_arguments,
+    tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -668,8 +669,12 @@ fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
 }
 
 /// The refusal of a Gemma 4 shape the tiled attention's programs do not hold: they are emitted for eight query heads
-/// over one key head, sliding heads of 256 under a window of 512 and full heads of 512 (E2B).
-pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 shape other than eight query heads over one key head of 256 and 512 and a window of 512";
+/// over one key head (E2B) or two (E4B), sliding heads of 256 under a window of 512 and full heads of 512.
+pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 shape other than eight query heads over one or two key heads of 256 and 512 and a window of 512";
+
+/// The refusal of a pool whose rows are not the ones the key heads' tiled attention reads (512 halves a key head).
+pub(crate) const TILED_ROW_REFUSED: &str =
+    "a Gemma 4 pool whose rows are not 512 halves a key head, the rows its tiled attention reads";
 
 /// **Consecutive rows of one seat at consecutive positions** of a half of the row table: the tiled attention's seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -911,15 +916,24 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        if (
-            figures.query_heads,
-            figures.kv_heads,
-            figures.sliding_half,
-            figures.full_half,
-            figures.window,
-        ) != (8, 1, 128, 256, 512)
+        if !matches!(figures.kv_heads, 1 | 2)
+            || (
+                figures.query_heads,
+                figures.sliding_half,
+                figures.full_half,
+                figures.window,
+            ) != (8, 128, 256, 512)
         {
             return Err(refused(TILED_SHAPE_REFUSED));
+        }
+        // a layer's program is chosen by its place's row (`tiled_attention`): the pool's rows must be the ones the key
+        // heads' programs read, 512 halves a key head, known here rather than at a step
+        let row_bytes = (rows.row_elements() * 2) as u64;
+        if row_bytes != 1024 * figures.kv_heads as u64
+            || tiled_attention(true, row_bytes).is_none()
+            || tiled_attention(false, row_bytes).is_none()
+        {
+            return Err(refused(TILED_ROW_REFUSED));
         }
         let scratch = Self::scratch(context, &figures, all * per_layer)?;
         let positions = angle_positions(window)?;
@@ -2120,11 +2134,9 @@ impl Gemma4Engine {
         self.records.write(slot, &block)?;
         let seats = self.segments[half].len() as u32;
         let records = self.records.va() + slot as u64;
-        let attention = if sliding {
-            Gemma4Kernel::AttentionTiledSliding
-        } else {
-            Gemma4Kernel::AttentionTiledFull
-        };
+        // the program of the place's row: its width names the key heads
+        let attention = tiled_attention(sliding, pool_place.row_bytes)
+            .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;
         self.runner.push_reading(
             attention,
             tiled_attention_workgroups(attention, seats),

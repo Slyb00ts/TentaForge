@@ -538,12 +538,20 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **Gemma 4's attention on matrix instructions** over every seat of a wave: the sliding and
         // the full layers' programs.
         "gemma4-attention-tiled-sliding" => (
-            kernels::attention_flash_wide::write_gemma4_sliding(),
-            "gemma4_attention_tiled_sliding_gfx1201_v1.s",
+            kernels::attention_flash_wide::write_gemma4_sliding(1),
+            kernels::attention_flash_wide::gemma4_attention_file(false, 1),
         ),
         "gemma4-attention-tiled-full" => (
-            kernels::attention_flash_wide::write_gemma4_full(),
-            "gemma4_attention_tiled_full_gfx1201_v1.s",
+            kernels::attention_flash_wide::write_gemma4_full(1),
+            kernels::attention_flash_wide::gemma4_attention_file(true, 1),
+        ),
+        "gemma4-attention-tiled-sliding-kv2" => (
+            kernels::attention_flash_wide::write_gemma4_sliding(2),
+            kernels::attention_flash_wide::gemma4_attention_file(false, 2),
+        ),
+        "gemma4-attention-tiled-full-kv2" => (
+            kernels::attention_flash_wide::write_gemma4_full(2),
+            kernels::attention_flash_wide::gemma4_attention_file(true, 2),
         ),
         "gemma4-gather" => (kernels::gemma4::gather(), "gemma4_gather_gfx1201_v1.s"),
         "gemma4-scale-add" => (
@@ -1374,6 +1382,14 @@ const EVERY: &[(&str, &str)] = &[
         "gemma4_attention_tiled_sliding",
     ),
     ("gemma4-attention-tiled-full", "gemma4_attention_tiled_full"),
+    (
+        "gemma4-attention-tiled-sliding-kv2",
+        "gemma4_attention_tiled_sliding_kv2",
+    ),
+    (
+        "gemma4-attention-tiled-full-kv2",
+        "gemma4_attention_tiled_full_kv2",
+    ),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
     ("gemma4-soft-cap", "gemma4_soft_cap"),

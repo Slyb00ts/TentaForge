@@ -343,15 +343,23 @@ pub fn model_logits(
 
 #[cfg(feature = "drift-control")]
 thread_local! {
-    /// **The drift control's fault**: while set on the stepping thread, the last bit of every third value the engine's
-    /// norms answer (`Gemma4Body::normed`: the attention, feed-forward and final norms) is flipped.
-    pub(crate) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// **The drift control's fault**: while set on the stepping thread to a phase `p`, the last bit of every third value
+    /// the engine's norms answer from the `p`-th (`Gemma4Body::normed`: the attention, feed-forward and final norms) is
+    /// flipped.
+    pub(crate) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// **The oracle's own drift**: [`model_logits`] with the last bit of every third value its norms answer flipped. A
-/// GPU's logits of a row are held within twice this row's distance from [`model_logits`]'s, and its greedy token to the
-/// oracle's wherever the oracle's top two lie farther apart than that distance (ADR-0016 amendment of 2026-12-02, the
-/// 3090's ruling of 2026-12-03).
+/// **The phases of the drift control's fault**: every third value from the first, the second or the third. A row's
+/// drift is the largest of the three runs' (the ADR-0016 amendment's oracle line as amended on 2026-12-04): one phase
+/// alone under-states it, by up to half on E4B.
+#[cfg(feature = "drift-control")]
+pub const NORM_FLIP_PHASES: usize = 3;
+
+/// **The oracle's own drift at a phase**: [`model_logits`] with the last bit of every third value its norms answer
+/// flipped, from the `phase`-th (below [`NORM_FLIP_PHASES`]). A GPU's logits of a row are held within twice this row's
+/// largest distance from [`model_logits`]'s over the phases, and its greedy token to the oracle's wherever the oracle's
+/// top two lie farther apart than twice the largest change of that gap (ADR-0016 amendment of 2026-12-02, the 3090's
+/// ruling of 2026-12-03, the phases of 2026-12-04).
 ///
 /// # Errors
 ///
@@ -364,10 +372,17 @@ pub fn model_logits_with_norms_flipped(
     capacity: usize,
     prompt: &[u32],
     decodes: &[u32],
+    phase: usize,
 ) -> io::Result<Vec<Vec<f32>>> {
-    NORM_LAST_BIT_FLIPPED.set(true);
+    if phase >= NORM_FLIP_PHASES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a drift phase past the three",
+        ));
+    }
+    NORM_LAST_BIT_FLIPPED.set(Some(phase));
     let rows = model_logits(metadata, constants, weights, capacity, prompt, decodes);
-    NORM_LAST_BIT_FLIPPED.set(false);
+    NORM_LAST_BIT_FLIPPED.set(None);
     rows
 }
 

@@ -433,10 +433,20 @@ pub fn write_gemma_sliding() -> String {
 /// sixteen tiles.
 pub const GEMMA4_SEAT_TILES: usize = 16;
 
-/// **Gemma 4's sliding layers** (ADR-0016 amendment of 2026-12-02): eight heads of 256 over one key
-/// head, causal, a key at most 511 positions behind its query (the window of 512,
-/// `max(0, p + 1 - 512) ..= p`), unscaled scores, a pool row of 512 elements whose layer's head lies at
-/// the record's element offset.
+/// **Gemma 4's sliding layers** (ADR-0016 amendment of 2026-12-02) over `key_heads` key heads (E2B's
+/// one, E4B's two): eight heads of 256, query head `h` reading key head `h / (8 / key_heads)`, causal, a
+/// key at most 511 positions behind its query (the window of 512, `max(0, p + 1 - 512) ..= p`), unscaled
+/// scores, a pool row of `512 · key_heads` elements (`tenta_pool_runtime::KvRows`' row: a full layer's
+/// keys) whose layer's heads lie at the record's element offset.
+const fn gemma4_sliding(key_heads: usize) -> Geometry {
+    Geometry {
+        group: 8 / key_heads,
+        kv_stride: 512 * key_heads,
+        ..GEMMA4_SLIDING
+    }
+}
+
+/// [`gemma4_sliding`] at one key head.
 const GEMMA4_SLIDING: Geometry = Geometry {
     head_dim: 256,
     query_stride: 2048,
@@ -473,20 +483,38 @@ pub const GEMMA4_SLIDING_WALK_GROUPS: usize = 2;
 pub const GEMMA4_SLIDING_GROUP_SEGMENT: usize =
     GEMMA4_SLIDING_WALK_WAVES * 2 * 32 * 8 + 32 * 128 * 4;
 
-/// **Gemma 4's full layers**: eight heads of 512 over one key head, causal, two waves splitting a
-/// head; everything else [`GEMMA4_SLIDING`]'s.
-const GEMMA4_FULL: Geometry = Geometry {
-    head_dim: 512,
-    query_stride: 4096,
-    radius: None,
-    split_head: true,
-    walk: Some(Walk {
-        pairs: GEMMA4_FULL_WALK_PAIRS,
-        range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
-        groups: GEMMA4_FULL_WALK_GROUPS,
-    }),
-    ..GEMMA4_SLIDING
-};
+/// **Gemma 4's full layers** over `key_heads` key heads: eight heads of 512, causal, two waves
+/// splitting a head; everything else [`gemma4_sliding`]'s.
+const fn gemma4_full(key_heads: usize) -> Geometry {
+    Geometry {
+        head_dim: 512,
+        query_stride: 4096,
+        radius: None,
+        split_head: true,
+        walk: Some(Walk {
+            pairs: GEMMA4_FULL_WALK_PAIRS,
+            range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
+            groups: GEMMA4_FULL_WALK_GROUPS,
+        }),
+        ..gemma4_sliding(key_heads)
+    }
+}
+
+/// **The key heads Gemma 4's attention programs are written for**: E2B's one and E4B's two (`main`'s registry
+/// names a program of each).
+#[cfg(test)]
+const GEMMA4_KEY_HEADS: [usize; 2] = [1, 2];
+
+/// The source file of Gemma 4's attention at `key_heads` key heads, its full layers' where `full`.
+pub const fn gemma4_attention_file(full: bool, key_heads: usize) -> &'static str {
+    match (full, key_heads) {
+        (true, 1) => "gemma4_attention_tiled_full_gfx1201_v1.s",
+        (false, 1) => "gemma4_attention_tiled_sliding_gfx1201_v1.s",
+        (true, 2) => "gemma4_attention_tiled_full_kv2_gfx1201_v1.s",
+        (false, 2) => "gemma4_attention_tiled_sliding_kv2_gfx1201_v1.s",
+        _ => panic!("Gemma 4's attention is written for one or two key heads"),
+    }
+}
 
 /// **Pairs of waves Gemma 4's full layers' key walk is shared by** (gfx1201's row of the AMD backend's
 /// `gemma4_walk_rule`): a workgroup is this many pairs of the split head's two waves.
@@ -538,13 +566,14 @@ const _: () = assert!(GEMMA4_FULL_WALK_PAIRS * 2048 <= GEMMA4_FULL_GROUP_SEGMENT
 /// [`GEMMA4_SEAT_TILES`] tiles times eight heads a seat. A seat's rows are the bits a dispatch of it
 /// alone computes, and its key walk is cut on the absolute grid of sixteen positions whatever rows
 /// stand beside it.
-pub fn write_gemma4_sliding() -> String {
-    emit_with(GEMMA4_SLIDING, false, true)
+/// `key_heads` is one of [`GEMMA4_KEY_HEADS`].
+pub fn write_gemma4_sliding(key_heads: usize) -> String {
+    emit_with(gemma4_sliding(key_heads), false, true)
 }
 
-/// [`write_gemma4_sliding`] at Gemma 4's full layers ([`GEMMA4_FULL`]).
-pub fn write_gemma4_full() -> String {
-    emit_with(GEMMA4_FULL, false, true)
+/// [`write_gemma4_sliding`] at Gemma 4's full layers ([`gemma4_full`]).
+pub fn write_gemma4_full(key_heads: usize) -> String {
+    emit_with(gemma4_full(key_heads), false, true)
 }
 
 /// The DFlash drafter's block attention: [`DFLASH`].
@@ -821,13 +850,11 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
 
     let mut out = if seat_tiles > 1 {
         Source::new(
-            if split_head {
-                "gemma4_attention_tiled_full_gfx1201_v1.s"
-            } else {
-                "gemma4_attention_tiled_sliding_gfx1201_v1.s"
-            },
+            gemma4_attention_file(split_head, HEADS / GROUP),
             &format!(
-                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over one key head, {}, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is {seat_tiles} tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.",
+                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4 (ADR-0016 amendment of 2026-12-02) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key {}, {}, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A seat's record is the argument block a dispatch of it alone carries; its slot is {seat_tiles} tiles of sixteen rows times the heads, and a tile past its tokens ends at once. One wave owns sixteen query rows of one head and walks the key history in sixteen-key tiles of the absolute position grid.",
+                HEADS / GROUP,
+                if GROUP == HEADS { "head" } else { "heads" },
                 radius.map_or(
                     "every position up to the query's".to_owned(),
                     |radius| format!("a key at most {radius} positions behind its query")
@@ -2818,8 +2845,13 @@ mod tests {
             assert!(GEMMA4_SPREAD_COUNTER_BYTES <= pairs_at && pairs_at < sums_at && sums_at < end);
             assert!(end <= GEMMA4_SPREAD_REGION_BYTES);
         }
-        let programs = [super::write_gemma4_full(), super::write_gemma4_sliding()];
-        for text in &programs {
+        let programs = super::GEMMA4_KEY_HEADS.map(|key_heads| {
+            [
+                super::write_gemma4_full(key_heads),
+                super::write_gemma4_sliding(key_heads),
+            ]
+        });
+        for text in programs.iter().flatten() {
             let lines = instructions(text);
             let at = lines
                 .iter()
@@ -2840,10 +2872,12 @@ mod tests {
     /// **Mutation caught:** the slot's shift, the tile's exit, the walk's clamp, the NaN rule or the radius changed.
     #[test]
     fn gemma4s_attention_walks_its_seats_rows_and_no_further() {
-        for (text, radius) in [
-            (super::write_gemma4_sliding(), Some(511)),
-            (super::write_gemma4_full(), None),
-        ] {
+        for (key_heads, text, radius) in super::GEMMA4_KEY_HEADS.into_iter().flat_map(|key_heads| {
+            [
+                (key_heads, super::write_gemma4_sliding(key_heads), Some(511)),
+                (key_heads, super::write_gemma4_full(key_heads), None),
+            ]
+        }) {
             let lines = instructions(&text);
             let has = |line: &str| lines.iter().any(|held| held == line);
             // a slot of sixteen tiles of eight heads, each its walk's workgroups
@@ -2880,6 +2914,19 @@ mod tests {
                 8
             );
             assert_eq!(has("s_sub_u32 s26, s24, 511"), radius == Some(511));
+            // query head h reads key head h / (8 / key_heads), at its head's place in a pool row of 512 per key head
+            let group = 8 / key_heads;
+            assert!(
+                has(&format!("s_lshr_b32 s31, s20, {}", group.ilog2())),
+                "the key head of {key_heads}"
+            );
+            let head = if radius.is_some() { 256 } else { 512 };
+            assert!(has(&format!("s_mul_i32 s22, s31, {head}")));
+            let row = 512 * key_heads;
+            assert!(
+                has(&format!("s_lshl_b32 s43, s43, {}", 4 + row.ilog2() + 1)),
+                "a block of sixteen positions of a pool row of {row}"
+            );
         }
         assert_eq!(super::GEMMA4_SEAT_TILES, 16);
     }

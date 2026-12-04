@@ -117,6 +117,8 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     // Gemma 4 E2B's QAT `Q4_0` file (ADR-0016 amendment of 2026-12-02): admitted by identity and tokenizer; its
     // resident layout is kind 16's (`gemma4-text`), which every backend refuses at its load until its engine lands.
     FrozenModelProfile::Gemma4E2bQatQ4_0,
+    // Gemma 4 E4B's QAT `Q4_0` file (the amendment's slice 9): E2B's architecture, tokenizer and template, kind 16.
+    FrozenModelProfile::Gemma4E4bQatQ4_0,
 ];
 
 /// The first original admission phase that refused; it carries no financial authority.
@@ -1298,7 +1300,9 @@ pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfi
         FrozenModelProfile::PolishRerankerRobertaV3F32 => ResidentProfileKind::PostNormEncoder,
         // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): kind 16. Its manifest and load snapshot are
         // `gemma4_artifact`'s; every backend refuses the profile at its load until its engine lands.
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => ResidentProfileKind::Gemma4Text,
+        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
+            ResidentProfileKind::Gemma4Text
+        }
     }
 }
 
@@ -1882,6 +1886,7 @@ const fn profile_code(profile: FrozenModelProfile) -> u8 {
         FrozenModelProfile::PolishRerankerRobertaV3F32 => 33,
         FrozenModelProfile::Gemma4E2bQatQ4_0 => 34,
         FrozenModelProfile::Qwen3Reranker4BBf16 => 35,
+        FrozenModelProfile::Gemma4E4bQatQ4_0 => 36,
     }
 }
 
@@ -2663,16 +2668,21 @@ pub(crate) mod tests {
     /// `gemma4-text`, and no other frozen file names that kind.
     #[test]
     fn gemma4_text_loads_under_kind_sixteen() {
-        let gemma = FrozenModelProfile::Gemma4E2bQatQ4_0;
-        assert!(ADMITTED_PROFILES.contains(&gemma));
-        assert_eq!(
-            resident_profile(gemma).expect("the profile").name,
-            tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
-        );
+        let gemma = [
+            FrozenModelProfile::Gemma4E2bQatQ4_0,
+            FrozenModelProfile::Gemma4E4bQatQ4_0,
+        ];
+        for profile in gemma {
+            assert!(ADMITTED_PROFILES.contains(&profile));
+            assert_eq!(
+                resident_profile(profile).expect("the profile").name,
+                tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
+            );
+        }
         for profile in FrozenModelProfile::ALL {
             assert_eq!(
                 resident_profile_kind(profile) == ResidentProfileKind::Gemma4Text,
-                profile == gemma,
+                gemma.contains(&profile),
                 "{profile:?}"
             );
         }
@@ -2774,5 +2784,55 @@ pub(crate) mod tests {
             (35, 1536, 12_288, 512)
         );
         assert!(model.seats_rewind());
+    }
+
+    /// **Gemma 4 E4B's QAT file is admitted** (slice 9): its identity, every tensor's name and encoding, E2B's tokenizer
+    /// and stops, its one feed-forward width read for every layer, and its resident block the closed E4B block, so the
+    /// snapshot a load begins with carries 42 layers, two key/value heads and 24 owning layers.
+    #[test]
+    #[ignore = "reads Gemma 4 E4B's 5.2 GB file from <test models>"]
+    fn gemma4_e4b_is_admitted_with_its_stops_and_its_block_shape() {
+        let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E4B_q4_0-it.gguf"));
+        if !path.is_file() {
+            eprintln!(
+                "skipped: Gemma 4 E4B's GGUF is not present at {}",
+                path.display()
+            );
+            return;
+        }
+        let mut body = ModelAdmissionBody::prepare();
+        assert!(
+            AdmittedModel::admit(&mut body, path),
+            "admitted: {:?}",
+            body.refusal().map(|cause| cause.to_string())
+        );
+        let model = body.model().expect("the admitted file");
+        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E4bQatQ4_0);
+        assert_eq!(model.end_of_sequence_token(), 1);
+        assert_eq!(model.declared_stop_tokens(), vec![106, 50]);
+        let block = crate::gemma4_artifact::gemma4_block(model.source().document())
+            .expect("the file's block");
+        assert_eq!(
+            block,
+            tenta_execution_artifact::gemma4_e4b_block().expect("the closed block")
+        );
+        let shape = model.declared_shape().expect("the block's shape");
+        assert_eq!(
+            (
+                shape.layers,
+                shape.hidden,
+                shape.feed_forward,
+                shape.head_dim,
+                shape.kv_heads
+            ),
+            (42, 2560, 10_240, 512, 2)
+        );
+        assert!(model.seats_rewind());
+        let snapshot = crate::gemma4_artifact::gemma4_load_snapshot(model).expect("the snapshot");
+        assert!(
+            snapshot
+                .shape
+                .is_exactly(&tenta_execution_artifact::gemma4_text_shapes().expect("closed")[1].0)
+        );
     }
 }

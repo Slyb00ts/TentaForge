@@ -14,8 +14,8 @@ const QUIET_NAN: u32 = 0x7fc0_0000;
 
 /// Threads of the norm's workgroup: one segment a workgroup.
 pub const NORM_THREADS: u32 = 256;
-/// The widest segment the norm takes: eight values a lane.
-pub const NORM_WIDEST: u32 = 2048;
+/// The widest segment the norm takes: ten values a lane (Gemma 4 E4B's width of 2,560; E2B's widest is 1,536).
+pub const NORM_WIDEST: u32 = 2560;
 /// Threads of the GELU gate's workgroup: one value a lane.
 pub const GELU_THREADS: u32 = 256;
 
@@ -33,7 +33,7 @@ fn barrier(out: &mut Source) {
 /// where no weight is given). Under the add flag the result is added into the output (`h += norm(x) · w`); where a
 /// scale is given the output is then multiplied by it (`layer_output_scale`). Kernel arguments: the output (`0x00`),
 /// the input (`0x08`), the weight of `W` values or 0 (`0x10`), the scale's address or 0 (`0x18`), the segments
-/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,048), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
+/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,560), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
 /// a second norm), `W` as binary32 (`0x30`), the half-precision tile's address or 0 (`0x38`), and the second norm's
 /// weight or 0 (`0x40`) and output (`0x48`), and the rotary's (bit 2; never with a tile or a second norm): the
 /// resident angle table (`0x50`, a row a position), `log2` of the segments a row (`0x58`) and the row table
@@ -64,7 +64,7 @@ fn barrier(out: &mut Source) {
 pub fn norm() -> String {
     let mut out = Source::new(
         "gemma4_norm_gfx1201_v1.s",
-        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 2048), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
+        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 2560), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
     );
     out.comment("s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
@@ -138,45 +138,57 @@ pub fn norm() -> String {
     }
     barrier(&mut out);
     out.line("s_lshr_b32 s24, s13, 3");
-    out.line("v_cmp_gt_u32 vcc_lo, s24, v0");
-    out.line("s_and_saveexec_b32 s19, vcc_lo");
-    out.line("s_cbranch_execz .Ln_end");
-    out.line("v_lshlrev_b32 v30, 5, v0");
-    out.line(&format!(
-        "ds_load_b128 v[32:35], v30 offset:{NORM_TILE_BYTES}"
-    ));
-    out.line(&format!(
-        "ds_load_b128 v[36:39], v30 offset:{}",
-        NORM_TILE_BYTES + 16
-    ));
-    out.comment("segment t's place: (t >> 4) * 32 W + (t & 15) * 16; value 8q's: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256");
+    out.line("s_wait_dscnt 0x0");
+    out.comment("s25 segment t's place: (t >> 4) * 32 W + (t & 15) * 16");
     out.line("s_lshr_b32 s25, ttmp9, 4");
     out.line("s_lshl_b32 s26, s13, 5");
     out.line("s_mul_i32 s25, s25, s26");
     out.line("s_and_b32 s26, ttmp9, 15");
     out.line("s_lshl_b32 s26, s26, 4");
     out.line("s_add_u32 s25, s25, s26");
-    out.line("v_lshrrev_b32 v31, 4, v0");
-    out.line("v_lshlrev_b32 v31, 12, v31");
-    out.line("v_bfe_u32 v40, v0, 1, 3");
-    out.line("v_lshl_add_u32 v31, v40, 9, v31");
-    out.line("v_and_b32 v40, 1, v0");
-    out.line("v_lshl_add_u32 v31, v40, 8, v31");
-    out.line("v_add_nc_u32 v31, s25, v31");
-    out.line("s_wait_dscnt 0x0");
-    out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
-    for (slot, source) in [32, 34, 33, 35, 36, 38, 37, 39].into_iter().enumerate() {
-        out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 40 + slot));
-    }
-    for pair in 0..4 {
-        out.line(&format!(
-            "v_pack_b32_f16 v{}, v{}, v{}",
-            48 + pair,
-            40 + 2 * pair,
-            41 + 2 * pair
+    // a pass of the workgroup's lanes converts 256 runs of eight; W / 8 runs past 2,048
+    for pass in 0..NORM_WIDEST.div_ceil(8 * NORM_THREADS) {
+        out.comment(&format!(
+            "pass {pass}: lane q = {} + the lane converts values 8q .. 8q + 7 where q < W / 8",
+            pass * NORM_THREADS
         ));
+        out.line(&format!("v_add_nc_u32 v29, {}, v0", pass * NORM_THREADS));
+        out.line("v_cmp_gt_u32 vcc_lo, s24, v29");
+        out.line("s_and_saveexec_b32 s19, vcc_lo");
+        out.line(&format!("s_cbranch_execz .Ln_tile_passed{pass}"));
+        out.line("v_lshlrev_b32 v30, 5, v29");
+        out.line(&format!(
+            "ds_load_b128 v[32:35], v30 offset:{NORM_TILE_BYTES}"
+        ));
+        out.line(&format!(
+            "ds_load_b128 v[36:39], v30 offset:{}",
+            NORM_TILE_BYTES + 16
+        ));
+        out.comment("value 8q's place: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256");
+        out.line("v_lshrrev_b32 v31, 4, v29");
+        out.line("v_lshlrev_b32 v31, 12, v31");
+        out.line("v_bfe_u32 v40, v29, 1, 3");
+        out.line("v_lshl_add_u32 v31, v40, 9, v31");
+        out.line("v_and_b32 v40, 1, v29");
+        out.line("v_lshl_add_u32 v31, v40, 8, v31");
+        out.line("v_add_nc_u32 v31, s25, v31");
+        out.line("s_wait_dscnt 0x0");
+        out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
+        for (slot, source) in [32, 34, 33, 35, 36, 38, 37, 39].into_iter().enumerate() {
+            out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 40 + slot));
+        }
+        for pair in 0..4 {
+            out.line(&format!(
+                "v_pack_b32_f16 v{}, v{}, v{}",
+                48 + pair,
+                40 + 2 * pair,
+                41 + 2 * pair
+            ));
+        }
+        out.line("global_store_dwordx4 v31, v[48:51], s[22:23]");
+        out.label(&format!(".Ln_tile_passed{pass}"));
+        out.line("s_mov_b32 exec_lo, s19");
     }
-    out.line("global_store_dwordx4 v31, v[48:51], s[22:23]");
     out.label(".Ln_end");
     out.line("s_endpgm");
     out.finish()
@@ -298,8 +310,9 @@ fn norm_pool(out: &mut Source) {
 
 /// The lane's values of the norm: `v[8:15]`.
 const NORM_VALUES: u32 = 8;
-/// The lane's weights (and the output's values the add reads): `v[16:23]`.
-const NORM_WEIGHTS: u32 = 16;
+/// The lane's weights (and the output's values the add reads): `v[52:61]`, above every register the program's other
+/// stages hold, since the lane's values `v[8:17]` reach past where they began at a width of 2,048.
+const NORM_WEIGHTS: u32 = 52;
 /// The group segment's words of the second norm's wave sums, past the first's.
 pub const NORM_SECOND_SUMS: u32 = 32;
 /// Where the stored segment passes to the tile in the group segment, past both norms' wave sums.

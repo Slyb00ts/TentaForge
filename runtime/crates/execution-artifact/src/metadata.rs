@@ -1191,9 +1191,10 @@ pub fn registered_shapes() -> ExecutionArtifactResult<Vec<(&'static str, ModelSh
         ("qwen38-flash-next", crate::flash_next_shape()),
     ];
     named.extend(
-        crate::gemma4_text_shapes()?
+        crate::GEMMA4_TEXT_SHAPE_NAMES
             .into_iter()
-            .map(|(shape, _)| ("gemma4-e2b", shape)),
+            .zip(crate::gemma4_text_shapes()?)
+            .map(|(name, (shape, _))| (name, shape)),
     );
     Ok(named)
 }

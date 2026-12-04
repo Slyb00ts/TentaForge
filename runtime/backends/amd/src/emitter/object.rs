@@ -192,7 +192,8 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
-    gemma4_attention_tiled_full_program, gemma4_attention_tiled_sliding_program,
+    gemma4_attention_tiled_full_kv2_program, gemma4_attention_tiled_full_program,
+    gemma4_attention_tiled_sliding_kv2_program, gemma4_attention_tiled_sliding_program,
     gemma4_gather_program, gemma4_gelu_gate_program, gemma4_norm_program, gemma4_scale_add_program,
     gemma4_soft_cap_program,
 };
@@ -1294,17 +1295,19 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::SoftCap => gemma4_soft_cap_spec(),
         Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
         Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
+        Gemma4Kernel::AttentionTiledSlidingKv2 => gemma4_attention_tiled_sliding_kv2_spec(),
+        Gemma4Kernel::AttentionTiledFullKv2 => gemma4_attention_tiled_full_kv2_spec(),
         _ => unreachable!("a dense program is built by its own module"),
     }
 }
 
-/// The norm: `v0` to `v51`, seven granules.
+/// The norm: `v0` to `v61`, eight granules.
 fn gemma4_norm_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-norm-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::Norm.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0006,
+        compute_pgm_rsrc1: 0xe00f_0007,
         source_bytes: Gemma4Kernel::Norm.source_ir(),
         program: gemma4_norm_program().to_vec(),
     }
@@ -1345,6 +1348,30 @@ fn gemma4_attention_tiled_full_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionTiledFull.source_ir(),
         program: gemma4_attention_tiled_full_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_sliding_spec`] over two key heads (E4B): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_sliding_kv2_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-sliding-kv2-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledSlidingKv2.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledSlidingKv2.source_ir(),
+        program: gemma4_attention_tiled_sliding_kv2_program().to_vec(),
+    }
+}
+
+/// [`gemma4_attention_tiled_full_spec`] over two key heads (E4B): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_full_kv2_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-kv2-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFullKv2.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFullKv2.source_ir(),
+        program: gemma4_attention_tiled_full_kv2_program().to_vec(),
     }
 }
 
@@ -6383,6 +6410,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-attention-tiled-full-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFull))
+        }
+        "gfx1201-gemma4-attention-tiled-sliding-kv2-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSlidingKv2))
+        }
+        "gfx1201-gemma4-attention-tiled-full-kv2-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullKv2))
         }
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),

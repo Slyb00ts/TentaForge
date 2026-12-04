@@ -412,19 +412,35 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                     &fed,
                 )
                 .expect("the oracle");
-                let flipped = gemma4_oracle::model_logits_with_norms_flipped(
-                    &image.metadata,
-                    &image.constants,
-                    &image.weights,
-                    MAX_BLOCKS * 16,
-                    prompt,
-                    &fed,
-                )
-                .expect("the oracle with a norm's last bit flipped");
-                let drift: Vec<(f32, f32)> = flipped
+                // a row's drift is the largest of the norms' fault's three phases (2026-12-04)
+                let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
+                    .map(|phase| {
+                        gemma4_oracle::model_logits_with_norms_flipped(
+                            &image.metadata,
+                            &image.constants,
+                            &image.weights,
+                            MAX_BLOCKS * 16,
+                            prompt,
+                            &fed,
+                            phase,
+                        )
+                        .expect("the oracle with a norm's last bit flipped")
+                    })
+                    .collect();
+                let drift: Vec<(f32, f32)> = oracle
                     .iter()
-                    .zip(&oracle)
-                    .map(|(moved, held)| (difference(moved, held).0, gap_change(moved, held)))
+                    .enumerate()
+                    .map(|(row, held)| {
+                        flipped.iter().map(|run| &run[row]).fold(
+                            (0.0_f32, 0.0_f32),
+                            |(drift, change), moved| {
+                                (
+                                    drift.max(difference(moved, held).0),
+                                    change.max(gap_change(moved, held)),
+                                )
+                            },
+                        )
+                    })
                     .collect();
                 assert!(
                     drift.iter().any(|(relative, _)| *relative > 0.0),

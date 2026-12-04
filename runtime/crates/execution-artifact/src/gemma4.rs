@@ -216,16 +216,48 @@ pub fn gemma4_e2b_block() -> ExecutionArtifactResult<Gemma4Metadata> {
     })
 }
 
+/// **Gemma 4 E4B's block** (the amendment's slice 9, Google's QAT `Q4_0` GGUF): 42 layers of width 2,560, five sliding
+/// layers then one full, seven times, the last 18 reading the keys and values of layers 22 and 23; 8 query heads over 2
+/// key/value heads; heads of 256 sliding and 512 full; one feed-forward width of 10,240 on every layer; E2B's other
+/// constants. `gemma4_artifact::gemma4_block` reads the same block from the file's keys.
+///
+/// # Errors
+///
+/// None for these figures; the table's own refusals otherwise.
+pub fn gemma4_e4b_block() -> ExecutionArtifactResult<Gemma4Metadata> {
+    let sliding: Vec<bool> = (0..42).map(|layer| layer % 6 != 5).collect();
+    Ok(Gemma4Metadata {
+        hidden: 2560,
+        query_heads: 8,
+        kv_heads: 2,
+        vocabulary: 262_144,
+        context: 131_072,
+        sliding_window: 512,
+        per_layer_input: 256,
+        sliding_rope_base_bits: 10_000.0_f32.to_bits(),
+        full_rope_base_bits: 1_000_000.0_f32.to_bits(),
+        soft_cap_bits: 30.0_f32.to_bits(),
+        embedding_scale_bits: gemma4_embedding_scale_bits(2560),
+        epsilon_bits: 1e-6_f32.to_bits(),
+        layers: gemma4_layer_table(&sliding, 18, &[10_240; 42], (256, 512))?,
+    })
+}
+
+/// The names of the closed shapes of [`gemma4_text_shapes`], in its order.
+pub const GEMMA4_TEXT_SHAPE_NAMES: [&str; 2] = ["gemma4-e2b", "gemma4-e4b"];
+
 /// **The closed shapes of the profile's files, each with its block**: a backend that is handed only a shape (the
 /// placement words, asked before any load, carry `ModelShapeRepr`, which has no word for the per-layer table) finds the
-/// honest shape there, its [`KvLayout`] included, and the block beside it. One row a file the profile admits: E2B's today.
+/// honest shape there, its [`KvLayout`] included, and the block beside it. One row a file the profile admits, in the
+/// order of [`GEMMA4_TEXT_SHAPE_NAMES`]: E2B's, then E4B's.
 ///
 /// # Errors
 ///
 /// None for the admitted files' figures.
 pub fn gemma4_text_shapes() -> ExecutionArtifactResult<Vec<(ModelShape, Gemma4Metadata)>> {
     let e2b = gemma4_e2b_block()?;
-    Ok(vec![(e2b.model_shape()?, e2b)])
+    let e4b = gemma4_e4b_block()?;
+    Ok(vec![(e2b.model_shape()?, e2b), (e4b.model_shape()?, e4b)])
 }
 
 impl Gemma4Metadata {

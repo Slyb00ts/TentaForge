@@ -31,7 +31,7 @@ const BUDGET: u64 = 8 << 30;
 #[test]
 fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
     // (name, rows, row elements, bytes a position (both sides), a row's block bytes a side, blocks under 8 GiB)
-    let expected: [(&str, usize, usize, u64, u64, usize); 17] = [
+    let expected: [(&str, usize, usize, u64, u64, usize); 18] = [
         ("bielik-7b", 40, 1024, 163_840, 32_768, 3_276),
         ("bielik-11b", 50, 1024, 204_800, 32_768, 2_621),
         ("qwen38-27b-mixed", 16, 1024, 65_536, 32_768, 8_192),
@@ -50,6 +50,9 @@ fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
         ("qwen38-flash-next", 12, 512, 24_576, 16_384, 21_845),
         // 9 rows of 512: 4,608 elements a position, 18,432 bytes (the old rule: 71,680)
         ("gemma4-e2b", 9, 512, 18_432, 16_384, 29_127),
+        // 16 rows of 1,024: each run of five sliding layers (2 x 256) takes three rows, the third half empty, each full
+        // layer (2 x 512) one; 65,536 bytes a position where its 14,336 elements need 57,344
+        ("gemma4-e4b", 16, 1024, 65_536, 32_768, 8_192),
     ];
     let shapes = tenta_execution_artifact::registered_shapes().expect("the registered shapes");
     assert_eq!(shapes.len(), expected.len(), "a registered shape untested");
@@ -66,7 +69,11 @@ fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
         );
         assert_eq!(got, (rows, row, position, block, pool), "{name}");
         // only kind 16 states a layout: every other shape reaches the pricing roads as it did before slice 4
-        assert_eq!(shape.kv_layout.is_some(), *name == "gemma4-e2b", "{name}");
+        assert_eq!(
+            shape.kv_layout.is_some(),
+            name.starts_with("gemma4-"),
+            "{name}"
+        );
         // the shape's own count agrees with the rows wherever no layer is packed beside another
         if shape.kv_layout.is_none() {
             assert_eq!(
@@ -121,6 +128,36 @@ fn e2b_packs_its_owning_layers_and_maps_its_shared_layers_to_their_producers() {
         "no row left half empty"
     );
     assert_eq!(rows.place(35), None);
+}
+
+/// **E4B's rows** (slice 9): each run of five sliding layers (two heads of 256, 512 elements) takes rows two a row, the
+/// fifth alone in a half-empty row, and each full layer (two heads of 512) a row of 1,024; the shared layers read layer
+/// 22's place (sliding, the fifth of its run, row 14 at 0) or layer 23's (full, row 15).
+///
+/// **Mutation caught:** a shared layer given a row of its own, or mapped to a layer other than its producer.
+#[test]
+fn e4b_packs_its_owning_layers_and_maps_its_shared_layers_to_their_producers() {
+    let (shape, block) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(1);
+    let rows = KvRows::of(&shape).expect("E4B's rows");
+    assert_eq!((rows.rows(), rows.row_elements()), (16, 1024));
+    assert_eq!(shape.kv_layers(), 24);
+    let place = |row, offset, width| Some(RowPlace { row, offset, width });
+    assert_eq!(rows.place(0), place(0, 0, 512));
+    assert_eq!(rows.place(1), place(0, 512, 512));
+    assert_eq!(rows.place(4), place(2, 0, 512));
+    assert_eq!(rows.place(5), place(3, 0, 1024));
+    assert_eq!(rows.place(22), place(14, 0, 512));
+    assert_eq!(rows.place(23), place(15, 0, 1024));
+    for (layer, row) in block.layers.iter().enumerate() {
+        assert_eq!(
+            rows.place(layer),
+            rows.place(row.producer as usize),
+            "{layer}"
+        );
+    }
+    assert_eq!(rows.place(42), None);
 }
 
 /// **A layout that leaves a row's tail unfilled says so in its price**: three owning layers of 256, 512 and 256 take

@@ -103,7 +103,7 @@ fn rows_of(document: &GgufDocument, name: &str) -> ServingResult<u32> {
 
 /// **The Gemma 4 text block a file declares**: its constants from the `gemma4.*` keys, the word table's rows as the
 /// vocabulary, and the per-layer table derived from `attention.sliding_window_pattern`, `attention.shared_kv_layers`,
-/// `feed_forward_length` and the two key widths (`tenta_execution_artifact::gemma4_layer_table`). Another architecture,
+/// `feed_forward_length` (a width a layer, or one width every layer's) and the two key widths (`tenta_execution_artifact::gemma4_layer_table`). Another architecture,
 /// value widths unequal to the key widths, or keys that disagree with each other are refused by name.
 ///
 /// # Errors
@@ -122,6 +122,7 @@ pub fn gemma4_block(document: &GgufDocument) -> ServingResult<Gemma4Metadata> {
             "gemma4.attention.sliding_window_pattern is not an array of booleans",
         ));
     };
+    // E2B declares a width a layer; E4B one width, every layer's
     let feed_forward: Vec<u32> = match document.array(&key("feed_forward_length")) {
         Some(MetadataArray::Uint32(widths)) => widths.clone(),
         Some(MetadataArray::Int32(widths)) => widths
@@ -129,11 +130,12 @@ pub fn gemma4_block(document: &GgufDocument) -> ServingResult<Gemma4Metadata> {
             .map(|width| u32::try_from(*width))
             .collect::<Result<_, _>>()
             .map_err(|_| refusal("a gemma4.feed_forward_length entry is negative"))?,
-        _ => {
+        Some(_) => {
             return Err(refusal(
                 "gemma4.feed_forward_length is not an array of widths",
             ));
         }
+        None => vec![count(document, "feed_forward_length")?; layers as usize],
     };
     if sliding.len() != layers as usize {
         return Err(refusal(
@@ -339,11 +341,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_gemma4_e2b_is_a_gemma4_text_file() {
+    fn only_gemma4_e2b_and_e4b_are_gemma4_text_files() {
         for profile in FrozenModelProfile::ALL {
             assert_eq!(
                 is_gemma4_text(profile),
-                profile == FrozenModelProfile::Gemma4E2bQatQ4_0,
+                matches!(
+                    profile,
+                    FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0
+                ),
                 "{profile:?}"
             );
             assert_eq!(

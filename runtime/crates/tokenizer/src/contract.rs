@@ -91,7 +91,8 @@ impl ContractRule {
             | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
-            | FrozenModelProfile::Gemma4E2bQatQ4_0 => Self::Gemma4,
+            | FrozenModelProfile::Gemma4E2bQatQ4_0
+            | FrozenModelProfile::Gemma4E4bQatQ4_0 => Self::Gemma4,
             FrozenModelProfile::BielikQ4Km
             | FrozenModelProfile::Bielik7BQ4Km
             | FrozenModelProfile::PolishRerankerRobertaV3F32 => Self::ScoredPieces,
@@ -581,7 +582,8 @@ mod tests {
             | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
-            | FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            | FrozenModelProfile::Gemma4E2bQatQ4_0
+            | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
                 return gemma4_metadata();
             }
             FrozenModelProfile::BielikQ4Km

@@ -15,7 +15,10 @@ use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 use tenta_schedule::shared_kv::RowsRead;
 
 /// The E2B file under the test-models directory.
-const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+const E2B: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+
+/// The E4B file under the test-models directory: two key heads, a hidden row of 2,560, 42 layers.
+const E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes copied from the file as stored.
@@ -26,11 +29,11 @@ struct Image {
 }
 
 impl Image {
-    fn read() -> Self {
+    fn read(model: &str) -> Self {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
-        let path = tenta_test_models::path(MODEL);
+        let path = tenta_test_models::path(model);
         let mut read = GgufReadConstruction::<std::io::Empty>::holding(
             GgufReadInput::Path {
                 path: path.to_owned().into(),
@@ -524,35 +527,40 @@ fn top_two(row: &[f32]) -> (usize, usize) {
 
 /// **The engine answers each row of the CPU oracle's logits within twice the oracle's own drift on that row, and its
 /// greedy token wherever the oracle's top two are no near-tie** (the 3090's ruling of 2026-12-03 for slices 5 and 6,
-/// the near-tie tightened the same day): the oracle's drift on a row is its distance from the oracle run with the last
-/// bit of every third norm value flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the definition's own
-/// sensitivity to a reduction's last bit, measured on the same rows. A row is a near-tie, reported and not failed,
-/// only where the gap between the oracle's top two logits is smaller than twice that gap's own change under the
-/// flipped bit (the same two tokens' logits in the flipped run); everywhere else the greedy token is equal. Prompts of 1, 2, 8 and
-/// 64 tokens, one of 530 (past the sliding window of 512 and two tiles of 256) with four decode tokens, and the real
-/// question of [`CAPITAL_OF_FRANCE`] in E2B's chat template with the oracle's own four greedy tokens after it, on E2B's
-/// own image. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
+/// the near-tie tightened the same day): the oracle's drift on a row is its largest distance from the oracle runs with
+/// the last bit of every third norm value flipped, at each of the three phases of that fault
+/// (`gemma4_oracle::model_logits_with_norms_flipped`, the phases the coordinator's ruling of 2026-12-04: one phase alone
+/// under-stated E4B's drift by up to half), the definition's own sensitivity to a reduction's last bit, measured on the
+/// same rows. A row is a near-tie, reported and not failed, only where the gap between the oracle's top two logits is
+/// smaller than twice that gap's largest change under the flipped bit (the same two tokens' logits in the flipped runs);
+/// everywhere else the greedy token is equal. Prompts of 1, 2, 8 and 64 tokens, one of 530 (past the sliding window of
+/// 512 and two tiles of 256) with four decode tokens, and the real question of [`CAPITAL_OF_FRANCE`] in the chat
+/// template with the oracle's own four greedy tokens after it, on E2B's image and on E4B's. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
 /// amended on 2026-12-03), the norms, the gates and the attention the card's own reductions.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
-    let image = Image::read();
     let context = card();
-    let mut engine = image.engine(&context, POOL);
-    let oracle = |prompt: &[u32], decodes: &[u32], flipped: bool| {
-        let read = if flipped {
-            gemma4_oracle::model_logits_with_norms_flipped
-        } else {
-            gemma4_oracle::model_logits
-        };
-        read(
-            &image.metadata,
-            &image.constants,
-            &image.weights,
-            2048,
-            prompt,
-            decodes,
-        )
+    for model in [E2B, E4B] {
+        engine_answers_the_oracle(&context, model);
+    }
+}
+
+/// [`the_engine_answers_the_cpu_oracle_within_its_tolerance`] on `model`'s image.
+fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
+    let image = Image::read(model);
+    let mut engine = image.engine(context, POOL);
+    // the oracle, or (`Some(phase)`) the oracle with its norms' fault at that phase
+    let oracle = |prompt: &[u32], decodes: &[u32], flipped: Option<usize>| {
+        let (metadata, constants, weights) = (&image.metadata, &image.constants, &image.weights);
+        match flipped {
+            None => {
+                gemma4_oracle::model_logits(metadata, constants, weights, 2048, prompt, decodes)
+            }
+            Some(phase) => gemma4_oracle::model_logits_with_norms_flipped(
+                metadata, constants, weights, 2048, prompt, decodes, phase,
+            ),
+        }
         .expect("the oracle")
     };
     let mut cases: Vec<(&str, Vec<u32>, Vec<u32>)> = [1_usize, 2, 8, 64]
@@ -563,28 +571,40 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
     // the oracle's own greedy answer to the question, four tokens
     let mut answer = Vec::new();
     for _ in 0..4 {
-        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, false);
+        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, None);
         answer.push(argmax(rows.last().expect("a row")) as u32);
     }
     cases.push(("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer));
     let (mut past_the_bound, mut greedy_differing, mut near_ties) = (0, 0, 0);
     for (name, prompt, decodes) in &cases {
         let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
-        let want = oracle(prompt, decodes, false);
-        let drifted = oracle(prompt, decodes, true);
-        for (row, ((got, want), drifted)) in got.iter().zip(&want).zip(&drifted).enumerate() {
+        let want = oracle(prompt, decodes, None);
+        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
+            .map(|phase| oracle(prompt, decodes, Some(phase)))
+            .collect();
+        for (row, (got, want)) in got.iter().zip(&want).enumerate() {
             assert!(
                 got.iter().all(|value| value.is_finite()),
                 "{name} row {row}"
             );
-            let (error, drift) = (relative_to(got, want), relative_to(drifted, want));
             let (first, second) = top_two(want);
             let gap = f64::from(want[first]) - f64::from(want[second]);
-            let gap_change = (gap - (f64::from(drifted[first]) - f64::from(drifted[second]))).abs();
+            // the oracle's drift and its gap's change: the largest of the fault's three phases
+            let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
+                (0.0_f64, 0.0_f64),
+                |(drift, change), drifted| {
+                    let moved = f64::from(drifted[first]) - f64::from(drifted[second]);
+                    (
+                        drift.max(relative_to(drifted, want)),
+                        change.max((gap - moved).abs()),
+                    )
+                },
+            );
+            let error = relative_to(got, want);
             let greedy_equal = argmax(got) == argmax(want);
             let near_tie = gap < 2.0 * gap_change;
             println!(
-                "gemma4_engine_against_oracle case={name} prompt={} row={row} relative={error:.3e} \
+                "gemma4_engine_against_oracle model={model} case={name} prompt={} row={row} relative={error:.3e} \
                  oracle_drift={drift:.3e} bound={:.3e} top_two_gap={gap:.3e} gap_change={gap_change:.3e} \
                  greedy={} oracle_greedy={} near_tie={near_tie}",
                 prompt.len(),
@@ -601,11 +621,11 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
         }
     }
     println!(
-        "gemma4_engine_against_oracle past_the_bound={past_the_bound} greedy_differing={greedy_differing} \
+        "gemma4_engine_against_oracle model={model} past_the_bound={past_the_bound} greedy_differing={greedy_differing} \
          near_ties={near_ties}"
     );
-    assert_eq!(past_the_bound, 0);
-    assert_eq!(greedy_differing, 0);
+    assert_eq!(past_the_bound, 0, "{model}");
+    assert_eq!(greedy_differing, 0, "{model}");
 }
 
 /// **The gfx1201 golden**: the FNV-1a digest of every logits row's bits, each row finite, for the question of
@@ -617,24 +637,48 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 /// digest), and again on 2026-12-04 with both walks spread over workgroups (`gemma4_walk_rule`'s `groups` and
 /// `sliding_groups`: the 530 tokens' rows past a sliding walk's first workgroup's 256 positions fold two workgroups; the
 /// oracle's check held `past_the_bound=0`, two near-ties, no greedy token moved; the question kept its digest). Bits are
-/// equal within an architecture, not across: another target keeps its own table. A digest moves only with a numerics change
+/// equal within an architecture, not across: another target keeps its own table. **E4B's** (slice 9) frozen from card 1 on
+/// 2026-12-04 from finite rows, the same two cases (the oracle's greedy answer to the question is E2B's four tokens), its
+/// rows held to the oracle's bound with the drift the largest of the three phases (`past_the_bound=0`, two near-ties, no
+/// greedy token moved). A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engines_logits_answer_the_gfx1201_golden() {
-    const GOLDEN: [(&str, u64); 2] = [
-        ("capital-of-france", 0xab59_af0d_1833_89fe),
-        ("tokens-530", 0xefcd_2ccd_5b7d_a339),
+    const GOLDEN: [(&str, [(&str, u64); 2]); 2] = [
+        (
+            E2B,
+            [
+                ("capital-of-france", 0xab59_af0d_1833_89fe),
+                ("tokens-530", 0xefcd_2ccd_5b7d_a339),
+            ],
+        ),
+        (
+            E4B,
+            [
+                ("capital-of-france", 0x5360_7ece_d72a_7d60),
+                ("tokens-530", 0x37e7_72ca_91e1_d7e2),
+            ],
+        ),
     ];
-    let image = Image::read();
     let context = card();
-    let mut engine = image.engine(&context, POOL);
+    let mut moved = 0;
+    for (model, golden) in GOLDEN {
+        moved += golden_moved(&context, model, golden);
+    }
+    assert_eq!(moved, 0, "a golden digest moved");
+}
+
+/// The digests of `model`'s cases against `golden`: how many moved.
+fn golden_moved(context: &NativeContext, model: &str, golden: [(&str, u64); 2]) -> usize {
+    let image = Image::read(model);
+    let mut engine = image.engine(context, POOL);
     let cases = [
         (CAPITAL_OF_FRANCE.to_vec(), vec![818, 5279, 529, 7001]),
         (tokens(530, 3), tokens(4, 5)),
     ];
     let mut moved = 0;
-    for ((name, frozen), (prompt, decodes)) in GOLDEN.into_iter().zip(&cases) {
+    for ((name, frozen), (prompt, decodes)) in golden.into_iter().zip(&cases) {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for (row, values) in seat_rows(&mut engine, prompt, prompt.len(), decodes)
             .iter()
@@ -648,10 +692,12 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
         }
-        println!("gemma4_golden case={name} digest={hash:#018x} frozen={frozen:#018x}");
+        println!(
+            "gemma4_golden model={model} case={name} digest={hash:#018x} frozen={frozen:#018x}"
+        );
         moved += usize::from(hash != frozen);
     }
-    assert_eq!(moved, 0, "a golden digest moved");
+    moved
 }
 
 /// **A seat's rows are the same bits alone, in a batch of three, in chunks and with or without the skip**: three seats'
@@ -665,9 +711,16 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip() {
-    let image = Image::read();
     let context = card();
-    let mut engine = image.engine(&context, POOL);
+    for model in [E2B, E4B] {
+        seat_rows_alone_and_in_a_batch(&context, model);
+    }
+}
+
+/// [`a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip`] on `model`'s image.
+fn seat_rows_alone_and_in_a_batch(context: &NativeContext, model: &str) {
+    let image = Image::read(model);
+    let mut engine = image.engine(context, POOL);
     let prompts = [tokens(37, 11), tokens(300, 13), tokens(5, 17)];
     let decodes = [tokens(4, 19), tokens(4, 23), tokens(4, 29)];
     let alone: Vec<Vec<Vec<u32>>> = prompts
@@ -742,7 +795,7 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
     let chunk_differing = differing(&alone[..1], &[chunked]);
     let mixed_differing = differing(&alone, &mixed);
     println!(
-        "gemma4_engine_bits alone_against_batch={batch_differing} alone_against_mixed={mixed_differing} alone_against_chunks={chunk_differing} skip_against_none={skip_differing}"
+        "gemma4_engine_bits model={model} alone_against_batch={batch_differing} alone_against_mixed={mixed_differing} alone_against_chunks={chunk_differing} skip_against_none={skip_differing}"
     );
     assert_eq!(
         (
@@ -769,9 +822,16 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
-    let image = Image::read();
     let context = card();
-    let mut engine = image.engine(&context, POOL);
+    for model in [E2B, E4B] {
+        long_prompt_at_every_alignment(&context, model);
+    }
+}
+
+/// [`a_long_prompt_answers_the_same_bits_at_every_chunk_alignment`] on `model`'s image.
+fn long_prompt_at_every_alignment(context: &NativeContext, model: &str) {
+    let image = Image::read(model);
+    let mut engine = image.engine(context, POOL);
     let prompt = tokens(1_100, 31);
     let decodes = tokens(2, 37);
     let rows_of = |engine: &mut Rig, chunk: usize| -> Vec<Vec<u32>> {
@@ -789,7 +849,7 @@ fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
             .map(|(a, b)| a.iter().zip(b).filter(|(a, b)| a != b).count())
             .sum();
         println!(
-            "gemma4_engine_chunks prompt={} chunk={chunk} rows={} differing={differing}",
+            "gemma4_engine_chunks model={model} prompt={} chunk={chunk} rows={} differing={differing}",
             prompt.len(),
             got.len()
         );
@@ -805,7 +865,7 @@ fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_position_promise_refuses_a_run_before_any_effect() {
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let mut rig = image.engine(
         &context,
@@ -887,7 +947,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_step_that_fails_part_way_has_no_effect() {
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let first = tokens(40, 41);
     let decode = tokens(1, 43);
@@ -949,7 +1009,7 @@ fn a_step_that_fails_part_way_has_no_effect() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_table_read_from_host_memory_answers_the_cards_bits() {
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let (prompt, decodes) = (tokens(300, 53), tokens(4, 59));
     let mut whole = image.engine_placed(&context, POOL, false);
@@ -1015,7 +1075,7 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_dense_engines_pool_cut_holds_gemma4s_rows_with_the_test_pools_bits() {
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let first = tokens(70, 61);
     let second = tokens(33, 67);
@@ -1099,7 +1159,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
     use crate::kernels::chunk::{CacheExtent, KvPoolSize, NativePrefillEngine};
     use tenta_core_types::seat::Seat;
     use tenta_placement::WeightsOnCard;
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let first = tokens(70, 61);
     let second = tokens(33, 67);
@@ -1312,7 +1372,7 @@ fn profile_the_phases(stamped: bool) {
         crate::diagnostics::gpu_stamps();
     }
     let context = card();
-    let image = Image::read();
+    let image = Image::read(E2B);
     let mut engine = image.engine(
         &context,
         PoolSize {
@@ -1415,7 +1475,7 @@ fn gemma4_phases_wall_time_without_stamps() {
 #[ignore = "opens /dev/kfd"]
 fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
     use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let mut rig = image.engine(
         &context,
@@ -1497,7 +1557,7 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
 fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
     use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let mut rig = image.engine(
         &context,
@@ -1695,7 +1755,7 @@ fn chained_passes_answer_the_unchained_picks(
     counts: &[usize],
 ) {
     use crate::kernels::schedule::CHAIN_SOURCE_NONE;
-    let image = Image::read();
+    let image = Image::read(E2B);
     let context = card();
     let mut rig = image.engine(
         &context,

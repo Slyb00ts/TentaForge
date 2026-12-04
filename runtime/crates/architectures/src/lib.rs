@@ -809,7 +809,7 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
             return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
     };
@@ -871,7 +871,7 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
             return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
     };
@@ -932,7 +932,7 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
             return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
     };
@@ -982,7 +982,7 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+        FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
             return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
     };
@@ -1173,7 +1173,7 @@ fn read_architecture(
             FrozenModelProfile::Olmoe1b7bQ4Km => {
                 return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
             }
-            FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            FrozenModelProfile::Gemma4E2bQatQ4_0 | FrozenModelProfile::Gemma4E4bQatQ4_0 => {
                 return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
             }
         },

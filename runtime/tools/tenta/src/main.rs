@@ -5394,7 +5394,8 @@ const fn engine_family_of(profile: tenta_serving::FrozenModelProfile) -> EngineF
         // day: a dense model like the others, not a side engine): its seats rewind, its pool is `KvRows`'. Where a
         // backend's dense engine does not yet take a road for it, the table of that road answers it by name
         // (`backend::rewinding_seats_take_stores`, [`host_store_of`]).
-        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0 => Dense,
+        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0
+        | tenta_serving::FrozenModelProfile::Gemma4E4bQatQ4_0 => Dense,
     }
 }
 
@@ -8188,6 +8189,7 @@ fn measurement_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel
         FrozenModelProfile::EmbeddingGemma2Mlx8Bit => "embeddinggemma-2-mlx-8bit",
         FrozenModelProfile::PolishRerankerRobertaV3F32 => "polish-reranker-roberta-v3",
         FrozenModelProfile::Gemma4E2bQatQ4_0 => "gemma-4-e2b-qat-q4-0",
+        FrozenModelProfile::Gemma4E4bQatQ4_0 => "gemma-4-e4b-qat-q4-0",
     };
     EnvironmentLabel::new(name).map_err(|error| {
         io::Error::other(format!("{name} is not a label a record can carry: {error}"))
@@ -21225,6 +21227,7 @@ mod tests {
             Profile::BielikQ4Km,
             Profile::Bielik7BQ4Km,
             Profile::Gemma4E2bQatQ4_0,
+            Profile::Gemma4E4bQatQ4_0,
         ];
         for profile in Profile::ALL {
             assert_eq!(

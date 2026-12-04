@@ -137,9 +137,18 @@ pub fn validate_frozen_profile(
             FrozenModelProfile::Olmoe1b7bQ4Km => {
                 olmoe_tensor(&tensor.name, tensor.quantization, tensor.dimensions.len())
             }
-            FrozenModelProfile::Gemma4E2bQatQ4_0 => {
-                gemma4_e2b_qat_tensor(&tensor.name, tensor.quantization, tensor.dimensions.len())
-            }
+            FrozenModelProfile::Gemma4E2bQatQ4_0 => gemma4_qat_tensor(
+                &tensor.name,
+                tensor.quantization,
+                tensor.dimensions.len(),
+                GEMMA4_E2B_LAYERS,
+            ),
+            FrozenModelProfile::Gemma4E4bQatQ4_0 => gemma4_qat_tensor(
+                &tensor.name,
+                tensor.quantization,
+                tensor.dimensions.len(),
+                GEMMA4_E4B_LAYERS,
+            ),
             FrozenModelProfile::JinaV5SmallQ5Km | FrozenModelProfile::Qwen3Reranker06BQ5Km => {
                 qwen3_dense_tensor(&tensor.name, tensor.quantization)
             }
@@ -650,14 +659,23 @@ fn olmoe_tensor(name: &str, quantization: QuantizationType, rank: usize) -> bool
     }
 }
 
-/// **Gemma 4 E2B's QAT `Q4_0` file, as published** (ADR-0016 amendment of 2026-12-02): 35 layers, of which the
-/// first 15 own keys and values (`attn_k`, `attn_v`, `attn_k_norm`) and the last 20 read an earlier layer's and carry
-/// none. Every matrix of every layer `Q4_0`, the per-layer gate `inp_gate` and projection `proj` among them; the word
-/// table and the per-layer token table `Q6_K`; the per-layer input projection `F16`; the norms, `layer_output_scale`
-/// and the full layers' `rope_freqs` `F32`. A tensor of any other name, layer, rank or encoding is refused.
-fn gemma4_e2b_qat_tensor(name: &str, quantization: QuantizationType, rank: usize) -> bool {
-    const LAYERS: usize = 35;
-    const LAYERS_OWNING_KEYS: usize = 15;
+/// Gemma 4 E2B's layers and the layers among them that own keys and values (the first 15 of 35).
+const GEMMA4_E2B_LAYERS: (usize, usize) = (35, 15);
+/// Gemma 4 E4B's layers and the layers among them that own keys and values (the first 24 of 42).
+const GEMMA4_E4B_LAYERS: (usize, usize) = (42, 24);
+
+/// **A Gemma 4 QAT `Q4_0` file, as published** (ADR-0016 amendment of 2026-12-02; E2B: 35 layers, the first 15 owning
+/// keys and values; E4B, slice 9: 42 layers, the first 24 owning): the owning layers carry `attn_k`, `attn_v` and
+/// `attn_k_norm`, every later layer reads an earlier layer's and carries none. Every matrix of every layer `Q4_0`, the
+/// per-layer gate `inp_gate` and projection `proj` among them; the word table and the per-layer token table `Q6_K`; the
+/// per-layer input projection `F16`; the norms, `layer_output_scale` and the full layers' `rope_freqs` `F32`. A tensor of
+/// any other name, layer, rank or encoding is refused.
+fn gemma4_qat_tensor(
+    name: &str,
+    quantization: QuantizationType,
+    rank: usize,
+    (layers, layers_owning_keys): (usize, usize),
+) -> bool {
     use QuantizationType::{F16, F32, Q4_0, Q6K};
     let Some(rest) = name.strip_prefix("blk.") else {
         return match name {
@@ -675,10 +693,10 @@ fn gemma4_e2b_qat_tensor(name: &str, quantization: QuantizationType, rank: usize
     let Ok(layer) = ordinal.parse::<usize>() else {
         return false;
     };
-    if layer >= LAYERS || layer.to_string() != ordinal {
+    if layer >= layers || layer.to_string() != ordinal {
         return false;
     }
-    let owns_keys = layer < LAYERS_OWNING_KEYS;
+    let owns_keys = layer < layers_owning_keys;
     match suffix {
         "attn_norm.weight"
         | "attn_q_norm.weight"
@@ -997,7 +1015,10 @@ mod tests {
             ("blk.34.proj.weight", Q4_0, 2),
             ("blk.34.layer_output_scale.weight", F32, 1),
         ] {
-            assert!(gemma4_e2b_qat_tensor(name, quantization, rank), "{name}");
+            assert!(
+                gemma4_qat_tensor(name, quantization, rank, GEMMA4_E2B_LAYERS),
+                "{name}"
+            );
         }
         for (name, quantization, rank) in [
             // the shared layers write no keys or values
@@ -1013,7 +1034,38 @@ mod tests {
             ("blk.3.attn_norm.weight", F32, 2),
             ("output.weight", Q6K, 2),
         ] {
-            assert!(!gemma4_e2b_qat_tensor(name, quantization, rank), "{name}");
+            assert!(
+                !gemma4_qat_tensor(name, quantization, rank, GEMMA4_E2B_LAYERS),
+                "{name}"
+            );
+        }
+    }
+
+    /// **Gemma 4 E4B's QAT file, tensor by tensor** (slice 9): E2B's mix over 42 layers, the first 24 owning keys and
+    /// values (the shared layers read layers 22 and 23).
+    #[test]
+    fn gemma4_e4b_admits_the_published_mix_and_no_keys_past_layer_twenty_four() {
+        use QuantizationType::{F32, Q4_0};
+        for (name, quantization, rank) in [
+            ("blk.23.attn_k.weight", Q4_0, 2),
+            ("blk.23.attn_k_norm.weight", F32, 1),
+            ("blk.41.ffn_down.weight", Q4_0, 2),
+            ("blk.41.layer_output_scale.weight", F32, 1),
+        ] {
+            assert!(
+                gemma4_qat_tensor(name, quantization, rank, GEMMA4_E4B_LAYERS),
+                "{name}"
+            );
+        }
+        for (name, quantization, rank) in [
+            ("blk.24.attn_k.weight", Q4_0, 2),
+            ("blk.41.attn_v.weight", Q4_0, 2),
+            ("blk.42.attn_q.weight", Q4_0, 2),
+        ] {
+            assert!(
+                !gemma4_qat_tensor(name, quantization, rank, GEMMA4_E4B_LAYERS),
+                "{name}"
+            );
         }
     }
 

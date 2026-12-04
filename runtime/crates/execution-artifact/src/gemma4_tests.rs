@@ -209,9 +209,46 @@ fn the_gemma4_block_is_the_golden_the_python_packer_wrote() {
 fn the_closed_e2b_block_is_the_files() {
     assert_eq!(gemma4_e2b_block().expect("E2B"), e2b());
     let shapes = gemma4_text_shapes().expect("the closed shapes");
-    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes.len(), GEMMA4_TEXT_SHAPE_NAMES.len());
     assert_eq!(shapes[0].0, e2b().model_shape().expect("a shape"));
     assert_eq!(shapes[0].1.owning_layers(), 15);
+}
+
+/// **E4B's closed block** (slice 9): 42 layers, five sliding then one full; layers 0 to 23 own their keys and values of
+/// two heads, layers 24 to 41 read layer 22 where they are sliding and layer 23 where they are full; one feed-forward
+/// width of 10,240; 24 owning layers, 20 sliding of 2 x 256 and 4 full of 2 x 1,024, 14,336 key/value elements a
+/// position. Its closed shape is the second row, and is not E2B's.
+///
+/// **Mutation caught:** E4B's pattern as E2B's (four sliding then one full), or its key/value heads as one.
+#[test]
+fn the_closed_e4b_block_shares_layers_22_and_23() {
+    let block = gemma4_e4b_block().expect("E4B");
+    block.admit().expect("admitted");
+    assert_eq!(
+        (block.hidden, block.query_heads, block.kv_heads),
+        (2560, 8, 2)
+    );
+    assert_eq!(block.layers.len(), 42);
+    assert_eq!(block.owning_layers(), 24);
+    for (index, layer) in block.layers.iter().enumerate() {
+        let full = index % 6 == 5;
+        assert_eq!(layer.head_width, if full { 512 } else { 256 }, "{index}");
+        assert_eq!(layer.feed_forward, 10_240, "{index}");
+        let producer = match (index, full) {
+            (0..=23, _) => index as u32,
+            (_, true) => 23,
+            (_, false) => 22,
+        };
+        assert_eq!(layer.producer, producer, "{index}");
+    }
+    assert_eq!(f32::from_bits(block.embedding_scale_bits), 50.5);
+    let shape = block.model_shape().expect("a shape");
+    assert_eq!(shape.kv_layers(), 24);
+    assert_eq!(shape.kv_elements_per_position(), 20 * 512 + 4 * 1024);
+    let shapes = gemma4_text_shapes().expect("the closed shapes");
+    assert_eq!(GEMMA4_TEXT_SHAPE_NAMES, ["gemma4-e2b", "gemma4-e4b"]);
+    assert_eq!(shapes[1], (shape, block));
+    assert_ne!(shapes[0].0, shapes[1].0);
 }
 
 /// **E2B's per-layer table, derived from its keys, is the amendment's**: layers 0 to 14 own their keys and values;

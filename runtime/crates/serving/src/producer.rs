@@ -4996,6 +4996,57 @@ mod tests {
         assert!(factors[64..].iter().all(|factor| *factor >= 1e30));
     }
 
+    /// **Gemma 4 E4B's QAT file is produced through the same road** (slice 9; ignored: it reads the 5.2 GB file): the
+    /// manifest decodes back to itself with the file's 666 tensors, its snapshot is the load snapshot, its block is the
+    /// closed E4B block (42 layers, two key/value heads, the shared layers reading layers 22 and 23), the per-layer token
+    /// table (10,752 wide) alone in the arena's tail on a page.
+    #[test]
+    #[ignore = "reads Gemma 4 E4B's 5.2 GB QAT file without a device"]
+    fn producer_emits_and_decodes_the_gemma4_manifest_of_e4b() {
+        use tenta_execution_artifact::{GEMMA4_TABLE_SOURCE, gemma4_weight_parts};
+        let path = tenta_test_models::path("bench/gemma-4-E4B_q4_0-it.gguf");
+        if !Path::new(path).is_file() {
+            eprintln!("skipped: Gemma 4 E4B's GGUF is not present at {path}");
+            return;
+        }
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        assert!(
+            crate::model::AdmittedModel::admit(&mut original, Path::new(path)),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = original.model().expect("admitted Gemma 4 E4B");
+        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E4bQatQ4_0);
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
+        let manifest = produced.manifest();
+        let decoded = ExecutionManifest::decode(&manifest.encode().expect("encoded"))
+            .expect("decoded manifest");
+        assert_eq!(&decoded, manifest);
+        assert_eq!(manifest.tensors.len(), 666);
+        let resident = produced.resident_metadata();
+        let load = crate::gemma4_artifact::gemma4_load_snapshot(model).expect("load snapshot");
+        assert_eq!(
+            load.snapshot_hash,
+            tenta_device::plugin::repr::ContentHashRepr::of(&manifest.model_snapshot_hash)
+                .expect("a hash")
+        );
+        assert_eq!(
+            resident.gemma4.as_ref().expect("the block"),
+            &tenta_execution_artifact::gemma4_e4b_block().expect("the closed block")
+        );
+        let [_, table] = gemma4_weight_parts(resident).expect("parts");
+        assert_eq!(table.offset % 4096, 0);
+        assert_eq!(table.offset + table.length, manifest.spans[0].length);
+        let source = manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.name == GEMMA4_TABLE_SOURCE)
+            .expect("the per-layer table");
+        assert_eq!(source.dimensions, vec![10_752, 262_144]);
+        assert!(table.length >= source.length);
+    }
+
     #[test]
     #[ignore = "reads the canonical 290 MiB Gemma text model without a device"]
     fn producer_emits_and_decodes_a_gemma_manifest_from_the_retained_file() {

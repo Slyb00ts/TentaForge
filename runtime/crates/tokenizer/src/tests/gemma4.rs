@@ -578,8 +578,18 @@ fn gemma4_without_framing_is_the_framed_sequence_minus_bos_and_eos() {
 // ---------------------------------------------------------------------------------------------
 
 /// Google's QAT `Q4_0` GGUF of Gemma 4 E2B, pinned by its frozen profile.
-fn gemma4_e2b_file() -> &'static str {
-    tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")
+/// The two Gemma 4 text files and their profiles: E2B and E4B (slice 9), one vocabulary, one tokenizer.
+fn gemma4_files() -> [(FrozenModelProfile, &'static str); 2] {
+    [
+        (
+            FrozenModelProfile::Gemma4E2bQatQ4_0,
+            tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"),
+        ),
+        (
+            FrozenModelProfile::Gemma4E4bQatQ4_0,
+            tenta_test_models::path("bench/gemma-4-E4B_q4_0-it.gguf"),
+        ),
+    ]
 }
 const CHAT_CORPUS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -588,13 +598,17 @@ const CHAT_CORPUS: &str = concat!(
 
 /// The tokenizer Gemma 4 E2B's file declares, read through its frozen profile as serving admits it.
 fn gemma4_e2b() -> Option<Tokenizer> {
+    let [(profile, path), _] = gemma4_files();
+    gemma4_tokenizer(profile, path)
+}
+
+/// The tokenizer a Gemma 4 text file declares, read through its frozen profile as serving admits it.
+fn gemma4_tokenizer(profile: FrozenModelProfile, path: &str) -> Option<Tokenizer> {
     use crate::tokenizer::{TokenizerConstructionOutcome, TokenizerOpenInput};
-    let path = gemma4_e2b_file();
     if !std::path::Path::new(path).exists() {
-        eprintln!("skipped: Gemma 4 E2B's GGUF is not present at {path}");
+        eprintln!("skipped: {profile:?}'s GGUF is not present at {path}");
         return None;
     }
-    let profile = FrozenModelProfile::Gemma4E2bQatQ4_0;
     assert_eq!(
         std::fs::metadata(path).expect("the file's length").len(),
         profile.file_len(),
@@ -609,11 +623,11 @@ fn gemma4_e2b() -> Option<Tokenizer> {
     );
     assert!(
         Tokenizer::open_frozen(&mut body),
-        "the Gemma 4 E2B tokenizer: {:?}",
+        "the {profile:?} tokenizer: {:?}",
         body.refusal()
     );
     let TokenizerConstructionOutcome::TokenizerReady(ready) = body.into_ready() else {
-        panic!("the Gemma 4 E2B tokenizer did not become ready");
+        panic!("the {profile:?} tokenizer did not become ready");
     };
     let tokenizer = ready.tokenizer().expect("the ready tokenizer").clone();
     let contract = tokenizer.contract();
@@ -744,25 +758,38 @@ fn chat_corpus() -> (Vec<ChatCase>, String) {
 /// **Mutation caught (`gemma4-e2b-chat-corpus-v1.tsv`): one recorded id of `chat/en-user-only` changed
 /// (`3689`, `What`, to `3690`).** The assertion below failed on that one row.
 #[test]
-fn gemma4_e2b_reproduces_llama_cpp_on_the_chat_corpus() {
+fn gemma4_e2b_and_e4b_reproduce_llama_cpp_on_the_chat_corpus() {
     /// The rows whose client text spells user-defined markers: held to the release's `tokenizers`, which reads them
     /// as text as serving does (ADR-0016 amendment of 2026-12-02, row 8), where llama.cpp makes them markers.
     const CLIENT_USER_DEFINED_ROWS: &[&str] = &["marker-text/user-user-defined"];
-    let Some(tokenizer) = gemma4_e2b() else {
-        return;
-    };
     let (cases, _) = chat_corpus();
     assert!(cases.len() >= 25, "{} cases", cases.len());
+    for (profile, path) in gemma4_files() {
+        let Some(tokenizer) = gemma4_tokenizer(profile, path) else {
+            continue;
+        };
+        chat_corpus_answers_llama_cpp(profile, &tokenizer, &cases, CLIENT_USER_DEFINED_ROWS);
+    }
+}
+
+/// One Gemma 4 file's tokenizer against the chat corpus's recorded ids (E2B's recording: E4B's vocabulary, merges and
+/// template are E2B's).
+fn chat_corpus_answers_llama_cpp(
+    profile: FrozenModelProfile,
+    tokenizer: &Tokenizer,
+    cases: &[ChatCase],
+    client_user_defined_rows: &[&str],
+) {
     let mut agree_tokenizers = 0usize;
     let mut failures = Vec::new();
-    for case in &cases {
+    for case in cases {
         let encoded = tokenizer
             .encode_prompt(&case.prompt, AddedTokens::None)
             .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
         agree_tokenizers += usize::from(encoded == case.tokenizers);
         // a client's user-defined spelling is text (row 8): there the release's `tokenizers` is the oracle, since
         // llama.cpp splits the user-defined markers out of a client's text too
-        let oracle = if CLIENT_USER_DEFINED_ROWS.contains(&case.name.as_str()) {
+        let oracle = if client_user_defined_rows.contains(&case.name.as_str()) {
             &case.tokenizers
         } else {
             &case.llama_cpp
@@ -772,7 +799,7 @@ fn gemma4_e2b_reproduces_llama_cpp_on_the_chat_corpus() {
         }
     }
     println!(
-        "gemma4 E2B chat corpus: {} prompts; llama.cpp {}/{0}; tokenizers {agree_tokenizers}/{0}",
+        "gemma4 chat corpus ({profile:?}): {} prompts; llama.cpp {}/{0}; tokenizers {agree_tokenizers}/{0}",
         cases.len(),
         cases.len() - failures.len()
     );

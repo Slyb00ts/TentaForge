@@ -125,7 +125,9 @@ mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
 mod gemma4_attention_tiled_full;
+mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_sliding;
+mod gemma4_attention_tiled_sliding_kv2;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_norm;
@@ -682,6 +684,8 @@ pub enum Instruction {
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
     Gemma4AttentionTiledFullProgram,
+    Gemma4AttentionTiledSlidingKv2Program,
+    Gemma4AttentionTiledFullKv2Program,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
     Gemma4SoftCapProgram,
@@ -7562,6 +7566,14 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_tiled_full::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionTiledSlidingKv2Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_sliding_kv2::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionTiledFullKv2Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_full_kv2::program());
+                return Ok(());
+            }
             Instruction::Gemma4GatherProgram => {
                 output.extend_from_slice(&gemma4_gather::program());
                 return Ok(());
@@ -9017,6 +9029,16 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFull)
     }
 
+    /// **Gemma 4: the sliding layers' attention over two key heads (E4B), every seat of a wave.**
+    pub fn emit_gemma4_attention_tiled_sliding_kv2(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledSlidingKv2)
+    }
+
+    /// **Gemma 4: the full layers' attention over two key heads (E4B), every seat of a wave.**
+    pub fn emit_gemma4_attention_tiled_full_kv2(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFullKv2)
+    }
+
     /// **Gemma 4: the `Q6_K` table rows gathered by token, scaled.**
     pub fn emit_gemma4_gather(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Gather)
@@ -10370,6 +10392,14 @@ fn gemma4_attention_tiled_sliding_program() -> [Instruction; 1] {
 
 fn gemma4_attention_tiled_full_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionTiledFullProgram]
+}
+
+fn gemma4_attention_tiled_sliding_kv2_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledSlidingKv2Program]
+}
+
+fn gemma4_attention_tiled_full_kv2_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledFullKv2Program]
 }
 
 fn gemma4_gather_program() -> [Instruction; 1] {

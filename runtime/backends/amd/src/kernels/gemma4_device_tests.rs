@@ -36,10 +36,15 @@ struct File {
 
 impl File {
     fn open() -> Self {
+        Self::open_model(MODEL)
+    }
+
+    /// The file `model` under the test-models directory.
+    fn open_model(model: &str) -> Self {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
-        let path = tenta_test_models::path(MODEL);
+        let path = tenta_test_models::path(model);
         let mut read = GgufReadConstruction::<std::io::Empty>::holding(
             GgufReadInput::Path {
                 path: path.to_owned().into(),
@@ -181,8 +186,8 @@ fn relative(got: &[f32], want: &[f32]) -> f64 {
 }
 
 /// **The norm answers the oracle's norm within 2^-19 of a segment's largest value**, over the file's own weights at
-/// every width the model norms (a head of 256 and of 512 weighted, a value head of 256 unweighted, the hidden row of
-/// 1,536) and through the residual form (`h += norm(x) · w`, then `h *= layer_output_scale`); a segment answers the
+/// every width the model norms (a head of 256 and of 512 weighted, a value head of 256 unweighted, E2B's hidden row of
+/// 1,536 and E4B's of 2,560, the widest) and through the residual form (`h += norm(x) · w`, then `h *= layer_output_scale`); a segment answers the
 /// same bits alone and among the others.
 ///
 /// **Mutation caught.** ε read as 2^-6 moves every value by a few percent.
@@ -226,6 +231,15 @@ fn the_norm_answers_the_oracle_within_its_tolerance() {
             1,
             true,
         ),
+        // E4B's hidden row: ten values a lane, the weights above the program's other registers
+        (
+            "a row of 2,560, added and scaled (E4B's hidden)",
+            Some(activations(1, 2560, 31)),
+            2560,
+            1,
+            true,
+        ),
+        ("an unweighted row of 2,560", None, 2560, 1, false),
     ];
     let tokens = 7;
     for (name, w, width, heads, residual) in cases {
@@ -640,7 +654,19 @@ fn tile_rows(buffer: &MemoryBuffer, rows: usize, width: usize) -> Vec<u16> {
 fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let (rows, hidden) = (37_usize, 1536_usize);
+    // E2B's width, and E4B's 2,560: past 2,048 the tile is written by a second pass of the lanes
+    for hidden in [1536_usize, 2560] {
+        fused_tiles_at(&context, &mut runner, hidden);
+    }
+}
+
+/// [`the_fused_tiles_and_second_norm_answer_the_separate_programs_bits`] at a hidden width of `hidden`.
+fn fused_tiles_at(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    hidden: usize,
+) {
+    let rows = 37_usize;
     let width = batch_width(rows);
     let pass = |runner: &mut WhisperRunner<Gemma4Kernel>,
                 kernel: Gemma4Kernel,
@@ -669,21 +695,21 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         floats(&padded)
     };
     let (ob, wb, w2b) = (
-        buffer(&context, &floats(&o)),
-        buffer(&context, &floats(&w)),
-        buffer(&context, &floats(&w2)),
+        buffer(context, &floats(&o)),
+        buffer(context, &floats(&w)),
+        buffer(context, &floats(&w2)),
     );
     let (h_fused, h_apart) = (
-        buffer(&context, &padded(&h, hidden)),
-        buffer(&context, &padded(&h, hidden)),
+        buffer(context, &padded(&h, hidden)),
+        buffer(context, &padded(&h, hidden)),
     );
     let (x_fused, x_apart) = (
-        buffer(&context, &padded(&[], hidden)),
-        buffer(&context, &padded(&[], hidden)),
+        buffer(context, &padded(&[], hidden)),
+        buffer(context, &padded(&[], hidden)),
     );
     let (tile_fused, tile_apart) = (
-        buffer(&context, &vec![0; width * 6144 * 2]),
-        buffer(&context, &vec![0; width * 6144 * 2]),
+        buffer(context, &vec![0; width * 6144 * 2]),
+        buffer(context, &vec![0; width * 6144 * 2]),
     );
     let norm = |out: u64, x: u64, weight: u64| {
         NormArguments::new(out, x, Some(weight), rows as u64, hidden as u64, 1e-6)
@@ -696,26 +722,26 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         .tiling(tile_fused.va())
         .expect("the tile");
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         fused.workgroups(),
         &fused.kernarg(),
     );
     let first = norm(h_apart.va(), ob.va(), wb.va()).adding();
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         first.workgroups(),
         &first.kernarg(),
     );
     let second = norm(x_apart.va(), h_apart.va(), w2b.va());
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         second.workgroups(),
         &second.kernarg(),
     );
-    half_tile(&mut runner, tile_apart.va(), x_apart.va(), hidden);
+    half_tile(runner, tile_apart.va(), x_apart.va(), hidden);
     runner.flush().expect("ran");
     let bits = |buffer: &MemoryBuffer, n: usize| -> Vec<u32> {
         buffer
@@ -751,18 +777,18 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
     // **a layer's end chained into the next layer's attention norm**: `h = (h + norm(o) · w) · scale`, then
     // `x = norm(h) · w'` and its tile, in one dispatch against the scaled norm, the norm and `PrefillHalf` apart
     let scale = activations(1, hidden, 25);
-    let sb = buffer(&context, &floats(&scale));
+    let sb = buffer(context, &floats(&scale));
     let (h2_fused, h2_apart) = (
-        buffer(&context, &padded(&h, hidden)),
-        buffer(&context, &padded(&h, hidden)),
+        buffer(context, &padded(&h, hidden)),
+        buffer(context, &padded(&h, hidden)),
     );
     let (x2_fused, x2_apart) = (
-        buffer(&context, &padded(&[], hidden)),
-        buffer(&context, &padded(&[], hidden)),
+        buffer(context, &padded(&[], hidden)),
+        buffer(context, &padded(&[], hidden)),
     );
     let (tile2_fused, tile2_apart) = (
-        buffer(&context, &vec![0; width * hidden * 2]),
-        buffer(&context, &vec![0; width * hidden * 2]),
+        buffer(context, &vec![0; width * hidden * 2]),
+        buffer(context, &vec![0; width * hidden * 2]),
     );
     let chained = norm(h2_fused.va(), ob.va(), wb.va())
         .adding()
@@ -772,7 +798,7 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         .tiling(tile2_fused.va())
         .expect("the tile");
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         chained.workgroups(),
         &chained.kernarg(),
@@ -781,19 +807,19 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         .adding()
         .scaled_by(sb.va());
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         ending.workgroups(),
         &ending.kernarg(),
     );
     let next = norm(x2_apart.va(), h2_apart.va(), w2b.va());
     pass(
-        &mut runner,
+        runner,
         Gemma4Kernel::Norm,
         next.workgroups(),
         &next.kernarg(),
     );
-    half_tile(&mut runner, tile2_apart.va(), x2_apart.va(), hidden);
+    half_tile(runner, tile2_apart.va(), x2_apart.va(), hidden);
     runner.flush().expect("ran");
     let chain_differing = (
         differing(
@@ -816,12 +842,12 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         let gate = activations(rows, k, 31);
         let other = activations(rows, stride.unwrap_or(k), 32);
         let (gb, otherb) = (
-            buffer(&context, &floats(&gate)),
-            buffer(&context, &floats(&other)),
+            buffer(context, &floats(&gate)),
+            buffer(context, &floats(&other)),
         );
         let (out_fused, out_apart) = (
-            buffer(&context, &padded(&[], k)),
-            buffer(&context, &padded(&[], k)),
+            buffer(context, &padded(&[], k)),
+            buffer(context, &padded(&[], k)),
         );
         let gelu = |out: u64| {
             let args = GeluArguments::new(
@@ -842,19 +868,19 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
             .tiling(tile_fused.va(), k as u64)
             .expect("the tile");
         pass(
-            &mut runner,
+            runner,
             Gemma4Kernel::GeluGate,
             fused.workgroups(),
             &fused.kernarg(),
         );
         let apart = gelu(out_apart.va());
         pass(
-            &mut runner,
+            runner,
             Gemma4Kernel::GeluGate,
             apart.workgroups(),
             &apart.kernarg(),
         );
-        half_tile(&mut runner, tile_apart.va(), out_apart.va(), k);
+        half_tile(runner, tile_apart.va(), out_apart.va(), k);
         runner.flush().expect("ran");
         gate_differing.push((
             differing(&bits(&out_fused, rows * k), &bits(&out_apart, rows * k)),
@@ -866,7 +892,7 @@ fn the_fused_tiles_and_second_norm_answer_the_separate_programs_bits() {
         ));
     }
     println!(
-        "gemma4_fused_tiles rows={rows} layout_off={layout_off} norm(h,x,tile)={norm_differing:?} \
+        "gemma4_fused_tiles hidden={hidden} rows={rows} layout_off={layout_off} norm(h,x,tile)={norm_differing:?} \
          chain(h,x,tile)={chain_differing:?} gates(out,tile)={gate_differing:?}"
     );
     assert_eq!(chain_differing, (0, 0, 0), "the chained layer end");
@@ -949,12 +975,27 @@ fn the_gather_answers_the_cpu_bits_alone_and_in_a_batch() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
-    const TOLERANCE: f64 = 1.0 / (1 << 10) as f64;
-    use tenta_schedule::rotary::PerLayerScales;
-    let file = File::open();
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let width = LAYERS * PER_LAYER;
+    // E2B's figures, and E4B's: a hidden row of 2,560 and 42 layers' inputs (10,752 a token)
+    for (model, hidden, layers) in [
+        (MODEL, HIDDEN, LAYERS),
+        ("bench/gemma-4-E4B_q4_0-it.gguf", 2560, 42),
+    ] {
+        per_layer_inputs_of(&context, &mut runner, (model, hidden, layers));
+    }
+}
+
+/// [`the_per_layer_inputs_answer_the_oracle_within_their_tolerance`] on `model`'s file of `hidden` and `layers`.
+fn per_layer_inputs_of(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    (model, hidden, layers): (&str, usize, usize),
+) {
+    const TOLERANCE: f64 = 1.0 / (1 << 10) as f64;
+    use tenta_schedule::rotary::PerLayerScales;
+    let file = File::open_model(model);
+    let width = layers * PER_LAYER;
     let projection_bytes = file.tensor("per_layer_model_proj.weight");
     let table_bytes = file.tensor("per_layer_token_embd.weight");
     let norm: Vec<f32> = file
@@ -965,20 +1006,20 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
         .map(|word| f32::from_le_bytes(*word))
         .collect();
     let epsilon = 1e-6_f32;
-    let projection = buffer(&context, projection_bytes);
-    let table = buffer(&context, table_bytes);
-    let norm_on_card = buffer(&context, &floats(&norm));
-    let scales = PerLayerScales::of(HIDDEN, PER_LAYER);
-    let state = activations(TOKENS.len(), HIDDEN, 1536);
+    let projection = buffer(context, projection_bytes);
+    let table = buffer(context, table_bytes);
+    let norm_on_card = buffer(context, &floats(&norm));
+    let scales = PerLayerScales::of(hidden, PER_LAYER);
+    let state = activations(TOKENS.len(), hidden, 1536);
     let want = gemma4_oracle::per_layer_inputs(
         projection_bytes,
         table_bytes,
         VOCABULARY,
         &norm,
         epsilon,
-        HIDDEN,
+        hidden,
         PER_LAYER,
-        LAYERS,
+        layers,
         &state,
         &TOKENS,
     )
@@ -986,17 +1027,17 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
     let on_card = |rows: &[f32], tokens: &[u32], runner: &mut WhisperRunner<Gemma4Kernel>| {
         let count = tokens.len();
         let projected = product(
-            &context,
+            context,
             runner,
             Kind::F16,
             &projection,
             rows,
             count,
             width,
-            HIDDEN,
+            hidden,
         );
-        let projected = buffer(&context, &floats(&projected));
-        let scaled = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let projected = buffer(context, &floats(&projected));
+        let scaled = buffer(context, &floats(&vec![f32::NAN; count * width]));
         let args = ScaleAddArguments::new(
             scaled.va(),
             projected.va(),
@@ -1011,12 +1052,12 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
             args.workgroups(),
             &args.kernarg(),
         );
-        let normed = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let normed = buffer(context, &floats(&vec![f32::NAN; count * width]));
         let args = NormArguments::new(
             normed.va(),
             scaled.va(),
             Some(norm_on_card.va()),
-            (count * LAYERS) as u64,
+            (count * layers) as u64,
             PER_LAYER as u64,
             epsilon,
         )
@@ -1028,7 +1069,7 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
             &args.kernarg(),
         );
         let gathered = gather_on_card(
-            &context,
+            context,
             runner,
             &table,
             VOCABULARY,
@@ -1036,8 +1077,8 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
             tokens,
             scales.table,
         );
-        let gathered = buffer(&context, &floats(&gathered));
-        let out = buffer(&context, &floats(&vec![f32::NAN; count * width]));
+        let gathered = buffer(context, &floats(&gathered));
+        let out = buffer(context, &floats(&vec![f32::NAN; count * width]));
         let args = ScaleAddArguments::new(
             out.va(),
             normed.va(),
@@ -1054,18 +1095,14 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
         );
         out.read_f32(0, count * width).expect("read")
     };
-    let batch = on_card(&state, &TOKENS, &mut runner);
+    let batch = on_card(&state, &TOKENS, runner);
     let mut worst = 0.0_f64;
     for (got, want) in batch.chunks_exact(width).zip(want.chunks_exact(width)) {
         worst = worst.max(relative(got, want));
     }
     let mut alone_against_batch = 0;
     for (row, token) in TOKENS.iter().enumerate() {
-        let alone = on_card(
-            &state[row * HIDDEN..(row + 1) * HIDDEN],
-            &[*token],
-            &mut runner,
-        );
+        let alone = on_card(&state[row * hidden..(row + 1) * hidden], &[*token], runner);
         alone_against_batch += alone
             .iter()
             .zip(&batch[row * width..(row + 1) * width])
@@ -1073,7 +1110,7 @@ fn the_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
             .count();
     }
     println!(
-        "gemma4_per_layer_inputs tokens={} width={width} worst_relative={worst:.3e} \
+        "gemma4_per_layer_inputs model={model} tokens={} width={width} worst_relative={worst:.3e} \
          alone_against_batch={alone_against_batch}",
         TOKENS.len()
     );
@@ -1207,10 +1244,20 @@ fn the_scaled_sum_answers_the_cpu_bits_alone_and_in_a_batch() {
     }
 }
 
-/// **A layout's pool rows**: `layers` layers, four sliding then one full repeated, the first `owning` owning their
-/// keys and values, `key_heads` key heads of 256 (sliding, a window of 512) or 512 (full), and the rows
-/// `tenta_pool_runtime::KvRows` packs them into. E2B is 35 layers, 15 owning, one key head.
-fn layout(layers: usize, owning: usize, key_heads: usize) -> (ModelShape, KvRows) {
+/// **A model's layout for the attention tests**: its name, layers, owning layers, key heads and the period of its
+/// pattern (a full layer every `period` layers, the others sliding).
+type Model = (&'static str, usize, usize, usize, usize);
+
+/// E2B: 35 layers, 15 owning, one key head, four sliding layers then one full.
+const E2B: Model = ("e2b", 35, 15, 1, 5);
+
+/// E4B: 42 layers, 24 owning, two key heads, five sliding layers then one full.
+const E4B: Model = ("e4b", 42, 24, 2, 6);
+
+/// **A layout's pool rows**: `layers` layers, `period − 1` sliding then one full repeated, the first `owning` owning
+/// their keys and values, `key_heads` key heads of 256 (sliding, a window of 512) or 512 (full), and the rows
+/// `tenta_pool_runtime::KvRows` packs them into.
+fn layout(layers: usize, owning: usize, key_heads: usize, period: usize) -> (ModelShape, KvRows) {
     let sliding = AttentionWidths {
         kv_elements: key_heads * 256,
         head_dim: 256,
@@ -1223,7 +1270,9 @@ fn layout(layers: usize, owning: usize, key_heads: usize) -> (ModelShape, KvRows
         rotated_pairs: 64,
         window: None,
     };
-    let windowed: Vec<bool> = (0..layers).map(|layer| layer % 5 != 4).collect();
+    let windowed: Vec<bool> = (0..layers)
+        .map(|layer| layer % period != period - 1)
+        .collect();
     let shape = ModelShape {
         layers,
         hidden: 1536,
@@ -1460,11 +1509,10 @@ fn attention_on_card(
         })
         .collect();
     let records = buffer(context, &records);
-    let kernel = match (reading.head, reading.window) {
-        (256, Some(512)) => Gemma4Kernel::AttentionTiledSliding,
-        (512, None) => Gemma4Kernel::AttentionTiledFull,
-        other => panic!("no tiled program reads {other:?}"),
-    };
+    // the engine's choice: the program of the place's row (its width names the key heads) and the layer's kind
+    let kernel =
+        crate::emitter::gemma4_program::tiled_attention(reading.window.is_some(), place.row_bytes)
+            .expect("a program reads the row");
     // the spread walks' region, its counters zero
     let spread = buffer(
         context,
@@ -1551,8 +1599,9 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
 /// products in ascending order, and weighs and sums in `f64`; what is left is the program's weights in half precision,
 /// measured at 3.2·10^-3 at most on 2026-12-03, the bound about twice that), alone equal to batch, every layer read at the place
 /// `tenta_pool_runtime::KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head: 9 rows of 512, two
-/// sliding layers a row at elements 0 and 256, a full layer a row): owning layers of both kinds and shared layers at
-/// their producer's place, the sliding window of 512. Eight query heads, rows of three seats whose blocks lie shuffled
+/// sliding layers a row at elements 0 and 256, a full layer a row) and on E4B's (42 layers, 24 owning, two key heads:
+/// 16 rows of 1,024, two sliding layers a row at elements 0 and 512, a full layer a row, query head `h` reading key
+/// head `h / 4`): owning layers of both kinds and shared layers at their producer's place, the sliding window of 512. Eight query heads, rows of three seats whose blocks lie shuffled
 /// through the block table; consecutive rows of a seat are one record, as the engine cuts a wave.
 ///
 /// **Mutation caught.** A window one position longer (`p − window` its first position) moves the rows past the window.
@@ -1563,17 +1612,14 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let heads = 8;
-    for (name, layers, owning, key_heads, read) in [(
-        "e2b",
-        35_usize,
-        15_usize,
-        1_usize,
-        &[0_usize, 1, 4, 13, 14, 15, 19][..],
-    )] {
-        let (shape, rows) = layout(layers, owning, key_heads);
-        if name == "e2b" {
-            assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
-        }
+    for ((name, layers, owning, key_heads, period), read, packed) in [
+        (E2B, &[0_usize, 1, 4, 13, 14, 15, 19][..], (9, 512)),
+        // E4B: the third sliding layer of a run (a row's first half), the first full layer, the last owning sliding
+        // and full layers (22 and 23) and two layers that share them (34 and 41)
+        (E4B, &[0, 1, 2, 5, 22, 23, 34, 41][..], (16, 1024)),
+    ] {
+        let (shape, rows) = layout(layers, owning, key_heads, period);
+        assert_eq!((rows.rows(), rows.row_elements()), packed, "{name}");
         let pool = Pool::new(&rows);
         let cards = PoolCards::new(&context, &pool);
         let mut readings = Vec::new();
@@ -1648,7 +1694,7 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     const HALF_NAN: u16 = 0x7e00;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let (_, rows) = layout(35, 15, 1);
+    let (_, rows) = layout(E2B.1, E2B.2, E2B.3, E2B.4);
     let mut pool = Pool::new(&rows);
     let place = rows.place(0).expect("layer 0's place");
     let reading = Reading {
@@ -1735,20 +1781,20 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     assert_eq!(differing, 0);
 }
 
-/// E2B's first sliding layer and its first full layer, read as the engine reads them.
-fn e2b_readings() -> (KvRows, [Reading; 2]) {
-    let (shape, rows) = layout(35, 15, 1);
+/// A model's first sliding layer and its first full layer, read as the engine reads them.
+fn readings((_, layers, owning, key_heads, period): Model) -> (KvRows, [Reading; 2]) {
+    let (shape, rows) = layout(layers, owning, key_heads, period);
     let reading = |layer: usize| {
         let kv = shape.layer_kv(layer).expect("an attention layer");
         Reading {
             place: rows.place(layer).expect("a place"),
             heads: 8,
-            key_heads: 1,
+            key_heads,
             head: kv.widths.head_dim,
             window: kv.widths.window,
         }
     };
-    let readings = [reading(0), reading(4)];
+    let readings = [reading(0), reading(period - 1)];
     (rows, readings)
 }
 
@@ -1775,85 +1821,33 @@ fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_i
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let (rows, readings) = e2b_readings();
-    let reading = readings[1];
-    assert_eq!((reading.head, reading.window), (512, None));
-    let pool = Pool::with(&rows, 700, &[640, 8], 640);
-    let cards = PoolCards::new(&context, &pool);
-    let rule = gemma4_walk_rule(GEMMA4_TARGET);
-    let range = rule.range_positions as usize;
-    let workgroup = range * rule.pairs as usize;
-    let cycle = workgroup * rule.groups as usize;
-    assert!(cycle < 5_000, "the seat reaches past several cycles");
-    let sites: Vec<(usize, usize)> = [
-        run_of(0, range - 8, range + 8),
-        run_of(0, workgroup - 7, workgroup + 8),
-        run_of(0, cycle - 7, cycle + 8),
-        vec![
-            (0, 2 * range - 1),
-            (0, 2 * range),
-            (0, 3 * range - 1),
-            (0, 3 * range),
-            (0, 5_000),
-            (0, 10_239),
-            (1, 100),
-        ],
-    ]
-    .concat();
-    let queries = attention_queries(sites.len(), reading.heads * reading.head, 97);
-    let want = attention_reference(&pool, &queries, &sites, reading);
-    let batch = attention_on_card(
-        &context,
-        &mut runner,
-        (&pool, &cards),
-        &queries,
-        &sites,
-        reading,
-    );
-    let worst = batch
-        .iter()
-        .zip(&want)
-        .map(|(got, want)| (f64::from(*got) - want).abs())
-        .fold(0.0_f64, f64::max)
-        / 0.8;
-    let differing = alone_against_batch(
-        &context,
-        &mut runner,
-        (&pool, &cards),
-        &queries,
-        &sites,
-        reading,
-        &batch,
-    );
-    println!(
-        "gemma4_attention_walk rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
-        sites.len()
-    );
-    assert!(worst <= TOLERANCE, "worst {worst:e}");
-    assert_eq!(differing, 0);
-}
-
-/// **Consecutive rows of a seat in full and partial tiles of sixteen answer the reference, alone equal to batch**: on
-/// E2B's first sliding and first full layer, a run of 51 positions starting off the tile grid (590 to 640: three full
-/// tiles of the slot and one of three rows, whose windows start in four different key tiles), a run of 41 from
-/// position 0 (two full tiles and one of nine) and a single row, three records of one dispatch; each row then alone
-/// in a record of one row.
-///
-/// **Mutation caught.** The walk's end counted from the tile's first query rather than its last stops a run's later
-/// rows one tile short.
-#[test]
-#[ignore = "opens /dev/kfd"]
-fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_a_batch() {
-    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
-    let context = card();
-    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let (rows, readings) = e2b_readings();
-    let pool = Pool::new(&rows);
-    let cards = PoolCards::new(&context, &pool);
-    let sites: Vec<(usize, usize)> =
-        [run_of(2, 590, 640), run_of(0, 0, 40), vec![(1, 700)]].concat();
-    for reading in readings {
-        let queries = attention_queries(sites.len(), reading.heads * reading.head, 91);
+    for model in [E2B, E4B] {
+        let (rows, readings) = readings(model);
+        let reading = readings[1];
+        assert_eq!((reading.head, reading.window), (512, None));
+        let pool = Pool::with(&rows, 700, &[640, 8], 640);
+        let cards = PoolCards::new(&context, &pool);
+        let rule = gemma4_walk_rule(GEMMA4_TARGET);
+        let range = rule.range_positions as usize;
+        let workgroup = range * rule.pairs as usize;
+        let cycle = workgroup * rule.groups as usize;
+        assert!(cycle < 5_000, "the seat reaches past several cycles");
+        let sites: Vec<(usize, usize)> = [
+            run_of(0, range - 8, range + 8),
+            run_of(0, workgroup - 7, workgroup + 8),
+            run_of(0, cycle - 7, cycle + 8),
+            vec![
+                (0, 2 * range - 1),
+                (0, 2 * range),
+                (0, 3 * range - 1),
+                (0, 3 * range),
+                (0, 5_000),
+                (0, 10_239),
+                (1, 100),
+            ],
+        ]
+        .concat();
+        let queries = attention_queries(sites.len(), reading.heads * reading.head, 97);
         let want = attention_reference(&pool, &queries, &sites, reading);
         let batch = attention_on_card(
             &context,
@@ -1879,13 +1873,71 @@ fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_
             &batch,
         );
         println!(
-            "gemma4_attention_runs head={} window={:?} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
-            reading.head,
-            reading.window,
+            "gemma4_attention_walk model={} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
+            model.0,
             sites.len()
         );
-        assert!(worst <= TOLERANCE, "head {}: worst {worst:e}", reading.head);
-        assert_eq!(differing, 0, "head {}", reading.head);
+        assert!(worst <= TOLERANCE, "{}: worst {worst:e}", model.0);
+        assert_eq!(differing, 0, "{}", model.0);
+    }
+}
+
+/// **Consecutive rows of a seat in full and partial tiles of sixteen answer the reference, alone equal to batch**: on
+/// E2B's first sliding and first full layer, a run of 51 positions starting off the tile grid (590 to 640: three full
+/// tiles of the slot and one of three rows, whose windows start in four different key tiles), a run of 41 from
+/// position 0 (two full tiles and one of nine) and a single row, three records of one dispatch; each row then alone
+/// in a record of one row.
+///
+/// **Mutation caught.** The walk's end counted from the tile's first query rather than its last stops a run's later
+/// rows one tile short.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_a_batch() {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for model in [E2B, E4B] {
+        let (rows, readings) = readings(model);
+        let pool = Pool::new(&rows);
+        let cards = PoolCards::new(&context, &pool);
+        let sites: Vec<(usize, usize)> =
+            [run_of(2, 590, 640), run_of(0, 0, 40), vec![(1, 700)]].concat();
+        for reading in readings {
+            let queries = attention_queries(sites.len(), reading.heads * reading.head, 91);
+            let want = attention_reference(&pool, &queries, &sites, reading);
+            let batch = attention_on_card(
+                &context,
+                &mut runner,
+                (&pool, &cards),
+                &queries,
+                &sites,
+                reading,
+            );
+            let worst = batch
+                .iter()
+                .zip(&want)
+                .map(|(got, want)| (f64::from(*got) - want).abs())
+                .fold(0.0_f64, f64::max)
+                / 0.8;
+            let differing = alone_against_batch(
+                &context,
+                &mut runner,
+                (&pool, &cards),
+                &queries,
+                &sites,
+                reading,
+                &batch,
+            );
+            println!(
+                "gemma4_attention_runs model={} head={} window={:?} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
+                model.0,
+                reading.head,
+                reading.window,
+                sites.len()
+            );
+            assert!(worst <= TOLERANCE, "head {}: worst {worst:e}", reading.head);
+            assert_eq!(differing, 0, "head {}", reading.head);
+        }
     }
 }
 
@@ -1906,65 +1958,68 @@ fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
     const NEGATIVE_INFINITY: u16 = 0xfc00;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let (rows, readings) = e2b_readings();
-    let clean = Pool::new(&rows);
-    let clean_cards = PoolCards::new(&context, &clean);
-    for (last, leftovers) in [(340, 341..352), (351, 352..368)] {
-        let sites: Vec<(usize, usize)> = [run_of(1, 300, last), vec![(2, 77)]].concat();
-        let mut stale = Pool::new(&rows);
-        for reading in readings {
-            for position in leftovers.clone() {
-                for element in 0..reading.head {
-                    let at = stale.index(
-                        reading.place.row,
-                        1,
-                        position,
-                        reading.place.offset + element,
-                    );
-                    let leftover = if element % 3 == 0 {
-                        NEGATIVE_INFINITY
-                    } else {
-                        HALF_NAN
-                    };
-                    stale.keys[at] = leftover;
-                    stale.values[at] = leftover;
+    for model in [E2B, E4B] {
+        let (rows, readings) = readings(model);
+        let clean = Pool::new(&rows);
+        let clean_cards = PoolCards::new(&context, &clean);
+        for (last, leftovers) in [(340, 341..352), (351, 352..368)] {
+            let sites: Vec<(usize, usize)> = [run_of(1, 300, last), vec![(2, 77)]].concat();
+            let mut stale = Pool::new(&rows);
+            for reading in readings {
+                for position in leftovers.clone() {
+                    for element in 0..reading.key_heads * reading.head {
+                        let at = stale.index(
+                            reading.place.row,
+                            1,
+                            position,
+                            reading.place.offset + element,
+                        );
+                        let leftover = if element % 3 == 0 {
+                            NEGATIVE_INFINITY
+                        } else {
+                            HALF_NAN
+                        };
+                        stale.keys[at] = leftover;
+                        stale.values[at] = leftover;
+                    }
                 }
             }
-        }
-        let stale_cards = PoolCards::new(&context, &stale);
-        for reading in readings {
-            let queries = attention_queries(sites.len(), reading.heads * reading.head, 93);
-            let want = attention_on_card(
-                &context,
-                &mut runner,
-                (&clean, &clean_cards),
-                &queries,
-                &sites,
-                reading,
-            );
-            let got = attention_on_card(
-                &context,
-                &mut runner,
-                (&stale, &stale_cards),
-                &queries,
-                &sites,
-                reading,
-            );
-            let differing = got
-                .iter()
-                .zip(&want)
-                .filter(|(got, want)| got.to_bits() != want.to_bits())
-                .count();
-            let finite = got.iter().all(|value| value.is_finite());
-            println!(
-                "gemma4_attention_recycled head={} window={:?} seat_length={} rows={} differing={differing} finite={finite}",
-                reading.head,
-                reading.window,
-                last + 1,
-                sites.len()
-            );
-            assert!(finite, "head {} length {}", reading.head, last + 1);
-            assert_eq!(differing, 0, "head {} length {}", reading.head, last + 1);
+            let stale_cards = PoolCards::new(&context, &stale);
+            for reading in readings {
+                let queries = attention_queries(sites.len(), reading.heads * reading.head, 93);
+                let want = attention_on_card(
+                    &context,
+                    &mut runner,
+                    (&clean, &clean_cards),
+                    &queries,
+                    &sites,
+                    reading,
+                );
+                let got = attention_on_card(
+                    &context,
+                    &mut runner,
+                    (&stale, &stale_cards),
+                    &queries,
+                    &sites,
+                    reading,
+                );
+                let differing = got
+                    .iter()
+                    .zip(&want)
+                    .filter(|(got, want)| got.to_bits() != want.to_bits())
+                    .count();
+                let finite = got.iter().all(|value| value.is_finite());
+                println!(
+                    "gemma4_attention_recycled model={} head={} window={:?} seat_length={} rows={} differing={differing} finite={finite}",
+                    model.0,
+                    reading.head,
+                    reading.window,
+                    last + 1,
+                    sites.len()
+                );
+                assert!(finite, "head {} length {}", reading.head, last + 1);
+                assert_eq!(differing, 0, "head {} length {}", reading.head, last + 1);
+            }
         }
     }
 }
@@ -1996,7 +2051,7 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
         ("e2b", 35_usize, 15_usize, 1_usize, 1_usize),
         ("two-key-heads", 10, 6, 2, 4),
     ] {
-        let (shape, rows) = layout(layers, owning, key_heads);
+        let (shape, rows) = layout(layers, owning, key_heads, 5);
         let pool = Pool::new(&rows);
         let cards = PoolCards::new(&context, &pool);
         let place = rows.place(layer).expect("a place");
