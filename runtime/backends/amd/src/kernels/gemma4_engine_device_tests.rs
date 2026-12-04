@@ -640,7 +640,10 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
 /// equal within an architecture, not across: another target keeps its own table. **E4B's** (slice 9) frozen from card 1 on
 /// 2026-12-04 from finite rows, the same two cases (the oracle's greedy answer to the question is E2B's four tokens), its
 /// rows held to the oracle's bound with the drift the largest of the three phases (`past_the_bound=0`, two near-ties, no
-/// greedy token moved). A digest moves only with a numerics change
+/// greedy token moved). **Both models' 530 tokens again on 2026-12-04** with the full layers' ranges of 128 positions
+/// (`gemma4_walk_rule`'s gfx1201 row: their rows past 128 fold the pairs at other places; E2B's from
+/// `0xefcd_2ccd_5b7d_a339`, E4B's from `0x37e7_72ca_91e1_d7e2`), the oracle's check held; the question's rows all lie
+/// inside the first range and kept their digests. A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
 #[ignore = "opens /dev/kfd"]
@@ -650,14 +653,14 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
             E2B,
             [
                 ("capital-of-france", 0xab59_af0d_1833_89fe),
-                ("tokens-530", 0xefcd_2ccd_5b7d_a339),
+                ("tokens-530", 0x9e6b_ba64_efc0_389c),
             ],
         ),
         (
             E4B,
             [
                 ("capital-of-france", 0x5360_7ece_d72a_7d60),
-                ("tokens-530", 0x37e7_72ca_91e1_d7e2),
+                ("tokens-530", 0x4133_9b3b_76aa_398b),
             ],
         ),
     ];
@@ -1366,13 +1369,13 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
 /// thirty-two seats, each seat past a 2,048-token prompt (the cells' decode ladder). The stamped run prices every dispatch on the card's clock (a
 /// stamp before each one keeps every dispatch behind the one before it, as every Gemma 4 dispatch already is) and
 /// splits each flush into the host's build, publish and wait; the unstamped run gives each phase's wall time without
-/// the stamps' own cost.
-fn profile_the_phases(stamped: bool) {
+/// the stamps' own cost. `model` is E2B's file or E4B's.
+fn profile_the_phases(model: &str, stamped: bool) {
     if stamped {
         crate::diagnostics::gpu_stamps();
     }
     let context = card();
-    let image = Image::read(E2B);
+    let image = Image::read(model);
     let mut engine = image.engine(
         &context,
         PoolSize {
@@ -1454,13 +1457,25 @@ fn profile_the_phases(stamped: bool) {
 #[test]
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
 fn gemma4_phases_priced_by_the_device_stamps() {
-    profile_the_phases(true);
+    profile_the_phases(E2B, true);
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
 fn gemma4_phases_wall_time_without_stamps() {
-    profile_the_phases(false);
+    profile_the_phases(E2B, false);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E4B file; a diagnostic profile"]
+fn gemma4_e4b_phases_priced_by_the_device_stamps() {
+    profile_the_phases(E4B, true);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E4B file; a diagnostic profile"]
+fn gemma4_e4b_phases_wall_time_without_stamps() {
+    profile_the_phases(E4B, false);
 }
 
 /// **A pick made on the card is the one definition of the row it picks from** (ADR-0063, ABI 45 group 42): three

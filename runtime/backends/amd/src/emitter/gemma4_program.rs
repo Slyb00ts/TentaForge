@@ -881,7 +881,11 @@ pub(crate) struct Gemma4WalkRule {
     pub(crate) sliding_groups: u32,
 }
 
-/// **The rule of `target`.** gfx1201: four pairs over ranges of 256 positions. A prompt wave of one seat is 64
+/// **The rule of `target`.** gfx1201: four pairs over ranges of 128 positions (256 until 2026-12-04: measured again on
+/// E4B's two key heads and on E2B, alternated over three rounds, 128 took the full layers' 32K prompt from 542.6 to
+/// 530.7 ms on E4B and from 418.1 to 409.8 on E2B, its 8K from 39.5 to 37.0 and from 30.2 to 28.6, the decode of 1, 8
+/// and 32 seats level; pairs 2 and 8, ranges 512, and one workgroup were slower or lost the one seat's decode,
+/// `evidence/TF-P02-104/gemma4-e4b-amd-walk-rule-20261204.md`; one row serves both shapes). A prompt wave of one seat is 64
 /// workgroups of the full layers, which at two waves each left one wave a SIMD of the card's 128 and the walk of a
 /// 32K prompt 1,216 ms of its 2,902 (`evidence/TF-P02-104/gemma4-amd-dense-products-20261203.md`). Measured over the
 /// pairs and the range (the full layers' stamped time at an 8K and a 32K prompt and 32 decode steps of one and of eight
@@ -913,7 +917,7 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
 /// gfx1201's pairs (kernel-forge's `GEMMA4_FULL_WALK_PAIRS`, emitted into the program).
 pub(crate) const GEMMA4_FULL_WALK_PAIRS: u32 = 4;
 /// gfx1201's range (kernel-forge's `GEMMA4_FULL_RANGE_POSITIONS`, emitted into the program).
-pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 256;
+pub(crate) const GEMMA4_FULL_RANGE_POSITIONS: u32 = 128;
 /// Local memory of the full layers' attention (kernel-forge's `GEMMA4_FULL_GROUP_SEGMENT`): the fold's maxima and totals
 /// of every wave (2 KiB) and one pair's accumulators (32 KiB). The walk's exchange of partial scores, 2 KiB a pair (8 KiB),
 /// uses the same bytes before the fold.

@@ -520,7 +520,7 @@ pub const fn gemma4_attention_file(full: bool, key_heads: usize) -> &'static str
 /// `gemma4_walk_rule`): a workgroup is this many pairs of the split head's two waves.
 pub const GEMMA4_FULL_WALK_PAIRS: usize = 4;
 /// **Positions of one fixed range of that walk**, from position zero (gfx1201's row of the same rule).
-pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 256;
+pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 128;
 /// **Workgroups the full layers' walk is spread over** (gfx1201's row of the same rule, 2026-12-04).
 pub const GEMMA4_FULL_WALK_GROUPS: usize = 2;
 

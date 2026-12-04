@@ -1805,7 +1805,7 @@ fn run_of(seat: usize, first: usize, last: usize) -> Vec<(usize, usize)> {
 
 /// **A full layer's walk shared by pairs over fixed ranges and spread over workgroups answers the reference, alone
 /// equal to batch** (the AMD backend's `gemma4_walk_rule` of this card; gfx1201: two workgroups of four pairs over
-/// ranges of 256 positions, the first workgroup's ranges ending at 1,024 and a cycle of 2,048): on E2B's first full
+/// ranges of 128 positions, the first workgroup's ranges ending at 512 and a cycle of 1,024): on E2B's first full
 /// layer, a seat of 10,240 positions beside a short one, a run of 17 rows off the tile grid across the first range's
 /// end, a run of 16 across the first workgroup's end (where the second workgroup takes its first range), a run of 16
 /// across the first cycle's end (where the first pair takes its second range), the last and first positions of the

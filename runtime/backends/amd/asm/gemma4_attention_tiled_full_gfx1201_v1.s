@@ -473,16 +473,16 @@
         // **The pair's ranges**: range k of the absolute key grid is pair k mod pairs'; this
         // pair starts at its first, s27 the tile and s26 its position. s56 is the iterations
         // every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.
-        s_mul_i32 s27, s69, 16
+        s_mul_i32 s27, s69, 8
         s_lshl_b32 s26, s27, 4
-        s_lshr_b32 s56, s25, 7
-        s_lshl_b32 s56, s56, 4
-        s_and_b32 s57, s25, 127
+        s_lshr_b32 s56, s25, 6
+        s_lshl_b32 s56, s56, 3
+        s_and_b32 s57, s25, 63
         // the tiles of the last cycle past the ranges of the workgroups before this one
-        s_mul_i32 s72, s68, 64
+        s_mul_i32 s72, s68, 32
         s_sub_i32 s57, s57, s72
         s_max_i32 s57, s57, 0
-        s_min_u32 s57, s57, 16
+        s_min_u32 s57, s57, 8
         s_add_u32 s56, s56, s57
         s_mov_b32 s57, 0
 .Lkeytile:
@@ -947,9 +947,9 @@
         v_wmma_f32_16x16x16_f16 v[192:199], v[236:239], v[200:203], v[192:199]
         // the next tile, past the other pairs' ranges at the end of one of this pair's
         s_add_u32 s27, s27, 1
-        s_and_b32 s59, s27, 15
+        s_and_b32 s59, s27, 7
         s_cmp_eq_u32 s59, 0
-        s_cselect_b32 s59, 112, 0
+        s_cselect_b32 s59, 56, 0
         s_add_u32 s27, s27, s59
         s_lshl_b32 s26, s27, 4
 .Lnext:
