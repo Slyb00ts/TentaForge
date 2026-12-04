@@ -8538,12 +8538,13 @@ fn run_bench(
     println!(
         "tenta bench prefix_reused_tokens_max={reused_total} passes_reusing={passes_reusing}/{passes} \
          counted_cold={counted_cold} counted_reusing={counted_reusing} \
-         prompt_rate_basis={}",
+         prompt_rate_basis={} prefix_reuse={}",
         if reused_total == 0 {
             "whole-prompt-over-time-to-first-token"
         } else {
             "prefilled-tokens-over-time-to-first-token"
-        }
+        },
+        if arguments.prefix_reuse { "on" } else { "off" }
     );
     if counted_reusing > 0 {
         eprintln!(
