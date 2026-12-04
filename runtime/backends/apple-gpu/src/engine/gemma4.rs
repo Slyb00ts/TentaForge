@@ -30,6 +30,7 @@ use super::{
 };
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::hybrid::{FLUSH_LAYERS, FLUSH_MAX_ROWS};
+use crate::kernels::GateOutput;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
     ElementwiseShape, GatherShape, Gemma4AttentionShape, RmsNormShape, RotaryPairing, RotaryShape,
@@ -1318,20 +1319,20 @@ impl DenseEngine {
                 }
                 let gated = ElementwiseShape::new(narrow(layer.feed_forward * n, "gated")?)?;
                 let given = this.arena_product_reads_half(layer.down, n_rows);
+                // where the down product reads a half copy, the gate writes only that: its floats have no reader
                 batch.encode(move |set| {
                     let ([gate, up], [output, copy]) =
                         set.slots([gate, up], [activated, half_slot])?;
-                    kernels.gemma4_gelu_gate_f32(
-                        gated,
-                        None,
-                        gate,
-                        up,
-                        output,
-                        given.then_some(copy),
-                    )
+                    let written = if given {
+                        GateOutput::Half(copy)
+                    } else {
+                        GateOutput::Float(output)
+                    };
+                    kernels.gemma4_gelu_gate_f32(gated, None, gate, up, written)
                 })?;
                 if given {
                     this.half_given.set(true);
+                    this.floats_absent.set(true);
                 }
                 this.encode_product(
                     &mut batch,
@@ -1371,17 +1372,22 @@ impl DenseEngine {
                 batch.encode(move |set| {
                     let ([gate, inputs], [output, copy]) =
                         set.slots([gate, held_inputs], [activated, half_slot])?;
+                    let written = if given {
+                        GateOutput::Half(copy)
+                    } else {
+                        GateOutput::Float(output)
+                    };
                     kernels.gemma4_gelu_gate_f32(
                         per_layer_gated,
                         Some(strides),
                         gate,
                         MetalView::new(inputs, layer_at, layer_length)?,
-                        output,
-                        given.then_some(copy),
+                        written,
                     )
                 })?;
                 if given {
                     this.half_given.set(true);
+                    this.floats_absent.set(true);
                 }
                 this.encode_product(
                     &mut batch,

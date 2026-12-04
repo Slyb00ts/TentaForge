@@ -22,6 +22,7 @@
 //! that read the file's weights skip by name where the E2B file is absent.
 
 use super::*;
+use crate::kernels::GateOutput;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_schedule::rotary::PerLayerScales;
 
@@ -354,13 +355,11 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
                     rows,
                     &gate_buffer,
                     other,
-                    &mut out,
-                    None::<&mut MetalBuffer>,
+                    GateOutput::Float(&mut out),
                 )
                 .expect("a dispatch")])
             .expect("it runs");
-        // the variant that also writes the half copy: the same floats, and the copy `f32_to_f16` of them
-        let mut copied = nan_buffer(device, n);
+        // the variant that writes only the half copy: `f32_to_f16` of the floats, and nothing past it
         let mut copy = filled(device, &vec![0xff_u8; n.next_multiple_of(4) * 2]);
         device
             .run(&[kernels
@@ -369,15 +368,13 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
                     rows,
                     &gate_buffer,
                     other,
-                    &mut copied,
-                    Some(&mut copy),
+                    GateOutput::Half(&mut copy),
                 )
                 .expect("a dispatch")])
             .expect("it runs");
-        assert_eq!(
-            out.as_bytes(),
-            copied.as_bytes(),
-            "{n} values: the floats with the copy"
+        assert!(
+            copy.as_bytes()[n * 2..].iter().all(|byte| *byte == 0xff),
+            "{n} values: nothing written past the copy"
         );
         if n.is_multiple_of(4) {
             let mut converted = filled(device, &vec![0_u8; n * 2]);

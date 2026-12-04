@@ -844,6 +844,12 @@ pub(crate) fn hand_layout_of(device: &MetalDevice) -> Result<bool, MetalError> {
         .all(|word| u32::from_le_bytes(*word) == 1))
 }
 
+/// What [`KernelSet::gemma4_gelu_gate_f32`] writes: the float values, or only their half copy.
+pub(crate) enum GateOutput<O> {
+    Float(O),
+    Half(O),
+}
+
 impl KernelSet {
     pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
         Self::compile_probing(device, None)
@@ -1097,7 +1103,7 @@ impl KernelSet {
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
             gemma4_gelu_gate_f32: [
                 pipeline("gemma4_gelu_gate_f32")?,
-                pipeline("gemma4_gelu_gate_f16_f32")?,
+                pipeline("gemma4_gelu_gate_f16")?,
             ],
             #[cfg(test)]
             gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
@@ -1348,16 +1354,16 @@ impl KernelSet {
     /// **Gemma 4's GELU-tanh gate**: `output[i] = gelu_tanh(gate[i]) · other[j]` over `shape`'s values, `j = i`, or
     /// with `other_rows` `(width, stride)` element `i % width` of row `i / width` of an operand whose rows are `stride`
     /// values apart (one layer's rows of the per-layer input). Every value is its own, so a value's bits are the same
-    /// in any count. Under `half` each value is also written as its half copy (`f32_to_f16`'s rounding of the same float),
-    /// the copy the next matrix-unit product reads in place of a conversion.
-    pub fn gemma4_gelu_gate_f32<'a>(
+    /// in any count. [`GateOutput::Half`] writes each value only as its half copy (`f32_to_f16`'s rounding of the float
+    /// [`GateOutput::Float`] writes), the copy the next matrix-unit product reads in place of a conversion, for a value
+    /// whose float nothing reads.
+    pub(crate) fn gemma4_gelu_gate_f32<'a, O: KernelOutput<'a>>(
         &'a self,
         shape: ElementwiseShape,
         other_rows: Option<(u32, u32)>,
         gate: impl KernelInput<'a>,
         other: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-        half: Option<impl KernelOutput<'a>>,
+        output: GateOutput<O>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let (width, stride) = other_rows.unwrap_or((0, 0));
         let other_bytes = match other_rows {
@@ -1378,15 +1384,24 @@ impl KernelSet {
         };
         at_least("gate", gate.byte_len(), shape.bytes())?;
         at_least("other", other.byte_len(), other_bytes)?;
-        at_least("output", output.byte_len(), shape.bytes())?;
-        let pipeline = &self.gemma4_gelu_gate_f32[usize::from(half.is_some())];
-        let half = match half {
-            Some(half) => {
-                at_least("half copy", half.byte_len(), shape.bytes() / 2)?;
-                half.bind()
+        // the variant that writes one of the two binds a placeholder in the other's place
+        let (pipeline, output, half) = match output {
+            GateOutput::Float(output) => {
+                at_least("output", output.byte_len(), shape.bytes())?;
+                (
+                    &self.gemma4_gelu_gate_f32[0],
+                    output.bind(),
+                    MetalBinding::Inline(vec![0; 2]),
+                )
             }
-            // the variant without the copy writes none
-            None => MetalBinding::Inline(vec![0; 2]),
+            GateOutput::Half(half) => {
+                at_least("half copy", half.byte_len(), shape.bytes() / 2)?;
+                (
+                    &self.gemma4_gelu_gate_f32[1],
+                    MetalBinding::Inline(vec![0; 4]),
+                    half.bind(),
+                )
+            }
         };
         let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
         Ok(MetalDispatch::checked(
@@ -1394,7 +1409,7 @@ impl KernelSet {
             vec![
                 gate.bind(),
                 other.bind(),
-                output.bind(),
+                output,
                 MetalBinding::Inline(words(&[shape.count(), width, stride])),
                 half,
             ],

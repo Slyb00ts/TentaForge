@@ -228,8 +228,9 @@ struct Gemma4GeluParams {
     uint stride;
 };
 
-// Under HALF the value is also written as the half copy the next matrix-unit product reads (`f32_to_f16`'s rounding of
-// the same float, so the copy is the bits that conversion gives).
+// Under HALF the value is written only as the half copy the next matrix-unit product reads (`f32_to_f16`'s rounding of
+// the float the other variant stores, so the copy is the bits that conversion of it gives): the float itself has no
+// reader there.
 template <bool HALF>
 kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
                                  device const float *other [[buffer(1)]],
@@ -249,16 +250,17 @@ kernel void gemma4_gelu_gate_f32(device const float *gate [[buffer(0)]],
     const float x = gate[index];
     const float u = 0.7978845608028654f * (x + 0.044715f * x * x * x);
     const float value = x / (1.0f + exp(-2.0f * u)) * other[at];
-    output[index] = value;
     if (HALF) {
         half_out[index] = half(value);
+    } else {
+        output[index] = value;
     }
 }
 template [[host_name("gemma4_gelu_gate_f32")]] kernel void gemma4_gelu_gate_f32<false>(
     device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
     constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
     uint index [[thread_position_in_grid]]);
-template [[host_name("gemma4_gelu_gate_f16_f32")]] kernel void gemma4_gelu_gate_f32<true>(
+template [[host_name("gemma4_gelu_gate_f16")]] kernel void gemma4_gelu_gate_f32<true>(
     device const float *gate [[buffer(0)]], device const float *other [[buffer(1)]], device float *output [[buffer(2)]],
     constant Gemma4GeluParams &params [[buffer(3)]], device half *half_out [[buffer(4)]],
     uint index [[thread_position_in_grid]]);

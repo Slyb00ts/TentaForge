@@ -232,6 +232,9 @@ pub(crate) struct DenseEngine {
     half_ready: std::cell::Cell<bool>,
     /// The next product's input already has its half copy (the activation kernel made it).
     half_given: std::cell::Cell<bool>,
+    /// Set by a writer that wrote only the half copy of the next product's input (Gemma 4's GELU gates): that product
+    /// refuses every road that would read the floats, which were never written.
+    floats_absent: std::cell::Cell<bool>,
     /// **Whether the W8A8 prompt product runs** (the plan's required `int8` prompt activation,
     /// `--prompt-precision w8a8`; see `hybrid::i8`), set when the engine is cut
     /// ([`Self::set_prompt_int8`]).
@@ -557,6 +560,7 @@ impl DenseEngine {
             matrix_decode,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
+            floats_absent: std::cell::Cell::new(false),
             prompt_int8: false,
             i8: None,
             i8_ready: std::cell::Cell::new(false),
@@ -677,8 +681,10 @@ impl DenseEngine {
     }
 
     /// Whether a product of `plane` over `rows` held in memory reads the half copy of its input ([`Self::encode_product`]'s
-    /// road for it): the kernel that writes that input may then write the copy itself and set `half_given`. A wrong
-    /// answer costs only time: a copy no product reads is a write too many, and a product given none converts.
+    /// road for it): the kernel that writes that input may then write the copy itself and set `half_given`. Where the
+    /// writer writes the copy beside its floats, a wrong answer costs only time: a copy no product reads is a write too
+    /// many, and a product given none converts. Gemma 4's GELU gates write only the copy where it answers yes
+    /// (`floats_absent`): a product that would read the floats there refuses instead.
     pub(super) fn arena_product_reads_half(&self, plane: Plane, rows: u32) -> bool {
         let int8 = self.i8.as_ref().is_some_and(|i8| {
             !(self.rows_mode || (rows < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows))
@@ -718,10 +724,21 @@ impl DenseEngine {
         if convert {
             self.half_ready.set(self.half_given.take());
         }
+        // a road that reads the floats of an input whose writer wrote only its half copy is refused, never run
+        let floats_absent = convert && self.floats_absent.take();
+        let floats_read = |road: &str| -> AppleResult<()> {
+            if floats_absent {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a product's {road} road reads floats its input's writer did not write (only the half copy)"
+                )));
+            }
+            Ok(())
+        };
         match source {
             LayerSource::Arena => {
                 let weights = self.weights(arena, plane)?;
                 if self.encode_i8_product(batch, plane, rows, input, output, convert)? {
+                    floats_read("int8")?;
                     if convert {
                         self.half_ready.set(false);
                     }
@@ -740,6 +757,7 @@ impl DenseEngine {
                     // A tile that reads the float activations makes no conversion: a product that starts its group
                     // waits for the activations' writer, one that shares them does not wait for the one before.
                     if self.kernels.nax_decode_reads_f32(format) {
+                        floats_read("float decode tile")?;
                         macro_rules! product {
                             () => {
                                 move |set| {
@@ -760,6 +778,7 @@ impl DenseEngine {
                     // not wait for the product that came before.
                     let mut ordered = convert;
                     if !self.half_ready.get() {
+                        floats_read("conversion")?;
                         batch.encode(move |set| {
                             let ([source], [copy]) = set.slots([input], [half])?;
                             self.kernels.convert_f16(rows * columns, source, copy)
@@ -787,6 +806,7 @@ impl DenseEngine {
                 if self.matrix_decode && self.kernels.mpp_gemm_serves(format, rows, columns) {
                     let mut ordered = convert;
                     if !self.half_ready.get() {
+                        floats_read("conversion")?;
                         batch.encode(move |set| {
                             let ([source], [copy]) = set.slots([input], [half])?;
                             self.kernels.convert_f16(rows * columns, source, copy)
@@ -835,6 +855,7 @@ impl DenseEngine {
                     && self.kernels.mpp_gemm_serves(format, rows, columns);
                 // the decode tile that reads the float activations, as a layer held in memory takes it
                 if decode && self.kernels.nax_decode_reads_f32(format) {
+                    floats_read("float decode tile")?;
                     macro_rules! product {
                         () => {
                             move |set| {
@@ -860,6 +881,7 @@ impl DenseEngine {
                 if decode || prefill {
                     let mut ordered = convert;
                     if !self.half_ready.get() {
+                        floats_read("conversion")?;
                         batch.encode(move |set| {
                             let ([source], [copy]) = set.slots([input], [half])?;
                             self.kernels.convert_f16(rows * columns, source, copy)
