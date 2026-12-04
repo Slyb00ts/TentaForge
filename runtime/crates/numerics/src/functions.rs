@@ -426,12 +426,99 @@ pub fn tenta_softplus(x: f64) -> f64 {
     ln_of_normal(1.0 + y, 0, TENTA_LN_COEFFICIENTS.len())
 }
 
-/// **`tenta-soft-cap` v1** a model's final logit soft-cap, `cap · tanh(x / cap)`, rounded once to `f32`.
+/// The contract version of `tenta-tanh-f32`: 1 since 2026-12-04 (ABI 71's soft-cap, the coordinator's word).
+pub const TENTA_TANH_F32_VERSION: u32 = 1;
+/// Below this magnitude (binary32 bits of `2^-12`) `tanh(a)` rounds to `a`.
+pub const TANH_F32_SMALL_BITS: u32 = 0x3980_0000;
+/// From this magnitude (binary32 bits of 0.625) the far form `1 - 2 / (exp(2a) + 1)` is taken.
+pub const TANH_F32_NEAR_BITS: u32 = 0x3F20_0000;
+/// From this magnitude (binary32 bits of 9.5) `tanh` is 1: `1 - tanh(9.5)` is under a quarter ulp of 1.
+pub const TANH_F32_SATURATION_BITS: u32 = 0x4118_0000;
+/// The binary32 bits of `P(z)`, constant term first: `tanh(a) = a + (a z) P(z)`, `z = a^2`, for `a < 0.625`.
+pub const TANH_F32_NEAR_COEFFICIENTS: [u32; 6] = [
+    0xBEAA_AAAB,
+    0x3E08_8874,
+    0xBD5D_043C,
+    0x3CB2_5297,
+    0xBC08_A8A2,
+    0x3B16_0F69,
+];
+/// The binary32 bits of `Q(r)`, constant term first: `exp(r) = 1 + (r + r^2 Q(r))` for `|r| <= ln 2 / 2`.
+pub const TANH_F32_EXP_COEFFICIENTS: [u32; 5] = [
+    0x3F00_0000,
+    0x3E2A_AA6F,
+    0x3D2A_AAF5,
+    0x3C09_057E,
+    0x3AB6_1BF5,
+];
+/// The binary32 bits of `1 / ln 2`, of `ln 2`'s high part (nine trailing zero bits, so `k * hi` is exact for every
+/// `k` the far form reaches) and of its low part `ln 2 - hi`.
+pub const TANH_F32_INV_LN2_BITS: u32 = 0x3FB8_AA3B;
+/// See [`TANH_F32_INV_LN2_BITS`].
+pub const TANH_F32_LN2_HI_BITS: u32 = 0x3F31_7200;
+/// See [`TANH_F32_INV_LN2_BITS`].
+pub const TANH_F32_LN2_LO_BITS: u32 = 0x35BF_BE8E;
+/// `1.5 * 2^23`: a binary32 below `2^22` added to it and taken away is rounded to an integer, ties to even.
+const ROUNDING_SHIFT: f32 = 12_582_912.0;
+
+/// **`tenta-tanh-f32` v1** `tanh(t)` in binary32, every step one IEEE binary32 addition, subtraction, product or
+/// quotient rounded to nearest (no fused multiply-add), so the host, the card and every SIMD width give the same bits.
+///
+/// 1. NaN returns its input. `a = |t|` (the sign bit cleared).
+/// 2. `a <` [`TANH_F32_SMALL_BITS`]: `y = a`. `a >=` [`TANH_F32_SATURATION_BITS`]: `y = 1`.
+/// 3. `a <` [`TANH_F32_NEAR_BITS`]: `z = a * a`, `p = horner(`[`TANH_F32_NEAR_COEFFICIENTS`]`, z)`, `w = a * z`,
+///    `y = a + w * p`.
+/// 4. Otherwise `u = a + a`, `h = u * inv_ln2`, `k = (h + 1.5 * 2^23) - 1.5 * 2^23` (to the nearest integer, ties
+///    to even), `r = (u - k * hi) - k * lo`, `s = r * r`,
+///    `q = horner(`[`TANH_F32_EXP_COEFFICIENTS`]`, r)`, `e = (1 + (r + s * q)) * 2^k` (an exact power of two), and
+///    `y = 1 - 2 / (e + 1)`.
+/// 5. The sign of `t` is put back on `y`.
+///
+/// Horner's rule is `acc = acc * x`, then `acc = acc + c`, each rounded on its own, from the highest coefficient. Measured
+/// against the binary64 `tanh` over every binary32 input in `[0, 9.5]`: at most 1.34 ulp, 0.03 on average.
+#[must_use]
+pub fn tenta_tanh_f32(t: f32) -> f32 {
+    if t.is_nan() {
+        return t;
+    }
+    let a = f32::from_bits(t.to_bits() & 0x7FFF_FFFF);
+    let y = if a < f32::from_bits(TANH_F32_SMALL_BITS) {
+        a
+    } else if a >= f32::from_bits(TANH_F32_SATURATION_BITS) {
+        1.0
+    } else if a < f32::from_bits(TANH_F32_NEAR_BITS) {
+        let z = a * a;
+        let p = horner_f32(&TANH_F32_NEAR_COEFFICIENTS, z);
+        let w = a * z;
+        a + w * p
+    } else {
+        let u = a + a;
+        // round to the nearest integer, ties to even: `h` is below 28, so adding and taking away `1.5 * 2^23` is exact
+        // but for that rounding (the card's `v_rndne_f32` answers the same)
+        let h = u * f32::from_bits(TANH_F32_INV_LN2_BITS);
+        let k = (h + ROUNDING_SHIFT) - ROUNDING_SHIFT;
+        let r = (u - k * f32::from_bits(TANH_F32_LN2_HI_BITS))
+            - k * f32::from_bits(TANH_F32_LN2_LO_BITS);
+        let s = r * r;
+        let q = horner_f32(&TANH_F32_EXP_COEFFICIENTS, r);
+        // `k` is in `1..=28`, so `2^k` is an exact binary32 power of two and the product only scales
+        let scale = f32::from_bits(((127 + k as i32) as u32) << 23);
+        let e = (1.0 + (r + s * q)) * scale;
+        1.0 - 2.0 / (e + 1.0)
+    };
+    f32::from_bits(y.to_bits() | (t.to_bits() & 0x8000_0000))
+}
+
+/// The contract version of `tenta-soft-cap`: 2 since 2026-12-04, the binary32 form (version 1's binary64 division and
+/// tanh cost 8.9 % of a 32-client sampled decode on the card; it is gone, with no compatibility path).
+pub const TENTA_SOFT_CAP_VERSION: u32 = 2;
+
+/// **`tenta-soft-cap` v2** a model's final logit soft-cap, `cap · tanh(x / cap)`, in binary32.
 ///
 /// 1. `cap == 0` (no cap), NaN and both infinities return `x` (a masked `-inf` stays masked, a `+inf` or NaN keeps
 ///    the no-token rule of the pick that reads it).
-/// 2. Otherwise `c = f64(cap)`, `t = tenta_tanh(f64(x) / c)` (one binary64 division), and the answer is
-///    `f32(c * t)`: one binary64 product, one rounding to `f32`.
+/// 2. Otherwise `t = x / cap` (one IEEE binary32 quotient), `y = `[`tenta_tanh_f32`]`(t)`, and the answer is `cap * y`
+///    (one binary32 product).
 ///
 /// The pick definitions read a capped row through this function (ADR-0016 amendment of 2026-12-02, decision 8; ABI 71's
 /// `SamplingParamsRepr::soft_cap`); a device that draws on the card computes these bits.
@@ -440,8 +527,7 @@ pub fn tenta_soft_cap(x: f32, cap: f32) -> f32 {
     if cap == 0.0 || !x.is_finite() {
         return x;
     }
-    let c = f64::from(cap);
-    (c * tenta_tanh(f64::from(x) / c)) as f32
+    cap * tenta_tanh_f32(x / cap)
 }
 
 /// The version of `tenta-exp` these functions are built on: a change there is a change here.
@@ -449,6 +535,51 @@ pub const BUILT_ON_EXP_VERSION: u32 = TENTA_EXP_VERSION;
 
 #[cfg(test)]
 mod tests {
+    /// **`tenta-tanh-f32` answers the bits of its definition**, pinned at points of every branch against an independent
+    /// binary32 emulation of the same steps (numpy, round to nearest, no fusion); it is odd, monotone and within 1.5
+    /// ulp of the binary64 `tanh` on a stride of every binary32 input below the saturation.
+    #[test]
+    fn the_binary32_tanh_is_its_definition_and_within_its_ulps() {
+        let pinned: [(f32, u32); 12] = [
+            (0.0, 0x0000_0000),
+            (1e-30, 0x0DA2_4260),
+            (0.000_244_140_62, 0x3980_0000),
+            (0.3, 0x3E95_26EE),
+            (0.6249, 0x3F0D_F5B5),
+            (0.625, 0x3F0D_FA40),
+            (0.63, 0x3F0E_DC82),
+            (1.0, 0x3F42_F7D6),
+            (3.0, 0x3F7E_BBE9),
+            (9.4999, 0x3F80_0000),
+            (9.5, 0x3F80_0000),
+            (30.0, 0x3F80_0000),
+        ];
+        for (t, bits) in pinned {
+            assert_eq!(tenta_tanh_f32(t).to_bits(), bits, "{t}");
+            assert_eq!(tenta_tanh_f32(-t).to_bits(), bits | 0x8000_0000, "-{t}");
+        }
+        assert!(tenta_tanh_f32(f32::NAN).is_nan());
+        assert_eq!(tenta_tanh_f32(f32::INFINITY), 1.0);
+        assert_eq!(tenta_tanh_f32(f32::NEG_INFINITY), -1.0);
+        let saturation = f32::from_bits(TANH_F32_SATURATION_BITS);
+        let (mut last, mut worst) = (0.0_f32, 0.0_f64);
+        let mut bits = 0_u32;
+        while f32::from_bits(bits) < saturation {
+            let t = f32::from_bits(bits);
+            let y = tenta_tanh_f32(t);
+            assert!(y >= last, "the tanh fell at {t}");
+            last = y;
+            let exact = f64::from(t).tanh();
+            let ulp = f64::from((exact as f32).next_up() - exact as f32);
+            worst = worst.max((f64::from(y) - exact).abs() / ulp);
+            bits += 4099;
+        }
+        assert!(worst <= 1.5, "{worst} ulp");
+    }
+
+    /// **`tenta-soft-cap` v2 is `cap * tenta_tanh_f32(x / cap)`** in binary32, and leaves what it must: a zero cap, NaN and
+    /// both infinities answer `x`, a signed zero keeps its sign, the answer never passes the cap and never falls as `x`
+    /// rises.
     #[test]
     fn the_soft_cap_is_tanh_scaled_once_and_leaves_what_it_must() {
         assert_eq!(tenta_soft_cap(12.5, 0.0).to_bits(), 12.5_f32.to_bits());
@@ -470,13 +601,13 @@ mod tests {
             600.0,
             3.0e38,
         ] {
-            let want = (30.0 * tenta_tanh(f64::from(x) / 30.0)) as f32;
+            let want = 30.0 * tenta_tanh_f32(x / 30.0);
             assert_eq!(tenta_soft_cap(x, 30.0).to_bits(), want.to_bits(), "{x}");
             assert!(tenta_soft_cap(x, 30.0).abs() <= 30.0, "{x}");
-            // within a few f32 ulps of the libm form
-            let libm = (30.0 * (f64::from(x) / 30.0).tanh()) as f32;
+            // within a few f32 ulps of the binary64 form
+            let wide = (30.0 * (f64::from(x) / 30.0).tanh()) as f32;
             assert!(
-                (tenta_soft_cap(x, 30.0) - libm).abs() <= 4.0 * f32::EPSILON * 30.0,
+                (tenta_soft_cap(x, 30.0) - wide).abs() <= 4.0 * f32::EPSILON * 30.0,
                 "{x}"
             );
         }

@@ -121,10 +121,10 @@ fn load_file_planned(
 }
 
 impl Loaded {
-    /// A claim of `seats` seats; with `shared` every seat is an alias of the first one's memory (a deliberately shared scratch); with `half` the
-    /// Convs run on the matrix unit over operand pairs.
+    /// A claim of `seats` seats; with `shared` every seat is an alias of the first one's memory (a deliberately shared scratch); `half` names
+    /// what the matrix unit multiplies ([`Operands`]: the Convs' and the MatMuls' operands).
     fn claim(&self, seats: usize, shared: bool, half: impl Into<Operands>) -> NvidiaGraphClaim {
-        let operands = half.into().0;
+        let operands = half.into().graph();
         let first = self
             .card
             .alloc(self.plan.seat_bytes as usize)
@@ -154,7 +154,7 @@ impl Loaded {
             plan: Arc::clone(&self.plan),
             weights: Some(self.weights.alias(0, self.weights.len()).expect("weights")),
             max_requests: self.seats as u32,
-            conv_operands: operands,
+            operands,
             run: Some(Run {
                 kernels: Kernels::build(
                     &self.card,
@@ -448,20 +448,44 @@ impl Loaded {
     }
 }
 
-/// The operands a test's claim multiplies on the matrix unit: `false` the exact kernels, `true` a Conv's operand pairs, or a mode
-/// by name.
-#[derive(Clone, Copy)]
-struct Operands(Option<conv_mma::ConvMmaOperands>);
+/// The operands a test's claim multiplies on the matrix unit, a Conv's and a MatMul's: `false` the exact kernels, `true` a Conv's
+/// operand pairs (the pair road), a mode by name as its word resolves it (the pairs on the Convs alone, one term on both), or
+/// [`Operands::PAIRS_ON_BOTH`].
+#[derive(Clone, Copy, Debug)]
+struct Operands(
+    Option<conv_mma::ConvMmaOperands>,
+    Option<conv_mma::ConvMmaOperands>,
+);
+
+impl Operands {
+    /// The pairs on the Convs and on the MatMuls (`FP16` with term count 2, the ADR-0050 amendment of 2026-12-04).
+    const PAIRS_ON_BOTH: Self = Self(
+        Some(conv_mma::ConvMmaOperands::HalfPair),
+        Some(conv_mma::ConvMmaOperands::HalfPair),
+    );
+
+    /// The load's operands.
+    const fn graph(self) -> GraphOperands {
+        GraphOperands {
+            conv: self.0,
+            matmul: self.1,
+        }
+    }
+}
 
 impl From<bool> for Operands {
     fn from(half: bool) -> Self {
-        Self(half.then_some(conv_mma::ConvMmaOperands::HalfPair))
+        Self(half.then_some(conv_mma::ConvMmaOperands::HalfPair), None)
     }
 }
 
 impl From<conv_mma::ConvMmaOperands> for Operands {
     fn from(operands: conv_mma::ConvMmaOperands) -> Self {
-        Self(Some(operands))
+        // the pair road keeps the MatMuls exact; one term runs them on the matrix unit too
+        Self(
+            Some(operands),
+            (operands != conv_mma::ConvMmaOperands::HalfPair).then_some(operands),
+        )
     }
 }
 
@@ -1016,9 +1040,10 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
         let model = load_file(&card, &file, bindings, seats);
         let inputs: Vec<Vec<Vec<u8>>> = (0..seats).map(|_| model.port_frames(&mut rng)).collect();
         for operands in [
-            Operands(None),
+            Operands(None, None),
             conv_mma::ConvMmaOperands::HalfPair.into(),
             conv_mma::ConvMmaOperands::Half.into(),
+            Operands::PAIRS_ON_BOTH,
         ] {
             let mut alone_claim = model.claim(1, false, operands);
             let alone: Vec<Vec<Vec<u8>>> = (0..seats)
@@ -1039,7 +1064,7 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
             let splits = count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..)));
             let (convs, matmuls) = (
                 count(|kernel| matches!(kernel, Which::ConvMma(..) | Which::ConvMmaSplit(..))),
-                count(|kernel| matches!(kernel, Which::MatMulMma)),
+                count(|kernel| matches!(kernel, Which::MatMulMma(_))),
             );
             let estimator = path.ends_with("vector_estimator.onnx");
             if estimator
@@ -1051,19 +1076,18 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
                     "{path} {bindings:?}: the estimator's long sums run split"
                 );
             }
-            // the exact kernels run nothing on the matrix unit, the pairs keep a MatMul exact, and one term runs the estimator's
-            // MatMuls there; the estimator's long Convs run there in either mode
-            let one_term = operands.0 == Some(conv_mma::ConvMmaOperands::Half);
+            // the exact kernels run nothing on the matrix unit, the pair road keeps a MatMul exact, and one term and the pairs on
+            // both run the estimator's MatMuls there; the estimator's long Convs run there in every mode but the exact one
+            let on_unit = operands.1.is_some();
             assert!(
-                (matmuls > 0 || !(estimator && one_term)) && (matmuls == 0 || one_term),
-                "{path} {bindings:?} {:?}: {matmuls} matrix-unit MatMuls",
-                operands.0
+                (matmuls > 0 || !(estimator && on_unit)) && (matmuls == 0 || on_unit),
+                "{path} {bindings:?} {operands:?}: {matmuls} matrix-unit MatMuls"
             );
             assert!(
                 (convs > 0 || !(estimator && operands.0.is_some()))
                     && (convs == 0 || operands.0.is_some()),
                 "{path} {bindings:?} {:?}: {convs} matrix-unit Convs",
-                operands.0
+                operands
             );
             let forward: Vec<usize> = (0..seats).collect();
             let shuffled: Vec<usize> = forward.iter().rev().copied().collect();
@@ -1074,7 +1098,7 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
                     assert!(
                         alone[*request] == answers[position],
                         "{path} {bindings:?} {:?}: request {request} at seat {position} of {order:?} differs from alone",
-                        operands.0
+                        operands
                     );
                 }
             }
@@ -1084,7 +1108,7 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
             );
             eprintln!(
                 "{path} {bindings:?} {:?}: {splits} split, {convs} matrix-unit Conv and {matmuls} MatMul launches, {seats} seats equal alone",
-                operands.0
+                operands
             );
         }
     }
@@ -1098,8 +1122,8 @@ const ESTIMATOR_CHANNEL_NORMS: usize = 35;
 /// **A row of the vector estimator's two-row request answers its own one-row request's bytes**: the host serves a voice's rows as one
 /// request of `batch_size` rows (`supertonic_road`, "a row of a batch is its own request's call"), so a split's parts must be a function of
 /// one image, not of the images of a launch. A two-row request of pseudo-random inputs is cut by its first axis into its two rows, each
-/// called alone on the one-row load; each answers its half of the two-row output, byte for byte, under the exact kernels, the pairs and
-/// one term. The two-row load runs split launches on a target whose table splits: the exact kernels' pointwise split
+/// called alone on the one-row load; each answers its half of the two-row output, byte for byte, under the exact kernels, the pairs,
+/// one term and the pairs on the Convs and the MatMuls (whose MatMul choice is one batch's shape, `conv_mma::matmul_mma_applies`). The two-row load runs split launches on a target whose table splits: the exact kernels' pointwise split
 /// (`kernels::pointwise_split`), and under either 16-bit mode the matrix unit's (`conv_mma::conv_mma_split_rule`); in every mode its 28
 /// border Pads are their Convs' padding. At a latent of 96 (below the columns kernel's gate, `kernels::LAYERNORM_COLUMNS_MIN_W`) no norm
 /// runs over the channels, at a latent of 160 [`ESTIMATOR_CHANNEL_NORMS`] of them do.
@@ -1146,9 +1170,10 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
         // the matrix unit's rows split the estimator's 2048 -> 512 at the latent's positions (k 2048, 16 tiles of one image) where the target has rows
         let mma_splits_here = conv_mma::conv_mma_split_rule(target, 2048, 512, latent).is_some();
         for operands in [
-            Operands(None),
+            Operands(None, None),
             conv_mma::ConvMmaOperands::HalfPair.into(),
             conv_mma::ConvMmaOperands::Half.into(),
+            Operands::PAIRS_ON_BOTH,
         ] {
             let mut claim = two.claim(1, false, operands);
             let together = two
@@ -1181,17 +1206,17 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
             assert!(
                 (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
                 "{:?}: {mma_splits} split matrix-unit launches",
-                operands.0
+                operands
             );
             assert_eq!(
                 edges, 28,
                 "{:?}: the estimator's 28 border Pads are the padding of their Convs",
-                operands.0
+                operands
             );
             assert_eq!(
                 columns, norms,
                 "latent {latent} {:?}: the estimator's norms between two swaps run over the channels",
-                operands.0
+                operands
             );
             let mut alone_claim = one.claim(1, false, operands);
             for row in 0..2 {
@@ -1209,14 +1234,14 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
                     assert!(
                         whole[row * own.len()..(row + 1) * own.len()] == own[..],
                         "latent {latent} {:?}: row {row} of output {port} differs from its one-row request",
-                        operands.0
+                        operands
                     );
                 }
             }
             eprintln!(
                 "{path} latent {latent} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, {edges} border Pads folded, {columns} \
                  norms over the channels, both rows equal their one-row requests",
-                operands.0
+                operands
             );
         }
     }

@@ -87,6 +87,17 @@ const GRANULE: u64 = 2 << 20;
 /// exact kernels; the half format is asked for by name, so that what a model's pins record is what it runs.
 pub(crate) const DEFAULT_CONV_OPERANDS: Option<conv_mma::ConvMmaOperands> = None;
 
+/// **The operands a load's matrix unit multiplies**, as its precision plan resolved them (`precision::resolve_graph`): a one-group Conv's
+/// and a MatMul's, each `None` for the exact `f32` kernels. The pair road keeps the MatMuls exact; one term and the pairs on both
+/// (ADR-0050 amendments of 2026-12-01 and 2026-12-04) put them on the matrix unit too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraphOperands {
+    /// A one-group Conv's.
+    pub(crate) conv: Option<conv_mma::ConvMmaOperands>,
+    /// A MatMul's.
+    pub(crate) matmul: Option<conv_mma::ConvMmaOperands>,
+}
+
 /// Whether `raw` is the raw value of a graph handle.
 #[must_use]
 pub(crate) const fn is_graph_handle(raw: u64) -> bool {
@@ -1427,8 +1438,9 @@ enum Which {
     MatMul,
     /// MatMul tiled as the pointwise Conv is, a block a tile of one batch.
     MatMulTiled,
-    /// The matrix unit's MatMul over one `f16` term an operand (a speech graph's word), built only under it.
-    MatMulMma,
+    /// The matrix unit's MatMul in the plan's MatMul operands (one term, or the pairs on both: a speech graph's words), built only
+    /// under them.
+    MatMulMma(conv_mma::ConvMmaOperands),
     AveragePool,
     Erf,
     Tanh,
@@ -1503,7 +1515,7 @@ struct Kernels {
     conv_mma: Vec<(conv_mma::ConvMmaTile, Arc<Function>)>,
     /// The matrix-unit Conv cut along its sum (`conv_mma::conv_mma_split`), of the same operands; none when the plan asks for `f32`.
     conv_mma_split: Option<Function>,
-    /// The matrix-unit MatMul; only under one `f16` term an operand (the pairs keep a MatMul exact).
+    /// The matrix-unit MatMul, in the plan's MatMul operands; none where they are exact (the pair road keeps a MatMul exact).
     matmul_mma: Option<Arc<Function>>,
     pool: Function,
     relu: Function,
@@ -1565,7 +1577,10 @@ impl Kernels {
     fn build(
         card: &Arc<Card>,
         target: Target,
-        operands: Option<conv_mma::ConvMmaOperands>,
+        GraphOperands {
+            conv: operands,
+            matmul: matmuls,
+        }: GraphOperands,
     ) -> Result<Self, NvidiaGraphError> {
         let load = |kernel: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| {
             let kernel = kernel.map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
@@ -1635,8 +1650,7 @@ impl Kernels {
             conv_mma_split: operands
                 .map(|operands| load(conv_mma::conv_mma_split(target, operands, &[])))
                 .transpose()?,
-            matmul_mma: operands
-                .filter(|operands| *operands == conv_mma::ConvMmaOperands::Half)
+            matmul_mma: matmuls
                 .map(|operands| load(conv_mma::matmul_mma(target, operands, &[])).map(Arc::new))
                 .transpose()?,
             pool: load(kernels::maxpool_f32(target, &[]))?,
@@ -1735,7 +1749,7 @@ impl Kernels {
             // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
             Which::ConvMma(..) => &self.conv_direct3,
             // the load's matrix-unit MatMul runs through the launch's own function, attached at its prepare
-            Which::MatMulMma => &self.matmul_tiled,
+            Which::MatMulMma(_) => &self.matmul_tiled,
             Which::Pool => &self.pool,
             Which::Relu => &self.relu,
             Which::Sigmoid => &self.sigmoid,
@@ -2520,7 +2534,7 @@ fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
         Which::CastUU => Vec::new(),
         Which::Equal => vec![read(0), read(1)],
         Which::Where => vec![read(1), read(2), out],
-        Which::MatMulTiled | Which::MatMulMma => vec![read(1), read(0), out],
+        Which::MatMulTiled | Which::MatMulMma(_) => vec![read(1), read(0), out],
         Which::MatMul
         | Which::Add
         | Which::Mul
@@ -2592,7 +2606,7 @@ fn stored_kernel(
         Which::Softmax => kernels::softmax_f32(target, widths),
         Which::MatMul => kernels::matmul_f32(target, widths),
         Which::MatMulTiled => kernels::matmul_tiled_f32(target, widths),
-        Which::MatMulMma => conv_mma::matmul_mma(target, conv_mma::ConvMmaOperands::Half, widths),
+        Which::MatMulMma(operands) => conv_mma::matmul_mma(target, operands, widths),
         Which::AveragePool => kernels::averagepool_f32(target, widths),
         Which::Erf => kernels::erf_f32(target, widths),
         Which::Tanh => kernels::tanh_f32(target, widths),
@@ -2925,7 +2939,7 @@ fn launch_all(
             continue;
         }
         let mut args: Vec<Arg<'_>> = Vec::new();
-        if matches!(launch.kernel, Which::ConvMma(..) | Which::MatMulMma)
+        if matches!(launch.kernel, Which::ConvMma(..) | Which::MatMulMma(_))
             && launch.function.is_none()
         {
             return Err(NvidiaGraphError::Invalid("the matrix-unit kernel"));
@@ -3025,7 +3039,7 @@ fn launch_all(
                 ]);
             }
             // the tiled kernels name the right operand first (the input tile), then the left (the weight tile)
-            Which::MatMulTiled | Which::MatMulMma => {
+            Which::MatMulTiled | Which::MatMulMma(_) => {
                 args.extend([
                     Arg::View(&reads[1]),
                     Arg::View(&reads[0]),
@@ -3272,9 +3286,9 @@ struct Load {
     plan: Arc<Plan>,
     seats: u32,
     max_requests: u32,
-    /// The operands the matrix unit multiplies (a one-group Conv's, and a MatMul's under one term), `None` for the exact `f32`
-    /// kernels (the plan's activation role, set between the begin and the first chunk).
-    conv_operands: Option<conv_mma::ConvMmaOperands>,
+    /// The operands the matrix unit multiplies (a one-group Conv's and a MatMul's), each `None` for the exact `f32` kernels (the plan's
+    /// activation role, set between the begin and the first chunk).
+    operands: GraphOperands,
     /// How the plan stores the arena's float values (the activation roles' storage word, ADR-0050 amendment of 2026-12-02): `f32` from
     /// the begin, binary16 where the precision plan asks for it, and then the load's plan is the half one ([`set_precision_plan`]).
     storage: kernels::Stored,
@@ -3647,7 +3661,10 @@ pub(crate) fn begin(
             plan: Arc::new(plan),
             seats: load.seats,
             max_requests: load.max_requests,
-            conv_operands: DEFAULT_CONV_OPERANDS,
+            operands: GraphOperands {
+                conv: DEFAULT_CONV_OPERANDS,
+                matmul: None,
+            },
             storage: kernels::Stored::F32,
             charge: seats_charge,
             ledger,
@@ -3822,7 +3839,12 @@ pub(crate) fn set_precision_plan(
     if record.sealed || record.written {
         return Err(NvidiaGraphError::Invalid("precision plan after write"));
     }
-    let (operands, storage, answers) = match super::precision::resolve_graph(plan) {
+    let super::precision::ResolvedGraph {
+        operands,
+        matmuls,
+        storage,
+        answers,
+    } = match super::precision::resolve_graph(plan) {
         Ok(resolved) => resolved,
         Err(why) => return Ok(Err(why)),
     };
@@ -3850,7 +3872,10 @@ pub(crate) fn set_precision_plan(
         record.plan = Arc::new(planned);
         record.storage = storage;
     }
-    record.conv_operands = operands;
+    record.operands = GraphOperands {
+        conv: operands,
+        matmul: matmuls,
+    };
     // the arena a seat takes under the plan, as the begin answered its own: the seat's charge at the card's granule
     let arena = round_up(record.plan.seat_bytes, GRANULE).unwrap_or(u64::MAX);
     Ok(Ok((answers, arena)))
@@ -3973,7 +3998,7 @@ pub(crate) fn seal(
             Arc::clone(&record.dev.card),
             record.seats,
             record.plan.seat_bytes,
-            record.conv_operands,
+            record.operands,
             program,
             plan,
             // the span is whole at the seal: the load's own leaves written, or a sealed load's it shares
@@ -4167,7 +4192,7 @@ pub(crate) struct NvidiaGraphClaim {
     plan: Arc<Plan>,
     weights: Option<DeviceBuffer>,
     max_requests: u32,
-    conv_operands: Option<conv_mma::ConvMmaOperands>,
+    operands: GraphOperands,
     run: Option<Run>,
     in_flight: bool,
 }
@@ -4254,7 +4279,7 @@ pub(crate) fn claim_for(
             .and_then(|span| state.spans.get(&span))
             .and_then(|span| span.buffer.alias(0, span.buffer.len()).ok()),
         max_requests: record.max_requests,
-        conv_operands: record.conv_operands,
+        operands: record.operands,
         run: Some(run),
         in_flight: false,
     })
@@ -4475,7 +4500,10 @@ fn prepare(
     program: &GraphProgram,
     plan: &Plan,
     symbols: &Symbols,
-    operands: Option<conv_mma::ConvMmaOperands>,
+    GraphOperands {
+        conv: operands,
+        matmul: matmuls,
+    }: GraphOperands,
 ) -> Result<Vec<Launch>, NvidiaGraphError> {
     // the card's multiprocessors: a pointwise grid under half of them, or under a wave and a quarter with a short sum, gets a narrower tile
     let sms = u64::from(card.info().multiprocessors.max(1));
@@ -5284,13 +5312,15 @@ fn prepare(
                         let batches = total / (m * n).max(1);
                         let mma_threads = conv_mma::matmul_mma_blocks(m, n, batches)
                             .saturating_mul(u64::from(conv_mma::CONV_MMA_BLOCK));
-                        if operands == Some(conv_mma::ConvMmaOperands::Half)
+                        if let Some(matmul) = matmuls
+                            && conv_mma::matmul_mma_applies(matmul, m, n)
                             && kernels::launch_config(mma_threads).is_ok()
                         {
-                            // one f16 term an operand (a speech graph's word): a MatMul on the matrix unit, a block a batch's tile, the
-                            // words the exact kernel's; the choice follows the plan and the request's own shape, a grid past the launch's
-                            // limit staying exact
-                            launch.kernel = Which::MatMulMma;
+                            // one f16 term an operand, or the pairs on both (a speech graph's words): a MatMul on the matrix unit, a
+                            // block a batch's tile, the words the exact kernel's; the choice follows the plan and the shape of one
+                            // batch's product (`conv_mma::matmul_mma_applies`), never the batches, a grid past the launch's limit
+                            // staying exact
+                            launch.kernel = Which::MatMulMma(matmul);
                             launch.block = conv_mma::CONV_MMA_BLOCK;
                             launch.total = mma_threads;
                         } else if k >= MATMUL_TILED_MIN_K
@@ -5703,7 +5733,7 @@ fn ensure_prepared(
 ) -> Result<(), NvidiaGraphError> {
     let program = Arc::clone(&claim.program);
     let plan = Arc::clone(&claim.plan);
-    let conv_operands = claim.conv_operands;
+    let operands = claim.operands;
     let run = claim
         .run
         .as_mut()
@@ -5721,7 +5751,7 @@ fn ensure_prepared(
                 .ok_or(NvidiaGraphError::Invalid("run state"))?
                 .card(),
         );
-        let written = prepare(&card, &program, &plan, symbols, conv_operands)?;
+        let written = prepare(&card, &program, &plan, symbols, operands)?;
         let mut launches = byte_lookups(&program, &plan, symbols, &run.byte_tables)?;
         launches.extend(grouped_launches(
             &card,
@@ -5729,7 +5759,7 @@ fn ensure_prepared(
             &plan,
             symbols,
             written,
-            conv_operands,
+            operands.conv,
             &mut run.stored_kernels,
         )?);
         // a matrix-unit Conv with no tail, and a matrix-unit MatMul, of operands stored as `f32` run the load's kernels
@@ -5746,7 +5776,7 @@ fn ensure_prepared(
                         .ok_or(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"))?,
                 ));
             }
-            if matches!(launch.kernel, Which::MatMulMma) && launch.function.is_none() {
+            if matches!(launch.kernel, Which::MatMulMma(_)) && launch.function.is_none() {
                 launch.function =
                     Some(Arc::clone(run.kernels.matmul_mma.as_ref().ok_or(
                         NvidiaGraphError::Invalid("the matrix-unit MatMul kernel"),
@@ -8356,10 +8386,14 @@ mod tests {
                 plan: Arc::clone(&plan),
                 weights: None,
                 max_requests: 1,
-                conv_operands: None,
+                operands: GraphOperands::default(),
                 run: Some(Run {
-                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), None)
-                        .expect("kernels"),
+                    kernels: Kernels::build(
+                        &card,
+                        card_target(&card).expect("a target"),
+                        GraphOperands::default(),
+                    )
+                    .expect("kernels"),
                     seats: vec![card.alloc(plan.seat_bytes as usize).expect("a seat")],
                     streams: vec![
                         card.create_stream(crate::driver::StreamKind::blocking())
@@ -8565,10 +8599,14 @@ mod tests {
                 plan: Arc::clone(&plan),
                 weights: Some(weights.alias(0, weights.len()).expect("weights")),
                 max_requests: SEATS as u32,
-                conv_operands: None,
+                operands: GraphOperands::default(),
                 run: Some(Run {
-                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), None)
-                        .expect("kernels"),
+                    kernels: Kernels::build(
+                        &card,
+                        card_target(&card).expect("a target"),
+                        GraphOperands::default(),
+                    )
+                    .expect("kernels"),
                     seats,
                     streams,
                     byte_tables: Vec::new(),

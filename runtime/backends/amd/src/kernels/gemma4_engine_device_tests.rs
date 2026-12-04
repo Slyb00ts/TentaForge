@@ -1589,7 +1589,54 @@ fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
             }
         }
     }
-    println!("gemma4_soft_cap largest={largest} draws={draws} moved={moved}");
+    // the caps of a step are dispatched a run of adjacent rows under one cap at a time: a run broken by a row answered
+    // whole, and adjacent rows under different caps, each still read their own capped rows
+    let mut runs = 0_u32;
+    for seed in [0x5eed_u64, 0xdead_beef] {
+        let params = |cap: f32, position: u64| SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: cap,
+            seed,
+            position,
+        };
+        let (a, b) = (params(4.0, 41), params(4.0, 43));
+        let (answered, picked) = rig
+            .step_drawn(
+                &asks,
+                &[RowDraw::Sampled(a), RowDraw::Row, RowDraw::Sampled(b)],
+            )
+            .expect("a run broken by a whole row");
+        assert_eq!(
+            picked,
+            vec![
+                Picked::Sampled(SampledPickRepr::of_row(&rows[0], &a)),
+                Picked::Sampled(SampledPickRepr::of_row(&rows[2], &b)),
+            ],
+            "seed {seed:#x}: a run broken by a whole row"
+        );
+        assert_eq!(
+            bits(answered[1].as_ref().expect("the middle row")),
+            bits(&rows[1]),
+            "the whole row between two capped rows keeps the head's bits"
+        );
+        let mixed = [params(30.0, 41), params(0.5, 42), params(30.0, 43)];
+        let (_, picked) = rig
+            .step_drawn(&asks, &mixed.map(RowDraw::Sampled))
+            .expect("adjacent rows under different caps");
+        let want: Vec<Picked> = rows
+            .iter()
+            .zip(&mixed)
+            .map(|(row, params)| Picked::Sampled(SampledPickRepr::of_row(row, params)))
+            .collect();
+        assert_eq!(
+            picked, want,
+            "seed {seed:#x}: adjacent rows under different caps"
+        );
+        runs += 1;
+    }
+    println!("gemma4_soft_cap largest={largest} draws={draws} moved={moved} runs={runs}");
     assert!(moved > 0, "the cap moved no pick of {draws}");
 }
 

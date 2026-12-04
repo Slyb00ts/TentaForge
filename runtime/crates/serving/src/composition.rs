@@ -326,8 +326,8 @@ pub fn graph_conv_configuration(
     for encoding in [prompt, decode] {
         writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
     }
-    // one binary16 term an operand (ADR-0050 amendment of 2026-12-01) answers other bits than the pairs: its term count is
-    // hashed; the pair road's zero keeps the pin it always had
+    // one binary16 term an operand (ADR-0050 amendment of 2026-12-01) and the pairs on the MatMuls too (the amendment of
+    // 2026-12-04) answer other bits than the pairs: a nonzero term count is hashed; the pair road's zero keeps the pin it always had
     let (terms, storage) = plan
         .iter()
         .find(|entry| entry.role == precision_role::PROMPT_ACTIVATION)
@@ -599,6 +599,18 @@ mod tests {
         let one_term = graph_conv_configuration(&configuration, &one_term).expect("pin");
         assert_ne!(one_term, half);
         assert_ne!(one_term, configuration);
+        // the pairs on the Convs and the MatMuls (`parameters[0] = 2`, ADR-0050 amendment of 2026-12-04) are a pin of their own
+        let both = [
+            precision_role::PROMPT_ACTIVATION,
+            precision_role::DECODE_ACTIVATION,
+        ]
+        .map(|which| {
+            PrecisionRoleRepr::request(which, PrecisionRoleRepr::PREFERRED, fp16, [2, 0, 0, 0])
+        });
+        let both = graph_conv_configuration(&configuration, &both).expect("pin");
+        assert_ne!(both, half);
+        assert_ne!(both, one_term);
+        assert_ne!(both, configuration);
     }
 
     /// The pairs' pin of [`pins`]'s configuration under `FP16`, as the function wrote it before it read the storage word.

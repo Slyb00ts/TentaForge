@@ -804,23 +804,54 @@ pub fn write() -> String {
     out.finish()
 }
 
-/// `v[42:43]`: the soft-cap widened; `v[44:45]`: the element widened; `v46`, `v47` the answer and the finiteness test.
-const CAP: u32 = 42;
-const WIDE: u32 = 44;
+/// `tenta-tanh-f32` v1's constants, transcribed (the test holds them to `tenta_numerics` bit for bit).
+const TANH_F32_SMALL_BITS: u32 = 0x3980_0000;
+const TANH_F32_NEAR_BITS: u32 = 0x3F20_0000;
+const TANH_F32_SATURATION_BITS: u32 = 0x4118_0000;
+const TANH_F32_NEAR_COEFFICIENTS: [u32; 6] = [
+    0xBEAA_AAAB,
+    0x3E08_8874,
+    0xBD5D_043C,
+    0x3CB2_5297,
+    0xBC08_A8A2,
+    0x3B16_0F69,
+];
+const TANH_F32_EXP_COEFFICIENTS: [u32; 5] = [
+    0x3F00_0000,
+    0x3E2A_AA6F,
+    0x3D2A_AAF5,
+    0x3C09_057E,
+    0x3AB6_1BF5,
+];
+const TANH_F32_INV_LN2_BITS: u32 = 0x3FB8_AA3B;
+const TANH_F32_LN2_HI_BITS: u32 = 0x3F31_7200;
+const TANH_F32_LN2_LO_BITS: u32 = 0x35BF_BE8E;
 
 /// **The final logit soft-cap of a sampled row** (`gemma4-soft-cap`, ABI 71, ADR-0016 amendment of 2026-12-02 decision
-/// 8): `tenta_numerics::tenta_soft_cap`, in place over `count` contiguous f32 elements, one a thread. A finite `x`
-/// becomes `f32(c · tenta_tanh(x / c))`, `c` the binary64 widening of the cap, the quotient correctly rounded, the tanh
-/// the transcendental program's own sequence, the product one `v_mul_f64` and the answer rounded once; a NaN and both
-/// infinities are stored as they were. The caller dispatches it only under a cap above zero.
+/// 8), `tenta-soft-cap` v2: `tenta_numerics::tenta_soft_cap` over a sampled row in place,
+/// one element a thread, every step one IEEE binary32 operation rounded to nearest with denormals kept: the quotient by
+/// the exact twelve-instruction idiom, `tenta-tanh-f32` v1's forms (the far one, with its second quotient, only on the
+/// lanes that take it) chosen by the
+/// magnitude, the sign put back and one product by the cap. A NaN and both infinities are stored as they were. The caller
+/// dispatches it only under a cap above zero.
 ///
 /// Kernarg block (16 bytes): the row (8), the count (4), the cap's binary32 bits (4).
 pub fn soft_cap() -> String {
+    use super::sampling::divide_f32;
     let mut out = Source::new(
-        "gemma4_soft_cap_gfx1201_v1.s",
-        "Project-owned gfx1201 final logit soft-cap of a sampled row (tenta-soft-cap v1, ABI 71): in place, one f32 element a thread, x finite becomes f32(c * tenta_tanh(x / c)) in IEEE binary64 (the correctly rounded quotient, the transcendental program's tanh, one product, one rounding), a NaN and both infinities kept, denormals kept.",
+        "gemma4_soft_cap_gfx1201_v2.s",
+        "Project-owned gfx1201 final logit soft-cap of a sampled row (tenta-soft-cap v2, ABI 71): in place, one f32 element a thread, x finite becomes cap * tenta_tanh_f32(x / cap) in IEEE binary32 (the correctly rounded quotient, the small and near forms side by side, the far form only on its lanes, no fused multiply-add), a NaN and both infinities kept, denormals kept.",
     );
-    let mut constants = Constants { next: 0 };
+    let lit = |bits: u32| format!("0x{bits:08x}");
+    let horner = |out: &mut Source, acc: u32, x: u32, coefficients: &[u32]| {
+        let mut rest = coefficients.iter().rev();
+        let top = rest.next().copied().unwrap_or(0);
+        out.line(&format!("v_mov_b32 v{acc}, {}", lit(top)));
+        for bits in rest {
+            out.line(&format!("v_mul_f32 v{acc}, v{acc}, v{x}"));
+            out.line(&format!("v_add_f32 v{acc}, {}, v{acc}", lit(*bits)));
+        }
+    };
     out.comment("s[4:5] row, s6 count, s7 cap (binary32 bits, finite and above zero)");
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_waitcnt lgkmcnt(0)");
@@ -828,27 +859,88 @@ pub fn soft_cap() -> String {
     out.line("v_lshlrev_b32 v2, 2, v1");
     out.line("global_load_dword v3, v2, s[4:5]");
     out.line("s_waitcnt vmcnt(0)");
-    out.comment("c and x widened exactly; X = x / c, correctly rounded");
-    out.line(&format!("v_cvt_f64_f32 {}, s7", pair(CAP)));
-    out.line(&format!("v_cvt_f64_f32 {}, v3", pair(WIDE)));
-    divide_f64(&mut out, X, WIDE, CAP);
-    tanh(&mut out, &mut constants);
-    out.comment("y = c * tanh(x / c), rounded once to binary32");
+    out.comment("t = x / cap (v6), correctly rounded; a = |t| (v7)");
+    out.line("v_mov_b32 v5, s7");
+    divide_f32(&mut out, 6, 3, 5, [30, 31, 32, 33, 34]);
+    out.line("v_and_b32 v7, 0x7fffffff, v6");
+    out.comment("near: z = a * a, p = horner(z), w = a * z, a + w * p (v10)");
+    out.line("v_mul_f32 v8, v7, v7");
+    horner(&mut out, 9, 8, &TANH_F32_NEAR_COEFFICIENTS);
+    out.line("v_mul_f32 v10, v7, v8");
+    out.line("v_mul_f32 v10, v10, v9");
+    out.line("v_add_f32 v10, v7, v10");
+    out.comment(
+        "the far form only on the lanes at 0.625 and past it (a wave of near logits skips it)",
+    );
     out.line(&format!(
-        "v_mul_f64 {}, {}, {}",
-        pair(Y),
-        pair(CAP),
-        pair(Y)
+        "v_cmp_le_f32 vcc_lo, {}, v7",
+        lit(TANH_F32_NEAR_BITS)
     ));
-    out.line(&format!("v_cvt_f32_f64 v46, {}", pair(Y)));
-    out.comment("a NaN and both infinities stored as they were");
-    out.line("v_and_b32 v47, 0x7fffffff, v3");
-    out.line("v_cmp_gt_u32 vcc_lo, 0x7f800000, v47");
-    out.line("v_cndmask_b32 v3, v3, v46, vcc_lo");
+    out.line("s_and_saveexec_b32 s14, vcc_lo");
+    out.line("s_cbranch_execz .Lnear");
+    out.comment(
+        "far: u = a + a, k = (u * inv_ln2 + 1.5 * 2^23) - 1.5 * 2^23, r = (u - k * hi) - k * lo",
+    );
+    out.line("v_add_f32 v11, v7, v7");
+    out.line(&format!(
+        "v_mul_f32 v12, {}, v11",
+        lit(TANH_F32_INV_LN2_BITS)
+    ));
+    out.line("v_add_f32 v12, 0x4b400000, v12");
+    out.line("v_subrev_f32 v12, 0x4b400000, v12");
+    out.line(&format!(
+        "v_mul_f32 v13, {}, v12",
+        lit(TANH_F32_LN2_HI_BITS)
+    ));
+    out.line("v_sub_f32 v14, v11, v13");
+    out.line(&format!(
+        "v_mul_f32 v13, {}, v12",
+        lit(TANH_F32_LN2_LO_BITS)
+    ));
+    out.line("v_sub_f32 v14, v14, v13");
+    out.comment("e = (1 + (r + r * r * q)) * 2^k, then 1 - 2 / (e + 1) (v18)");
+    out.line("v_mul_f32 v15, v14, v14");
+    horner(&mut out, 16, 14, &TANH_F32_EXP_COEFFICIENTS);
+    out.line("v_mul_f32 v15, v15, v16");
+    out.line("v_add_f32 v15, v14, v15");
+    out.line("v_add_f32 v15, 1.0, v15");
+    out.line("v_cvt_i32_f32 v16, v12");
+    out.line("v_add_nc_u32 v16, 0x7f, v16");
+    out.line("v_lshlrev_b32 v16, 23, v16");
+    out.line("v_mul_f32 v15, v15, v16");
+    out.line("v_add_f32 v15, 1.0, v15");
+    out.line("v_mov_b32 v17, 2.0");
+    divide_f32(&mut out, 18, 17, 15, [30, 31, 32, 33, 34]);
+    out.line("v_sub_f32 v18, 1.0, v18");
+    out.label(".Lnear");
+    out.line("s_mov_b32 exec_lo, s14");
+    out.comment("y: far, the near form below 0.625, a below 2^-12, 1 from 9.5 (v19); the sign of t put back");
+    out.line(&format!(
+        "v_cmp_gt_f32 vcc_lo, {}, v7",
+        lit(TANH_F32_NEAR_BITS)
+    ));
+    out.line("v_cndmask_b32 v19, v18, v10, vcc_lo");
+    out.line(&format!(
+        "v_cmp_gt_f32 vcc_lo, {}, v7",
+        lit(TANH_F32_SMALL_BITS)
+    ));
+    out.line("v_cndmask_b32 v19, v19, v7, vcc_lo");
+    out.line("v_mov_b32 v20, 1.0");
+    out.line(&format!(
+        "v_cmp_le_f32 vcc_lo, {}, v7",
+        lit(TANH_F32_SATURATION_BITS)
+    ));
+    out.line("v_cndmask_b32 v19, v19, v20, vcc_lo");
+    out.line("v_and_b32 v21, 0x80000000, v6");
+    out.line("v_or_b32 v19, v19, v21");
+    out.comment("cap * y, one product; a NaN and both infinities stored as they were");
+    out.line("v_mul_f32 v19, s7, v19");
+    out.line("v_and_b32 v22, 0x7fffffff, v3");
+    out.line("v_cmp_gt_u32 vcc_lo, 0x7f800000, v22");
+    out.line("v_cndmask_b32 v3, v3, v19, vcc_lo");
     out.line("global_store_dword v2, v3, s[4:5]");
     out.label(".Ldone");
     out.line("s_endpgm");
-    const { assert!(WORK + 14 <= CAP && WIDE + 4 <= DIVIDE_SCRATCH) };
     out.finish()
 }
 
@@ -886,6 +978,14 @@ mod tests {
         assert_eq!(bits(&LN1P_COEFFICIENTS), bits(&n::TENTA_LN1P_COEFFICIENTS));
         assert_eq!(bits(&LN_COEFFICIENTS), bits(&n::TENTA_LN_COEFFICIENTS));
         assert_eq!(SQRT_2, n::SQRT_2.to_bits());
+        assert_eq!(TANH_F32_SMALL_BITS, n::TANH_F32_SMALL_BITS);
+        assert_eq!(TANH_F32_NEAR_BITS, n::TANH_F32_NEAR_BITS);
+        assert_eq!(TANH_F32_SATURATION_BITS, n::TANH_F32_SATURATION_BITS);
+        assert_eq!(TANH_F32_NEAR_COEFFICIENTS, n::TANH_F32_NEAR_COEFFICIENTS);
+        assert_eq!(TANH_F32_EXP_COEFFICIENTS, n::TANH_F32_EXP_COEFFICIENTS);
+        assert_eq!(TANH_F32_INV_LN2_BITS, n::TANH_F32_INV_LN2_BITS);
+        assert_eq!(TANH_F32_LN2_HI_BITS, n::TANH_F32_LN2_HI_BITS);
+        assert_eq!(TANH_F32_LN2_LO_BITS, n::TANH_F32_LN2_LO_BITS);
         // exp's private constants, through its value at the points that pin them
         assert_eq!(
             n::tenta_exp(f64::from_bits(EXP_OVERFLOW) * 1.000_000_1),

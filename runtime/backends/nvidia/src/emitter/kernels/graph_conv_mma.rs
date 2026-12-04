@@ -631,6 +631,19 @@ pub fn matmul_mma(
     )
 }
 
+/// **Whether a graph's MatMul of `m` rows by `n` columns a batch runs [`matmul_mma`] in `operands`**: one term on every shape (the
+/// word of the ADR-0050 amendment of 2026-12-01); the pairs where one batch's product fills a 64 x 64 tile on both sides, `m` and `n`
+/// at least 64 (the amendment of 2026-12-04). A function of one batch's shape alone, never of the batches, so a request's rows answer
+/// the same bits alone and beside others. Measured on the GB10 by `examples/matmul_mma_speech`: the pairs run Supertonic-3's estimator's
+/// MatMuls of 64 rows and columns and more 1.2 to 2.5 times faster than the exact tiled kernel, and its 50-row style MatMul 0.8 times.
+#[must_use]
+pub fn matmul_mma_applies(operands: ConvMmaOperands, m: u64, n: u64) -> bool {
+    match operands {
+        ConvMmaOperands::HalfPair => m >= CONV_MMA_FILTERS && n >= CONV_MMA_PIXELS,
+        ConvMmaOperands::Half | ConvMmaOperands::Brain => true,
+    }
+}
+
 /// The blocks of [`matmul_mma`] for `m` rows, `n` columns and `batches` batches: a block a 64 x 64 tile of one batch.
 #[must_use]
 pub fn matmul_mma_blocks(m: u64, n: u64, batches: u64) -> u64 {

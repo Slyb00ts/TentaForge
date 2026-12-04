@@ -552,7 +552,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         "gemma4-soft-cap" => (
             kernels::graph_transcend::soft_cap(),
-            "gemma4_soft_cap_gfx1201_v1.s",
+            "gemma4_soft_cap_gfx1201_v2.s",
         ),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),

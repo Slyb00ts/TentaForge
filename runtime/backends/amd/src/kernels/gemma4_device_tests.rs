@@ -12,7 +12,7 @@ use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, NormArguments, PoolPlace,
-    ScaleAddArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
+    ScaleAddArguments, SoftCapArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
     tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -2114,5 +2114,51 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
         );
         assert!(nans > 0, "{name}");
         assert_eq!(differing, 0, "{name}");
+    }
+}
+
+/// **The soft-cap program answers `tenta_numerics::tenta_soft_cap` bit for bit over a stride of every binary32**
+/// (ABI 71, `tenta-soft-cap` v2): every 251st bit pattern of the 2^32 (NaNs of both signs and payloads, both
+/// infinities, subnormals, zeros of both signs and every exponent, 17,111,424 values) capped in place on the card under
+/// caps of 30 (Gemma 4's), 4, 0.5 and 1e-3 (where the quotient overflows to an infinity), against the host's bits.
+///
+/// **Mutation caught.** A fused multiply-add in the near form's last step (`a + w * p` as one rounding) moves values
+/// of the near branch.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_soft_cap_program_answers_the_host_bits_over_a_stride_of_every_binary32() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let values: Vec<f32> = (0..=u32::MAX).step_by(251).map(f32::from_bits).collect();
+    for cap in [30.0_f32, 4.0, 0.5, 1e-3] {
+        let row = buffer(&context, &floats(&values));
+        let args =
+            SoftCapArguments::new(row.va(), values.len() as u64, cap).expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::SoftCap,
+            args.workgroups(),
+            &args.kernarg(),
+        );
+        let got = row.read_f32(0, values.len()).expect("read");
+        let differing: Vec<(u32, u32, u32)> = values
+            .iter()
+            .zip(&got)
+            .filter_map(|(x, got)| {
+                let want = tenta_numerics::tenta_soft_cap(*x, cap);
+                (got.to_bits() != want.to_bits()).then_some((
+                    x.to_bits(),
+                    got.to_bits(),
+                    want.to_bits(),
+                ))
+            })
+            .collect();
+        println!(
+            "gemma4_soft_cap cap={cap} values={} differing={} first={:x?}",
+            values.len(),
+            differing.len(),
+            differing.first()
+        );
+        assert!(differing.is_empty(), "cap {cap}");
     }
 }

@@ -999,8 +999,13 @@ pub(crate) fn activation_storage_line(
 
 /// **The operand terms of a graph's `FP16` activation roles** (`parameters[0]`, ADR-0050 amendment of 2026-12-01): `0`, the
 /// pair road of 2026-11-04 (every operand two binary16 terms, the Convs alone); [`ONE_OPERAND_TERM`], one binary16 term an
-/// operand, the Convs and the MatMuls, the sums `f32`.
+/// operand, the Convs and the MatMuls, the sums `f32`; [`PAIRS_ON_BOTH`], the pairs on the Convs and on the MatMuls (the amendment
+/// of 2026-12-04).
 pub(crate) const ONE_OPERAND_TERM: u64 = 1;
+
+/// The term count of the pairs on a speech graph's Convs and MatMuls (ADR-0050 amendment of 2026-12-04): two binary16 terms an
+/// operand, as the pair road's Convs, and the MatMuls on the matrix unit in the same pairs where a backend's rule takes them.
+pub(crate) const PAIRS_ON_BOTH: u64 = 2;
 
 /// **What a speech graph's products multiply** (ADR-0050 amendment of 2026-12-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1016,6 +1021,8 @@ pub(crate) enum SpeechOperands {
     Exact,
     /// Two binary16 terms an operand, the Convs alone (`FP16`, no term count).
     Pairs,
+    /// Two binary16 terms an operand, the Convs and the MatMuls ([`PAIRS_ON_BOTH`]).
+    PairsOnBoth,
     /// One binary16 term an operand, the Convs and the MatMuls ([`ONE_OPERAND_TERM`]).
     OneTerm,
 }
@@ -1023,11 +1030,13 @@ pub(crate) enum SpeechOperands {
 /// **A speech graph's default operands** (the owner's decision of 2026-12-01): 16-bit operands with `f32` sums once the
 /// sound-quality gate (the served audio against the `f32` road, ONNX Runtime's TF32 default the bar) held on the backends
 /// that compute them. The pairs since 2026-12-01: they hold the bar on the GB10 and on sm_86 and are the fastest word that does
-/// (one term fails it), with the matrix unit's split (`evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`); the
-/// Apple GPU answers them with its exact kernels. Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`:
-/// the Supertonic estimator and vocoder; the duration predictor and the text encoder move a clip's length) are sent it.
-/// `--precision exact` requires `f32` either way.
-const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::Pairs;
+/// (one term fails it), with the matrix unit's split (`evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`). The
+/// pairs on the MatMuls too since 2026-12-04 (ADR-0050 amendment of 2026-12-04): on the GB10 their spectrogram p10 is 61.6 dB against
+/// the bar's 31.7, no clip's length moves, and Polish serves 3.4 % more at one client and 6.0 % more at eight than the pairs on the
+/// Convs alone (`evidence/TF-P02-104/gb10-speech-matmul-pairs-20261204.md`). The Apple GPU answers either with its exact kernels.
+/// Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`: the Supertonic estimator and vocoder; the
+/// duration predictor and the text encoder move a clip's length) are sent it. `--precision exact` requires `f32` either way.
+const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::PairsOnBoth;
 
 /// **The plan of a speech graph that takes the speech default**: `operands` as [`SpeechOperands`] names them, and `f32`
 /// required under `--precision exact`.
@@ -1039,6 +1048,9 @@ fn speech_plan_of(operands: SpeechOperands, options: &Options) -> Vec<Role> {
     match operands {
         SpeechOperands::Exact => stored_roles(Role::PREFERRED, F32_ACTIVATION, 0, false, options),
         SpeechOperands::Pairs => stored_roles(Role::PREFERRED, FP16, 0, false, options),
+        SpeechOperands::PairsOnBoth => {
+            stored_roles(Role::PREFERRED, FP16, PAIRS_ON_BOTH, false, options)
+        }
         SpeechOperands::OneTerm => {
             stored_roles(Role::PREFERRED, FP16, ONE_OPERAND_TERM, false, options)
         }
@@ -2854,14 +2866,14 @@ mod tests {
         }
     }
 
-    /// **A speech graph's plan** (ADR-0050 amendment of 2026-12-01 and its note of the pairs default): each word's plan as
-    /// [`SpeechOperands`] names it, the default the pairs (`FP16` preferred, no term count), `f32` required under
-    /// `--precision exact` either way; the file's detection profile is no argument of it.
+    /// **A speech graph's plan** (ADR-0050 amendments of 2026-12-01 and 2026-12-04): each word's plan as [`SpeechOperands`] names
+    /// it, the default the pairs on the Convs and the MatMuls (`FP16` preferred, term count [`PAIRS_ON_BOTH`]), `f32` required
+    /// under `--precision exact` either way; the file's detection profile is no argument of it.
     ///
     /// **Mutation.** Send the pair road's term count (`0`) for one term: the first assertion fails. Put the default back to
     /// `Exact`: the last assertion fails.
     #[test]
-    fn a_speech_graph_takes_the_pairs_by_default() {
+    fn a_speech_graph_takes_the_pairs_on_both_by_default() {
         let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
             plan.iter()
                 .map(|entry| (entry.requirement, entry.encoding))
@@ -2892,9 +2904,16 @@ mod tests {
                 (Role::PREFERRED, FP16, [0; 4])
             );
         }
+        for entry in super::speech_plan_of(SpeechOperands::PairsOnBoth, &default) {
+            assert_eq!(
+                (entry.requirement, entry.encoding, entry.parameters),
+                (Role::PREFERRED, FP16, [super::PAIRS_ON_BOTH, 0, 0, 0])
+            );
+        }
         for operands in [
             SpeechOperands::Exact,
             SpeechOperands::Pairs,
+            SpeechOperands::PairsOnBoth,
             SpeechOperands::OneTerm,
         ] {
             assert_eq!(
@@ -2907,8 +2926,8 @@ mod tests {
         for entry in &voice {
             assert_eq!(
                 (entry.requirement, entry.encoding, entry.parameters),
-                (Role::PREFERRED, FP16, [0; 4]),
-                "a voice's default is the pairs"
+                (Role::PREFERRED, FP16, [super::PAIRS_ON_BOTH, 0, 0, 0]),
+                "a voice's default is the pairs on both"
             );
         }
     }
@@ -2993,6 +3012,7 @@ mod tests {
         use super::SpeechOperands;
         for (operands, terms) in [
             (SpeechOperands::Pairs, 0),
+            (SpeechOperands::PairsOnBoth, super::PAIRS_ON_BOTH),
             (SpeechOperands::OneTerm, super::ONE_OPERAND_TERM),
         ] {
             let plan = super::speech_plan_of(operands, &half);

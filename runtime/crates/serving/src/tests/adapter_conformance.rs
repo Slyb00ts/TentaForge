@@ -9122,24 +9122,25 @@ fn a_capped_draw_is_the_devices_where_its_picks_cap_and_the_hosts_from_the_row_e
     use tenta_request_runtime::sample::DeviceDraw;
     let vocab = 16_u32;
     let slot = RequestSlotId::new(0);
-    let drawing = SampledSeat {
+    let drawing_of = |seed: u64| SampledSeat {
         draw: DeviceDraw {
             temperature: 1.0,
             top_p: 0.9,
             top_k: 0,
             soft_cap: 0.5,
-            seed: 23,
+            seed,
         },
         offset: 2,
     };
     // the expectation's parameters name the cap themselves, so a road that drops it cannot move them
-    let capped = |position: u64| tenta_device::plugin::repr::SamplingParamsRepr {
-        soft_cap: 0.5,
-        ..drawing.params(position)
-    };
-    // the fixture's rows are arbitrary bytes, some of them a NaN (a row with no token): the walk starts at a token
-    // whose capped draws meet finite rows only
-    let walk = |start: u32| -> Option<Vec<u32>> {
+    let capped_of =
+        |drawing: SampledSeat, position: u64| tenta_device::plugin::repr::SamplingParamsRepr {
+            soft_cap: 0.5,
+            ..drawing.params(position)
+        };
+    // the fixture's rows are arbitrary bytes, some of them a NaN or an infinity (a row with no token): the walk takes
+    // a seed and a start whose capped draws meet finite rows only, so no one seed's luck holds the test
+    let walk = |drawing: SampledSeat, start: u32| -> Option<Vec<u32>> {
         let mut token = start;
         let mut tokens = Vec::new();
         for position in 0..24_u64 {
@@ -9147,14 +9148,17 @@ fn a_capped_draw_is_the_devices_where_its_picks_cap_and_the_hosts_from_the_row_e
             if !row.iter().all(|value| value.is_finite()) {
                 return None;
             }
-            token = SampledPickRepr::of_row(&row, &capped(position)).token;
+            token = SampledPickRepr::of_row(&row, &capped_of(drawing, position)).token;
             tokens.push(token);
         }
         Some(tokens)
     };
-    let start = (0..vocab)
-        .find(|start| walk(*start).is_some())
-        .expect("a start whose walk meets finite rows");
+    let (drawing, start) = (23..23 + 256_u64)
+        .flat_map(|seed| (0..vocab).map(move |start| (seed, start)))
+        .map(|(seed, start)| (drawing_of(seed), start))
+        .find(|(drawing, start)| walk(*drawing, *start).is_some())
+        .expect("a seed and a start whose walk meets finite rows");
+    let capped = |position: u64| capped_of(drawing, position);
     let mut roads: Vec<Vec<u32>> = Vec::new();
     let mut moved = 0;
     for absent in [false, true] {
@@ -9207,6 +9211,6 @@ fn a_capped_draw_is_the_devices_where_its_picks_cap_and_the_hosts_from_the_row_e
         roads[0], roads[1],
         "both roads draw the capped row's tokens"
     );
-    assert_eq!(Some(roads[0].clone()), walk(start));
+    assert_eq!(Some(roads[0].clone()), walk(drawing, start));
     assert!(moved > 0, "the cap moved no pick");
 }

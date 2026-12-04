@@ -774,7 +774,7 @@ impl ScaleAddArguments {
 }
 
 /// **One soft-cap's arguments** (ABI 71): `tenta_numerics::tenta_soft_cap(x, cap)` in place over the `count` values
-/// of a sampled row, under a cap that is finite and above zero (a cap of zero is no dispatch).
+/// of a run of adjacent sampled rows under one cap, a cap that is finite and above zero (a cap of zero is no dispatch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SoftCapArguments {
     row: u64,

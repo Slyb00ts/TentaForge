@@ -1830,19 +1830,29 @@ impl Gemma4Engine {
         let row_bytes = (vocabulary * 4) as u64;
         // **A sampled row under a soft-cap reads its capped row** (ABI 71, ADR-0016 amendment of 2026-12-02 decision
         // 8): `tenta_soft_cap` over the row in place, the caps beside one another behind the head, every pick behind
-        // them all. A greedy row and a row answered whole keep the head's values.
+        // them all. A greedy row and a row answered whole keep the head's values. Adjacent rows under one cap lie end
+        // to end in the head, so a run of them is one dispatch over its values (the cap is element by element: the
+        // same bits; a dispatch a row cost a 32-seat step about 1 % of its decode).
         let mut capped = false;
-        for (row, draw) in draws.iter().enumerate() {
-            let RowDraw::Sampled(params) = draw else {
-                continue;
+        let mut row = 0;
+        while row < draws.len() {
+            let cap = match draws[row] {
+                RowDraw::Sampled(params) if params.soft_cap.to_bits() != 0 => params.soft_cap,
+                _ => {
+                    row += 1;
+                    continue;
+                }
             };
-            if params.soft_cap.to_bits() == 0 {
-                continue;
-            }
+            let run = draws[row..]
+                .iter()
+                .take_while(|draw| {
+                    matches!(draw, RowDraw::Sampled(params) if params.soft_cap.to_bits() == cap.to_bits())
+                })
+                .count();
             let args = SoftCapArguments::new(
                 head + row as u64 * row_bytes,
-                vocabulary as u64,
-                params.soft_cap,
+                run as u64 * vocabulary as u64,
+                cap,
             )
             .map_err(argument)?;
             if capped {
@@ -1855,6 +1865,7 @@ impl Gemma4Engine {
                 self.push(Gemma4Kernel::SoftCap, args.workgroups(), &args.kernarg())?;
             }
             capped = true;
+            row += run;
         }
         let mut first = true;
         for (row, draw) in draws.iter().enumerate() {

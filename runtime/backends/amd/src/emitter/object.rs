@@ -1372,14 +1372,14 @@ fn gemma4_scale_add_spec() -> ModuleSpec {
     }
 }
 
-/// The soft-cap of a sampled row (ABI 71): the transcendental program's registers, VGPRs up to `v61`, eight granules
-/// of eight; binary64 denormals kept, which `tenta-exp`'s scaling into the subnormals needs.
+/// The soft-cap of a sampled row (ABI 71, `tenta-soft-cap` v2 in binary32): VGPRs up to `v34`, five granules of eight;
+/// binary32 denormals kept, so a quotient and a product near zero answer the host's IEEE bits.
 fn gemma4_soft_cap_spec() -> ModuleSpec {
     ModuleSpec {
-        instruction_set_version: "gfx1201-gemma4-soft-cap-v1",
+        instruction_set_version: "gfx1201-gemma4-soft-cap-v2",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::SoftCap.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0007,
+        compute_pgm_rsrc1: 0xe00f_0004,
         source_bytes: Gemma4Kernel::SoftCap.source_ir(),
         program: gemma4_soft_cap_program().to_vec(),
     }
@@ -6386,7 +6386,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
-        "gfx1201-gemma4-soft-cap-v1" => Ok(gemma4_soft_cap_spec()),
+        "gfx1201-gemma4-soft-cap-v2" => Ok(gemma4_soft_cap_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),
