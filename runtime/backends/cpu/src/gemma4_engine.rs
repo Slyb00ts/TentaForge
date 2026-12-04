@@ -51,7 +51,8 @@ use std::sync::atomic::Ordering;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::rotary::{
@@ -432,12 +433,13 @@ impl DenseProgram {
         block
             .admit()
             .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
+        let kv_heads = block
+            .uniform_kv_heads()
+            .filter(|_| block.e_series_shape())
+            .ok_or_else(|| invalid(GEMMA4_LARGE_SHAPE_REFUSED))?;
         let size = |value: u32| value as usize;
-        let (hidden, query_heads, kv_heads) = (
-            size(block.hidden),
-            size(block.query_heads),
-            size(block.kv_heads),
-        );
+        let (hidden, query_heads, kv_heads) =
+            (size(block.hidden), size(block.query_heads), size(kv_heads));
         let (vocabulary, per_layer) = (size(block.vocabulary), size(block.per_layer_input));
         let all = block.layers.len();
         let owning = block.owning_layers() as usize;

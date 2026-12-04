@@ -95,10 +95,36 @@ fn rows_of(document: &GgufDocument, name: &str) -> ServingResult<u32> {
     }
 }
 
+/// **A count the file states a layer, or once for every layer** (`feed_forward_length`: a width a layer on E2B, one on
+/// E4B; `attention.head_count_kv`: one on E2B and E4B, a count a layer on the 12B and 31B).
+fn per_layer_counts(document: &GgufDocument, suffix: &str, layers: u32) -> ServingResult<Vec<u32>> {
+    let counts: Vec<u32> = match document.array(&key(suffix)) {
+        Some(MetadataArray::Uint32(counts)) => counts.clone(),
+        Some(MetadataArray::Int32(counts)) => counts
+            .iter()
+            .map(|count| u32::try_from(*count))
+            .collect::<Result<_, _>>()
+            .map_err(|_| refusal(format!("a {} entry is negative", key(suffix))))?,
+        Some(_) => {
+            return Err(refusal(format!(
+                "{} is not an array of counts",
+                key(suffix)
+            )));
+        }
+        None => vec![count(document, suffix)?; layers as usize],
+    };
+    if counts.len() != layers as usize {
+        return Err(refusal(format!("{} is not one entry a block", key(suffix))));
+    }
+    Ok(counts)
+}
+
 /// **The Gemma 4 text block a file declares**: its constants from the `gemma4.*` keys, the word table's rows as the
 /// vocabulary, and the per-layer table derived from `attention.sliding_window_pattern`, `attention.shared_kv_layers`,
-/// `feed_forward_length` (a width a layer, or one width every layer's) and the two key widths (`tenta_execution_artifact::gemma4_layer_table`). Another architecture,
-/// value widths unequal to the key widths, or keys that disagree with each other are refused by name.
+/// `feed_forward_length` and `attention.head_count_kv` (each a count a layer, or one count every layer's), the two key
+/// widths and the tensors (`tenta_execution_artifact::gemma4_layer_table`): an owning layer with no `attn_v` reads its
+/// values from its keys, and a shared layer takes its producer's road. Another architecture, value widths unequal to
+/// the key widths, or keys that disagree with each other are refused by name.
 ///
 /// # Errors
 ///
@@ -116,21 +142,8 @@ pub fn gemma4_block(document: &GgufDocument) -> ServingResult<Gemma4Metadata> {
             "gemma4.attention.sliding_window_pattern is not an array of booleans",
         ));
     };
-    // E2B declares a width a layer; E4B one width, every layer's
-    let feed_forward: Vec<u32> = match document.array(&key("feed_forward_length")) {
-        Some(MetadataArray::Uint32(widths)) => widths.clone(),
-        Some(MetadataArray::Int32(widths)) => widths
-            .iter()
-            .map(|width| u32::try_from(*width))
-            .collect::<Result<_, _>>()
-            .map_err(|_| refusal("a gemma4.feed_forward_length entry is negative"))?,
-        Some(_) => {
-            return Err(refusal(
-                "gemma4.feed_forward_length is not an array of widths",
-            ));
-        }
-        None => vec![count(document, "feed_forward_length")?; layers as usize],
-    };
+    let feed_forward = per_layer_counts(document, "feed_forward_length", layers)?;
+    let kv_heads = per_layer_counts(document, "attention.head_count_kv", layers)?;
     if sliding.len() != layers as usize {
         return Err(refusal(
             "gemma4.attention.sliding_window_pattern is not one entry a block",
@@ -145,10 +158,26 @@ pub fn gemma4_block(document: &GgufDocument) -> ServingResult<Gemma4Metadata> {
             "a Gemma 4 value width is not its key width; the profile reads one head width a kind",
         ));
     }
+    let shared = count(document, "attention.shared_kv_layers")?;
+    let owning = (layers as usize).saturating_sub(shared as usize);
+    let has_tensor = |name: &str| document.tensors().iter().any(|tensor| tensor.name == name);
+    // only a full layer may read its values from its keys; a sliding layer without `attn_v` is refused by the block
+    let mut values_from_keys: Vec<bool> = (0..owning)
+        .map(|layer| {
+            sliding.get(layer) == Some(&false) && !has_tensor(&format!("blk.{layer}.attn_v.weight"))
+        })
+        .collect();
+    for layer in owning..layers as usize {
+        let producer = (0..owning)
+            .rev()
+            .find(|earlier| sliding.get(*earlier) == sliding.get(layer));
+        let road = producer.and_then(|producer| values_from_keys.get(producer).copied());
+        values_from_keys.push(road.unwrap_or(false));
+    }
     let table = gemma4_layer_table(
         sliding,
-        count(document, "attention.shared_kv_layers")?,
-        &feed_forward,
+        shared,
+        (&feed_forward, &kv_heads, &values_from_keys),
         (sliding_width, full_width),
     )
     .map_err(|error| refusal(error.to_string()))?;
@@ -156,7 +185,6 @@ pub fn gemma4_block(document: &GgufDocument) -> ServingResult<Gemma4Metadata> {
     let block = Gemma4Metadata {
         hidden,
         query_heads: count(document, "attention.head_count")?,
-        kv_heads: count(document, "attention.head_count_kv")?,
         vocabulary: rows_of(document, "token_embd.weight")?,
         context: count(document, "context_length")?,
         sliding_window: count(document, "attention.sliding_window")?,

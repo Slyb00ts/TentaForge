@@ -36,8 +36,8 @@ use std::sync::Arc;
 
 use tenta_core_types::encoding_code::{Q4_0_BLOCK_BYTES, Q4_0_SOURCE};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
-    Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    GEMMA4_TABLE_SOURCE, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
 };
 use tenta_pool_runtime::KvRows;
 use tenta_schedule::rotary::{
@@ -513,12 +513,16 @@ impl DenseEngine {
         block
             .admit()
             .map_err(|error| EngineError(format!("the Gemma 4 block: {error}")))?;
+        if !block.e_series_shape() {
+            return Err(EngineError(GEMMA4_LARGE_SHAPE_REFUSED.to_owned()));
+        }
         let image = Image {
             metadata,
             weights,
             constants,
         };
-        let (hidden, query_heads, kv_heads) = (block.hidden, block.query_heads, block.kv_heads);
+        let (hidden, query_heads, kv_heads) =
+            (block.hidden, block.query_heads, block.widest_kv_heads());
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
         let size = |value: u32| value as usize;
         let count = block.layers.len();

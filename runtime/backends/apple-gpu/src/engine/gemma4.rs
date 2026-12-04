@@ -37,7 +37,8 @@ use crate::shape::{
 };
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::plane::{Kind, Plane};
@@ -230,13 +231,16 @@ impl Gemma4Program {
         block
             .admit()
             .map_err(|error| refused(format!("the Gemma 4 block: {error}")))?;
+        if !block.e_series_shape() {
+            return Err(refused(GEMMA4_LARGE_SHAPE_REFUSED));
+        }
         let size = |value: u32| value as usize;
         let (hidden, vocabulary, per_layer) = (
             size(block.hidden),
             size(block.vocabulary),
             size(block.per_layer_input),
         );
-        let (query_heads, kv_heads) = (block.query_heads, block.kv_heads);
+        let (query_heads, kv_heads) = (block.query_heads, block.widest_kv_heads());
         let all = block.layers.len();
         let widest_head = block
             .layers

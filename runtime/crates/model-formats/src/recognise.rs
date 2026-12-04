@@ -355,6 +355,20 @@ pub(crate) enum BlockPlace {
     Prediction,
     /// Every block that writes its own keys and values (every attention block of a family with no shared layers).
     OwnsKeys,
+    /// Every block that writes its own keys and projects its own values (a Gemma 4 full layer of the 12B and 31B reads
+    /// its values from its keys and carries no value projection).
+    OwnsValues,
+    /// Every block of a file with a per-layer input (Gemma 4 E2B and E4B; the 12B and 31B have none).
+    PerLayerBlock,
+    /// Outside the blocks, in a file with a per-layer input.
+    PerLayerGlobal,
+}
+
+impl BlockPlace {
+    /// Whether the place is outside the blocks.
+    const fn is_global(self) -> bool {
+        matches!(self, Self::Global | Self::PerLayerGlobal)
+    }
 }
 
 /// **The type a rule's tensor is stored in.**
@@ -397,7 +411,10 @@ const fn rule(
     }
 }
 
-use BlockPlace::{Attention, EveryBlock, Global, OwnsKeys, Prediction, Recurrent};
+use BlockPlace::{
+    Attention, EveryBlock, Global, OwnsKeys, OwnsValues, PerLayerBlock, PerLayerGlobal, Prediction,
+    Recurrent,
+};
 use GeometryTerm::{
     ConvKernel, DoubleHidden, ExpertCount, ExpertWidth, FeedForward, GatedQueryWidth,
     HalfHeadWidth, HeadWidth, Hidden, KvWidth, One, OutputWidth, PerLayerInput, PerLayerInputs,
@@ -634,7 +651,7 @@ const QWEN3_DENSE: &[TensorRule] = &[
     FFN_DOWN,
 ];
 
-/// The sandwich norms, per-layer inputs and layer scalar of the Gemma blocks.
+/// The sandwich norms, per-layer input norm and layer scalar of the Gemma blocks.
 const GEMMA_LAYER_NORMS: [TensorRule; 6] = [
     ATTN_NORM,
     rule(
@@ -646,7 +663,7 @@ const GEMMA_LAYER_NORMS: [TensorRule; 6] = [
     ),
     FFN_NORM,
     rule("post_ffw_norm.weight", EveryBlock, &[Hidden], Float32, true),
-    rule("post_norm.weight", EveryBlock, &[Hidden], Float32, true),
+    rule("post_norm.weight", PerLayerBlock, &[Hidden], Float32, true),
     rule(
         "layer_output_scale.weight",
         EveryBlock,
@@ -712,28 +729,29 @@ const GEMMA_EMBEDDING2: &[TensorRule] = &[
     ),
 ];
 
-/// **Gemma 4's text decoder**: the Gemma block, keys and values only in the layers before the shared ones, per-layer
-/// embeddings, the full layers' proportional rotary divisors, and the head tied.
+/// **Gemma 4's text decoder**: the Gemma block, keys and values only in the layers before the shared ones, a value
+/// projection only where a layer's values are not read from its keys, per-layer embeddings only where the file declares
+/// a per-layer input, the full layers' proportional rotary divisors, and the head tied.
 const GEMMA4_TEXT: &[TensorRule] = &[
     EMBEDDING,
     OUTPUT_NORM,
     rule(
         "per_layer_token_embd.weight",
-        Global,
+        PerLayerGlobal,
         &[PerLayerInputs, Vocabulary],
         Matrix,
         true,
     ),
     rule(
         "per_layer_model_proj.weight",
-        Global,
+        PerLayerGlobal,
         &[Hidden, PerLayerInputs],
         Matrix,
         true,
     ),
     rule(
         "per_layer_proj_norm.weight",
-        Global,
+        PerLayerGlobal,
         &[PerLayerInput],
         Float32,
         true,
@@ -753,7 +771,13 @@ const GEMMA4_TEXT: &[TensorRule] = &[
     GEMMA_LAYER_NORMS[5],
     ATTN_Q,
     ATTN_K,
-    ATTN_V,
+    rule(
+        "attn_v.weight",
+        OwnsValues,
+        &[Hidden, KvWidth],
+        Matrix,
+        true,
+    ),
     ATTN_OUTPUT,
     Q_NORM,
     K_NORM,
@@ -762,14 +786,14 @@ const GEMMA4_TEXT: &[TensorRule] = &[
     FFN_DOWN,
     rule(
         "inp_gate.weight",
-        EveryBlock,
+        PerLayerBlock,
         &[Hidden, PerLayerInput],
         Matrix,
         true,
     ),
     rule(
         "proj.weight",
-        EveryBlock,
+        PerLayerBlock,
         &[PerLayerInput, Hidden],
         Matrix,
         true,
@@ -907,6 +931,8 @@ struct Block {
     recurrent: bool,
     prediction: bool,
     owns_keys: bool,
+    owns_values: bool,
+    per_layer_input: bool,
     head_width: usize,
     kv_heads: usize,
     feed_forward: usize,
@@ -1238,6 +1264,8 @@ fn plain_geometry(
             recurrent: !attention,
             prediction,
             owns_keys: attention,
+            owns_values: attention,
+            per_layer_input: false,
             head_width: shape.head_dim,
             kv_heads: shape.kv_heads,
             feed_forward: shape.feed_forward,
@@ -1326,14 +1354,15 @@ fn gemma_geometry(
                 "leaves no layer that owns keys",
             )
         })?;
-    let per_layer_input = bounded(
-        "the per-layer input width",
-        unsigned(
-            document,
-            &key("embedding_length_per_layer_input"),
-            MAX_WIDTH,
-        )?,
+    // Gemma 4's 12B and 31B declare no per-layer input (a width of zero); EmbeddingGemma 2 always reads one
+    let per_layer_input = unsigned(
+        document,
+        &key("embedding_length_per_layer_input"),
+        MAX_WIDTH,
     )?;
+    if per_layer_input > 0 || family != ModelFamily::Gemma4Text {
+        bounded("the per-layer input width", per_layer_input)?;
+    }
     let context = unsigned(document, &key("context_length"), MAX_CONTEXT)?;
     for suffix in [
         "rope.freq_base",
@@ -1352,6 +1381,20 @@ fn gemma_geometry(
         )?
     } else {
         0
+    };
+    // only Gemma 4's full kind may read its values from its keys (the 12B's and 31B's full layers), and only where none
+    // of its owning layers carries a value projection: the road is the kind's, so a sliding layer, or one full layer of
+    // a projecting full kind, without its own `attn_v` lacks it
+    let kind_projects_values = |sliding_kind: bool| {
+        family != ModelFamily::Gemma4Text
+            || sliding_kind
+            || (0..owning).any(|layer| {
+                sliding.get(layer) == Some(&false)
+                    && document
+                        .tensors()
+                        .iter()
+                        .any(|tensor| tensor.name == format!("blk.{layer}.attn_v.weight"))
+            })
     };
     let mut layers = Vec::with_capacity(blocks);
     for layer in 0..blocks {
@@ -1373,6 +1416,8 @@ fn gemma_geometry(
             recurrent: false,
             prediction: false,
             owns_keys: layer < owning,
+            owns_values: layer < owning && kind_projects_values(*sliding),
+            per_layer_input: per_layer_input > 0,
             head_width: if *sliding { sliding_width } else { full_width },
             kv_heads: *kv,
             feed_forward: bounded("a feed-forward width", *width)?,
@@ -1407,6 +1452,9 @@ fn place_holds(place: BlockPlace, block: &Block) -> bool {
         BlockPlace::Recurrent => block.recurrent,
         BlockPlace::Prediction => block.prediction,
         BlockPlace::OwnsKeys => block.owns_keys,
+        BlockPlace::OwnsValues => block.owns_values,
+        BlockPlace::PerLayerBlock => block.per_layer_input,
+        BlockPlace::PerLayerGlobal => false,
     }
 }
 
@@ -1653,9 +1701,9 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
             None => None,
         };
         let find = |name: &str| {
-            rules.iter().find(|rule| {
-                rule.name == name && ((rule.place == BlockPlace::Global) == block.is_none())
-            })
+            rules
+                .iter()
+                .find(|rule| rule.name == name && (rule.place.is_global() == block.is_none()))
         };
         let (matched, part) = match find(suffix) {
             Some(rule) => (rule, TensorPart::Whole),
@@ -1795,8 +1843,9 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
                     && tensor.rule == rule.name
             })
         };
-        if rule.place == BlockPlace::Global {
-            if !present(None) {
+        if rule.place.is_global() {
+            let holds = rule.place == BlockPlace::Global || geometry.per_layer_input > 0;
+            if holds && !present(None) {
                 return Err(RecognitionError::MissingTensor {
                     name: rule.name.to_owned(),
                 });

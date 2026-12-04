@@ -31,7 +31,7 @@ const BUDGET: u64 = 8 << 30;
 #[test]
 fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
     // (name, rows, row elements, bytes a position (both sides), a row's block bytes a side, blocks under 8 GiB)
-    let expected: [(&str, usize, usize, u64, u64, usize); 18] = [
+    let expected: [(&str, usize, usize, u64, u64, usize); 20] = [
         ("bielik-7b", 40, 1024, 163_840, 32_768, 3_276),
         ("bielik-11b", 50, 1024, 204_800, 32_768, 2_621),
         ("qwen38-27b-mixed", 16, 1024, 65_536, 32_768, 8_192),
@@ -53,6 +53,12 @@ fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
         // 16 rows of 1,024: each run of five sliding layers (2 x 256) takes three rows, the third half empty, each full
         // layer (2 x 512) one; 65,536 bytes a position where its 14,336 elements need 57,344
         ("gemma4-e4b", 16, 1024, 65_536, 32_768, 8_192),
+        // 48 rows of 2,048: a sliding layer (8 x 256) fills a row, a full layer (1 x 512) takes a quarter of one; 393,216
+        // bytes a position where its 86,016 elements need 344,064
+        ("gemma4-12b", 48, 2048, 393_216, 65_536, 1_365),
+        // 60 rows of 4,096: a sliding layer (16 x 256) fills a row, a full layer (4 x 512) half of one; 983,040 bytes a
+        // position where its 225,280 elements need 901,120
+        ("gemma4-31b", 60, 4096, 983_040, 131_072, 546),
     ];
     let shapes = tenta_execution_artifact::registered_shapes().expect("the registered shapes");
     assert_eq!(shapes.len(), expected.len(), "a registered shape untested");

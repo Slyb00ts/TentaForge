@@ -50,8 +50,9 @@ use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
-    Gemma4Metadata, ResidentMetadata, ResidentMetadataSource, gemma4_weight_parts,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    GEMMA4_TABLE_SOURCE, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
+    gemma4_weight_parts,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::rotary::{
@@ -322,7 +323,7 @@ impl Figures {
         let (hidden, query_heads, kv_heads) = (
             count(block.hidden),
             count(block.query_heads),
-            count(block.kv_heads),
+            count(block.widest_kv_heads()),
         );
         let per_layer = count(block.per_layer_input);
         let head_of = |full: bool| {
@@ -739,11 +740,14 @@ impl Gemma4Engine {
         block
             .admit()
             .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
+        if !block.e_series_shape() {
+            return Err(refused(GEMMA4_LARGE_SHAPE_REFUSED));
+        }
         let count = |value: u32| value as usize;
         let (hidden, query_heads, kv_heads) = (
             count(block.hidden),
             count(block.query_heads),
-            count(block.kv_heads),
+            count(block.widest_kv_heads()),
         );
         let (vocabulary, per_layer) = (count(block.vocabulary), count(block.per_layer_input));
         // a row of logits is whole copy workgroups, so the rows read cross the bus in one flat copy

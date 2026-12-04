@@ -3194,4 +3194,52 @@ pub(crate) mod tests {
                 .is_exactly(&tenta_execution_artifact::gemma4_text_shapes().expect("closed")[1].0)
         );
     }
+
+    /// **Gemma 4 12B's and 31B's QAT files are admitted by their own keys** (ADR-0070): `attention.head_count_kv` a count
+    /// a layer, no `attn_v` on a full layer, no per-layer input; each block is the closed one and its snapshot's shape
+    /// is the closed row. Skipped where a file is not present.
+    ///
+    /// **Mutation caught:** the key/value heads read as one count, or a full layer's missing `attn_v` refused.
+    #[test]
+    #[ignore = "reads Gemma 4 12B's 7.0 GB and 31B's 17.7 GB files from <test models>"]
+    fn gemma4_12b_and_31b_are_admitted_by_their_keys() {
+        let rows = [
+            (
+                "bench/gemma-4-12b-it-qat-q4_0.gguf",
+                tenta_execution_artifact::gemma4_12b_block().expect("the 12B block"),
+                2,
+            ),
+            (
+                "bench/gemma-4-31B_q4_0-it.gguf",
+                tenta_execution_artifact::gemma4_31b_block().expect("the 31B block"),
+                3,
+            ),
+        ];
+        for (file, closed, row) in rows {
+            let path = std::path::Path::new(tenta_test_models::path(file));
+            if !path.is_file() {
+                eprintln!("skipped: {} is not present", path.display());
+                continue;
+            }
+            let mut body = ModelAdmissionBody::prepare();
+            assert!(
+                AdmittedModel::admit(&mut body, path),
+                "admitted: {:?}",
+                body.refusal().map(|cause| cause.to_string())
+            );
+            let model = body.model().expect("the admitted file");
+            assert_eq!(
+                model.recognised().family,
+                tenta_core_types::ModelFamily::Gemma4Text
+            );
+            let block = crate::gemma4_artifact::gemma4_block(model.source().document())
+                .expect("the file's block");
+            assert_eq!(block, closed);
+            let snapshot =
+                crate::gemma4_artifact::gemma4_load_snapshot(model).expect("the snapshot");
+            assert!(snapshot.shape.is_exactly(
+                &tenta_execution_artifact::gemma4_text_shapes().expect("closed")[row].0
+            ));
+        }
+    }
 }

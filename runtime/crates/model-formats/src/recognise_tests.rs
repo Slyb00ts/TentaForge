@@ -393,6 +393,89 @@ fn a_shared_layer_carries_no_keys() {
     );
 }
 
+/// **The small Gemma 4 file in the 12B's and 31B's form**: no shared layer, no per-layer input, key heads a layer (two
+/// sliding, one full), and the full layer's values read from its keys (no `attn_v`).
+fn gemma4_large() -> (Metadata, Vec<PlannedTensor>) {
+    use QuantizationType::{F32, Q4_0};
+    let (mut metadata, mut tensors) = gemma4();
+    set(
+        &mut metadata,
+        "gemma4.attention.shared_kv_layers",
+        WrittenValue::Uint32(0),
+    );
+    set(
+        &mut metadata,
+        "gemma4.embedding_length_per_layer_input",
+        WrittenValue::Uint32(0),
+    );
+    set(
+        &mut metadata,
+        "gemma4.attention.head_count_kv",
+        WrittenValue::Int32Array(vec![2, 2, 2, 2, 1]),
+    );
+    tensors.retain(|planned| {
+        !planned.name.starts_with("per_layer_")
+            && !planned.name.ends_with(".inp_gate.weight")
+            && !planned.name.ends_with(".proj.weight")
+            && !planned.name.ends_with(".post_norm.weight")
+            && !planned.name.ends_with(".attn_k.weight")
+            && !planned.name.ends_with(".attn_v.weight")
+    });
+    for layer in 0..5 {
+        let full = layer == 4;
+        let width = if full { 32 } else { 16 };
+        let kv = if full { 1 } else { 2 };
+        let at = |suffix: &str| format!("blk.{layer}.{suffix}");
+        tensors.push(tensor(at("attn_k.weight"), &[32, kv * width], Q4_0));
+        if !full {
+            tensors.push(tensor(at("attn_v.weight"), &[32, kv * width], Q4_0));
+        }
+        if layer >= 3 {
+            tensors.push(tensor(at("attn_k_norm.weight"), &[width], F32));
+        }
+    }
+    (metadata, tensors)
+}
+
+/// **The 12B's and 31B's form is recognised by its keys**: a full kind with no value projection reads its values from
+/// its keys, and a file with no per-layer input carries none of its tensors. A sliding layer never reads its values from
+/// its keys, a projecting kind's owning layer without its own `attn_v` still lacks it, a file with every `attn_v`
+/// stripped (E2B's form) lacks its first sliding layer's, and a per-layer tensor in a file of no per-layer input is
+/// refused.
+///
+/// **Mutation caught:** the value road taken per layer rather than per kind, a sliding kind let read its values from its
+/// keys, or the per-layer tensors required at a width of zero.
+#[test]
+fn a_gemma4_without_per_layer_input_or_full_values_is_recognised() {
+    let (metadata, tensors) = gemma4_large();
+    let model = recognised(&metadata, &tensors).expect("recognised");
+    assert_eq!(model.family, ModelFamily::Gemma4Text);
+    let (metadata, mut tensors) = gemma4_large();
+    tensors.retain(|planned| planned.name != "blk.2.attn_v.weight");
+    assert_eq!(
+        recognised(&metadata, &tensors),
+        Err(RecognitionError::MissingTensor {
+            name: "blk.2.attn_v.weight".into()
+        })
+    );
+    // every value projection stripped: the sliding kind may not read its values from its keys
+    for (metadata, mut tensors) in [gemma4(), gemma4_large()] {
+        tensors.retain(|planned| !planned.name.ends_with(".attn_v.weight"));
+        assert_eq!(
+            recognised(&metadata, &tensors),
+            Err(RecognitionError::MissingTensor {
+                name: "blk.0.attn_v.weight".into()
+            })
+        );
+    }
+    let (metadata, mut tensors) = gemma4_large();
+    tensors.push(tensor("blk.0.proj.weight", &[0, 32], QuantizationType::F16));
+    assert!(matches!(
+        recognised(&metadata, &tensors),
+        Err(RecognitionError::MisplacedTensor { name, .. }) if name == "blk.0.proj.weight"
+    ));
+}
+
 /// **A key of the wrong type, or a pattern of the wrong length, is refused by the key.**
 #[test]
 fn a_key_of_the_wrong_type_or_length_is_refused() {

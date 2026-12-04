@@ -1264,10 +1264,11 @@
     "body_sha256": "9ed0908fa1255250291ed7fb10699a62e0af4dd211fd1a22268480f1f9e98add"
   },
   "gemma4_text_v10": {
-    "note": "metadata version 10's Gemma 4 text block for google/gemma-4-E2B-it-qat-q4_0-gguf: hidden, layers, query heads, key/value heads, vocabulary, context, sliding window, per-layer input width; then the f32 sliding and full rotary bases, the soft-cap, the embedding scale (sqrt(hidden) rounded to bfloat16) and the RMS epsilon; then per layer its attention (0 sliding, 1 full), the layer whose keys and values it reads, its feed-forward width and its head width",
+    "note": "metadata version 10's Gemma 4 text block for google/gemma-4-E2B-it-qat-q4_0-gguf: hidden, layers, query heads, vocabulary, context, sliding window, per-layer input width; then the f32 sliding and full rotary bases, the soft-cap, the embedding scale (sqrt(hidden) rounded to bfloat16) and the RMS epsilon; then per layer its attention (0 sliding, 1 full), the layer whose keys and values it reads, its feed-forward width, its head width, its key/value heads and its value road (0 its own projection, 1 read from its keys)",
     "hidden": 1536,
     "query_heads": 8,
-    "kv_heads": 1,
+    "kv_heads_sliding": 1,
+    "kv_heads_full": 1,
     "vocabulary": 262144,
     "context": 131072,
     "sliding_window": 512,
@@ -1354,7 +1355,9 @@
     ],
     "head_width_sliding": 256,
     "head_width_full": 512,
-    "body_bytes": 612,
-    "body_sha256": "3c7e3e4209aeaf75831873d4f20bd044ad2da5fc255b14ca6aa6561633bf9e54"
+    "values_from_keys_sliding": false,
+    "values_from_keys_full": false,
+    "body_bytes": 888,
+    "body_sha256": "23a8af34b24896a206a28e72565d6d3c482730ab3ccfd009d4eddea85b970c30"
   }
 }

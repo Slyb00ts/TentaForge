@@ -252,7 +252,11 @@ impl Gemma4PassWidths {
         Some(Self {
             hidden: u64::from(block.hidden),
             queries: u64::from(block.query_heads).checked_mul(widest_head)?,
-            key_values: u64::from(block.kv_heads).checked_mul(widest_head)?,
+            key_values: block
+                .layers
+                .iter()
+                .map(|layer| u64::from(layer.kv_heads) * u64::from(layer.head_width))
+                .max()?,
             feed_forward,
             per_layer,
             per_layer_inputs: per_layer.checked_mul(block.layers.len() as u64)?,
@@ -429,7 +433,13 @@ pub fn kv_block_bytes(
     key_encoding: u32,
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
-    if let Some((shape, _)) = tenta_pool_runtime::closed_gemma4(shape) {
+    if let Some((shape, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+        // the engine computes the E series's shapes alone: the 12B and 31B are refused by name before any pool is cut
+        if !block.e_series_shape() {
+            return Err(AppleRefusal::PlacementUnanswered(
+                tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED,
+            ));
+        }
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
     let Some(kind) = CacheKind::of_pair(key_encoding, value_encoding) else {
@@ -1990,9 +2000,23 @@ mod gemma4_text_tests {
     /// list priced as the Llama-family engine's (four buffers a layer), or the caches counted in the working set.
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
-        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        for (shape, block) in
+            tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {
             let repr = shape_repr(&shape);
+            // the 12B and 31B are refused by name until the engine computes them
+            if !block.e_series_shape() {
+                assert!(matches!(
+                    kv_block_bytes(
+                        &repr,
+                        KvBlockBytesRepr::ENCODING_FP16,
+                        KvBlockBytesRepr::ENCODING_FP16,
+                    ),
+                    Err(AppleRefusal::PlacementUnanswered(why))
+                        if why == tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED
+                ));
+                continue;
+            }
             let rows = tenta_pool_runtime::KvRows::of(&shape).expect("the rows");
             let e2b = shape.layers == 35;
             if e2b {

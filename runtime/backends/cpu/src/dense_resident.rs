@@ -90,6 +90,12 @@ pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
 /// widest owning layer's width (E2B: 9 rows of 512), its shared layers holding none.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
     if let Some((honest, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+        // the engine computes the E series's shapes alone: the 12B and 31B are refused by name until it computes them
+        if !block.e_series_shape() {
+            return Err(invalid(
+                tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED,
+            ));
+        }
         let rows = tenta_pool_runtime::KvRows::of(&honest)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         return Ok(DenseWidths {

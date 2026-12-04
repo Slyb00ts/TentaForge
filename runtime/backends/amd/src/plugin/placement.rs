@@ -491,7 +491,13 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, _)) = tenta_pool_runtime::closed_gemma4(repr) {
+    if let Some((shape, block)) = tenta_pool_runtime::closed_gemma4(repr) {
+        // the engine computes the E series's shapes alone: the 12B and 31B are refused by name before any pool is cut
+        if !block.e_series_shape() {
+            return Err(unanswered(
+                tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED,
+            ));
+        }
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
     let shape = shape_of(repr)?;
@@ -2716,6 +2722,20 @@ mod tests {
         // E2B: 9 rows of 512; E4B: 16 rows of 1,024
         let expected = [(9, 512), (16, 1024)];
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        // the 12B and 31B are refused by name until the engine computes them
+        for (shape, block) in closed.iter().filter(|(_, block)| !block.e_series_shape()) {
+            assert_eq!(block.per_layer_input, 0);
+            match kv_block_bytes(&repr(shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
+                Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
+                    assert_eq!(why, tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let closed: Vec<_> = closed
+            .into_iter()
+            .filter(|(_, block)| block.e_series_shape())
+            .collect();
         assert_eq!(closed.len(), expected.len());
         for ((shape, _), (count, width)) in closed.into_iter().zip(expected) {
             let block = kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16)

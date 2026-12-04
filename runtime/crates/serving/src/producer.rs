@@ -4920,10 +4920,10 @@ mod tests {
             (
                 block.hidden,
                 block.query_heads,
-                block.kv_heads,
+                block.uniform_kv_heads(),
                 block.vocabulary
             ),
-            (1536, 8, 1, 262_144)
+            (1536, 8, Some(1), 262_144)
         );
         assert_eq!(
             (block.context, block.sliding_window, block.per_layer_input),

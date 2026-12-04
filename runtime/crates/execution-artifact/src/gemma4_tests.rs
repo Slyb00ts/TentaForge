@@ -28,7 +28,6 @@ fn e2b() -> Gemma4Metadata {
     Gemma4Metadata {
         hidden: 1536,
         query_heads: 8,
-        kv_heads: 1,
         vocabulary: 262_144,
         context: 131_072,
         sliding_window: 512,
@@ -38,7 +37,13 @@ fn e2b() -> Gemma4Metadata {
         soft_cap_bits: 30.0_f32.to_bits(),
         embedding_scale_bits: 39.25_f32.to_bits(),
         epsilon_bits: 1e-6_f32.to_bits(),
-        layers: gemma4_layer_table(&e2b_pattern(), 20, &feed_forward, (256, 512)).expect("E2B"),
+        layers: gemma4_layer_table(
+            &e2b_pattern(),
+            20,
+            (&feed_forward, &[1; 35], &[false; 35]),
+            (256, 512),
+        )
+        .expect("E2B"),
     }
 }
 
@@ -48,7 +53,6 @@ fn small_decoder() -> Gemma4Metadata {
     Gemma4Metadata {
         hidden: 256,
         query_heads: 2,
-        kv_heads: 1,
         vocabulary: 4,
         context: 64,
         sliding_window: 8,
@@ -61,7 +65,7 @@ fn small_decoder() -> Gemma4Metadata {
         layers: gemma4_layer_table(
             &[true, false, true, false],
             2,
-            &[64, 64, 128, 128],
+            (&[64, 64, 128, 128], &[1; 4], &[false; 4]),
             (32, 64),
         )
         .expect("the small table"),
@@ -194,7 +198,7 @@ fn the_gemma4_block_is_the_golden_the_python_packer_wrote() {
         include_bytes!("../goldens/gemma4-text-v10.bin").as_slice()
     );
     assert_eq!(block.encoded_len(), writer.bytes.len());
-    assert_eq!(block.encoded_len(), (13 + 4 * 35) * 4);
+    assert_eq!(block.encoded_len(), (12 + 6 * 35) * 4);
     assert_eq!(block.to_bytes(), writer.bytes);
     let mut reader = Reader {
         bytes: &writer.bytes,
@@ -225,8 +229,8 @@ fn the_closed_e4b_block_shares_layers_22_and_23() {
     let block = gemma4_e4b_block().expect("E4B");
     block.admit().expect("admitted");
     assert_eq!(
-        (block.hidden, block.query_heads, block.kv_heads),
-        (2560, 8, 2)
+        (block.hidden, block.query_heads, block.uniform_kv_heads()),
+        (2560, 8, Some(2))
     );
     assert_eq!(block.layers.len(), 42);
     assert_eq!(block.owning_layers(), 24);
@@ -246,7 +250,10 @@ fn the_closed_e4b_block_shares_layers_22_and_23() {
     assert_eq!(shape.kv_layers(), 24);
     assert_eq!(shape.kv_elements_per_position(), 20 * 512 + 4 * 1024);
     let shapes = gemma4_text_shapes().expect("the closed shapes");
-    assert_eq!(GEMMA4_TEXT_SHAPE_NAMES, ["gemma4-e2b", "gemma4-e4b"]);
+    assert_eq!(
+        GEMMA4_TEXT_SHAPE_NAMES,
+        ["gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-31b"]
+    );
     assert_eq!(shapes[1], (shape, block));
     assert_ne!(shapes[0].0, shapes[1].0);
 }
@@ -312,22 +319,45 @@ fn e2b_shared_layers_read_layers_13_and_14() {
 /// attention no owning layer has. A shared layer reads the *last* owning layer of its kind, not the first.
 #[test]
 fn the_layer_table_derivation_refuses_what_it_cannot_read() {
-    assert!(gemma4_layer_table(&[true, false], 0, &[64], (32, 64)).is_err());
-    assert!(gemma4_layer_table(&[], 0, &[], (32, 64)).is_err());
-    assert!(gemma4_layer_table(&[true, false], 2, &[64, 64], (32, 64)).is_err());
-    assert!(gemma4_layer_table(&[true, true, false], 1, &[64, 64, 64], (32, 64)).is_err());
+    let ones = [1_u32; 6];
+    let own = [false; 6];
+    let per = |n: usize| (&ones[..n], &own[..n]);
+    assert!(gemma4_layer_table(&[true, false], 0, (&[64], per(2).0, per(2).1), (32, 64)).is_err());
+    assert!(gemma4_layer_table(&[true, false], 0, (&[64, 64], &[1], per(2).1), (32, 64)).is_err());
+    assert!(
+        gemma4_layer_table(&[true, false], 0, (&[64, 64], per(2).0, &[false]), (32, 64)).is_err()
+    );
+    assert!(gemma4_layer_table(&[], 0, (&[], &[], &[]), (32, 64)).is_err());
+    assert!(
+        gemma4_layer_table(&[true, false], 2, (&[64, 64], per(2).0, per(2).1), (32, 64)).is_err()
+    );
+    assert!(
+        gemma4_layer_table(
+            &[true, true, false],
+            1,
+            (&[64, 64, 64], per(3).0, per(3).1),
+            (32, 64)
+        )
+        .is_err()
+    );
     let table = gemma4_layer_table(
         &[true, true, false, false, true, false],
         2,
-        &[64; 6],
+        (&[64; 6], per(6).0, per(6).1),
         (32, 64),
     )
     .expect("a table");
     let producers: Vec<u32> = table.iter().map(|layer| layer.producer).collect();
     assert_eq!(producers, [0, 1, 2, 3, 1, 3]);
     // no layer shared: every layer its own producer
-    let own = gemma4_layer_table(&[true, false], 0, &[64, 64], (32, 64)).expect("a table");
-    assert!(own.iter().enumerate().all(|(i, l)| l.producer == i as u32));
+    let owning = gemma4_layer_table(&[true, false], 0, (&[64, 64], per(2).0, per(2).1), (32, 64))
+        .expect("a table");
+    assert!(
+        owning
+            .iter()
+            .enumerate()
+            .all(|(i, l)| l.producer == i as u32)
+    );
 }
 
 /// **E2B's block names the QAT file's 541 tensors** (`Gemma4E2bQatQ4_0`'s tensor count), with no key or value tensor on
@@ -520,13 +550,23 @@ fn the_profile_is_four_rows_kept_as_stored_on_the_mixed_schedule() {
 #[test]
 fn the_block_refuses_what_the_amendment_refuses() {
     type Break = (&'static str, fn(&mut Gemma4Metadata));
-    let broken: [Break; 14] = [
-        ("query heads not a multiple", |b| b.kv_heads = 3),
-        ("no key/value head", |b| b.kv_heads = 0),
+    let broken: [Break; 16] = [
+        ("query heads not a multiple", |b| {
+            b.layers.iter_mut().for_each(|layer| layer.kv_heads = 3)
+        }),
+        ("no key/value head", |b| {
+            b.layers.iter_mut().for_each(|layer| layer.kv_heads = 0)
+        }),
         ("no vocabulary", |b| b.vocabulary = 0),
         ("no window", |b| b.sliding_window = 0),
         ("a window past the context", |b| b.sliding_window = 65),
-        ("no per-layer input", |b| b.per_layer_input = 0),
+        ("an unknown value road", |b| b.layers[1].values = 2),
+        ("a sliding layer's values read from its keys", |b| {
+            b.layers.iter_mut().for_each(|layer| layer.values = 1)
+        }),
+        ("two key/value head counts an attention", |b| {
+            b.layers[0].kv_heads = 2
+        }),
         ("an unrounded scale", |b| {
             b.embedding_scale_bits = 16.5_f32.to_bits()
         }),
@@ -701,4 +741,58 @@ fn an_owning_layers_query_key_and_value_lie_back_to_back() {
     }
     // and the image still passes every rule of its structure
     fixture.round_trip(&fixture.metadata).expect("round trip");
+}
+
+/// **The 12B's and 31B's blocks name their QAT files' tensors** (667 and 833, the files' tensor counts): every layer
+/// owns its keys, a full layer carries no `attn_v` (its values are read from its keys), and no per-layer input tensor is
+/// named. Their shapes are not the E series's, so an engine written for E2B and E4B refuses them by name.
+///
+/// **Mutation caught:** an `attn_v` named on a full layer, a per-layer input tensor named at a width of zero, or the
+/// full layers' key/value heads taken as the sliding layers'.
+#[test]
+fn the_large_blocks_name_their_files_tensors() {
+    for (block, tensors, (sliding_kv, full_kv), elements) in [
+        (
+            gemma4_12b_block().expect("12B"),
+            667,
+            (8, 1),
+            40 * 2048 + 8 * 512,
+        ),
+        (
+            gemma4_31b_block().expect("31B"),
+            833,
+            (16, 4),
+            50 * 4096 + 10 * 2048,
+        ),
+    ] {
+        block.admit().expect("admitted");
+        assert!(!block.e_series_shape() && !block.has_per_layer_input());
+        assert_eq!(block.owning_layers() as usize, block.layers.len());
+        let names = gemma4_source_names(&block);
+        assert_eq!(names.len(), tensors);
+        for (index, layer) in block.layers.iter().enumerate() {
+            let full = index % 6 == 5;
+            assert_eq!(layer.kv_heads, if full { full_kv } else { sliding_kv });
+            assert_eq!(layer.values == GEMMA4_VALUES_FROM_KEYS, full);
+            let value = format!("blk.{index}.attn_v.weight");
+            assert_eq!(names.contains(&value), !full, "{index}");
+        }
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("per_layer") && !name.ends_with(".proj.weight"))
+        );
+        assert!(gemma4_source_tensor(&block, "blk.5.attn_v.weight").is_err());
+        assert!(gemma4_source_tensor(&block, GEMMA4_TABLE_SOURCE).is_err());
+        let shape = block.model_shape().expect("a shape");
+        assert_eq!(shape.kv_elements_per_position(), elements);
+        let bytes = block.to_bytes();
+        let mut reader = Reader {
+            bytes: &bytes,
+            pos: 0,
+        };
+        assert_eq!(Gemma4Metadata::decode(&mut reader).expect("decoded"), block);
+    }
+    assert!(gemma4_e2b_block().expect("E2B").e_series_shape());
+    assert!(gemma4_e4b_block().expect("E4B").e_series_shape());
 }

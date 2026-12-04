@@ -119,18 +119,18 @@ def gemma4_block(gemma: dict) -> bytes:
     """Metadata version 10's Gemma 4 text block, the per-layer table derived from the file's keys.
 
     A layer is sliding where the pattern says so, else full; the first `layers - shared` layers own their keys and
-    values, and each later layer reads the last owning layer of its own attention kind.
+    values, and each later layer reads the last owning layer of its own attention kind. Each layer carries its kind's
+    key/value heads and value road (0 its own projection, 1 read from its keys).
     """
     hidden, layers = gemma["hidden"], len(gemma["sliding_pattern"])
     owning = layers - gemma["shared_kv_layers"]
     scale = bf16_rounded(math.sqrt(hidden))
     assert scale == gemma["embedding_scale"]
     block = struct.pack(
-        "<8I",
+        "<7I",
         hidden,
         layers,
         gemma["query_heads"],
-        gemma["kv_heads"],
         gemma["vocabulary"],
         gemma["context"],
         gemma["sliding_window"],
@@ -151,8 +151,13 @@ def gemma4_block(gemma: dict) -> bytes:
             producer = max(
                 earlier for earlier in range(owning) if gemma["sliding_pattern"][earlier] == sliding
             )
-        width = gemma["head_width_sliding"] if sliding else gemma["head_width_full"]
-        block += struct.pack("<4I", 0 if sliding else 1, producer, gemma["feed_forward"][layer], width)
+        kind = "sliding" if sliding else "full"
+        width = gemma["head_width_" + kind]
+        heads = gemma["kv_heads_" + kind]
+        values = 1 if gemma["values_from_keys_" + kind] else 0
+        block += struct.pack(
+            "<6I", 0 if sliding else 1, producer, gemma["feed_forward"][layer], width, heads, values
+        )
     return block
 
 

@@ -18,7 +18,6 @@ fn block() -> Gemma4Metadata {
     Gemma4Metadata {
         hidden: 256,
         query_heads: 4,
-        kv_heads: 1,
         vocabulary: 320,
         context: 64,
         sliding_window: 4,
@@ -31,7 +30,7 @@ fn block() -> Gemma4Metadata {
         layers: gemma4_layer_table(
             &[true, false, true, false],
             2,
-            &[256, 256, 512, 512],
+            (&[256, 256, 512, 512], &[1; 4], &[false; 4]),
             (64, 128),
         )
         .expect("the small table"),
@@ -400,7 +399,7 @@ fn packed_rows_answer_the_bits_of_a_row_a_layer() {
     packed_block.layers = gemma4_layer_table(
         &[true, true, false, true, false],
         2,
-        &[256, 256, 256, 512, 512],
+        (&[256, 256, 256, 512, 512], &[1; 5], &[false; 5]),
         (64, 128),
     )
     .expect("the packed table");
