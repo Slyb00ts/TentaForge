@@ -343,6 +343,7 @@ shape	1	other	"the disk tier: the Metal encoder holds every layer in memory"	"th
 shape	1	other	"the disk tier: the Metal speech engine holds every layer in memory"	"the disk tier: the Metal speech engine holds every layer in memory"
 shape	3	memory	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"	"an allocation charged 2 bytes exceeds the 1 bytes the device's report leaves free (the device could give more now; the host planned from the report)"
 shape	3	other	"a transfer in flight: probe"	"a transfer in flight: probe"
+shape	3	other	"a step is in flight: probe"	"a step is in flight: probe"
 shape	1	other	"the disk directory: probe"	"the disk directory: probe"
 device	1	other	"the device refused: the system has no Metal device"	"the device refused: the system has no Metal device"
 device	1	other	"the device refused: Apple GPU family 3 is older than the minimum, family 7"	"the device refused: Apple GPU family 3 is older than the minimum, family 7"

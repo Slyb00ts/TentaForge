@@ -1025,6 +1025,36 @@ kernel void gemma4_rotary_f32(device float *values [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
+// chain_tokens_u32: a chained step's token taken from the pick the round before it wrote (ABI 44 group 41's
+// `PREVIOUS_PICK`), the one program a chained step adds: row `r` of `tokens` becomes the token word of record
+// `sources[r]` of `previous` (records of `record_words` words, the token first), where `sources[r]` is not
+// `0xffffffff` (a token the host gave stays). A pick that is no token (`0xffffffff`, a row of nothing but NaN) or past
+// the vocabulary reads token 0, so the step runs harmlessly and its collect answers the no-token record.
+// ---------------------------------------------------------------------------------------------
+
+struct ChainTokensParams {
+    uint rows;
+    uint vocabulary;
+    uint record_words;
+};
+
+kernel void chain_tokens_u32(device uint *tokens [[buffer(0)]],
+                             device const uint *sources [[buffer(1)]],
+                             device const uint *previous [[buffer(2)]],
+                             constant ChainTokensParams &params [[buffer(3)]],
+                             uint row [[thread_position_in_grid]]) {
+    if (row >= params.rows) {
+        return;
+    }
+    const uint source = sources[row];
+    if (source == 0xffffffffu) {
+        return;
+    }
+    const uint token = previous[ulong(source) * params.record_words];
+    tokens[row] = token < params.vocabulary ? token : 0u;
+}
+
+// ---------------------------------------------------------------------------------------------
 // pick_rows_f32: the greedy pick of each named row (`GreedyPickRepr::of_row`, the one definition
 // of the rule), one threadgroup of PICK_THREADS threads a picked row whatever the number of rows.
 // The row is `indices[pick]` of `values` (rows `width` wide); the record of pick `pick` is

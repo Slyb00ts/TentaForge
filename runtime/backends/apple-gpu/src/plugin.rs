@@ -2936,6 +2936,67 @@ pub fn async_step_table() -> tenta_device::plugin::api::AsyncStepApi {
     }
 }
 
+/// `enqueue_step_greedy` (function 570, ABI 44 group 41): a greedy decode round left on the device behind the one
+/// before it (`executor::chained_words`). Every refusal has no effect.
+extern "C" fn enqueue_step_greedy(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    steps: SliceRepr<tenta_device::plugin::repr::ChainedStepRepr>,
+    ticket: u64,
+) -> Status {
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Ok(steps) = core_ffi::read_slice(GroupFunction::EnqueueStepGreedy, steps) else {
+            return Status::INVALID;
+        };
+        if steps.is_empty() {
+            return Status::INVALID;
+        }
+        // the round leaves the rounds before it on the device: the one lock taken as it stands
+        match executor::chain_backend().enqueue_step_greedy(executable, &seat, &steps, ticket) {
+            Ok(()) => Status::OK,
+            Err(status) => status,
+        }
+    })
+}
+
+/// `collect_step_greedy` (function 571): waits for the oldest round of the model and writes one pick a step, then
+/// retires the ticket. A destination of the wrong shape is refused and leaves the ticket live.
+extern "C" fn collect_step_greedy(
+    executable: ExecutableHandle,
+    ticket: u64,
+    answers: MutSliceRepr<tenta_device::plugin::repr::GreedyPickRepr>,
+    out: *mut u64,
+) -> Status {
+    guard(|| {
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let Some(collected) = ffi::with_out_values(answers, |records| {
+            executor::chain_backend().collect_step_greedy(executable, ticket, records)
+        }) else {
+            return Status::INVALID;
+        };
+        match collected {
+            Ok(delivered) => answer(out, delivered),
+            Err(status) => status,
+        }
+    })
+}
+
+/// Group 41's words; chained sampled picks (ABI 70) are not computed here (`chained-sampled` undeclared).
+fn chained_greedy_table() -> tenta_device::plugin::api::ChainedGreedyApi {
+    tenta_device::plugin::api::ChainedGreedyApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::ChainedGreedyApi>(),
+        enqueue_step_greedy: Some(enqueue_step_greedy),
+        collect_step_greedy: Some(collect_step_greedy),
+        enqueue_step_picks: None,
+        collect_step_picks: None,
+    }
+}
+
 fn shared_graph_weights_table() -> tenta_device::plugin::api::SharedGraphWeightsApi {
     tenta_device::plugin::api::SharedGraphWeightsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::SharedGraphWeightsApi>(),
@@ -3473,6 +3534,7 @@ pub fn tables() -> PluginTables {
         speech_window: OptionalApiTable::present(speech_window_table()),
         speech_synthesis: OptionalApiTable::present(speech_synthesis_table()),
         async_step: OptionalApiTable::present(async_step_table()),
+        chained_greedy: OptionalApiTable::present(chained_greedy_table()),
         tower_attachment: OptionalApiTable::present(tower_attachment_table()),
         shared_graph_weights: OptionalApiTable::present(shared_graph_weights_table()),
         tensor_graph: OptionalApiTable::present(tensor_graph_table()),

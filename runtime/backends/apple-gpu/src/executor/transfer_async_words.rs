@@ -1463,7 +1463,16 @@ impl AppleBackend {
     /// [`Self::admit_unmoved`] in a word that settled the spill jobs already (a batch's loop over its seats).
     pub(super) fn admit_unmoved_settled(&self, model: u64, seat: usize) -> AppleResult<()> {
         match self.engines.get(&model) {
-            Some(record) => record.moves.admit_not_moving(seat),
+            Some(record) => {
+                // a seat a live chained round holds takes no other word but the round's own (ABI 44 group 41,
+                // ADR-0013 amendment of 2026-11-06: `BUSY`, no effect)
+                if record.chained.holds_seat(seat) {
+                    return Err(AppleRefusal::ChainWaits(
+                        tenta_pool_runtime::tickets::CHAINED_ROUND_IN_FLIGHT,
+                    ));
+                }
+                record.moves.admit_not_moving(seat)
+            }
             None => Ok(()),
         }
     }

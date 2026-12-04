@@ -1039,3 +1039,176 @@ fn gemma4_decode_batch_time() {
         );
     }
 }
+
+/// One greedy pick as its four words.
+fn pick_words(pick: &tenta_device::plugin::repr::GreedyPickRepr) -> [u32; 4] {
+    [pick.token, pick.candidates, pick.value, pick.reserved]
+}
+
+/// **A chained round is the unchained greedy step, bit for bit** (ABI 44 group 41, the ADR's permanent test): a greedy
+/// stream of 200 tokens a seat, alone and among 8 seats, run as unchained steps on one set of seats and as chained rounds
+/// on another set of the same prompts, two rounds on the device at once, each round's rows in an order turned from the
+/// round before it (a row's source found by its seat): every pick record of every step is the unchained step's.
+///
+/// **Mutations.** Encode no `chain_tokens_u32` (a round steps the token its lane held before): seat 0's second step
+/// differs. Read the round's own lane's records: the pass refuses (`NotComputed`, no records there yet). Either fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_chained_round_is_the_unchained_greedy_step_bit_for_bit() {
+    const STEPS: usize = 200;
+    const PROMPT: usize = 96;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    for seats in [1_usize, 8] {
+        let (mut engine, weights) = load(device, image, 2 * seats, PROMPT + STEPS + 2);
+        let arena = arena(&weights);
+        let mut first = Vec::with_capacity(2 * seats);
+        for seat in 0..2 * seats {
+            let tokens = prompt(700 + (seat % seats) as u32, PROMPT);
+            let answers = engine
+                .step_from(device, &arena, seat, 0, &tokens, PASS, Pick::Greedy)
+                .expect("a prompt");
+            first.push(answers.picks[0].token);
+        }
+        assert_eq!(
+            first[..seats],
+            first[seats..],
+            "the two sets' prompts pick alike"
+        );
+        // the unchained stream of seats 0 .. seats
+        let mut unchained: Vec<Vec<[u32; 4]>> = vec![Vec::with_capacity(STEPS); seats];
+        let mut next: Vec<u32> = first[..seats].to_vec();
+        for step in 0..STEPS {
+            let planned: Vec<(usize, usize, u32)> = (0..seats)
+                .map(|seat| (seat, PROMPT + step, next[seat]))
+                .collect();
+            let answers = engine
+                .step_batch(device, &arena, &planned, PASS, &vec![Pick::Greedy; seats])
+                .expect("a step");
+            for (seat, pick) in answers.picks.iter().enumerate() {
+                unchained[seat].push(pick_words(pick));
+                next[seat] = pick.token;
+            }
+        }
+        // the chained rounds of seats seats .. 2 * seats, each round's rows turned by one from the round before
+        let order = |round: usize| -> Vec<usize> {
+            (0..seats)
+                .map(|row| seats + (row + round) % seats)
+                .collect()
+        };
+        let mut chained: Vec<Vec<[u32; 4]>> = vec![Vec::with_capacity(STEPS); seats];
+        let mut live: std::collections::VecDeque<(usize, Vec<usize>, _)> =
+            std::collections::VecDeque::new();
+        for round in 0..STEPS {
+            let seats_of = order(round);
+            let steps: Vec<(usize, usize, u32, Option<usize>)> = seats_of
+                .iter()
+                .map(|&seat| match live.back() {
+                    Some((_, before, _)) => (
+                        seat,
+                        PROMPT + round,
+                        0,
+                        Some(
+                            before
+                                .iter()
+                                .position(|&other: &usize| other == seat)
+                                .expect("the seat stood in the round before"),
+                        ),
+                    ),
+                    None => (seat, PROMPT + round, first[seat], None),
+                })
+                .collect();
+            let pass = engine
+                .enqueue_chained(device, &arena, &steps, round % 2)
+                .expect("a chained round");
+            live.push_back((round, seats_of, pass));
+            if live.len() == 2 {
+                let (_, rows, pass) = live.pop_front().expect("a round");
+                let (records, _) = engine.complete_chained(pass).expect("it completes");
+                for (seat, record) in rows.iter().zip(records) {
+                    chained[seat - seats].push(record);
+                }
+            }
+        }
+        while let Some((_, rows, pass)) = live.pop_front() {
+            let (records, _) = engine.complete_chained(pass).expect("it completes");
+            for (seat, record) in rows.iter().zip(records) {
+                chained[seat - seats].push(record);
+            }
+        }
+        engine.chains_completed();
+        for seat in 0..seats {
+            for (step, (want, got)) in unchained[seat].iter().zip(&chained[seat]).enumerate() {
+                assert_eq!(want, got, "{seats} seats: seat {seat}, step {step}");
+            }
+            assert_eq!(chained[seat].len(), STEPS);
+        }
+        println!(
+            "GEMMA4CHAINED {seats} seats: {STEPS} steps a seat, the last tokens {:?}",
+            next
+        );
+    }
+}
+
+/// **A Gemma 4 decode step's time chained against unchained, one seat** (diagnostic, never a gate): after a prompt of
+/// 2,048 tokens, `DECODE_STEPS` greedy steps picked on the device one after another, then as many chained rounds two on
+/// the device at once (each enqueued before the one before it is collected), the mean wall time a step of each; each
+/// road run twice, the first warming it.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_chained_step_time() {
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048 + 4 * DECODE_STEPS + 2);
+    let arena = arena(&weights);
+    let tokens = prompt(9, 2_048);
+    let mut token = engine
+        .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Greedy)
+        .expect("the prompt")
+        .picks[0]
+        .token;
+    let mut at = 2_048;
+    for round in 0..2 {
+        let started = std::time::Instant::now();
+        for _ in 0..DECODE_STEPS {
+            token = engine
+                .step_batch(device, &arena, &[(0, at, token)], PASS, &[Pick::Greedy])
+                .expect("a decode step")
+                .picks[0]
+                .token;
+            at += 1;
+        }
+        let seconds = started.elapsed().as_secs_f64() / DECODE_STEPS as f64;
+        println!(
+            "GEMMA4CHAINTIME round {round} unchained: {:.3} ms a step, {:.1} tokens a second",
+            seconds * 1e3,
+            1.0 / seconds
+        );
+        let started = std::time::Instant::now();
+        let mut live = std::collections::VecDeque::new();
+        for step in 0..DECODE_STEPS {
+            let source = if live.is_empty() { None } else { Some(0) };
+            let given = if live.is_empty() { token } else { 0 };
+            live.push_back(
+                engine
+                    .enqueue_chained(device, &arena, &[(0, at, given, source)], step % 2)
+                    .expect("a chained round"),
+            );
+            at += 1;
+            if live.len() == 2 {
+                let pass = live.pop_front().expect("a round");
+                token = engine.complete_chained(pass).expect("it completes").0[0][0];
+            }
+        }
+        while let Some(pass) = live.pop_front() {
+            token = engine.complete_chained(pass).expect("it completes").0[0][0];
+        }
+        engine.chains_completed();
+        let seconds = started.elapsed().as_secs_f64() / DECODE_STEPS as f64;
+        println!(
+            "GEMMA4CHAINTIME round {round} chained: {:.3} ms a step, {:.1} tokens a second",
+            seconds * 1e3,
+            1.0 / seconds
+        );
+    }
+}

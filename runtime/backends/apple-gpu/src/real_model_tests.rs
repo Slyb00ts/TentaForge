@@ -1495,11 +1495,15 @@ impl Stepping {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = Rc::clone(original.model().expect("the admitted model"));
-        let snapshot = model.snapshot().expect("a snapshot");
+        // a Gemma 4 text file's load snapshot is its resident metadata's, as the server takes it
+        let snapshot_repr = if tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()) {
+            tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model).expect("a snapshot repr")
+        } else {
+            snapshot_repr(&model.snapshot().expect("a snapshot")).expect("a snapshot repr")
+        };
         let produced = original.produced().expect("a manifest").clone();
         let manifest_bytes = produced.manifest().encode().expect("encoded");
         let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
-        let snapshot_repr = snapshot_repr(&snapshot).expect("a snapshot repr");
         let admitted =
             hosting::register(&mut AdapterRegistry::new(), &plugin::tables()).expect("registered");
         let mut adapter = hosting::in_process_adapter(admitted.generation()).expect("an adapter");
@@ -1880,7 +1884,7 @@ impl Stepping {
             security: LOAD_ENVELOPE,
             ..ConformanceWorld::fixed()
         };
-        let row_bytes = snapshot.shape().vocabulary * 4;
+        let row_bytes = usize::try_from(snapshot_repr.shape.vocabulary).expect("a width") * 4;
         // a one-budget workspace's id bound is no count of rows a batch writes: 64 rows, a call's most
         let seats = match seating {
             Seating::OneBudget { seats, .. } | Seating::OneBudgetWindowed { seats, .. } => {
@@ -16034,5 +16038,209 @@ fn qwen35_a_verify_refused_for_room_leaves_the_seat_where_it_stood() {
         "the step after the refused verify is not the step that never saw it"
     );
     drop(stepping);
+    executor::reset();
+}
+
+/// **Gemma 4 E2B through group 41 on the Apple GPU: a chained stream is the unchained greedy stream, token for token,
+/// and the book's rules hold at the plugin's own words.** Three seats are prefilled, decoded 200 steps by
+/// `step_greedy`, rewound to their prompts' ends and decoded again by `enqueue_step_greedy` (two rounds live, each but
+/// the first reading its tokens from the round before it on the device) and `collect_step_greedy`; then, at the
+/// plugin's words with no host before them: a third round is `BUSY`, a live number `INVALID`, a `PREVIOUS_PICK` step
+/// behind no live round `INVALID`, group 35's collect of a chained ticket `INVALID` and the ticket kept, a collect that
+/// is not the oldest `INVALID`, a plain enqueue beside a chained round `BUSY`, a synchronous step on a seat a round
+/// holds `BUSY`, and a round live when its executable is unloaded collected `CANCELLED`.
+///
+/// **Mutations.** Copy no previous pick on the device (every round after the first steps the given token of its first
+/// round): seat 0's second chained token differs. Let `admit_unmoved` skip `holds_seat`: the synchronous step is
+/// answered. Answer group 35's collect of a chained ticket as before (cancel it): the later `collect_step_greedy`
+/// answers `INVALID`.
+#[test]
+#[ignore = "reads Gemma 4 E2B; run with --ignored on the Apple GPU"]
+fn gemma4_chained_rounds_are_the_greedy_stream_and_keep_the_books_rules() {
+    use tenta_device::plugin::repr::{
+        CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr, GreedyPickRepr,
+    };
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let path = PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
+    if !path.is_file() {
+        eprintln!("skipped: no Gemma 4 E2B at {}", path.display());
+        return;
+    }
+    let mut stepping = Stepping::open_seated(
+        &path,
+        Seating::Bound {
+            seats: 3,
+            pool_positions: 1536,
+        },
+    );
+    const STEPS: usize = 200;
+    let prompts: [Vec<u32>; 3] = [
+        vec![2, 818, 5279, 529, 7001, 563, 236_764, 236_743],
+        (0..25).map(|index| 1000 + (index * 37) % 30_000).collect(),
+        (0..33).map(|index| 5000 + (index * 11) % 20_000).collect(),
+    ];
+    let mut first = [0_u32; 3];
+    for (slot, prompt) in prompts.iter().enumerate() {
+        let (_, picks) = stepping
+            .prefill_greedy_of(&[(slot as u32, true, 0, prompt.clone())], &[1])
+            .expect("the prompt");
+        first[slot] = picks[0].token;
+    }
+    // the unchained stream
+    let mut unchained = [Vec::new(), Vec::new(), Vec::new()];
+    let mut last = first;
+    for step in 0..STEPS {
+        let steps: Vec<(u32, u32, u64)> = (0..3)
+            .map(|slot| (slot as u32, last[slot], (prompts[slot].len() + step) as u64))
+            .collect();
+        let (_, picks) = stepping.greedy_of(&steps, &[1; 3]).expect("step_greedy");
+        for (slot, pick) in picks.iter().enumerate() {
+            unchained[slot].push(pick.token);
+            last[slot] = pick.token;
+        }
+    }
+    // the chained stream from the same positions (a dense seat rewinds), two rounds live
+    let round = |index: usize| -> Vec<ChainedStepRepr> {
+        (0..3)
+            .map(|slot| ChainedStepRepr {
+                struct_size: std::mem::size_of::<ChainedStepRepr>(),
+                slot: slot as u32,
+                token: if index == 0 { first[slot] } else { 0 },
+                position: (prompts[slot].len() + index) as u64,
+                token_source: if index == 0 {
+                    CHAINED_TOKEN_GIVEN
+                } else {
+                    CHAINED_TOKEN_PREVIOUS_PICK
+                },
+                reserved: 0,
+            })
+            .collect()
+    };
+    let seat = stepping.seat(0);
+    let mut chained = [Vec::new(), Vec::new(), Vec::new()];
+    let mut picks = [GreedyPickRepr::of_row(&[0.0]); 3];
+    for index in 0..STEPS {
+        stepping
+            .adapter
+            .enqueue_step_greedy(
+                stepping.executable,
+                &seat,
+                &round(index),
+                2_000 + index as u64,
+            )
+            .expect("enqueued");
+        if index > 0 {
+            let collected = stepping
+                .adapter
+                .collect_step_greedy(stepping.executable, 2_000 + index as u64 - 1, &mut picks)
+                .expect("collected");
+            assert_eq!(collected, 3);
+            for (slot, pick) in picks.iter().enumerate() {
+                chained[slot].push(pick.token);
+            }
+        }
+    }
+    stepping
+        .adapter
+        .collect_step_greedy(stepping.executable, 2_000 + STEPS as u64 - 1, &mut picks)
+        .expect("the last round");
+    for (slot, pick) in picks.iter().enumerate() {
+        chained[slot].push(pick.token);
+    }
+    for slot in 0..3 {
+        let at = unchained[slot]
+            .iter()
+            .zip(&chained[slot])
+            .position(|(a, b)| a != b);
+        assert!(
+            at.is_none(),
+            "seat {slot}: the chained stream differs at step {at:?}"
+        );
+    }
+
+    // the rules at the plugin's own words (no host before them)
+    let executable = stepping.executable;
+    let at = |slot: usize| (prompts[slot].len() + STEPS) as u64;
+    let given = |slot: u32, token: u32, position: u64| ChainedStepRepr {
+        struct_size: std::mem::size_of::<ChainedStepRepr>(),
+        slot,
+        token,
+        position,
+        token_source: CHAINED_TOKEN_GIVEN,
+        reserved: 0,
+    };
+    let previous = |slot: u32, position: u64| ChainedStepRepr {
+        token_source: CHAINED_TOKEN_PREVIOUS_PICK,
+        token: 0,
+        ..given(slot, 0, position)
+    };
+    let enqueue = |steps: &[ChainedStepRepr], ticket: u64| {
+        executor::chain_backend().enqueue_step_greedy(executable, &seat, steps, ticket)
+    };
+    let collect = |ticket: u64, answers: &mut [GreedyPickRepr]| {
+        executor::chain_backend().collect_step_greedy(executable, ticket, answers)
+    };
+    let tail = |slot: usize| *chained[slot].last().expect("a token");
+    assert_eq!(
+        enqueue(&[previous(0, at(0))], 3_000),
+        Err(Status::INVALID),
+        "a previous pick behind no live round"
+    );
+    enqueue(&[given(0, tail(0), at(0))], 3_001).expect("the first round");
+    assert_eq!(
+        enqueue(&[given(1, tail(1), at(1))], 3_001),
+        Err(Status::INVALID),
+        "a live number"
+    );
+    enqueue(&[previous(0, at(0) + 1), given(1, tail(1), at(1))], 3_002).expect("the second round");
+    assert_eq!(
+        enqueue(&[given(2, tail(2), at(2))], 3_003),
+        Err(Status::BUSY),
+        "a third round"
+    );
+    let plain = [BatchedStepRepr {
+        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+        slot: 2,
+        token: tail(2),
+        position: at(2),
+    }];
+    assert_eq!(
+        executor::backend().enqueue_step_rows(executable, &stepping.seat(2), &plain, 3_004),
+        Err(Status::BUSY),
+        "a plain ticket beside a chained round"
+    );
+    assert_eq!(
+        executor::poll_step(executable, 3_001).map(|_| ()).err(),
+        None,
+        "a chained ticket polls"
+    );
+    assert_eq!(
+        executor::collect_step(executable, 3_001, &mut [], &mut []),
+        Err(Status::INVALID),
+        "group 35's collect of a chained ticket"
+    );
+    let mut one = [GreedyPickRepr::of_row(&[0.0]); 1];
+    let mut two = [GreedyPickRepr::of_row(&[0.0]); 2];
+    assert_eq!(
+        collect(3_002, &mut two),
+        Err(Status::INVALID),
+        "a collect that is not the oldest"
+    );
+    assert!(
+        stepping.greedy_of(&[(0, tail(0), at(0))], &[1]).is_err(),
+        "a synchronous step on a seat a round holds"
+    );
+    assert_eq!(collect(3_001, &mut one), Ok(1), "the oldest, still live");
+    assert_eq!(collect(3_002, &mut two), Ok(2));
+    // a round live when its executable is unloaded
+    enqueue(&[given(0, tail(0), at(0))], 3_010).expect("a round");
+    executor::backend()
+        .unload_region(executable)
+        .expect("the executable unloads");
+    assert_eq!(collect(3_010, &mut one), Err(Status::CANCELLED));
     executor::reset();
 }

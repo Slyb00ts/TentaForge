@@ -22,6 +22,7 @@
 //! - The last rows' `rms(h)·w_out`, the tied `Q6_K` head and the engine's picks. The engine answers the raw head: the
 //!   soft cap is the pick definition's (decision 8), never the engine's.
 
+use super::chained::PassOutcome;
 use super::{
     ATTENTION_PROMPT_MIN_ROWS, ArenaView, DenseEngine, EngineProgram, LayerSource, PassAnswers,
     Pick, PickBuffers, encode_picks, floats, kernel_block_bytes, narrow, read_answers, stage_picks,
@@ -644,7 +645,6 @@ impl DenseEngine {
     /// picks answer nothing runs no head and stops at the skip. **A verify** (`verify`) answers every row of every run,
     /// in run then row order, each bit for bit what a step of that token at that position answers: the multi-row
     /// products, a step's attention for every run, no skip.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn run_gemma4_pass(
         &mut self,
         device: &MetalDevice,
@@ -653,6 +653,28 @@ impl DenseEngine {
         verify: bool,
         picked: &[Pick],
     ) -> AppleResult<PassAnswers> {
+        match self.gemma4_pass(device, arena, runs, verify, picked, None)? {
+            PassOutcome::Answered(answers) => Ok(answers),
+            PassOutcome::Chained(_) => Err(AppleRefusal::NotComputed(
+                "a pass that was not chained left its command buffers on the device".to_owned(),
+            )),
+        }
+    }
+
+    /// **[`Self::run_gemma4_pass`], or under `chain` a chained round's pass** (ABI 44 group 41): the same programs, with
+    /// the host's tokens, angle tables and pick buffers in the round's lane, `chain_tokens_u32` first where a row reads
+    /// the pick of the round before it (the other lane's records), and the command buffers committed and left on the
+    /// device ([`PassOutcome::Chained`]); the seats hold their positions at once.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn gemma4_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, &[u32])],
+        verify: bool,
+        picked: &[Pick],
+        chain: Option<&super::chained::ChainRound>,
+    ) -> AppleResult<PassOutcome> {
         let (infos, tokens) = self.admit_pass(device, runs)?;
         let count = tokens.len();
         // a product's half copy is never one an earlier pass left
@@ -759,8 +781,16 @@ impl DenseEngine {
         let queries = query_heads as usize * widest_head as usize;
         let key_values = kv_heads as usize * widest_head as usize;
         let pick_list = stage_picks(picked)?;
-        let picks = PickBuffers::staged(self.picks.take(), device, self.pool.seats(), &pick_list)?;
+        let held_picks = match chain {
+            Some(round) => self.chain_lanes.lane(round.lane)?.picks.take(),
+            None => self.picks.take(),
+        };
+        let picks = PickBuffers::staged(held_picks, device, self.pool.seats(), &pick_list)?;
         let pick_params = picks.params_offset();
+        let token_bytes: Vec<u8> = tokens
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
+            .collect();
 
         // the set: the pool's rows (keys of row `r` at `2r`, values at `2r + 1`), the pick buffers, the pass's roles
         let mut set = std::mem::take(&mut self.caches);
@@ -775,7 +805,7 @@ impl DenseEngine {
         let (token_slot, sliding_slot, partials_slot, half_slot, full_slot) =
             (slot(11), slot(12), slot(13), slot(14), slot(15));
         let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
-        let outcome = (|| -> AppleResult<(PassAnswers, f64)> {
+        let outcome = (|| -> AppleResult<(PassOutcome, f64)> {
             let rows_of = |elements: usize| (elements * count * 4).max(4);
             for (role, bytes) in [
                 (0, rows_of(hidden)),
@@ -792,17 +822,18 @@ impl DenseEngine {
             ] {
                 set.push(self.scratch.take(device, role, bytes)?);
             }
-            set.push(
-                self.scratch.upload(
-                    device,
-                    11,
-                    &tokens
-                        .iter()
-                        .flat_map(|token| token.to_le_bytes())
-                        .collect::<Vec<_>>(),
-                )?,
-            );
-            set.push(self.scratch.upload(device, 12, &sliding_table)?);
+            // the host's own words of the pass: the scratch's, or a chained round's lane (the round before it may still
+            // read the other lane on the device)
+            macro_rules! upload {
+                ($role:expr, $bytes:expr) => {
+                    match chain {
+                        Some(round) => self.chain_lanes.upload(device, round.lane, $role, $bytes),
+                        None => self.scratch.upload(device, $role, $bytes),
+                    }
+                };
+            }
+            set.push(upload!(11, &token_bytes)?);
+            set.push(upload!(12, &sliding_table)?);
             set.push(self.scratch.take_within(
                 device,
                 13,
@@ -814,7 +845,7 @@ impl DenseEngine {
                 14,
                 (hidden.max(queries).max(widest_ff) * count * 2).max(4),
             )?);
-            set.push(self.scratch.upload(device, 15, &full_table)?);
+            set.push(upload!(15, &full_table)?);
             for role in 16..19 {
                 set.push(self.scratch.take(device, role, rows_of(wide))?);
             }
@@ -829,6 +860,26 @@ impl DenseEngine {
             let epsilon = program.epsilon;
             let rows = narrow(count, "tokens")?;
             let mut batch = device.batch_with(&mut set, true)?;
+
+            // **a chained round's tokens from the picks of the round before it**, on the device, first
+            if let Some(round) = chain
+                && let Some(previous) = this.chain_lanes.reads_previous(round)?
+            {
+                let (sources, records) = previous;
+                let vocabulary = narrow(vocabulary, "vocabulary")?;
+                let rows_named = round.sources.len();
+                batch.encode(move |set| {
+                    let ([], [tokens]) = set.slots([], [token_slot])?;
+                    kernels.chain_tokens_u32(
+                        vocabulary,
+                        crate::shape::PickRecord::Whole,
+                        rows_named,
+                        sources,
+                        tokens,
+                        records,
+                    )
+                })?;
+            }
 
             // **The embedding and the per-layer inputs**
             let gather = GatherShape::new(
@@ -1357,31 +1408,50 @@ impl DenseEngine {
                     (logits, pick_indices, pick_records),
                 )?;
             }
+            if chain.is_some() {
+                // SAFETY: every buffer of the set goes back to the engine below and stays allocated until the round is
+                // completed (`ChainLanes`, and the scratch, which holds what it would drop while a round is in flight,
+                // `PassScratch::hold_dropped`); the host writes nothing the round reads before then: a word that could
+                // completes the engine's rounds first (`executor::chained_words`), and the next round writes its own
+                // lane.
+                #[allow(unsafe_code)]
+                let flight = unsafe { batch.detach() };
+                return Ok((PassOutcome::Chained(flight), 0.0));
+            }
             let gpu_seconds = batch.finish()?.gpu_seconds;
             if headless {
                 return Ok((
-                    PassAnswers {
+                    PassOutcome::Answered(PassAnswers {
                         vocabulary,
                         ..PassAnswers::default()
-                    },
+                    }),
                     gpu_seconds,
                 ));
             }
             Ok((
-                read_answers(
+                PassOutcome::Answered(read_answers(
                     &set[logits],
                     &set[pick_records],
                     vocabulary,
                     answered,
                     picked,
-                )?,
+                )?),
                 gpu_seconds,
             ))
         })();
         for (role, buffer) in set.drain(base..).enumerate() {
-            self.scratch.keep_within(role, buffer, kept_bound(role));
+            match chain {
+                Some(round) if super::chained::LANE_ROLES.contains(&role) => {
+                    self.chain_lanes.keep(round.lane, role, buffer);
+                }
+                _ => self.scratch.keep_within(role, buffer, kept_bound(role)),
+            }
         }
-        self.picks = PickBuffers::take_back(&mut set, pick_capacity);
+        let picks = PickBuffers::take_back(&mut set, pick_capacity);
+        match chain {
+            Some(round) => self.chain_lanes.lane(round.lane)?.picks = picks,
+            None => self.picks = picks,
+        }
         self.caches = set;
         self.rows_mode = false;
         let (answer, gpu_seconds) = outcome?;

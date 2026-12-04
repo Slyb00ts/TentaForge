@@ -5,7 +5,8 @@
 // =============================================================================
 
 //! **What a ticket is here.** One step in flight per executable (the shared book's limits,
-//! [`APPLE_TICKET_LIMITS`]: the engine owns one set of working buffers, and no chained round). The
+//! [`APPLE_TICKET_LIMITS`]: the engine owns one set of working buffers), or two chained greedy rounds
+//! (ABI 44 group 41, `executor::chained_words`, which keeps their rounds on the model). The
 //! step is admitted at enqueue as `step_rows` admits it (under the backend's lock, which is then
 //! released), and its pass runs on the backend's worker thread, which takes the lock for the pass
 //! and commits and waits for the command buffer there; the thread that enqueued is free meanwhile.
@@ -32,10 +33,11 @@ use tenta_pool_runtime::tickets::{
     TicketRefusal,
 };
 
-/// **What the worker holds in flight on one executable** (ADR-0064 §1): one plain step, no chained round.
+/// **What one executable holds in flight** (ADR-0064 §1): one plain step on the worker, or two chained greedy rounds on
+/// the device (ABI 44 group 41).
 pub(crate) const APPLE_TICKET_LIMITS: TicketLimits = TicketLimits {
     plain: 1,
-    chained: 0,
+    chained: 2,
 };
 
 /// **The Apple GPU's refusals as the shared book speaks them**: a status, the reason record noted where it is the
@@ -73,27 +75,27 @@ fn in_flight_sentence(refusal: TicketRefusal) -> Option<String> {
 }
 
 /// The contract's sentence of a wait on the live step `name`.
-fn step_in_flight(name: &str) -> String {
+pub(super) fn step_in_flight(name: &str) -> String {
     format!("a step is in flight: {name}")
 }
 
 /// **A worker's answer that is a status**, carried through the shared book's `io::Error`.
 #[derive(Debug)]
-struct Answered(Status);
+pub(super) struct CarriedStatus(pub(super) Status);
 
-impl std::fmt::Display for Answered {
+impl std::fmt::Display for CarriedStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "the pass answered {:?}", self.0)
     }
 }
 
-impl std::error::Error for Answered {}
+impl std::error::Error for CarriedStatus {}
 
 /// The status an `io::Error` of the join carries (`PANIC` for any other).
-fn answered(error: &std::io::Error) -> Status {
+pub(super) fn answered(error: &std::io::Error) -> Status {
     error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Answered>())
+        .and_then(|inner| inner.downcast_ref::<CarriedStatus>())
         .map_or(Status::PANIC, |answered| answered.0)
 }
 
@@ -165,12 +167,12 @@ impl Drop for AnswerOnUnwind<'_> {
 
 /// **The shared book and every executable's flight**, one lock.
 #[derive(Debug)]
-struct AppleBook {
-    book: TicketBook<AppleTickets, ()>,
+pub(super) struct AppleBook {
+    pub(super) book: TicketBook<AppleTickets, ()>,
     flights: HashMap<u64, FlightSlot<Arc<AppleTicketSlot>, AppleTickets>>,
 }
 
-fn book() -> MutexGuard<'static, AppleBook> {
+pub(super) fn book() -> MutexGuard<'static, AppleBook> {
     static BOOK: OnceLock<Mutex<AppleBook>> = OnceLock::new();
     BOOK.get_or_init(|| {
         Mutex::new(AppleBook {
@@ -238,11 +240,12 @@ pub(super) fn seat_in_flight(model: u64, seat: usize) -> bool {
     seats_in_flight().contains_key(&(model, seat))
 }
 
-/// **An enqueued step's hold on its seats**, given back when the pass has run (or unwound).
-struct SeatsInFlight(Vec<(u64, usize)>);
+/// **An enqueued step's hold on its seats**, given back when the pass has run (or unwound), or a chained round's,
+/// given back at its collect.
+pub(super) struct SeatsInFlight(Vec<(u64, usize)>);
 
 impl SeatsInFlight {
-    fn hold(seats: Vec<(u64, usize)>) -> Self {
+    pub(super) fn hold(seats: Vec<(u64, usize)>) -> Self {
         let mut held = seats_in_flight();
         for seat in &seats {
             *held.entry(*seat).or_insert(0) += 1;
@@ -376,13 +379,23 @@ impl AppleBackend {
 /// **`poll_step`**: never waits and never retires; `INVALID` for an unknown ticket.
 pub(crate) fn poll_step(executable: ExecutableHandle, ticket: u64) -> Result<StepPoll, Status> {
     let key = (executable.0.raw, ticket);
+    // a chained round is the model's: asked outside the book's lock (the backend's is taken after the book's nowhere)
+    let chained = match book().book.get(key) {
+        Some(TicketAnswer::Chained(model)) => Some(*model),
+        _ => None,
+    };
+    if let Some(model) = chained {
+        return Ok(super::chained_words::poll_chained(key, model));
+    }
     let held = book();
     held.book.poll(key, |raw| {
         held.flights.get(&raw)?.poll(
             key,
             |slot| match &*slot.lock() {
                 AppleTicketState::Running => Ok(false),
-                AppleTicketState::Failed(status) => Err(std::io::Error::other(Answered(*status))),
+                AppleTicketState::Failed(status) => {
+                    Err(std::io::Error::other(CarriedStatus(*status)))
+                }
                 AppleTicketState::Rows { .. } | AppleTicketState::Encode(_) => Ok(true),
             },
             answered,
@@ -403,7 +416,9 @@ pub(crate) fn collect_step(
     // the pass is waited for on a clone of its join, outside the book's lock; the flight stays in the book
     let join = {
         let mut held = book();
-        if held.book.get(key).is_none() {
+        // a chained round is collected by its own word alone, and stays live (ADR-0013 amendment of 2026-11-06,
+        // conformance check 48)
+        if matches!(held.book.get(key), None | Some(TicketAnswer::Chained(_))) {
             return Err(Status::INVALID);
         }
         match held
@@ -442,8 +457,12 @@ pub(crate) fn collect_step(
         |slot, rows| {
             let state = slot.wait();
             match &*state {
-                AppleTicketState::Running => Err(std::io::Error::other(Answered(Status::INVALID))),
-                AppleTicketState::Failed(status) => Err(std::io::Error::other(Answered(*status))),
+                AppleTicketState::Running => {
+                    Err(std::io::Error::other(CarriedStatus(Status::INVALID)))
+                }
+                AppleTicketState::Failed(status) => {
+                    Err(std::io::Error::other(CarriedStatus(*status)))
+                }
                 AppleTicketState::Encode(at) => {
                     positions = Some(*at);
                     Ok(std::time::Duration::ZERO)

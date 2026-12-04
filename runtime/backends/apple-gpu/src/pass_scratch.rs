@@ -8,6 +8,10 @@ use crate::refusal::{AppleRefusal, AppleResult};
 
 pub(crate) struct PassScratch {
     kept: Vec<Option<MetalBuffer>>,
+    /// **What the scratch lets go of while a chained round is on the device** (ABI 44 group 41): a round's command
+    /// buffers hold no reference to the buffers they name, so a buffer the scratch would drop (a narrower role cut wider,
+    /// a pass's own buffer past a bound) is held here until every round has completed ([`Self::hold_dropped`]).
+    held: Option<Vec<MetalBuffer>>,
     /// Tests: fill every kept buffer with `0xFF` (a NaN in every float) before a pass takes it, so a kernel that read what
     /// an earlier pass left would answer another row.
     #[cfg(test)]
@@ -19,6 +23,7 @@ impl PassScratch {
     pub(crate) fn new(roles: usize) -> Self {
         Self {
             kept: (0..roles).map(|_| None).collect(),
+            held: None,
             #[cfg(test)]
             poison: false,
         }
@@ -55,8 +60,9 @@ impl PassScratch {
                 let kept = self.poisoned(kept);
                 return Ok(kept);
             }
-            // a narrower one goes before the wider is cut, so the two are never held together
-            drop(kept);
+            // a narrower one goes before the wider is cut, so the two are never held together (unless a round on the
+            // device may still read it)
+            self.retire(kept);
         }
         Ok(device.allocate(bytes)?)
     }
@@ -85,6 +91,8 @@ impl PassScratch {
     pub(crate) fn keep_within(&mut self, role: usize, buffer: MetalBuffer, bound: u64) {
         if buffer.byte_len() as u64 <= bound {
             self.keep(role, buffer);
+        } else {
+            self.retire(buffer);
         }
     }
 
@@ -107,11 +115,35 @@ impl PassScratch {
 
     /// Keeps `buffer` as `role`'s working buffer, the wider of it and the one kept.
     pub(crate) fn keep(&mut self, role: usize, buffer: MetalBuffer) {
-        if let Some(slot) = self.kept.get_mut(role) {
-            match slot {
-                Some(kept) if kept.byte_len() >= buffer.byte_len() => {}
-                _ => *slot = Some(buffer),
-            }
+        let Some(slot) = self.kept.get_mut(role) else {
+            self.retire(buffer);
+            return;
+        };
+        let narrower = match slot {
+            Some(kept) if kept.byte_len() >= buffer.byte_len() => Some(buffer),
+            _ => slot.replace(buffer),
+        };
+        if let Some(narrower) = narrower {
+            self.retire(narrower);
+        }
+    }
+
+    /// **Holds every buffer the scratch lets go of** (`hold`), until it is told the rounds on the device have
+    /// completed (`!hold`, when what it held is dropped): a chained round's command buffers name the scratch's buffers
+    /// without holding them.
+    pub(crate) fn hold_dropped(&mut self, hold: bool) {
+        if hold {
+            self.held.get_or_insert_with(Vec::new);
+        } else {
+            self.held = None;
+        }
+    }
+
+    /// Drops `buffer`, or holds it while a chained round may read it.
+    fn retire(&mut self, buffer: MetalBuffer) {
+        match self.held.as_mut() {
+            Some(held) => held.push(buffer),
+            None => drop(buffer),
         }
     }
 
@@ -142,7 +174,8 @@ impl PassScratch {
 
     #[cfg(test)]
     fn poisoned(&self, mut kept: MetalBuffer) -> MetalBuffer {
-        if self.poison {
+        // never while a chained round is on the device: it may still read what the buffer holds
+        if self.poison && self.held.is_none() {
             kept.as_bytes_mut().fill(0xFF);
         }
         kept

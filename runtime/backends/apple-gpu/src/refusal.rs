@@ -160,6 +160,10 @@ pub enum AppleRefusal {
     /// sentence, and its group 39 code is `OTHER` by [`ReasonRule::Fixed`]: the collect that ends the move clears it,
     /// never memory coming free.
     TransferPending(String),
+    /// **A chained round this model cannot take now** (ABI 44 group 41's `BUSY` fallbacks: a model that does not chain,
+    /// a pool that would have to grow or move, a step a live round stands in the way of): `BUSY` with nothing moved,
+    /// recorded by the contract's sentence `a step is in flight: <why>` (`OTHER`); the host runs the round unchained.
+    ChainWaits(&'static str),
     /// This backend imports no external memory.
     NoExternalMemory,
     /// A figure this backend does not have.
@@ -267,6 +271,7 @@ impl AppleRefusal {
             Self::StillHeld(_)
             | Self::StillHeldResource(_)
             | Self::TransferPending(_)
+            | Self::ChainWaits(_)
             | Self::OutOfDeviceMemory { .. }
             | Self::PastReportedFree { .. }
             | Self::PoolShrunk { .. }
@@ -354,6 +359,7 @@ impl AppleRefusal {
             | Self::StillHeld(_)
             | Self::StillHeldResource(_)
             | Self::TransferPending(_)
+            | Self::ChainWaits(_)
             | Self::InputRefused(_)
             | Self::VoiceRefused(_)
             | Self::StreamedEngine(_)
@@ -478,6 +484,7 @@ impl AppleRefusal {
             free: 1,
         });
         shapes.push(Self::TransferPending("probe".to_owned()));
+        shapes.push(Self::ChainWaits("probe"));
         shapes.push(Self::DiskDirectory("probe".to_owned()));
         shapes
     }
@@ -542,6 +549,7 @@ impl fmt::Display for AppleRefusal {
                 formatter.write_str("every operation completes inside its call; none is in flight")
             }
             Self::TransferPending(why) => write!(formatter, "a transfer in flight: {why}"),
+            Self::ChainWaits(why) => write!(formatter, "a step is in flight: {why}"),
             Self::NoExternalMemory => {
                 formatter.write_str("this backend imports no external memory")
             }

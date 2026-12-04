@@ -146,6 +146,11 @@ impl PickBuffers {
         Ok(buffers)
     }
 
+    /// The records the pass's picks were written to (a chained round's, read by the round behind it on the device).
+    pub(crate) const fn records(&self) -> &MetalBuffer {
+        &self.records
+    }
+
     /// The byte the sampled rows' parameters start at in these buffers' list.
     pub(crate) const fn params_offset(&self) -> usize {
         params_offset(self.capacity)

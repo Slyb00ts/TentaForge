@@ -24,6 +24,8 @@ use crate::shape::{
     AttentionShape, BlockFormat, ElementwiseShape, GatherShape, GemmShape, GemvShape,
     PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
 };
+mod chained;
+pub(crate) use chained::ChainPass;
 mod dflash;
 pub(crate) mod gemma4;
 mod picks;
@@ -246,6 +248,9 @@ pub(crate) struct DenseEngine {
     /// **The persistent pick buffers** (ABI group 33): lent to every pass's set and given back;
     /// `None` only inside a pass, or after a pass that failed before giving them back.
     picks: Option<PickBuffers>,
+    /// **A chained round's own buffers** (ABI 44 group 41): the host's words of a pass and its pick buffers, one lane a
+    /// round in flight, so the round behind reads the one before it on the device.
+    chain_lanes: chained::ChainLanes,
     /// **The DFlash block-diffusion drafter, when attached** (TF-P02-104, the Bielik drafters).
     dflash: Option<Box<crate::hybrid::DflashState>>,
     /// The captured residual rows of the last pass, made when a DFlash drafter is attached.
@@ -552,6 +557,7 @@ impl DenseEngine {
             i8_slots: std::cell::Cell::new((0, 0, 0)),
             pending: vec![None; seats_total],
             picks: Some(picks),
+            chain_lanes: chained::ChainLanes::default(),
             dflash: None,
             capture: None,
             dflash_ring_bytes: 0,

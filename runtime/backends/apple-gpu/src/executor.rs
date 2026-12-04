@@ -46,6 +46,8 @@ use tenta_device::plugin::repr::{
 use tenta_device::plugin::status::Status;
 
 mod async_words;
+pub(crate) use async_words::APPLE_TICKET_LIMITS;
+mod chained_words;
 pub(crate) mod encode_words;
 pub(crate) use async_words::{collect_step, poll_step};
 pub(crate) mod graph_words;
@@ -227,6 +229,9 @@ struct EngineRecord {
     /// **The group 44 moves** (ABI 54, ADR-0069 step 3): the shared book, the card's one job table and the
     /// registered host regions.
     moves: transfer_async_words::AsyncMoves,
+    /// **The chained greedy rounds on the device** (ABI 44 group 41, `executor::chained_words`): the shared book of
+    /// the model's live rounds, the lane the next takes and the seats each holds.
+    chained: chained_words::ModelChains,
 }
 
 /// **Every event this backend has handed out, held so that serving does not grow it** (ADR-0036;
@@ -333,6 +338,9 @@ pub struct AppleBackend {
     tower_links: BTreeMap<u64, u64>,
     /// **The tensor-graph loads** (ABI 18 group 21, ADR-0045).
     graphs: crate::graph_host::MetalGraphState,
+    /// **Whether a chained round may be on the device** (ABI 44 group 41): every word but the group's own and
+    /// `poll_step` completes them first ([`backend`]).
+    chains_live: bool,
 }
 
 impl AppleBackend {
@@ -368,6 +376,7 @@ impl AppleBackend {
             drafter_links: BTreeMap::new(),
             tower_links: BTreeMap::new(),
             graphs: crate::graph_host::MetalGraphState::default(),
+            chains_live: false,
         }
     }
 
@@ -2186,6 +2195,7 @@ impl AppleBackend {
         let raw = self.executable_raw(executable)?;
         self.executables.remove(&raw);
         async_words::cancel_executable_tickets(raw);
+        self.abandon_chained_of(raw);
         if let Some((model, _)) = self.model_bindings.remove(&raw) {
             self.finish_model_release(model);
         }
@@ -2295,6 +2305,7 @@ impl AppleBackend {
         }
         self.executables.remove(&source);
         async_words::cancel_executable_tickets(source);
+        self.abandon_chained_of(source);
         // The candidate is consumed by the publication; any model it was bound to is not the
         // target's, which keeps its own binding (the AMD backend's rule).
         if let Some((model, _)) = self.model_bindings.remove(&source) {
@@ -2312,6 +2323,7 @@ impl AppleBackend {
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Executable))?;
         self.executables.remove(&raw);
         async_words::cancel_executable_tickets(raw);
+        self.abandon_chained_of(raw);
         if let Some((model, _)) = self.model_bindings.remove(&raw) {
             self.finish_model_release(model);
         }
@@ -3254,14 +3266,40 @@ impl AppleBackend {
     }
 }
 
-/// The one instance of this plugin's state.
+/// **The one instance of this plugin's state**, every chained round on the device completed first (ABI 44 group 41):
+/// a word may touch what a round reads (its engine's scratch, its seats' blocks), and a round's command buffers hold
+/// no reference to their buffers.
 pub fn backend() -> MutexGuard<'static, AppleBackend> {
+    let mut held = chain_backend();
+    if held.chains_live {
+        held.settle_chained();
+    }
+    held
+}
+
+/// The one cell of the plugin's state.
+fn state() -> &'static Mutex<AppleBackend> {
     static STATE: OnceLock<Mutex<AppleBackend>> = OnceLock::new();
-    let cell = STATE.get_or_init(|| Mutex::new(AppleBackend::new()));
+    STATE.get_or_init(|| Mutex::new(AppleBackend::new()))
+}
+
+/// **The plugin's state as it stands**, chained rounds left on the device: the group 41 words alone.
+pub(crate) fn chain_backend() -> MutexGuard<'static, AppleBackend> {
     // A poisoned lock is a test that panicked while holding it; the state stays readable and
     // `reset` is what the next test calls.
-    cell.lock()
+    state()
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// **The plugin's state as it stands, where no word holds it now** (`poll_step` of a chained round, which never
+/// waits); `None` while a word runs.
+pub(crate) fn try_chain_backend() -> Option<MutexGuard<'static, AppleBackend>> {
+    match state().try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Clears everything this plugin remembers, releasing every buffer and device it held.
@@ -3348,6 +3386,7 @@ fn cut_engine(
             transfer: transfer_words::TransferState::default(),
             parked: park_words::ParkedStore::default(),
             moves: transfer_async_words::AsyncMoves::default(),
+            chained: chained_words::ModelChains::default(),
         });
     }
     // **A vision tower** (kind 10) is cut from its planes and vectors by source name; its seats are
@@ -3379,6 +3418,7 @@ fn cut_engine(
             transfer: transfer_words::TransferState::default(),
             parked: park_words::ParkedStore::default(),
             moves: transfer_async_words::AsyncMoves::default(),
+            chained: chained_words::ModelChains::default(),
         });
     }
     // **A post-norm encoder** (kind 15, ADR-0043 amendment of 2026-12-01) is cut from its planes, read in place,
@@ -3411,6 +3451,7 @@ fn cut_engine(
             transfer: transfer_words::TransferState::default(),
             parked: park_words::ParkedStore::default(),
             moves: transfer_async_words::AsyncMoves::default(),
+            chained: chained_words::ModelChains::default(),
         });
     }
     let window = policy.selected_context;
@@ -3506,6 +3547,7 @@ fn cut_engine(
         transfer: transfer_words::TransferState::default(),
         parked: park_words::ParkedStore::default(),
         moves: transfer_async_words::AsyncMoves::default(),
+        chained: chained_words::ModelChains::default(),
     })
 }
 

@@ -478,8 +478,9 @@ pub(crate) fn capability_row(
             words
         },
 
-        max_in_flight: 1,
-        max_in_flight_per_seat: 1,
+        // Gemma 4's dense engine holds two chained greedy rounds (ABI 44 group 41); every other model one step
+        max_in_flight: if gemma4 { 2 } else { 1 },
+        max_in_flight_per_seat: if gemma4 { 2 } else { 1 },
     })
 }
 

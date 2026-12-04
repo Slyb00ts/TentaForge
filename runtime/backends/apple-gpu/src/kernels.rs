@@ -186,6 +186,9 @@ impl DspineAttentionShape {
 const RMS_NORM_THREADS: usize = 256;
 /// `PICK_THREADS` in the source: the one threadgroup width of a picked row. A device whose pick
 /// pipeline cannot run it is refused when the kernels are compiled (`selftest::picks`).
+/// A chained row's source that names no record: the token the host gave stays (`chain_tokens_u32`).
+pub const CHAIN_SOURCE_GIVEN: u32 = u32::MAX;
+
 pub(crate) const PICK_THREADS: usize = 1024;
 
 /// `SAMPLE_THREADS` in the source: the one threadgroup width of a sampled row. The definition's draw order has
@@ -540,6 +543,7 @@ pub struct KernelSet {
     residual_add_f32: MetalPipeline,
     rotary_f32: MetalPipeline,
     pick_rows_f32: MetalPipeline,
+    chain_tokens_u32: MetalPipeline,
     sample_rows_f32: MetalPipeline,
     q4_k_rows_f32: MetalPipeline,
     q5_k_rows_f32: MetalPipeline,
@@ -1036,6 +1040,7 @@ impl KernelSet {
             residual_add_f32: pipeline("residual_add_f32")?,
             rotary_f32: pipeline("rotary_f32")?,
             pick_rows_f32: pipeline("pick_rows_f32")?,
+            chain_tokens_u32: pipeline("chain_tokens_u32")?,
             sample_rows_f32: pipeline("sample_rows_f32")?,
             q4_k_rows_f32: pipeline("q4_k_rows_f32")?,
             q5_k_rows_f32: pipeline("q5_k_rows_f32")?,
@@ -3112,6 +3117,63 @@ impl KernelSet {
                 ])),
             ],
             [threads_total.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **A chained step's token from the pick the round before it wrote** (`chain_tokens_u32`, ABI 44 group 41's
+    /// `PREVIOUS_PICK`): row `r` of `tokens` (`rows` rows) becomes the token of record `sources[r]` of
+    /// `previous` (records of `record`'s words), where the source is not [`CHAIN_SOURCE_GIVEN`]; a pick that is no
+    /// token or past `vocabulary` reads token 0. Every source is checked against the records `previous` holds before
+    /// the dispatch is made.
+    pub fn chain_tokens_u32<'a>(
+        &'a self,
+        vocabulary: u32,
+        record: crate::shape::PickRecord,
+        rows: usize,
+        sources: impl KernelInput<'a>,
+        tokens: impl KernelOutput<'a>,
+        previous: impl KernelInput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = |reason: String| MetalError::InvalidShape {
+            kernel: "chain_tokens_u32",
+            reason,
+        };
+        if rows == 0 {
+            return Err(refused("no rows".to_owned()));
+        }
+        at_least("tokens", tokens.byte_len(), rows * 4)?;
+        at_least("sources", sources.byte_len(), rows * 4)?;
+        let named: Vec<u32> = sources.host_bytes()[..rows * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let record_bytes = record.words() as usize * 4;
+        let held = previous.byte_len() / record_bytes;
+        if let Some(source) = named
+            .iter()
+            .find(|source| **source != CHAIN_SOURCE_GIVEN && **source as usize >= held)
+        {
+            return Err(refused(format!(
+                "source record {source} is outside the {held} records the previous round holds"
+            )));
+        }
+        let threads = ELEMENTWISE_THREADS.min(self.chain_tokens_u32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.chain_tokens_u32,
+            vec![
+                tokens.bind(),
+                sources.bind(),
+                previous.bind(),
+                MetalBinding::Inline(words(&[
+                    u32::try_from(rows).map_err(|_| refused(format!("{rows} rows")))?,
+                    vocabulary,
+                    record.words(),
+                ])),
+            ],
+            [rows.div_ceil(threads), 1, 1],
             [threads, 1, 1],
         ))
     }

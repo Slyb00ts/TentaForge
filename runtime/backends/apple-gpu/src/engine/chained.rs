@@ -1,0 +1,349 @@
+// =============================================================================
+// File: engine/chained.rs
+// Description: ABI 44 group 41 `ChainedGreedy` on the dense engine (ADR-0013 amendments of 2026-11-06): a greedy decode
+//              round left on the device behind the one before it, whose picks it reads there (`chain_tokens_u32`), and
+//              its completion. Gemma 4's program; every other answers a chained round `BUSY`.
+// Example: let pass = engine.enqueue_chained(device, &arena, &steps, lane)?; let (records, _) = engine.complete_chained(pass)?;
+// =============================================================================
+
+//! **What a round owns.** A round runs Gemma 4's pass ([`DenseEngine::gemma4_pass`]) with the host's words of the pass
+//! (its tokens, its two angle tables), its pick buffers and the sources of its rows in a lane of its own, two lanes taken
+//! in turn: the round behind reads the lane before it on the device, and a lane is written again only once its round
+//! was collected (the shared book holds two rounds at most). Every other buffer a round names is the engine's (the
+//! caches, the scratch, the weights), ordered by the queue's hazard tracking; the scratch holds what it would let go of
+//! while a round is on the device ([`crate::pass_scratch::PassScratch::hold_dropped`]), since a command buffer holds
+//! no reference to its buffers. **The bits are the unchained step's**: the same programs, `chain_tokens_u32` the only
+//! one added, writing the token the step would have been given.
+
+use std::time::{Duration, Instant};
+
+use super::picks::PickBuffers;
+use super::{ArenaView, DenseEngine};
+use crate::device::{MetalBuffer, MetalDevice, MetalInFlight};
+use crate::kernels::CHAIN_SOURCE_GIVEN;
+use crate::platform::{PassAnswers, Pick};
+use crate::refusal::{AppleRefusal, AppleResult};
+
+/// The lanes a model's rounds take in turn: a lane a round the shared book holds live.
+pub(crate) const CHAIN_LANES: usize = crate::executor::APPLE_TICKET_LIMITS.chained;
+
+/// The pass roles a round writes from the host and keeps in its lane: the tokens and the sliding and full layers' angle
+/// tables (`gemma4_pass_scratch_buffers`' roles 11, 12 and 15).
+pub(crate) const LANE_ROLES: [usize; 3] = [11, 12, 15];
+
+/// What a pass answers: its rows, or a chained round's command buffers still on the device.
+pub(crate) enum PassOutcome {
+    Answered(PassAnswers),
+    Chained(MetalInFlight),
+}
+
+/// **A chained round's lane and the source of each row**: the record of the round before it the row reads its token
+/// from, or [`CHAIN_SOURCE_GIVEN`].
+pub(crate) struct ChainRound {
+    pub(crate) lane: usize,
+    pub(crate) sources: Vec<u32>,
+}
+
+/// One lane: the sources of its round's rows, the host's words of its pass (by [`LANE_ROLES`]) and its pick buffers.
+#[derive(Default)]
+pub(crate) struct ChainLane {
+    sources: Option<MetalBuffer>,
+    kept: [Option<MetalBuffer>; 3],
+    pub(super) picks: Option<PickBuffers>,
+}
+
+/// A model's lanes, cut at its first chained round.
+#[derive(Default)]
+pub(crate) struct ChainLanes {
+    lanes: Vec<ChainLane>,
+}
+
+fn role_index(role: usize) -> AppleResult<usize> {
+    LANE_ROLES
+        .iter()
+        .position(|lane_role| *lane_role == role)
+        .ok_or(AppleRefusal::OutOfRange)
+}
+
+impl ChainLanes {
+    /// Lane `lane`, cut where it is new.
+    pub(super) fn lane(&mut self, lane: usize) -> AppleResult<&mut ChainLane> {
+        if lane >= CHAIN_LANES {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        while self.lanes.len() <= lane {
+            self.lanes.push(ChainLane::default());
+        }
+        self.lanes.get_mut(lane).ok_or(AppleRefusal::OutOfRange)
+    }
+
+    /// **`role`'s buffer of `lane` holding `bytes` at its start** (the round's own words: the round before it never
+    /// reads them, and the round that last wrote them was collected).
+    pub(super) fn upload(
+        &mut self,
+        device: &MetalDevice,
+        lane: usize,
+        role: usize,
+        bytes: &[u8],
+    ) -> AppleResult<MetalBuffer> {
+        let index = role_index(role)?;
+        let slot = &mut self.lane(lane)?.kept[index];
+        let mut buffer = match slot.take() {
+            Some(kept) if kept.byte_len() >= bytes.len().max(4) => kept,
+            _ => device.allocate(bytes.len().max(4))?,
+        };
+        buffer
+            .as_bytes_mut()
+            .get_mut(..bytes.len())
+            .ok_or(AppleRefusal::OutOfRange)?
+            .copy_from_slice(bytes);
+        Ok(buffer)
+    }
+
+    /// Gives `role`'s buffer back to `lane` after its pass encoded.
+    pub(super) fn keep(&mut self, lane: usize, role: usize, buffer: MetalBuffer) {
+        if let (Ok(index), Ok(lane)) = (role_index(role), self.lane(lane)) {
+            lane.kept[index] = Some(buffer);
+        }
+    }
+
+    /// Writes the sources of `round`'s rows into its lane.
+    fn write_sources(&mut self, device: &MetalDevice, round: &ChainRound) -> AppleResult<()> {
+        let bytes: Vec<u8> = round
+            .sources
+            .iter()
+            .flat_map(|source| source.to_le_bytes())
+            .collect();
+        let slot = &mut self.lane(round.lane)?.sources;
+        let mut buffer = match slot.take() {
+            Some(kept) if kept.byte_len() >= bytes.len().max(4) => kept,
+            _ => device.allocate(bytes.len().max(4))?,
+        };
+        buffer
+            .as_bytes_mut()
+            .get_mut(..bytes.len())
+            .ok_or(AppleRefusal::OutOfRange)?
+            .copy_from_slice(&bytes);
+        *slot = Some(buffer);
+        Ok(())
+    }
+
+    /// **What `round`'s token copy reads**: its sources and the other lane's records, where a row reads the pick of the
+    /// round before it; `None` where every row's token is the host's.
+    pub(super) fn reads_previous(
+        &self,
+        round: &ChainRound,
+    ) -> AppleResult<Option<(&MetalBuffer, &MetalBuffer)>> {
+        if round
+            .sources
+            .iter()
+            .all(|source| *source == CHAIN_SOURCE_GIVEN)
+        {
+            return Ok(None);
+        }
+        let other = (round.lane + 1) % CHAIN_LANES;
+        let missing = || {
+            AppleRefusal::NotComputed(
+                "a chained round that reads the picks of a round no lane holds".to_owned(),
+            )
+        };
+        let sources = self
+            .lanes
+            .get(round.lane)
+            .and_then(|lane| lane.sources.as_ref())
+            .ok_or_else(missing)?;
+        let records = self
+            .lanes
+            .get(other)
+            .and_then(|lane| lane.picks.as_ref())
+            .map(PickBuffers::records)
+            .ok_or_else(missing)?;
+        Ok(Some((sources, records)))
+    }
+
+    /// The first `rows` pick records `lane`'s round wrote, `[token, candidates, value, reserved]` each.
+    fn records(&self, lane: usize, rows: usize) -> AppleResult<Vec<[u32; 4]>> {
+        let records = self
+            .lanes
+            .get(lane)
+            .and_then(|lane| lane.picks.as_ref())
+            .map(PickBuffers::records)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        let bytes = records
+            .as_bytes()
+            .get(..rows * 16)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        Ok(bytes
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|record| {
+                let word = |at: usize| {
+                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+                };
+                [word(0), word(4), word(8), word(12)]
+            })
+            .collect())
+    }
+}
+
+/// **A chained round on the device**: its command buffers, its lane, its rows and when it was enqueued.
+pub(crate) struct ChainPass {
+    flight: MetalInFlight,
+    lane: usize,
+    rows: usize,
+    started: Instant,
+}
+
+impl ChainPass {
+    /// Where its command buffers stand, with no wait: `None` while they run, then whether they completed.
+    pub(crate) fn state(&self) -> Option<bool> {
+        self.flight.state()
+    }
+}
+
+impl DenseEngine {
+    /// **Why this engine cannot take a chained round of steps reaching `reaches` now**, or `None`: a program other than
+    /// Gemma 4's, a pool with a store below the device (its steps may fill or spill blocks on the host), and a pool that
+    /// would have to back more blocks (the host runs that round unchained, and the next one chains).
+    pub(crate) fn chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
+        if !matches!(self.program, super::EngineProgram::Gemma4(_)) {
+            return Some("this model takes no chained step");
+        }
+        if self.pool.jobs().has_store() {
+            return Some("a pool with a store below the device takes no chained step");
+        }
+        if self.pool.backing_for(reaches).is_some() {
+            return Some("a chained step would back more of the pool");
+        }
+        None
+    }
+
+    /// **Enqueues a chained round** (`enqueue_step_greedy`): each step `(seat, position, token, source)` stands at its
+    /// position (a step the host gave may rewind its seat, as `step_batch`'s), reads its token from record `source` of
+    /// the round before it where one is named, and answers its greedy pick into lane `lane`; the seats hold their new
+    /// positions at once and the command buffers stay on the device.
+    ///
+    /// # Errors
+    /// `BUSY` ([`AppleRefusal::ChainWaits`]) for a round this engine cannot take now; what a decode pass refuses.
+    pub(crate) fn enqueue_chained(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        steps: &[(usize, usize, u32, Option<usize>)],
+        lane: usize,
+    ) -> AppleResult<ChainPass> {
+        let reaches: Vec<(usize, usize)> = steps
+            .iter()
+            .map(|&(seat, position, _, _)| (seat, position + 1))
+            .collect();
+        if let Some(why) = self.chain_refusal(&reaches) {
+            return Err(AppleRefusal::ChainWaits(why));
+        }
+        let capacity = self.pool.window();
+        for (index, &(seat, position, token, _)) in steps.iter().enumerate() {
+            self.pool.admit(seat)?;
+            if self.verify_pending(seat) {
+                return Err(AppleRefusal::StillHeld(
+                    crate::refusal::AppleHandleKind::Model,
+                ));
+            }
+            let held = self.pool.held(seat);
+            if position > held || position + 1 > capacity {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a chained step at position {position} of a seat that holds {held} in {capacity} positions"
+                )));
+            }
+            if token as usize >= self.vocabulary() {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "token {token} is outside a {}-token vocabulary",
+                    self.vocabulary()
+                )));
+            }
+            if steps[..index].iter().any(|other| other.0 == seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a chained round that names one seat twice".to_owned(),
+                ));
+            }
+        }
+        let round = ChainRound {
+            lane,
+            sources: steps
+                .iter()
+                .map(|step| {
+                    step.3.map_or(Ok(CHAIN_SOURCE_GIVEN), |row| {
+                        u32::try_from(row).map_err(|_| AppleRefusal::OutOfRange)
+                    })
+                })
+                .collect::<AppleResult<_>>()?,
+        };
+        self.chain_lanes.write_sources(device, &round)?;
+        // what the scratch lets go of from here is held until every round has completed
+        self.scratch.hold_dropped(true);
+        let rewound: Vec<(usize, usize)> = steps
+            .iter()
+            .map(|&(seat, _, _, _)| (seat, self.pool.held(seat)))
+            .collect();
+        for &(seat, position, _, _) in steps {
+            self.pool.set_held(seat, position);
+        }
+        let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
+        let runs: Vec<(usize, &[u32])> = steps
+            .iter()
+            .zip(&tokens)
+            .map(|(step, token)| (step.0, token.as_slice()))
+            .collect();
+        let picked = vec![Pick::Greedy; steps.len()];
+        let started = Instant::now();
+        match self.gemma4_pass(device, arena, &runs, false, &picked, Some(&round)) {
+            Ok(PassOutcome::Chained(flight)) => Ok(ChainPass {
+                flight,
+                lane,
+                rows: steps.len(),
+                started,
+            }),
+            Ok(PassOutcome::Answered(_)) => Err(AppleRefusal::NotComputed(
+                "a chained round answered on the host".to_owned(),
+            )),
+            Err(refusal) => {
+                // a pass refused before it encoded leaves its seats where they stood
+                for (seat, held) in rewound {
+                    if self.pool.held(seat) < held {
+                        self.pool.set_held(seat, held);
+                    }
+                }
+                Err(refusal)
+            }
+        }
+    }
+
+    /// **Completes a chained round**: waits for its command buffers and answers its pick records, one a step in its
+    /// steps' order, and its device time (its wall time since the enqueue where the device answers none).
+    ///
+    /// # Errors
+    /// A command buffer that did not complete.
+    pub(crate) fn complete_chained(
+        &mut self,
+        pass: ChainPass,
+    ) -> AppleResult<(Vec<[u32; 4]>, Duration)> {
+        let ChainPass {
+            flight,
+            lane,
+            rows,
+            started,
+        } = pass;
+        let report = flight.finish()?;
+        let records = self.chain_lanes.records(lane, rows)?;
+        let elapsed = if report.gpu_seconds > 0.0 {
+            Duration::from_secs_f64(report.gpu_seconds)
+        } else {
+            started.elapsed()
+        };
+        Ok((records, elapsed))
+    }
+
+    /// Every chained round of this engine has completed: what the scratch held for them goes.
+    pub(crate) fn chains_completed(&mut self) {
+        self.scratch.hold_dropped(false);
+    }
+}

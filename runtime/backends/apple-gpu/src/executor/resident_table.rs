@@ -96,12 +96,6 @@ impl<T> ResidentTable<T> {
         self.entries.iter().map(|(raw, value)| (raw, value))
     }
 
-    #[cfg(all(
-        test,
-        feature = "apple-gpu",
-        any(target_os = "macos", target_os = "ios"),
-        target_arch = "aarch64"
-    ))]
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut T)> {
         self.entries.iter_mut().map(|(raw, value)| (&*raw, value))
     }

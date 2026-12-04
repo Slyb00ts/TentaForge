@@ -13,7 +13,7 @@
 //! construction rather than by a runtime check.
 
 pub(crate) use imp::{
-    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
+    ChainPass, PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
     PlatformPromise, device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts,
     page_bytes, process_footprint_bytes, prompt_int8_planes_priced,
 };
@@ -768,6 +768,9 @@ mod imp {
     ///
     /// Each engine is boxed: the plugin keeps a fixed table of these records (page-charged at its
     /// full size), and an engine carries the state of every drafter it may be lent.
+    /// A chained round on the device (ABI 44 group 41).
+    pub(crate) type ChainPass = crate::engine::ChainPass;
+
     pub(crate) enum PlatformEngine {
         Dense(Box<crate::engine::DenseEngine>),
         Hybrid(Box<crate::hybrid::HybridEngine>),
@@ -2403,6 +2406,52 @@ mod imp {
             }
         }
 
+        /// **Why this model cannot take a chained round reaching `reaches` now** (ABI 44 group 41), or `None`: the dense
+        /// engine's rule ([`crate::engine::DenseEngine::chain_refusal`]); every other engine takes none.
+        pub(crate) fn chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
+            match self {
+                Self::Dense(engine) => engine.chain_refusal(reaches),
+                _ => Some("this model takes no chained step"),
+            }
+        }
+
+        /// **Enqueues a chained round** (`enqueue_step_greedy`) on the dense engine, its pass left on the device.
+        pub(crate) fn enqueue_chained(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            steps: &[(usize, usize, u32, Option<usize>)],
+            lane: usize,
+        ) -> crate::refusal::AppleResult<ChainPass> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Dense(engine) => engine.enqueue_chained(device.metal(), &view, steps, lane),
+                _ => Err(crate::refusal::AppleRefusal::ChainWaits(
+                    "this model takes no chained step",
+                )),
+            }
+        }
+
+        /// **Completes a chained round**: its pick records and its device time.
+        pub(crate) fn complete_chained(
+            &mut self,
+            pass: ChainPass,
+        ) -> crate::refusal::AppleResult<(Vec<[u32; 4]>, std::time::Duration)> {
+            match self {
+                Self::Dense(engine) => engine.complete_chained(pass),
+                _ => Err(crate::refusal::AppleRefusal::NotComputed(
+                    "a chained round of a model that takes none".to_owned(),
+                )),
+            }
+        }
+
+        /// Every chained round of this model has completed.
+        pub(crate) fn chains_completed(&mut self) {
+            if let Self::Dense(engine) = self {
+                engine.chains_completed();
+            }
+        }
+
         /// Whether `seat` has a verify pass nobody has committed (ABI 20 group 22).
         pub(crate) fn verify_pending(&self, seat: usize) -> bool {
             match self {
@@ -3421,6 +3470,15 @@ mod imp {
 
     pub(crate) enum PlatformEngine {}
 
+    /// No chained round exists in this build.
+    pub(crate) enum ChainPass {}
+
+    impl ChainPass {
+        pub(crate) fn state(&self) -> Option<bool> {
+            match *self {}
+        }
+    }
+
     impl PlatformEngine {
         pub(crate) fn set_prompt_int8(&mut self, _on: bool) -> crate::refusal::AppleResult<()> {
             match *self {}
@@ -3992,6 +4050,31 @@ mod imp {
         }
 
         pub(crate) fn acquire_record_bytes(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn chain_refusal(&self, _reaches: &[(usize, usize)]) -> Option<&'static str> {
+            match *self {}
+        }
+
+        pub(crate) fn enqueue_chained(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _steps: &[(usize, usize, u32, Option<usize>)],
+            _lane: usize,
+        ) -> crate::refusal::AppleResult<ChainPass> {
+            match *self {}
+        }
+
+        pub(crate) fn complete_chained(
+            &mut self,
+            _pass: ChainPass,
+        ) -> crate::refusal::AppleResult<(Vec<[u32; 4]>, std::time::Duration)> {
+            match *self {}
+        }
+
+        pub(crate) fn chains_completed(&mut self) {
             match *self {}
         }
 
