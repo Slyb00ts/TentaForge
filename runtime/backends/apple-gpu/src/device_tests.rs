@@ -4696,6 +4696,107 @@ fn decode_chain_spread_at_the_gemma4_e2b_shapes() {
     );
 }
 
+/// **The decode tile in a chain at Gemma 4 E4B's `Q4_0` shapes** ([`decode_chain_spread`]): down, gate and up, the full
+/// layers' query and output, the sliding layers' query and output, key, and the per-layer gate and projection. A
+/// diagnostic, not a check.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn decode_chain_spread_at_the_gemma4_e4b_shapes() {
+    decode_chain_spread(
+        "E4B",
+        0x5eed_e4b0,
+        &[
+            (BlockFormat::Q40, 2_560, 10_240),
+            (BlockFormat::Q40, 10_240, 2_560),
+            (BlockFormat::Q40, 4_096, 2_560),
+            (BlockFormat::Q40, 2_560, 4_096),
+            (BlockFormat::Q40, 2_048, 2_560),
+            (BlockFormat::Q40, 2_560, 2_048),
+            (BlockFormat::Q40, 512, 2_560),
+            (BlockFormat::Q40, 256, 2_560),
+            (BlockFormat::Q40, 2_560, 256),
+        ],
+        &[1, 8, 32, 520],
+    );
+}
+
+/// **Gemma 4 E4B's one-row products, hot and cold** (a diagnostic, not a check): each `Q4_0` layer shape of its decode
+/// graph, 24 one-row products of the engine's float-reading decode
+/// tile as one run, first over one weight plane (hot: it stays in the cache, as `test-backend-ops perf` times llama.cpp's)
+/// and then over 24 distinct planes (cold, as a served step reads them); the best of the second half of the passes, and
+/// each shape's count in a step, so the step's products sum.
+#[test]
+#[ignore = "a timing, not a check: run alone with --nocapture"]
+fn gemma4_e4b_one_row_products_hot_and_cold() {
+    const RUN: usize = 24;
+    const PASSES: usize = 40;
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_e4b1);
+    // (format, rows, columns, products a step), the counts of llama.cpp's decode graph of the same file
+    let shapes = [
+        (BlockFormat::Q40, 256_u32, 2_560_u32, 42_u32),
+        (BlockFormat::Q40, 512, 2_560, 40),
+        (BlockFormat::Q40, 1_024, 2_560, 8),
+        (BlockFormat::Q40, 2_048, 2_560, 35),
+        (BlockFormat::Q40, 2_560, 256, 42),
+        (BlockFormat::Q40, 2_560, 2_048, 35),
+        (BlockFormat::Q40, 2_560, 4_096, 7),
+        (BlockFormat::Q40, 2_560, 10_240, 42),
+        (BlockFormat::Q40, 4_096, 2_560, 7),
+        (BlockFormat::Q40, 10_240, 2_560, 84),
+    ];
+    let (mut hot_sum, mut cold_sum) = (0.0, 0.0);
+    for (format, rows, columns, count) in shapes {
+        let shape = GemvShape::new(format, rows, columns).expect("a shape");
+        let matrix = block_matrix(&mut numbers, format, rows, columns);
+        let distinct: Vec<_> = (0..RUN).map(|_| filled(device, &matrix)).collect();
+        let input: Vec<f32> = (0..columns).map(|_| numbers.signed_unit()).collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut outputs: Vec<_> = (0..RUN)
+            .map(|_| filled(device, &f32_bytes(&vec![0.0; rows as usize])))
+            .collect();
+        let mut time = |hot: bool| -> f64 {
+            let mut times = Vec::new();
+            for pass in 0..=PASSES {
+                let dispatches: Vec<_> = outputs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(at, output)| {
+                        let weights = &distinct[if hot { 0 } else { at }];
+                        kernels
+                            .gemv_nax_decode_f32(shape, 1, weights, &source, output)
+                            .expect("a dispatch")
+                    })
+                    .collect();
+                let report = device.run(&dispatches).expect("it runs");
+                if pass >= PASSES / 2 {
+                    times.push(report.gpu_seconds);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            times[0] / RUN as f64
+        };
+        let hot = time(true);
+        let cold = time(false);
+        hot_sum += hot * f64::from(count);
+        cold_sum += cold * f64::from(count);
+        eprintln!(
+            "E4B {format:?} {rows}x{columns} x{count}: hot {:.2} us ({:.0} GB/s), cold {:.2} us ({:.0} GB/s)",
+            hot * 1e6,
+            matrix.len() as f64 / hot / 1e9,
+            cold * 1e6,
+            matrix.len() as f64 / cold / 1e9
+        );
+    }
+    eprintln!(
+        "E4B a step's Q4_0 layer products: hot {:.3} ms, cold {:.3} ms",
+        hot_sum * 1e3,
+        cold_sum * 1e3
+    );
+}
+
 /// `LAYERS` products of `tokens` rows of each `(format, rows, columns)` on distinct weights as one run of dependent
 /// dispatches, at every SIMD-group count up to 16 the split admits, the best of the second half of the passes printed
 /// under `label`.

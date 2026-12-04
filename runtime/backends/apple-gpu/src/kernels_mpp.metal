@@ -70,12 +70,17 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
         const half d = as_type<half>(*(device const ushort *)source);
         device const ushort *codes = (device const ushort *)(source + 2);
         for (uint i = 0; i < 8; ++i) {
-            const ushort pair = codes[i];
-            const uint lo0 = pair & 15u, hi0 = (pair >> 4) & 15u, lo1 = (pair >> 8) & 15u, hi1 = (pair >> 12) & 15u;
-            destination[2 * i] = half(int(lo0) - 8) * d;
-            destination[2 * i + 1] = half(int(lo1) - 8) * d;
-            destination[16 + 2 * i] = half(int(hi0) - 8) * d;
-            destination[16 + 2 * i + 1] = half(int(hi1) - 8) * d;
+            // a code pair's nibbles under a half's exponent, two a half2 (the decode tile's form): `0x6400 | n` is the
+            // half 1024 + n, less 1032 the exact n - 8, times d the rounding of `half(int(n) - 8) * d`
+            const uint pair = codes[i];
+            const uint low = (pair & 0x000Fu) | ((pair & 0x0F00u) << 8);
+            const uint high = ((pair >> 4) & 0x000Fu) | ((pair & 0xF000u) << 4);
+            const half2 lo = (as_type<half2>(low | 0x64006400u) - half2(1032.0h)) * d;
+            const half2 hi = (as_type<half2>(high | 0x64006400u) - half2(1032.0h)) * d;
+            destination[2 * i] = lo.x;
+            destination[2 * i + 1] = lo.y;
+            destination[16 + 2 * i] = hi.x;
+            destination[16 + 2 * i + 1] = hi.y;
         }
         return;
     }
@@ -4735,13 +4740,18 @@ kernel void nax_decode_q40_t(device const uchar *weights [[buffer(0)]],
                             device const uchar *sub = block[t] + 18 * s;
                             const half d = as_type<half>(*(device const ushort *)sub);
                             device const ushort *codes = (device const ushort *)(sub + 2 + (e0 & 15));
-                            const uint pair0 = codes[0];
-                            const uint pair1 = codes[1];
+                            // the four codes' nibbles under a half's exponent, two a half2: `0x6400 | n` is the
+                            // half 1024 + n, less 1032 the exact n - 8, times d the same rounding as
+                            // `half(int(n) - 8) * d`
+                            const uint word = (uint(codes[0]) | (uint(codes[1]) << 16)) >> nibble;
+                            const half2 even = (as_type<half2>((word & 0x000F000Fu) | 0x64006400u) - half2(1032.0h)) * d;
+                            const half2 odd =
+                                (as_type<half2>(((word >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1032.0h)) * d;
                             const uint at = (2 * kh + nn) * 8 + ri * 4;
-                            NAXD_B[at + 0] = half(int((pair0 >> nibble) & 15u) - 8) * d;
-                            NAXD_B[at + 1] = half(int((pair0 >> (8 + nibble)) & 15u) - 8) * d;
-                            NAXD_B[at + 2] = half(int((pair1 >> nibble) & 15u) - 8) * d;
-                            NAXD_B[at + 3] = half(int((pair1 >> (8 + nibble)) & 15u) - 8) * d;
+                            NAXD_B[at + 0] = even.x;
+                            NAXD_B[at + 1] = odd.x;
+                            NAXD_B[at + 2] = even.y;
+                            NAXD_B[at + 3] = odd.y;
                         }
                     }
                 }

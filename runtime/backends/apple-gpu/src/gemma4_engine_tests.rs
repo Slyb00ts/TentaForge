@@ -1170,6 +1170,102 @@ fn gemma4_decode_step_time() {
     }
 }
 
+/// **E4B's one-client decode step, split** (diagnostic, never a gate; no instrument): after a prompt of 2,048 tokens, 64
+/// greedy steps picked on the card as a served greedy request is, then 64 that copy the row back; each the mean wall time
+/// a step and the device time of its command buffers, so the wall less the device is the host's share and the gaps
+/// between command buffers. Run apart from the profile, whose instrument splits every dispatch.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib gemma4_e4b_decode_step_split -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_e4b_decode_step_split() {
+    let Some(image) = Image::e4b() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048 + 4 * DECODE_STEPS + 1);
+    let arena = arena(&weights);
+    engine
+        .step_from(device, &arena, 0, 0, &prompt(9, 2_048), PASS, Pick::Nothing)
+        .expect("the prompt");
+    let mut token = 1_000_u32;
+    for (round, pick) in [Pick::Greedy, Pick::Greedy, Pick::Logits, Pick::Logits]
+        .into_iter()
+        .enumerate()
+    {
+        let mut walls = Vec::with_capacity(DECODE_STEPS);
+        let mut device_nanos = Vec::with_capacity(DECODE_STEPS);
+        for _ in 0..DECODE_STEPS {
+            let started = std::time::Instant::now();
+            let answer = engine
+                .step(device, &arena, 0, &[token], pick)
+                .expect("a decode step");
+            token = match pick {
+                Pick::Greedy => answer.picks[0].token,
+                _ => argmax(&answer.rows) as u32,
+            };
+            walls.push(started.elapsed().as_secs_f64());
+            device_nanos.push(crate::pool_view::ArenaHost::pool(&engine).occupancy(0) as f64);
+        }
+        walls.sort_by(f64::total_cmp);
+        device_nanos.sort_by(f64::total_cmp);
+        let mean = walls.iter().sum::<f64>() / walls.len() as f64;
+        let device_mean = device_nanos.iter().sum::<f64>() / device_nanos.len() as f64 / 1e9;
+        println!(
+            "GEMMA4E4BSTEP round {round} {}: wall mean {:.3} ms (median {:.3}, best {:.3}), device mean {:.3} ms (median \
+             {:.3}), wall less device {:.3} ms",
+            if matches!(pick, Pick::Greedy) {
+                "picked on the card"
+            } else {
+                "row copied back"
+            },
+            mean * 1e3,
+            walls[walls.len() / 2] * 1e3,
+            walls[0] * 1e3,
+            device_mean * 1e3,
+            device_nanos[device_nanos.len() / 2] / 1e6,
+            (mean - device_mean) * 1e3
+        );
+    }
+}
+
+/// **Where E4B's one-client decode step spends its device time** (`--diagnostics apple-profile`, diagnostic, never a
+/// gate): after a prompt of 2,048 tokens, 64 greedy steps picked on the card, the table by kernel. Every dispatch is its
+/// own command buffer under the instrument, so a kernel's time is its isolated time; the sum is not the step's. Run it
+/// alone: the instruments are fixed once a process.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib gemma4_e4b_decode_profile_by_kernel -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_e4b_decode_profile_by_kernel() {
+    if let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        profile: Some(None),
+        ..crate::diagnostics::AppleDiagnostics::default()
+    }) {
+        eprintln!(
+            "SKIPPED gemma4_e4b_decode_profile_by_kernel: run alone: the process's diagnostics are fixed ({fixed})"
+        );
+        return;
+    }
+    let Some(image) = Image::e4b() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048 + 2 * DECODE_STEPS + 1);
+    let arena = arena(&weights);
+    engine
+        .step_from(device, &arena, 0, 0, &prompt(9, 2_048), PASS, Pick::Nothing)
+        .expect("the prompt");
+    let mut token = 1_000_u32;
+    for round in 0..2 {
+        crate::device::profile_report("(discarded)");
+        for _ in 0..DECODE_STEPS {
+            token = engine
+                .step(device, &arena, 0, &[token], Pick::Greedy)
+                .expect("a decode step")
+                .picks[0]
+                .token;
+        }
+        crate::device::profile_report(&format!(
+            "Gemma 4 E4B round {round}: {DECODE_STEPS} greedy decode steps after 2,048 tokens"
+        ));
+    }
+}
+
 /// **A Gemma 4 decode step's time over 8 and 32 seats at once** (diagnostic, never a gate): 8, then 32 seats after
 /// prompts of 512 tokens, 16 steps of one row a seat in one pass, the mean wall time a step, its device span and the rows a second.
 #[test]
