@@ -1477,11 +1477,20 @@ impl DenseEngine {
         rows: usize,
     ) -> AppleResult<()> {
         self.admit_disk_tier()?;
+        // Gemma 4's walk keeps its own carry at its widest head; the Llama-family walk its own at the head
+        let (head, carry_bytes): (u32, fn(usize, usize, usize) -> usize) = match &self.program {
+            EngineProgram::Dense(_) => (self.head_width, crate::shape::prompt_carry_bytes),
+            EngineProgram::Gemma4(program) => (
+                program.figures().widest_head,
+                crate::shape::gemma4_prompt_carry_bytes,
+            ),
+        };
         self.stream_window = Some(kv_stream::StreamWindow::for_steps(
             device,
             &self.pool,
-            (self.query_heads as usize, self.head_width as usize),
+            (self.query_heads as usize, head as usize),
             rows,
+            carry_bytes,
         )?);
         Ok(())
     }

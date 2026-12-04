@@ -327,8 +327,9 @@ pub(crate) fn disk_tier_held_bytes(
 /// only where the plan names the tier; the dense and the hybrid engine cut the same window): the key and the value
 /// windows of the read-ahead (`tenta_pool_runtime::stream_plan::STREAM_WINDOWS` of each), each of
 /// [`STREAM_WINDOW_POSITIONS`] positions of one attention layer (`crate::placement::kv_block_bytes`' block,
-/// which a recurrent shape prices over its attention layers alone: its recurrent layers hold no block), the prompt's
-/// carry for a pass of `rows` rows (`crate::shape::prompt_carry_bytes`) and a pass's window tables (the plan's table,
+/// which a recurrent shape prices over its attention layers alone: its recurrent layers hold no block; Gemma 4's one
+/// `KvRows` row), the prompt's carry for a pass of `rows` rows (`crate::shape::prompt_carry_bytes`, Gemma 4's
+/// `crate::shape::gemma4_prompt_carry_bytes` at its widest head) and a pass's window tables (the plan's table,
 /// `rows` rows of every block of `positions`, and each run's card table beside it).
 ///
 /// # Errors
@@ -348,7 +349,13 @@ pub(crate) fn stream_window_bytes(
         .checked_add(block.value_bytes_per_block)
         .and_then(|both| both.checked_mul(slots))
         .and_then(|one| one.checked_mul(tenta_pool_runtime::stream_plan::STREAM_WINDOWS as u64));
-    let carry = crate::shape::prompt_carry_bytes(
+    // Gemma 4's walk keeps its own carry, priced at the widest head (the shape's `head_dim`)
+    let carry_bytes = if tenta_pool_runtime::closed_gemma4(shape).is_some() {
+        crate::shape::gemma4_prompt_carry_bytes
+    } else {
+        crate::shape::prompt_carry_bytes
+    };
+    let carry = carry_bytes(
         usize::try_from(shape.query_heads).map_err(|_| AppleRefusal::OutOfRange)?,
         usize::try_from(rows).map_err(|_| AppleRefusal::OutOfRange)?,
         usize::try_from(shape.head_dim).map_err(|_| AppleRefusal::OutOfRange)?,

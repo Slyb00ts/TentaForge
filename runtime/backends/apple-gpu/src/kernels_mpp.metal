@@ -2243,6 +2243,18 @@ inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, devic
                                          PagedCache{table, block_positions}, ulong(reading.row_elements), width};
 }
 
+// **The carry of one lane of one SIMD group of Gemma 4's prompt walk between two parts of a span** (ADR-0069 B3; the
+// host's `gemma4_prompt_carry_bytes`): row_max[2], row_sum[2], then the group's share of the accumulation,
+// accumulated[OWN_GROUPS][16] (OWN_GROUPS = D / 32 / NAX_SIMD_GROUPS): a threadgroup's sixteen rows of a head, its
+// NAX_SIMD_GROUPS SIMD groups of 32 lanes.
+template <uint D>
+inline device float *gemma4_prompt_carry(device float *carry, constant PromptPart &part, uint head, uint first_token,
+                                         uint simd_group, uint lane) {
+    const ulong record =
+        ((ulong(head) * part.token_groups + first_token / 16) * NAX_SIMD_GROUPS + simd_group) * 32 + lane;
+    return carry + record * (4 + D / 32 / NAX_SIMD_GROUPS * 16);
+}
+
 // **The prompt: sixteen query rows (consecutive positions of one seat) of one head a threadgroup, its four SIMD groups
 // sharing them** (2026-12-04). The walk takes the chunks two at a time: each SIMD group computes the scores of one
 // 32-position sub-block of the pair (`chunk_score_block`) into threadgroup memory, then every group reads all four and
@@ -2265,6 +2277,8 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     constant PagedAttentionParams &params [[buffer(5)]],
                                     constant Gemma4Reading &reading [[buffer(6)]],
                                     device half *half_output [[buffer(7)]],
+                                    constant PromptPart &part [[buffer(8)]],
+                                    device float *carry [[buffer(9)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -2335,14 +2349,33 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     }
     float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
     float row_sum[2] = {0.0f, 0.0f};
+    // **a part after the first resumes** what this lane stored at the part before it (`gemma4_prompt_carry`)
+    if (!(part.flags & PART_FIRST)) {
+        device const float *from = gemma4_prompt_carry<D>(carry, part, head, first_token, simd_group, lane);
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            row_max[ri] = from[ri];
+            row_sum[ri] = from[2 + ri];
+        }
+        #pragma unroll
+        for (uint c = 0; c < OWN_GROUPS; ++c) {
+            #pragma unroll
+            for (uint e = 0; e < 16; ++e) {
+                accumulated[c][e] = from[4 + c * 16 + e];
+            }
+        }
+    }
     const float scale2 = params.scale * 1.44269504089f;
-    // the walk's first chunk: the one that holds the lowest position its first row sees
-    const uint walk_first =
-        gemma4_low(params.history + first_token + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS;
-    for (uint pair_first = walk_first; pair_first < own_limit; pair_first += 2 * CHUNK_POSITIONS) {
+    // the walk's first chunk: the one that holds the lowest position its first row sees, or the part's first; its end
+    // the part's (a resident dispatch's part is every chunk)
+    const uint walk_first = max(
+        gemma4_low(params.history + first_token + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS,
+        part.chunk_begin);
+    const uint part_limit = min(own_limit, part.chunk_end);
+    for (uint pair_first = walk_first; pair_first < part_limit; pair_first += 2 * CHUNK_POSITIONS) {
         // this group's sub-block of the pair: chunk simd_group / 2, sub-block simd_group % 2
         const uint job_chunk = pair_first + (simd_group >> 1) * CHUNK_POSITIONS;
-        if (job_chunk < own_limit) {
+        if (job_chunk < part_limit) {
             float s[16];
             chunk_score_block<D, decltype(rows), true, false, NoStage, true, PromptQuery>(
                 q_frag, rows, kv_head, job_chunk + 32 * (simd_group & 1), total_positions, low, visible, scale2, fm,
@@ -2357,7 +2390,7 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
 #endif
         for (uint taken = 0; taken < 2; ++taken) {
             const uint chunk_first = pair_first + taken * CHUNK_POSITIONS;
-            if (chunk_first >= own_limit) {
+            if (chunk_first >= part_limit) {
                 break;
             }
             float s[2][16];
@@ -2440,6 +2473,23 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #endif
     }
+    // **a part before the last stores** its running maximum, sum and accumulation in place of the output
+    if (!(part.flags & PART_LAST)) {
+        device float *to = gemma4_prompt_carry<D>(carry, part, head, first_token, simd_group, lane);
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            to[ri] = row_max[ri];
+            to[2 + ri] = row_sum[ri];
+        }
+        #pragma unroll
+        for (uint c = 0; c < OWN_GROUPS; ++c) {
+            #pragma unroll
+            for (uint e = 0; e < 16; ++e) {
+                to[4 + c * 16 + e] = accumulated[c][e];
+            }
+        }
+        return;
+    }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
         if (row_token[ri] < params.tokens) {
@@ -2488,7 +2538,8 @@ kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
     const uint positions = params.history + row_index + 1;
     const uint chunk_first = chunk * CHUNK_POSITIONS;
     const uint row_low = gemma4_low(positions, reading.window);
-    if (chunk_first >= positions || chunk_first + CHUNK_POSITIONS <= row_low || kv_head >= params.kv_heads) {
+    if (chunk_first >= positions || chunk_first + CHUNK_POSITIONS <= row_low || kv_head >= params.kv_heads ||
+        chunk_first < params.part_begin || chunk_first >= params.part_end) {
         return;
     }
     const Exchange exchange = EXCHANGE_FOR(simd_group);
@@ -2649,6 +2700,7 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
         device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                \
         device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]], \
         constant Gemma4Reading &reading [[buffer(6)]], device half *half_output [[buffer(7)]],       \
+        constant PromptPart &part [[buffer(8)]], device float *carry [[buffer(9)]],                  \
         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],       \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define GEMMA4_ATTENTION_INSTANCES(width)                                                            \

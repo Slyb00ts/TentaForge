@@ -1347,6 +1347,14 @@ pub const fn prompt_carry_bytes(query_heads: usize, tokens: usize, width: usize)
     query_heads * tokens.div_ceil(16) * 32 * (4 + width / 2) * std::mem::size_of::<f32>()
 }
 
+/// **The carry Gemma 4's prompt walk keeps between two parts of a span** (`gemma4_prompt_carry`): `query_heads` heads
+/// of `tokens.div_ceil(16)` threadgroups of four SIMD groups of 32 lanes, each lane four floats and an eighth of a head
+/// of `width` of accumulation.
+#[must_use]
+pub const fn gemma4_prompt_carry_bytes(query_heads: usize, tokens: usize, width: usize) -> usize {
+    query_heads * tokens.div_ceil(16) * 4 * 32 * (4 + width / 8) * std::mem::size_of::<f32>()
+}
+
 /// `tokens` rows of `row_elements` `f32`s appended to a paged half cache at positions
 /// `first_position ..`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

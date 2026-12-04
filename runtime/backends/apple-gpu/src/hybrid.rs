@@ -1285,6 +1285,7 @@ impl HybridEngine {
             &self.pool,
             (self.widths.query_heads, self.widths.head_dim),
             rows,
+            crate::shape::prompt_carry_bytes,
         )?);
         Ok(())
     }

@@ -1057,3 +1057,183 @@ fn gemma4_prompt_walk_speed() {
         }
     }
 }
+
+/// The part cuts of the split roads: whole chunks, the last part open (`u32::MAX`), every one of them past a row's
+/// reach writing nothing.
+const PART_CUTS: [u32; 5] = [0, 64, 192, 512, 704];
+
+/// The part `[begin, end)` of the cut at `index`, the last open.
+fn part_of(index: usize) -> (u32, u32) {
+    let end = PART_CUTS.get(index + 1).copied().unwrap_or(u32::MAX);
+    (PART_CUTS[index], end)
+}
+
+/// **`seat`'s table for one part**: every block wholly outside `[begin, end)` mapped to the pool's `poison` block (NaN
+/// keys and values), so a kernel that reads past its part answers NaN, and one that writes records past its part
+/// writes NaN ones (the stream window's road: a part's table maps only what the window holds).
+fn part_table(
+    device: &MetalDevice,
+    pool: &Pool,
+    seat: usize,
+    (begin, end): (u32, u32),
+    poison: u32,
+) -> MetalBuffer {
+    let table: Vec<u8> = pool.tables[seat]
+        .iter()
+        .enumerate()
+        .map(|(index, &block)| {
+            let first = (index * BLOCK) as u64;
+            let inside = first + BLOCK as u64 > u64::from(begin) && first < u64::from(end);
+            if inside { block } else { poison }
+        })
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    filled(device, &table)
+}
+
+/// **The prompt walk over `run` in the parts of [`PART_CUTS`]**, a carry between them, the half copy written by the
+/// last.
+fn prompt_rows_in_parts(
+    opened: &Opened,
+    (pool, buffers, poison): (&Pool, &PoolBuffers, u32),
+    reading: Reading,
+    (seat, first, last): (usize, usize, usize),
+    queries: &[f32],
+) -> Vec<f32> {
+    let Opened {
+        device, kernels, ..
+    } = opened;
+    let shape = shape_of(pool, reading, first, last - first + 1);
+    let query = filled(device, &f32_bytes(queries));
+    let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+    let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
+    let carry_bytes = crate::kernels::gemma4_prompt_carry_bytes(shape);
+    let mut carry = filled(device, &f32_bytes(&vec![f32::NAN; carry_bytes / 4]));
+    for index in 0..PART_CUTS.len() {
+        let (begin, end) = part_of(index);
+        let table = part_table(device, pool, seat, (begin, end), poison);
+        let part =
+            crate::kernels::PromptPart::of(begin, end, index == 0, end == u32::MAX, shape.tokens());
+        let carry_view =
+            crate::device::MetalViewMut::new(&mut carry, 0, carry_bytes).expect("the carry");
+        device
+            .run(&[kernels
+                .gemma4_attention_prompt_in_part(
+                    shape,
+                    (&query, &table),
+                    (&buffers.keys, &buffers.values),
+                    (&mut output, Some(&mut copy)),
+                    (part, Some(carry_view)),
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+    }
+    let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
+    device
+        .run(&[kernels
+            .convert_f16(queries.len() as u32, &output, &mut converted)
+            .expect("a conversion")])
+        .expect("it runs");
+    assert_eq!(
+        copy.as_bytes(),
+        converted.as_bytes(),
+        "the half copy of the parts"
+    );
+    read_f32s(&output)
+}
+
+/// **The decode partials over `run` in the parts of [`PART_CUTS`]**, one partials buffer, then the one combine.
+fn decode_rows_in_parts(
+    opened: &Opened,
+    (pool, buffers, poison): (&Pool, &PoolBuffers, u32),
+    reading: Reading,
+    (seat, first, last): (usize, usize, usize),
+    queries: &[f32],
+) -> Vec<f32> {
+    let Opened {
+        device, kernels, ..
+    } = opened;
+    let shape = shape_of(pool, reading, first, last - first + 1);
+    let query = filled(device, &f32_bytes(queries));
+    let mut partials = filled(
+        device,
+        &f32_bytes(&vec![f32::NAN; shape.partials_bytes() / 4]),
+    );
+    let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+    for index in 0..PART_CUTS.len() {
+        let (begin, end) = part_of(index);
+        let table = part_table(device, pool, seat, (begin, end), poison);
+        device
+            .run(&[kernels
+                .gemma4_attention_partials_in_part(
+                    shape,
+                    (&query, &table),
+                    (&buffers.keys, &buffers.values),
+                    &mut partials,
+                    (begin, end),
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+    }
+    device
+        .run(&[kernels
+            .gemma4_attention_combine(shape, &partials, &mut output)
+            .expect("a dispatch")])
+        .expect("it runs");
+    read_f32s(&output)
+}
+
+/// **Gemma 4's attention in parts answers the whole span's bits** (ADR-0069 B3, the stream window's road): the prompt
+/// walk over the parts of [`PART_CUTS`] with a carry between them, and the decode partials of each part into one buffer
+/// before the one combine, each give every row of every run the bits of the one resident dispatch, on a sliding layer
+/// (a part wholly below a row's window carries it unchanged) and a full layer, E2B's layout.
+///
+/// Each part reads through a table whose blocks outside the part are a block of NaN keys and values, as the stream
+/// window maps only the blocks it holds: a part that reads or writes past its own chunks answers NaN.
+///
+/// **Mutation.** A part after the first that starts from nothing (the carry not read) moves every row whose window
+/// reaches back past the first cut; a decode part that writes the records of chunks outside its part (the part bound
+/// dropped from `gemma4_attention_partials`) writes NaN records over the good ones and moves the rows that read them.
+#[test]
+#[ignore = "opens the Metal device"]
+fn the_gemma4_attention_in_parts_answers_the_whole_spans_bits() {
+    let opened = &open!();
+    let (shape, rows) = layout(35, 15, 1);
+    for layer in [0_usize, 4, 19] {
+        let reading = reading(&shape, &rows, layer);
+        // one block more than the seats hold: the poison block, NaN keys and values
+        let mut pool = Pool::new(
+            rows.row_elements(),
+            129,
+            &[8, 50, 70],
+            0x6e4a_b000 + layer as u64,
+        );
+        let held: std::collections::BTreeSet<u32> = pool.tables.iter().flatten().copied().collect();
+        let poison = (0..129_u32)
+            .find(|block| !held.contains(block))
+            .expect("a free block");
+        let span = pool.row * BLOCK;
+        for side in [&mut pool.keys, &mut pool.values] {
+            side[poison as usize * span..][..span].fill(0x7e00);
+        }
+        let buffers = PoolBuffers::new(&opened.device, &pool);
+        let mut moved = 0;
+        for (index, run) in RUNS.into_iter().enumerate() {
+            let q = queries(run.2 - run.1 + 1, reading, (layer * 10 + index) as u64 + 7);
+            let whole = prompt_rows(opened, (&pool, &buffers), reading, run, &q);
+            moved += differing(
+                &prompt_rows_in_parts(opened, (&pool, &buffers, poison), reading, run, &q),
+                &whole,
+            );
+            moved += differing(
+                &decode_rows_in_parts(opened, (&pool, &buffers, poison), reading, run, &q),
+                &decode_rows(opened, (&pool, &buffers), reading, run, &q),
+            );
+        }
+        println!(
+            "gemma4_attention_in_parts layer={layer} head={} window={:?} differing={moved}",
+            reading.head, reading.window
+        );
+        assert_eq!(moved, 0, "layer {layer}");
+    }
+}

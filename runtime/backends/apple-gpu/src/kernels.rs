@@ -3673,16 +3673,7 @@ impl KernelSet {
         partials: impl KernelOutput<'a>,
         (begin, end): (u32, u32),
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let chunk = ATTENTION_CHUNK_POSITIONS as u32;
-        if !begin.is_multiple_of(chunk)
-            || (end != u32::MAX && !end.is_multiple_of(chunk))
-            || end <= begin
-        {
-            return Err(MetalError::InvalidShape {
-                kernel: "attention_chunk_partials",
-                reason: format!("a part [{begin}, {end}) not of whole chunks of {chunk}"),
-            });
-        }
+        admit_chunk_part((begin, end), "attention_chunk_partials")?;
         if !Self::attention_chunk_serves(shape)
             || paging.row_elements() != shape.kv_heads() * shape.width()
         {
@@ -3905,6 +3896,11 @@ impl KernelSet {
 
     /// The words of `ChunkParams` for `shape` (scale one, every chunk).
     fn gemma4_chunk_words(shape: Gemma4AttentionShape) -> Vec<u8> {
+        Self::gemma4_chunk_words_in(shape, (0, u32::MAX))
+    }
+
+    /// The words of `ChunkParams` for `shape` (scale one), the chunks of positions `[begin, end)` alone.
+    fn gemma4_chunk_words_in(shape: Gemma4AttentionShape, (begin, end): (u32, u32)) -> Vec<u8> {
         words(&[
             shape.query_heads(),
             shape.kv_heads(),
@@ -3914,8 +3910,8 @@ impl KernelSet {
             shape.tokens(),
             shape.paging().block_positions(),
             shape.chunks() as u32,
-            0,
-            u32::MAX,
+            begin,
+            end,
         ])
     }
 
@@ -3951,7 +3947,52 @@ impl KernelSet {
         output: impl KernelOutput<'a>,
         half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        // the one part that is the whole span, first and last: the carry is neither read nor written
+        self.gemma4_attention_prompt_in_part(
+            shape,
+            (query, table),
+            (keys, values),
+            (output, half),
+            (PromptPart::whole(shape.tokens()), None),
+        )
+    }
+
+    /// **Gemma 4's prompt attention over one part of its span** (ADR-0069 B3: a span past the stream window, attended
+    /// part by part through the window's table): the positions `part` holds, a part after the first resuming what the
+    /// one before it stored in `carry` and a part before the last storing there in place of the output (and of the half
+    /// copy). Parts of whole chunks, in order, give every row the bits of [`Self::gemma4_attention_prompt`]: every chunk
+    /// runs the same instructions on the same floats in the same ascending order whatever the parts.
+    ///
+    /// # Errors
+    /// As [`Self::gemma4_attention_prompt`], a part not of whole chunks or of another row count, a part of a span with
+    /// no carry, and a carry shorter than [`gemma4_prompt_carry_bytes`].
+    pub fn gemma4_attention_prompt_in_part<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (output, half): (impl KernelOutput<'a>, Option<impl KernelOutput<'a>>),
+        (part, carry): (PromptPart, Option<crate::device::MetalViewMut<'a>>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
         let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_prompt")?;
+        part.admit_rows(shape.tokens(), "gemma4_attention_prompt")?;
+        let carry = match carry {
+            Some(carry) => {
+                at_least(
+                    "carry",
+                    KernelOutput::byte_len(&carry),
+                    gemma4_prompt_carry_bytes(shape),
+                )?;
+                carry.bind()
+            }
+            None if part.is_whole() => MetalBinding::Inline(vec![0; 4]),
+            None => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "gemma4_attention_prompt",
+                    reason: "a part of a span with no carry".to_owned(),
+                });
+            }
+        };
         Self::admit_gemma4_reads(
             shape,
             query.byte_len(),
@@ -3991,6 +4032,13 @@ impl KernelSet {
                 ])),
                 MetalBinding::Inline(words(&shape.reading_words())),
                 half,
+                MetalBinding::Inline(words(&[
+                    part.chunk_begin,
+                    part.chunk_end,
+                    part.flags,
+                    part.token_groups,
+                ])),
+                carry,
             ],
             // a threadgroup a head's sixteen rows, its four SIMD groups sharing them
             [
@@ -4016,6 +4064,31 @@ impl KernelSet {
         (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
         partials: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.gemma4_attention_partials_in_part(
+            shape,
+            (query, table),
+            (keys, values),
+            partials,
+            (0, u32::MAX),
+        )
+    }
+
+    /// **The decode partials of the chunks of positions `[begin, end)` alone** (ADR-0069 B3: a span past the stream
+    /// window, attended part by part): a chunk outside writes no record, so parts of whole chunks run in order over one
+    /// partials buffer leave it as [`Self::gemma4_attention_partials`] leaves it, and the one combine after the last
+    /// gives every row the resident bits.
+    ///
+    /// # Errors
+    /// As [`Self::gemma4_attention_partials`], and a part not of whole chunks.
+    pub fn gemma4_attention_partials_in_part<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        partials: impl KernelOutput<'a>,
+        (begin, end): (u32, u32),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        admit_chunk_part((begin, end), "gemma4_attention_partials")?;
         let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_partials")?;
         Self::admit_gemma4_reads(
             shape,
@@ -4040,7 +4113,7 @@ impl KernelSet {
                 values.bind(),
                 partials.bind(),
                 table.bind(),
-                MetalBinding::Inline(Self::gemma4_chunk_words(shape)),
+                MetalBinding::Inline(Self::gemma4_chunk_words_in(shape, (begin, end))),
                 MetalBinding::Inline(words(&shape.reading_words())),
             ],
             [
@@ -5107,6 +5180,38 @@ mod token_tile_tests {
     }
 }
 
+/// **Refuses a part `[begin, end)` the kernels would misread** (ADR-0069 B3): a start inside a chunk, an end inside one
+/// (but the span's end, `u32::MAX`), or an empty part, for the kernel named `kernel`.
+///
+/// # Errors
+/// [`MetalError::InvalidShape`] naming the part.
+fn admit_chunk_part((begin, end): (u32, u32), kernel: &'static str) -> Result<(), MetalError> {
+    let chunk = ATTENTION_CHUNK_POSITIONS as u32;
+    if !begin.is_multiple_of(chunk)
+        || (end != u32::MAX && !end.is_multiple_of(chunk))
+        || end <= begin
+    {
+        return Err(MetalError::InvalidShape {
+            kernel,
+            reason: format!("a part [{begin}, {end}) not of whole chunks of {chunk}"),
+        });
+    }
+    Ok(())
+}
+
+/// **The carry Gemma 4's prompt walk keeps between two parts of a span** (`gemma4_attention_prompt`'s
+/// `gemma4_prompt_carry`): each threadgroup's sixteen rows of each head, its four SIMD groups of 32 lanes, each lane four
+/// floats and its group's quarter of the accumulation, an eighth of a head. One figure (`crate::shape`'s) for the
+/// kernel's admission and for the stream window's price (`crate::pool_copies::stream_window_bytes`).
+#[must_use]
+pub const fn gemma4_prompt_carry_bytes(shape: Gemma4AttentionShape) -> usize {
+    crate::shape::gemma4_prompt_carry_bytes(
+        shape.query_heads() as usize,
+        shape.tokens() as usize,
+        shape.width() as usize,
+    )
+}
+
 /// **A part of a seat's span the prompt's attention holds** (the kernels' `PromptPart`; ADR-0069 B3): the positions
 /// `[chunk_begin, chunk_end)`, whole chunks of [`ATTENTION_CHUNK_POSITIONS`], and whether it is the span's first part
 /// (its rows start from nothing) and its last (their output is written). Between two parts each SIMD group's lanes
@@ -5154,6 +5259,24 @@ impl PromptPart {
         self.chunk_begin == 0 && self.flags == Self::FIRST | Self::LAST
     }
 
+    /// **Refuses a part of whole chunks of another row count**, for a kernel of `tokens` rows named `kernel`.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] naming the part.
+    pub fn admit_rows(&self, tokens: u32, kernel: &'static str) -> Result<(), MetalError> {
+        admit_chunk_part((self.chunk_begin, self.chunk_end), kernel)?;
+        if self.token_groups != tokens.div_ceil(16) {
+            return Err(MetalError::InvalidShape {
+                kernel,
+                reason: format!(
+                    "a part [{}, {}) of {} token groups for {tokens} rows",
+                    self.chunk_begin, self.chunk_end, self.token_groups
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// **The carry's bytes for `shape`**: each SIMD group of sixteen rows of each head, 32 lanes of four floats and
     /// half a head of accumulation.
     #[must_use]
@@ -5171,29 +5294,7 @@ impl PromptPart {
     /// # Errors
     /// [`MetalError::InvalidShape`] naming the part.
     pub fn admit(&self, shape: AttentionShape) -> Result<(), MetalError> {
-        let chunk = ATTENTION_CHUNK_POSITIONS as u32;
-        let refuse = |reason: String| MetalError::InvalidShape {
-            kernel: "attention_prefill_paged",
-            reason,
-        };
-        if !self.chunk_begin.is_multiple_of(chunk)
-            || (self.chunk_end != u32::MAX && !self.chunk_end.is_multiple_of(chunk))
-        {
-            return Err(refuse(format!(
-                "a part [{}, {}) not of whole chunks of {chunk}",
-                self.chunk_begin, self.chunk_end
-            )));
-        }
-        if self.chunk_end <= self.chunk_begin || self.token_groups != shape.tokens().div_ceil(16) {
-            return Err(refuse(format!(
-                "a part [{}, {}) of {} token groups for {} rows",
-                self.chunk_begin,
-                self.chunk_end,
-                self.token_groups,
-                shape.tokens()
-            )));
-        }
-        Ok(())
+        self.admit_rows(shape.tokens(), "attention_prefill_paged")
     }
 }
 

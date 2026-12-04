@@ -265,8 +265,8 @@ impl StreamWindow {
 
     /// **The window an engine cuts with its pool's disk store** (the dense and the hybrid engine alike): the blocks of
     /// [`crate::pool_copies::STREAM_WINDOW_POSITIONS`] positions of one attention layer, keys and values, and the
-    /// prompt's carry for a pass of `rows` rows of `heads` (query heads, head width) (the plan's pass, the widest a seat
-    /// past the window steps at once); the working set prices the same figures (`crate::pool_copies::stream_window_bytes`).
+    /// prompt's carry for a pass of `rows` rows of `heads` (query heads, head width) by `carry_bytes` (the plan's pass,
+    /// the widest a seat past the window steps at once; Gemma 4's carry at its widest head); the working set prices the same figures (`crate::pool_copies::stream_window_bytes`).
     ///
     /// # Errors
     /// As [`Self::cut`].
@@ -275,6 +275,7 @@ impl StreamWindow {
         pool: &SeatPool,
         (query_heads, head_width): (usize, usize),
         rows: usize,
+        carry_bytes: fn(usize, usize, usize) -> usize,
     ) -> AppleResult<Self> {
         let slots = crate::pool_copies::STREAM_WINDOW_POSITIONS
             / u64::from(crate::engine::CACHE_BLOCK_POSITIONS);
@@ -283,7 +284,7 @@ impl StreamWindow {
             pool,
             u32::try_from(slots).map_err(|_| AppleRefusal::OutOfRange)?,
             u32::try_from(rows).map_err(|_| AppleRefusal::OutOfRange)?,
-            crate::shape::prompt_carry_bytes(query_heads, rows, head_width),
+            carry_bytes(query_heads, rows, head_width),
         )
     }
 
