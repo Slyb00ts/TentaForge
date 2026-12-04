@@ -1098,8 +1098,8 @@ fn begin_is_admitted_after_file_cache_fills_the_free_list() {
     let page = page();
     let charge = executor::planned_control_charge(page).expect("a charge");
     assert_eq!(
-        charge, 5_259_264,
-        "the six fixed tables (321 pages of 16 KiB: 1,024 slots each of the load, acknowledgement, sealed-model, workspace and engine records and of the (u64, u64) table, 128, 9, 125, 8, 49 and 2 pages; 304 at aad2dda5f, before the resident metadata held the post-norm and Gemma 4 layouts (28dd303aa, 6ec73a0d7, 5e69749a4), the load precision the disk tier's seal (0254708a2) and a card's job table what it gave its queue up for (b8c9c83da); 303 at e4f2b5a5a, 284 before ADR-0069 B3's commits, 269 before an engine record held its group 44 moves, 211 and 168 before the records grew, 6,045,696 on the M4 before the engines were boxed)"
+        charge, 5_357_568,
+        "the six fixed tables (327 pages of 16 KiB: 1,024 slots each of the load, acknowledgement, sealed-model, workspace and engine records and of the (u64, u64) table, 128, 9, 125, 8, 55 and 2 pages; 321 before an engine record held its chained rounds' book, 88 bytes a slot (ded115144); 304 at aad2dda5f, before the resident metadata held the post-norm and Gemma 4 layouts (28dd303aa, 6ec73a0d7, 5e69749a4), the load precision the disk tier's seal (0254708a2) and a card's job table what it gave its queue up for (b8c9c83da); 303 at e4f2b5a5a, 284 before ADR-0069 B3's commits, 269 before an engine record held its group 44 moves, 211 and 168 before the records grew, 6,045,696 on the M4 before the engines were boxed)"
     );
     let refused_before = |counts: &crate::placement::OsPageCounts| {
         counts.free.saturating_sub(counts.free_target) * page < charge

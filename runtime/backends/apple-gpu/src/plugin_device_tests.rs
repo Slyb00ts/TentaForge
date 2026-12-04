@@ -495,6 +495,9 @@ fn every_offered_new_work_function_is_refused_while_draining() {
     let sampled_rows = tables.sampled_rows.table;
     let shared_weights = tables.shared_graph_weights.table;
     let seat_lifecycle = tables.seat_lifecycle.table;
+    // Group 41 (ADR-0013 amendments of ABI 44 and 70) and group 48 (ABI 72).
+    let chained = tables.chained_greedy.table;
+    let chunk_run = tables.prompt_chunk_run.table;
     let (backend, device) = raw_opened();
     let mut allocation = 0_u64;
     assert_eq!(
@@ -1329,6 +1332,66 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                     &seat_context,
                     &window,
                     1,
+                )
+            }
+            // ABI group 41: a chained round enqueued, greedy or with sampled picks, is new work.
+            GroupFunction::EnqueueStepGreedy | GroupFunction::EnqueueStepPicks => {
+                let steps = [tenta_device::plugin::repr::ChainedStepRepr {
+                    struct_size: std::mem::size_of::<tenta_device::plugin::repr::ChainedStepRepr>(),
+                    slot: 0,
+                    token: 1,
+                    position: 0,
+                    token_source: 0,
+                    reserved: 0,
+                }];
+                if function == GroupFunction::EnqueueStepGreedy {
+                    (chained.enqueue_step_greedy.expect("f"))(
+                        tenta_device::plugin::repr::ExecutableHandle::NULL,
+                        &seat_context,
+                        SliceRepr::of(&steps),
+                        1,
+                    )
+                } else {
+                    let kinds = [1_u8];
+                    let params = [tenta_device::plugin::repr::SamplingParamsRepr {
+                        temperature: 1.0,
+                        top_p: 1.0,
+                        top_k: 0,
+                        soft_cap: 0.0,
+                        seed: 1,
+                        position: 0,
+                    }];
+                    (chained.enqueue_step_picks.expect("f"))(
+                        tenta_device::plugin::repr::ExecutableHandle::NULL,
+                        &seat_context,
+                        SliceRepr::of(&steps),
+                        SliceRepr::of(&kinds),
+                        SliceRepr::of(&params),
+                        1,
+                    )
+                }
+            }
+            // ABI group 48: a seat's prompt chunks in one word are new work.
+            GroupFunction::PrefillChunkRun => {
+                let mut completed = 0_u64;
+                let tokens = [1_u32];
+                let chunks = [tenta_device::plugin::repr::PrefillChunkRepr {
+                    struct_size: std::mem::size_of::<tenta_device::plugin::repr::PrefillChunkRepr>(
+                    ),
+                    slot: 0,
+                    decides: 1,
+                    first_position: 0,
+                    tokens: SliceRepr::of(&tokens),
+                    prompt_end: 1,
+                }];
+                let mut row = [0.0_f32; 1];
+                let rows = [tenta_device::plugin::repr::MutSliceRepr::of(&mut row)];
+                (chunk_run.prefill_chunk_run.expect("f"))(
+                    tenta_device::plugin::repr::ExecutableHandle::NULL,
+                    &seat_context,
+                    SliceRepr::of(&chunks),
+                    SliceRepr::of(&rows),
+                    &raw mut completed,
                 )
             }
             other => panic!("{other} is offered new work this test does not drive"),
