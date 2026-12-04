@@ -836,13 +836,16 @@ mod tests {
             "the key and value norms and the attention reach the pool"
         );
         // the pool-reading kernels are pushed by the reading push alone, every time
-        // (the attention's program is the layer's kind's over its place's row, bound once and pushed by the reading push)
+        // (the attention's program is the layer's shape's, chosen once at the load, a shape no program holds refused
+        // there, and pushed by the reading push)
         let flat = program.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(flat.matches("Gemma4Kernel::AttentionTiled").count(), 0);
+        assert_eq!(flat.matches("tiled_attention(TiledShape {").count(), 1);
         assert!(flat.contains(
-            "let attention = tiled_attention(sliding, pool_place.row_bytes) .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
+            "let attention = layer_attention(block, row, rows.row_elements()) .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
         ));
-        assert_eq!(flat.matches(" attention,").count(), 1);
+        assert!(flat.contains("(layer.kv_heads, layer.values_from_keys, layer.attention)"));
+        assert_eq!(flat.matches("push_reading( attention,").count(), 1);
         assert!(flat.contains("self.runner.push_reading( attention,"));
         // (the norms that write the pool: the key's gated on the load, the value's beside it)
         assert!(flat.contains("self.runner.push_reading( Gemma4Kernel::Norm, keys.workgroups(),"));

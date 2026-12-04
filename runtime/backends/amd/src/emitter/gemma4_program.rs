@@ -25,7 +25,7 @@ use crate::kernels::program::Program;
 /// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
 const NORM_KERNARG_BYTES: u16 = 128;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
-pub(crate) const GEMMA4_NORM_WIDEST: u64 = 2560;
+pub(crate) const GEMMA4_NORM_WIDEST: u64 = 3840;
 /// The GELU gate's argument block and workgroup.
 const GELU_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
@@ -86,13 +86,17 @@ pub(crate) enum Gemma4Kernel {
     /// The sliding and the full layers' attention over two key heads (E4B), a pool row of 1,024 halves.
     AttentionTiledSlidingKv2,
     AttentionTiledFullKv2,
+    /// The 12B's sliding layers' attention (sixteen heads over eight key heads, a window of 1,024) and its full
+    /// layers' (sixteen heads over one key head), a pool row of 2,048 halves.
+    AttentionTiledSlidingQ16Kv8,
+    AttentionTiledFullQ16Kv1,
     /// The final logit soft-cap of a sampled row (ABI 71, ADR-0016 amendment of 2026-12-02 decision 8):
     /// `tenta_numerics::tenta_soft_cap` in place, before the row's sampled pick.
     SoftCap,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -115,6 +119,8 @@ impl Gemma4Kernel {
         Self::AttentionTiledFull,
         Self::AttentionTiledSlidingKv2,
         Self::AttentionTiledFullKv2,
+        Self::AttentionTiledSlidingQ16Kv8,
+        Self::AttentionTiledFullQ16Kv1,
         Self::SoftCap,
     ];
 
@@ -160,12 +166,14 @@ impl Gemma4Kernel {
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
-            Self::AttentionTiledSliding | Self::AttentionTiledSlidingKv2 => {
+            Self::AttentionTiledSliding
+            | Self::AttentionTiledSlidingKv2
+            | Self::AttentionTiledSlidingQ16Kv8 => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
             }
-            Self::AttentionTiledFull | Self::AttentionTiledFullKv2 => {
-                64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16
-            }
+            Self::AttentionTiledFull
+            | Self::AttentionTiledFullKv2
+            | Self::AttentionTiledFullQ16Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -195,7 +203,9 @@ impl Gemma4Kernel {
             Self::AttentionTiledSliding
             | Self::AttentionTiledFull
             | Self::AttentionTiledSlidingKv2
-            | Self::AttentionTiledFullKv2 => TILED_KERNARG_BYTES,
+            | Self::AttentionTiledFullKv2
+            | Self::AttentionTiledSlidingQ16Kv8
+            | Self::AttentionTiledFullQ16Kv1 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -210,11 +220,13 @@ impl Gemma4Kernel {
             // a workgroup's values on their way to the tile
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // the walk's exchange of partial scores, then the fold, in the same bytes
-            Self::AttentionTiledFull | Self::AttentionTiledFullKv2 => GEMMA4_FULL_GROUP_SEGMENT,
+            Self::AttentionTiledFull
+            | Self::AttentionTiledFullKv2
+            | Self::AttentionTiledFullQ16Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
             // the sliding walk's fold
-            Self::AttentionTiledSliding | Self::AttentionTiledSlidingKv2 => {
-                GEMMA4_SLIDING_GROUP_SEGMENT
-            }
+            Self::AttentionTiledSliding
+            | Self::AttentionTiledSlidingKv2
+            | Self::AttentionTiledSlidingQ16Kv8 => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -231,6 +243,8 @@ impl Gemma4Kernel {
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
             Self::AttentionTiledSlidingKv2 => b"tf.gemma4.att_slide2",
             Self::AttentionTiledFullKv2 => b"tf.gemma4.att_full2",
+            Self::AttentionTiledSlidingQ16Kv8 => b"tf.gemma4.att_s16k8",
+            Self::AttentionTiledFullQ16Kv1 => b"tf.gemma4.att_f16k1",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -258,6 +272,10 @@ impl Gemma4Kernel {
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
             Self::AttentionTiledSlidingKv2 => emitter.emit_gemma4_attention_tiled_sliding_kv2(),
             Self::AttentionTiledFullKv2 => emitter.emit_gemma4_attention_tiled_full_kv2(),
+            Self::AttentionTiledSlidingQ16Kv8 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q16_kv8()
+            }
+            Self::AttentionTiledFullQ16Kv1 => emitter.emit_gemma4_attention_tiled_full_q16_kv1(),
             _ => unreachable!("a dense program is built above"),
         }
     }
@@ -328,7 +346,7 @@ impl NormArguments {
             || width > GEMMA4_NORM_WIDEST
         {
             return Err(Gemma4ArgumentError(
-                "a Gemma 4 norm of no segment or of a width not a multiple of 256 up to 2560",
+                "a Gemma 4 norm of no segment or of a width not a multiple of 256 up to 3840",
             ));
         }
         below_offsets(
@@ -927,11 +945,18 @@ pub(crate) const GEMMA4_FULL_GROUP_SEGMENT: u32 = 34816;
 pub(crate) const GEMMA4_FULL_WALK_GROUPS: u32 = 2;
 /// gfx1201's sliding layers' workgroups a walk (kernel-forge's `GEMMA4_SLIDING_WALK_GROUPS`, emitted into the program).
 pub(crate) const GEMMA4_SLIDING_WALK_GROUPS: u32 = 2;
-/// **Bytes of the region the spread walks publish through** (kernel-forge's `GEMMA4_SPREAD_REGION_BYTES`): each
-/// workgroup's sums at its wave rows, their maxima and totals, and a counter a tile, head and half, the larger of the
-/// two programs' layouts. The card's memory; the counters zero when a dispatch starts (the last arrival sets its
-/// counter back).
-pub(crate) const GEMMA4_SPREAD_REGION_BYTES: u64 = 8470528;
+/// **Bytes a query head takes of the region the spread walks publish through** (kernel-forge's
+/// `gemma4_spread_region_bytes(1)`): each workgroup's sums at its wave rows, their maxima and totals, and a counter a
+/// tile, head and half, the larger of a model's two programs' layouts. Every part is a multiple of the heads, so a
+/// model's region is [`gemma4_spread_region_bytes`]. The card's memory; the counters zero when a dispatch starts (the
+/// last arrival sets its counter back).
+pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
+
+/// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 8,470,528, the 12B's
+/// sixteen twice that.
+pub(crate) const fn gemma4_spread_region_bytes(heads: u32) -> u64 {
+    heads as u64 * GEMMA4_SPREAD_REGION_BYTES_A_HEAD
+}
 
 /// gfx1201's sliding waves (kernel-forge's `GEMMA4_SLIDING_WALK_WAVES`, emitted into the program).
 pub(crate) const GEMMA4_SLIDING_WALK_WAVES: u32 = 4;
@@ -981,9 +1006,13 @@ impl TiledAttentionRecord {
                 "a tiled attention record of one to a slot's rows",
             ));
         }
-        if tiled_attention(true, place.row_bytes).is_none() {
+        if !(Gemma4Kernel::ALL.into_iter().any(|kernel| {
+            kernel
+                .tiled_shape()
+                .is_some_and(|shape| u64::from(shape.row_halves) * 2 == place.row_bytes)
+        })) {
             return Err(Gemma4ArgumentError(
-                "a tiled attention over a pool row of 512 or 1,024 halves",
+                "a tiled attention over a pool row a program reads",
             ));
         }
         let first = u32::try_from(first)
@@ -1036,30 +1065,59 @@ impl TiledAttentionRecord {
     }
 }
 
-/// **The tiled attention a layer's pool row is read by**: a `tenta_pool_runtime::KvRows` row is a full layer's keys,
-/// 512 halves a key head, so its width names the key heads (E2B's one at 1,024 bytes, E4B's two at 2,048); `sliding`
-/// the sliding layers' program, else the full layers'. `None` for a row no program reads.
-pub(crate) const fn tiled_attention(sliding: bool, row_bytes: u64) -> Option<Gemma4Kernel> {
-    Some(match (sliding, row_bytes) {
-        (true, 1024) => Gemma4Kernel::AttentionTiledSliding,
-        (false, 1024) => Gemma4Kernel::AttentionTiledFull,
-        (true, 2048) => Gemma4Kernel::AttentionTiledSlidingKv2,
-        (false, 2048) => Gemma4Kernel::AttentionTiledFullKv2,
-        _ => return None,
-    })
+/// **The shape a tiled attention program is written for** (a row of kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`): the
+/// query heads, the layer's key heads, a sliding layer's window (`None` a full layer's) and the halves of a
+/// `tenta_pool_runtime::KvRows` row, the layer's key heads at the record's element offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TiledShape {
+    pub(crate) heads: u32,
+    pub(crate) key_heads: u32,
+    pub(crate) window: Option<u32>,
+    pub(crate) row_halves: u32,
 }
 
-/// The tiled attention's workgroups over `seats` records: a slot of tiles times eight heads times the walk's
-/// workgroups a seat.
+impl Gemma4Kernel {
+    /// **The shape a tiled attention program computes**, as kernel-forge's table writes it; `None` for every other
+    /// program.
+    pub(crate) const fn tiled_shape(self) -> Option<TiledShape> {
+        let (heads, key_heads, window, row_halves) = match self {
+            Self::AttentionTiledSliding => (8, 1, Some(512), 512),
+            Self::AttentionTiledFull => (8, 1, None, 512),
+            Self::AttentionTiledSlidingKv2 => (8, 2, Some(512), 1024),
+            Self::AttentionTiledFullKv2 => (8, 2, None, 1024),
+            Self::AttentionTiledSlidingQ16Kv8 => (16, 8, Some(1024), 2048),
+            Self::AttentionTiledFullQ16Kv1 => (16, 1, None, 2048),
+            _ => return None,
+        };
+        Some(TiledShape {
+            heads,
+            key_heads,
+            window,
+            row_halves,
+        })
+    }
+}
+
+/// **The tiled attention a layer of `shape` is read by**, `None` for a shape no program computes.
+pub(crate) fn tiled_attention(shape: TiledShape) -> Option<Gemma4Kernel> {
+    Gemma4Kernel::ALL
+        .into_iter()
+        .find(|kernel| kernel.tiled_shape() == Some(shape))
+}
+
+/// The tiled attention's workgroups over `seats` records: a slot of tiles times the program's heads times the walk's
+/// workgroups a seat; zero for a program that is not a tiled attention.
 pub(crate) const fn tiled_attention_workgroups(kernel: Gemma4Kernel, seats: u32) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
-    let groups = match kernel {
-        Gemma4Kernel::AttentionTiledSliding | Gemma4Kernel::AttentionTiledSlidingKv2 => {
-            rule.sliding_groups
-        }
-        _ => rule.groups,
+    let Some(shape) = kernel.tiled_shape() else {
+        return 0;
     };
-    seats * GEMMA4_TILED_SLOT_TILES * 8 * groups
+    let groups = if shape.window.is_some() {
+        rule.sliding_groups
+    } else {
+        rule.groups
+    };
+    seats * GEMMA4_TILED_SLOT_TILES * shape.heads * groups
 }
 
 /// **The tiled attention's arguments**: the seat records, then the spread region.
@@ -1096,7 +1154,8 @@ mod tests {
         assert_eq!(word(&norm.adding().scaled_by(9).kernarg(), 0x2c), 1);
         assert_eq!(word(&norm.kernarg(), 0x30), 256.0_f32.to_bits());
         assert!(NormArguments::new(1, 2, None, 1, 2560, 1e-6).is_ok());
-        assert!(NormArguments::new(1, 2, None, 1, 2816, 1e-6).is_err());
+        assert!(NormArguments::new(1, 2, None, 1, 3840, 1e-6).is_ok());
+        assert!(NormArguments::new(1, 2, None, 1, 4096, 1e-6).is_err());
         assert!(NormArguments::new(1, 2, None, 1, 100, 1e-6).is_err());
         assert_eq!(
             GeluArguments::new(1, 2, 3, 257).expect("gelu").workgroups(),
@@ -1132,37 +1191,65 @@ mod tests {
         );
         assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 0).is_err());
         assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 257).is_err());
-        // E4B's row of two key heads is read; a row no program reads is refused
-        let wide = PoolPlace {
-            row_bytes: 2048,
-            ..place
+        // E4B's row of two key heads and the 12B's of 2,048 halves are read; a row no program reads is refused
+        for (row_bytes, read) in [(2048, true), (4096, true), (8192, false), (3072, false)] {
+            let row = PoolPlace { row_bytes, ..place };
+            assert_eq!(
+                TiledAttentionRecord::new(0x10, 0x20, row, 0x30, 0, 1).is_ok(),
+                read,
+                "a row of {row_bytes} bytes"
+            );
+        }
+        let shape = |heads, key_heads, window, row_halves| TiledShape {
+            heads,
+            key_heads,
+            window,
+            row_halves,
         };
-        assert!(TiledAttentionRecord::new(0x10, 0x20, wide, 0x30, 0, 1).is_ok());
-        let wider = PoolPlace {
-            row_bytes: 4096,
-            ..place
-        };
-        assert!(TiledAttentionRecord::new(0x10, 0x20, wider, 0x30, 0, 1).is_err());
         assert_eq!(
-            [true, false]
-                .map(|sliding| [1024, 2048, 4096].map(|row| tiled_attention(sliding, row))),
             [
-                [
-                    Some(Gemma4Kernel::AttentionTiledSliding),
-                    Some(Gemma4Kernel::AttentionTiledSlidingKv2),
-                    None
-                ],
-                [
-                    Some(Gemma4Kernel::AttentionTiledFull),
-                    Some(Gemma4Kernel::AttentionTiledFullKv2),
-                    None
-                ]
+                shape(8, 1, Some(512), 512),
+                shape(8, 1, None, 512),
+                shape(8, 2, Some(512), 1024),
+                shape(8, 2, None, 1024),
+                shape(16, 8, Some(1024), 2048),
+                shape(16, 1, None, 2048),
+            ]
+            .map(tiled_attention),
+            [
+                Some(Gemma4Kernel::AttentionTiledSliding),
+                Some(Gemma4Kernel::AttentionTiledFull),
+                Some(Gemma4Kernel::AttentionTiledSlidingKv2),
+                Some(Gemma4Kernel::AttentionTiledFullKv2),
+                Some(Gemma4Kernel::AttentionTiledSlidingQ16Kv8),
+                Some(Gemma4Kernel::AttentionTiledFullQ16Kv1),
             ]
         );
+        // a window, a group or a row the table does not hold is no program's
+        for missing in [
+            shape(8, 1, Some(1024), 512),
+            shape(16, 8, Some(512), 2048),
+            shape(16, 2, None, 2048),
+            shape(16, 1, None, 4096),
+            shape(32, 16, Some(1024), 4096),
+        ] {
+            assert_eq!(tiled_attention(missing), None, "{missing:?}");
+        }
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingKv2, 3),
             tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3)
         );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingQ16Kv8, 3),
+            2 * tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3)
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFullQ16Kv1, 3),
+            3 * 256 * GEMMA4_FULL_WALK_GROUPS
+        );
+        assert_eq!(tiled_attention_workgroups(Gemma4Kernel::Norm, 3), 0);
+        assert_eq!(gemma4_spread_region_bytes(8), 8_470_528);
+        assert_eq!(gemma4_spread_region_bytes(16), 2 * 8_470_528);
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3),

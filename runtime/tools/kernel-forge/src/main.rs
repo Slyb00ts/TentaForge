@@ -115,6 +115,13 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
     if let Some(share) = dense_fp8_share(kernel) {
         return Some(share);
     }
+    // **Gemma 4's attention programs**: one emitter, a row of its table a shape.
+    if let Some(program) = kernels::attention_flash_wide::gemma4_attention_program(kernel) {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_attention(program.shape),
+            program.file,
+        ));
+    }
     Some(match kernel {
         // **The dense engine's share programs** (ADR-0049 S24-7b): one card of a tensor-parallel
         // group holding one to four of its eight key heads and the four query heads each.
@@ -537,22 +544,6 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         // **Gemma 4's attention on matrix instructions** over every seat of a wave: the sliding and
         // the full layers' programs.
-        "gemma4-attention-tiled-sliding" => (
-            kernels::attention_flash_wide::write_gemma4_sliding(1),
-            kernels::attention_flash_wide::gemma4_attention_file(false, 1),
-        ),
-        "gemma4-attention-tiled-full" => (
-            kernels::attention_flash_wide::write_gemma4_full(1),
-            kernels::attention_flash_wide::gemma4_attention_file(true, 1),
-        ),
-        "gemma4-attention-tiled-sliding-kv2" => (
-            kernels::attention_flash_wide::write_gemma4_sliding(2),
-            kernels::attention_flash_wide::gemma4_attention_file(false, 2),
-        ),
-        "gemma4-attention-tiled-full-kv2" => (
-            kernels::attention_flash_wide::write_gemma4_full(2),
-            kernels::attention_flash_wide::gemma4_attention_file(true, 2),
-        ),
         "gemma4-gather" => (kernels::gemma4::gather(), "gemma4_gather_gfx1201_v1.s"),
         "gemma4-scale-add" => (
             kernels::gemma4::scale_add(),
@@ -1389,6 +1380,14 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-kv2",
         "gemma4_attention_tiled_full_kv2",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q16-kv8",
+        "gemma4_attention_tiled_sliding_q16_kv8",
+    ),
+    (
+        "gemma4-attention-tiled-full-q16-kv1",
+        "gemma4_attention_tiled_full_q16_kv1",
     ),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
@@ -2996,9 +2995,9 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GEMMA4_SLIDING_WALK_GROUPS",
         },
         HostConstant {
-            generated: kernels::attention_flash_wide::GEMMA4_SPREAD_REGION_BYTES as u64,
+            generated: kernels::attention_flash_wide::gemma4_spread_region_bytes(1) as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_SPREAD_REGION_BYTES",
+            constant: "GEMMA4_SPREAD_REGION_BYTES_A_HEAD",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,

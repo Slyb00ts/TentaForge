@@ -14,8 +14,10 @@ const QUIET_NAN: u32 = 0x7fc0_0000;
 
 /// Threads of the norm's workgroup: one segment a workgroup.
 pub const NORM_THREADS: u32 = 256;
-/// The widest segment the norm takes: ten values a lane (Gemma 4 E4B's width of 2,560; E2B's widest is 1,536).
-pub const NORM_WIDEST: u32 = 2560;
+/// The widest segment the norm takes: fifteen values a lane (Gemma 4 12B's width of 3,840; E4B's is 2,560, E2B's
+/// 1,536). A narrower segment skips the lane's values past its own, so its sums and its order are a narrower
+/// program's.
+pub const NORM_WIDEST: u32 = 3840;
 /// Threads of the GELU gate's workgroup: one value a lane.
 pub const GELU_THREADS: u32 = 256;
 
@@ -33,7 +35,7 @@ fn barrier(out: &mut Source) {
 /// where no weight is given). Under the add flag the result is added into the output (`h += norm(x) · w`); where a
 /// scale is given the output is then multiplied by it (`layer_output_scale`). Kernel arguments: the output (`0x00`),
 /// the input (`0x08`), the weight of `W` values or 0 (`0x10`), the scale's address or 0 (`0x18`), the segments
-/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 2,560), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
+/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 3,840), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
 /// a second norm), `W` as binary32 (`0x30`), the half-precision tile's address or 0 (`0x38`), and the second norm's
 /// weight or 0 (`0x40`) and output (`0x48`), and the rotary's (bit 2; never with a tile or a second norm): the
 /// resident angle table (`0x50`, a row a position), `log2` of the segments a row (`0x58`) and the row table
@@ -64,7 +66,7 @@ fn barrier(out: &mut Source) {
 pub fn norm() -> String {
     let mut out = Source::new(
         "gemma4_norm_gfx1201_v1.s",
-        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 2560), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
+        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 3840), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
     );
     out.comment("s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
@@ -310,8 +312,9 @@ fn norm_pool(out: &mut Source) {
 
 /// The lane's values of the norm: `v[8:15]`.
 const NORM_VALUES: u32 = 8;
-/// The lane's weights (and the output's values the add reads): `v[52:61]`, above every register the program's other
-/// stages hold, since the lane's values `v[8:17]` reach past where they began at a width of 2,048.
+/// The lane's weights (and the output's values the add reads): `v[52:66]`, above every register the program's other
+/// stages hold while the weights are read, since the lane's values `v[8:22]` reach past where they began at a width
+/// of 2,048 (the pool's conversions reach `v54` once the weights are read).
 const NORM_WEIGHTS: u32 = 52;
 /// The group segment's words of the second norm's wave sums, past the first's.
 pub const NORM_SECOND_SUMS: u32 = 32;

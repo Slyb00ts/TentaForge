@@ -1509,14 +1509,24 @@ fn attention_on_card(
         })
         .collect();
     let records = buffer(context, &records);
-    // the engine's choice: the program of the place's row (its width names the key heads) and the layer's kind
-    let kernel =
-        crate::emitter::gemma4_program::tiled_attention(reading.window.is_some(), place.row_bytes)
-            .expect("a program reads the row");
+    // the engine's choice: the program of the layer's shape (its heads, its kind's window and the pool's row)
+    let kernel = crate::emitter::gemma4_program::tiled_attention(
+        crate::emitter::gemma4_program::TiledShape {
+            heads: reading.heads as u32,
+            key_heads: reading.key_heads as u32,
+            window: reading.window.map(|window| window as u32),
+            row_halves: pool.row as u32,
+        },
+    )
+    .expect("a program reads the shape");
     // the spread walks' region, its counters zero
     let spread = buffer(
         context,
-        &vec![0_u8; crate::emitter::gemma4_program::GEMMA4_SPREAD_REGION_BYTES as usize],
+        &vec![
+            0_u8;
+            crate::emitter::gemma4_program::gemma4_spread_region_bytes(reading.heads as u32)
+                as usize
+        ],
     );
     run(
         runner,
@@ -1573,8 +1583,8 @@ fn alone_against_batch(
 }
 
 /// The test's rows: three seats whose blocks lie shuffled through the block table, at positions 0, 15, 16, 37, 511,
-/// 512, 600, 700 and 1,000 (tiles of 256 and windows that cut a block).
-const ATTENTION_ROWS: [(usize, usize); 9] = [
+/// 512, 600, 700, 1,000 and 1,100 (tiles of 256 and windows of 512 and 1,024 that cut a block).
+const ATTENTION_ROWS: [(usize, usize); 10] = [
     (0, 0),
     (0, 15),
     (0, 16),
@@ -1584,6 +1594,7 @@ const ATTENTION_ROWS: [(usize, usize); 9] = [
     (1, 700),
     (2, 600),
     (2, 1000),
+    (2, 1100),
 ];
 
 /// Queries of `rows` rows of `width` values in `[-1, 1]`.
@@ -1601,8 +1612,10 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
 /// `tenta_pool_runtime::KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head: 9 rows of 512, two
 /// sliding layers a row at elements 0 and 256, a full layer a row) and on E4B's (42 layers, 24 owning, two key heads:
 /// 16 rows of 1,024, two sliding layers a row at elements 0 and 512, a full layer a row, query head `h` reading key
-/// head `h / 4`): owning layers of both kinds and shared layers at their producer's place, the sliding window of 512. Eight query heads, rows of three seats whose blocks lie shuffled
-/// through the block table; consecutive rows of a seat are one record, as the engine cuts a wave.
+/// head `h / 4`): owning layers of both kinds and shared layers at their producer's place, the sliding window of 512,
+/// eight query heads; and on the 12B's (48 layers, every one owning, sixteen query heads over eight key heads on a
+/// sliding layer and one on a full one: 48 rows of 2,048, the sliding window of 1,024). Rows of three seats whose
+/// blocks lie shuffled through the block table; consecutive rows of a seat are one record, as the engine cuts a wave.
 ///
 /// **Mutation caught.** A window one position longer (`p − window` its first position) moves the rows past the window.
 #[test]
@@ -1611,14 +1624,26 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let heads = 8;
-    for ((name, layers, owning, key_heads, period), read, packed) in [
-        (E2B, &[0_usize, 1, 4, 13, 14, 15, 19][..], (9, 512)),
+    let twelve = tenta_execution_artifact::gemma4_12b_block()
+        .and_then(|block| block.model_shape())
+        .expect("the 12B's shape");
+    let twelve_rows = KvRows::of(&twelve).expect("the 12B's rows");
+    let model = |(name, layers, owning, key_heads, period): Model| {
+        let (shape, rows) = layout(layers, owning, key_heads, period);
+        (name, shape, rows, 8)
+    };
+    for ((name, shape, rows, heads), read, packed) in [
+        (model(E2B), &[0_usize, 1, 4, 13, 14, 15, 19][..], (9, 512)),
         // E4B: the third sliding layer of a run (a row's first half), the first full layer, the last owning sliding
         // and full layers (22 and 23) and two layers that share them (34 and 41)
-        (E4B, &[0, 1, 2, 5, 22, 23, 34, 41][..], (16, 1024)),
+        (model(E4B), &[0, 1, 2, 5, 22, 23, 34, 41][..], (16, 1024)),
+        // the 12B: the first sliding layers, the first full layer and the last layers of both kinds
+        (
+            ("12b", twelve, twelve_rows, 16),
+            &[0, 1, 5, 6, 46, 47][..],
+            (48, 2048),
+        ),
     ] {
-        let (shape, rows) = layout(layers, owning, key_heads, period);
         assert_eq!((rows.rows(), rows.row_elements()), packed, "{name}");
         let pool = Pool::new(&rows);
         let cards = PoolCards::new(&context, &pool);
@@ -1633,7 +1658,7 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
             let reading = Reading {
                 place,
                 heads,
-                key_heads,
+                key_heads: widths.kv_elements / widths.head_dim,
                 head: widths.head_dim,
                 window,
             };

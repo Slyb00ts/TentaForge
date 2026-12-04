@@ -20,6 +20,10 @@ const E2B: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 /// The E4B file under the test-models directory: two key heads, a hidden row of 2,560, 42 layers.
 const E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 
+/// The 12B file under the test-models directory: sixteen query heads over eight key heads on a sliding layer and one on
+/// a full one, whose values are its keys', a window of 1,024, a hidden row of 3,840, 48 layers, no per-layer input.
+const TWELVE: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
+
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes copied from the file as stored.
 struct Image {
@@ -535,13 +539,13 @@ fn top_two(row: &[f32]) -> (usize, usize) {
 /// smaller than twice that gap's largest change under the flipped bit (the same two tokens' logits in the flipped runs);
 /// everywhere else the greedy token is equal. Prompts of 1, 2, 8 and 64 tokens, one of 530 (past the sliding window of
 /// 512 and two tiles of 256) with four decode tokens, and the real question of [`CAPITAL_OF_FRANCE`] in the chat
-/// template with the oracle's own four greedy tokens after it, on E2B's image and on E4B's. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
+/// template with the oracle's own four greedy tokens after it, on E2B's image, on E4B's and on the 12B's. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
 /// amended on 2026-12-03), the norms, the gates and the attention the card's own reductions.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
     let context = card();
-    for model in [E2B, E4B] {
+    for model in [E2B, E4B, TWELVE] {
         engine_answers_the_oracle(&context, model);
     }
 }
@@ -568,6 +572,10 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
         .map(|length| ("tokens", tokens(length, 3), Vec::new()))
         .collect();
     cases.push(("tokens", tokens(530, 3), tokens(4, 5)));
+    // past the 12B's sliding window of 1,024
+    if model == TWELVE {
+        cases.push(("tokens", tokens(1100, 3), tokens(2, 5)));
+    }
     // the oracle's own greedy answer to the question, four tokens
     let mut answer = Vec::new();
     for _ in 0..4 {
@@ -643,12 +651,14 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
 /// greedy token moved). **Both models' 530 tokens again on 2026-12-04** with the full layers' ranges of 128 positions
 /// (`gemma4_walk_rule`'s gfx1201 row: their rows past 128 fold the pairs at other places; E2B's from
 /// `0xefcd_2ccd_5b7d_a339`, E4B's from `0x37e7_72ca_91e1_d7e2`), the oracle's check held; the question's rows all lie
-/// inside the first range and kept their digests. A digest moves only with a numerics change
+/// inside the first range and kept their digests. **The 12B's** frozen from card 1 on 2026-12-04 from finite rows, the
+/// same two cases, its rows held to the oracle's bound (`past_the_bound=0`, ten near-ties on the random-token prompts,
+/// no greedy token moved). A digest moves only with a numerics change
 /// the amendment names; a speed step never refills it.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_engines_logits_answer_the_gfx1201_golden() {
-    const GOLDEN: [(&str, [(&str, u64); 2]); 2] = [
+    const GOLDEN: [(&str, [(&str, u64); 2]); 3] = [
         (
             E2B,
             [
@@ -661,6 +671,13 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
             [
                 ("capital-of-france", 0x5360_7ece_d72a_7d60),
                 ("tokens-530", 0x4133_9b3b_76aa_398b),
+            ],
+        ),
+        (
+            TWELVE,
+            [
+                ("capital-of-france", 0xa221_0f7a_d7b3_7c48),
+                ("tokens-530", 0xf533_96aa_3c7b_632e),
             ],
         ),
     ];
@@ -715,7 +732,7 @@ fn golden_moved(context: &NativeContext, model: &str, golden: [(&str, u64); 2]) 
 #[ignore = "opens /dev/kfd"]
 fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip() {
     let context = card();
-    for model in [E2B, E4B] {
+    for model in [E2B, E4B, TWELVE] {
         seat_rows_alone_and_in_a_batch(&context, model);
     }
 }
@@ -826,7 +843,7 @@ fn seat_rows_alone_and_in_a_batch(context: &NativeContext, model: &str) {
 #[ignore = "opens /dev/kfd"]
 fn a_long_prompt_answers_the_same_bits_at_every_chunk_alignment() {
     let context = card();
-    for model in [E2B, E4B] {
+    for model in [E2B, E4B, TWELVE] {
         long_prompt_at_every_alignment(&context, model);
     }
 }

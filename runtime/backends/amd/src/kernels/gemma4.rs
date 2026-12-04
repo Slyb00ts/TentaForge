@@ -39,10 +39,10 @@ use super::selection::{
 };
 use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
-    GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GEMMA4_SPREAD_REGION_BYTES, GatherArguments,
-    GeluArguments, Gemma4Kernel, NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments,
-    TiledAttentionRecord, gemma4_row_entry, tiled_attention, tiled_attention_arguments,
-    tiled_attention_workgroups,
+    GEMMA4_ROW_ENTRY_BYTES, GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel,
+    NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
+    TiledShape, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
+    tiled_attention_arguments, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -50,8 +50,8 @@ use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
-    GEMMA4_TABLE_SOURCE, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
+    GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
     gemma4_weight_parts,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
@@ -134,27 +134,43 @@ struct Layer {
     sliding: bool,
     place: RowPlace,
     head: usize,
+    /// The layer's key/value heads (the 12B's eight on a sliding layer and one on a full one).
+    kv_heads: usize,
+    /// **Whether the layer's values are its keys' projection** (a full layer of the 12B and the 31B, which carries no
+    /// `attn_v`): the value norm reads the key's rows as the product wrote them, before the key's norm and rotary.
+    values_from_keys: bool,
     /// **The query's plane, and an owning layer's key and value rows after it**: the image lays a layer's `attn_q`,
     /// `attn_k` and `attn_v` back to back (`tenta_execution_artifact`'s constructor order), so an owning layer's three
     /// are one plane of their rows, one product a pass, its output rows the query's heads, then the key's, then the
-    /// value's.
+    /// value's (no value's where the values are the keys').
     query: Plane,
     /// An owning layer's key norm's offset in the constants.
     key_value: Option<u64>,
+    /// The tiled attention program of the layer's shape ([`tiled_attention`]), chosen at the load.
+    attention: Gemma4Kernel,
     output: Plane,
     gate: Plane,
     up: Plane,
     down: Plane,
-    input_gate: Plane,
-    projection: Plane,
+    /// **The per-layer input's input gate, projection and post norm**, `None` for a model with no per-layer input
+    /// (the 12B and the 31B).
+    per_layer_input: Option<(Plane, Plane, u64)>,
     feed_forward: usize,
     attention_norm: u64,
     query_norm: u64,
     post_attention_norm: u64,
     feed_forward_norm: u64,
     post_feed_forward_norm: u64,
-    post_norm: u64,
     output_scale: u64,
+}
+
+/// **The model's per-layer input** (E2B and E4B): the token table's first byte (in the card's arena, or in the host's
+/// part), the projection of the embedded row and its norm.
+#[derive(Clone, Copy, Debug)]
+struct PerLayerInput {
+    table_at: u64,
+    projection: Plane,
+    projection_norm: u64,
 }
 
 /// **Where the weights arena lies** (ADR-0016 amendment of 2026-12-02, decision 5, the fit of
@@ -300,10 +316,8 @@ impl Gemma4Run<'_> {
 struct Figures {
     hidden: usize,
     query_heads: usize,
-    kv_heads: usize,
     vocabulary: usize,
     per_layer: usize,
-    window: usize,
     epsilon: f32,
     embedding_scale: f32,
     /// The widest query row, key/value row, feed-forward and product input of any layer.
@@ -320,11 +334,7 @@ impl Figures {
     /// input of any of its layers. One definition for the engine's scratch and for its price.
     fn of(block: &Gemma4Metadata) -> Self {
         let count = |value: u32| value as usize;
-        let (hidden, query_heads, kv_heads) = (
-            count(block.hidden),
-            count(block.query_heads),
-            count(block.widest_kv_heads()),
-        );
+        let (hidden, query_heads) = (count(block.hidden), count(block.query_heads));
         let per_layer = count(block.per_layer_input);
         let head_of = |full: bool| {
             block
@@ -341,6 +351,12 @@ impl Figures {
             .map(|layer| query_heads * count(layer.head_width))
             .max()
             .unwrap_or(0);
+        let kv_width = block
+            .layers
+            .iter()
+            .map(|layer| count(layer.kv_heads) * count(layer.head_width))
+            .max()
+            .unwrap_or(0);
         let feed_forward = block
             .layers
             .iter()
@@ -350,14 +366,12 @@ impl Figures {
         Self {
             hidden,
             query_heads,
-            kv_heads,
             vocabulary: count(block.vocabulary),
             per_layer,
-            window: count(block.sliding_window),
             epsilon: f32::from_bits(block.epsilon_bits),
             embedding_scale: f32::from_bits(block.embedding_scale_bits),
             queries,
-            kv_width: kv_heads * sliding_head.max(full_head).unwrap_or(0),
+            kv_width,
             feed_forward,
             widest_input: hidden.max(queries).max(feed_forward).max(per_layer),
             sliding_half: sliding_head.map_or(0, |head| head / 2),
@@ -502,7 +516,7 @@ pub(crate) fn gemma4_working_set(
         angle_table_bytes(&figures, angle_positions(window)?) as u64,
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
-    scratch.push(allocated(GEMMA4_SPREAD_REGION_BYTES));
+    scratch.push(allocated(gemma4_spread_region_bytes(block.query_heads)));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
@@ -543,14 +557,12 @@ pub(crate) fn dense_entry(dispatch: &Dispatch) -> io::Result<(Gemma4Kernel, Vec<
 pub(crate) struct Gemma4Engine {
     runner: WhisperRunner<Gemma4Kernel>,
     weights: Gemma4Weights,
-    /// The per-layer token table's first byte: in the card's arena, or in the host's part.
-    table_at: u64,
+    /// The per-layer input, `None` for a model that has none.
+    per_layer_input: Option<PerLayerInput>,
     constants: MemoryBuffer,
     figures: Figures,
     layers: Vec<Layer>,
     embedding: Plane,
-    projection: Plane,
-    projection_norm: u64,
     output_norm: u64,
     /// **The resident angle tables** ([`angle_tables`]): every position of the served window's sliding row, then every
     /// position's full row, written once at the load. A head norm's rotary reads the row of its row's position.
@@ -669,13 +681,25 @@ fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
     values.iter().flat_map(|value| bytes(*value)).collect()
 }
 
-/// The refusal of a Gemma 4 shape the tiled attention's programs do not hold: they are emitted for eight query heads
-/// over one key head (E2B) or two (E4B), sliding heads of 256 under a window of 512 and full heads of 512.
-pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 shape other than eight query heads over one or two key heads of 256 and 512 and a window of 512";
+/// The refusal of a Gemma 4 layer the tiled attention's programs do not hold (kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`:
+/// E2B's, E4B's and the 12B's shapes).
+pub(crate) const TILED_SHAPE_REFUSED: &str = "a Gemma 4 layer whose query heads, key heads, window and pool row no tiled attention program is written for";
 
-/// The refusal of a pool whose rows are not the ones the key heads' tiled attention reads (512 halves a key head).
-pub(crate) const TILED_ROW_REFUSED: &str =
-    "a Gemma 4 pool whose rows are not 512 halves a key head, the rows its tiled attention reads";
+/// **The tiled attention program of layer `layer` of `block`** over a pool row of `row_elements` halves: its query
+/// heads, its own key heads, its kind's window and the row; `None` where no program is written for that shape. One
+/// definition for the load and for the placement's block word, which refuses such a shape before any pool is cut.
+pub(crate) fn layer_attention(
+    block: &Gemma4Metadata,
+    layer: &Gemma4Layer,
+    row_elements: usize,
+) -> Option<Gemma4Kernel> {
+    tiled_attention(TiledShape {
+        heads: block.query_heads,
+        key_heads: layer.kv_heads,
+        window: (layer.attention != GEMMA4_FULL_ATTENTION).then_some(block.sliding_window),
+        row_halves: u32::try_from(row_elements).ok()?,
+    })
+}
 
 /// **Consecutive rows of one seat at consecutive positions** of a half of the row table: the tiled attention's seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,15 +764,8 @@ impl Gemma4Engine {
         block
             .admit()
             .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
-        if !block.e_series_shape() {
-            return Err(refused(GEMMA4_LARGE_SHAPE_REFUSED));
-        }
         let count = |value: u32| value as usize;
-        let (hidden, query_heads, kv_heads) = (
-            count(block.hidden),
-            count(block.query_heads),
-            count(block.widest_kv_heads()),
-        );
+        let (hidden, query_heads) = (count(block.hidden), count(block.query_heads));
         let (vocabulary, per_layer) = (count(block.vocabulary), count(block.per_layer_input));
         // a row of logits is whole copy workgroups, so the rows read cross the bus in one flat copy
         if !(vocabulary * 4).is_multiple_of(COPY_QUAD_BYTES * COPY_QUADS_PER_WORKGROUP) {
@@ -776,23 +793,44 @@ impl Gemma4Engine {
                 full_head = Some(head);
             }
             let owns = count(row.producer) == index;
+            let kv_heads = count(row.kv_heads);
+            let values_from_keys = row.values == GEMMA4_VALUES_FROM_KEYS;
             let (queries, keys) = (query_heads * head, kv_heads * head);
             let mut query = sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?;
             let key_value = if owns {
                 let bytes = |plane: Plane| plane.dense().bytes as u64;
                 let key = sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?;
-                let value = sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?;
-                if key.offset != query.offset + bytes(query)
-                    || value.offset != key.offset + bytes(key)
-                {
+                if key.offset != query.offset + bytes(query) {
                     return Err(invalid(
-                        "a Gemma 4 owning layer's query, key and value do not lie back to back",
+                        "a Gemma 4 owning layer's query and key do not lie back to back",
                     ));
                 }
-                query.rows += 2 * keys;
+                query.rows += keys;
+                if !values_from_keys {
+                    let value =
+                        sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?;
+                    if value.offset != key.offset + bytes(key) {
+                        return Err(invalid(
+                            "a Gemma 4 owning layer's key and value do not lie back to back",
+                        ));
+                    }
+                    query.rows += keys;
+                }
                 Some(sources.vector(&name("attn_k_norm.weight"), head)?)
             } else {
                 None
+            };
+            // the layer's program: its heads, its kind's window and the pool's row, known here rather than at a step
+            let attention = layer_attention(block, row, rows.row_elements())
+                .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;
+            let per_layer_input = if per_layer == 0 {
+                None
+            } else {
+                Some((
+                    sources.matrix(&name("inp_gate.weight"), Q4_0_SOURCE, per_layer, hidden)?,
+                    sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                    sources.vector(&name("post_norm.weight"), hidden)?,
+                ))
             };
             let place = rows
                 .place(index)
@@ -804,8 +842,11 @@ impl Gemma4Engine {
                 sliding,
                 place,
                 head,
+                kv_heads,
+                values_from_keys,
                 query,
                 key_value,
+                attention,
                 output: sources.matrix(
                     &name("attn_output.weight"),
                     Q4_0_SOURCE,
@@ -825,37 +866,37 @@ impl Gemma4Engine {
                     hidden,
                     feed_forward,
                 )?,
-                input_gate: sources.matrix(
-                    &name("inp_gate.weight"),
-                    Q4_0_SOURCE,
-                    per_layer,
-                    hidden,
-                )?,
-                projection: sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                per_layer_input,
                 feed_forward,
                 attention_norm: sources.vector(&name("attn_norm.weight"), hidden)?,
                 query_norm: sources.vector(&name("attn_q_norm.weight"), head)?,
                 post_attention_norm: sources.vector(&name("post_attention_norm.weight"), hidden)?,
                 feed_forward_norm: sources.vector(&name("ffn_norm.weight"), hidden)?,
                 post_feed_forward_norm: sources.vector(&name("post_ffw_norm.weight"), hidden)?,
-                post_norm: sources.vector(&name("post_norm.weight"), hidden)?,
                 output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?,
             });
         }
         let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
-        let table = sources.matrix(
-            GEMMA4_TABLE_SOURCE,
-            GEMMA4_Q6_K,
-            vocabulary,
-            all * per_layer,
-        )?;
-        let projection = sources.matrix(
-            "per_layer_model_proj.weight",
-            GEMMA4_F16,
-            all * per_layer,
-            hidden,
-        )?;
-        let projection_norm = sources.vector("per_layer_proj_norm.weight", per_layer)?;
+        // (the per-layer input's table, projection and norm, where the model has one)
+        let per_layer_planes = if per_layer == 0 {
+            None
+        } else {
+            Some((
+                sources.matrix(
+                    GEMMA4_TABLE_SOURCE,
+                    GEMMA4_Q6_K,
+                    vocabulary,
+                    all * per_layer,
+                )?,
+                sources.matrix(
+                    "per_layer_model_proj.weight",
+                    GEMMA4_F16,
+                    all * per_layer,
+                    hidden,
+                )?,
+                sources.vector("per_layer_proj_norm.weight", per_layer)?,
+            ))
+        };
         let output_norm = sources.vector("output_norm.weight", hidden)?;
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
             half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
@@ -873,17 +914,15 @@ impl Gemma4Engine {
             }
             None => Vec::new(),
         };
-        let mut planes = vec![embedding, table, projection];
+        let mut planes = vec![embedding];
+        if let Some((table, projection, _)) = per_layer_planes {
+            planes.extend([table, projection]);
+        }
         for layer in &layers {
-            planes.extend([
-                layer.query,
-                layer.output,
-                layer.gate,
-                layer.up,
-                layer.down,
-                layer.input_gate,
-                layer.projection,
-            ]);
+            planes.extend([layer.query, layer.output, layer.gate, layer.up, layer.down]);
+            if let Some((input_gate, projection, _)) = layer.per_layer_input {
+                planes.extend([input_gate, projection]);
+            }
         }
         let end = |plane: &Plane| plane.offset + plane.dense().bytes as u64;
         let [_, part] = gemma4_weight_parts(metadata)
@@ -892,20 +931,35 @@ impl Gemma4Engine {
             None => weights.card_bytes,
             Some(_) => part.offset.min(weights.card_bytes),
         };
-        let table_at = match weights.table {
-            None => weights.card + table.offset,
-            Some((host, host_bytes)) => {
-                if table.offset < part.offset || end(&table) - part.offset > host_bytes {
-                    return Err(invalid(
-                        "the Gemma 4 per-layer token table lies outside its host part",
-                    ));
-                }
-                host + (table.offset - part.offset)
+        let per_layer_input = match (per_layer_planes, weights.table) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(invalid(
+                    "a Gemma 4 model with no per-layer input was handed a host part of its table",
+                ));
             }
+            (Some((table, projection, projection_norm)), host) => Some(PerLayerInput {
+                table_at: match host {
+                    None => weights.card + table.offset,
+                    Some((host, host_bytes)) => {
+                        if table.offset < part.offset || end(&table) - part.offset > host_bytes {
+                            return Err(invalid(
+                                "the Gemma 4 per-layer token table lies outside its host part",
+                            ));
+                        }
+                        host + (table.offset - part.offset)
+                    }
+                },
+                projection,
+                projection_norm,
+            }),
         };
+        let host_table = per_layer_planes
+            .filter(|_| weights.table.is_some())
+            .map(|(table, ..)| table.offset);
         if planes
             .iter()
-            .filter(|plane| weights.table.is_none() || plane.offset != table.offset)
+            .filter(|plane| Some(plane.offset) != host_table)
             .any(|plane| end(plane) > card_end)
         {
             return Err(invalid("a Gemma 4 plane lies outside the weights arena"));
@@ -920,25 +974,6 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        if !matches!(figures.kv_heads, 1 | 2)
-            || (
-                figures.query_heads,
-                figures.sliding_half,
-                figures.full_half,
-                figures.window,
-            ) != (8, 128, 256, 512)
-        {
-            return Err(refused(TILED_SHAPE_REFUSED));
-        }
-        // a layer's program is chosen by its place's row (`tiled_attention`): the pool's rows must be the ones the key
-        // heads' programs read, 512 halves a key head, known here rather than at a step
-        let row_bytes = (rows.row_elements() * 2) as u64;
-        if row_bytes != 1024 * figures.kv_heads as u64
-            || tiled_attention(true, row_bytes).is_none()
-            || tiled_attention(false, row_bytes).is_none()
-        {
-            return Err(refused(TILED_ROW_REFUSED));
-        }
         let scratch = Self::scratch(context, &figures, all * per_layer)?;
         let positions = angle_positions(window)?;
         let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
@@ -951,7 +986,7 @@ impl Gemma4Engine {
         // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back)
         let mut spread = MemoryBuffer::allocate(
             context,
-            GEMMA4_SPREAD_REGION_BYTES.next_multiple_of(4096),
+            gemma4_spread_region_bytes(block.query_heads).next_multiple_of(4096),
             MemoryKind::DeviceData,
         )?;
         spread.zero()?;
@@ -967,13 +1002,11 @@ impl Gemma4Engine {
         Ok(Self {
             runner: WhisperRunner::open(context)?,
             weights,
-            table_at,
+            per_layer_input,
             constants: on_card,
             figures,
             layers,
             embedding,
-            projection,
-            projection_norm,
             output_norm,
             angles,
             positions,
@@ -1742,38 +1775,36 @@ impl Gemma4Engine {
         )
         .map_err(argument)?;
         self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
-        // the per-layer inputs
-        let scales = PerLayerScales::of(hidden, per_layer);
-        let (first, second, inputs) = (
-            s(&self.scratch.first),
-            s(&self.scratch.second),
-            s(&self.scratch.inputs),
-        );
-        let projection = self.projection;
-        self.tile(state, count, hidden)?;
-        self.product(projection, first, count)?;
-        self.scale_add(second, first, None, count * width, scales.projection)?;
-        self.norm(
-            first,
-            second,
-            Some(self.projection_norm),
-            count * self.layers.len(),
-            per_layer,
-            false,
-            None,
-        )?;
-        let args = GatherArguments::new(
-            second,
-            self.table_at,
-            token_ids,
-            &tokens,
-            figures.vocabulary as u64,
-            width as u64,
-            scales.table,
-        )
-        .map_err(argument)?;
-        self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
-        self.scale_add(inputs, first, Some(second), count * width, scales.sum)?;
+        // the per-layer inputs, where the model has them
+        let inputs = s(&self.scratch.inputs);
+        if let Some(per_layer_input) = self.per_layer_input {
+            let scales = PerLayerScales::of(hidden, per_layer);
+            let (first, second) = (s(&self.scratch.first), s(&self.scratch.second));
+            self.tile(state, count, hidden)?;
+            self.product(per_layer_input.projection, first, count)?;
+            self.scale_add(second, first, None, count * width, scales.projection)?;
+            self.norm(
+                first,
+                second,
+                Some(per_layer_input.projection_norm),
+                count * self.layers.len(),
+                per_layer,
+                false,
+                None,
+            )?;
+            let args = GatherArguments::new(
+                second,
+                per_layer_input.table_at,
+                token_ids,
+                &tokens,
+                figures.vocabulary as u64,
+                width as u64,
+                scales.table,
+            )
+            .map_err(argument)?;
+            self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
+            self.scale_add(inputs, first, Some(second), count * width, scales.sum)?;
+        }
         // the rows the wave holds: every row, until the skip keeps the rows read
         let (mut state, mut inputs, mut rows, mut half) = (state, inputs, count, 0_usize);
         let mut stopped = false;
@@ -1788,7 +1819,9 @@ impl Gemma4Engine {
                 let (kept, kept_inputs) = (s(&self.scratch.kept), s(&self.scratch.kept_inputs));
                 for (to, (_, row)) in deciding.iter().enumerate() {
                     self.copy_row(kept, to, state, *row, hidden)?;
-                    self.copy_row(kept_inputs, to, inputs, *row, width)?;
+                    if width > 0 {
+                        self.copy_row(kept_inputs, to, inputs, *row, width)?;
+                    }
                 }
                 (state, inputs, rows, half, cut) = (kept, kept_inputs, deciding.len(), 1, true);
             }
@@ -2010,21 +2043,17 @@ impl Gemma4Engine {
         let layer = &self.layers[ordinal];
         let (head, sliding, place, feed_forward) =
             (layer.head, layer.sliding, layer.place, layer.feed_forward);
+        let (kv_heads, values_from_keys, attention) =
+            (layer.kv_heads, layer.values_from_keys, layer.attention);
         let (query, key_value, output) = (layer.query, layer.key_value, layer.output);
-        let (gate, up, down, input_gate, projection) = (
-            layer.gate,
-            layer.up,
-            layer.down,
-            layer.input_gate,
-            layer.projection,
-        );
+        let (gate, up, down, per_layer_input) =
+            (layer.gate, layer.up, layer.down, layer.per_layer_input);
         let norms = (
             layer.attention_norm,
             layer.query_norm,
             layer.post_attention_norm,
             layer.feed_forward_norm,
             layer.post_feed_forward_norm,
-            layer.post_norm,
             layer.output_scale,
         );
         let s = |buffer: &MemoryBuffer| buffer.va();
@@ -2056,16 +2085,20 @@ impl Gemma4Engine {
         // (an owning layer's key and value rows by the same product: a row's heads the query's, the key's, the value's)
         self.product(query, q, rows)?;
         let heads_a_row = query.rows / head;
-        let (k, v) = (
-            q + (heads * head * 4) as u64,
-            q + ((heads + figures.kv_heads) * head * 4) as u64,
-        );
+        // a row's key heads after its query heads, then its value heads; a layer whose values are its keys' reads the
+        // key's rows as the product wrote them
+        let k = q + (heads * head * 4) as u64;
+        let v = if values_from_keys {
+            k
+        } else {
+            k + (kv_heads * head * 4) as u64
+        };
         let pool_place = pool.place(place)?;
         if let Some(key_norm) = key_value {
             // the key's head norm and its rotary, and the value's norm, each written into the pool by the same
             // dispatch (the key/value write's rounding and place); the key's first, a load of a staged pass (the
             // pool's row it names)
-            let key_heads = figures.kv_heads as u64;
+            let key_heads = kv_heads as u64;
             let keys = NormArguments::new(
                 kn,
                 k,
@@ -2138,9 +2171,7 @@ impl Gemma4Engine {
         self.records.write(slot, &block)?;
         let seats = self.segments[half].len() as u32;
         let records = self.records.va() + slot as u64;
-        // the program of the place's row: its width names the key heads
-        let attention = tiled_attention(sliding, pool_place.row_bytes)
-            .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;
+        // the layer's program, chosen at the load by its shape
         self.runner.push_reading(
             attention,
             tiled_attention_workgroups(attention, seats),
@@ -2176,6 +2207,11 @@ impl Gemma4Engine {
             .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.product(down, projected, rows)?;
+        // a model with no per-layer input ends the layer on the feed-forward's sum:
+        // h = (h + rms(D · …) · w_post_ffn) · layer_output_scale
+        let Some((input_gate, projection, post_norm)) = per_layer_input else {
+            return self.layer_end(state, projected, (norms.4, norms.5), rows, chain);
+        };
         // (the input gate's tile of h written by the same dispatch)
         self.norm_tiled(state, projected, norms.4, rows, true, None)?;
         // h = (h + rms(Pr · (gelu(Gi · h) ⊙ P[l])) · w_post) · layer_output_scale
@@ -2191,29 +2227,46 @@ impl Gemma4Engine {
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.product(projection, projected, rows)?;
+        self.layer_end(state, projected, (post_norm, norms.5), rows, chain)
+    }
+
+    /// **A layer's end**: `h = (h + rms(x) · w) · layer_output_scale` from the `x` at `projected` (the per-layer
+    /// input's projection, or the feed-forward's down product where the model has none), `(w, scale)` their offsets
+    /// in the constants; and where `chain` names the next layer's attention norm, its `x = rms(h) · w_attn` with its
+    /// tile by the same dispatch, from the `h` it stores.
+    fn layer_end(
+        &mut self,
+        state: u64,
+        projected: u64,
+        (post, scale): (u64, u64),
+        rows: usize,
+        chain: Option<u64>,
+    ) -> io::Result<()> {
+        let hidden = self.figures.hidden;
         let Some(next) = chain else {
             return self.norm(
                 state,
                 projected,
-                Some(norms.5),
+                Some(post),
                 rows,
                 hidden,
                 true,
-                Some(norms.6),
+                Some(scale),
             );
         };
-        // (and the next layer's x = rms(h) · w_attn with its tile, from the h it stores)
+        let normed = self.scratch.normed.va();
+        let tile = self.scratch.tile.va();
         let args = NormArguments::new(
             state,
             projected,
-            Some(self.constants.va() + norms.5),
+            Some(self.constants.va() + post),
             rows as u64,
             hidden as u64,
-            figures.epsilon,
+            self.figures.epsilon,
         )
         .and_then(|args| {
             args.adding()
-                .scaled_by(self.constants.va() + norms.6)
+                .scaled_by(self.constants.va() + scale)
                 .then_norm(Some(self.constants.va() + next), normed)
         })
         .and_then(|args| args.tiling(tile))
