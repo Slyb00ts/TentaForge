@@ -240,8 +240,9 @@ impl AsrMetadata {
     }
 }
 
-/// **Qwen3-ASR 1.7B's decoder shape**: 28 layers of 2,048 with 16 query and 8 key-value heads of 128. The shape a
-/// pool is priced over and the tests' golden; a file is admitted by [`admit_asr_decoder`] over its own shape.
+/// **Qwen3-ASR 1.7B's decoder shape**: 28 layers of 2,048 with 16 query and 8 key-value heads of 128. The 1.7B
+/// release's row of [`registered_shapes`] and the tests' golden; a file is admitted by [`admit_asr_decoder`] over its
+/// own shape and laid out over it.
 #[must_use]
 pub fn asr_shapes() -> [ModelShape; 1] {
     [ModelShape {
@@ -269,7 +270,7 @@ pub fn asr_shapes() -> [ModelShape; 1] {
 /// whatever release it comes from: no recurrence, routed experts or residual stream; at most 256 layers; the model and
 /// feed-forward widths whole `Q8_0` blocks; a head width a multiple of 32 up to 256 rotated whole; the query heads a
 /// multiple of the key heads; a positive vocabulary and window; a finite positive rotary base and epsilon. Every
-/// refusal names the fact that failed. [`asr_shapes`] is the 1.7B release's shape, which a pool is priced over.
+/// refusal names the fact that failed. [`asr_shapes`] is the 1.7B release's shape, the tests' golden.
 ///
 /// # Errors
 ///

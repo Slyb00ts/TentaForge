@@ -1,6 +1,6 @@
 // =============================================================================
 // File: convert-qwen3-asr.rs
-// Description: Converts the pinned Qwen3-ASR 1.7B release into the GGUF the `qwen3-asr` profile loads, and says whether the result is the identity `qwen3_asr_artifact` pins.
+// Description: Converts the pinned Qwen3-ASR 1.7B release into the GGUF the `qwen3-asr` profile loads, and says whether the result is the converter's golden (`convert_asr::QWEN3_ASR_SHA256`; admission reads no pin).
 // Example: cargo run --release -p tenta-serving --example convert-qwen3-asr -- --source <test models>/asr/Qwen__Qwen3-ASR-1.7B --output <test models>/qwen3-asr-tenta/Qwen3-ASR-1.7B-Q8_0-BF16.gguf
 // =============================================================================
 
