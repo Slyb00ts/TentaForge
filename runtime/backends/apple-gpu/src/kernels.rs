@@ -364,6 +364,27 @@ fn long_pass(format: BlockFormat, columns: usize, tokens: usize) -> bool {
     format == BlockFormat::Q4K && columns >= MPP_LONG_PASS_COLUMNS && tokens >= 4_096
 }
 
+/// **The weight rows from which a `Q4_0` product of a pass takes the narrow tile** on a device of more cores than
+/// [`MPP_TIE_NARROW_MAX_CORES`] ([`tall_q4_0_pass`]). Measured on the M5 Max (40 cores, both tiles forced and alternated,
+/// `token_tiles_at_gemma4_products` over Gemma 4 E2B's products at 256, 512 and 1,024 token rows, 2026-12-04,
+/// `evidence/TF-P02-104/apple-gemma4-q4-0-tiles-20261204.md`): from 1,536 weight rows the narrow tile ran 0.741 to 0.990
+/// of the wide tile's time at every shape and pass, where the wave model gave the wide one at its ties (the gate and up
+/// at 6,144 and 12,288 rows, 0.920 to 0.976; the output and down at 1,536 rows and 1,024 token rows, 0.953 to 0.981; the
+/// 2,048-row query at 256 token rows, 0.741). At 256 and 512 rows it ran 1.019 to 1.042 where the model gave the wide one,
+/// so those keep the model.
+const MPP_TALL_Q4_0_ROWS: usize = 1_536;
+
+/// **The token rows a tall `Q4_0` pass was measured over** ([`tall_q4_0_pass`]); a longer pass keeps the wave model.
+const MPP_TALL_Q4_0_TOKENS: std::ops::RangeInclusive<usize> = 256..=1_024;
+
+/// **Whether a product is a tall `Q4_0` pass**: `Q4_0` weights of at least [`MPP_TALL_Q4_0_ROWS`] rows over
+/// [`MPP_TALL_Q4_0_TOKENS`] token rows.
+fn tall_q4_0_pass(format: BlockFormat, rows: usize, tokens: usize) -> bool {
+    format == BlockFormat::Q40
+        && rows >= MPP_TALL_Q4_0_ROWS
+        && MPP_TALL_Q4_0_TOKENS.contains(&tokens)
+}
+
 /// [`MppKernels::token_tile`] for a device of `cores` GPU cores: a function of the product's own
 /// format, rows, columns and tokens and the core count; the bits are the same either way (see
 /// `token_tile`). Devices of 16 cores or fewer other than the 10-core M4, and of 17-39 cores, are
@@ -375,7 +396,9 @@ fn token_tile_for(
     columns: usize,
     tokens: usize,
 ) -> usize {
-    if cores > MPP_TIE_NARROW_MAX_CORES && long_pass(format, columns, tokens) {
+    if cores > MPP_TIE_NARROW_MAX_CORES
+        && (long_pass(format, columns, tokens) || tall_q4_0_pass(format, rows, tokens))
+    {
         return MPP_TOKENS_TILE_NARROW;
     }
     let row_tiles = rows.div_ceil(MPP_ROWS_TILE);
@@ -4428,6 +4451,39 @@ mod token_tile_tests {
         assert_eq!(
             token_tile_for(16, BlockFormat::Q4K, 2_560, 9_728, 8_192),
             token_tile_for(16, BlockFormat::Q4K, 2_560, 6_144, 8_192)
+        );
+    }
+
+    /// **A tall `Q4_0` pass takes the narrow tile above 16 cores** ([`tall_q4_0_pass`]): from 1,536 weight rows over 256
+    /// to 1,024 token rows, where the wave model ties to the wide one; 512 rows, a pass past 1,024 token rows, another
+    /// format and few cores keep the model.
+    #[test]
+    fn a_tall_q4_0_pass_takes_the_narrow_tile_on_many_cores() {
+        let wave = |cores: usize, format: BlockFormat, rows: usize, tokens: usize| {
+            token_tile_for(cores, format, rows, 1_536, tokens)
+        };
+        for rows in [1_536, 2_048, 6_144, 12_288] {
+            for tokens in [256, 512, 1_024] {
+                assert_eq!(
+                    wave(40, BlockFormat::Q40, rows, tokens),
+                    MPP_TOKENS_TILE_NARROW,
+                    "Q40 {tokens}x{rows}"
+                );
+            }
+        }
+        // where the model gave the wide tile and the rule takes the narrow one: the measured ties
+        assert_eq!(wave(40, BlockFormat::Q6K, 6_144, 512), MPP_TOKENS_TILE);
+        assert_eq!(wave(40, BlockFormat::Q6K, 1_536, 1_024), MPP_TOKENS_TILE);
+        assert_eq!(wave(40, BlockFormat::Q6K, 2_048, 256), MPP_TOKENS_TILE);
+        // 512 rows, a pass past 1,024 token rows and few cores keep the model
+        assert_eq!(wave(40, BlockFormat::Q40, 512, 512), MPP_TOKENS_TILE);
+        assert_eq!(
+            wave(40, BlockFormat::Q40, 6_144, 2_048),
+            wave(40, BlockFormat::Q6K, 6_144, 2_048)
+        );
+        assert_eq!(
+            wave(10, BlockFormat::Q40, 6_144, 512),
+            wave(10, BlockFormat::Q6K, 6_144, 512)
         );
     }
 

@@ -1650,22 +1650,70 @@ fn token_tiles_at_long_passes() {
     let Opened {
         device, kernels, ..
     } = &open!();
-    for (rows, columns) in [
-        (4_096_u32, 2_560_u32),
-        (1_024, 2_560),
-        (2_560, 4_096),
-        (9_728, 2_560),
-        (2_560, 9_728),
-        (3_072, 1_024),
-        (1_024, 3_072),
-        (5_120, 17_408),
-    ] {
-        for format in [
+    scan_token_tiles(
+        device,
+        kernels,
+        &[
+            (4_096_u32, 2_560_u32),
+            (1_024, 2_560),
+            (2_560, 4_096),
+            (9_728, 2_560),
+            (2_560, 9_728),
+            (3_072, 1_024),
+            (1_024, 3_072),
+            (5_120, 17_408),
+        ],
+        &[
             BlockFormat::Q8Step,
             BlockFormat::Bf16,
             BlockFormat::Q4K,
             BlockFormat::Q6K,
-        ] {
+        ],
+        &[512, 1_024, 2_048, 4_096, 8_192],
+    );
+}
+
+/// **The two token tiles at Gemma 4 E2B's `Q4_0` products** (diagnostic, prints `TILESCAN`): its query, key and value,
+/// output, gate and up, down and per-layer products at the passes it serves (256 and 512 rows), as
+/// [`token_tiles_at_long_passes`] measures them.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn token_tiles_at_gemma4_products() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    scan_token_tiles(
+        device,
+        kernels,
+        &[
+            (2_048_u32, 1_536_u32),
+            (4_096, 1_536),
+            (256, 1_536),
+            (512, 1_536),
+            (1_536, 2_048),
+            (1_536, 4_096),
+            (6_144, 1_536),
+            (12_288, 1_536),
+            (1_536, 6_144),
+            (1_536, 12_288),
+            (1_536, 256),
+        ],
+        &[BlockFormat::Q40],
+        &[256, 512, 1_024],
+    );
+}
+
+/// Each `(rows, columns)` product of each format forced to the wide and the narrow tile at each token count, best of
+/// four runs of four dispatches, beside the tile `token_tile_of` serves.
+fn scan_token_tiles(
+    device: &MetalDevice,
+    kernels: &KernelSet,
+    shapes: &[(u32, u32)],
+    formats: &[BlockFormat],
+    token_counts: &[u32],
+) {
+    for &(rows, columns) in shapes {
+        for &format in formats {
             let bytes = GemvShape::new(format, rows, columns)
                 .expect("a shape")
                 .weight_bytes();
@@ -1682,7 +1730,7 @@ fn token_tiles_at_long_passes() {
                 })
                 .collect();
             let weights = filled(device, &content);
-            for tokens in [512_u32, 1_024, 2_048, 4_096, 8_192] {
+            for &tokens in token_counts {
                 if !kernels.mpp_gemm_serves(format, tokens, columns) {
                     continue;
                 }
