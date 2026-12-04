@@ -931,9 +931,23 @@ inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread c
 // keeps its own body, since `chunk_scores_within` written over these two moved the bits of other kernels' decode partials
 // (the compiler fuses a product into the sum after it in one shape of the code and not in the other, 2026-12-04). The
 // Gemma 4 goldens hold the walk to the bits the whole-width walk over `chunk_scores_within` gave.
+// A lane's query fragment: in its registers (`half[D / 16][8]`) or in threadgroup memory, each lane's eight halves of a
+// sixteen-wide step at `rows[step][lane]` (the same halves, so the same scores).
+struct SharedQuery {
+    threadgroup const half (*rows)[32][8];
+    uint lane;
+};
+template <uint N>
+inline half query_at(thread const half (&q)[N][8], uint step, uint e) {
+    return q[step][e];
+}
+inline half query_at(thread const SharedQuery &q, uint step, uint e) {
+    return q.rows[step][q.lane][e];
+}
+
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
-          bool InfiniteIsNan = false>
-inline void chunk_score_block(thread const half (&q_frag)[D / 16][8], thread const Rows &rows, uint kv_head,
+          bool InfiniteIsNan = false, typename Query = half[D / 16][8]>
+inline void chunk_score_block(thread const Query &q_frag, thread const Rows &rows, uint kv_head,
                               uint first_position, uint total_positions, thread const uint (&low)[2],
                               thread const uint (&visible)[2], float scale2, uint fm, uint fn, Exchange exchange,
                               thread float (&s)[16], thread const Stage &stage = Stage()) {
@@ -1023,7 +1037,7 @@ inline void chunk_score_block(thread const half (&q_frag)[D / 16][8], thread con
         for (uint h = 0; h < 2; ++h) {
             #pragma unroll
             for (uint e = 0; e < 8; ++e) {
-                query_hand[8 * h + e] = q_frag[2 * w + h][e];
+                query_hand[8 * h + e] = query_at(q_frag, 2 * w + h, e);
             }
             #pragma unroll
             for (uint nn = 0; nn < 2; ++nn) {
@@ -1050,7 +1064,12 @@ inline void chunk_score_block(thread const half (&q_frag)[D / 16][8], thread con
 #else
     #pragma unroll
     for (uint id = 0; id < D / 16; ++id) {
-        operand_in<OPERAND_A16>(ct_a, q_frag[id], exchange, fm, fn);
+        half query_step[8];
+        #pragma unroll
+        for (uint e = 0; e < 8; ++e) {
+            query_step[e] = query_at(q_frag, id, e);
+        }
+        operand_in<OPERAND_A16>(ct_a, query_step, exchange, fm, fn);
         half key_hand[16];
         #pragma unroll
         for (uint nn = 0; nn < 2; ++nn) {
@@ -2167,6 +2186,9 @@ inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, devic
 // group reduces the same scores in the same order, and a column group's values are independent of every other's, so
 // each element has the bits a SIMD group walking all the columns gave it, and a row's prompt bits stay its decode's.
 // A lane holds a quarter of the accumulators (64 floats at width 512, where the whole width held 256 and spilled).
+// Under the hand layout the rows' query fragments live once in threadgroup memory (2026-12-04, 16 KB at width 512), each lane reading its own
+// eight halves of a step as it scores: held in every lane's registers they took 128 of them, and the walk at 32K
+// positions ran 2.2 times slower (`gemma4_prompt_walk_speed`); the same halves, so the same scores.
 template <uint D>
 kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     device const uchar *keys [[buffer(1)]],
@@ -2180,6 +2202,11 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
     EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
     threadgroup float shared_scores[NAX_SIMD_GROUPS][32][16];
+#if MATRIX_HAND_LAYOUT
+    // the rows' query fragments, each lane's as `chunk_query` makes it, held once for the four groups (off the hand
+    // layout the exchange's 16 KB leave no room for them, and each lane holds its own)
+    threadgroup half shared_query[D / 16][32][8];
+#endif
     // a threadgroup's tile: uniform over its groups, so every barrier below is reached by all of them
     const uint first_token = group.y * 16;
     if (first_token >= params.tokens) {
@@ -2209,8 +2236,26 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
         low[ri] = gemma4_low(visible[ri], reading.window);
         row_pointer[ri] = query + (ulong(min(row_token[ri], params.tokens - 1)) * query_heads + head) * D;
     }
+#if MATRIX_HAND_LAYOUT
+    if (simd_group == 0) {
+        half q_frag[D / 16][8];
+        chunk_query<D>(row_pointer, fn, q_frag);
+        #pragma unroll
+        for (uint id = 0; id < D / 16; ++id) {
+            #pragma unroll
+            for (uint e = 0; e < 8; ++e) {
+                shared_query[id][lane][e] = q_frag[id][e];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const SharedQuery q_frag{shared_query, lane};
+    typedef SharedQuery PromptQuery;
+#else
     half q_frag[D / 16][8];
     chunk_query<D>(row_pointer, fn, q_frag);
+    typedef half PromptQuery[D / 16][8];
+#endif
 
     float accumulated[OWN_GROUPS][16];
     #pragma unroll
@@ -2231,7 +2276,7 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
         const uint job_chunk = pair_first + (simd_group >> 1) * CHUNK_POSITIONS;
         if (job_chunk < own_limit) {
             float s[16];
-            chunk_score_block<D, decltype(rows), true, false, NoStage, true>(
+            chunk_score_block<D, decltype(rows), true, false, NoStage, true, PromptQuery>(
                 q_frag, rows, kv_head, job_chunk + 32 * (simd_group & 1), total_positions, low, visible, scale2, fm,
                 fn, exchange, s);
             #pragma unroll

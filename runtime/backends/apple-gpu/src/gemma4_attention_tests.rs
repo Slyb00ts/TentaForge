@@ -898,3 +898,68 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
     }
     assert_eq!(checked, 16);
 }
+
+/// **The prompt walk's speed on a full layer of E2B** (diagnostic, prints `PROMPTWALK`; never a gate): one seat of 32,768
+/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, middle and end, and a
+/// sliding layer's pass at the end. Best of the second half of 12 runs, with the FLOPs of the scores and the values the
+/// causal rows read (`4 · heads · head · seen`), and a digest of the output bits, so a walk's rewrite is held to its bits
+/// as it is timed.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn gemma4_prompt_walk_speed() {
+    const POSITIONS: usize = 32_768;
+    const PASS: usize = 512;
+    let opened = open!();
+    let (shape, rows) = layout(5, 5, 1);
+    let full = reading(&shape, &rows, 4);
+    let sliding = reading(&shape, &rows, 0);
+    let blocks = POSITIONS / BLOCK + 3;
+    let pool = Pool::new(rows.row_elements(), blocks, &[POSITIONS / BLOCK], 0x5157);
+    let buffers = PoolBuffers::new(&opened.device, &pool);
+    for (label, layer, first) in [
+        ("full, start", full, 0),
+        ("full, middle", full, POSITIONS / 2 - PASS),
+        ("full, end", full, POSITIONS - PASS),
+        ("sliding, end", sliding, POSITIONS - PASS),
+    ] {
+        let queries = queries(PASS, layer, 0x77);
+        let queries = &queries[..];
+        let walk = shape_of(&pool, layer, first, PASS);
+        let query = filled(&opened.device, &f32_bytes(queries));
+        let mut output = filled(&opened.device, &f32_bytes(&vec![0.0; queries.len()]));
+        let mut best = f64::MAX;
+        for run in 0..12 {
+            let report = opened
+                .device
+                .run(&[opened
+                    .kernels
+                    .gemma4_attention_prompt(
+                        walk,
+                        (&query, &buffers.tables[0]),
+                        (&buffers.keys, &buffers.values),
+                        &mut output,
+                    )
+                    .expect("a dispatch")])
+                .expect("it runs");
+            if run >= 6 {
+                best = best.min(report.gpu_seconds);
+            }
+        }
+        let seen: f64 = (first..first + PASS)
+            .map(|position| match layer.window {
+                Some(window) => (position + 1).min(window) as f64,
+                None => (position + 1) as f64,
+            })
+            .sum();
+        let flops = 4.0 * HEADS as f64 * layer.head as f64 * seen;
+        let bits = read_f32s(&output);
+        let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+            (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+        });
+        println!(
+            "PROMPTWALK {label}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
+            best * 1e3,
+            flops / best / 1e12
+        );
+    }
+}
