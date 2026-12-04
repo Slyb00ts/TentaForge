@@ -1125,6 +1125,7 @@ pub(crate) fn plan_graph_list(
             .map(|(at, step)| NodeStep {
                 step: step.clone(),
                 node: node_at(at),
+                part: None,
             })
             .collect();
         let takes = |fold: &PadFold| -> bool {

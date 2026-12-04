@@ -999,7 +999,9 @@ dependencies = [
  "tenta-core-types",
  "tenta-execution-artifact",
  "tenta-ir",
+ "tenta-model-runtime",
  "tenta-numerics",
+ "tenta-test-models",
 ]
 
 [[package]]

@@ -1051,6 +1051,7 @@ fn pad_steps(
         .map(|step| NodeStep {
             step: placed_of(program, step),
             node: step.node,
+            part: None,
         })
         .collect();
     let folded_conv = |fold: &PadFold| -> Option<CardStep> {

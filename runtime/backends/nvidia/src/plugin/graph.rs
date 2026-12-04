@@ -64,11 +64,12 @@ use tenta_schedule::byte_input::{
     BYTE_PORT_DTYPE, BYTE_VALUES, BytePort, byte_table, fold_byte_ports,
 };
 use tenta_schedule::graph::{
-    ArenaPlan, ChannelNorm, ChannelNormFolding, CopyPlacement, Epilogue, FusedProgram, FusedStep,
-    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep,
-    NVIDIA_GRAPH_BACKEND_ID, NodeStep, PadFold, PadFolding, PlacedCopy, PlacedStep, StagingLayout,
-    ValueLocation, admit, backend_realizations, concat_part_run, fold_channel_norms, fold_pads,
-    fuse_views, group_steps, place_copies, plan_stated_steps, resize_linear_axis, slice_run,
+    ArenaPlan, ChannelNorm, ChannelNormFolding, ComposedCopy, CopyComposition, CopyPlacement,
+    Epilogue, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole,
+    GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, NodeStep, PadFold, PadFolding, PlacedCopy,
+    PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations, compose_copies,
+    concat_part_run, fold_channel_norms, fold_pads, fuse_views, group_steps, place_copies,
+    plan_stated_steps, resize_linear_axis, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -269,6 +270,10 @@ struct Plan {
     /// Transpose's place, reads the first Transpose's input `[N, C, W]`, the scale and the bias, and writes the second Transpose's result
     /// ([`Which::LayerNormColumns`]).
     norms: BTreeSet<usize>,
+    /// The copies the shared planner composed onto the source of the copies before them (`compose_copies`), by their dispatch of the stated
+    /// list ([`stated_steps`]): each runs [`Which::Gather`] over its result from its source through the planner's tables. The copies that went
+    /// are in [`Plan::elided`].
+    composed: BTreeMap<usize, ComposedCopy>,
     /// The part of a seat's buffer a split Conv writes its parts to (`kernels::pointwise_split`, `conv_mma::conv_mma_split_rule`),
     /// `(offset, bytes)`: the largest any Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none
     /// splits ([`with_split_region`]).
@@ -400,6 +405,8 @@ struct Rules {
     folding: bool,
     /// A layer norm between two Transposes of the last two axes is one norm over the channels (`fold_channel_norms`).
     norms: bool,
+    /// A copy whose result only copies read is read through by them (`compose_copies`).
+    composing: bool,
 }
 
 impl Rules {
@@ -408,6 +415,7 @@ impl Rules {
         grouping: true,
         folding: true,
         norms: true,
+        composing: true,
     };
 }
 
@@ -491,6 +499,7 @@ fn plan_of(
         unstored,
         pads,
         norms,
+        composed,
         half,
     } = plan_graph_list(program, &mut fused, rules, storage)?;
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
@@ -525,6 +534,7 @@ fn plan_of(
             unstored,
             pads,
             norms,
+            composed,
             split_region: (0, 0),
             half,
         },
@@ -540,6 +550,7 @@ struct ListPlan {
     unstored: std::collections::BTreeSet<u32>,
     pads: BTreeMap<usize, FoldedPad>,
     norms: BTreeSet<usize>,
+    composed: BTreeMap<usize, ComposedCopy>,
     half: BTreeSet<u32>,
 }
 
@@ -551,9 +562,12 @@ struct ListPlan {
 /// `fused.steps` and its Conv reads the Pad's input with the padding the answer names ([`conv_takes_a_pad`] is this backend's word). Then the
 /// shared `group_steps` decides which elementwise dispatches run as one chain and which follow a Conv in its epilogue;
 /// this backend says only what its kernels run ([`group_chain`], and [`conv_takes_a_tail`] for the Convs whose kernel has an epilogue). Then
-/// `place_copies` over the grouped list: a Slice that is one run of its source's bytes is those bytes, and an operand of a Concat that lands as
-/// one run of the result is written there by the dispatch that computes it. `fused` takes the plan of the list as it runs. The answers: the
-/// groups, the dispatches of the stated list that go, the results no dispatch stores, and the folded Pads by their Conv's node.
+/// the shared `compose_copies` over the grouped list: a copy whose result only copies read goes, each reader reading its source through the
+/// composed tables, and a Concat whose parts all copy one source is one copy at its last part ([`composed_take`] is this backend's word; each
+/// runs [`Which::Gather`]). Then `place_copies` over that list: a Slice that is one run of its source's bytes is those bytes, and an operand of
+/// a Concat that lands as one run of the result is written there by the dispatch that computes it. `fused` takes the plan of the list as it
+/// runs. The answers: the groups, the dispatches of the stated list that go, the results no dispatch stores, the folded Pads by their Conv's
+/// node and the composed copies by their entry of the stated list.
 ///
 /// What a chain runs of a dispatch is judged at the largest and at the smallest extents the load admits, and a group is taken only where
 /// both give the same chain: the decision is the load's, for every binding.
@@ -591,18 +605,18 @@ fn plan_graph_list(
     if rules.norms {
         let mut stated = stated_steps(program, fused);
         state_widths(
-            stated.iter_mut().map(|(_, step)| step),
+            stated.iter_mut().map(|stated| &mut stated.step),
             &half_roots,
             &fused.arena,
         );
         let node_steps: Vec<NodeStep> = stated
             .iter()
-            .map(|(node, step)| NodeStep {
+            .map(|stated| NodeStep {
                 step: PlacedStep {
                     copy: PlacedCopy::None,
-                    ..step.clone()
+                    ..stated.step.clone()
                 },
-                node: *node,
+                ..stated.clone()
             })
             .collect();
         // the columns kernel takes the source at the largest and at the smallest extents the load admits: the decision is the load's
@@ -621,7 +635,7 @@ fn plan_graph_list(
             // every fold names its three steps of the fused list (each is one dispatch of its step) and the second's result, or none is
             // made
             let step_of = |at: usize| -> Option<usize> {
-                let node = stated.get(at)?.0?;
+                let node = stated.get(at)?.node?;
                 fused.steps.iter().position(
                     |step| matches!(step, FusedStep::Node { node: own, .. } if *own == node),
                 )
@@ -630,7 +644,7 @@ fn plan_graph_list(
                 .iter()
                 .map(|fold| {
                     let second = step_of(fold.second)?;
-                    let norm = stated.get(fold.norm)?.0?;
+                    let norm = stated.get(fold.norm)?.node?;
                     let FusedStep::Node { write, .. } = fused.steps.get(second)? else {
                         return None;
                     };
@@ -673,22 +687,27 @@ fn plan_graph_list(
     if rules.folding {
         let mut stated = stated_steps(program, fused);
         state_widths(
-            stated.iter_mut().map(|(_, step)| step),
+            stated.iter_mut().map(|stated| &mut stated.step),
             &half_roots,
             &fused.arena,
         );
         let pad_steps: Vec<NodeStep> = stated
             .iter()
-            .map(|(node, step)| NodeStep {
+            .map(|stated| NodeStep {
                 step: PlacedStep {
                     copy: PlacedCopy::None,
-                    ..step.clone()
+                    ..stated.step.clone()
                 },
-                node: *node,
+                ..stated.clone()
             })
             .collect();
         let takes = |fold: &PadFold| -> bool {
-            let Some((Some(node), step)) = stated.get(fold.conv) else {
+            let Some(NodeStep {
+                node: Some(node),
+                step,
+                ..
+            }) = stated.get(fold.conv)
+            else {
                 return false;
             };
             let (Some(op), Some(padded), Some(result)) = (
@@ -718,7 +737,7 @@ fn plan_graph_list(
         {
             // every fold names its Pad's and its Conv's step of the fused list (each is one dispatch of its step), or none is made
             let step_of = |at: usize| -> Option<usize> {
-                let node = stated.get(at)?.0?;
+                let node = stated.get(at)?.node?;
                 fused.steps.iter().position(
                     |step| matches!(step, FusedStep::Node { node: own, .. } if *own == node),
                 )
@@ -729,7 +748,7 @@ fn plan_graph_list(
                     Some((
                         step_of(fold.pad)?,
                         step_of(fold.conv)?,
-                        stated.get(fold.conv)?.0?,
+                        stated.get(fold.conv)?.node?,
                         *fold,
                     ))
                 })
@@ -761,18 +780,18 @@ fn plan_graph_list(
     }
     let mut stated = stated_steps(program, fused);
     state_widths(
-        stated.iter_mut().map(|(_, step)| step),
+        stated.iter_mut().map(|stated| &mut stated.step),
         &half_roots,
         &fused.arena,
     );
     if !rules.placing {
-        for (_, step) in &mut stated {
-            step.copy = PlacedCopy::None;
+        for stated in &mut stated {
+            stated.step.copy = PlacedCopy::None;
         }
     }
-    let placed: Vec<PlacedStep> = stated.iter().map(|(_, step)| step.clone()).collect();
+    let placed: Vec<PlacedStep> = stated.iter().map(|stated| stated.step.clone()).collect();
     let op_at = |at: usize| -> Option<&GraphOp> {
-        let node = stated.get(at)?.0?;
+        let node = stated.get(at)?.node?;
         program.nodes.get(node).map(|node| &node.op)
     };
     let form_at = |at: usize, symbols: &Symbols| -> Option<Ew> {
@@ -791,7 +810,7 @@ fn plan_graph_list(
     let head_at = |at: usize, symbols: &Symbols| -> bool {
         (|| {
             let step = placed.get(at)?;
-            let folded = pads.get(&stated.get(at)?.0?);
+            let folded = pads.get(&stated.get(at)?.node?);
             Some(conv_takes_a_tail(
                 op_at(at)?,
                 folded.map(|folded| &folded.pads),
@@ -806,7 +825,7 @@ fn plan_graph_list(
             // a layer norm over the channels is a member of no group
             let column_norm = stated
                 .get(at)
-                .and_then(|(node, _)| *node)
+                .and_then(|stated| stated.node)
                 .is_some_and(|node| norms.contains(&node));
             if placed[at].copy != PlacedCopy::None || column_norm {
                 GroupRole::Other
@@ -932,6 +951,67 @@ fn plan_graph_list(
             }
         }
     }
+    // the copies of the list as it runs now: the members a group took in are no dispatches
+    let mut kept: Vec<usize> = (0..list.len()).filter(|at| !gone[*at]).collect();
+    let mut running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
+    state_widths(running.iter_mut(), &half_roots, &fused.arena);
+    let mut elided = std::collections::BTreeSet::new();
+    let mut composed: BTreeMap<usize, ComposedCopy> = BTreeMap::new();
+    if rules.composing {
+        let node_steps: Vec<NodeStep> = kept
+            .iter()
+            .zip(&running)
+            .map(|(at, step)| NodeStep {
+                step: step.clone(),
+                node: stated.get(*at).and_then(|stated| stated.node),
+                part: stated.get(*at).and_then(|stated| stated.part),
+            })
+            .collect();
+        let composition = compose_copies(program, &fused.arena, &views, &node_steps, |copy| {
+            composed_take(program, copy)
+        });
+        refuse_stored_width(&composition)?;
+        if let Ok(CopyComposition {
+            copies,
+            gone: composed_out,
+            arena,
+        }) = composition
+            && !composed_out.is_empty()
+        {
+            fused.arena = arena;
+            sized = true;
+            for copy in copies {
+                if let (Some(step), Some(at)) = (running.get_mut(copy.at), kept.get(copy.at)) {
+                    step.reads = vec![copy.source];
+                    step.copy = PlacedCopy::None;
+                    composed.insert(*at, ComposedCopy { at: *at, ..copy });
+                }
+            }
+            let out: BTreeSet<usize> = composed_out.into_iter().collect();
+            // a value only the copies that went wrote has no place: the dispatches that read it went too
+            let written = |keep: bool| -> BTreeSet<u32> {
+                running
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| out.contains(at) != keep)
+                    .filter_map(|(_, step)| step.write)
+                    .collect()
+            };
+            let still = written(true);
+            unstored.extend(written(false).difference(&still));
+            elided.extend(out.iter().filter_map(|at| kept.get(*at).copied()));
+            let mut at = 0;
+            kept.retain(|_| {
+                at += 1;
+                !out.contains(&(at - 1))
+            });
+            let mut at = 0;
+            running.retain(|_| {
+                at += 1;
+                !out.contains(&(at - 1))
+            });
+        }
+    }
     // a view of a result no dispatch stores is that result under another shape: it has no place either, and only members read it
     let views_of_unstored: Vec<u32> = views
         .iter()
@@ -939,11 +1019,6 @@ fn plan_graph_list(
         .map(|(view, _)| *view)
         .collect();
     unstored.extend(views_of_unstored);
-    // the copies of the list as it runs now: the members a group took in are no dispatches
-    let kept: Vec<usize> = (0..list.len()).filter(|at| !gone[*at]).collect();
-    let mut running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
-    state_widths(running.iter_mut(), &half_roots, &fused.arena);
-    let mut elided = std::collections::BTreeSet::new();
     let placed = place_copies(program, &fused.arena, &views, &running);
     refuse_stored_width(&placed)?;
     if let Ok(Some(CopyPlacement {
@@ -954,10 +1029,11 @@ fn plan_graph_list(
     {
         fused.arena = arena;
         sized = true;
-        elided = placed_out
-            .into_iter()
-            .filter_map(|at| kept.get(at).copied())
-            .collect();
+        elided.extend(
+            placed_out
+                .into_iter()
+                .filter_map(|at| kept.get(at).copied()),
+        );
     }
     if !sized {
         let planned = plan_stated_steps(program, &fused.arena, &views, &running);
@@ -982,6 +1058,7 @@ fn plan_graph_list(
         unstored,
         pads,
         norms,
+        composed,
         half,
     })
 }
@@ -1100,31 +1177,32 @@ fn views_of(program: &GraphProgram, fused: &FusedProgram) -> BTreeMap<u32, u32> 
     views
 }
 
-/// **The dispatches [`prepare`] writes for a load, by value and in its order**, each with its node where it is the node's one dispatch: a
-/// Concat is a dispatch an operand, each reading its own operand's bytes alone, every other node one dispatch and a port's copy one. A Slice that takes one
-/// run of its source's bytes and an operand of a Concat that lands as one run of the result's are named as the shared planner says them
-/// (`slice_run` over the node's four lists entry by entry, `concat_part_run`); this backend keeps no rule of its own.
-fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usize>, PlacedStep)> {
+/// **The dispatches [`prepare`] writes for a load, by value and in its order**, each with its node: a Concat is a dispatch an operand, each
+/// reading its own operand's bytes alone and named as its node's part (`NodeStep::part`), every other node one dispatch and a port's copy one
+/// (no node). A Slice that takes one run of its source's bytes and an operand of a Concat that lands as one run of the result's are named as
+/// the shared planner says them (`slice_run` over the node's four lists entry by entry, `concat_part_run`); this backend keeps no rule of its
+/// own.
+fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<NodeStep> {
     let mut stated = Vec::with_capacity(fused.steps.len());
     for step in &fused.steps {
         match step {
-            FusedStep::PortCopy { value, .. } => stated.push((
-                None,
-                PlacedStep {
+            FusedStep::PortCopy { value, .. } => stated.push(NodeStep {
+                step: PlacedStep {
                     reads: vec![*value],
                     write: None,
                     copy: PlacedCopy::None,
                     stored_width: None,
                 },
-            )),
+                node: None,
+                part: None,
+            }),
             FusedStep::Node {
                 node, reads, write, ..
             } => match program.nodes.get(*node).map(|node| &node.op) {
                 Some(GraphOp::Concat { axis }) => {
                     for (part, operand) in reads.iter().enumerate() {
-                        stated.push((
-                            None,
-                            PlacedStep {
+                        stated.push(NodeStep {
+                            step: PlacedStep {
                                 reads: vec![*operand],
                                 write: Some(*write),
                                 copy: concat_part_run(program, *write, *axis, reads, part).map_or(
@@ -1136,7 +1214,9 @@ fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usi
                                 ),
                                 stored_width: None,
                             },
-                        ));
+                            node: Some(*node),
+                            part: Some(part),
+                        });
                     }
                 }
                 op => {
@@ -1166,15 +1246,16 @@ fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usi
                         }
                         _ => None,
                     };
-                    stated.push((
-                        Some(*node),
-                        PlacedStep {
+                    stated.push(NodeStep {
+                        step: PlacedStep {
                             reads: reads.clone(),
                             write: Some(*write),
                             copy: window.unwrap_or(PlacedCopy::None),
                             stored_width: None,
                         },
-                    ));
+                        node: Some(*node),
+                        part: None,
+                    });
                 }
             },
         }
@@ -1908,6 +1989,69 @@ fn columns_take(source: &[u64]) -> bool {
         && [threads, elements]
             .iter()
             .all(|count| count.is_some_and(|count| count < kernels::ELEMENT_LIMIT))
+}
+
+/// **Whether this backend runs a copy the shared planner composed** (`compose_copies`): what it answers the shared rule.
+/// `kernels::gather_f32` reads `src[T0[c0] + T1[c1] + T2[c2] + T3[c3]]`, so it takes a result of at most four axes that are not units, each
+/// entry and each element's offset under the graph kernels' limit ([`composed_gather`]), between two values of four-byte elements (the data
+/// movers' own). The gather moves each element as the copies did, so the bits are theirs.
+fn composed_take(program: &GraphProgram, copy: &ComposedCopy) -> bool {
+    let four = |value: u32| {
+        program
+            .dtypes
+            .get(value as usize)
+            .and_then(|dtype| onnx_graph_dtype_width(*dtype))
+            == Some(4)
+    };
+    four(copy.source) && four(copy.result) && composed_gather(copy).is_some()
+}
+
+/// **The gather of a composed copy**: the words `d1 d2 d3 total` and the four tables of `kernels::gather_f32`. An axis of one extent is
+/// dropped, its one offset added to every entry of the first axis that stays; the axes that stay are padded in front with axes of one,
+/// whose tables are `[0]`. `None` past four axes that stay, or where an entry or the largest offset an element sums is not under
+/// [`kernels::ELEMENT_LIMIT`].
+fn composed_gather(copy: &ComposedCopy) -> Option<([u32; 3], u32, [Vec<u32>; 4])> {
+    let constant = copy
+        .tables
+        .iter()
+        .filter(|table| table.len() == 1)
+        .try_fold(0_u64, |sum, table| sum.checked_add(*table.first()?))?;
+    let mut wide: Vec<Vec<u64>> = copy
+        .tables
+        .iter()
+        .filter(|table| table.len() != 1)
+        .cloned()
+        .collect();
+    if wide.is_empty() {
+        wide.push(vec![0]);
+    }
+    if wide.len() > 4 || wide.iter().any(Vec::is_empty) {
+        return None;
+    }
+    for entry in wide.first_mut()? {
+        *entry = entry.checked_add(constant)?;
+    }
+    let largest = wide.iter().try_fold(0_u64, |sum, table| {
+        sum.checked_add(table.iter().copied().max()?)
+    })?;
+    if largest >= kernels::ELEMENT_LIMIT {
+        return None;
+    }
+    let dims: Vec<u64> = wide.iter().map(|table| table.len() as u64).collect();
+    let (words, total) = kernels::gather_words(&dims).ok()?;
+    let mut tables: [Vec<u32>; 4] = Default::default();
+    let lead = 4 - wide.len();
+    for (axis, slot) in tables.iter_mut().enumerate() {
+        *slot = match axis.checked_sub(lead) {
+            None => vec![0],
+            Some(own) => wide
+                .get(own)?
+                .iter()
+                .map(|entry| u32::try_from(*entry).ok())
+                .collect::<Option<_>>()?,
+        };
+    }
+    Some((words, total, tables))
 }
 
 /// **Whether a Conv's kernel reads a Pad before it as its own padding to the Pad's bits** (the ADR-0045 amendment of 2026-11-30, a Pad is its
@@ -4377,6 +4521,26 @@ fn prepare(
         }
         Ok((place(plan, value)?, bytes(value)?, plan.stored(value)))
     };
+    // a copy the shared planner composed (`compose_copies`): the gather of its result from its source, through the planner's tables
+    let composed_launch = |copy: &ComposedCopy| -> Result<Launch, NvidiaGraphError> {
+        let (d, total, tables) =
+            composed_gather(copy).ok_or(NvidiaGraphError::Unsupported("a composed copy"))?;
+        Ok(Launch {
+            kernel: Which::Gather,
+            words: vec![d[0], d[1], d[2], total],
+            reads: vec![at(copy.source)?],
+            write: at(copy.result)?,
+            tables: upload_all(&tables)?,
+            total: total.into(),
+            shared: 0,
+            ew: None,
+            block: 0,
+            function: None,
+            scratch: None,
+            parts: None,
+        })
+    };
+    // one launch an entry of the stated list, in its order: the launch's index is the entry's
     let mut launches = Vec::with_capacity(plan.fused.steps.len());
     for step in &plan.fused.steps {
         match step {
@@ -4409,6 +4573,16 @@ fn prepare(
                 let folded = plan.pads.get(node);
                 // a layer norm the load reads over the channels (`fold_channel_norms`): its step reads `[N, C, W]`
                 let over_channels = plan.norms.contains(node);
+                // a copy composed onto the source of the copies before it (a Concat's parts are each their own entry)
+                if let Some(copy) = plan.composed.get(&launches.len())
+                    && !matches!(
+                        program.nodes.get(*node).map(|node| &node.op),
+                        Some(GraphOp::Concat { .. })
+                    )
+                {
+                    launches.push(composed_launch(copy)?);
+                    continue;
+                }
                 let node = program
                     .nodes
                     .get(*node)
@@ -4434,6 +4608,12 @@ fn prepare(
                     let mut before = 0_u64;
                     for (value, read) in reads.iter().zip(&read_at) {
                         let operand = dims(*value)?;
+                        // the Concat the planner read as one copy runs at the part it names
+                        if let Some(copy) = plan.composed.get(&launches.len()) {
+                            launches.push(composed_launch(copy)?);
+                            before += operand[axis];
+                            continue;
+                        }
                         let words = kernels::concat_words(&operand, &out_dims, axis, before)?;
                         launches.push(Launch {
                             kernel: Which::ConcatCopy,
@@ -6320,16 +6500,20 @@ mod tests {
         );
         let stated = stated_steps(&program, &fuse_views(&program).expect("a list"));
         assert_eq!(stated.len(), 9);
-        assert_eq!(stated[6].1.reads, [4], "a part reads its own operand alone");
         assert_eq!(
-            stated[3].1.copy,
+            stated[6].step.reads,
+            [4],
+            "a part reads its own operand alone"
+        );
+        assert_eq!(
+            stated[3].step.copy,
             PlacedCopy::Window {
                 source: 2,
                 at: 8192
             }
         );
         assert_eq!(
-            stated[7].1.copy,
+            stated[7].step.copy,
             PlacedCopy::Part {
                 operand: 5,
                 at: 16384
@@ -6615,11 +6799,15 @@ mod tests {
         let half = half_values(&program, &fused.arena, &views);
         assert_eq!(half.iter().copied().collect::<Vec<_>>(), [4, 5]);
         let mut stated = stated_steps(&program, &fused);
-        state_widths(stated.iter_mut().map(|(_, step)| step), &half, &fused.arena);
+        state_widths(
+            stated.iter_mut().map(|stated| &mut stated.step),
+            &half,
+            &fused.arena,
+        );
         assert_eq!(
             stated
                 .iter()
-                .map(|(_, step)| (step.write, step.stored_width))
+                .map(|stated| (stated.step.write, stated.step.stored_width))
                 .collect::<Vec<_>>(),
             [
                 (Some(3), None),
@@ -6631,11 +6819,15 @@ mod tests {
         // storage 0 states nothing
         let mut exact = stated_steps(&program, &fused);
         state_widths(
-            exact.iter_mut().map(|(_, step)| step),
+            exact.iter_mut().map(|stated| &mut stated.step),
             &BTreeSet::new(),
             &fused.arena,
         );
-        assert!(exact.iter().all(|(_, step)| step.stored_width.is_none()));
+        assert!(
+            exact
+                .iter()
+                .all(|stated| stated.step.stored_width.is_none())
+        );
         // an integer value between two steps is no float: no width
         let mut integer = program.clone();
         integer.dtypes[5] = 98;
@@ -7039,7 +7231,7 @@ mod tests {
             .members
             .iter()
             .map(|member| {
-                let node = &program.nodes[stated[member.step].0.expect("a node")];
+                let node = &program.nodes[stated[member.step].node.expect("a node")];
                 let operands: Vec<Vec<u64>> = node
                     .operands
                     .iter()
@@ -7280,6 +7472,125 @@ mod tests {
             &[1, 8, 10, 10],
             &[1, 16, 12, 14],
         ));
+    }
+
+    /// **The estimator's cross-attention key is one gather** (the shared `compose_copies`, with this backend's [`composed_take`]): a `[2, 5, 8]`
+    /// value split on its last axis, each half unsqueezed to `[1, 2, 5, 4]`, joined on axis 0 and swapped on its last two axes, is one
+    /// composed copy at the Transpose's entry of the stated list, reading the split's source; both Slices and both parts are elided, their
+    /// results have no place, and the plan's arena is no larger, under `f32` and under half storage. A load without the rule composes nothing.
+    /// [`composed_gather`] drops the unit axes into the first wide axis's table and refuses a fifth wide axis.
+    ///
+    /// **Mutation.** Leave a part's launch in the list, let the composed copy read the Concat's result, or keep a unit axis's offset out of the
+    /// tables: an assertion fails.
+    #[test]
+    fn a_split_joined_and_swapped_is_one_gather() {
+        let program = written_program(
+            &[
+                &[2, 5, 8],
+                &[2, 5, 8],
+                &[2, 5, 4],
+                &[2, 5, 4],
+                &[1, 2, 5, 4],
+                &[1, 2, 5, 4],
+                &[2, 2, 5, 4],
+                &[2, 2, 4, 5],
+                &[2, 2, 4, 5],
+            ],
+            0,
+            vec![
+                (GraphOp::Mul, vec![0, 0]),
+                (
+                    GraphOp::Slice {
+                        starts: vec![0],
+                        ends: vec![4],
+                        axes: vec![2],
+                        steps: vec![1],
+                    },
+                    vec![1],
+                ),
+                (
+                    GraphOp::Slice {
+                        starts: vec![4],
+                        ends: vec![8],
+                        axes: vec![-1],
+                        steps: vec![1],
+                    },
+                    vec![1],
+                ),
+                (GraphOp::Unsqueeze { axes: vec![0] }, vec![2]),
+                (GraphOp::Unsqueeze { axes: vec![0] }, vec![3]),
+                (GraphOp::Concat { axis: 0 }, vec![4, 5]),
+                (
+                    GraphOp::Transpose {
+                        perm: vec![0, 1, 3, 2],
+                    },
+                    vec![6],
+                ),
+                (GraphOp::Relu, vec![7]),
+            ],
+        );
+        let plan_with = |composing: bool, storage: kernels::Stored| {
+            plan_of(
+                &program,
+                &[],
+                Vec::new(),
+                Rules {
+                    composing,
+                    ..Rules::ALL
+                },
+                Target::Sm121a,
+                storage,
+            )
+            .expect("a plan")
+        };
+        for storage in [kernels::Stored::F32, kernels::Stored::F16] {
+            let (composed, kept) = (plan_with(true, storage), plan_with(false, storage));
+            // the stated list: the Mul, the two Slices, the two parts, the Transpose, the Relu
+            let [(at, copy)] = composed.composed.iter().collect::<Vec<_>>()[..] else {
+                panic!("{storage:?}: {:?}", composed.composed);
+            };
+            assert_eq!((*at, copy.at, copy.source, copy.result), (5, 5, 1, 7));
+            assert!(
+                [1, 2, 3, 4].iter().all(|at| composed.elided.contains(at)),
+                "{storage:?}: {:?}",
+                composed.elided
+            );
+            assert!(
+                [2, 3, 4, 5, 6]
+                    .iter()
+                    .all(|value| composed.unstored.contains(value)),
+                "{storage:?}: {:?}",
+                composed.unstored
+            );
+            assert!(
+                composed.fused.arena.arena_bytes_per_seat <= kept.fused.arena.arena_bytes_per_seat
+            );
+            assert!(kept.composed.is_empty());
+            assert_eq!(composed.stored(1), composed.stored(7), "{storage:?}");
+            // element (p, b, d, t) of the key is the source's (b, t, 4 p + d)
+            let (words, total, tables) = composed_gather(copy).expect("a gather");
+            assert_eq!((words, total), ([2, 4, 5], 80));
+            let read = |at: [usize; 4]| -> u32 { (0..4).map(|axis| tables[axis][at[axis]]).sum() };
+            for (p, b, d, t) in [(0, 0, 0, 0), (1, 0, 2, 3), (1, 1, 3, 4), (0, 1, 1, 2)] {
+                assert_eq!(
+                    read([p, b, d, t]),
+                    u32::try_from(b * 40 + t * 8 + 4 * p + d).unwrap()
+                );
+            }
+        }
+        // the unit axes' offsets go into the first wide axis; a fifth wide axis is refused
+        let copy = |tables: Vec<Vec<u64>>| ComposedCopy {
+            at: 0,
+            source: 0,
+            result: 1,
+            tables,
+        };
+        let (words, total, tables) =
+            composed_gather(&copy(vec![vec![7], vec![0, 1], vec![3], vec![0, 10, 20]])).unwrap();
+        assert_eq!((words, total), ([1, 2, 3], 6));
+        assert_eq!(tables, [vec![0], vec![0], vec![10, 11], vec![0, 10, 20]]);
+        assert!(composed_gather(&copy(vec![vec![0, 1]; 5])).is_none());
+        assert!(composed_gather(&copy(vec![vec![0, kernels::ELEMENT_LIMIT]])).is_none());
     }
 
     /// **A layer norm between two swaps of the last two axes is one launch over the channels** (the shared `fold_channel_norms`, with this

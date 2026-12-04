@@ -489,6 +489,7 @@ fn a_width_the_planner_cannot_place_is_refused_by_name() {
             .map(|step| NodeStep {
                 step: step.clone(),
                 node: None,
+                part: None,
             })
             .collect();
         assert_eq!(

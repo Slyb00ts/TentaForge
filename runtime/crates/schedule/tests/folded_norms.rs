@@ -136,6 +136,7 @@ fn list_of(program: &GraphProgram, widths: &BTreeMap<u32, u8>) -> Vec<NodeStep> 
                 stored_width: widths.get(&node.result).copied(),
             },
             node: Some(index),
+            part: None,
         })
         .collect()
 }

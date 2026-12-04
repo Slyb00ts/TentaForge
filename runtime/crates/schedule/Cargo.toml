@@ -30,3 +30,7 @@ tenta-numerics = { path = "../numerics" }
 # Control C2 of TF-P02-080 S3: the schema digest constants equal the IR's schema table.
 tenta-ir = { path = "../ir" }
 sha2 = { workspace = true }
+# `tests/composed_copies.rs` counts the copy chains of Supertonic-3's vector estimator: the ONNX file
+# read into a graph head as a load reads it, under the one test-models directory.
+tenta-model-runtime = { path = "../model-runtime" }
+tenta-test-models = { path = "../test-models" }

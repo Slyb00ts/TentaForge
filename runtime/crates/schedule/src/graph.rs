@@ -4644,12 +4644,12 @@ where
     })
 }
 
-/// One dispatch of the list a backend runs, as the planner's folds read it ([`fold_pads`],
-/// [`fold_channel_norms`]).
+/// One dispatch of the list a backend runs, as the planner's rewrites read it ([`fold_pads`],
+/// [`fold_channel_norms`], [`compose_copies`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeStep {
     /// The dispatch as the plan reads it; a Conv states its input first, a layer norm its operands
-    /// in the node's order.
+    /// in the node's order, a Concat part the one operand it copies.
     pub step: PlacedStep,
     /// The node of the program the dispatch runs (`None`: a dispatch of a backend's own that runs
     /// no node). A backend may name the node a fused or folded dispatch stands for, whose reads are
@@ -4657,6 +4657,10 @@ pub struct NodeStep {
     /// reads and write itself ([`fold_channel_norms`] matches both; [`fold_pads`] reads Pad and
     /// Conv nodes only).
     pub node: Option<usize>,
+    /// Where the dispatch is one part of a Concat `node`, the operand it copies (`None`: it runs
+    /// its node whole, or no node). A backend that runs a Concat as one dispatch an operand names
+    /// each; one that runs it otherwise names none, and [`compose_copies`] then takes no Concat.
+    pub part: Option<usize>,
 }
 
 /// **Who reads and writes each value of a list**, every value counted as the value that owns its
@@ -4671,7 +4675,13 @@ struct ListAccess<'a> {
 }
 
 impl<'a> ListAccess<'a> {
-    fn of(program: &GraphProgram, views: &'a BTreeMap<u32, u32>, steps: &[NodeStep]) -> Self {
+    /// The access of `steps`, each with its index in the list (a list a rewrite has taken dispatches
+    /// out of keeps the indices of those that stay).
+    fn of<'s>(
+        program: &GraphProgram,
+        views: &'a BTreeMap<u32, u32>,
+        steps: impl IntoIterator<Item = (usize, &'s PlacedStep)>,
+    ) -> Self {
         let mut access = Self {
             views,
             ports: std::collections::BTreeSet::new(),
@@ -4679,13 +4689,13 @@ impl<'a> ListAccess<'a> {
             writers: BTreeMap::new(),
         };
         access.ports = program.outputs.iter().map(|v| access.root(*v)).collect();
-        for (index, step) in steps.iter().enumerate() {
+        for (index, step) in steps {
             let read: std::collections::BTreeSet<u32> =
-                step.step.reads.iter().map(|v| access.root(*v)).collect();
+                step.reads.iter().map(|v| access.root(*v)).collect();
             for value in read {
                 access.readers.entry(value).or_default().push(index);
             }
-            if let Some(value) = step.step.write {
+            if let Some(value) = step.write {
                 let root = access.root(value);
                 access.writers.entry(root).or_default().push(index);
             }
@@ -4803,7 +4813,11 @@ where
     F: Fn(&PadFold) -> bool,
 {
     let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
-    let access = ListAccess::of(program, views, steps);
+    let access = ListAccess::of(
+        program,
+        views,
+        steps.iter().map(|step| &step.step).enumerate(),
+    );
     let root_of = |value: u32| access.root(value);
     let node_of = |index: usize| {
         steps
@@ -5002,13 +5016,18 @@ where
     F: Fn(&ChannelNorm) -> bool,
 {
     let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
-    let access = ListAccess::of(program, views, steps);
+    let access = ListAccess::of(
+        program,
+        views,
+        steps.iter().map(|step| &step.step).enumerate(),
+    );
     let dims_of = |value: u32| program.dims.get(value as usize).map(Vec::as_slice);
     // the dispatch at `index` runs its node whole, reading its operands and writing its result
     let whole = |index: usize| -> Option<&GraphNode> {
         let step = steps.get(index)?;
         let node = program.nodes.get(step.node?)?;
         (step.step.copy == PlacedCopy::None
+            && step.part.is_none()
             && step.step.write == Some(node.result)
             && step.step.reads == node.operands)
             .then_some(node)
@@ -5130,6 +5149,824 @@ where
         .collect();
     Ok(ChannelNormFolding {
         folds,
+        arena: arena.unwrap_or_else(|| before.clone()),
+    })
+}
+
+/// **One copy as a table an axis** ([`copy_tables`]): the dispatch writes a box of its result, and
+/// the element at box coordinate `c` is the source element at `tables[0][c[0]] + tables[1][c[1]] +
+/// ...`, an offset counted in elements of the source's row-major order. A copy moves elements and
+/// computes nothing, so any two maps that name the same source offset for every element write the
+/// same bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyMap {
+    /// Per axis of the box, the source offset each coordinate adds; a table's length is the box's
+    /// extent on that axis.
+    pub tables: Vec<Vec<u64>>,
+    /// Where the box starts in the value written, per axis: zeros where the copy writes its whole
+    /// result, a Concat part's place on the Concat's axis.
+    pub origin: Vec<u64>,
+}
+
+impl CopyMap {
+    /// The box's extents.
+    #[must_use]
+    pub fn extents(&self) -> Vec<u64> {
+        self.tables.iter().map(|table| table.len() as u64).collect()
+    }
+
+    /// The source offset of the element at box coordinate `at` (`None` off the box).
+    #[must_use]
+    pub fn offset(&self, at: &[u64]) -> Option<u64> {
+        if at.len() != self.tables.len() {
+            return None;
+        }
+        self.tables
+            .iter()
+            .zip(at)
+            .try_fold(0_u64, |sum, (table, c)| {
+                sum.checked_add(*table.get(usize::try_from(*c).ok()?)?)
+            })
+    }
+
+    /// Whether the map writes its whole result, from its first element.
+    fn whole(&self) -> bool {
+        self.origin.iter().all(|at| *at == 0)
+    }
+}
+
+/// The row-major element strides of `dims`.
+fn row_strides(dims: &[u64]) -> Option<Vec<u64>> {
+    let mut strides = vec![1_u64; dims.len()];
+    for axis in (0..dims.len().saturating_sub(1)).rev() {
+        let next = strides.get(axis + 1)?.checked_mul(*dims.get(axis + 1)?)?;
+        *strides.get_mut(axis)? = next;
+    }
+    Some(strides)
+}
+
+/// An axis as a node states it, resolved against `rank` (a negative axis counts from the end).
+fn axis_of(axis: i64, rank: usize) -> Option<usize> {
+    let rank = i64::try_from(rank).ok()?;
+    if axis < -rank || axis >= rank {
+        return None;
+    }
+    usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()
+}
+
+/// **The tables of one copy** over static dimensions: a Slice (constant selections applied in
+/// order, the specification's wraps and clamps, any nonzero step), a Transpose, an Expand (right
+/// aligned, an extent of one repeats), a Tile, or part `part` of a Concat. `operands` are the
+/// dimensions of the node's operands (one for every copy but a Concat), `result` its result's.
+/// The map's offsets count elements of the source: the operand for a Slice, a Transpose, an Expand
+/// or a Tile, operand `part` for a Concat part, whose box is that operand's place in the result.
+/// `None` for any other operation, a part of anything but a Concat, or dimensions the operation
+/// does not give.
+#[must_use]
+pub fn copy_tables(
+    op: &GraphOp,
+    operands: &[Vec<u64>],
+    result: &[u64],
+    part: Option<usize>,
+) -> Option<CopyMap> {
+    let whole = |tables: Vec<Vec<u64>>| -> Option<CopyMap> {
+        (tables
+            .iter()
+            .map(|table| table.len() as u64)
+            .eq(result.iter().copied()))
+        .then(|| CopyMap {
+            origin: vec![0; tables.len()],
+            tables,
+        })
+    };
+    let axis_table = |extent: u64, at: &dyn Fn(u64) -> Option<u64>| -> Option<Vec<u64>> {
+        (0..extent).map(at).collect()
+    };
+    match (op, part) {
+        (GraphOp::Concat { axis }, Some(part)) => {
+            let operand = operands.get(part)?;
+            let axis = axis_of(*axis, result.len())?;
+            let mut along = 0_u64;
+            let mut at = 0_u64;
+            for (index, dims) in operands.iter().enumerate() {
+                let agrees = dims.len() == result.len()
+                    && dims
+                        .iter()
+                        .zip(result)
+                        .enumerate()
+                        .all(|(each, (own, whole))| each == axis || own == whole);
+                if !agrees {
+                    return None;
+                }
+                if index == part {
+                    at = along;
+                }
+                along = along.checked_add(*dims.get(axis)?)?;
+            }
+            if along != *result.get(axis)? {
+                return None;
+            }
+            let strides = row_strides(operand)?;
+            let tables = operand
+                .iter()
+                .zip(&strides)
+                .map(|(extent, stride)| axis_table(*extent, &|i| i.checked_mul(*stride)))
+                .collect::<Option<Vec<_>>>()?;
+            let mut origin = vec![0; result.len()];
+            *origin.get_mut(axis)? = at;
+            Some(CopyMap { tables, origin })
+        }
+        (_, Some(_)) => None,
+        (op, None) => {
+            let [source] = operands else { return None };
+            let strides = row_strides(source)?;
+            match op {
+                GraphOp::Slice {
+                    starts,
+                    ends,
+                    axes,
+                    steps,
+                } => {
+                    if [starts.len(), ends.len(), steps.len()] != [axes.len(); 3] {
+                        return None;
+                    }
+                    // each axis as `first + i * step` of the source, a later selection cutting what the earlier left
+                    let mut first = vec![0_i128; source.len()];
+                    let mut step = vec![1_i128; source.len()];
+                    let mut extents = source.to_vec();
+                    for (((axis, start), end), by) in axes.iter().zip(starts).zip(ends).zip(steps) {
+                        let axis = axis_of(*axis, source.len())?;
+                        if *by == 0 {
+                            return None;
+                        }
+                        let extent = i64::try_from(*extents.get(axis)?).ok()?;
+                        let length = slice_extent(extent, *start, *end, *by);
+                        if length == 0 {
+                            return None;
+                        }
+                        let wrapped = if *start < 0 {
+                            start.saturating_add(extent)
+                        } else {
+                            *start
+                        };
+                        let at = if *by > 0 {
+                            wrapped.clamp(0, extent)
+                        } else {
+                            wrapped.clamp(0, extent - 1)
+                        };
+                        let had = *step.get(axis)?;
+                        *first.get_mut(axis)? += i128::from(at) * had;
+                        *step.get_mut(axis)? = had * i128::from(*by);
+                        *extents.get_mut(axis)? = length;
+                    }
+                    let tables = (0..source.len())
+                        .map(|axis| {
+                            let (first, step, stride) =
+                                (*first.get(axis)?, *step.get(axis)?, *strides.get(axis)?);
+                            axis_table(*extents.get(axis)?, &|i| {
+                                let element = first + i128::from(i) * step;
+                                u64::try_from(element).ok()?.checked_mul(stride)
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    whole(tables)
+                }
+                GraphOp::Transpose { perm } => {
+                    let mut seen = vec![false; source.len()];
+                    if perm.len() != source.len()
+                        || perm.iter().any(|axis| {
+                            seen.get_mut(*axis)
+                                .is_none_or(|seen| std::mem::replace(seen, true))
+                        })
+                    {
+                        return None;
+                    }
+                    let tables = perm
+                        .iter()
+                        .map(|axis| {
+                            let stride = *strides.get(*axis)?;
+                            axis_table(*source.get(*axis)?, &|i| i.checked_mul(stride))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    whole(tables)
+                }
+                GraphOp::Expand { .. } => {
+                    let lead = result.len().checked_sub(source.len())?;
+                    let tables = result
+                        .iter()
+                        .enumerate()
+                        .map(|(axis, extent)| {
+                            let own = axis
+                                .checked_sub(lead)
+                                .map(|own| Some((*source.get(own)?, *strides.get(own)?)));
+                            match own {
+                                None => Some(vec![0; usize::try_from(*extent).ok()?]),
+                                Some(Some((from, stride))) if from == *extent => {
+                                    axis_table(*extent, &|i| i.checked_mul(stride))
+                                }
+                                Some(Some((1, _))) => Some(vec![0; usize::try_from(*extent).ok()?]),
+                                Some(_) => None,
+                            }
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    whole(tables)
+                }
+                GraphOp::Tile { .. } => {
+                    if result.len() != source.len() {
+                        return None;
+                    }
+                    let tables = result
+                        .iter()
+                        .zip(source)
+                        .zip(&strides)
+                        .map(|((extent, own), stride)| {
+                            if *own == 0 || extent % own != 0 {
+                                return None;
+                            }
+                            axis_table(*extent, &|i| (i % own).checked_mul(*stride))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    whole(tables)
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// **Two copies as one**: `second` reads `middle` (the value `first` writes whole, of dimensions
+/// `middle`, read by `second` through any view of the same bytes), and the answer reads `first`'s
+/// source, writing `second`'s box. Each offset `second` names is cut into the middle's coordinates;
+/// where every middle axis is reached by one axis of `second` at most, the coordinates of a sum are
+/// the coordinates of its terms and the composed offset of each axis is `first`'s offsets of the
+/// middle axes it reaches. `None` where two axes of `second` reach one middle axis (a composed
+/// offset could carry across an axis, or `first`'s table there is no sum of terms), an offset past
+/// the middle, `first` not writing the whole middle, or a box of no axis.
+#[must_use]
+pub fn compose_copy_tables(second: &CopyMap, middle: &[u64], first: &CopyMap) -> Option<CopyMap> {
+    if !first.whole() || first.extents() != middle || second.tables.is_empty() {
+        return None;
+    }
+    let strides = row_strides(middle)?;
+    let count = product(middle)?;
+    let coordinates = |offset: u64| -> Option<Vec<u64>> {
+        (offset < count).then(|| {
+            strides
+                .iter()
+                .zip(middle)
+                .map(|(stride, extent)| (offset / stride) % extent)
+                .collect()
+        })
+    };
+    // the one axis of `second` that reaches each middle axis
+    let mut reached_by: Vec<Option<usize>> = vec![None; middle.len()];
+    for (axis, table) in second.tables.iter().enumerate() {
+        for offset in table {
+            for (at, coordinate) in coordinates(*offset)?.into_iter().enumerate() {
+                if coordinate == 0 {
+                    continue;
+                }
+                match reached_by.get(at)? {
+                    Some(other) if *other != axis => return None,
+                    _ => *reached_by.get_mut(at)? = Some(axis),
+                }
+            }
+        }
+    }
+    let unreached = reached_by
+        .iter()
+        .zip(&first.tables)
+        .filter(|(by, _)| by.is_none())
+        .try_fold(0_u64, |sum, (_, table)| sum.checked_add(*table.first()?))?;
+    let tables = second
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(axis, table)| {
+            table
+                .iter()
+                .map(|offset| {
+                    let own = coordinates(*offset)?
+                        .iter()
+                        .zip(&reached_by)
+                        .zip(&first.tables)
+                        .filter(|((_, by), _)| **by == Some(axis))
+                        .try_fold(0_u64, |sum, ((coordinate, _), table)| {
+                            sum.checked_add(*table.get(usize::try_from(*coordinate).ok()?)?)
+                        })?;
+                    if axis == 0 {
+                        own.checked_add(unreached)
+                    } else {
+                        Some(own)
+                    }
+                })
+                .collect::<Option<Vec<u64>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(CopyMap {
+        tables,
+        origin: second.origin.clone(),
+    })
+}
+
+/// **The parts of one Concat as one copy**: each part's map reads one source and writes its box of
+/// `result` along `axis`; where the parts' tables differ only by a constant on every other axis,
+/// the whole Concat is one map that reads the parts' source, the constants moved to `axis`'s table.
+/// `None` where the boxes do not tile the result along `axis` in order or the tables differ.
+fn join_parts(parts: &[CopyMap], axis: usize, result: &[u64]) -> Option<CopyMap> {
+    let mut along = 0_u64;
+    let mut joined: Vec<Vec<i128>> = Vec::new();
+    for part in parts {
+        let extents = part.extents();
+        let fits = extents.len() == result.len()
+            && part.origin.len() == result.len()
+            && (0..result.len()).all(|each| {
+                each == axis
+                    || (extents.get(each) == result.get(each) && part.origin.get(each) == Some(&0))
+            })
+            && part.origin.get(axis) == Some(&along);
+        if !fits {
+            return None;
+        }
+        along = along.checked_add(*extents.get(axis)?)?;
+        let base: Vec<i128> = part
+            .tables
+            .iter()
+            .map(|table| table.first().map(|first| i128::from(*first)))
+            .collect::<Option<_>>()?;
+        let constant: i128 = base.iter().sum();
+        let normal: Vec<Vec<i128>> = part
+            .tables
+            .iter()
+            .zip(&base)
+            .enumerate()
+            .map(|(each, (table, base))| {
+                table
+                    .iter()
+                    .map(|entry| {
+                        i128::from(*entry) - base + if each == axis { constant } else { 0 }
+                    })
+                    .collect()
+            })
+            .collect();
+        if joined.is_empty() {
+            joined = normal;
+            continue;
+        }
+        for (each, table) in normal.into_iter().enumerate() {
+            if each == axis {
+                joined.get_mut(axis)?.extend(table);
+            } else if *joined.get(each)? != table {
+                return None;
+            }
+        }
+    }
+    if along != *result.get(axis)? {
+        return None;
+    }
+    let tables = joined
+        .into_iter()
+        .map(|table| {
+            table
+                .into_iter()
+                .map(|entry| u64::try_from(entry).ok())
+                .collect()
+        })
+        .collect::<Option<Vec<Vec<u64>>>>()?;
+    Some(CopyMap {
+        origin: vec![0; tables.len()],
+        tables,
+    })
+}
+
+/// One copy of a list composed onto the source of the copies before it ([`compose_copies`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposedCopy {
+    /// The dispatch that runs it: the last copy's own, or a Concat's last part where the whole
+    /// Concat is one copy.
+    pub at: usize,
+    /// The value it reads, at its own place (a view reads its owner's bytes).
+    pub source: u32,
+    /// The value it writes whole.
+    pub result: u32,
+    /// Per axis of `result`, the offset in `source`'s elements each coordinate adds
+    /// ([`CopyMap::tables`]).
+    pub tables: Vec<Vec<u64>>,
+}
+
+/// What [`compose_copies`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyComposition {
+    /// The dispatches that run a composed copy, by `at`, ascending: each reads its `source` alone
+    /// and writes its `result`.
+    pub copies: Vec<ComposedCopy>,
+    /// The dispatches that go, ascending: the copies whose results no dispatch reads any more, and
+    /// the parts of a Concat that is one copy but the one that runs it.
+    pub gone: Vec<usize>,
+    /// The plan of the list without `gone`, each composed copy reading its source.
+    pub arena: ArenaPlan,
+}
+
+/// A copy of the working list of [`compose_copies`]: one source, a map over its whole result.
+#[derive(Clone, Debug)]
+struct CopyUnit {
+    source: u32,
+    result: u32,
+    map: CopyMap,
+}
+
+/// One rewrite of [`compose_copies`], made over the list the rewrites before it left.
+#[derive(Clone, Debug)]
+struct CopySite {
+    gone: Vec<usize>,
+    stays: Vec<(usize, CopyUnit)>,
+    /// The earlier sites whose copies it reads: it is made only where they are.
+    after: Vec<usize>,
+}
+
+/// **Which copies read the source of the copy before them.** A copy moves elements: where a copy writes a value whose only readers are
+/// copies, each reader can read the first copy's source through the two copies' tables composed
+/// ([`compose_copy_tables`]) and the first copy goes. A Concat whose every part reads a value such
+/// a copy wrote from one source is one copy of that source ([`join_parts`]): its last part runs it
+/// and the other parts and the copies before them go. The rule runs again over what it made, so a
+/// chain of copies is one copy.
+///
+/// The copies are a dispatch that runs a Slice, a Transpose, an Expand or a Tile whole, and the
+/// parts of a Concat a backend names ([`NodeStep::part`]), over static dimensions. A site is made
+/// where:
+///
+/// - the middle value is its own bytes, an arena value, on no output port, written by the first
+///   copy alone and read (through every view) by copies alone: dispatches the rule reads as copies
+///   whose tables compose, or the parts of one Concat whose every part composes onto one source;
+/// - no dispatch between the first copy and a reader writes the source;
+/// - the source, the middle and the result are stored at one width (the ADR-0045 amendment of
+///   2026-12-02, stored width): a copy between two widths rounds, and reading the source would skip
+///   that;
+/// - it runs fewer dispatches than it takes out (a placed copy, [`PlacedCopy::Window`] or
+///   [`PlacedCopy::Part`], counts as none: a reader that was one becomes a dispatch);
+/// - the backend takes every copy it makes (`takes`, the composed copy over its result).
+///
+/// **The values are the list's.** Every element of a composed copy is the source element the
+/// chain of copies moved there, and no copy computes, so the result's bits are the list's.
+///
+/// **The plan.** The list without the gone dispatches, each composed copy reading its source alone,
+/// is planned as stated ([`plan_stated_steps`]); sites are kept where the plan stays within
+/// `before`, through `rewrites_within`, a site made over another only with it. With no site the
+/// plan is `before`.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] and [`GraphRefusal::StoredWidth`] as [`plan_stated_steps`].
+pub fn compose_copies<F>(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[NodeStep],
+    takes: F,
+) -> Result<CopyComposition, GraphRefusal>
+where
+    F: Fn(&ComposedCopy) -> bool,
+{
+    let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
+    let dims_of = |value: u32| static_dims(program, value);
+    let dtype_of = |value: u32| program.dtypes.get(value as usize).copied();
+    // the copies of the list as stated: one source, its node run whole
+    let mut units: BTreeMap<usize, CopyUnit> = BTreeMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        let Some(node) = step.node.and_then(|node| program.nodes.get(node)) else {
+            continue;
+        };
+        let &[source] = node.operands.as_slice() else {
+            continue;
+        };
+        let copy = matches!(
+            node.op,
+            GraphOp::Slice { .. }
+                | GraphOp::Transpose { .. }
+                | GraphOp::Expand { .. }
+                | GraphOp::Tile { .. }
+        );
+        if !copy
+            || step.part.is_some()
+            || step.step.write != Some(node.result)
+            || step.step.reads != node.operands
+            || dtype_of(source) != dtype_of(node.result)
+        {
+            continue;
+        }
+        let (Some(from), Some(to)) = (dims_of(source), dims_of(node.result)) else {
+            continue;
+        };
+        if let Some(map) = copy_tables(&node.op, &[from], &to, None) {
+            units.insert(
+                index,
+                CopyUnit {
+                    source,
+                    result: node.result,
+                    map,
+                },
+            );
+        }
+    }
+    // the Concats whose parts the list names, each part once and in order: (node, its parts' dispatches)
+    let mut concats: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        if let (Some(node), Some(_)) = (step.node, step.part) {
+            concats.entry(node).or_default().push(index);
+        }
+    }
+    concats.retain(|node, parts| {
+        let Some(concat) = program.nodes.get(*node) else {
+            return false;
+        };
+        matches!(concat.op, GraphOp::Concat { .. })
+            && parts.len() == concat.operands.len()
+            && parts.iter().enumerate().all(|(part, at)| {
+                steps.get(*at).is_some_and(|step| {
+                    step.part == Some(part)
+                        && step.step.write == Some(concat.result)
+                        && concat
+                            .operands
+                            .get(part)
+                            .is_some_and(|operand| step.step.reads.as_slice() == [*operand])
+                })
+            })
+    });
+    let mut list: Vec<Option<PlacedStep>> =
+        steps.iter().map(|step| Some(step.step.clone())).collect();
+    let mut sites: Vec<CopySite> = Vec::new();
+    // the site that last made the copy at each dispatch
+    let mut made_by: BTreeMap<usize, usize> = BTreeMap::new();
+    let same_width = |values: &[u32]| {
+        values.windows(2).all(|pair| match pair {
+            [a, b] => widths.width(*a) == widths.width(*b) && dtype_of(*a) == dtype_of(*b),
+            _ => false,
+        })
+    };
+    // dispatches that ran before and run after (a placed copy runs none)
+    let runs = |list: &[Option<PlacedStep>], at: usize| {
+        list.get(at)
+            .and_then(Option::as_ref)
+            .is_some_and(|step| step.copy == PlacedCopy::None)
+    };
+    loop {
+        let access = ListAccess::of(
+            program,
+            views,
+            list.iter()
+                .enumerate()
+                .filter_map(|(index, step)| Some((index, step.as_ref()?))),
+        );
+        let producer = |middle: u32| -> Option<(usize, &CopyUnit)> {
+            units
+                .iter()
+                .find(|(_, unit)| unit.result == middle)
+                .map(|(at, unit)| (*at, unit))
+        };
+        // a Concat whose every part composes onto one source
+        let joined = |node: usize, parts: &[usize]| -> Option<CopySite> {
+            let concat = program.nodes.get(node)?;
+            let GraphOp::Concat { axis } = concat.op else {
+                return None;
+            };
+            let result = dims_of(concat.result)?;
+            let axis = axis_of(axis, result.len())?;
+            let operands: Vec<Vec<u64>> = concat
+                .operands
+                .iter()
+                .map(|operand| dims_of(*operand))
+                .collect::<Option<_>>()?;
+            let &last = parts.last()?;
+            let mut firsts = Vec::with_capacity(parts.len());
+            let mut maps = Vec::with_capacity(parts.len());
+            let mut source = None;
+            for (part, at) in parts.iter().enumerate() {
+                let middle = access.root(*concat.operands.get(part)?);
+                let (first, unit) = producer(middle)?;
+                if first >= *at
+                    || !access.owned_by(middle, first, before)
+                    || access.readers_of(middle) != [*at]
+                    || !same_width(&[unit.source, middle, concat.result])
+                    || source.is_some_and(|(_, root)| root != access.root(unit.source))
+                {
+                    return None;
+                }
+                source = Some((unit.source, access.root(unit.source)));
+                let own = copy_tables(&concat.op, &operands, &result, Some(part))?;
+                maps.push(compose_copy_tables(&own, &dims_of(middle)?, &unit.map)?);
+                firsts.push(first);
+            }
+            let (source, _) = source?;
+            let earliest = *firsts.iter().min()?;
+            if access.written_between(source, earliest, last) {
+                return None;
+            }
+            let map = join_parts(&maps, axis, &result)?;
+            let ran = firsts
+                .iter()
+                .chain(parts)
+                .filter(|at| runs(&list, **at))
+                .count();
+            let copy = ComposedCopy {
+                at: last,
+                source,
+                result: concat.result,
+                tables: map.tables.clone(),
+            };
+            if ran <= 1 || !takes(&copy) {
+                return None;
+            }
+            let gone: Vec<usize> = firsts
+                .iter()
+                .chain(parts)
+                .copied()
+                .filter(|at| *at != last)
+                .collect();
+            let after = gone
+                .iter()
+                .filter_map(|at| made_by.get(at).copied())
+                .collect();
+            Some(CopySite {
+                gone,
+                stays: vec![(
+                    last,
+                    CopyUnit {
+                        source,
+                        result: concat.result,
+                        map,
+                    },
+                )],
+                after,
+            })
+        };
+        // a copy whose every reader is a copy that composes onto its source
+        let read_through = |first: usize, unit: &CopyUnit| -> Option<CopySite> {
+            let middle = unit.result;
+            if !access.owned_by(middle, first, before) {
+                return None;
+            }
+            let readers = access.readers_of(middle);
+            if readers.is_empty() {
+                return None;
+            }
+            let middle_dims = dims_of(middle)?;
+            let mut stays = Vec::with_capacity(readers.len());
+            for at in readers {
+                let reader = units.get(at)?;
+                if *at <= first
+                    || access.root(reader.source) != middle
+                    || !same_width(&[unit.source, middle, reader.result])
+                    || access.written_between(unit.source, first, *at)
+                {
+                    return None;
+                }
+                let map = compose_copy_tables(&reader.map, &middle_dims, &unit.map)?;
+                let copy = ComposedCopy {
+                    at: *at,
+                    source: unit.source,
+                    result: reader.result,
+                    tables: map.tables.clone(),
+                };
+                if !takes(&copy) {
+                    return None;
+                }
+                stays.push((
+                    *at,
+                    CopyUnit {
+                        source: unit.source,
+                        result: reader.result,
+                        map,
+                    },
+                ));
+            }
+            let ran = std::iter::once(&first)
+                .chain(readers)
+                .filter(|at| runs(&list, **at))
+                .count();
+            if stays.len() >= ran {
+                return None;
+            }
+            let after = std::iter::once(&first)
+                .chain(readers)
+                .filter_map(|at| made_by.get(at).copied())
+                .collect();
+            Some(CopySite {
+                gone: vec![first],
+                stays,
+                after,
+            })
+        };
+        // the first site in the list's order
+        let found = (0..list.len()).find_map(|at| {
+            if let Some((node, parts)) =
+                concats.iter().find(|(_, parts)| parts.first() == Some(&at))
+                && let Some(site) = joined(*node, parts)
+            {
+                return Some((Some(*node), site));
+            }
+            units
+                .get(&at)
+                .and_then(|unit| read_through(at, unit))
+                .map(|site| (None, site))
+        });
+        let Some((concat, site)) = found else {
+            break;
+        };
+        if let Some(node) = concat {
+            concats.remove(&node);
+        }
+        let index = sites.len();
+        for at in &site.gone {
+            if let Some(slot) = list.get_mut(*at) {
+                *slot = None;
+            }
+            units.remove(at);
+            made_by.remove(at);
+        }
+        for (at, unit) in &site.stays {
+            if let Some(Some(step)) = list.get_mut(*at) {
+                step.reads = vec![unit.source];
+                step.copy = PlacedCopy::None;
+            }
+            units.insert(*at, unit.clone());
+            made_by.insert(*at, index);
+        }
+        sites.push(site);
+    }
+    // the sites made where every site each was made over is made too, in order
+    let made = |chosen: &[bool]| -> Vec<bool> {
+        let mut made: Vec<bool> = Vec::with_capacity(sites.len());
+        for (index, site) in sites.iter().enumerate() {
+            let now = chosen.get(index).copied().unwrap_or(false)
+                && site
+                    .after
+                    .iter()
+                    .all(|earlier| made.get(*earlier).copied().unwrap_or(false));
+            made.push(now);
+        }
+        made
+    };
+    // the list with the made sites: the dispatches that go and the copies that stay, the later site's copy where two make one
+    let outcome =
+        |made: &[bool]| -> (std::collections::BTreeSet<usize>, BTreeMap<usize, CopyUnit>) {
+            let mut gone = std::collections::BTreeSet::new();
+            let mut stays: BTreeMap<usize, CopyUnit> = BTreeMap::new();
+            for (site, _) in sites.iter().zip(made).filter(|(_, made)| **made) {
+                for at in &site.gone {
+                    gone.insert(*at);
+                    stays.remove(at);
+                }
+                for (at, unit) in &site.stays {
+                    stays.insert(*at, unit.clone());
+                }
+            }
+            (gone, stays)
+        };
+    let stated = |chosen: &[bool]| -> Vec<PlacedStep> {
+        let (gone, stays) = outcome(&made(chosen));
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !gone.contains(index))
+            .map(|(index, step)| {
+                let mut step = step.step.clone();
+                if let Some(unit) = stays.get(&index) {
+                    step.reads = vec![unit.source];
+                    step.copy = PlacedCopy::None;
+                }
+                step
+            })
+            .collect()
+    };
+    let root_of = |value: u32| {
+        let mut owner = value;
+        for _ in 0..=views.len() {
+            match views.get(&owner) {
+                Some(of) => owner = *of,
+                None => break,
+            }
+        }
+        owner
+    };
+    let held = |index: usize| -> u64 {
+        sites
+            .get(index)
+            .and_then(|site| site.stays.first())
+            .and_then(|(_, unit)| widths.bytes(root_of(unit.source)))
+            .unwrap_or(0)
+    };
+    let (chosen, arena) = rewrites_within(&widths, before, views, sites.len(), &stated, &held)?;
+    let (gone, stays) = outcome(&made(&chosen));
+    Ok(CopyComposition {
+        copies: stays
+            .into_iter()
+            .map(|(at, unit)| ComposedCopy {
+                at,
+                source: unit.source,
+                result: unit.result,
+                tables: unit.map.tables,
+            })
+            .collect(),
+        gone: gone.into_iter().collect(),
         arena: arena.unwrap_or_else(|| before.clone()),
     })
 }

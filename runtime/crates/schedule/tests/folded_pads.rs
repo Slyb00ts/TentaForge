@@ -110,6 +110,7 @@ fn list_of(program: &GraphProgram) -> Vec<NodeStep> {
                 stored_width: None,
             },
             node: Some(index),
+            part: None,
         })
         .collect()
 }

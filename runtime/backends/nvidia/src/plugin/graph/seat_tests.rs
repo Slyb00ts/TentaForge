@@ -763,7 +763,8 @@ type PlannedModel = (&'static str, &'static [(&'static str, u64)], [usize; 4]);
 
 /// **Each rule of the shared planner answers the bytes of the plan without it** (the ADR-0045 amendments of 2026-11-30, grouped steps and
 /// placed copies, on this backend): each real detector and the recognizer loaded with every dispatch its own launch and every copy a dispatch,
-/// with the groups alone, with the placed copies alone, and with both, as a load is served; three different frames alone and two of them in
+/// with the groups alone, with the placed copies alone, and with both (and with the folds and the composed copies), as a load is served;
+/// three different frames alone and two of them in
 /// one call on two seats answer every output port byte for byte under all four, in the `f32` kernels and on the matrix unit, and each load
 /// runs the launches this test names.
 ///
@@ -773,9 +774,9 @@ type PlannedModel = (&'static str, &'static [(&'static str, u64)], [usize; 4]);
 #[ignore = "opens the card"]
 fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
     let models: [PlannedModel; 6] = [
-        ("onnx/yolox-tiny/yolox_tiny.onnx", &[], [302, 141, 266, 105]),
-        ("onnx/yolov8n-pose/model.onnx", &[], [304, 169, 238, 103]),
-        ("onnx/yolov11n-face/model.onnx", &[], [360, 191, 287, 118]),
+        ("onnx/yolox-tiny/yolox_tiny.onnx", &[], [302, 141, 266, 98]),
+        ("onnx/yolov8n-pose/model.onnx", &[], [304, 169, 238, 102]),
+        ("onnx/yolov11n-face/model.onnx", &[], [360, 191, 287, 116]),
         (
             "onnx/yunet/face_detection_yunet_2023mar.onnx",
             &[],
@@ -799,6 +800,7 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
                 grouping,
                 folding: grouping && placing,
                 norms: grouping && placing,
+                composing: grouping && placing,
             }
         });
     let card = open_card();
@@ -853,7 +855,8 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
 /// encoder at 128 ids, the vector estimator at the first latent bucket and at 160 (past the columns kernel's gate, where its norms over the
 /// channels fold) and the vocoder at the first latent bucket (its norms over the channels are `[1, 512, 576]`, the latent's 96 frames
 /// six times, so they fold there), each loaded under no rule, with the groups alone, with
-/// the placed copies alone and with both (and with both the folds of the Pads and of the norms over the channels); two requests of pseudo-random
+/// the placed copies alone and with both (and with both the folds of the Pads, of the norms over the channels and the composed copies: the
+/// estimator's 29 sites, 579 to 550 launches at 96 and 509 to 480 at 160); two requests of pseudo-random
 /// inputs at every port answer every output byte for byte, and each load
 /// runs the launches this test names.
 ///
@@ -866,12 +869,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         (
             "onnx/tts-supertonic-3/duration_predictor.onnx",
             TEXT,
-            [218, 163, 212, 151],
+            [218, 163, 212, 149],
         ),
         (
             "onnx/tts-supertonic-3/text_encoder.onnx",
             TEXT,
-            [359, 293, 335, 263],
+            [359, 293, 335, 248],
         ),
         (
             "onnx/tts-supertonic-3/vector_estimator.onnx",
@@ -880,7 +883,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 96),
             ],
-            [913, 645, 875, 579],
+            [913, 645, 875, 550],
         ),
         // past the columns kernel's gate: the norms over the channels fold
         (
@@ -890,7 +893,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 160),
             ],
-            [913, 645, 875, 509],
+            [913, 645, 875, 480],
         ),
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
@@ -905,6 +908,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 grouping,
                 folding: grouping && placing,
                 norms: grouping && placing,
+                composing: grouping && placing,
             }
         });
     let card = open_card();
@@ -1781,6 +1785,265 @@ fn a_norm_read_over_the_channels_answers_the_swaps_bytes() {
             without.len(),
             with_swaps.len()
         );
+    }
+}
+
+/// The chains of copies of Supertonic-3's estimator, loaded under `rules` with the arena's float values stored as `storage` says: six
+/// inputs, each squared (a value of the arena), then
+///
+/// - the cross attention's query: `[2, 50, 256]` split on its last axis, each half unsqueezed to `[1, 2, 50, 128]`, joined on axis 0;
+/// - its key: the same chain, then `Transpose(perm = [0, 1, 3, 2])`;
+/// - its output: `[2, 2, 40, 128]` split on axis 0 into two `[1, 2, 40, 128]`, joined on axis 3;
+/// - the rotary: `Transpose(perm = [2, 0, 1, 3])` of `[2, 30, 8, 64]`, read by its two halves of the last axis;
+/// - a Tile of `[1, 1, 128]` by `[2, 1, 1]`, then `Transpose(perm = [0, 2, 1])`;
+/// - an Expand of `[1, 5, 7]` to `[3, 5, 7]`, then a Slice of its last axis from 6 by -2;
+///
+/// each result through a Relu into its output port (seven ports).
+fn composed_chains(card: &Arc<Card>, rules: Rules, storage: kernels::Stored) -> Loaded {
+    use tenta_schedule::graph::{Dim, GraphNode};
+    let mut dims: Vec<Vec<u64>> = vec![
+        vec![2, 50, 256],
+        vec![2, 50, 256],
+        vec![2, 2, 40, 128],
+        vec![2, 30, 8, 64],
+        vec![1, 1, 128],
+        vec![1, 5, 7],
+    ];
+    let inputs = u32::try_from(dims.len()).unwrap();
+    let mut nodes = Vec::new();
+    let mut node = |dims: &mut Vec<Vec<u64>>, op: GraphOp, operands: Vec<u32>, result: Vec<u64>| {
+        let value = u32::try_from(dims.len()).unwrap();
+        dims.push(result);
+        nodes.push(GraphNode {
+            op,
+            dtype: 66,
+            operands,
+            result: value,
+        });
+        value
+    };
+    let slice = |axis: i64, start: i64, end: i64, step: i64| GraphOp::Slice {
+        starts: vec![start],
+        ends: vec![end],
+        axes: vec![axis],
+        steps: vec![step],
+    };
+    let transpose = |perm: &[usize]| GraphOp::Transpose {
+        perm: perm.to_vec(),
+    };
+    let squared: Vec<u32> = (0..inputs)
+        .map(|input| {
+            let extents = dims[input as usize].clone();
+            node(&mut dims, GraphOp::Mul, vec![input, input], extents)
+        })
+        .collect();
+    let mut results = Vec::new();
+    // the query and the key: two halves of the last axis, unsqueezed and joined on a new first axis
+    for (at, key) in [(0, false), (1, true)] {
+        let halves: Vec<u32> = [(0, 128), (128, 256)]
+            .into_iter()
+            .map(|(start, end)| {
+                let half = node(
+                    &mut dims,
+                    slice(2, start, end, 1),
+                    vec![squared[at]],
+                    vec![2, 50, 128],
+                );
+                node(
+                    &mut dims,
+                    GraphOp::Unsqueeze { axes: vec![0] },
+                    vec![half],
+                    vec![1, 2, 50, 128],
+                )
+            })
+            .collect();
+        let joined = node(
+            &mut dims,
+            GraphOp::Concat { axis: 0 },
+            halves,
+            vec![2, 2, 50, 128],
+        );
+        results.push(if key {
+            node(
+                &mut dims,
+                transpose(&[0, 1, 3, 2]),
+                vec![joined],
+                vec![2, 2, 128, 50],
+            )
+        } else {
+            joined
+        });
+    }
+    // the output: two windows of the first axis joined on the last
+    let windows: Vec<u32> = [(0, 1), (1, 2)]
+        .into_iter()
+        .map(|(start, end)| {
+            node(
+                &mut dims,
+                slice(0, start, end, 1),
+                vec![squared[2]],
+                vec![1, 2, 40, 128],
+            )
+        })
+        .collect();
+    results.push(node(
+        &mut dims,
+        GraphOp::Concat { axis: 3 },
+        windows,
+        vec![1, 2, 40, 256],
+    ));
+    // the rotary: one Transpose read by its two halves
+    let moved = node(
+        &mut dims,
+        transpose(&[2, 0, 1, 3]),
+        vec![squared[3]],
+        vec![8, 2, 30, 64],
+    );
+    for (start, end) in [(0, 32), (32, 64)] {
+        results.push(node(
+            &mut dims,
+            slice(-1, start, end, 1),
+            vec![moved],
+            vec![8, 2, 30, 32],
+        ));
+    }
+    let tiled = node(
+        &mut dims,
+        GraphOp::Tile {
+            repeats: vec![2, 1, 1],
+        },
+        vec![squared[4]],
+        vec![2, 1, 128],
+    );
+    results.push(node(
+        &mut dims,
+        transpose(&[0, 2, 1]),
+        vec![tiled],
+        vec![2, 128, 1],
+    ));
+    let expanded = node(
+        &mut dims,
+        GraphOp::Expand {
+            shape: vec![3, 5, 7],
+        },
+        vec![squared[5]],
+        vec![3, 5, 7],
+    );
+    results.push(node(
+        &mut dims,
+        slice(2, 6, -9, -2),
+        vec![expanded],
+        vec![3, 5, 4],
+    ));
+    let outputs: Vec<u32> = results
+        .into_iter()
+        .map(|result| {
+            let extents = dims[result as usize].clone();
+            node(&mut dims, GraphOp::Relu, vec![result], extents)
+        })
+        .collect();
+    let program = GraphProgram {
+        input_count: inputs,
+        weight_count: 0,
+        dtypes: vec![66; dims.len()],
+        input_symbols: dims[..inputs as usize]
+            .iter()
+            .map(|extents| vec![0; extents.len()])
+            .collect(),
+        dims: dims
+            .iter()
+            .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+            .collect(),
+        expressions: Vec::new(),
+        nodes,
+        outputs,
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            rules,
+            card_target(card).expect("a known card"),
+            storage,
+        )
+        .expect("a plan"),
+    );
+    let weights = card.alloc(64).expect("weights");
+    Loaded {
+        card: Arc::clone(card),
+        program: Arc::new(program),
+        plan,
+        weights,
+        seats: 2,
+    }
+}
+
+/// **A composed copy answers the bytes of the copies it stands for** (the shared `compose_copies`, run by this backend's gather):
+/// [`composed_chains`] loaded without the rule and with it answers every output byte for byte, for two requests alone and both in one call
+/// on two seats, under `f32` storage and under half storage. With the rule each chain is one gather: the query's and the output's Concat run
+/// as one launch at their last part, the key's Concat and its Transpose as one, the rotary's two halves read the Transpose's source and the
+/// Transpose goes, the Tile and the Expand go into the copy behind them: seven copies composed, seven launches fewer (without the rule the
+/// query's parts and the output's windows are placed, `place_copies`, so the query ran its two Slices and the output its two parts).
+///
+/// **Mutation.** Compose two offsets with a carry, take a part's constant from the wrong axis, read the middle instead of the source, or keep
+/// a gone copy's launch: an output differs or a count does.
+#[test]
+#[ignore = "opens the card"]
+fn a_composed_copy_answers_the_copies_bytes() {
+    let card = open_card();
+    let mut rng = Rng(0x0c09_1e5c_0de5_0007);
+    for storage in [kernels::Stored::F32, kernels::Stored::F16] {
+        let kept = composed_chains(
+            &card,
+            Rules {
+                composing: false,
+                ..Rules::ALL
+            },
+            storage,
+        );
+        let composed = composed_chains(&card, Rules::ALL, storage);
+        assert!(kept.plan.composed.is_empty());
+        assert_eq!(composed.plan.composed.len(), 7, "{storage:?}");
+        let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| kept.port_frames(&mut rng)).collect();
+        let answers = |model: &Loaded| -> (Vec<Vec<Vec<u8>>>, usize) {
+            let mut claim = model.claim(1, false, false);
+            let alone: Vec<Vec<Vec<u8>>> = (0..inputs.len())
+                .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                .collect();
+            let mut pair = model.claim(2, false, false);
+            let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+            assert!(
+                together[0] == alone[1] && together[1] == alone[0],
+                "{storage:?}: two requests of one call differ from the requests alone"
+            );
+            let launches = claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches
+                .len();
+            (alone, launches)
+        };
+        let (want, with_copies) = answers(&kept);
+        let (got, without) = answers(&composed);
+        assert!(want[0] != want[1], "the requests answer differently");
+        for (request, (want, got)) in want.iter().zip(&got).enumerate() {
+            for (port, (want, got)) in want.iter().zip(got).enumerate() {
+                assert!(
+                    want == got,
+                    "{storage:?}, request {request}, output {port}: the composed copy answers other bytes"
+                );
+            }
+        }
+        eprintln!(
+            "{storage:?}: {} copies composed, {without} launches where there were {with_copies}, the bytes of the copies alone and on two seats",
+            composed.plan.composed.len()
+        );
+        assert_eq!(with_copies, without + 7, "{storage:?}");
     }
 }
 
