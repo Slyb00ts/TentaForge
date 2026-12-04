@@ -113,6 +113,23 @@ impl DrafterHost for DenseEngine {
         }
     }
 
+    fn drafter_pass_chunk(&self) -> u64 {
+        self.pass_chunk
+    }
+
+    fn drafter_capture_at(&mut self, buffer: MetalBuffer) {
+        self.capture_kept = buffer.byte_len() as u64;
+        self.scratch.keep(20, buffer);
+    }
+
+    fn drafter_stashes(&self) -> bool {
+        false
+    }
+
+    fn drafter_keep_capture(&mut self, buffer: MetalBuffer) {
+        self.scratch.keep_within(20, buffer, self.capture_kept);
+    }
+
     fn drafter_seats(&self) -> usize {
         self.pool.seats()
     }

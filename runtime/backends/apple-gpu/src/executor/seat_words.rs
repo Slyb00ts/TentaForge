@@ -1658,8 +1658,12 @@ impl AppleBackend {
             .map(|held| held.device)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
         if drafter.model.0.raw == 0 {
+            let device_record = self
+                .devices
+                .get(&device)
+                .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Device))?;
             if let Some(record) = self.engines.get_mut(&model) {
-                record.engine.detach_drafter();
+                record.engine.detach_drafter(&device_record.device)?;
             }
             if let Some(lent) = self.drafter_links.remove(&model) {
                 self.finish_model_release(lent);
@@ -1717,7 +1721,7 @@ impl AppleBackend {
         let record = self.engines.get_mut(&model).ok_or(AppleRefusal::NoEngine(
             "the engine was released inside this call",
         ))?;
-        record.engine.detach_drafter();
+        record.engine.detach_drafter(&device_record.device)?;
         record.engine.attach_drafter_shared(
             &device_record.device,
             target_arena,

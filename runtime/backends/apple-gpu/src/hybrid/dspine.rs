@@ -256,6 +256,10 @@ pub(crate) struct DspineState {
     tables: WalkTables,
     /// The tables' host bytes, counted as host memory the device's price charges while the drafter lives.
     _tables_held: crate::capability::HostPricedOnDevice,
+    /// **The tables' promise of the device's fixed class** (host memory the device's own buffers never show, on the one
+    /// unified memory): the device's ledger holds them while the drafter lives, so what the device holds after the attach
+    /// is what the drafter's charge prices (`crate::dspine::dspine_fixed_bytes`, the walk's two tables).
+    _tables_promise: crate::device::ClassPromise,
     /// Positions one ring holds, and the newest a slide keeps.
     ring: usize,
     kept: usize,
@@ -470,9 +474,14 @@ impl HybridEngine {
         let tables = self.dspine_tables(device, arena, &weights);
         self.rows_mode = rows_mode;
         let tables = tables?;
-        let tables_held = crate::capability::HostPricedOnDevice::holding(
-            ((tables.senders.len() + tables.scores.len()) * 2) as u64,
-        );
+        let table_bytes = ((tables.senders.len() + tables.scores.len()) * 2) as u64;
+        let tables_promise = device.promise_fixed(table_bytes).map_err(|room| {
+            device.named(AppleRefusal::OutOfDeviceMemory {
+                charged: table_bytes,
+                free: room.free,
+            })
+        })?;
+        let tables_held = crate::capability::HostPricedOnDevice::holding(table_bytes);
         eprintln!(
             "tenta dspine_tables=built senders={}x{} scores={}x{} bytes={} ms={}",
             declared.vocabulary,
@@ -505,12 +514,31 @@ impl HybridEngine {
         let (keys, values) = self.pool.backed(charge, free, made)?;
         let stage = device.allocate((kept * row).max(4))?;
         let work = pass::work_buffers(device, declared, rings, ring)?;
+        // the planned appends' stash and the append's own buffers at the widest append, made here as the charge prices
+        // them (`crate::dspine::dspine_working_bytes`), so no pass allocates them and the device holds the drafter's
+        // charge from the attach
+        let stash = device.allocate(
+            (declared.target_layers.len()
+                * crate::dspine::DSPINE_STASH_ROWS
+                * declared.model_dim
+                * 4)
+            .max(4),
+        )?;
+        let widest =
+            (crate::placement::METAL_PROMPT_PASS as usize).max(crate::dspine::DSPINE_STASH_ROWS);
+        let append = crate::dspine::dspine_append_buffer_bytes(declared, widest)
+            .into_iter()
+            .zip(crate::dspine::DSPINE_APPEND_LENT)
+            .filter_map(|(bytes, lent)| (!lent).then_some(bytes))
+            .map(|bytes| device.allocate(bytes.max(4)).map_err(AppleRefusal::from))
+            .collect::<AppleResult<Vec<_>>>()?;
         // charged once every buffer is made, so a refused one leaves no charge behind
         self.hold_drafter_rings(true, charge)?;
         self.dspine = Some(Box::new(DspineState {
             weights,
             tables,
             _tables_held: tables_held,
+            _tables_promise: tables_promise,
             ring,
             kept,
             keys,
@@ -523,9 +551,9 @@ impl HybridEngine {
             held: vec![Some(0); seats],
             base: vec![0; seats],
             work: Some(work),
-            append: None,
+            append: Some(append),
             pending: pass::PendingAppend::for_seats(seats),
-            stash: None,
+            stash: Some(stash),
             stash_off: false,
             raw_role: pass::SPARE,
             trace: false,

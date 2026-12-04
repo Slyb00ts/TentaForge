@@ -328,7 +328,7 @@ fn qwen38_27b_stock_dspine_draft_pass_answers_the_reference() {
                 let mut buffer = device.allocate_as(crate::platform::HeldAs::Weights, prefix + length).expect("an arena");
                 buffer.bytes_mut()[prefix..prefix + length].copy_from_slice(&image.bytes);
                 let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-                engine.detach_drafter();
+                engine.detach_drafter(device).expect("detached");
                 engine.with_hybrid(device, target, |hybrid, metal, view| {
                     let attach = |hybrid: &mut crate::hybrid::HybridEngine,
                                   ring: Option<(usize, usize)>| {

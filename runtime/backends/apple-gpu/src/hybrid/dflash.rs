@@ -521,6 +521,17 @@ pub(crate) trait DrafterHost {
     fn drafter_widths(&self) -> DrafterWidths;
     /// How many layers the target has: a drafter names its capture layers among them.
     fn drafter_target_layers(&self) -> usize;
+    /// The prompt pass's rows the target's scratch is cut for: the drafter's widest follow.
+    fn drafter_pass_chunk(&self) -> u64;
+    /// **Keeps the capture role of the target's scratch at `buffer`**, made for the rows a drafter's follow reads at the
+    /// widest pass: a pass then captures into the kept buffer, and the follow gives it back
+    /// ([`Self::drafter_keep_capture`]).
+    fn drafter_capture_at(&mut self, buffer: MetalBuffer);
+    /// Whether the target's short passes plan their follows in the drafter's stash (the hybrid engine's; a dense target's
+    /// follows run at once).
+    fn drafter_stashes(&self) -> bool;
+    /// Gives a capture the follow has read back to the target's scratch.
+    fn drafter_keep_capture(&mut self, buffer: MetalBuffer);
     fn drafter_seats(&self) -> usize;
     fn drafter_held(&self, seat: usize) -> usize;
     fn drafter_verify_pending(&self, seat: usize) -> bool;
@@ -687,7 +698,40 @@ pub(crate) trait DflashDrive: DrafterHost {
         // a ring map the device refused shrinks the budget (plan 3.5)
         let (keys, values) = self.drafter_pool_mut().backed(charge, free, made)?;
         let stage = device.allocate((kept * row).max(4))?;
+        // the follow's and the draft pass's own buffers at their widest and the capture at the widest pass, made here as
+        // the charge prices them (`crate::dspine::dflash_working_bytes`), so no pass allocates them and the device holds
+        // the drafter's charge from the attach
+        let pass = crate::placement::pass_rows(self.drafter_pass_chunk()) as usize;
+        let made = |list: Vec<usize>| {
+            list.into_iter()
+                .map(|bytes| device.allocate(bytes.max(4)).map(Some))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let pass_buffers = [
+            made(crate::dspine::dflash_follow_buffer_bytes(
+                declared,
+                pass.max(crate::dspine::DFLASH_STASH_ROWS),
+            ))?,
+            made(crate::dspine::dflash_draft_buffer_bytes(
+                declared,
+                declared.vocabulary as usize,
+                ring_cap,
+                declared.block_size.saturating_sub(1),
+            ))?,
+        ];
+        let capture =
+            device.allocate(crate::dspine::dflash_capture_bytes(declared, pass).max(4))?;
+        // the planned follows' stash where the target plans them, priced with the drafter
+        let stash = if self.drafter_stashes() {
+            Some(device.allocate(
+                (declared.target_layers.len() * DFLASH_STASH_ROWS * declared.model_dim * 4).max(4),
+            )?)
+        } else {
+            None
+        };
+        // charged once every buffer is made, so a refused one leaves no charge and no kept capture behind
         self.drafter_hold_rings(charge)?;
+        self.drafter_capture_at(capture);
         *self.dflash_slot_mut() = Some(Box::new(DflashState {
             weights,
             keys,
@@ -705,9 +749,9 @@ pub(crate) trait DflashDrive: DrafterHost {
             drafting: vec![false; seats],
             quiet: vec![0; seats],
             pending: DflashPending::for_seats(seats),
-            stash: None,
+            stash,
             stash_off: false,
-            pass_buffers: Default::default(),
+            pass_buffers,
             #[cfg(test)]
             made: Default::default(),
         }));
@@ -1088,6 +1132,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             .max()
             .unwrap_or(0);
         if total == 0 {
+            self.drafter_keep_capture(captured);
             return Ok(());
         }
         let seats = self
@@ -1097,9 +1142,15 @@ pub(crate) trait DflashDrive: DrafterHost {
         let mut plan = DflashPending::for_seats(seats);
         plan.reach(total);
         if !self.dflash_plan(runs, 0, &mut plan)? {
+            self.drafter_keep_capture(captured);
             return Ok(());
         }
-        self.dflash_follow_encode(device, captured, total, &plan).0
+        // the capture goes back to the target's scratch, kept from pass to pass (the drafter's charge prices it)
+        let (outcome, held) = self.dflash_follow_encode(device, captured, total, &plan);
+        if let Some(buffer) = held {
+            self.drafter_keep_capture(buffer);
+        }
+        outcome
     }
 
     /// **Lets the context follow a pass whose rows the stash holds from row `at`** (TF-P02-104,
@@ -2227,6 +2278,23 @@ impl DrafterHost for HybridEngine {
 
     fn drafter_target_layers(&self) -> usize {
         self.plan.layers.len()
+    }
+
+    fn drafter_pass_chunk(&self) -> u64 {
+        self.pass_chunk
+    }
+
+    fn drafter_capture_at(&mut self, buffer: MetalBuffer) {
+        self.capture_kept = buffer.byte_len() as u64;
+        self.scratch.keep(CAPTURE, buffer);
+    }
+
+    fn drafter_stashes(&self) -> bool {
+        true
+    }
+
+    fn drafter_keep_capture(&mut self, buffer: MetalBuffer) {
+        self.scratch.keep_within(CAPTURE, buffer, self.capture_kept);
     }
 
     fn drafter_seats(&self) -> usize {

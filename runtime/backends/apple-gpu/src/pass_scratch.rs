@@ -113,6 +113,22 @@ impl PassScratch {
         Ok(buffer)
     }
 
+    /// **Cuts `role` back to `bytes`**: the kept buffer, however wide, is let go of ([`Self::hold_dropped`] honoured) and one
+    /// of `bytes` kept in its place (a drafter detached: what its verifies and its capture grew is given back).
+    pub(crate) fn narrow(
+        &mut self,
+        device: &MetalDevice,
+        role: usize,
+        bytes: usize,
+    ) -> AppleResult<()> {
+        if let Some(kept) = self.kept.get_mut(role).and_then(Option::take) {
+            self.retire(kept);
+        }
+        let buffer = device.allocate(bytes.max(4))?;
+        self.keep(role, buffer);
+        Ok(())
+    }
+
     /// Keeps `buffer` as `role`'s working buffer, the wider of it and the one kept.
     pub(crate) fn keep(&mut self, role: usize, buffer: MetalBuffer) {
         let Some(slot) = self.kept.get_mut(role) else {

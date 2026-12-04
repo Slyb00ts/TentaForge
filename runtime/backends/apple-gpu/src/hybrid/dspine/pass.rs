@@ -834,12 +834,8 @@ impl HybridEngine {
     pub(crate) fn dspine_lent_scratch(&self, chunk: u64) -> Vec<(u64, u64)> {
         // the device's own page, the one the kept buffers were allocated in
         let page = crate::ffi::page_bytes() as u64;
-        let priced = crate::placement::hybrid_pass_scratch_buffers(
-            &self.widths,
-            chunk,
-            self.pool.window() as u64,
-        )
-        .unwrap_or_default();
+        let priced =
+            crate::placement::hybrid_pass_scratch_buffers(&self.widths, chunk).unwrap_or_default();
         APPEND_LENDERS
             .iter()
             .flatten()

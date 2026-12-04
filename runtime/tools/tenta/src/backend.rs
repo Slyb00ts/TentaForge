@@ -2693,7 +2693,7 @@ fn dflash_apple_device_bytes(
     // arena is shared with the engine, not copied). Past it the backend's own list: the slide stage, the
     // planned follows' stash (the hybrid engine's: a dense target's follows run at once) and its passes' buffers at
     // their widest (`dflash_fixed_past_image_bytes`, held to what the engine makes by the backend's card tests).
-    Ok(card_part
+    Ok(apple_dspine::image_held_bytes(card_part)
         .saturating_add(tables)
         .saturating_add(apple_dspine::dflash_ring_bytes(shape).saturating_mul(rings))
         .saturating_add(apple_dspine::dflash_fixed_past_image_bytes(
@@ -2814,6 +2814,17 @@ pub(crate) fn drafter_device_bytes(
     // rows) and the Apple GPU's DFlash drafter reads whether its target is recurrent (the stash); every other drafter's
     // charge reads neither
     let _ = target;
+    // **The Apple GPU's engine keeps a verify's partials at the window where a drafter is attached** (the coordinator's
+    // ruling of 2026-12-04): the growth past the target's own kept partials is the drafter's charge
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    let apple = |bytes: std::io::Result<u64>| {
+        Ok(
+            bytes?.saturating_add(apple_dspine::verify_partials_growth_bytes(
+                target.shape,
+                target.window,
+            )?),
+        )
+    };
     // **Under the one byte budget a drafter's rings are records of `P`** (the memory plan's S4b): only its fixed part, every
     // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
     if crate::precision::names_pool_accounting() {
@@ -2843,12 +2854,12 @@ pub(crate) fn drafter_device_bytes(
             // drafter planned at 5.17 GB against the 3.16 GB it holds.
             #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
             (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
-                return Some(dflash_apple_device_bytes(
+                return Some(apple(dflash_apple_device_bytes(
                     shape,
                     seats,
                     false,
                     target.shape.recurrence_present != 0,
-                ));
+                )));
             }
             // the MTP head's per-seat key and value caches are records of `P` cut for the rows a seat reaches
             // (`crate::hybrid` `mtp_cache_room`): its image alone
@@ -2861,18 +2872,18 @@ pub(crate) fn drafter_device_bytes(
                     window,
                 },
             ) => {
-                return Some(Ok(mtp_device_bytes(shape, *image_bytes, *window, 0)));
+                return Some(apple(Ok(mtp_device_bytes(shape, *image_bytes, *window, 0))));
             }
             // the attach cuts the draft pass's buffers for the pool's rings at the id bound (eight beside the default), so a
             // probe of one sequence (the host-embedding question) prices them as the plan does; an id bound below eight
             // is priced at eight, an over-count of at most seven rings' buffers
             #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
             (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => {
-                return Some(apple_dspine::dspine_fixed_bytes(
+                return Some(apple(apple_dspine::dspine_fixed_bytes(
                     shape,
                     seats.max(apple_dspine::DSPINE_POOL_RINGS),
                     prefill_chunk_tokens(),
-                ));
+                )));
             }
             // The NVIDIA engine maps a seat's ring as one record of the card's `P` while the seat holds it
             // (`tenta_backend_nvidia::engine::dflash_ring_record_bytes`) and its attach allocates none: the fixed part
@@ -2906,16 +2917,13 @@ pub(crate) fn drafter_device_bytes(
             ),
         ),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => Some(dflash_apple_device_bytes(
-            shape,
-            seats,
-            true,
-            target.shape.recurrence_present != 0,
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => Some(apple(
+            dflash_apple_device_bytes(shape, seats, true, target.shape.recurrence_present != 0),
         )),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => Some(
+        (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => Some(apple(
             apple_dspine::dspine_device_bytes(shape, seats, prefill_chunk_tokens()),
-        ),
+        )),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         // The NVIDIA drafter's rings are one pool allocated at attach, a ring an active draft, of
         // `dflash_pool_rings(seats)` rings: a dry pool drafts nothing for that seat (owner decision of
@@ -2935,7 +2943,12 @@ pub(crate) fn drafter_device_bytes(
                 image_bytes,
                 window,
             },
-        ) => Some(Ok(mtp_device_bytes(shape, *image_bytes, *window, seats))),
+        ) => Some(apple(Ok(mtp_device_bytes(
+            shape,
+            *image_bytes,
+            *window,
+            seats,
+        )))),
         _ => None,
     }
 }
@@ -5853,19 +5866,25 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!((card, card + tables), (CARD_PART, IMAGE));
         for seats in [1_u64, 3, 8, 24, 34, 128] {
             let ring = 5 * 2 * seats.min(8) * 4096 * 1024 * 2;
-            let held = IMAGE + ring + STAGE + STASH;
+            // the card part's arena in whole pages (11,264 B past it), the selector's tables beside it
+            let held = apple_dspine::image_held_bytes(CARD_PART)
+                + (IMAGE - CARD_PART)
+                + ring
+                + STAGE
+                + STASH;
             // the passes' buffers at their widest (the backend's lists, held to the engine by its card tests), both sets
             // kept from pass to pass: the follow of a whole prompt pass with the rows it captured (58,343,424 B at this
             // test's 256-row pass) and the draft pass of the pool's rings (10,502,144 B at one ring, 83,329,024 B at
-            // eight); the 384 MiB allowance they replaced was 402,653,184 B
+            // eight), the capture less the target's placeholder page its scratch already holds; the 384 MiB allowance
+            // they replaced was 402,653,184 B
             let working =
                 apple_dspine::dflash_working_bytes(&shape, seats as usize, prefill_chunk_tokens());
             assert_eq!(
                 working,
                 match seats {
-                    1 => 68_845_568,
-                    3 => 89_669_632,
-                    _ => 141_672_448,
+                    1 => 68_829_184,
+                    3 => 89_653_248,
+                    _ => 141_656_064,
                 },
                 "{seats} seats"
             );
@@ -5962,10 +5981,18 @@ pub(crate) mod drafter_sizing_tests {
             .expect("an Apple DSpine charge")
             .expect("a plan")
         };
+        // and the growth of the target's kept partials a verify keeps at the window (the coordinator's ruling of 2026-12-04)
+        let growth =
+            apple_dspine::verify_partials_growth_bytes(&qwen38_27b(), 262_144).expect("the growth");
+        assert!(
+            growth > 0,
+            "a 27B's verify at 256K outgrows the 4 MiB kept without a drafter"
+        );
         assert_eq!(
             bytes(8),
             apple_dspine::dspine_device_bytes(&shape, 8, prefill_chunk_tokens())
                 .expect("the backend's")
+                + growth
         );
         assert_eq!(bytes(8), bytes(128));
         // a seat below eight takes one ring more and that ring's share of the draft pass's buffers

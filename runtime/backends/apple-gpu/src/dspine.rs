@@ -171,6 +171,27 @@ pub fn dspine_device_bytes(shape: &DSpineShape, seats: usize, chunk: usize) -> i
         .saturating_add(dspine_ring_bytes(shape).saturating_mul(dspine_pool_rings(seats) as u64)))
 }
 
+/// **A drafter image's card part as the device holds it**: its arena in whole pages.
+#[must_use]
+pub const fn image_held_bytes(card_part: u64) -> u64 {
+    card_part.next_multiple_of(BUFFER_PAGE as u64)
+}
+
+/// **What a drafter's verifies grow its target's kept split-attention partials by** over the served window of `window`
+/// positions, in whole pages (`crate::placement::verify_partials_growth_bytes`; the coordinator's ruling of 2026-12-04):
+/// an engine keeps a verify's partials at the window only where a drafter is attached, so the growth is the drafter's
+/// charge, and a start that cannot verify keeps none.
+///
+/// # Errors
+/// A figure past sixty-four bits.
+pub fn verify_partials_growth_bytes(
+    target: &tenta_device::plugin::repr::ModelShapeRepr,
+    window: u64,
+) -> io::Result<u64> {
+    crate::placement::verify_partials_growth_bytes(target, window, BUFFER_PAGE as u64)
+        .ok_or_else(|| refused("the target's verify partials are past sixty-four bits".to_owned()))
+}
+
 /// **The DSpine drafter's fixed part**: [`dspine_device_bytes`] without its rings, so whatever the
 /// seats. Under the one byte budget (`OneBudget(P)`, the memory plan's S4b) this is all the host
 /// charges for the drafter, since the hybrid engine maps every ring, the one cut at attach included,
@@ -178,7 +199,8 @@ pub fn dspine_device_bytes(shape: &DSpineShape, seats: usize, chunk: usize) -> i
 pub fn dspine_fixed_bytes(shape: &DSpineShape, seats: usize, chunk: usize) -> io::Result<u64> {
     let layout = DSpineLayout::of(shape).map_err(|error| refused(error.to_string()))?;
     let stage = (DSPINE_KEPT_POSITIONS as u64).saturating_mul(shape.kv_width() as u64 * 2);
-    Ok((layout.total_bytes() as u64)
+    // the image arena is held in whole pages
+    Ok((layout.total_bytes().next_multiple_of(BUFFER_PAGE) as u64)
         .saturating_add(dspine_walk_table_bytes(shape))
         .saturating_add(stage)
         .saturating_add(dspine_stash_bytes(shape))
@@ -498,7 +520,12 @@ pub fn dflash_working_bytes(shape: &DFlashShape, seats: usize, chunk: usize) -> 
         .into_iter()
         .map(page)
         .sum::<u64>()
-        .saturating_add(page(dflash_capture_bytes(shape, pass)));
+        // the capture is the target's scratch role kept at its rows from the attach, where the target's own price holds
+        // its one-page placeholder
+        .saturating_add(
+            page(dflash_capture_bytes(shape, pass))
+                .saturating_sub(page(crate::placement::PASS_PLACEHOLDER_BYTES as usize)),
+        );
     let draft = dflash_draft_buffer_bytes(
         shape,
         shape.vocabulary as usize,
@@ -622,7 +649,9 @@ mod tests {
                 working(128) + growth(128),
                 "{mlp:?}"
             );
-            let fixed = |seats: usize| card + CODEBOOK + TABLES + STAGE + STASH + working(seats);
+            // the image arena (card part and codebook) is held in whole pages: 9,216 B past the MXFP4 image's 1,680,301,056
+            let image = (card + CODEBOOK).next_multiple_of(BUFFER_PAGE as u64);
+            let fixed = |seats: usize| image + TABLES + STAGE + STASH + working(seats);
             // under the one byte budget the rings are records of `P`: the fixed part alone
             assert_eq!(
                 dspine_fixed_bytes(&shape, 128, 256).expect("a charge"),

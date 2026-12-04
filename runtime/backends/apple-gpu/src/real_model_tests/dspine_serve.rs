@@ -347,7 +347,7 @@ fn qwen38_27b_stock_dspine_serves_the_texts_speculation_off_serves() {
                 .expect("an arena");
             buffer.bytes_mut()[prefix..prefix + length].copy_from_slice(&image.bytes);
             let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-            engine.detach_drafter();
+            engine.detach_drafter(device).expect("detached");
             engine.with_hybrid(device, target, |hybrid, metal, view| {
                 hybrid.attach_dspine_image(
                     metal,
@@ -503,7 +503,7 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
                     .expect("an arena");
                 buffer.bytes_mut()[prefix..prefix + length].copy_from_slice(&image.bytes);
                 let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-                engine.detach_drafter();
+                engine.detach_drafter(device).expect("detached");
                 let before = device.metal().device_allocated_bytes() as u64;
                 engine
                     .with_hybrid(device, target, |hybrid, metal, view| {
@@ -591,7 +591,7 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
     // than the fixed part less the image
     let layout = tenta_execution_artifact::DSpineLayout::of(&shape).expect("a layout");
     let planned = crate::dspine::dspine_fixed_bytes(&shape, 4, 512).expect("a plan")
-        - layout.total_bytes() as u64;
+        - crate::dspine::image_held_bytes(layout.total_bytes() as u64);
     println!(
         "dspine-attach allocated={} ring_record={one_ring} fixed_past_the_image={planned}",
         attached[0]
@@ -601,21 +601,11 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
         "the attach made {} B past its ring against {planned} B planned",
         attached[0] - one_ring
     );
-    // **and no more than that is planned**: past what the attach makes, the plan holds only the walk tables (host memory,
-    // the card's on a Mac), the stash (cut at the first short pass) and the append's own rows (cut at the first append, at
-    // most a whole prompt pass; the rows it borrows from the target's pass scratch are the target's, C4), within a page a
-    // buffer (the 640 MiB allowance this list replaced over-counted 367 MB)
-    let later = crate::dspine::dspine_walk_table_bytes(&shape)
-        + crate::dspine::dspine_stash_bytes(&shape)
-        + crate::dspine::dspine_append_buffer_bytes(
-            &shape,
-            crate::placement::METAL_PROMPT_PASS as usize,
-        )
-        .iter()
-        .zip(crate::dspine::DSPINE_APPEND_LENT)
-        .filter(|(_, lent)| !lent)
-        .map(|(bytes, _)| (*bytes).max(4).next_multiple_of(16 << 10) as u64)
-        .sum::<u64>();
+    // **and no more than that is planned**: past what the attach allocates, the plan holds only the walk tables (host
+    // memory, the card's on a Mac, a promise of the device's fixed class the attach makes, no buffer); the stash and the
+    // append's own rows are made at the attach (2026-12-04, so the device holds the charge from the start), within a page
+    // a buffer (the 640 MiB allowance this list replaced over-counted 367 MB)
+    let later = crate::dspine::dspine_walk_table_bytes(&shape);
     let unmade = (planned - later)
         .checked_sub(attached[0] - one_ring)
         .unwrap_or_else(|| {
@@ -698,8 +688,9 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
     );
     // the rings go back at detach, the state stays
     executor::backend()
-        .with_engine(models[0], |engine, _, _| engine.detach_drafter())
-        .expect("an engine");
+        .with_engine(models[0], |engine, device, _| engine.detach_drafter(device))
+        .expect("an engine")
+        .expect("detached");
     assert_eq!(records(), 2 * state, "the rings given back at detach");
 }
 
@@ -767,7 +758,7 @@ fn qwen38_27b_dspine_at_a_128_row_pass_holds_the_target_scratch_to_its_price() {
                 .expect("an arena");
             buffer.bytes_mut()[prefix..prefix + length].copy_from_slice(&image.bytes);
             let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-            engine.detach_drafter();
+            engine.detach_drafter(device).expect("detached");
             engine.with_hybrid(device, target, |hybrid, metal, view| {
                 hybrid.attach_dspine_image(
                     metal,
@@ -907,7 +898,7 @@ fn qwen38_27b_dspine_beside_the_streamed_model_drafts_as_beside_the_whole() {
                     .expect("an arena");
                 buffer.bytes_mut()[prefix..prefix + length].copy_from_slice(&image.bytes);
                 let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-                engine.detach_drafter();
+                engine.detach_drafter(device).expect("detached");
                 engine.with_hybrid(device, target, |hybrid, metal, view| {
                     hybrid.attach_dspine_image(
                         metal,

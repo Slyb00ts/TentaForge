@@ -271,9 +271,20 @@ pub(crate) struct DenseEngine {
     /// every pass): one a role, [`PASS_ROLES`] of them in the set's order, each the widest a pass has asked of it, but the split
     /// attention's partials (they grow with the rows' context), the W8A8 scratch and the capture, kept up to [`kept_bound`].
     scratch: crate::pass_scratch::PassScratch,
-    /// **The split attention's partials the scratch keeps**, as the working set priced them for the pool's window
-    /// ([`crate::placement::verify_partials_bytes`], set by [`Self::cut_pass_scratch`]).
+    /// **The split attention's partials the scratch keeps**: [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], or a verify's
+    /// partials at the pool's window once a drafter is attached ([`Self::keep_verify_partials`]; the coordinator's ruling
+    /// of 2026-12-04: the growth is charged with the drafter, and a start that cannot verify keeps none).
     partials_kept: u64,
+    /// **A verify's partials at the pool's window** ([`crate::placement::verify_partials_kept_bytes`]), read at the cut.
+    verify_partials: u64,
+    /// Whether a drafter is attached, so the scratch keeps [`Self::verify_partials`].
+    verifies: bool,
+    /// **The bytes the capture role is kept at**: the one-word placeholder, or the rows a DFlash drafter's follow reads at
+    /// the widest pass once one is attached (`crate::dspine::dflash_capture_bytes`), kept from pass to pass as its charge
+    /// prices them.
+    capture_kept: u64,
+    /// The prompt pass's rows the scratch was cut for ([`Self::cut_pass_scratch`]), the DFlash drafter's widest follow.
+    pass_chunk: u64,
     /// **The stream window a pass reads a seat's blocks on the disk tier through** (ADR-0069 B3, commit 3), cut only
     /// where the pool has a disk store ([`Self::cut_stream_window`]).
     stream_window: Option<kv_stream::StreamWindow>,
@@ -350,12 +361,13 @@ pub(crate) fn dense_i8_planes_priced(
 /// **The most bytes a role is kept at from pass to pass** ([`crate::pass_scratch::PassScratch::take_within`]): the row
 /// roles and the half copy whatever a pass asked; the split attention's partials (`15`) up to `partials`, their priced
 /// figure (`DenseEngine::partials_kept`); the W8A8
-/// scratch (`17` to `19`) and the capture (`20`) as the one-word placeholder of a pass that does not use them, a pass
-/// that does cutting its own for itself alone.
-const fn kept_bound(role: usize, partials: u64) -> u64 {
+/// scratch (`17` to `19`) as the one-word placeholder of a pass that does not use them, a pass that does cutting its own
+/// for itself alone; the capture (`20`) up to `capture` (`DenseEngine::capture_kept`).
+const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
     match role {
         15 => partials,
-        17..=20 => crate::placement::PASS_PLACEHOLDER_BYTES,
+        17..=19 => crate::placement::PASS_PLACEHOLDER_BYTES,
+        20 => capture,
         _ => u64::MAX,
     }
 }
@@ -580,6 +592,10 @@ impl DenseEngine {
             dflash_ring_bytes: 0,
             scratch: crate::pass_scratch::PassScratch::new(pass_roles),
             partials_kept: crate::placement::PASS_PARTIALS_KEPT_BYTES,
+            verify_partials: crate::placement::PASS_PARTIALS_KEPT_BYTES,
+            verifies: false,
+            capture_kept: crate::placement::PASS_PLACEHOLDER_BYTES,
+            pass_chunk: crate::placement::METAL_PROMPT_PASS,
             stream_window: None,
         })
     }
@@ -613,35 +629,81 @@ impl DenseEngine {
         shape: &tenta_device::plugin::repr::ModelShapeRepr,
         chunk: u64,
     ) -> AppleResult<()> {
-        let positions = self.pool.window() as u64;
-        if let EngineProgram::Gemma4(program) = &self.program {
-            let priced =
-                crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk, positions)
-                    .ok_or(AppleRefusal::OutOfRange)?;
-            self.partials_kept = crate::placement::GEMMA4_PASS_SCRATCH_ROLES
-                .into_iter()
-                .zip(&priced)
-                .find_map(|(role, bytes)| (role == gemma4::PARTIALS_ROLE).then_some(*bytes))
+        self.pass_chunk = chunk;
+        self.verify_partials =
+            crate::placement::verify_partials_kept_bytes(shape, self.pool.window() as u64)
                 .ok_or(AppleRefusal::OutOfRange)?;
-            return self.scratch.cut(
-                device,
-                crate::placement::GEMMA4_PASS_SCRATCH_ROLES
-                    .into_iter()
-                    .zip(priced),
-            );
-        }
-        let priced = crate::placement::dense_pass_scratch_buffers(shape, chunk, positions)
-            .ok_or(AppleRefusal::OutOfRange)?;
-        self.partials_kept = crate::placement::DENSE_PASS_SCRATCH_ROLES
-            .into_iter()
-            .zip(&priced)
-            .find_map(|(role, bytes)| (role == 15).then_some(*bytes))
-            .ok_or(AppleRefusal::OutOfRange)?;
+        let (roles, priced): (&[usize], Vec<u64>) =
+            if let EngineProgram::Gemma4(program) = &self.program {
+                (
+                    &crate::placement::GEMMA4_PASS_SCRATCH_ROLES,
+                    crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk)
+                        .ok_or(AppleRefusal::OutOfRange)?,
+                )
+            } else {
+                (
+                    &crate::placement::DENSE_PASS_SCRATCH_ROLES,
+                    crate::placement::dense_pass_scratch_buffers(shape, chunk)
+                        .ok_or(AppleRefusal::OutOfRange)?,
+                )
+            };
+        let partials = self.partials_role();
+        self.partials_kept = if self.verifies {
+            self.verify_partials
+        } else {
+            crate::placement::PASS_PARTIALS_KEPT_BYTES
+        };
+        let kept = self.partials_kept;
         self.scratch.cut(
             device,
-            crate::placement::DENSE_PASS_SCRATCH_ROLES
-                .into_iter()
-                .zip(priced),
+            roles
+                .iter()
+                .zip(priced)
+                .map(|(role, bytes)| (*role, if *role == partials { kept } else { bytes })),
+        )
+    }
+
+    /// The scratch role of the split attention's partials.
+    fn partials_role(&self) -> usize {
+        match &self.program {
+            EngineProgram::Gemma4(_) => gemma4::PARTIALS_ROLE,
+            EngineProgram::Dense(_) => 15,
+        }
+    }
+
+    /// **Keeps a verify's partials at the pool's window**, a drafter being attached (the coordinator's ruling of
+    /// 2026-12-04): its verifies keep their rows side by side, and the host charges the growth with the drafter
+    /// (`crate::placement::verify_partials_growth_bytes`). The role is cut now, at the figure the last scratch cut read (a cut after the attach keeps it).
+    pub(crate) fn keep_verify_partials(&mut self, device: &MetalDevice) -> AppleResult<()> {
+        self.verifies = true;
+        self.partials_kept = self.verify_partials;
+        let role = self.partials_role();
+        self.scratch.cut(device, [(role, self.partials_kept)])
+    }
+
+    /// **Gives back what a drafter grew**, the drafter detached: the partials cut back to
+    /// [`crate::placement::PASS_PARTIALS_KEPT_BYTES`] and the capture to its placeholder, so the device holds the target's
+    /// own price again (the host charges the drafter no more).
+    pub(crate) fn drop_drafter_scratch(&mut self, device: &MetalDevice) -> AppleResult<()> {
+        let grown = self.verifies || self.capture_kept != crate::placement::PASS_PLACEHOLDER_BYTES;
+        self.verifies = false;
+        self.partials_kept = crate::placement::PASS_PARTIALS_KEPT_BYTES;
+        self.capture_kept = crate::placement::PASS_PLACEHOLDER_BYTES;
+        if !grown {
+            return Ok(());
+        }
+        let partials = self.partials_role();
+        self.scratch
+            .narrow(device, partials, self.partials_kept as usize)?;
+        self.scratch.narrow(device, 20, self.capture_kept as usize)
+    }
+
+    /// Tests: what the kept partials grew by past [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], in whole pages.
+    #[cfg(test)]
+    pub(crate) fn verify_partials_growth(&self) -> u64 {
+        let page = crate::ffi::page_bytes() as u64;
+        crate::placement::charged(self.partials_kept, page).saturating_sub(
+            crate::placement::charged(crate::placement::PASS_PARTIALS_KEPT_BYTES, page),
         )
     }
 
@@ -2066,7 +2128,7 @@ impl DenseEngine {
                     device,
                     role,
                     bytes,
-                    kept_bound(role, self.partials_kept),
+                    kept_bound(role, self.partials_kept, self.capture_kept),
                 )?);
             }
 
@@ -2463,8 +2525,11 @@ impl DenseEngine {
         // the pass's working buffers go back to the scratch, the per-pass ones with the set
         // (a capture a drafter reads was taken out of the set above: the roles after it do not move, it is the last)
         for (role, buffer) in set.drain(base..).enumerate() {
-            self.scratch
-                .keep_within(role, buffer, kept_bound(role, self.partials_kept));
+            self.scratch.keep_within(
+                role,
+                buffer,
+                kept_bound(role, self.partials_kept, self.capture_kept),
+            );
         }
         self.picks = PickBuffers::take_back(&mut set, pick_capacity);
         self.caches = set;

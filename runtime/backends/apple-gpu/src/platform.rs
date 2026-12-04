@@ -2543,7 +2543,7 @@ mod imp {
             image: &[u8],
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
-            match self {
+            let attached = match &mut *self {
                 Self::Hybrid(engine) => match declared {
                     crate::model_load::DrafterShape::Mtp(shape) => engine.attach_mtp_image(
                         device.metal(),
@@ -2581,6 +2581,37 @@ mod imp {
                 | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal engine has no MTP head to lend a drafter to",
                 )),
+            };
+            attached?;
+            // a drafter whose partials cannot be kept is taken away again: a refused attach has no effect
+            if let Err(refusal) = self.keep_verify_partials(device) {
+                let _ = self.detach_drafter(device);
+                return Err(refusal);
+            }
+            Ok(())
+        }
+
+        /// **Keeps a verify's partials at the pool's window**, a drafter attached (`keep_verify_partials` of the dense
+        /// and hybrid engines; the coordinator's ruling of 2026-12-04).
+        fn keep_verify_partials(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.keep_verify_partials(device.metal()),
+                Self::Hybrid(engine) => engine.keep_verify_partials(device.metal()),
+                _ => Ok(()),
+            }
+        }
+
+        /// Tests: what the engine's kept partials grew by for a verify ([`crate::engine::DenseEngine`]'s and
+        /// [`crate::hybrid::HybridEngine`]'s), zero for any other engine.
+        #[cfg(test)]
+        pub(crate) fn verify_partials_growth(&self) -> u64 {
+            match self {
+                Self::Dense(engine) => engine.verify_partials_growth(),
+                Self::Hybrid(engine) => engine.verify_partials_growth(),
+                _ => 0,
             }
         }
 
@@ -2606,7 +2637,7 @@ mod imp {
             image: (usize, usize),
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
-            match (&mut *self, declared) {
+            let attached = match (&mut *self, declared) {
                 (Self::Hybrid(engine), crate::model_load::DrafterShape::DSpine(shape)) => {
                     let view = view_of(target)?;
                     engine.attach_dspine_image(
@@ -2641,7 +2672,14 @@ mod imp {
                         .ok_or(crate::refusal::AppleRefusal::OutOfRange)?;
                     self.attach_drafter_image(device, bytes, declared)
                 }
+            };
+            attached?;
+            // a drafter whose partials cannot be kept is taken away again: a refused attach has no effect
+            if let Err(refusal) = self.keep_verify_partials(device) {
+                let _ = self.detach_drafter(device);
+                return Err(refusal);
             }
+            Ok(())
         }
 
         /// The attached DSpine drafter's walk tables, for a test.
@@ -2995,15 +3033,27 @@ mod imp {
         }
 
         /// Takes the drafter away.
-        pub(crate) fn detach_drafter(&mut self) {
+        /// **Takes the drafter away** and gives back what it grew of the target's scratch (its verifies' partials and its
+        /// capture), so the device holds what the host still charges.
+        ///
+        /// # Errors
+        /// A refused allocation of the target's own narrower buffers; the drafter is detached all the same.
+        pub(crate) fn detach_drafter(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Hybrid(engine) => {
                     engine.detach_mtp();
                     engine.detach_dflash();
                     engine.detach_dspine();
+                    engine.drop_drafter_scratch(device.metal())
                 }
-                Self::Dense(engine) => engine.detach_dflash(),
-                _ => {}
+                Self::Dense(engine) => {
+                    engine.detach_dflash();
+                    engine.drop_drafter_scratch(device.metal())
+                }
+                _ => Ok(()),
             }
         }
 
@@ -4097,7 +4147,10 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn detach_drafter(&mut self) {
+        pub(crate) fn detach_drafter(
+            &mut self,
+            _device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

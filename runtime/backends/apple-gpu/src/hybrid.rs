@@ -370,13 +370,14 @@ pub(crate) fn widths_of(plan: &MixedPlan) -> Widths {
 
 /// **The most bytes a role of the pass's scratch is kept at from pass to pass**
 /// ([`crate::pass_scratch::PassScratch::take_within`]): the split attention's partials up to `partials`, their priced
-/// figure (`HybridEngine::partials_kept`); the capture,
+/// figure (`HybridEngine::partials_kept`); the capture up to `capture` (`HybridEngine::capture_kept`);
 /// the W8A8 scratch and the image rows as the one-word placeholder of a pass that does not use them; every other role
 /// whatever a pass asked.
-const fn kept_bound(role: usize, partials: u64) -> u64 {
+const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
     match role {
         PARTIALS => partials,
-        CAPTURE | I8_ACT | I8_SCALE | I8_SUMS | IMAGE_MAP | IMAGE_ROWS => {
+        CAPTURE => capture,
+        I8_ACT | I8_SCALE | I8_SUMS | IMAGE_MAP | IMAGE_ROWS => {
             crate::placement::PASS_PLACEHOLDER_BYTES
         }
         _ => u64::MAX,
@@ -508,9 +509,20 @@ pub(crate) struct HybridEngine {
     /// the capture, the W8A8 scratch and the image rows are kept up to [`kept_bound`] and cut for the pass alone past it. A role a pass took out (the post-norm rows the MTP head follows,
     /// the capture a drafter appends) comes back when its reader is done or is cut again.
     scratch: crate::pass_scratch::PassScratch,
-    /// **The split attention's partials the scratch keeps**, as the working set priced them for the pool's window
-    /// ([`crate::placement::verify_partials_bytes`], set by [`Self::cut_pass_scratch`]).
+    /// **The split attention's partials the scratch keeps**: [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], or a verify's
+    /// partials at the pool's window once a drafter is attached ([`Self::keep_verify_partials`]; the coordinator's ruling
+    /// of 2026-12-04: the growth is charged with the drafter, and a start that cannot verify keeps none).
     partials_kept: u64,
+    /// **A verify's partials at the pool's window** ([`crate::placement::verify_partials_kept_bytes`]), read at the cut.
+    verify_partials: u64,
+    /// Whether a drafter is attached, so the scratch keeps [`Self::verify_partials`].
+    verifies: bool,
+    /// **The bytes the capture role is kept at**: the one-word placeholder, or the rows a DFlash drafter's follow reads at
+    /// the widest pass once one is attached (`crate::dspine::dflash_capture_bytes`), kept from pass to pass as its charge
+    /// prices them.
+    capture_kept: u64,
+    /// The prompt pass's rows the scratch was cut for ([`Self::cut_pass_scratch`]), the DFlash drafter's widest follow.
+    pass_chunk: u64,
     /// **The DFlash block-diffusion drafter, when attached as a drafter** (TF-P02-096 S4b).
     dflash: Option<Box<DflashState>>,
     /// **The DSpine drafter, when attached** (TF-P02-104 Apple port slice A2): its image and the
@@ -1212,6 +1224,10 @@ impl HybridEngine {
             post_hidden: None,
             scratch: crate::pass_scratch::PassScratch::new(IMAGE_ROWS + 1),
             partials_kept: crate::placement::PASS_PARTIALS_KEPT_BYTES,
+            verify_partials: crate::placement::PASS_PARTIALS_KEPT_BYTES,
+            verifies: false,
+            capture_kept: crate::placement::PASS_PLACEHOLDER_BYTES,
+            pass_chunk: crate::placement::METAL_PROMPT_PASS,
             dflash: None,
             dspine: None,
             capture: None,
@@ -3438,8 +3454,12 @@ impl HybridEngine {
         role: usize,
         bytes: usize,
     ) -> AppleResult<MetalBuffer> {
-        self.scratch
-            .take_within(device, role, bytes, kept_bound(role, self.partials_kept))
+        self.scratch.take_within(
+            device,
+            role,
+            bytes,
+            kept_bound(role, self.partials_kept, self.capture_kept),
+        )
     }
 
     /// **[`Self::scratch_take_within`] holding `bytes` at its start** (an image's map and rows: past the role's bound they
@@ -3479,9 +3499,12 @@ impl HybridEngine {
     /// working set the plan priced from the cut, and no pass allocates a kept role): the row roles through the half copy,
     /// then the post-norm rows the MTP head follows.
     pub(crate) fn cut_pass_scratch(&mut self, device: &MetalDevice, chunk: u64) -> AppleResult<()> {
-        let priced = crate::placement::hybrid_pass_scratch_buffers(
-            &self.widths,
-            chunk,
+        let priced = crate::placement::hybrid_pass_scratch_buffers(&self.widths, chunk)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        self.pass_chunk = chunk;
+        self.verify_partials = crate::placement::verify_partials_bytes(
+            self.widths.query_heads as u64,
+            self.widths.head_dim as u64,
             self.pool.window() as u64,
         )
         .ok_or(AppleRefusal::OutOfRange)?;
@@ -3496,12 +3519,54 @@ impl HybridEngine {
             IMAGE_ROWS,
         ]);
         debug_assert_eq!(roles.clone().count(), priced.len());
-        self.partials_kept = roles
-            .clone()
-            .zip(&priced)
-            .find_map(|(role, bytes)| (role == PARTIALS).then_some(*bytes))
-            .ok_or(AppleRefusal::OutOfRange)?;
-        self.scratch.cut(device, roles.zip(priced))
+        self.partials_kept = if self.verifies {
+            self.verify_partials
+        } else {
+            crate::placement::PASS_PARTIALS_KEPT_BYTES
+        };
+        let kept = self.partials_kept;
+        self.scratch.cut(
+            device,
+            roles
+                .zip(priced)
+                .map(|(role, bytes)| (role, if role == PARTIALS { kept } else { bytes })),
+        )
+    }
+
+    /// **Keeps a verify's partials at the pool's window**, a drafter being attached (the coordinator's ruling of
+    /// 2026-12-04): its verifies keep their rows side by side, and the host charges the growth with the drafter
+    /// (`crate::placement::verify_partials_growth_bytes`). The role is cut now, at the figure the last scratch cut read (a cut after the attach keeps it).
+    pub(crate) fn keep_verify_partials(&mut self, device: &MetalDevice) -> AppleResult<()> {
+        self.verifies = true;
+        self.partials_kept = self.verify_partials;
+        self.scratch.cut(device, [(PARTIALS, self.partials_kept)])
+    }
+
+    /// **Gives back what a drafter grew**, the drafter detached: the partials cut back to
+    /// [`crate::placement::PASS_PARTIALS_KEPT_BYTES`] and the capture to its placeholder, so the device holds the target's
+    /// own price again (the host charges the drafter no more).
+    pub(crate) fn drop_drafter_scratch(&mut self, device: &MetalDevice) -> AppleResult<()> {
+        let grown = self.verifies || self.capture_kept != crate::placement::PASS_PLACEHOLDER_BYTES;
+        self.verifies = false;
+        self.partials_kept = crate::placement::PASS_PARTIALS_KEPT_BYTES;
+        self.capture_kept = crate::placement::PASS_PLACEHOLDER_BYTES;
+        if !grown {
+            return Ok(());
+        }
+        let partials = PARTIALS;
+        self.scratch
+            .narrow(device, partials, self.partials_kept as usize)?;
+        self.scratch
+            .narrow(device, CAPTURE, self.capture_kept as usize)
+    }
+
+    /// Tests: what the kept partials grew by past [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], in whole pages.
+    #[cfg(test)]
+    pub(crate) fn verify_partials_growth(&self) -> u64 {
+        let page = crate::ffi::page_bytes() as u64;
+        crate::placement::charged(self.partials_kept, page).saturating_sub(
+            crate::placement::charged(crate::placement::PASS_PARTIALS_KEPT_BYTES, page),
+        )
     }
 
     /// Tests: poison every kept working buffer before each pass takes it ([`crate::pass_scratch::PassScratch`]).
@@ -4781,9 +4846,11 @@ impl HybridEngine {
                 // capture is the drafter's or the dump's, read by its length; an image's rows have no bound but the
                 // image; the W8A8 scratch runs only under that plan. A pass that uses none of them keeps their
                 // placeholders, so a decode step allocates nothing.
-                _ => self
-                    .scratch
-                    .keep_within(role, buffer, kept_bound(role, self.partials_kept)),
+                _ => self.scratch.keep_within(
+                    role,
+                    buffer,
+                    kept_bound(role, self.partials_kept, self.capture_kept),
+                ),
             }
         }
         self.picks = PickBuffers::take_back(&mut set, pick_capacity);

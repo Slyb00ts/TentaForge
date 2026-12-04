@@ -4047,11 +4047,12 @@ fn run_the_working_set_parts_are_what_the_device_holds(path: &std::path::Path) {
 /// [`run_the_working_set_parts_are_what_the_device_holds`], and with `drafter` a synthetic DFlash drafter of the
 /// target's width attached once the load is measured (the serving composition: without one the test never saw the
 /// drafter's part priced 0.33 GB past what it makes). Then also:
-/// - the attach allocates the image, the slide stage and one ring (a record of `P`), within four pages: nothing of the
-///   drafter's price is made at the attach but the stage;
+/// - the attach allocates the image, the slide stage, one ring (a record of `P`) and the passes' own buffers and the
+///   capture at their widest (`dflash_working_bytes`), within four pages: the drafter's price is made at the attach;
 /// - the pass scratch is still its price after a prompt pass and a batched step that captured for the drafter;
 /// - the follow of the prompt pass with the rows it captured, the stash, and a draft pass of every seat are each what
-///   the drafter's lists say and no more than its price (`dflash_working_bytes`, `dflash_fixed_past_image_bytes`).
+///   the drafter's lists say and no more than its price (`dflash_working_bytes`, `dflash_fixed_past_image_bytes`);
+/// - the detach gives the kept scratch back to the target's own price.
 fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
     use tenta_device::plugin::repr::precision_role as role;
     let _plugin = executor::plugin_lock();
@@ -4226,16 +4227,28 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
         let row = drafter_shape.kv_width() * 2;
         let stage = buffer_page(DFLASH_KEPT * row);
         let ring = 2 * drafter_shape.layers as u64 * buffer_page(DFLASH_RING * row);
-        let attach_gap =
-            i128::from(attached) - i128::from(buffer_page(image.len()) + stage + ring);
+        // over a hybrid target the planned follows' stash is made at the attach too
+        let stash = if shape.recurrence_present != 0 {
+            buffer_page(crate::dspine::dflash_stash_bytes(
+                drafter_shape.target_layers.len(),
+                drafter_shape.model_dim,
+            ) as usize)
+        } else {
+            0
+        };
+        // the passes' own buffers and the capture at the widest pass, made at the attach as the charge prices them
+        let working = crate::dspine::dflash_working_bytes(&drafter_shape, seats as usize, pass);
+        let attach_gap = i128::from(attached)
+            - i128::from(buffer_page(image.len()) + stage + ring + stash + working);
         eprintln!(
-            "{} drafter_attach allocated={attached} image={} stage={stage} ring_record={ring} gap={attach_gap}",
+            "{} drafter_attach allocated={attached} image={} stage={stage} ring_record={ring} working={working} \
+             gap={attach_gap}",
             path.display(),
             buffer_page(image.len()),
         );
         assert!(
             attach_gap.abs() <= slack,
-            "the attach holds {attach_gap} B past the image, the stage and one ring"
+            "the attach holds {attach_gap} B past the image, the stage, one ring and the passes' buffers"
         );
         (drafter_shape, stage)
     });
@@ -4305,8 +4318,15 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
         .with_engine(model, |engine, _, _| engine.pass_scratch_bytes())
         .expect("an engine")
         .expect("a text engine") as u64;
+    // a DFlash drafter keeps the capture role at the widest pass's rows from its attach, its charge where the target's
+    // price holds the role's placeholder page
+    let capture_kept = drafted.as_ref().map_or(0, |(drafter_shape, _)| {
+        let rows = crate::placement::pass_rows(pass as u64) as usize;
+        buffer_page(crate::dspine::dflash_capture_bytes(drafter_shape, rows)) - buffer_page(4)
+    });
     assert_eq!(
-        kept_after, working.pass_scratch_bytes,
+        kept_after,
+        working.pass_scratch_bytes + capture_kept,
         "no pass grew the scratch past its price"
     );
     // **with a drafter**: its passes are its lists and no more than its price
@@ -4368,6 +4388,21 @@ fn run_the_working_set_parts(path: &std::path::Path, drafter: bool) {
         assert_eq!(
             dflash_fixed_past_image_bytes(&drafter_shape, seats as usize, pass, stashes),
             stage + stash + working_price
+        );
+        // **the detach gives back what the drafter grew** (the review of 2026-12-04: a drafter given back at a start that
+        // could not hold it left its capture and its verifies' partials on the device, charged to nothing): the kept
+        // scratch is the target's own price again
+        executor::backend()
+            .with_engine(model, |engine, device, _| engine.detach_drafter(device))
+            .expect("an engine")
+            .expect("detached");
+        let kept_detached = executor::backend()
+            .with_engine(model, |engine, _, _| engine.pass_scratch_bytes())
+            .expect("an engine")
+            .expect("a text engine") as u64;
+        assert_eq!(
+            kept_detached, working.pass_scratch_bytes,
+            "the detach gave the drafter's growth back"
         );
     }
 }
@@ -5101,8 +5136,9 @@ fn qwen35_one_budget_charges_checkpoints_and_rings() {
         "the second call's rows are the spare again"
     );
     executor::backend()
-        .with_engine(model, |engine, _, _| engine.detach_drafter())
-        .expect("an engine");
+        .with_engine(model, |engine, device, _| engine.detach_drafter(device))
+        .expect("an engine")
+        .expect("detached");
     assert_eq!(
         budget_within(model, "the drafter detached").records,
         resident + state + checkpoint + four
@@ -10465,7 +10501,7 @@ fn qwen35_a_shared_dflash_image_drafts_as_a_copied_one_and_outlives_either_holde
         let weak = Arc::downgrade(&arena);
         executor::backend()
             .with_engine(model, |engine, device, target| {
-                engine.detach_drafter();
+                engine.detach_drafter(device).expect("detached");
                 engine.attach_drafter_shared(
                     device,
                     target,
@@ -10505,8 +10541,9 @@ fn qwen35_a_shared_dflash_image_drafts_as_a_copied_one_and_outlives_either_holde
     for cycle in 0..3_u64 {
         empty(&mut stepping);
         executor::backend()
-            .with_engine(model, |engine, _, _| engine.detach_drafter())
-            .expect("an engine");
+            .with_engine(model, |engine, device, _| engine.detach_drafter(device))
+            .expect("an engine")
+            .expect("detached");
         assert!(
             weak.upgrade().is_none(),
             "the last holder let go: the arena is released"
@@ -10538,8 +10575,9 @@ fn qwen35_a_shared_dflash_image_drafts_as_a_copied_one_and_outlives_either_holde
     // The engine goes first (the target is released) while the record still holds the arena.
     empty(&mut stepping);
     executor::backend()
-        .with_engine(model, |engine, _, _| engine.detach_drafter())
-        .expect("an engine");
+        .with_engine(model, |engine, device, _| engine.detach_drafter(device))
+        .expect("an engine")
+        .expect("detached");
     let (arena, offset) = shared_arena();
     executor::backend()
         .with_engine(model, |engine, device, target| {
@@ -10624,9 +10662,14 @@ fn qwen35_one_budget_mtp_caches_are_records_cut_for_the_rows_they_reach() {
         "mtp-attach in_place_allocated={attached} image={}",
         image.len()
     );
+    // past the head read in place, the target's kept partials a verify grows at the window (the drafter's charge,
+    // the coordinator's ruling of 2026-12-04)
+    let growth = executor::backend()
+        .with_engine(model, |engine, _, _| engine.verify_partials_growth())
+        .expect("an engine");
     assert!(
-        attached < 1 << 20,
-        "the attach in place allocated {attached} B beside a {} B image",
+        attached.saturating_sub(growth) < 1 << 20,
+        "the attach in place allocated {attached} B beside a {} B image and {growth} B of partials",
         image.len()
     );
     attach_synthetic_mtp(plain_model, SyntheticHead::Finite);
@@ -11744,7 +11787,7 @@ fn qwen38_27b_dflash_planned_follows_draft_what_direct_follows_draft() {
 /// - the attach allocates the image, the slide stage and one ring, the ring a record of `P`, each in whole pages;
 /// - a context follow of a whole prompt pass makes exactly `dflash_follow_buffer_bytes` at the pass's rows, beside
 ///   the rows the pass captured (`dflash_capture_bytes`);
-/// - the first short pass cuts the stash (`dflash_stash_bytes`);
+/// - the attach makes the stash (`dflash_stash_bytes`), which a short pass captures into;
 /// - a draft pass of every seat, whole blocks, makes exactly `dflash_draft_buffer_bytes`;
 /// - `dflash_working_bytes` is the two passes' sums together (both sets are kept from pass to pass) and
 ///   `dflash_fixed_past_image_bytes` the stage, the stash and that, to the byte;
@@ -11798,7 +11841,7 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
             .expect("a drafter")
     };
 
-    // the attach: the image, the stage and one ring
+    // the attach: the image, the stage, one ring and the passes' own buffers and the capture at their widest
     let before = metal.device_allocated_bytes() as u64;
     executor::backend()
         .with_engine(model, |engine, device, _| {
@@ -11810,15 +11853,25 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
     let row = shape.kv_width() * 2;
     let ring = 2 * shape.layers as u64 * page(DFLASH_RING * row);
     let (_, _, stash, stage) = made();
+    // over a hybrid target the attach makes the planned follows' stash too (its charge, 2026-12-04)
+    let stash_bytes = dflash_stash_bytes(shape.target_layers.len(), shape.model_dim);
     assert_eq!(
         (stash, stage),
-        (0, page(DFLASH_KEPT * row)),
-        "the attach cuts the stage and no stash"
+        (stash_bytes, page(DFLASH_KEPT * row)),
+        "the attach cuts the stage and the stash"
     );
     assert_eq!(
         attached,
-        page(image.len()) + stage + ring,
-        "the attach allocates the image, the stage and one ring"
+        page(image.len())
+            + stage
+            + ring
+            + page(stash_bytes as usize)
+            + crate::dspine::dflash_working_bytes(
+                &shape,
+                seats as usize,
+                PROMPT_PASS.load(std::sync::atomic::Ordering::Relaxed) as usize,
+            ),
+        "the attach allocates the image, the stage, one ring, the stash and the passes' buffers"
     );
 
     // a whole prompt pass on the first seat: its follow and the rows the pass captured
@@ -11847,7 +11900,10 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
         pages(dflash_follow_buffer_bytes(&shape, pass)),
         "the follow of a whole pass makes its list"
     );
-    assert_eq!(stash, 0, "a whole pass captures into no stash");
+    assert_eq!(
+        stash, stash_bytes,
+        "a whole pass captures into no stash: it stays as made"
+    );
     assert_eq!(
         capture,
         page(dflash_capture_bytes(&shape, pass)),
@@ -11905,7 +11961,8 @@ fn qwen35_a_dflash_drafter_makes_what_its_price_lists() {
          capture={capture} draft={draft_peak} working={working}",
         page(image.len())
     );
-    assert_eq!(working, follow_peak + draft_peak);
+    // the capture is the target's scratch role, whose placeholder page the target's own price holds
+    assert_eq!(working, follow_peak + draft_peak - page(4));
     assert_eq!(
         dflash_fixed_past_image_bytes(&shape, seats as usize, pass, true),
         stage + stash + working
@@ -15794,7 +15851,7 @@ fn qwen38_27b_stock_dspine_tables_answer_the_packed_product_and_the_head() {
                 buffer.bytes_mut()[prefix..prefix + image.bytes.len()]
                     .copy_from_slice(&image.bytes);
                 let arena = Arc::new(tenta_pool_runtime::weights::StreamArena::whole(buffer));
-                engine.detach_drafter();
+                engine.detach_drafter(device).expect("detached");
                 engine.attach_drafter_shared(
                     device,
                     target,

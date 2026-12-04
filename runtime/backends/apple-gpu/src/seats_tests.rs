@@ -62,11 +62,11 @@ fn policy(kind: u32, value: u64, seats: u32, window: u64) -> WorkspacePolicyRepr
 
 /// **A workspace's seats share one pool its policy sizes** (group 15): whole is every seat's
 /// window; positions is that many positions in whole blocks, never more than whole; a fitted pool
-/// is what the free figure holds past the headroom, the engine of every seat at one block and a verify's partials at the
-/// window past that block's, in whole blocks of every cached layer's key and value, never more than whole. A fitted pool with no free figure, a pool
+/// is what the free figure holds past the headroom and the engine of every seat at one block, in
+/// whole blocks of every cached layer's key and value, never more than whole. A fitted pool with no free figure, a pool
 /// of no block and an unknown kind are refused.
 ///
-/// **Mutation.** Size whole by one seat, round positions down, forget the headroom, the engine or the window's partials,
+/// **Mutation.** Size whole by one seat, round positions down, forget the headroom or the engine,
 /// let a fitted pool pass whole, or answer a pool of none: this fails.
 #[test]
 fn a_workspace_cuts_its_seats_over_a_pool_its_policy_sizes() {
@@ -130,21 +130,6 @@ fn a_workspace_cuts_its_seats_over_a_pool_its_policy_sizes() {
         .iter()
         .map(|bytes| placement::charged(*bytes, PAGE))
         .sum::<u64>();
-    // The engine keeps a verify's partials at the window, where the one-block list priced them at one block, so the fit
-    // leaves them room past it (the verify's partials priced side by side, 2026-12-04)
-    let partials = |positions: u64| {
-        placement::charged(
-            placement::verify_partials_bytes(
-                shape.query_heads,
-                shape.hidden / shape.query_heads,
-                positions,
-            )
-            .expect("the partials"),
-            PAGE,
-        )
-    };
-    let past = |window: u64| partials(window) - partials(METAL_BLOCK_POSITIONS);
-    let engine = engine + past(1000);
     let free = (1 << 30) + engine + 3 * per_block + per_block - 1;
     let fit = policy(WorkspacePolicyRepr::POOL_FIT_DEVICE, 0, 2, 1000);
     assert_eq!(plan(&fit, Some(free)).expect("fitted").pool_blocks, 3);
@@ -153,20 +138,6 @@ fn a_workspace_cuts_its_seats_over_a_pool_its_policy_sizes() {
             .expect("fitted past whole")
             .pool_blocks,
         126
-    );
-    // a long window's partials past the one-block list's are taken out of the fit too
-    let long = policy(WorkspacePolicyRepr::POOL_FIT_DEVICE, 0, 2, 32_768);
-    let more = past(32_768) - past(1000);
-    assert!(more > per_block, "{more}");
-    assert_eq!(
-        plan(&long, Some(free + more)).expect("fitted").pool_blocks,
-        3
-    );
-    assert_eq!(
-        plan(&long, Some(free + more - per_block))
-            .expect("fitted")
-            .pool_blocks,
-        2
     );
     // A budget below the free figure is the budget.
     let budget = policy(
