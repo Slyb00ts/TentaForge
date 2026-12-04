@@ -84,6 +84,7 @@ use crate::emitter::kernels::{
 };
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values, split_mxfp4};
+use crate::row_staging::TableRuns;
 use lane::SideLane;
 use tenta_cache::one_budget::PoolMode;
 
@@ -562,9 +563,12 @@ struct LastRows {
     pos: Vec<u8>,
     lens: Vec<u8>,
     slots: Vec<u8>,
+    /// The host's bytes of the last block-table write ([`TableRuns::build`]: a row a run of rows that read one table).
     table: Vec<u8>,
+    /// The runs and row width of the last block-table write: with its bytes, what the device's table holds.
+    table_runs: Option<TableRuns>,
     /// **The buffer the next block-table write is built in**: the one of the write before the last, kept with its
-    /// room, so a prompt pass (a row a token, 8 MB of table at 32K positions) allocates and touches no fresh table.
+    /// room, so a pass allocates and touches no fresh table.
     next_table: Vec<u8>,
 }
 
@@ -575,21 +579,24 @@ impl LastRows {
         self.ids.clear();
     }
 
-    /// **Builds the next block-table write in the kept buffer** (`build` fills it from empty) and answers whether its
-    /// bytes differ from the last write's, so only a changed table is sent ([`Self::send_table`]).
-    fn build_table(&mut self, build: impl FnOnce(&mut Vec<u8>)) -> bool {
+    /// **Builds the next block-table write in the kept buffer** (`build` fills it from empty) and answers whether it
+    /// differs from the last write, its bytes or its runs (`runs`: the rows each host row is copied into and the row
+    /// width), so only a changed table is sent ([`Self::send_table`]).
+    fn build_table(&mut self, runs: &TableRuns, build: impl FnOnce(&mut Vec<u8>)) -> bool {
         self.next_table.clear();
         build(&mut self.next_table);
-        self.table != self.next_table
+        self.table != self.next_table || self.table_runs.as_ref() != Some(runs)
     }
 
-    /// **Sends the table [`Self::build_table`] built** (`send` makes the copy): the last write's bytes are unknown while
-    /// it is made, so a refused copy is made again next time, and are the built ones once it is; the last write's buffer
-    /// is kept for the next build.
-    fn send_table(&mut self, send: impl FnOnce(&[u8]) -> R<()>) -> R<()> {
+    /// **Sends the table [`Self::build_table`] built over `runs`** (`send` makes the copy): the last write is unknown
+    /// while it is made, so a refused copy is made again next time, and is the built one once it is; the last write's
+    /// buffer is kept for the next build.
+    fn send_table(&mut self, runs: TableRuns, send: impl FnOnce(&[u8]) -> R<()>) -> R<()> {
         self.table.clear();
+        self.table_runs = None;
         send(&self.next_table)?;
         std::mem::swap(&mut self.table, &mut self.next_table);
+        self.table_runs = Some(runs);
         Ok(())
     }
 }
@@ -5948,21 +5955,24 @@ impl Engine {
             pages.extend_from_slice(&(self.page_for(r.slot as usize)? as u32).to_le_bytes());
         }
         put(slots_d, slots, pages)?;
-        // the host's tables hold a seat's row at `max_blocks`; the step uploads each row's first `table_stride`
+        // the host's tables hold a seat's row at `max_blocks`; the step uploads each row's first `table_stride`, one row
+        // a run of rows that read the same table (a seat's prompt rows), the card copying it into the run's other rows
         let (seat_bytes, row_bytes) = (4 * limits.max_blocks, 4 * self.table_stride);
-        let changed = last.build_table(|blocks| {
-            blocks.reserve(rows.len() * row_bytes);
-            for (index, r) in rows.iter().enumerate() {
-                let at = r.slot as usize * seat_bytes;
-                let first = blocks.len();
-                blocks.extend_from_slice(&tables[at..at + row_bytes]);
-                self.kv.pool_table_row(index, &mut blocks[first..]);
-            }
+        let runs = TableRuns::of(rows, row_bytes, |row| self.kv.pool_table_cut(row));
+        let changed = last.build_table(&runs, |blocks| {
+            runs.build(blocks, |row, bytes| {
+                let at = rows[row].slot as usize * seat_bytes;
+                bytes.copy_from_slice(&tables[at..at + row_bytes]);
+                if let Some(cut) = self.kv.pool_table_cut(row) {
+                    cut.apply(bytes);
+                }
+            });
         });
         if changed {
-            last.send_table(|blocks| {
-                let view = table_d.view(0, blocks.len()).map_err(fail)?;
-                staging.put(&view, blocks, &self.stream).map_err(fail)
+            let sent = runs.clone();
+            last.send_table(sent, |blocks| {
+                runs.upload(blocks, table_d, &mut staging, &self.stream)
+                    .map_err(fail)
             })?;
         }
         if let Some(plan) = &self.chain {
@@ -10640,6 +10650,7 @@ mod tests {
             lens: vec![3, 0, 0, 0],
             slots: vec![4, 0, 0, 0],
             table: vec![5, 0, 0, 0],
+            table_runs: None,
             next_table: Vec::new(),
         };
         let tokens = vec![1, 0, 0, 0];
@@ -10661,11 +10672,12 @@ mod tests {
     fn a_block_table_is_sent_only_when_it_changed_from_kept_buffers() {
         let mut last = LastRows::default();
         let mut sent: Vec<Vec<u8>> = Vec::new();
+        let runs = TableRuns::default();
         let mut write = |last: &mut LastRows, bytes: &[u8], refuse: bool| -> R<bool> {
-            if !last.build_table(|table| table.extend_from_slice(bytes)) {
+            if !last.build_table(&runs, |table| table.extend_from_slice(bytes)) {
                 return Ok(false);
             }
-            last.send_table(|table| {
+            last.send_table(runs.clone(), |table| {
                 if refuse {
                     return Err(EngineError("refused".into()));
                 }

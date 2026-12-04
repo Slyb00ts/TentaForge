@@ -79,7 +79,7 @@ pub(crate) struct LayerRing<'a> {
 /// `engine::tier_store::MappedTier`): the layer's keys and values at their tier slot 0 in the mapping, the first id that
 /// names a tier slot (`tier_from`, the tier's first store id), and each row's parts read in place. A row's splits inside
 /// those parts are attended through the row's **pool table**, whose entries there keep the blocks' own ids
-/// ([`Streaming::pool_table_row`]): the kernel reads a card id over the layer's pool and a tier id over the mapping
+/// ([`Streaming::pool_table_cut`]): the kernel reads a card id over the layer's pool and a tier id over the mapping
 /// (`paged_flash_decode`'s `tier_from`), with the same offset arithmetic, so a split's records are the same bytes
 /// whichever memory holds its blocks. Its other ring splits are attended over the ring through the ring table, as
 /// before. Every launch of the step over the pool table carries the tier's bases, so the key tile a launch loads past
@@ -98,6 +98,52 @@ pub(crate) struct InPlaceSpan<'a> {
 /// `ATTENTION_PROMPT_MIN_ROWS`, measured there 1.1 % slower read in place). One constant of the seat's own rows, never of
 /// the batch.
 pub(crate) const IN_PLACE_ROWS_BELOW: usize = 32;
+
+/// **What a streamed pass writes over a row's pool table** ([`Streaming::pool_table_cut`]): the entries of its ring span
+/// `[from, until)` (positions) at block zero unless the row reads parts in place, and every entry from its seat's reach
+/// in the step on. Every field is its seat's but `keeps_span`, so the rows of a seat share one cut where they agree on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolTableCut {
+    from: u32,
+    until: u32,
+    reach: u32,
+    keeps_span: bool,
+}
+
+impl PoolTableCut {
+    /// Writes the cut over a pool table row (`table`, its entries' bytes).
+    pub(crate) fn apply(self, table: &mut [u8]) {
+        let block = super::CUDA_POOL_BLOCK_POSITIONS;
+        let entry = |blocks: u32| (blocks as usize * 4).min(table.len());
+        let (first, until) = (entry(self.from / block), entry(self.until / block));
+        let reach = entry(self.reach.div_ceil(block)).max(until);
+        // a row that reads parts in place keeps its span's own ids: every launch of its over the pool table reads a
+        // card id over the pool and a tier id over the mapping (`InPlaceSpan`)
+        if !self.keeps_span {
+            table[first..until].fill(0);
+        }
+        table[reach..].fill(0);
+    }
+}
+
+/// **The cut of pass row `row`'s pool table** under `plan`, its seat's reach in the step (`seat_reach`, a row each) and
+/// the rows' parts read in place: `None` for a row whose seat the plan does not stream.
+fn pool_table_cut_of(
+    plan: &KvStreamPlan,
+    seat_reach: &[u32],
+    in_place_parts: &[Vec<(u32, u32)>],
+    row: usize,
+) -> Option<PoolTableCut> {
+    let from = plan.stream_from[row];
+    (from != NOT_STREAMED).then(|| PoolTableCut {
+        from,
+        until: plan.stream_until[row],
+        reach: seat_reach[row],
+        keeps_span: in_place_parts
+            .get(row)
+            .is_some_and(|parts| !parts.is_empty()),
+    })
+}
 
 /// **A step's reads in place** ([`in_place_reads`]): each pass row's parts read in place (positions, empty for none)
 /// and the blocks the stage-in skips (no row reads them from the ring).
@@ -1369,7 +1415,7 @@ impl Streaming {
             self.tier(),
         )?;
         // **the reads in place** (the one-depth tier's file mapped, a pass whose rows take the one-row attention): the
-        // rows' pool table entries over their parts read in place name the tier slots ([`Self::pool_table_row`]), and
+        // rows' pool table entries over their parts read in place name the tier slots ([`Self::pool_table_cut`]), and
         // the blocks no row reads from the ring are not staged
         if in_place_rows
             && let Some(reads) = self.one_depth.as_ref()
@@ -1428,32 +1474,21 @@ impl Streaming {
         self.stage(0, pools)
     }
 
-    /// Points the entries of pass row `row`'s pool table (`4 * max_blocks` bytes) over its ring span at block zero, a
-    /// block every layer's pool holds: the resident span's launches attend no position there, but the kernels read the
-    /// block ids of the key tile ahead of the one they attend, and a host block's id is past the layer's pool (its
-    /// resident blocks alone). Only the entries of the seat's resident tail, from the span's end to the seat's reach in
-    /// the step, are left as they are: the tail's launches and the rows' writes go through them, and every row of a
-    /// seat keeps the same table (a prompt tile reads its rows' keys through one). A resident row's table is left as
-    /// it is. **A row that reads parts in place** ([`in_place_reads`]) keeps its span's ids: its launches over the pool
-    /// table carry the tier's bases, so a tier id is read over the mapping, never past the pool.
-    pub(super) fn pool_table_row(&self, row: usize, table: &mut [u8]) {
-        let Some(plan) = self.plan.as_ref() else {
-            return;
-        };
-        let from = plan.stream_from[row];
-        if from == NOT_STREAMED {
-            return;
-        }
-        let block = super::CUDA_POOL_BLOCK_POSITIONS;
-        let entry = |blocks: u32| (blocks as usize * 4).min(table.len());
-        let (first, until) = (entry(from / block), entry(plan.stream_until[row] / block));
-        let reach = entry(self.seat_reach[row].div_ceil(block)).max(until);
-        // a row that reads parts in place keeps its span's own ids: every launch of its over the pool table reads a
-        // card id over the pool and a tier id over the mapping (`InPlaceSpan`)
-        if self.in_place_parts.get(row).is_none_or(Vec::is_empty) {
-            table[first..until].fill(0);
-        }
-        table[reach..].fill(0);
+    /// **The cut of pass row `row`'s pool table** (`4 * max_blocks` bytes, [`PoolTableCut::apply`]): the entries over its
+    /// ring span at block zero, a block every layer's pool holds: the resident span's launches attend no position there,
+    /// but the kernels read the block ids of the key tile ahead of the one they attend, and a host block's id is past the
+    /// layer's pool (its resident blocks alone). Only the entries of the seat's resident tail, from the span's end to the
+    /// seat's reach in the step, are left as they are: the tail's launches and the rows' writes go through them, and every
+    /// row of a seat keeps the same table (a prompt tile reads its rows' keys through one). `None` for a resident row,
+    /// whose table is left as it is. **A row that reads parts in place** ([`in_place_reads`]) keeps its span's ids: its
+    /// launches over the pool table carry the tier's bases, so a tier id is read over the mapping, never past the pool.
+    pub(super) fn pool_table_cut(&self, row: usize) -> Option<PoolTableCut> {
+        pool_table_cut_of(
+            self.plan.as_ref()?,
+            &self.seat_reach,
+            &self.in_place_parts,
+            row,
+        )
     }
 
     /// **Clears the step's plan**: a pass none of whose rows reaches below the card (`begin_streamed_step`) is the
@@ -2373,13 +2408,11 @@ impl KvStreamSide {
         self.streaming.is_some()
     }
 
-    /// **Points pass row `row`'s pool table (`table`, its `max_blocks` entries) over its ring span at block zero** where
-    /// the pass planned now streams it ([`Streaming::pool_table_row`]): the kernels read the block id of the key tile
-    /// ahead of the one they attend, and a host block's id lies past the layer's pool. Nothing where nothing streams.
-    pub(crate) fn pool_table_row(&self, row: usize, table: &mut [u8]) {
-        if let Some(streaming) = &self.streaming {
-            streaming.pool_table_row(row, table);
-        }
+    /// **What points pass row `row`'s pool table (its `max_blocks` entries) over its ring span at block zero** where the
+    /// pass planned now streams it ([`Streaming::pool_table_cut`]): the kernels read the block id of the key tile ahead
+    /// of the one they attend, and a host block's id lies past the layer's pool. `None` where nothing streams.
+    pub(crate) fn pool_table_cut(&self, row: usize) -> Option<PoolTableCut> {
+        self.streaming.as_ref()?.pool_table_cut(row)
     }
 
     /// **Whether the pass planned now streams a row** (its plan reaches below the card): such a pass launches its
@@ -3199,6 +3232,102 @@ mod tests {
             reads.blocks,
             (64..72).collect(),
             "the written block's split is staged"
+        );
+    }
+
+    /// **A streamed pass's table runs leave the row-by-row table on the card** (`row_staging::TableRuns` over
+    /// [`super::pool_table_cut_of`], as both engines' `write_rows` cut it): one-depth tier from id 64, splits of 64
+    /// positions, pool table rows of 8,193 entries (131,072 positions).
+    /// - Seat 0 decodes one row at 639 and reads its span in place (its cut keeps the span's ids).
+    /// - Seat 1 steps a prompt run of 40 rows over tier ids 64 to 69: every row has its seat's span and reach, so the run
+    ///   is one table row from the host and the card's copies.
+    /// - Seat 2 decodes at 319 past a resident prefix; seat 3 steps four rows below `IN_PLACE_ROWS_BELOW` over tier ids
+    ///   84 to 93 (each row's parts read in place are its own); seat 4 steps two resident rows (no cut). The engines
+    ///   read in place only on a pass of one row a seat; the test calls `in_place_reads` on this pass directly, so a
+    ///   cut that reads in place is held inside a run of several rows too.
+    ///
+    /// **Mutation.** Make a row's cut its own (its index added to its reach): the prompt run is forty runs.
+    #[test]
+    fn a_streamed_passs_table_runs_leave_the_row_by_row_table() {
+        use crate::engine::StepRow;
+        use crate::row_staging::{TableRuns, table_on_the_card, table_row_by_row};
+        let tier = tenta_pool_runtime::KvDiskGeometry {
+            first: 64,
+            slots: 100,
+            block_bytes: vec![32_768; 4],
+        };
+        let decode: Vec<u32> = (64..68).chain(0..4).chain(68..72).chain(4..32).collect();
+        let prompt: Vec<u32> = (64..70).chain(32..63).collect();
+        let prefixed: Vec<u32> = (0..8).chain(72..84).collect();
+        let verify: Vec<u32> = (84..88)
+            .chain(100..104)
+            .chain(88..94)
+            .chain(104..126)
+            .collect();
+        let resident: Vec<u32> = (56..64).collect();
+        let geometry = StreamGeometry {
+            store_first: 64,
+            block_positions: 16,
+            window_slots: 64,
+            part_rows: 64,
+            table_blocks: 48,
+            max_rows: 64,
+        };
+        let row = |slot, position, table| StreamRow {
+            slot,
+            position,
+            table,
+        };
+        let mut rows = vec![row(0, 639, &decode[..])];
+        rows.extend((552..592).map(|position| row(1, position, &prompt[..])));
+        rows.push(row(2, 319, &prefixed[..]));
+        rows.extend((400..404).map(|position| row(3, position, &verify[..])));
+        rows.extend((100..102).map(|position| row(4, position, &resident[..])));
+        let plan = KvStreamPlan::of_tail_in_place(&rows, geometry, |_| 64)
+            .expect("a plan")
+            .expect("the seats stream");
+        let reads = super::in_place_reads(&rows, &plan, &tier, 48);
+        assert!(!reads.parts[0].is_empty(), "seat 0 reads in place");
+        // each seat's reach in the step, as `Streaming::begin_step` takes it
+        let mut reach = std::collections::BTreeMap::<u32, u32>::new();
+        for row in &rows {
+            let seat = reach.entry(row.slot).or_insert(0);
+            *seat = (*seat).max(row.position + 1);
+        }
+        let seat_reach: Vec<u32> = rows.iter().map(|row| reach[&row.slot]).collect();
+        let cut = |at: usize| super::pool_table_cut_of(&plan, &seat_reach, &reads.parts, at);
+        assert!(cut(rows.len() - 1).is_none(), "a resident row is not cut");
+        let steps: Vec<StepRow> = rows
+            .iter()
+            .map(|row| StepRow {
+                slot: row.slot,
+                token: 0,
+                position: row.position,
+            })
+            .collect();
+        let row_bytes = 4 * 8_193;
+        // the host's table row of a seat: its ids, then entries no block names
+        let row_of = |at: usize, bytes: &mut [u8]| {
+            bytes.fill(0xEE);
+            for (entry, id) in bytes.chunks_mut(4).zip(rows[at].table) {
+                entry.copy_from_slice(&id.to_le_bytes());
+            }
+            if let Some(cut) = cut(at) {
+                cut.apply(bytes);
+            }
+        };
+        let runs = TableRuns::of(&steps, row_bytes, cut);
+        assert!(
+            runs.runs().contains(&(1, 40)),
+            "the prompt run is one run: {:?}",
+            runs.runs()
+        );
+        let mut host = Vec::new();
+        runs.build(&mut host, row_of);
+        assert!(
+            table_on_the_card(&runs, &host, rows.len())
+                == table_row_by_row(rows.len(), row_bytes, row_of),
+            "the card's table is the row-by-row table"
         );
     }
 

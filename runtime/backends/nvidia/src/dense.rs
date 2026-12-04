@@ -47,6 +47,7 @@ use crate::engine::{
 };
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values};
+use crate::row_staging::TableRuns;
 use tenta_schedule::shared_kv::RowsRead;
 
 #[path = "dense_gemma4.rs"]
@@ -2046,21 +2047,24 @@ impl DenseEngine {
     }
 
     /// Writes a step's rows (tokens, positions, lengths and each row's block-table row) to the device buffers the
-    /// launches read, as copies queued on the engine's stream from pinned staging.
+    /// launches read, as copies queued on the engine's stream from pinned staging. A run of rows that read one table row
+    /// (a seat's prompt rows) uploads it once and the card copies it into the run's other rows ([`TableRuns`]).
     fn write_rows(&self, rows: &[StepRow]) -> R<()> {
         let words = |v: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
             v.flat_map(u32::to_le_bytes).collect()
         };
         let b = &self.buffers;
         let per = 4 * self.limits.max_blocks;
-        let mut table = Vec::with_capacity(rows.len() * per);
-        for (index, r) in rows.iter().enumerate() {
-            let at = r.slot as usize * per;
-            let first = table.len();
-            table.extend_from_slice(&self.tables[at..at + per]);
-            // a streamed row's ring span names block zero: its host blocks' ids lie past the layer's pool
-            self.kv.pool_table_row(index, &mut table[first..]);
-        }
+        // a streamed row's ring span names block zero: its host blocks' ids lie past the layer's pool
+        let runs = TableRuns::of(rows, per, |row| self.kv.pool_table_cut(row));
+        let mut table = Vec::new();
+        runs.build(&mut table, |row, bytes| {
+            let at = rows[row].slot as usize * per;
+            bytes.copy_from_slice(&self.tables[at..at + per]);
+            if let Some(cut) = self.kv.pool_table_cut(row) {
+                cut.apply(bytes);
+            }
+        });
         let mut staging = self
             .row_staging
             .lock()
@@ -2073,10 +2077,11 @@ impl DenseEngine {
         put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
         put(&b.pos, &words(&mut rows.iter().map(|r| r.position)))?;
         put(&b.lens, &words(&mut rows.iter().map(|r| r.position + 1)))?;
-        put(&b.table, &table)?;
         if let Some(plan) = &self.chain {
             put(&b.chain_src, &words(&mut plan.sources.iter().copied()))?;
         }
+        runs.upload(&table, &b.table, &mut staging, &self.stream)
+            .map_err(fail)?;
         staging.seal(&self.stream).map_err(fail)
     }
 
