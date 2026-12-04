@@ -708,3 +708,113 @@ fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
     assert!(worst <= TOLERANCE, "worst {worst:e}");
     assert_eq!(alone_against_batch, 0);
 }
+
+/// **Gemma 4's post norm answers the kernels it replaces, bit for bit** (`gemma4_post_norm_f32`): for each of its four
+/// variants (the next norm or not, the layer's scale or not), rows of the hidden width and of a head's (1, 3 and 37
+/// rows, the stream's values large beside the norm's so a fused multiply-add would show), the sum and the next norm
+/// are the bits of `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn.
+///
+/// **Mutation.** Fuse the norm's product into the residual's sum (`fma(x * inverse, weight, h)`): a sum differs and
+/// this fails. (`gemma4_added`'s contract pragma is a guard: without it this compiler leaves the sum unfused here.)
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_post_norm_answers_the_kernels_it_replaces() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x6e4a_9057);
+    let mut checked = 0;
+    for columns in [HIDDEN, PER_LAYER] {
+        for rows in [1_usize, 3, 37] {
+            let count = rows * columns;
+            let mut values = |scale: f32| -> Vec<f32> {
+                (0..count).map(|_| numbers.signed_unit() * scale).collect()
+            };
+            let (x, h) = (values(9.0), values(40.0));
+            let weight: Vec<f32> = (0..columns).map(|_| 1.0 + numbers.signed_unit()).collect();
+            let next_weight: Vec<f32> = (0..columns).map(|_| numbers.signed_unit() * 3.0).collect();
+            let shape = RmsNormShape::new(rows as u32, columns as u32, EPSILON).expect("a shape");
+            let elements = ElementwiseShape::new(count as u32).expect("a shape");
+            let (x_buffer, h_buffer) = (
+                filled(device, &f32_bytes(&x)),
+                filled(device, &f32_bytes(&h)),
+            );
+            let weight_buffer = filled(device, &f32_bytes(&weight));
+            let next_buffer = filled(device, &f32_bytes(&next_weight));
+            for scale in [None, Some(0.734_f32)] {
+                for next in [false, true] {
+                    // the kernels in turn
+                    let mut normed = filled(device, &vec![0_u8; count * 4]);
+                    let mut sum = filled(device, &vec![0_u8; count * 4]);
+                    let mut next_normed = filled(device, &vec![0_u8; count * 4]);
+                    device
+                        .run(&[kernels
+                            .rms_norm_f32(shape, &x_buffer, &weight_buffer, &mut normed)
+                            .expect("a norm")])
+                        .expect("it runs");
+                    device
+                        .run(&[kernels
+                            .residual_add_f32(elements, &h_buffer, &normed, &mut sum)
+                            .expect("a sum")])
+                        .expect("it runs");
+                    if let Some(scale) = scale {
+                        device
+                            .run(&[kernels
+                                .scale_in_place(count as u32, scale, &mut sum)
+                                .expect("a scale")])
+                            .expect("it runs");
+                    }
+                    device
+                        .run(&[kernels
+                            .rms_norm_f32(shape, &sum, &next_buffer, &mut next_normed)
+                            .expect("a norm")])
+                        .expect("it runs");
+                    // the one dispatch
+                    let mut fused_sum = filled(device, &vec![0xff_u8; count * 4]);
+                    let mut fused_normed = filled(device, &vec![0xff_u8; count * 4]);
+                    let dispatch = if next {
+                        kernels.gemma4_post_norm_f32(
+                            shape,
+                            &x_buffer,
+                            &weight_buffer,
+                            &h_buffer,
+                            &mut fused_sum,
+                            scale,
+                            Some((&next_buffer, &mut fused_normed)),
+                        )
+                    } else {
+                        kernels.gemma4_post_norm_f32(
+                            shape,
+                            &x_buffer,
+                            &weight_buffer,
+                            &h_buffer,
+                            &mut fused_sum,
+                            scale,
+                            None::<(&MetalBuffer, &mut MetalBuffer)>,
+                        )
+                    };
+                    device
+                        .run(&[dispatch.expect("a post norm")])
+                        .expect("it runs");
+                    let label = format!("{rows}x{columns} scale {scale:?} next {next}");
+                    let (want, got) = (read_f32s(&sum), read_f32s(&fused_sum));
+                    assert!(
+                        want.iter().all(|value| value.is_finite()),
+                        "{label}: finite"
+                    );
+                    for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{label}: sum {index}");
+                    }
+                    if next {
+                        let (want, got) = (read_f32s(&next_normed), read_f32s(&fused_normed));
+                        for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{label}: next norm {index}");
+                        }
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 24);
+}

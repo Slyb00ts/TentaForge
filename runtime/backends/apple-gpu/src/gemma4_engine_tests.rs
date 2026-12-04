@@ -992,3 +992,50 @@ fn gemma4_decode_step_time() {
         );
     }
 }
+
+/// **A Gemma 4 decode step's time over 32 seats at once** (diagnostic, never a gate): 32 seats after prompts of 512
+/// tokens, 16 steps of one row a seat in one pass, the mean wall time a step, its device span and the rows a second.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_decode_batch_time() {
+    const SEATS: usize = 32;
+    const STEPS: usize = 16;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, SEATS, 512 + 2 * STEPS + 1);
+    let arena = arena(&weights);
+    for seat in 0..SEATS {
+        let tokens = prompt(100 + seat as u32, 512);
+        engine
+            .step_from(device, &arena, seat, 0, &tokens, PASS, Pick::Nothing)
+            .expect("a prompt");
+    }
+    let mut next: Vec<u32> = (0..SEATS as u32).map(|seat| 1_000 + seat).collect();
+    for round in 0..2 {
+        let started = std::time::Instant::now();
+        let mut device_nanos = 0_u64;
+        for step in 0..STEPS {
+            let at = 512 + round * STEPS + step;
+            let tokens: Vec<[u32; 1]> = next.iter().map(|&token| [token]).collect();
+            let runs: Vec<(usize, usize, &[u32])> = tokens
+                .iter()
+                .enumerate()
+                .map(|(seat, token)| (seat, at, &token[..]))
+                .collect();
+            let answers = engine
+                .gemma4_runs(device, &arena, &runs, &[Pick::Logits; SEATS])
+                .expect("a step");
+            device_nanos += crate::pool_view::ArenaHost::pool(&engine).occupancy(0) * SEATS as u64;
+            for (seat, row) in answers.rows.chunks_exact(answers.vocabulary).enumerate() {
+                next[seat] = argmax(row) as u32;
+            }
+        }
+        let seconds = started.elapsed().as_secs_f64() / STEPS as f64;
+        println!(
+            "GEMMA4BATCH round {round}: {SEATS} seats, {:.3} ms a step ({:.3} ms the device's), {:.0} rows a second",
+            seconds * 1e3,
+            device_nanos as f64 / STEPS as f64 / 1e6,
+            SEATS as f64 / seconds
+        );
+    }
+}

@@ -178,22 +178,25 @@ pub const fn prompt_tile_all_heads_bytes(q_heads: u32, head_dim: u32, window_spl
     per_split * q_heads as u64 * splits
 }
 
-/// Bytes of split records a prompt run keeps in flight before its combine reads them: the card's L2 holds them between the
-/// two kernels, so a run of many records is launched in groups of heads (the order of every row's sum is unchanged).
+/// Floats of records one launch of a tile run holds on `target`: the pass's workspace, within the records the card's L2
+/// holds between the two kernels where the architecture's row names them
+/// ([`super::paged_flash_decode::FlashSplitRule::prompt_records_in_flight`]). A run of more records is launched in groups
+/// of heads; the order of every row's sum is unchanged.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
-const PROMPT_RECORD_BYTES: u64 = 12 << 20;
-
-/// Floats of records one launch of a tile run holds: the in-flight budget, within the pass's workspace.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn prompt_launch_floats(workspace_floats: usize) -> usize {
-    workspace_floats.min((PROMPT_RECORD_BYTES / 4) as usize)
+fn prompt_launch_floats(target: Target, workspace_floats: usize) -> usize {
+    match flash_split_rule(target).prompt_records_in_flight {
+        0 => workspace_floats,
+        bytes => workspace_floats.min(usize::try_from(bytes / 4).unwrap_or(usize::MAX)),
+    }
 }
 
-/// Heads a launch of a tile run of `rows` rows in `splits` splits takes, so that its records (`rows * heads * splits`
-/// of `head_dim + 4` floats) stay within the workspace and the in-flight budget; at least one head, at most `q_heads`.
+/// Heads a launch of a tile run of `rows` rows in `splits` splits takes on `target`, so that its records (`rows * heads *
+/// splits` of `head_dim + 4` floats) stay within what one launch holds ([`prompt_launch_floats`]); at least one head, at
+/// most `q_heads`.
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn prompt_head_group(
+    target: Target,
     rows: u32,
     splits: u32,
     q_heads: u32,
@@ -201,7 +204,7 @@ pub(crate) fn prompt_head_group(
     workspace_floats: usize,
 ) -> u32 {
     let per_head = split_workspace_floats(rows as usize, 1, head_dim, splits).max(1);
-    u32::try_from(prompt_launch_floats(workspace_floats) / per_head)
+    u32::try_from(prompt_launch_floats(target, workspace_floats) / per_head)
         .unwrap_or(q_heads)
         .clamp(1, q_heads)
 }
@@ -236,7 +239,8 @@ struct OpenRun {
 /// The launches of a prompt pass of seats whose chunks start at positions `firsts` (`per_seat` rows each), so that every
 /// row gets the bits of the one-row decode attention of its own length over `kv_heads` key heads: a tile whose longest row keeps the
 /// effective split ([`paged_flash_decode_effective_split`]) runs the tile kernel, in groups of tiles whose records of one head fit
-/// `workspace_floats` (and the in-flight budget); a tile across a doubling of the split runs the decode attention row by row.
+/// what one launch holds on `target` ([`prompt_launch_floats`] of `workspace_floats`); a tile across a doubling of the
+/// split runs the decode attention row by row.
 /// Under a sliding window of `window` positions (0: none) a tile run starts at the split holding the least first visible
 /// position of its rows (`first_split`) and its records are those of its splits from there, so a row far past the window
 /// launches and keeps the splits of its window alone, whatever its length.
@@ -278,7 +282,7 @@ pub(crate) fn prompt_runs(
             1,
             head_dim,
             longest.div_ceil(split) - first_split,
-        ) <= prompt_launch_floats(workspace_floats)
+        ) <= prompt_launch_floats(target, workspace_floats)
     };
     for (seat, &first) in firsts.iter().enumerate() {
         for t in 0..tps {
@@ -1763,8 +1767,14 @@ mod tests {
             }]
         );
         // one tile of one head at the most splits fits the workspace and is one launch of one head
-        assert_eq!(prompt_head_group(64, 512, 32, head_dim, room), 1);
-        assert_eq!(prompt_head_group(64, 4, 32, head_dim, room), 32);
+        assert_eq!(
+            prompt_head_group(Target::Sm86, 64, 512, 32, head_dim, room),
+            1
+        );
+        assert_eq!(
+            prompt_head_group(Target::Sm86, 64, 4, 32, head_dim, room),
+            32
+        );
         // a workspace of one tile at a time
         let one = split_workspace_floats(64, 1, head_dim, 1);
         assert_eq!(
@@ -1789,7 +1799,8 @@ mod tests {
     /// **A windowed run launches and keeps its window's splits alone** (Gemma 4's sliding layers: heads of 256 over one
     /// key head, a window of 512, chunks of 256 rows): its first split is the one holding its shortest row's first
     /// visible position, so a chunk far past the window is one run whose records hold two or three splits and whose
-    /// launch takes every head at once, where the whole row's 64 splits had cut it into two runs of one head a launch.
+    /// launch takes every head at once, where the whole row's 64 splits cut it into two runs of one head a launch under a
+    /// bound of the records in flight (sm_89's row).
     #[test]
     fn a_windowed_run_starts_at_the_split_of_its_first_visible_position() {
         let (q_heads, head_dim, window) = (8, 256, 512);
@@ -1838,11 +1849,38 @@ mod tests {
             }]
         );
         assert_eq!(
-            prompt_head_group(256, 64 - 62, q_heads, head_dim, room),
+            prompt_head_group(Target::Sm86, 256, 64 - 62, q_heads, head_dim, room),
             q_heads
         );
-        // without the window the same chunk keeps every split: two runs, one head a launch
-        let whole = run(32_512, 0);
+        // without the window the same chunk keeps every split: on sm_86, whose launches take what the workspace holds,
+        // one run whose launch keeps every head's records of 64 splits, 32 times the window's two
+        assert_eq!(
+            run(32_512, 0),
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 4,
+                first_row: 0,
+                rows: 256,
+                splits: 64,
+                split: 512,
+                first_split: 0
+            }]
+        );
+        assert_eq!(
+            prompt_head_group(Target::Sm86, 256, 64, q_heads, head_dim, room),
+            q_heads
+        );
+        // where the L2 bounds a launch's records (sm_89's row, 12 MiB) the whole walk is two runs of one head a launch,
+        // the window's one launch of every head
+        let bounded = |first: u32, window: u32| {
+            prompt_runs(Target::Sm89, 256, &[first], 1, head_dim, window, room)
+        };
+        assert_eq!(bounded(32_512, window), last);
+        assert_eq!(
+            prompt_head_group(Target::Sm89, 256, 64 - 62, q_heads, head_dim, room),
+            q_heads
+        );
+        let whole = bounded(32_512, 0);
         assert_eq!(whole.len(), 2);
         assert!(whole.iter().all(|run| matches!(
             run,
@@ -1853,7 +1891,10 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(prompt_head_group(128, 64, q_heads, head_dim, room), 1);
+        assert_eq!(
+            prompt_head_group(Target::Sm89, 128, 64, q_heads, head_dim, room),
+            1
+        );
         // two seats in one run take the lesser first split
         let both = prompt_runs(Target::Sm86, 64, &[2_048, 2_300], 1, head_dim, window, room);
         assert!(matches!(
@@ -2898,7 +2939,7 @@ mod flash_order {
                         paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, splits)
                             .unwrap();
                     fc.grid[1] = count;
-                    let group = prompt_head_group(rows, splits, q_heads, head_dim, work_floats);
+                    let group = prompt_head_group(t, rows, splits, q_heads, head_dim, work_floats);
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
                         fc.grid[0] = heads;
@@ -3149,6 +3190,9 @@ mod flash_order {
         Whole,
         /// The mutation: each run one split past its `first_split` (at most its last split), its records from there.
         Late,
+        /// As the engine, every tile of a run launched alone, one head a launch: the launches of one head-tile a bound
+        /// of 12 MiB of records in flight gave a head of 512 at 64 splits.
+        Apart,
     }
 
     /// The windowed fixture's seats (their prompt chunks' first positions, `per_seat` rows each) and walk.
@@ -3171,9 +3215,10 @@ mod flash_order {
         batch: Vec<f32>,
         solo: Vec<f32>,
         tile: Vec<f32>,
-        /// The first split of each tile run as launched, and the blocks the tile launches held.
+        /// The first split of each tile run as launched, the blocks the tile launches held and each tile launch's grid.
         first_splits: Vec<u32>,
         tile_blocks: u64,
+        launches: Vec<[u32; 3]>,
         /// The one-kernel prompt attention's rows (`paged_flash_prompt_f16`), run only without a window.
         whole: Vec<f32>,
         /// Rows of the prompt pass that ran through the tile kernel.
@@ -3520,10 +3565,12 @@ mod flash_order {
         decode_rows(&outs[0], 0, m, plan.rows);
         decode_rows(&outs[1], 0, m, 1);
         let (mut tiled, mut first_splits, mut tile_blocks) = (0, Vec::new(), 0u64);
+        let mut launches = Vec::new();
         let cut_by = match layout.walk {
             Walk::Whole => 0,
-            Walk::Bounded | Walk::Late => window.unwrap_or(0),
+            Walk::Bounded | Walk::Late | Walk::Apart => window.unwrap_or(0),
         };
+        let tps = per_seat.div_ceil(PAGED_FLASH_ROWS);
         for run in prompt_runs(t, per_seat, firsts, kv_heads, head_dim, cut_by, work_floats) {
             match run {
                 PromptAttentionRun::Rows { first_row, rows } => {
@@ -3540,7 +3587,7 @@ mod flash_order {
                 } => {
                     tiled += rows;
                     let first_split = match layout.walk {
-                        Walk::Bounded | Walk::Whole => first_split,
+                        Walk::Bounded | Walk::Whole | Walk::Apart => first_split,
                         Walk::Late => (first_split + 1).min(splits - 1),
                     };
                     first_splits.push(first_split);
@@ -3548,56 +3595,74 @@ mod flash_order {
                     let mut fc =
                         paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, held)
                             .unwrap();
-                    fc.grid[1] = count;
-                    let group = prompt_head_group(rows, held, q_heads, head_dim, work_floats);
-                    for head_first in (0..q_heads).step_by(group as usize) {
-                        let heads = group.min(q_heads - head_first);
-                        fc.grid[0] = heads;
-                        tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
-                        let mut args = vec![
-                            Arg::Ptr(&q_buffer),
-                            Arg::View(&k_layer),
-                            Arg::View(&v_layer),
-                            Arg::Ptr(&table),
-                            Arg::Ptr(&lens_buffer),
-                            Arg::Ptr(&work),
-                            Arg::U32(q_heads),
-                            Arg::U32(kv_heads),
-                            Arg::U32(max_blocks as u32),
-                            Arg::U32(per_seat),
-                            Arg::U32(splits),
-                            Arg::U32(split),
-                            Arg::U32(0u32.wrapping_sub(first_row)),
-                            Arg::U32(scale.to_bits()),
-                            Arg::U32(first_tile),
-                            Arg::U32(head_first),
-                            Arg::U32(heads),
-                            Arg::U32(first_split),
-                        ];
-                        args.extend(pool_tail.iter().cloned());
-                        tiles
-                            .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
-                            .unwrap();
-                        let v_len = lens_buffer
-                            .view(first_row as usize * 4, rows as usize * 4)
-                            .unwrap();
-                        let v_out = outs[2]
-                            .view(first_row as usize * width * 4, rows as usize * width * 4)
-                            .unwrap();
-                        let cc = paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
-                        let mut args = vec![
-                            Arg::Ptr(&work),
-                            Arg::View(&v_len),
-                            Arg::View(&v_out),
-                            Arg::U32(q_heads),
-                            Arg::U32(splits),
-                            Arg::U32(split),
-                            Arg::U32(0),
-                            Arg::U32(head_first),
-                            Arg::U32(heads),
-                        ];
-                        args.extend(tail(first_split));
-                        combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
+                    // the run's launches of tiles (first tile, tiles, first row, rows): the run, or a tile apiece
+                    let (parts, group) = if layout.walk == Walk::Apart {
+                        let parts = (first_tile..first_tile + count)
+                            .map(|tile| {
+                                let within = tile % tps * PAGED_FLASH_ROWS;
+                                let rows = (per_seat - within).min(PAGED_FLASH_ROWS);
+                                (tile, 1, tile / tps * per_seat + within, rows)
+                            })
+                            .collect::<Vec<_>>();
+                        (parts, 1)
+                    } else {
+                        let group =
+                            prompt_head_group(t, rows, held, q_heads, head_dim, work_floats);
+                        (vec![(first_tile, count, first_row, rows)], group)
+                    };
+                    for (first_tile, count, first_row, rows) in parts {
+                        fc.grid[1] = count;
+                        for head_first in (0..q_heads).step_by(group as usize) {
+                            let heads = group.min(q_heads - head_first);
+                            fc.grid[0] = heads;
+                            tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
+                            launches.push(fc.grid);
+                            let mut args = vec![
+                                Arg::Ptr(&q_buffer),
+                                Arg::View(&k_layer),
+                                Arg::View(&v_layer),
+                                Arg::Ptr(&table),
+                                Arg::Ptr(&lens_buffer),
+                                Arg::Ptr(&work),
+                                Arg::U32(q_heads),
+                                Arg::U32(kv_heads),
+                                Arg::U32(max_blocks as u32),
+                                Arg::U32(per_seat),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0u32.wrapping_sub(first_row)),
+                                Arg::U32(scale.to_bits()),
+                                Arg::U32(first_tile),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                                Arg::U32(first_split),
+                            ];
+                            args.extend(pool_tail.iter().cloned());
+                            tiles
+                                .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
+                                .unwrap();
+                            let v_len = lens_buffer
+                                .view(first_row as usize * 4, rows as usize * 4)
+                                .unwrap();
+                            let v_out = outs[2]
+                                .view(first_row as usize * width * 4, rows as usize * width * 4)
+                                .unwrap();
+                            let cc =
+                                paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
+                            let mut args = vec![
+                                Arg::Ptr(&work),
+                                Arg::View(&v_len),
+                                Arg::View(&v_out),
+                                Arg::U32(q_heads),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                            ];
+                            args.extend(tail(first_split));
+                            combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
+                        }
                     }
                     card.synchronize().unwrap();
                 }
@@ -3651,6 +3716,7 @@ mod flash_order {
             tiled,
             first_splits,
             tile_blocks,
+            launches,
             lens,
             q,
             keys,
@@ -4186,5 +4252,85 @@ mod flash_order {
     fn a_head_of_512_is_one_order_and_the_attention() {
         check_window(512, 8, 1, None, Some(AttentionAccumulate::F32), 5e-4);
         check_window(512, 8, 1, None, None, 1e-2);
+    }
+
+    /// **Heads of 512 launched together keep the bits of one head-tile a launch** (ignored: a card): Gemma 4's full
+    /// layers (eight query heads over one key head, no window, the architecture's accumulation), a seat of two tiles from
+    /// position 256 (splits of 64) and one of two tiles from 8,064 (64 splits of 128). The engine's launches
+    /// ([`Walk::Bounded`]) answer the bits of every tile launched alone, one head a launch ([`Walk::Apart`]), and of the
+    /// decode attention alone and in a batch, every output finite. Where the architecture's row leaves a launch to the
+    /// workspace (sm_86) a launch at 64 splits holds both tiles and more than one head but not all eight, so a group
+    /// that starts past the first head is launched as well.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn heads_of_512_launched_together_keep_the_bits_of_one_head_tile_a_launch() {
+        const LONG: Layout = Layout {
+            firsts: &[256, 8_064],
+            per_seat: 128,
+            walk: Walk::Bounded,
+        };
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        drop(card);
+        let what = format!("d512 q8 kv1 on {t:?}");
+        let run = |walk| {
+            windowed(
+                PAGED_FLASH_WIDE_HEAD,
+                8,
+                1,
+                None,
+                None,
+                false,
+                Poison::Clean,
+                Layout { walk, ..LONG },
+            )
+        };
+        let (together, apart) = (run(Walk::Bounded), run(Walk::Apart));
+        assert_eq!(together.tiled, 256, "{what}: a row missed the tile kernel");
+        assert!(
+            apart
+                .launches
+                .iter()
+                .all(|grid| grid[0] == 1 && grid[1] == 1),
+            "{what}: a launch apart held more than one head-tile ({:?})",
+            apart.launches
+        );
+        let at_64: Vec<&[u32; 3]> = together
+            .launches
+            .iter()
+            .filter(|grid| grid[2] == 64)
+            .collect();
+        assert!(!at_64.is_empty(), "{what}: no launch of 64 splits");
+        if flash_split_rule(t).prompt_records_in_flight == 0 {
+            assert!(
+                at_64.iter().all(|grid| grid[1] == 2)
+                    && at_64.iter().any(|grid| grid[0] > 1 && grid[0] < 8),
+                "{what}: the launches of 64 splits did not take both tiles and a group of heads ({at_64:?})"
+            );
+        }
+        same_bits(
+            &together.tile,
+            &apart.tile,
+            &format!("{what}: launched together against a head-tile a launch"),
+        );
+        same_bits(
+            &together.tile,
+            &together.batch,
+            &format!("{what}: a prompt-tile row against the decode row"),
+        );
+        same_bits(
+            &together.batch,
+            &together.solo,
+            &format!("{what}: a decode row against itself alone"),
+        );
+        assert!(
+            together.tile.iter().all(|v| v.is_finite()),
+            "{what}: an output is not finite"
+        );
+        eprintln!(
+            "TOGETHER {what}: launches {:?} against {} launches apart",
+            together.launches,
+            apart.launches.len()
+        );
     }
 }

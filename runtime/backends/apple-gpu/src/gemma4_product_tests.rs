@@ -296,3 +296,80 @@ fn the_decode_tile_over_float_activations_answers_the_half_copys_bits() {
         eprintln!("{rows}x{columns}: the float tile answers the half tile's bits");
     }
 }
+
+/// **Gemma 4 E2B's one-row products of a whole step as one chain of ordered dispatches** (diagnostic, prints
+/// `GEMMA4CHAIN`): every layer's products on their own weight copies (1.05 GB, so no cache holds them), the tied head
+/// left out, best of 20; then the same with each layer's query, key and value and its gate and up read as one plane
+/// each, the price of a product's dependent dispatch.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn gemma4_step_products_chain() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x6e4a_c4a1);
+    for merged in [false, true] {
+        let mut list: Vec<(u32, u32)> = Vec::new();
+        for layer in 0..35_usize {
+            let full = layer % 5 == 4;
+            let (q, kv) = if full { (4_096, 512) } else { (2_048, 256) };
+            let ff = if layer < 15 { 6_144 } else { 12_288 };
+            if merged {
+                list.push((if layer < 15 { q + 2 * kv } else { q }, 1_536));
+            } else {
+                list.push((q, 1_536));
+                if layer < 15 {
+                    list.push((kv, 1_536));
+                    list.push((kv, 1_536));
+                }
+            }
+            list.push((1_536, q));
+            if merged {
+                list.push((2 * ff, 1_536));
+            } else {
+                list.push((ff, 1_536));
+                list.push((ff, 1_536));
+            }
+            list.push((1_536, ff));
+            list.push((256, 1_536));
+            list.push((1_536, 256));
+        }
+        let planes: Vec<MetalBuffer> = list
+            .iter()
+            .map(|&(rows, columns)| filled(device, &q4_0_plane(&mut numbers, rows, columns).0))
+            .collect();
+        let input = filled(device, &f32_bytes(&vec![0.5_f32; 12_288]));
+        let mut outputs: Vec<MetalBuffer> = list
+            .iter()
+            .map(|&(rows, _)| filled(device, &vec![0_u8; rows as usize * 4]))
+            .collect();
+        let bytes: usize = planes.iter().map(|plane| plane.as_bytes().len()).sum();
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let dispatches: Vec<_> = list
+                .iter()
+                .zip(&planes)
+                .zip(outputs.iter_mut())
+                .map(|((&(rows, columns), plane), output)| {
+                    kernels
+                        .gemv_nax_decode_f32(
+                            GemvShape::new(BlockFormat::Q40, rows, columns).expect("a shape"),
+                            1,
+                            plane,
+                            &input,
+                            output,
+                        )
+                        .expect("a dispatch")
+                })
+                .collect();
+            best = best.min(device.run(&dispatches).expect("ran").gpu_seconds);
+        }
+        eprintln!(
+            "GEMMA4CHAIN merged {merged}: {} products, {:.1} MB: {:.3} ms, {:.0} GB/s",
+            list.len(),
+            bytes as f64 / 1e6,
+            best * 1e3,
+            bytes as f64 / best / 1e9
+        );
+    }
+}

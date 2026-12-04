@@ -325,6 +325,103 @@ kernel void rms_norm_f32(device const float *input [[buffer(0)]],
     }
 }
 
+// gemma4_post_norm_f32: Gemma 4's `h += rms(x) * w` after the attention, the feed-forward and the per-layer input, in
+// one dispatch (one threadgroup a row): `rms_norm_f32` of `x`, `residual_add_f32` of `h` and that norm into `sum_out`,
+// under SCALED `scale_in_place_f32`'s product by the layer's scale, and under NEXT `rms_norm_f32` of the sum by
+// `next_weight` into `normed` (the norm the next product reads). Every value is the one those kernels give in turn:
+// the same per-thread order of squares (a thread walks the columns `thread_index`, `+ threads`, ...) and the same
+// reduction over the same threadgroup width, each product and sum rounded on its own (`gemma4_added`: the norm's
+// product is never fused into the residual's sum).
+inline float gemma4_added(float left, float right) {
+#pragma METAL fp contract(off)
+    return left + right;
+}
+
+inline float gemma4_row_inverse(float sum, threadgroup float *partial, uint lane, uint simd_group, uint simd_groups,
+                                uint columns, float epsilon) {
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[simd_group] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0) {
+        float total = lane < simd_groups ? partial[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0) {
+            partial[0] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inverse = 1.0f / sqrt(partial[0] / float(columns) + epsilon);
+    // the partials are written again by a second norm: every thread has read this one first
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return inverse;
+}
+
+struct Gemma4PostNormParams {
+    uint columns;
+    float epsilon;
+    float scale;
+};
+
+template <bool SCALED, bool NEXT>
+kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
+                                 device const float *weight [[buffer(1)]],
+                                 device const float *h [[buffer(2)]],
+                                 device float *sum_out [[buffer(3)]],
+                                 device const float *next_weight [[buffer(4)]],
+                                 device float *normed [[buffer(5)]],
+                                 constant Gemma4PostNormParams &params [[buffer(6)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint thread_index [[thread_index_in_threadgroup]],
+                                 uint threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]],
+                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    const ulong base = ulong(row) * params.columns;
+    float sum = 0.0f;
+    for (uint column = thread_index; column < params.columns; column += threads) {
+        float value = x[base + column];
+        sum += value * value;
+    }
+    const float inverse = gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+    float next_sum = 0.0f;
+    for (uint column = thread_index; column < params.columns; column += threads) {
+        const float norm = x[base + column] * inverse * weight[column];
+        float value = gemma4_added(h[base + column], norm);
+        if (SCALED) {
+            value = value * params.scale;
+        }
+        sum_out[base + column] = value;
+        if (NEXT) {
+            next_sum += value * value;
+        }
+    }
+    if (NEXT) {
+        const float next_inverse =
+            gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
+        // a thread reads back the sums it wrote itself
+        for (uint column = thread_index; column < params.columns; column += threads) {
+            normed[base + column] = sum_out[base + column] * next_inverse * next_weight[column];
+        }
+    }
+}
+
+#define GEMMA4_POST_NORM(name, scaled, next)                                                                       \
+    template [[host_name(name)]] kernel void gemma4_post_norm_f32<scaled, next>(                                  \
+        device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],                            \
+        device const float *h [[buffer(2)]], device float *sum_out [[buffer(3)]],                                 \
+        device const float *next_weight [[buffer(4)]], device float *normed [[buffer(5)]],                        \
+        constant Gemma4PostNormParams &params [[buffer(6)]], uint row [[threadgroup_position_in_grid]],           \
+        uint thread_index [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],               \
+        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],              \
+        uint simd_groups [[simdgroups_per_threadgroup]]);
+GEMMA4_POST_NORM("gemma4_post_norm_f32", false, false)
+GEMMA4_POST_NORM("gemma4_post_norm_next_f32", false, true)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_f32", true, false)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_next_f32", true, true)
+
 // residual_rms_norm_f32: `residual_add_f32` then `rms_norm_f32` over its result in one dispatch: the
 // sum `left + right` is written to `sum` (the residual stream goes on from it) and its norm to
 // `output`. Every value is the one the two kernels give in turn: the same additions, the same

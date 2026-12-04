@@ -907,6 +907,8 @@ impl DenseEngine {
             let mut held_inputs = inputs_slot;
             let (mut sliding_at, mut full_at, mut angles_slot) = (sliding_slot, full_slot, None);
             let mut stopped = false;
+            // whether the layer before wrote this layer's attention norm into `normed` (its post norm's next norm)
+            let mut attention_normed = false;
             for (index, (layer, plan)) in program.layers.iter().zip(&plans).enumerate() {
                 if skip_at == Some(index) {
                     if headless {
@@ -967,7 +969,6 @@ impl DenseEngine {
                 let head = layer.head;
                 let head_usize = head as usize;
                 let norm_shape = RmsNormShape::new(n_rows, narrow(hidden, "width")?, epsilon)?;
-                let residual = ElementwiseShape::new(narrow(hidden * n, "residual")?)?;
                 // the angle table this layer reads, and where its rows start
                 let (angles, angles_at) = if layer.sliding {
                     (sliding_at, 0)
@@ -976,10 +977,12 @@ impl DenseEngine {
                 };
                 let angles_length = n * head_usize * 4;
                 let attention_norm = &layer.attention_norm;
-                batch.encode(move |set| {
-                    let ([input], [output]) = set.slots([hidden_slot], [normed])?;
-                    kernels.rms_norm_f32(norm_shape, input, attention_norm, output)
-                })?;
+                if !std::mem::take(&mut attention_normed) {
+                    batch.encode(move |set| {
+                        let ([input], [output]) = set.slots([hidden_slot], [normed])?;
+                        kernels.rms_norm_f32(norm_shape, input, attention_norm, output)
+                    })?;
+                }
                 this.encode_product(
                     &mut batch,
                     arena,
@@ -1197,29 +1200,36 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                // `h += rms(·)·w` after each of the attention, the feed-forward and the per-layer input
-                macro_rules! add_normed {
-                    ($weight:expr) => {{
+                // `h += rms(·)·w` after each of the attention, the feed-forward and the per-layer input, in one
+                // dispatch with what follows it (`gemma4_post_norm_f32`): the layer's scale, and the norm the next
+                // product reads where the same rows go on
+                macro_rules! post_norm {
+                    ($weight:expr, $scale:expr, $next:expr) => {{
                         let weight: &MetalBuffer = $weight;
+                        let scale: Option<f32> = $scale;
+                        let next: Option<&MetalBuffer> = $next;
                         let (sum_from, sum_to) = (hidden_slot, spare_slot);
                         batch.encode(move |set| {
-                            let ([input], [output]) = set.slots([projected], [normed])?;
-                            kernels.rms_norm_f32(norm_shape, input, weight, output)
+                            let ([input, stream], [sum, output]) =
+                                set.slots([projected, sum_from], [sum_to, normed])?;
+                            kernels.gemma4_post_norm_f32(
+                                norm_shape,
+                                input,
+                                weight,
+                                stream,
+                                sum,
+                                scale,
+                                next.map(|next| (next, output)),
+                            )
                         })?;
-                        batch.encode(move |set| {
-                            let ([left, right], [output]) =
-                                set.slots([sum_from, normed], [sum_to])?;
-                            kernels.residual_add_f32(residual, left, right, output)
-                        })?;
+                        std::mem::swap(&mut hidden_slot, &mut spare_slot);
                     }};
                 }
-                add_normed!(&layer.post_attention_norm);
-                std::mem::swap(&mut hidden_slot, &mut spare_slot);
-                let feed_forward_norm = &layer.feed_forward_norm;
-                batch.encode(move |set| {
-                    let ([input], [output]) = set.slots([hidden_slot], [normed])?;
-                    kernels.rms_norm_f32(norm_shape, input, feed_forward_norm, output)
-                })?;
+                post_norm!(
+                    &layer.post_attention_norm,
+                    None,
+                    Some(&layer.feed_forward_norm)
+                );
                 for (plane, output, convert) in [(layer.gate, gate, true), (layer.up, up, false)] {
                     this.encode_product(
                         &mut batch,
@@ -1247,8 +1257,7 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                add_normed!(&layer.post_feed_forward_norm);
-                std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                post_norm!(&layer.post_feed_forward_norm, None, None);
                 // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added, then the layer's scale
                 this.encode_product(
                     &mut batch,
@@ -1287,13 +1296,15 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                add_normed!(&layer.post_norm);
-                let (output_scale, scaled) = (layer.output_scale, narrow(hidden * n, "hidden")?);
-                batch.encode(move |set| {
-                    let ([], [output]) = set.slots([], [spare_slot])?;
-                    kernels.scale_in_place(scaled, output_scale, output)
-                })?;
-                std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                // the next layer's attention norm, where the next layer runs over these rows (not at the skip, which
+                // compacts them first)
+                let next_norm = program
+                    .layers
+                    .get(index + 1)
+                    .filter(|_| skip_at != Some(index + 1))
+                    .map(|next| &next.attention_norm);
+                post_norm!(&layer.post_norm, Some(layer.output_scale), next_norm);
+                attention_normed = next_norm.is_some();
             }
             if !stopped && !headless {
                 // the last row of each run: compacted by the skip to row `run`, else where its run ends

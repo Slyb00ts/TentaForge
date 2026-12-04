@@ -670,6 +670,7 @@ impl PassAttention<'_> {
                     // every streamed step)
                     let held = splits - first_split;
                     let group = paged_flash_split::prompt_head_group(
+                        target,
                         rows,
                         held,
                         q_heads,

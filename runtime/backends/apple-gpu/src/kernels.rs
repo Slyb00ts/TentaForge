@@ -528,6 +528,8 @@ pub struct KernelSet {
     fill_u32: MetalPipeline,
     rms_norm_f32: MetalPipeline,
     residual_rms_norm_f32: MetalPipeline,
+    /// `gemma4_post_norm_f32` and its three variants: plain, `NEXT`, `SCALED`, both.
+    gemma4_post_norm: [MetalPipeline; 4],
     residual_rms_norm_f16_f32: MetalPipeline,
     rms_norm_f16_f32: MetalPipeline,
     norm_add_norm_f32: MetalPipeline,
@@ -1011,6 +1013,12 @@ impl KernelSet {
             fill_u32: pipeline("fill_u32")?,
             rms_norm_f32: pipeline("rms_norm_f32")?,
             residual_rms_norm_f32: pipeline("residual_rms_norm_f32")?,
+            gemma4_post_norm: [
+                pipeline("gemma4_post_norm_f32")?,
+                pipeline("gemma4_post_norm_next_f32")?,
+                pipeline("gemma4_post_norm_scaled_f32")?,
+                pipeline("gemma4_post_norm_scaled_next_f32")?,
+            ],
             residual_rms_norm_f16_f32: pipeline("residual_rms_norm_f16_f32")?,
             rms_norm_f16_f32: pipeline("rms_norm_f16_f32")?,
             norm_add_norm_f32: pipeline("norm_add_norm_f32")?,
@@ -1400,6 +1408,79 @@ impl KernelSet {
                     shape.columns(),
                     shape.epsilon().to_bits(),
                     shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Gemma 4's `h += rms(x) · w` in one dispatch** (`gemma4_post_norm_f32`): `sum = h + rms_norm(x) · weight`, then
+    /// under `scale` the product by the layer's scale, and under `next` the next norm of the sum `rms_norm(sum) ·
+    /// next.0` into `next.1`. Every value is the one [`Self::rms_norm_f32`], [`Self::residual_add_f32`],
+    /// [`Self::scale_in_place`] and [`Self::rms_norm_f32`] give in turn: the same per-thread order of squares over the
+    /// same threadgroup width, each product and sum rounded on its own
+    /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). Contiguous rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemma4_post_norm_f32<'a, W: KernelInput<'a>, N: KernelOutput<'a>>(
+        &'a self,
+        shape: RmsNormShape,
+        x: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        h: impl KernelInput<'a>,
+        sum: impl KernelOutput<'a>,
+        scale: Option<f32>,
+        next: Option<(W, N)>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_post_norm_f32",
+                reason: "the rows are strided".to_owned(),
+            });
+        }
+        at_least("x", x.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("h", h.byte_len(), shape.matrix_bytes())?;
+        at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
+        let pipeline =
+            &self.gemma4_post_norm[usize::from(scale.is_some()) * 2 + usize::from(next.is_some())];
+        let (next_weight, normed) = match next {
+            Some((next_weight, normed)) => {
+                at_least("next weight", next_weight.byte_len(), shape.weight_bytes())?;
+                at_least("normed", normed.byte_len(), shape.matrix_bytes())?;
+                (next_weight.bind(), normed.bind())
+            }
+            // a variant without the next norm reads neither
+            None => (
+                MetalBinding::Inline(vec![0; 4]),
+                MetalBinding::Inline(vec![0; 4]),
+            ),
+        };
+        // the threadgroup width of `rms_norm_f32`, so a thread sums the squares that kernel's thread sums: a pipeline
+        // that cannot hold it is refused, never run narrower
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        if pipeline.max_threads_per_threadgroup() < threads {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemma4_post_norm_f32",
+                reason: format!(
+                    "the pipeline holds {} threads where the norm it replaces runs {threads}",
+                    pipeline.max_threads_per_threadgroup()
+                ),
+            });
+        }
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                x.bind(),
+                weight.bind(),
+                h.bind(),
+                sum.bind(),
+                next_weight,
+                normed,
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    scale.unwrap_or(1.0).to_bits(),
                 ])),
             ],
             [shape.rows() as usize, 1, 1],
