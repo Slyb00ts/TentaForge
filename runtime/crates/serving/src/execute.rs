@@ -16792,6 +16792,10 @@ pub struct ExecutorFlowRuntime {
     /// How long a chain's first window is refused with nothing moving before the chain ends:
     /// [`crate::concurrent::LONE_BUSY_PATIENCE`], or a test's.
     chain_room_patience: Cell<std::time::Duration>,
+    /// **The clock the moves in flight are aged by, held by a test** ([`Self::hold_room_clock_for_test`]): `None`, the
+    /// wall clock. Held, an export's or a spill's age is what the test moves it by, never the host's load.
+    #[cfg(test)]
+    room_clock: Cell<Option<std::time::Instant>>,
     /// The seats an import ended in without landing that the backend refused to empty
     /// ([`Self::empty_seat_after_an_import`]): held from seating until it does.
     unemptied_seats: RefCell<std::collections::BTreeSet<u32>>,
@@ -17649,6 +17653,8 @@ impl ExecutorFlowRuntime {
             import_misses: RefCell::new(std::collections::BTreeSet::new()),
             imports_without_room: RefCell::new(std::collections::BTreeMap::new()),
             chain_room_patience: Cell::new(crate::concurrent::LONE_BUSY_PATIENCE),
+            #[cfg(test)]
+            room_clock: Cell::new(None),
             pending_spills: RefCell::new(std::collections::BTreeMap::new()),
             unemptied_seats: RefCell::new(std::collections::BTreeSet::new()),
             demotion_streams: RefCell::new(std::collections::BTreeMap::new()),
@@ -20875,7 +20881,7 @@ impl ExecutorFlowRuntime {
         // **a move in flight past `ROOM_MOVE_PATIENCE` is no longer counted on** (AMD's RAM cell of 2026-11-18: one export
         // of an idle 155K prefix took 108 s and a request waited on it the whole time): it lands as it lands, and the room
         // road takes another way meanwhile
-        let now = std::time::Instant::now();
+        let now = self.room_now();
         let prefixes: usize = match (
             self.pending_demotions.try_borrow(),
             self.demotions_since.try_borrow_mut(),
@@ -20923,7 +20929,7 @@ impl ExecutorFlowRuntime {
 
     /// **Whether a spill into the host store planned blocks of `handle` within [`ROOM_MOVE_PATIENCE`]** (ABI 59).
     fn prefix_spill_planned(&self, handle: u64) -> bool {
-        let now = std::time::Instant::now();
+        let now = self.room_now();
         self.prefix_spills.try_borrow().is_ok_and(|spills| {
             spills.get(&handle).is_some_and(|spill| {
                 now.saturating_duration_since(spill.asked) < ROOM_MOVE_PATIENCE
@@ -20994,7 +21000,7 @@ impl ExecutorFlowRuntime {
                 spills.insert(
                     handle,
                     PrefixSpill {
-                        asked: std::time::Instant::now(),
+                        asked: self.room_now(),
                     },
                 );
             }
@@ -21025,6 +21031,31 @@ impl ExecutorFlowRuntime {
         }
     }
 
+    /// **Holds the clock the moves in flight are aged by** where the last of them was asked (now, where none is): from
+    /// here an export or a spill in flight ages only by [`Self::age_demotions_for_test`], so a test of
+    /// [`ROOM_MOVE_PATIENCE`] reads the same on a loaded host as on an idle one.
+    #[cfg(test)]
+    pub(crate) fn hold_room_clock_for_test(&self) {
+        let exports = self.demotions_since.borrow().values().copied().max();
+        let spills = self
+            .prefix_spills
+            .borrow()
+            .values()
+            .map(|spill| spill.asked)
+            .max();
+        let held = exports.max(spills).unwrap_or_else(std::time::Instant::now);
+        self.room_clock.set(Some(held));
+    }
+
+    /// **Now, by the clock the moves in flight are aged by**: the wall clock, or a test's held one.
+    fn room_now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(held) = self.room_clock.get() {
+            return held;
+        }
+        std::time::Instant::now()
+    }
+
     /// The blocks the exports in flight count as coming, for a test.
     #[cfg(test)]
     pub(crate) fn demotions_coming_for_test(&self) -> usize {
@@ -21034,7 +21065,7 @@ impl ExecutorFlowRuntime {
     /// Notes when `handle`'s export was enqueued ([`Self::demotions_coming`]).
     fn note_demotion_enqueued(&self, handle: u64) {
         if let Ok(mut since) = self.demotions_since.try_borrow_mut() {
-            since.insert(handle, std::time::Instant::now());
+            since.insert(handle, self.room_now());
         }
     }
 

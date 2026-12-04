@@ -2417,16 +2417,44 @@ impl HostTiers {
     }
 
     /// **Waits until every image on its way to the disk landed** (and every restored file was
-    /// authenticated), for a test and a measurement that must see a tier settled.
+    /// authenticated) **and every window read for an import in windows landed**, for a test and a
+    /// measurement that must see a tier settled. A window of a heap image is copied by its own
+    /// thread and answers on its own channel; every other move answers on the worker's.
     pub fn quiesce_now(&mut self, patience: Duration) {
         let deadline = Instant::now() + patience;
-        while self.in_flight > 0
-            || self.verifying > 0
-            || self.entries.values().any(|held| held.loading.is_some())
-        {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !self.wait_one(left) {
+        loop {
+            self.drain_restaged();
+            let copying = |tiers: &Self, heap: bool| {
+                tiers.windows.iter().any(|((entry, _), read)| {
+                    read.is_none()
+                        && tiers
+                            .entries
+                            .get(entry)
+                            .is_some_and(|held| held.memory.is_some())
+                            == heap
+                })
+            };
+            let worker_moving = self.in_flight > 0
+                || self.verifying > 0
+                || self.entries.values().any(|held| held.loading.is_some())
+                || copying(self, false);
+            let heap_copying = copying(self, true);
+            if !worker_moving && !heap_copying {
                 return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if worker_moving {
+                if !self.wait_one(left) {
+                    return;
+                }
+            } else {
+                match self.window_copies.1.recv_timeout(left) {
+                    Ok((entry, offset, image)) => self.window_landed(entry, offset, image),
+                    Err(_) => return,
+                }
             }
         }
     }

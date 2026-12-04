@@ -599,8 +599,8 @@ fn a_shared_slice_writes_several_prompts_before_the_next_round() {
 /// **A prompt the rest of a slice would only start is left for the next slice**, so the seat just
 /// written takes its first step at once rather than after chunks that finish nothing.
 ///
-/// Every chunk takes 20 ms and the slice is 100 ms: the short prompt's one chunk leaves at most
-/// 80 ms, and the long prompt's six chunks are at least 120 ms at the slice's longest chunk.
+/// Every chunk takes 20 ms of the fixture's virtual clock and the slice is 100 ms: the short prompt's
+/// one chunk leaves 80 ms, and the long prompt's six chunks are 120 ms at the slice's longest chunk.
 ///
 /// **Mutation.** Hand the rest of the slice on whatever the next prompt's length (drop the
 /// `ObservedCost::fits` filter in `prefill_turn`): a chunk of the long prompt runs before the short
@@ -624,7 +624,9 @@ fn a_prompt_the_slice_would_only_start_waits_on_the_packed_road() {
 /// S6-1d: an absent part claims nothing; AMD's pair and the Apple GPU state such a row beside a DSpine drafter): the
 /// world of [`a_prompt_the_slice_would_only_start_waits_for_the_next_slice`] at 20 ms chunks (the observed cost leaves
 /// the long prompt for the next slice) and at 1 ms chunks (it hands the long prompt the rest of the slice), on both
-/// roads, takes the same first turn with the pair's verify part as the backend's whole row as with no row.
+/// roads, takes the same first turn with the pair's verify part as the backend's whole row as with no row. The chunks'
+/// pauses are spent on the fixture's virtual clock, which times the slice, so the host's load cannot move a decision
+/// (at 1 ms on the wall clock a loaded gate made the observed cost leave the long prompt for the next slice).
 ///
 /// **Mutation (run).** Drop `prompt_fits`' `prices_prompts` filter: the verify-only row prices no prompt, so at 1 ms the
 /// long prompt waits and this fails.
@@ -641,7 +643,8 @@ fn a_verify_only_row_leaves_the_hand_on_to_the_observed_cost() {
     let first_turn = |packed: bool, pause: u64, rules: Option<&crate::concurrent::BackendRules>| {
         let mut steps = ScriptedSteps::new(Vec::new())
             .holding(vec![vec![0; 4], vec![1, 0, 1, 0]])
-            .pausing_prefill(Duration::from_millis(pause));
+            .pausing_prefill(Duration::from_millis(pause))
+            .on_virtual_time();
         if packed {
             steps = steps.packing_prefill();
         }
@@ -692,7 +695,8 @@ fn a_verify_only_row_leaves_the_hand_on_to_the_observed_cost() {
 fn prompt_the_slice_would_only_start(packed: bool) {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(vec![vec![0; 4], vec![1, 0, 1, 0]])
-        .pausing_prefill(Duration::from_millis(20));
+        .pausing_prefill(Duration::from_millis(20))
+        .on_virtual_time();
     if packed {
         steps = steps.packing_prefill();
     }

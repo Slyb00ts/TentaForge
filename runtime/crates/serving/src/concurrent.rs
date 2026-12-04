@@ -4032,14 +4032,16 @@ fn prefill_for<R: FlowRuntime>(
             return (committed, Ok(seat.flight.prefill_remaining()));
         }
         let flight = &mut seat.flight;
-        let chunk = Instant::now();
+        // **the chunk is timed by the clock the slice is timed by** (a fixture's virtual time where it keeps one): read
+        // off the wall clock, a slice opened on the virtual clock priced its chunks and its end by the host's load
+        let chunk = slice_now(runtime);
         let before = flight.prefill_remaining();
         let remaining = match flight.prefill_slice(1) {
             Ok(remaining) => remaining,
             Err(refusal) => return (committed, Err(refusal)),
         };
         committed += 1;
-        let took = chunk.elapsed();
+        let took = slice_now(runtime).saturating_duration_since(chunk);
         let rows = before.saturating_sub(remaining);
         price.observe(rows, took);
         if let Some(row) = lines {
@@ -4048,7 +4050,7 @@ fn prefill_for<R: FlowRuntime>(
                 eprintln!("{line}");
             }
         }
-        if remaining == 0 || hold.spent(Instant::now()) || room == ChunkRoom::EndSlice {
+        if remaining == 0 || hold.spent(slice_now(runtime)) || room == ChunkRoom::EndSlice {
             return (committed, Ok(remaining));
         }
     }

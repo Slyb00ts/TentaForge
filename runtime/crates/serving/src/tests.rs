@@ -10847,13 +10847,13 @@ fn the_words_a_set_of_rounds_asks_the_device_are_todays() {
 /// **The words a slow set of rounds asks the device are today's** (ADR-0069 step 6, the review of S6-0: the five worlds above
 /// finish inside one hold, so no slice there is ever spent and which clock each road reads is not pinned). The same
 /// three staggered prompts, every prefill chunk taking 200 ms on the backend's virtual clock under the 500 ms hold, on the
-/// lone road and packed into calls of 256 rows. The lone road tests its chunk loop by the wall clock and hands on by the
-/// slice clock, so its long prompt is still written in one slice and its words are its unhurried twin's; the packed road
-/// reads the slice clock throughout, so its slices are spent after their calls pass the hold and its words differ from
-/// its unhurried twin's.
+/// lone road and packed into calls of 256 rows. Both roads read the slice clock throughout (the lone road's chunk loop
+/// read the wall clock until the timing tests' fix of 2026-12-04: a slice opened on the virtual clock then priced its
+/// chunks by the host's load), so on each the long prompt's slice is spent after three chunks, a decode runs between
+/// them, and the words differ from the unhurried twin's.
 ///
-/// **Mutation (run).** Read the lone road's chunk loop by the slice clock (`hold.spent(slice_now(runtime))`): the long
-/// prompt's slice stops after three chunks, a decode runs between them, and the lone assertion fails.
+/// **Mutation (run).** Read the lone road's chunk loop by the wall clock (`hold.spent(Instant::now())`): the long
+/// prompt is written in one slice, its words its unhurried twin's, and the lone assertion fails.
 #[test]
 fn the_words_a_slow_set_of_rounds_asks_the_device_are_todays() {
     let staggered = |world: &mut ConcurrentWorld| {
@@ -10897,19 +10897,18 @@ fn the_words_a_slow_set_of_rounds_asks_the_device_are_todays() {
         });
         staggered(&mut world)
     };
-    // the lone road's chunk loop reads the wall clock, so the virtual 200 ms a chunk spends no lone slice: the long prompt
-    // is written in one slice beside the decoding seat, its words its unhurried twin's
-    assert_eq!(
+    // the lone road's chunk loop reads the slice clock, so the virtual 200 ms a chunk spends its slice after three chunks
+    assert_ne!(
         lone, unhurried_lone,
-        "the lone road's chunk loop read the slice clock"
+        "the lone road's chunk loop read the wall clock"
     );
     assert_ne!(packed, unhurried_packed, "no packed slice was spent");
     let digests = [("slow-lone", fnv1a(&lone)), ("slow-packed", fnv1a(&packed))];
-    // pinned 2026-11-21 on main at ca0ca7f1b; the slow lone world's digest is the unhurried lone world's own above
+    // pinned 2026-11-21 on main at ca0ca7f1b; the slow lone world's again 2026-12-04, its chunk loop on the slice clock
     assert_eq!(
         digests,
         [
-            ("slow-lone", 2_115_124_112_583_188_933),
+            ("slow-lone", 18_403_104_539_950_770_117),
             ("slow-packed", 6_176_813_150_459_037_665),
         ],
         "the words a slow set of rounds asks moved"
@@ -22998,6 +22997,8 @@ fn a_chain_whose_first_window_is_refused_with_nothing_coming_ends_and_opens_cold
 fn a_chain_stands_while_its_room_is_moving_and_ends_at_the_rounds_word() {
     // room moving past the room road's patience: the card is short, the cached prefix's export is in flight
     let (mut world, _, _) = windowed_import_world(2, 256, 1);
+    // the export's age is what this test moves it by, not the time the world took to build on a loaded host
+    world.runtime.hold_room_clock_for_test();
     world
         .runtime
         .set_chain_patience_for_test(std::time::Duration::from_millis(20));
@@ -23022,7 +23023,11 @@ fn a_chain_stands_while_its_room_is_moving_and_ends_at_the_rounds_word() {
         .runtime
         .age_demotions_for_test(std::time::Duration::from_secs(3));
     assert_eq!(world.runtime.demotions_coming_for_test(), 0);
+    // every read the chain lent lands before its next turn (a heap copy's thread), so each turn offers the first window
     for _ in 0..80 {
+        world
+            .runtime
+            .quiesce_cache_tiers(std::time::Duration::from_secs(10));
         world.runtime.advance_import_chains_for_test();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -23046,9 +23051,16 @@ fn a_chain_stands_while_its_room_is_moving_and_ends_at_the_rounds_word() {
     );
     begin_windowed_import(&mut world);
     for _ in 0..120 {
+        world
+            .runtime
+            .quiesce_cache_tiers(std::time::Duration::from_secs(10));
         world.runtime.advance_import_chains_for_test();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    assert!(
+        !share_words(&world, "enqueue-import-window").is_empty(),
+        "no window of the slow chain went"
+    );
     assert!(
         world.runtime.imports_moving(),
         "a chain whose request is queued was ended for the time its restore took"
@@ -23063,6 +23075,9 @@ fn a_chain_stands_while_its_room_is_moving_and_ends_at_the_rounds_word() {
     world.steps.borrow_mut().import_window_busy = true;
     begin_windowed_import(&mut world);
     for _ in 0..60 {
+        world
+            .runtime
+            .quiesce_cache_tiers(std::time::Duration::from_secs(10));
         world.runtime.advance_import_chains_for_test();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
