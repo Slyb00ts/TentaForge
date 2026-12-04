@@ -271,6 +271,9 @@ pub(crate) struct DenseEngine {
     /// every pass): one a role, [`PASS_ROLES`] of them in the set's order, each the widest a pass has asked of it, but the split
     /// attention's partials (they grow with the rows' context), the W8A8 scratch and the capture, kept up to [`kept_bound`].
     scratch: crate::pass_scratch::PassScratch,
+    /// **The split attention's partials the scratch keeps**, as the working set priced them for the pool's window
+    /// ([`crate::placement::verify_partials_bytes`], set by [`Self::cut_pass_scratch`]).
+    partials_kept: u64,
     /// **The stream window a pass reads a seat's blocks on the disk tier through** (ADR-0069 B3, commit 3), cut only
     /// where the pool has a disk store ([`Self::cut_stream_window`]).
     stream_window: Option<kv_stream::StreamWindow>,
@@ -345,12 +348,13 @@ pub(crate) fn dense_i8_planes_priced(
 }
 
 /// **The most bytes a role is kept at from pass to pass** ([`crate::pass_scratch::PassScratch::take_within`]): the row
-/// roles and the half copy whatever a pass asked; the split attention's partials (`15`) up to their bound; the W8A8
+/// roles and the half copy whatever a pass asked; the split attention's partials (`15`) up to `partials`, their priced
+/// figure (`DenseEngine::partials_kept`); the W8A8
 /// scratch (`17` to `19`) and the capture (`20`) as the one-word placeholder of a pass that does not use them, a pass
 /// that does cutting its own for itself alone.
-const fn kept_bound(role: usize) -> u64 {
+const fn kept_bound(role: usize, partials: u64) -> u64 {
     match role {
-        15 => crate::placement::PASS_PARTIALS_KEPT_BYTES,
+        15 => partials,
         17..=20 => crate::placement::PASS_PLACEHOLDER_BYTES,
         _ => u64::MAX,
     }
@@ -575,6 +579,7 @@ impl DenseEngine {
             capture: None,
             dflash_ring_bytes: 0,
             scratch: crate::pass_scratch::PassScratch::new(pass_roles),
+            partials_kept: crate::placement::PASS_PARTIALS_KEPT_BYTES,
             stream_window: None,
         })
     }
@@ -599,16 +604,24 @@ impl DenseEngine {
     }
 
     /// **Cuts the pass's kept scratch for passes of at most `chunk` rows**, each role at what
-    /// [`crate::placement::dense_pass_scratch_buffers`] prices it for `shape` (the memory contract's C1.3 and C6: the device
-    /// holds the working set the plan priced from the cut, and no pass allocates a kept role).
+    /// [`crate::placement::dense_pass_scratch_buffers`] prices it for `shape` and the pool's window (the memory contract's
+    /// C1.3 and C6: the device holds the working set the plan priced from the cut, and no pass allocates a kept role; a
+    /// verify's partials side by side are kept up to their priced figure).
     pub(crate) fn cut_pass_scratch(
         &mut self,
         device: &MetalDevice,
         shape: &tenta_device::plugin::repr::ModelShapeRepr,
         chunk: u64,
     ) -> AppleResult<()> {
+        let positions = self.pool.window() as u64;
         if let EngineProgram::Gemma4(program) = &self.program {
-            let priced = crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk)
+            let priced =
+                crate::placement::gemma4_pass_scratch_buffers(program.block(), chunk, positions)
+                    .ok_or(AppleRefusal::OutOfRange)?;
+            self.partials_kept = crate::placement::GEMMA4_PASS_SCRATCH_ROLES
+                .into_iter()
+                .zip(&priced)
+                .find_map(|(role, bytes)| (role == gemma4::PARTIALS_ROLE).then_some(*bytes))
                 .ok_or(AppleRefusal::OutOfRange)?;
             return self.scratch.cut(
                 device,
@@ -617,7 +630,12 @@ impl DenseEngine {
                     .zip(priced),
             );
         }
-        let priced = crate::placement::dense_pass_scratch_buffers(shape, chunk)
+        let priced = crate::placement::dense_pass_scratch_buffers(shape, chunk, positions)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        self.partials_kept = crate::placement::DENSE_PASS_SCRATCH_ROLES
+            .into_iter()
+            .zip(&priced)
+            .find_map(|(role, bytes)| (role == 15).then_some(*bytes))
             .ok_or(AppleRefusal::OutOfRange)?;
         self.scratch.cut(
             device,
@@ -2017,10 +2035,12 @@ impl DenseEngine {
                 &floats(&query_rotary.table(rope_base, &positions)?),
             )?);
             debug_assert_eq!(role, 11);
-            set.push(
-                self.scratch
-                    .take_within(device, 15, partials_end.max(4), kept_bound(15))?,
-            );
+            set.push(self.scratch.take_within(
+                device,
+                15,
+                partials_end.max(4),
+                self.partials_kept,
+            )?);
             // The half copy of the widest input a product of the pass reads.
             set.push(self.scratch.take(
                 device,
@@ -2042,10 +2062,12 @@ impl DenseEngine {
                     },
                 ),
             ] {
-                set.push(
-                    self.scratch
-                        .take_within(device, role, bytes, kept_bound(role))?,
-                );
+                set.push(self.scratch.take_within(
+                    device,
+                    role,
+                    bytes,
+                    kept_bound(role, self.partials_kept),
+                )?);
             }
 
             // the streamed pass's carry, after the kept roles (taken back before they are)
@@ -2441,7 +2463,8 @@ impl DenseEngine {
         // the pass's working buffers go back to the scratch, the per-pass ones with the set
         // (a capture a drafter reads was taken out of the set above: the roles after it do not move, it is the last)
         for (role, buffer) in set.drain(base..).enumerate() {
-            self.scratch.keep_within(role, buffer, kept_bound(role));
+            self.scratch
+                .keep_within(role, buffer, kept_bound(role, self.partials_kept));
         }
         self.picks = PickBuffers::take_back(&mut set, pick_capacity);
         self.caches = set;

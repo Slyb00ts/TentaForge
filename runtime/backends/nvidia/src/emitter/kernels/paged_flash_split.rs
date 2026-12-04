@@ -84,6 +84,23 @@ pub const fn paged_flash_split_threads(head_dim: u32) -> u32 {
     }
 }
 
+/// The area past the ring through which a warp pair exchanges its halves of the scores at heads of
+/// [`PAGED_FLASH_WIDE_HEAD`]: eight warps of 32 lanes, eight `f32` each (8 KiB).
+const SPLIT_EXCHANGE_BYTES: u32 = 8 * 32 * 8 * 4;
+
+/// The dynamic shared memory of a block of `paged_flash_split_f16` at heads of `head_dim`: at heads of
+/// [`PAGED_FLASH_WIDE_HEAD`] a ring of two stages, each a key tile and a value tile of 16 positions (rows of 1,024 bytes),
+/// then the 8 KiB through which a warp pair exchanges its halves of the scores (72 KiB, past the 48 KiB a static array
+/// may take); zero below, where the tiles are a static array.
+#[must_use]
+pub(crate) const fn split_ring_bytes(head_dim: u32) -> u32 {
+    if head_dim == PAGED_FLASH_WIDE_HEAD {
+        4 * key_tile(head_dim) * head_dim * 2 + SPLIT_EXCHANGE_BYTES
+    } else {
+        0
+    }
+}
+
 /// The splits one launch of `paged_flash_split_f16` covers: `first..first + count` of the rows' `splits` records,
 /// `split` positions a split (the kernel's `first_split`, its grid's splits, its `splits` and its `split`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +139,8 @@ pub fn paged_flash_split_walk(head_dim: u32, span: PromptSplitSpan, most: u32) -
 /// The launch of `paged_flash_split_f16` for `m` rows of `per_seat` a seat, `q_heads` heads of `head_dim` over `span`,
 /// at most `most` splits a block: grid `(q_heads, seats * ceil(per_seat / 64), ceil(span.count / walk))`, block
 /// `(paged_flash_split_threads(head_dim), 1, 1)`, the walk [`paged_flash_split_walk`]'s (every caller's `walk` word is
-/// the one this answers). `None` for an empty span, a span past the rows' splits or a `most` of zero.
+/// the one this answers), and the ring's dynamic shared memory at heads of 512 (72 KiB; none below). `None` for an empty
+/// span, a span past the rows' splits or a `most` of zero.
 #[must_use]
 pub fn paged_flash_split_launch_config(
     m: u32,
@@ -152,7 +170,7 @@ pub fn paged_flash_split_launch_config(
                 span.count.div_ceil(walk),
             ],
             block: [paged_flash_split_threads(head_dim), 1, 1],
-            dynamic_shared_bytes: 0,
+            dynamic_shared_bytes: split_ring_bytes(head_dim),
         },
         walk,
     })
@@ -496,7 +514,11 @@ pub(super) fn emit_effective_split(
 /// split's state and record its own, as a block of that split alone would write it; the kernel bounds a walk by `splits`,
 /// not by the launch's span, so the word is [`paged_flash_split_launch_config`]'s, which walks one over a span that ends
 /// before `splits` or over splits that are not whole key tiles; below heads of 512 a block takes one split whatever `walk`
-/// says, [`prompt_walk`]). Under
+/// says, [`prompt_walk`]). At heads of 512 a block keeps its key and value tiles in a ring of two stages (the launch's
+/// 72 KiB of dynamic shared memory): a tile's copies are issued a tile ahead into the stage the tile before it was read
+/// from, and a tile meets the whole block once (its copies landed, the other stage free) and its warp pair once (the two
+/// halves of the scores); every product and sum keeps its operands and order, so a row's bits are those of the tiles
+/// copied one at a time. Under
 /// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
 /// saturate an infinite score (`emit_half_to_f32`), but at heads of 512 (eight warps, two a 16 rows,
 /// [`paged_flash_split_threads`]) they widen exactly and take the rule as well. A key or value at or past the length of
@@ -629,12 +651,14 @@ fn paged_flash_split(
     let qsteps = if wide_head { ksteps / 2 } else { ksteps };
     let columns = if wide_head { d / 2 } else { d };
     let ntiles_d = columns / 8;
-    let exchange_bytes = 8 * 32 * 8 * 4;
     // unpadded rows with their 16-byte pieces swizzled by the row (piece ^ row % 8) where a row is a multiple of 128 bytes
     // (the E4M3 stage keeps its padded rows)
     let swizzled = (d * 2).is_multiple_of(128) && !e4m3;
     let pitch = if swizzled { d * 2 } else { d * 2 + 16 };
     let tile_bytes = key_tile * pitch;
+    // heads of 512 keep a ring of two stages, each a key tile then a value tile: the copies of a tile land in one stage
+    // while the tile before it is read from the other ([`split_ring_bytes`])
+    let ring = wide_head;
     let parts = if e4m3 { d / 8 } else { d * 2 / 16 }; // pieces a key: 16 bytes of f16, or 8 E4M3 codes
     let per_thread = key_tile * parts / threads;
     let mut k = KernelBuilder::new(
@@ -657,10 +681,12 @@ fn paged_flash_split(
     } else {
         blocks[1]
     });
-    k.shared(
-        2 * tile_bytes + if wide_head { exchange_bytes } else { 0 },
-        0,
-    );
+    if ring {
+        debug_assert_eq!(4 * tile_bytes + SPLIT_EXCHANGE_BYTES, split_ring_bytes(d));
+        k.shared(0, split_ring_bytes(d));
+    } else {
+        k.shared(2 * tile_bytes, 0);
+    }
     for name in ["q", "k_pool", "v_pool", "table", "lens", "partial"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -975,8 +1001,9 @@ fn paged_flash_split(
         }
     };
     // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
-    // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
-    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg]| {
+    // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing), into the key
+    // tile at `stage` (the value tile follows it).
+    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg], stage: Reg| {
         let keys_a_step = threads / parts;
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", threads * j));
@@ -1033,7 +1060,7 @@ fn paged_flash_split(
                 "add.u64 {src_k}, {wide}, {};",
                 if values { vp } else { kp }
             ));
-            k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+            k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {stage};"));
             if swizzled {
                 k.line(format!("and.b32 {tmp2}, {key}, 7;"));
                 k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
@@ -1051,14 +1078,33 @@ fn paged_flash_split(
         k.line("cp.async.commit_group;");
     };
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
-    // while its scores are formed, the next tile's keys while its probabilities meet the values.
+    // while its scores are formed, the next tile's keys while its probabilities meet the values. The ring (heads of
+    // 512) copies a whole tile a tile ahead instead: the first tile's keys and values before the loop, the next tile's
+    // into the other stage while this one is read.
     if !e4m3 {
         if hoisted {
             load_blocks(&mut k, ts, &cur);
         }
-        copy_f16(&mut k, ts, false, &cur);
+        copy_f16(&mut k, ts, false, &cur, sbase);
     }
     let next_ts = r(&mut k);
+    // the ring's stages (the one read, the one filled), the warp pair's barrier (1 to 4, 64 threads) and the tile whose
+    // blocks are looked up a tile ahead of its copies
+    let ring_regs = if ring {
+        let (read, fill, pair, ahead) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        debug_assert!(hoisted && nblk == 1, "the ring copies a tile of one block");
+        k.line(format!("mov.u32 {read}, {sbase};"));
+        k.line(format!("add.u32 {fill}, {sbase}, {};", 2 * tile_bytes));
+        k.line(format!("shr.u32 {pair}, {wid}, 1;"));
+        k.line(format!("add.u32 {pair}, {pair}, 1;"));
+        copy_f16(&mut k, ts, true, &cur, read);
+        // `cur` now holds the next tile's block, the one the loop's first copies name
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        load_blocks(&mut k, next_ts, &cur);
+        Some((read, fill, pair, ahead))
+    } else {
+        None
+    };
 
     // ---- a split of the walk: its positions to the longest row's length, and its state from the start; its first tile
     // is `ts` (the walk's first, or the tile the split before it ended at, whose keys are on their way) ----
@@ -1108,12 +1154,21 @@ fn paged_flash_split(
         }
         .emit(&mut k);
         k.line("bar.sync 0;");
+    } else if let Some((.., ahead)) = ring_regs {
+        // the block of the tile after the next, for the next tile's copies
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
+        load_blocks(&mut k, ahead, &nxt);
+        // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
+        // tile before it, so the stage it read (and the exchange it wrote) may be written again
+        k.line("cp.async.wait_group 0;");
+        k.line("bar.sync 0;");
     } else {
         if hoisted {
             k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
             load_blocks(&mut k, next_ts, &nxt);
         }
-        copy_f16(&mut k, ts, true, &cur);
+        copy_f16(&mut k, ts, true, &cur, sbase);
         // the tile's keys are in (its values may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
@@ -1142,7 +1197,8 @@ fn paged_flash_split(
         k.line(format!("shr.u32 {hi}, {lane}, 4;"));
         k.line(format!("and.b32 {hi}, {hi}, 1;"));
         k.line(format!("mad.lo.u32 {kbase}, {hi}, 8, {rr};"));
-        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {sbase};"));
+        let keys_at = ring_regs.map_or(sbase, |(read, ..)| read);
+        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {keys_at};"));
         k.line(format!("shr.u32 {hi}, {lane}, 3;"));
         k.line(format!("and.b32 {hi}, {hi}, 1;"));
         if swizzled {
@@ -1194,6 +1250,12 @@ fn paged_flash_split(
             }
         }
     }
+    if let Some((_, fill, ..)) = ring_regs {
+        // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so that
+        // their address arithmetic fills the products' latency rather than delaying the first of them
+        copy_f16(&mut k, next_ts, false, &cur, fill);
+        copy_f16(&mut k, next_ts, true, &cur, fill);
+    }
     for (c, h) in s.iter().zip(&s16) {
         if windowed || wide_head {
             emit_half_widen(&mut k, *h, *c);
@@ -1203,13 +1265,19 @@ fn paged_flash_split(
     }
     if wide_head {
         // the two halves of the head width: each warp's scores through shared memory, then its partner's (warp `wid ^ 1`)
-        // added in `f32`, the same sum in both warps
+        // added in `f32`, the same sum in both warps; the exchange lies past the ring's two stages, and only the pair
+        // meets over it (a warp writes its slot again after the next tile's block-wide meeting, which its partner reaches
+        // only once it has read the slot)
+        let exchange_at = 4 * tile_bytes;
+        let (_, _, pair, _) = ring_regs.ok_or(EmitError::BadOperand(
+            "heads of 512 exchange their halves past the ring",
+        ))?;
         let (xoff, xaddr) = (r(&mut k), r(&mut k));
         let other_half = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
         k.line(format!("mad.lo.u32 {xoff}, {wid}, 32, {lane};"));
         k.line(format!("shl.b32 {xoff}, {xoff}, 5;"));
         k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
-        k.line(format!("add.u32 {xaddr}, {xaddr}, {};", 2 * tile_bytes));
+        k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
         for (nt, c) in s.iter().enumerate() {
             k.line(format!(
                 "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
@@ -1220,10 +1288,10 @@ fn paged_flash_split(
                 c[3]
             ));
         }
-        k.line("bar.sync 0;");
+        k.line(format!("bar.sync {pair}, 64;"));
         k.line(format!("xor.b32 {xoff}, {xoff}, 1024;"));
         k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
-        k.line(format!("add.u32 {xaddr}, {xaddr}, {};", 2 * tile_bytes));
+        k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
         for (nt, c) in s.iter().enumerate() {
             k.line(format!(
                 "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
@@ -1243,11 +1311,17 @@ fn paged_flash_split(
             k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
         }
     }
-    if !e4m3 {
+    if !e4m3 && !ring {
         // every warp has read the keys: the next tile's go in their place
         k.line("bar.sync 0;");
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        copy_f16(&mut k, next_ts, false, if hoisted { &nxt } else { &cur });
+        copy_f16(
+            &mut k,
+            next_ts,
+            false,
+            if hoisted { &nxt } else { &cur },
+            sbase,
+        );
     }
     // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
     {
@@ -1373,19 +1447,22 @@ fn paged_flash_split(
             frag[3], hi[3], hi[2]
         ));
     }
-    if !e4m3 {
+    if !e4m3 && !ring {
         // the tile's values are in (the next keys may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
     }
     // ---- O += P V ----
     {
+        // the ring's value tile follows the key tile of the stage read: its distance rides on each load's offset
+        let (values_at, values_past) =
+            ring_regs.map_or((vbase, 0), |(read, ..)| (read, tile_bytes));
         let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
         k.line(format!("shr.u32 {m}, {lane}, 3;"));
         k.line(format!("and.b32 {rr}, {lane}, 7;"));
         k.line(format!("and.b32 {tmp}, {m}, 1;"));
         k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
-        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {vbase};"));
+        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {values_at};"));
         k.line(format!("shr.u32 {m}, {m}, 1;"));
         if let Some(h) = half_of {
             // the warp's half of the value columns: its 16-byte pieces past the swizzle's reach
@@ -1401,7 +1478,7 @@ fn paged_flash_split(
         }
         for (kk, frag) in pfr.iter().enumerate() {
             for ndp in 0..columns / 16 {
-                let off = kk as u32 * 16 * pitch;
+                let off = kk as u32 * 16 * pitch + values_past;
                 k.line(format!("add.u32 {vaddr}, {}, {off};", vcol[ndp as usize]));
                 k.line(format!(
                     "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
@@ -1427,7 +1504,14 @@ fn paged_flash_split(
             }
         }
     }
-    k.line("bar.sync 0;");
+    if let Some((read, fill, ..)) = ring_regs {
+        // the stage filled becomes the one read; the next tile's meeting guards the one read before it is filled
+        k.line(format!("mov.u32 {tmp}, {read};"));
+        k.line(format!("mov.u32 {read}, {fill};"));
+        k.line(format!("mov.u32 {fill}, {tmp};"));
+    } else {
+        k.line("bar.sync 0;");
+    }
     if hoisted {
         for (c, n) in cur.iter().zip(&nxt) {
             k.line(format!("mov.b32 {c}, {n};"));
@@ -2359,6 +2443,11 @@ mod tests {
             for a in [AttentionAccumulate::F16, AttentionAccumulate::F32] {
                 let prompt = paged_flash_prompt_split_f16(t, d, a).expect("builds");
                 assert_eq!(prompt.descriptor.bounds.exact_block, Some([256, 1, 1]));
+                // the ring of two key and value tiles and the exchange: 72 KiB of dynamic shared memory, no static array,
+                // the most the launch asks
+                assert_eq!(prompt.descriptor.bounds.static_shared_bytes, 0);
+                assert_eq!(prompt.descriptor.bounds.max_dynamic_shared_bytes, 73_728);
+                assert!(prompt.image.text().contains(".extern .shared"));
                 let decode = paged_flash_decode_split_f16(t, d, a).expect("builds");
                 assert_eq!(decode.descriptor.bounds.exact_block, Some([128, 1, 1]));
                 for text in [prompt.image.text(), decode.image.text()] {
@@ -2379,13 +2468,25 @@ mod tests {
         }
         assert_eq!(paged_flash_split_threads(d), 256);
         assert_eq!(paged_flash_split_threads(256), 128);
+        let launch = paged_flash_split_launch_config(130, 130, 8, d, every(4, 64), 1)
+            .expect("a launch")
+            .config;
         assert_eq!(
-            paged_flash_split_launch_config(130, 130, 8, d, every(4, 64), 1)
-                .expect("a launch")
-                .config
-                .block,
-            [256, 1, 1]
+            (launch.block, launch.dynamic_shared_bytes),
+            ([256, 1, 1], 73_728)
         );
+        // below heads of 512 the tiles are a static array and the launch asks no dynamic shared memory
+        for narrow in [64, 128, 256] {
+            let launch = paged_flash_split_launch_config(130, 130, 8, narrow, every(4, 64), 1)
+                .expect("a launch")
+                .config;
+            assert_eq!(launch.dynamic_shared_bytes, 0);
+            let kernel =
+                paged_flash_prompt_split_f16(Target::Sm86, narrow, AttentionAccumulate::F16)
+                    .expect("builds");
+            assert_eq!(kernel.descriptor.bounds.max_dynamic_shared_bytes, 0);
+            assert!(kernel.descriptor.bounds.static_shared_bytes > 0);
+        }
         assert!(paged_flash_decode_supports(d, 8, 1));
         assert!(paged_flash_prompt_split_f16(Target::Sm86, 288, AttentionAccumulate::F32).is_err());
     }
@@ -5200,6 +5301,182 @@ mod flash_order {
                     walked.tile_blocks,
                     one.tile_blocks,
                     one.records.len()
+                );
+            }
+        }
+    }
+
+    /// **The ring of heads of 512 crosses a split on either stage bit for bit** (ignored: a card): the tile kernel's two
+    /// stages alternate a key tile, so a walk over splits of an odd number of key tiles starts every other split on the
+    /// stage the engine's splits (64 positions and up, an even number of tiles) never start one on. Eight query heads over
+    /// one key head, under half and single-precision accumulation, two seats of 128 rows from 250 and from 1,013 (rows
+    /// ending inside a key tile, a seat's last split short), over splits of 16, 48 and 80 positions (one, three and five
+    /// key tiles): blocks walking 2, 3 and 4 splits answer one split a block, every output and every record byte (the
+    /// workspace set to `0xff` before the launch, so a record left unwritten differs), every output finite.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_ring_of_heads_of_512_crosses_splits_on_either_stage_bit_for_bit() {
+        const FIRSTS: [u32; 2] = [250, 1_013];
+        const PER_SEAT: u32 = 128;
+        let (d, q_heads, kv_heads) = (PAGED_FLASH_WIDE_HEAD, 8u32, 1u32);
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let bp = CUDA_POOL_BLOCK_POSITIONS;
+        let seats = FIRSTS.len() as u32;
+        let m = seats * PER_SEAT;
+        let longest = FIRSTS.iter().max().copied().unwrap_or(0) + PER_SEAT;
+        let max_blocks = longest.div_ceil(bp);
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let mut rng = Rng(0x5eed_0512);
+        let pool = (seats * max_blocks * kv_heads * bp * d) as usize;
+        let halves = |rng: &mut Rng, scale: f32| -> Vec<u8> {
+            (0..pool)
+                .flat_map(|_| half(rng.unit() * scale).to_le_bytes())
+                .collect()
+        };
+        let (keys, values) = (up(&halves(&mut rng, 2.0)), up(&halves(&mut rng, 1.0)));
+        let q = up(&(0..m * q_heads * d)
+            .flat_map(|_| (rng.unit() * 3.0).to_le_bytes())
+            .collect::<Vec<u8>>());
+        let table = up(&(0..m)
+            .flat_map(|r| {
+                let seat = r / PER_SEAT;
+                (0..max_blocks).flat_map(move |b| (seat * max_blocks + b).to_le_bytes())
+            })
+            .collect::<Vec<u8>>());
+        let lens = up(&(0..m)
+            .flat_map(|r| (FIRSTS[(r / PER_SEAT) as usize] + r % PER_SEAT + 1).to_le_bytes())
+            .collect::<Vec<u8>>());
+        let out = card.alloc((m * q_heads * d * 4) as usize).expect("out");
+        let scale = 1.0 / (d as f32).sqrt();
+        for accumulate in [AttentionAccumulate::F16, AttentionAccumulate::F32] {
+            let mut keep = Vec::new();
+            let tiles = load_kernel(
+                &card,
+                paged_flash_prompt_split_f16(t, d, accumulate).expect("builds"),
+                &mut keep,
+            )
+            .expect("loads");
+            let combine = load_kernel(
+                &card,
+                paged_flash_combine_f32(t, d, accumulate).expect("builds"),
+                &mut keep,
+            )
+            .expect("loads");
+            for split in [16u32, 48, 80] {
+                let splits = longest.div_ceil(split);
+                let span = PromptSplitSpan {
+                    first: 0,
+                    count: splits,
+                    splits,
+                    split,
+                };
+                let work_bytes = m as usize
+                    * q_heads as usize
+                    * splits as usize
+                    * split_record_floats(d, accumulate) as usize
+                    * 4;
+                let work = card.alloc(work_bytes).expect("workspace");
+                // the records and the outputs of a launch whose blocks walk at most `most` splits, and its walk
+                let run = |most: u32| -> (Vec<u8>, Vec<u32>, u32) {
+                    let launch =
+                        paged_flash_split_launch_config(m, PER_SEAT, q_heads, d, span, most)
+                            .expect("a launch");
+                    work.fill(0xff).expect("fill");
+                    let fc = launch.config;
+                    tiles
+                        .launch(
+                            fc.grid,
+                            fc.block,
+                            fc.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(&q),
+                                Arg::Ptr(&keys),
+                                Arg::Ptr(&values),
+                                Arg::Ptr(&table),
+                                Arg::Ptr(&lens),
+                                Arg::Ptr(&work),
+                                Arg::U32(q_heads),
+                                Arg::U32(kv_heads),
+                                Arg::U32(max_blocks),
+                                Arg::U32(PER_SEAT),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0),
+                                Arg::U32(scale.to_bits()),
+                                Arg::U32(0),
+                                Arg::U32(0),
+                                Arg::U32(q_heads),
+                                Arg::U32(0),
+                                Arg::U32(launch.walk),
+                            ],
+                            None,
+                        )
+                        .expect("tile launch");
+                    card.synchronize().expect("sync");
+                    let mut records = vec![0u8; work_bytes];
+                    work.read(&mut records).expect("read");
+                    let cc =
+                        paged_flash_combine_launch_config(m, q_heads, d).expect("combine launch");
+                    combine
+                        .launch(
+                            cc.grid,
+                            cc.block,
+                            cc.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(&work),
+                                Arg::Ptr(&lens),
+                                Arg::Ptr(&out),
+                                Arg::U32(q_heads),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0),
+                                Arg::U32(0),
+                                Arg::U32(q_heads),
+                            ],
+                            None,
+                        )
+                        .expect("combine");
+                    card.synchronize().expect("sync");
+                    let mut bytes = vec![0u8; (m * q_heads * d * 4) as usize];
+                    out.read(&mut bytes).expect("read");
+                    let outputs = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
+                        .collect();
+                    (records, outputs, launch.walk)
+                };
+                let what = format!("d512 q8 kv1 {accumulate:?} splits of {split}");
+                let (records, outputs, walk) = run(1);
+                assert_eq!(walk, 1, "{what}: one split a block");
+                assert!(
+                    outputs.iter().all(|&b| f32::from_bits(b).is_finite()),
+                    "{what}: an output is not finite"
+                );
+                for most in [2, 3, 4] {
+                    let (walked_records, walked_outputs, walk) = run(most);
+                    assert_eq!(walk, most, "{what}: the launch walks {most}");
+                    identical(
+                        &walked_outputs,
+                        &outputs,
+                        &format!("{what}: {most} splits a block against one, the outputs"),
+                    );
+                    identical(
+                        &walked_records,
+                        &records,
+                        &format!("{what}: {most} splits a block against one, the records"),
+                    );
+                }
+                eprintln!(
+                    "RING {what}: walks 2, 3 and 4 answer one split a block, {} record bytes and {} outputs equal",
+                    records.len(),
+                    outputs.len()
                 );
             }
         }

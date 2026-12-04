@@ -6262,21 +6262,84 @@ fn bielik_7b_gives_its_frozen_tokens_through_group_4() {
     executor::reset();
 }
 
-/// **Two seats of Bielik 7B through group 15 give, interleaved, the rows each gives alone, bit for
-/// bit** (TF-P02-077 slice S2): prompt A (the frozen record's 512 tokens) and prompt B (300 others)
-/// each run alone on seat 0 with four greedy continuations through `TFS2`, the seat truncated to
-/// nothing after each; then A on seat 1 and B on seat 0, and their continuations as batched decodes
-/// naming seat 1 before seat 0. Seat 1 reads other physical blocks of the pool than seat 0 did, so
-/// a row that differed would be a mapping that leaked between seats.
-///
-/// The same load checks the other words: the framings a bound executable refuses, a batch that
-/// names a seat twice or steps past its seat (refused before any seat moves), the shortfall a
-/// reservation answers and the blocks a truncation gives back, the capacity and placement figures
-/// against the pool cut for 1536 positions, the ledger the ABI admits, the device time of a seat's
-/// last step and its reset at release, and the prefix words' misses.
-///
-/// **Mutation.** Read seat 0's block-table row for seat 1, send no row after a mapping, map a
-/// batch's seats before admitting all of them, or answer a shortfall as granted: this fails.
+/// **Diagnostic: a verify's wall time deep in its seat's context** (one seat): at contexts of 2K, 8K and 32K, verifies of
+/// 8, 16 and 32 rows, five each, a commit of one row after each; prints each case's median wall time of the verify word.
+/// Not a gate: it reads what the pass's partials cost a verify (the evidence of the verify partials' pricing).
+fn run_diagnostic_verify_time(path: &std::path::Path, label: &str) {
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut stepping = Stepping::open_seated_cache(
+        path,
+        Seating::Windowed {
+            seats: 1,
+            pool_positions: 36_864,
+            window: 34_816,
+        },
+        false,
+    );
+    let mut intent = 70_000_u64;
+    let mut held = 0_usize;
+    for context in [2048_usize, 8192, 32_768] {
+        // the seat grows to `context` in calls of 960 (the harness's input takes 1,024 tokens a call), its tokens kept
+        let grow: Vec<u32> = (held..context)
+            .map(|index| 1 + ((index * 131) % 20_000) as u32)
+            .collect();
+        for chunk in grow.chunks(960) {
+            intent += 1;
+            let (event, _, _) = stepping
+                .seat_row(0, held as u64, chunk, intent)
+                .expect("a prompt chunk");
+            stepping
+                .adapter
+                .wait_event(event, u64::MAX)
+                .expect("waited");
+            held += chunk.len();
+        }
+        for rows in [8_usize, 16, 32] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let run: Vec<u32> = (0..rows).map(|index| 7 + index as u32).collect();
+                let start = std::time::Instant::now();
+                stepping
+                    .verify(&[(0, held as u64, run)])
+                    .expect("a verify pass");
+                times.push(start.elapsed().as_secs_f64() * 1e3);
+                // keep one row, so the next verify starts one position further
+                stepping.commit(&[(0, 1)]).expect("a commit");
+                held += 1;
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "VERIFYTIME model={label} context={context} rows={rows} median_ms={:.2} ms={times:.2?}",
+                times[2]
+            );
+        }
+    }
+    stepping
+        .adapter
+        .release_seat(&stepping.seat(0))
+        .expect("released");
+    executor::reset();
+}
+
+#[test]
+#[ignore = "diagnostic: reads a 4.5 GB model file and times verifies; run with --ignored --nocapture"]
+fn diagnostic_bielik_7b_verify_time() {
+    run_diagnostic_verify_time(&bielik_7b(), "bielik-7b");
+}
+
+#[test]
+#[ignore = "diagnostic: reads the 3.2 GB Gemma 4 E2B file and times verifies; run with --ignored --nocapture"]
+fn diagnostic_gemma4_e2b_verify_time() {
+    run_diagnostic_verify_time(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        "gemma4-e2b",
+    );
+}
+
 /// **A dense model's verify rows are the single steps' rows bit for bit, and a commit gives the
 /// positions above `kept` back** (ABI 20 group 22, TF-P02-096): Bielik 7B.
 #[test]
@@ -6572,6 +6635,21 @@ fn run_bielik_7b_prefill_rows_are_the_rows_the_lone_prefill_answers(fp8: bool) {
     }
 }
 
+/// **Two seats of Bielik 7B through group 15 give, interleaved, the rows each gives alone, bit for
+/// bit** (TF-P02-077 slice S2): prompt A (the frozen record's 512 tokens) and prompt B (300 others)
+/// each run alone on seat 0 with four greedy continuations through `TFS2`, the seat truncated to
+/// nothing after each; then A on seat 1 and B on seat 0, and their continuations as batched decodes
+/// naming seat 1 before seat 0. Seat 1 reads other physical blocks of the pool than seat 0 did, so
+/// a row that differed would be a mapping that leaked between seats.
+///
+/// The same load checks the other words: the framings a bound executable refuses, a batch that
+/// names a seat twice or steps past its seat (refused before any seat moves), the shortfall a
+/// reservation answers and the blocks a truncation gives back, the capacity and placement figures
+/// against the pool cut for 1536 positions, the ledger the ABI admits, the device time of a seat's
+/// last step and its reset at release, and the prefix words' misses.
+///
+/// **Mutation.** Read seat 0's block-table row for seat 1, send no row after a mapping, map a
+/// batch's seats before admitting all of them, or answer a shortfall as granted: this fails.
 #[test]
 #[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_two_seats_give_the_rows_each_gives_alone() {

@@ -832,9 +832,8 @@ fn a_gemma4_engine_refuses_by_name_before_any_effect() {
 /// of its verify alone.
 ///
 /// **Mutation.** Leave the pool's held positions at a verify's end on a partial commit (`commit_verified` without its
-/// truncation): the seat holds 532 where it must hold 500, and this fails (run). A verify of 32 rows here passes the
-/// partials' kept bound on the full layers, so it is cut into pieces of 28 and 4 rows: a piece read from its run's first
-/// position instead of its own fails at row 28 (run). Answering each run's last row alone fails the row count. A verify that takes the prompt walk for its 32 rows, or the single-row products, still answers these
+/// truncation): the seat holds 532 where it must hold 500, and this fails (run). Answering each run's last row alone fails
+/// the row count. A verify that takes the prompt walk for its 32 rows, or the single-row products, still answers these
 /// bits on the M5 (both run): the step's road is kept for a verify as the Llama program keeps it, not because these rows
 /// tell them apart.
 #[test]

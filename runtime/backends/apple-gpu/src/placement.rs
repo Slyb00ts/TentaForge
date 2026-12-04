@@ -276,12 +276,13 @@ impl Gemma4PassWidths {
 /// widest layer's; the keys and values are normed into the pool from the raw rows); the attended heads (the raw queries
 /// first); the projected row; the gate (the raw keys and the per-layer gate too), the up (the raw values too) and the
 /// activated feed-forward (the gated per-layer input too); the last normed rows and the logits at the widest answer
-/// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at their kept
-/// bound; the half copy of the widest product input; the full layers' angle table; the per-layer inputs and the two
+/// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at a verify's
+/// priced bound over a window of `positions` ([`verify_partials_bytes`]); the half copy of the widest product input; the full layers' angle table; the per-layer inputs and the two
 /// per-layer rows they are made in. `None` past sixty-four bits.
 pub(crate) fn gemma4_pass_scratch_buffers(
     block: &tenta_execution_artifact::Gemma4Metadata,
     chunk: u64,
+    positions: u64,
 ) -> Option<Vec<u64>> {
     let widths = Gemma4PassWidths::of(block)?;
     let pass = pass_rows(chunk);
@@ -311,7 +312,8 @@ pub(crate) fn gemma4_pass_scratch_buffers(
             .checked_mul(4)?,
         pass.checked_mul(4)?,
         rows(widths.sliding_angles)?.max(4),
-        PASS_PARTIALS_KEPT_BYTES,
+        // a layer's partials over the widest head (a sliding layer's records span its rows' whole positions too)
+        verify_partials_bytes(u64::from(block.query_heads), widths.widest_head, positions)?,
         widths.widest_input().checked_mul(pass)?.checked_mul(2)?,
         rows(widths.full_angles)?.max(4),
         rows(widths.per_layer_inputs)?,
@@ -371,7 +373,7 @@ fn gemma4_engine_buffers(
     }
     buffers.push(block_table_bytes(seats, positions)?);
     buffers.extend(pick_buffers(seats)?);
-    buffers.extend(gemma4_pass_scratch_buffers(block, chunk)?);
+    buffers.extend(gemma4_pass_scratch_buffers(block, chunk, positions)?);
     Some(buffers)
 }
 
@@ -738,17 +740,58 @@ pub(crate) fn engine_buffers(
     // Every id's row of the block table, one entry of slack each.
     buffers.push(block_table_bytes(seats, positions).ok_or_else(unanswered)?);
     buffers.extend(pick_buffers(seats).ok_or_else(unanswered)?);
-    buffers.extend(dense_pass_scratch_buffers(shape, chunk).ok_or_else(unanswered)?);
+    buffers.extend(dense_pass_scratch_buffers(shape, chunk, positions).ok_or_else(unanswered)?);
     Ok(buffers)
 }
 
-/// **The most bytes of the split attention's partials an engine keeps from pass to pass** (the memory contract's C1.3,
+/// **The least bytes of the split attention's partials an engine keeps from pass to pass** (the memory contract's C1.3,
 /// 2026-11-19): the partials grow with the rows' context (a record a row, query head and chunk of 64 positions), not with
-/// the pass, so they were cut for each pass alone, one allocation a decode step. Kept up to this bound they cover a
-/// decode step of one row to about 21,000 positions of the Qwen 3.8 27B (12,480 B a chunk) and every batch whose rows'
-/// contexts sum to that; a pass that needs more cuts its own for the pass alone, where a step is long enough that an
-/// allocation is no part of it.
+/// the pass. Kept up to this bound they cover a decode step of one row to about 21,000 positions of the Qwen 3.8 27B
+/// (12,480 B a chunk) and every batch whose rows' contexts sum to that; the hybrid engine keeps its partials at this
+/// bound, the dense engine's programs at [`verify_partials_bytes`] where that is more. A pass that needs more than its
+/// engine keeps cuts its own for the pass alone, where a step is long enough that an allocation is no part of it.
 pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
+
+/// **The split attention's partials an engine of `shape` keeps over a window of `positions`**: a dense program's priced
+/// verify ([`verify_partials_bytes`], Gemma 4's over its widest head), [`PASS_PARTIALS_KEPT_BYTES`] for every other
+/// engine. A fitted pool prices its engine at one block a seat, so it adds what the window's partials take past that
+/// block's ([`seat_plan`]). `None` past sixty-four bits.
+fn kept_partials_bytes(shape: &ModelShapeRepr, positions: u64) -> Option<u64> {
+    if let Some((_, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+        let widths = Gemma4PassWidths::of(&block)?;
+        return verify_partials_bytes(u64::from(block.query_heads), widths.widest_head, positions);
+    }
+    if crate::encoder_layout::EncoderFamily::of(shape).is_some() || shape.recurrence_present != 0 {
+        return Some(PASS_PARTIALS_KEPT_BYTES);
+    }
+    verify_partials_bytes(
+        shape.query_heads,
+        shape.hidden.checked_div(shape.query_heads)?,
+        positions,
+    )
+}
+
+/// The positions a partials record covers (the kernels' `ATTENTION_CHUNK_POSITIONS`, the Gemma 4 shape's chunk; a
+/// host test holds them equal), here where the placement is priced on every target.
+pub(crate) const PARTIALS_CHUNK_POSITIONS: u64 = 64;
+
+/// **The split attention's partials a dense engine keeps from pass to pass, priced** (the verify's partials, the
+/// coordinator's ruling of 2026-12-04): the partials of a verify of [`VERIFY_MAX_ROWS`] rows side by side at the end of
+/// the served window of `positions` (a record a row, query head of `width` and chunk of 64 positions, `query_heads` heads,
+/// one run's alignment of 256 bytes), or [`PASS_PARTIALS_KEPT_BYTES`] where that is more. A verify keeps its rows side by
+/// side (cut into pieces in turn, a 32-row verify of Bielik 7B at 32K took 3.95 times as long), so its partials are
+/// priced as part of the working set and taken from the pool; a pass that needs more (several seats' runs deep in their
+/// windows) cuts its own for the pass alone. `None` past sixty-four bits.
+pub(crate) fn verify_partials_bytes(query_heads: u64, width: u64, positions: u64) -> Option<u64> {
+    let chunks = positions.div_ceil(PARTIALS_CHUNK_POSITIONS);
+    let verify = (VERIFY_MAX_ROWS as u64)
+        .checked_mul(query_heads)?
+        .checked_mul(chunks)?
+        .checked_mul(width.checked_add(2)?)?
+        .checked_mul(4)?
+        .checked_add(256)?;
+    Some(verify.max(PASS_PARTIALS_KEPT_BYTES))
+}
 
 /// **A role a pass does not use still takes a buffer of one word** (a slot of the pass's set every kernel table
 /// counts by): kept from pass to pass, one page each.
@@ -759,10 +802,15 @@ pub(crate) const PASS_PLACEHOLDER_BYTES: u64 = 4;
 /// the widest pass ([`pass_rows`]: the prompt pass, or a batched step or verify call wider than it); the last normed rows and
 /// the logits at the widest answer ([`PASS_ANSWER_ROWS`], a function of no seat count: under ABI 50 the word has no slope in
 /// the seats); the tokens and the rotary table; the half copy of the widest product input. Entry `i` is the engine's role `i` up to the rotary table (`14`), then the half copy (`16`), then the split
-/// attention's partials at their kept bound and a placeholder for the W8A8 scratch and the capture
+/// attention's partials at a verify's priced bound over a window of `positions` ([`verify_partials_bytes`]) and a
+/// placeholder for the W8A8 scratch and the capture
 /// ([`DENSE_PASS_SCRATCH_ROLES`]), each of which a pass that needs it wider cuts for itself alone. `None` for a shape with no heads or
 /// sizes past sixty-four bits.
-pub(crate) fn dense_pass_scratch_buffers(shape: &ModelShapeRepr, chunk: u64) -> Option<Vec<u64>> {
+pub(crate) fn dense_pass_scratch_buffers(
+    shape: &ModelShapeRepr,
+    chunk: u64,
+    positions: u64,
+) -> Option<Vec<u64>> {
     let (hidden, ff, kv) = (shape.hidden, shape.feed_forward, shape.kv_elements);
     let head_width = hidden.checked_div(shape.query_heads)?;
     let pass = pass_rows(chunk);
@@ -783,8 +831,12 @@ pub(crate) fn dense_pass_scratch_buffers(shape: &ModelShapeRepr, chunk: u64) -> 
     buffers.push(pass.checked_mul(4)?);
     buffers.push(rows(head_width)?);
     buffers.push(hidden.max(ff).checked_mul(pass)?.checked_mul(2)?);
-    // the split attention's partials at their kept bound, then the placeholders of the W8A8 scratch and the capture
-    buffers.push(PASS_PARTIALS_KEPT_BYTES);
+    // the split attention's partials at a verify's priced bound, then the placeholders of the W8A8 scratch and the capture
+    buffers.push(verify_partials_bytes(
+        shape.query_heads,
+        head_width,
+        positions,
+    )?);
     buffers.extend([PASS_PLACEHOLDER_BYTES; 4]);
     debug_assert_eq!(buffers.len(), DENSE_PASS_SCRATCH_ROLES.len());
     Some(buffers)
@@ -969,8 +1021,9 @@ pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr
 /// - `fit to the device` or `fit to a budget`: what the one memory has left after the arena, less
 ///   the report's headroom and the engine's own buffers with every seat at one block (`working_set`
 ///   at [`METAL_BLOCK_POSITIONS`] positions: every seat's recurrent state among them, and those
-///   blocks counted twice, which errs by a block a seat towards a smaller pool), in whole blocks,
-///   at most the whole;
+///   blocks counted twice, which errs by a block a seat towards a smaller pool) and the split
+///   attention's partials past that block's at the window ([`kept_partials_bytes`], a dense program's
+///   priced verify), in whole blocks, at most the whole;
 /// - `one budget` (ABI 50): the whole as an address range, under one budget of `pool_value` bytes
 ///   ([`SeatPlan::budget`]) that the dense and hybrid engines cut their caches within and draw every
 ///   record from. An encoder cuts its one input from the range (`encoder_layout::pass_pool_blocks`);
@@ -1039,6 +1092,15 @@ pub(crate) fn seat_plan(
         .into_iter()
         .try_fold(0_u64, |sum, bytes| sum.checked_add(charged(bytes, page)))
         .ok_or(unanswered("working size overflow"))?;
+        // the engine cuts its partials at the window, where one block a seat priced them at that block
+        let partials = |positions: u64| {
+            kept_partials_bytes(shape, positions)
+                .map(|bytes| charged(bytes, page))
+                .ok_or(unanswered("working size overflow"))
+        };
+        let engine = engine
+            .checked_add(partials(window)?.saturating_sub(partials(METAL_BLOCK_POSITIONS)?))
+            .ok_or(unanswered("working size overflow"))?;
         let room = budget.saturating_sub(headroom).saturating_sub(engine);
         Ok((room / per_block.max(1)).min(whole))
     };
@@ -1973,7 +2035,7 @@ mod gemma4_text_tests {
                     .all(|bytes| *bytes == cache)
             );
             let (_, block) = tenta_pool_runtime::closed_gemma4(&repr).expect("a Gemma 4 shape");
-            let scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
+            let scratch = gemma4_pass_scratch_buffers(&block, 256, 4096).expect("the scratch");
             assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
             assert_eq!(buffers[buffers.len() - scratch.len()..], scratch[..]);
             let held: u64 = buffers[2 * rows.rows()..]

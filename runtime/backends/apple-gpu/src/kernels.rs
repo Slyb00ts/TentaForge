@@ -5256,3 +5256,20 @@ mod soft_cap_tests {
         assert!(source.contains("(h + 12582912.0f) - 12582912.0f"));
     }
 }
+
+#[cfg(test)]
+mod partials_chunk_tests {
+    /// **The placement prices the partials by the kernels' chunk**: `placement::PARTIALS_CHUNK_POSITIONS` is
+    /// `ATTENTION_CHUNK_POSITIONS`, and a Gemma 4 shape's record covers as many positions.
+    #[test]
+    fn the_priced_partials_chunk_is_the_kernels() {
+        assert_eq!(
+            crate::placement::PARTIALS_CHUNK_POSITIONS,
+            super::ATTENTION_CHUNK_POSITIONS as u64
+        );
+        let paging = crate::shape::KvPaging::new(512, 16, 64).expect("a paging");
+        let shape = crate::shape::Gemma4AttentionShape::new(paging, (8, 1, 256), 1, 64, 0, None)
+            .expect("a shape");
+        assert_eq!(shape.chunks(), 2);
+    }
+}

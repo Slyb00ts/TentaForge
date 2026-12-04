@@ -427,10 +427,14 @@ impl Gemma4Program {
 /// (`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`).
 const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 256;
 
-/// The kept bound of a Gemma 4 pass role: the decode attention's partials up to theirs, every other whatever it asked.
-const fn kept_bound(role: usize) -> u64 {
-    if role == 13 {
-        crate::placement::PASS_PARTIALS_KEPT_BYTES
+/// The Gemma 4 pass's role of the decode attention's partials.
+pub(crate) const PARTIALS_ROLE: usize = 13;
+
+/// The kept bound of a Gemma 4 pass role: the decode attention's partials up to `partials`, their priced figure
+/// (`DenseEngine::partials_kept`), every other whatever it asked.
+const fn kept_bound(role: usize, partials: u64) -> u64 {
+    if role == PARTIALS_ROLE {
+        partials
     } else {
         u64::MAX
     }
@@ -448,16 +452,13 @@ enum RunAttention {
         length: usize,
         follows: bool,
     },
-    /// The decode partials and their combine over a run's rows (or a verify's piece of them). `in_turn`: a verify's
-    /// piece whose partials share one region with the other pieces of the layer, so its partials and its combine are
-    /// encoded in order, one piece after another.
+    /// The decode partials and their combine over a run's rows, its partials at their own place.
     Decode {
         run: usize,
         shape: Gemma4AttentionShape,
         at: usize,
         length: usize,
         partials_at: usize,
-        in_turn: bool,
     },
 }
 
@@ -472,11 +473,9 @@ struct Span {
 
 /// **Every run's attention of a layer** of heads of `width` at the pool place `offset` (a sliding layer's `window`):
 /// the shapes and the partials' places, and the partials' bytes the layer asks. A verify (`verify`) reads every run as
-/// a step's rows do (the partials and their combine, never the prompt walk), so each of its rows is a step's bits; where
-/// its runs' partials together pass the kept bound ([`crate::placement::PASS_PARTIALS_KEPT_BYTES`], the priced role
-/// 13), each run is cut into pieces of rows within it (one row at least) taken in turn over one region, so a verify's
-/// partials are never more than that bound or one row's. A row's partials and combine read its own position alone, so
-/// a piece answers its rows' bits.
+/// a step's rows do (the partials and their combine, never the prompt walk), so each of its rows is a step's bits. The
+/// runs' partials lie side by side: a verify's are priced at the window's end
+/// ([`crate::placement::verify_partials_bytes`], role 13).
 fn layer_attention(
     paging: crate::shape::KvPaging,
     (query_heads, kv_heads): (u32, u32),
@@ -527,53 +526,11 @@ fn layer_attention(
                 at: span.offset * row_bytes,
                 length: span.count * row_bytes,
                 partials_at: partials_end,
-                in_turn: false,
             });
             partials_end += decode.partials_bytes().next_multiple_of(256);
         }
     }
-    let kept = crate::placement::PASS_PARTIALS_KEPT_BYTES as usize;
-    if !verify || partials_end <= kept {
-        return Ok((out, partials_end));
-    }
-    // **a verify past the kept bound: each run in pieces of rows within it, in turn over one region**
-    let mut pieces = Vec::with_capacity(out.len());
-    let mut widest = 0_usize;
-    for (run, span) in spans.iter().enumerate() {
-        let (tokens, history) = (
-            narrow(span.count, "tokens")?,
-            narrow(span.first, "position")?,
-        );
-        let shape = |tokens: u32, history: u32| {
-            Gemma4AttentionShape::new(
-                paging,
-                (query_heads, kv_heads, width),
-                tokens,
-                history,
-                offset,
-                window,
-            )
-        };
-        // a row's partials at the run's farthest position bound every row's of the run
-        let one_row = shape(1, history + tokens - 1)?.partials_bytes().max(1);
-        let piece_rows = narrow((kept / one_row).max(1), "piece rows")?;
-        let mut done = 0_u32;
-        while done < tokens {
-            let piece = (tokens - done).min(piece_rows);
-            let decode = shape(piece, history + done)?;
-            pieces.push(RunAttention::Decode {
-                run,
-                shape: decode,
-                at: (span.offset + done as usize) * row_bytes,
-                length: piece as usize * row_bytes,
-                partials_at: 0,
-                in_turn: true,
-            });
-            widest = widest.max(decode.partials_bytes().next_multiple_of(256));
-            done += piece;
-        }
-    }
-    Ok((pieces, widest))
+    Ok((out, partials_end))
 }
 
 /// Encodes `build` ordered where it is the first of its group, beside the group's others after.
@@ -841,7 +798,7 @@ impl DenseEngine {
                 device,
                 13,
                 partials_bytes.max(4),
-                kept_bound(13),
+                self.partials_kept,
             )?);
             set.push(self.scratch.take(
                 device,
@@ -1183,39 +1140,6 @@ impl DenseEngine {
                             at,
                             length,
                             partials_at,
-                            in_turn: true,
-                        } => {
-                            // a verify's piece over the shared region: its partials, then its combine, in order
-                            let table = tables[run];
-                            let partials_length = shape.partials_bytes();
-                            batch.encode(move |set| {
-                                let ([query, keys, values], [partials]) =
-                                    set.slots([query, keys, values], [partials_slot])?;
-                                kernels.gemma4_attention_partials(
-                                    shape,
-                                    (MetalView::new(query, at, length)?, table),
-                                    (keys, values),
-                                    MetalViewMut::new(partials, partials_at, partials_length)?,
-                                )
-                            })?;
-                            batch.encode(move |set| {
-                                let ([partials], [output]) =
-                                    set.slots([partials_slot], [attended])?;
-                                kernels.gemma4_attention_combine(
-                                    shape,
-                                    MetalView::new(partials, partials_at, partials_length)?,
-                                    MetalViewMut::new(output, at, length)?,
-                                )
-                            })?;
-                            first_dispatch = true;
-                        }
-                        RunAttention::Decode {
-                            run,
-                            shape,
-                            at,
-                            length,
-                            partials_at,
-                            in_turn: false,
                         } => {
                             let table = tables[run];
                             let partials_length = shape.partials_bytes();
@@ -1239,7 +1163,6 @@ impl DenseEngine {
                         at,
                         length,
                         partials_at,
-                        in_turn: false,
                         ..
                     } = *attention
                     {
@@ -1508,7 +1431,9 @@ impl DenseEngine {
                 Some(round) if super::chained::LANE_ROLES.contains(&role) => {
                     self.lanes_of(round).keep(round.lane, role, buffer);
                 }
-                _ => self.scratch.keep_within(role, buffer, kept_bound(role)),
+                _ => self
+                    .scratch
+                    .keep_within(role, buffer, kept_bound(role, self.partials_kept)),
             }
         }
         let picks = PickBuffers::take_back(&mut set, pick_capacity);
