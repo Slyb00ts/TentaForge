@@ -1130,6 +1130,11 @@ impl DenseEngine {
                 }
                 // the attention over the producer's place: the walks and the partials, then the combines
                 let (keys, values) = (2 * layer.place.row, 2 * layer.place.row + 1);
+                // a pass of prompt walks alone writes the half copy the output product reads
+                let given = plan
+                    .iter()
+                    .all(|attention| matches!(attention, RunAttention::Piece { .. }))
+                    && this.arena_product_reads_half(layer.output, n_rows);
                 let mut first_dispatch = true;
                 for attention in plan {
                     match *attention {
@@ -1145,13 +1150,19 @@ impl DenseEngine {
                             macro_rules! walk {
                                 ($encode:ident) => {
                                     batch.$encode(move |set| {
-                                        let ([query, keys, values], [output]) =
-                                            set.slots([query, keys, values], [attended])?;
+                                        let ([query, keys, values], [output, copy]) = set
+                                            .slots([query, keys, values], [attended, half_slot])?;
+                                        let copy = if given {
+                                            Some(MetalViewMut::new(copy, at / 2, length / 2)?)
+                                        } else {
+                                            None
+                                        };
                                         kernels.gemma4_attention_prompt(
                                             shape,
                                             (MetalView::new(query, at, length)?, table),
                                             (keys, values),
                                             MetalViewMut::new(output, at, length)?,
+                                            copy,
                                         )
                                     })?
                                 };
@@ -1239,6 +1250,9 @@ impl DenseEngine {
                         })?;
                     }
                 }
+                if given {
+                    this.half_given.set(true);
+                }
                 this.encode_product(
                     &mut batch,
                     arena,
@@ -1252,15 +1266,18 @@ impl DenseEngine {
                 // `h += rms(·)·w` after each of the attention, the feed-forward and the per-layer input, in one
                 // dispatch with what follows it (`gemma4_post_norm_f32`): the layer's scale, and the norm the next
                 // product reads where the same rows go on
+                // where the product after it reads a half copy (`reader`), the dispatch writes that copy too
                 macro_rules! post_norm {
-                    ($weight:expr, $scale:expr, $next:expr) => {{
+                    ($weight:expr, $scale:expr, $next:expr, $reader:expr) => {{
                         let weight: &MetalBuffer = $weight;
                         let scale: Option<f32> = $scale;
                         let next: Option<&MetalBuffer> = $next;
+                        let given = $reader
+                            .is_some_and(|plane| this.arena_product_reads_half(plane, n_rows));
                         let (sum_from, sum_to) = (hidden_slot, spare_slot);
                         batch.encode(move |set| {
-                            let ([input, stream], [sum, output]) =
-                                set.slots([projected, sum_from], [sum_to, normed])?;
+                            let ([input, stream], [sum, output, copy]) =
+                                set.slots([projected, sum_from], [sum_to, normed, half_slot])?;
                             kernels.gemma4_post_norm_f32(
                                 norm_shape,
                                 input,
@@ -1269,15 +1286,20 @@ impl DenseEngine {
                                 sum,
                                 scale,
                                 next.map(|next| (next, output)),
+                                given.then_some(copy),
                             )
                         })?;
+                        if given {
+                            this.half_given.set(true);
+                        }
                         std::mem::swap(&mut hidden_slot, &mut spare_slot);
                     }};
                 }
                 post_norm!(
                     &layer.post_attention_norm,
                     None,
-                    Some(&layer.feed_forward_norm)
+                    Some(&layer.feed_forward_norm),
+                    Some(layer.gate)
                 );
                 for (plane, output, convert) in [(layer.gate, gate, true), (layer.up, up, false)] {
                     this.encode_product(
@@ -1292,10 +1314,22 @@ impl DenseEngine {
                     )?;
                 }
                 let gated = ElementwiseShape::new(narrow(layer.feed_forward * n, "gated")?)?;
+                let given = this.arena_product_reads_half(layer.down, n_rows);
                 batch.encode(move |set| {
-                    let ([gate, up], [output]) = set.slots([gate, up], [activated])?;
-                    kernels.gemma4_gelu_gate_f32(gated, None, gate, up, output)
+                    let ([gate, up], [output, copy]) =
+                        set.slots([gate, up], [activated, half_slot])?;
+                    kernels.gemma4_gelu_gate_f32(
+                        gated,
+                        None,
+                        gate,
+                        up,
+                        output,
+                        given.then_some(copy),
+                    )
                 })?;
+                if given {
+                    this.half_given.set(true);
+                }
                 this.encode_product(
                     &mut batch,
                     arena,
@@ -1306,7 +1340,12 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                post_norm!(&layer.post_feed_forward_norm, None, None);
+                post_norm!(
+                    &layer.post_feed_forward_norm,
+                    None,
+                    None,
+                    Some(layer.input_gate)
+                );
                 // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added, then the layer's scale
                 this.encode_product(
                     &mut batch,
@@ -1325,16 +1364,22 @@ impl DenseEngine {
                     narrow(per_layer, "per-layer")?,
                     narrow(wide, "per-layer rows")?,
                 );
+                let given = this.arena_product_reads_half(layer.projection, n_rows);
                 batch.encode(move |set| {
-                    let ([gate, inputs], [output]) = set.slots([gate, held_inputs], [activated])?;
+                    let ([gate, inputs], [output, copy]) =
+                        set.slots([gate, held_inputs], [activated, half_slot])?;
                     kernels.gemma4_gelu_gate_f32(
                         per_layer_gated,
                         Some(strides),
                         gate,
                         MetalView::new(inputs, layer_at, layer_length)?,
                         output,
+                        given.then_some(copy),
                     )
                 })?;
+                if given {
+                    this.half_given.set(true);
+                }
                 this.encode_product(
                     &mut batch,
                     arena,
@@ -1352,7 +1397,17 @@ impl DenseEngine {
                     .get(index + 1)
                     .filter(|_| skip_at != Some(index + 1))
                     .map(|next| &next.attention_norm);
-                post_norm!(&layer.post_norm, Some(layer.output_scale), next_norm);
+                let next_query = program
+                    .layers
+                    .get(index + 1)
+                    .filter(|_| next_norm.is_some())
+                    .map(|next| next.query);
+                post_norm!(
+                    &layer.post_norm,
+                    Some(layer.output_scale),
+                    next_norm,
+                    next_query
+                );
                 attention_normed = next_norm.is_some();
             }
             if !stopped && !headless {

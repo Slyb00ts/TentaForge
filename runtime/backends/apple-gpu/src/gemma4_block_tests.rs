@@ -355,9 +355,43 @@ fn the_gemma4_gelu_gate_answers_the_oracle_within_its_tolerance() {
                     &gate_buffer,
                     other,
                     &mut out,
+                    None::<&mut MetalBuffer>,
                 )
                 .expect("a dispatch")])
             .expect("it runs");
+        // the variant that also writes the half copy: the same floats, and the copy `f32_to_f16` of them
+        let mut copied = nan_buffer(device, n);
+        let mut copy = filled(device, &vec![0xff_u8; n.next_multiple_of(4) * 2]);
+        device
+            .run(&[kernels
+                .gemma4_gelu_gate_f32(
+                    ElementwiseShape::new(n as u32).expect("a shape"),
+                    rows,
+                    &gate_buffer,
+                    other,
+                    &mut copied,
+                    Some(&mut copy),
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+        assert_eq!(
+            out.as_bytes(),
+            copied.as_bytes(),
+            "{n} values: the floats with the copy"
+        );
+        if n.is_multiple_of(4) {
+            let mut converted = filled(device, &vec![0_u8; n * 2]);
+            device
+                .run(&[kernels
+                    .convert_f16(n as u32, &out, &mut converted)
+                    .expect("a conversion")])
+                .expect("it runs");
+            assert_eq!(
+                &copy.as_bytes()[..n * 2],
+                converted.as_bytes(),
+                "{n} values: the half copy"
+            );
+        }
         read_f32s(&out)
     };
     let got = gated(gate.len(), &other_buffer, None);
@@ -773,54 +807,76 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
                             .rms_norm_f32(shape, &sum, &next_buffer, &mut next_normed)
                             .expect("a norm")])
                         .expect("it runs");
-                    // the one dispatch
-                    let mut fused_sum = filled(device, &vec![0xff_u8; count * 4]);
-                    let mut fused_normed = filled(device, &vec![0xff_u8; count * 4]);
-                    let dispatch = if next {
-                        kernels.gemma4_post_norm_f32(
-                            shape,
-                            &x_buffer,
-                            &weight_buffer,
-                            &h_buffer,
-                            &mut fused_sum,
-                            scale,
-                            Some((&next_buffer, &mut fused_normed)),
-                        )
-                    } else {
-                        kernels.gemma4_post_norm_f32(
-                            shape,
-                            &x_buffer,
-                            &weight_buffer,
-                            &h_buffer,
-                            &mut fused_sum,
-                            scale,
-                            None::<(&MetalBuffer, &mut MetalBuffer)>,
-                        )
-                    };
+                    // the half copy the product after it reads: `f32_to_f16` of the value it reads
+                    let read = if next { &next_normed } else { &sum };
+                    let mut converted = filled(device, &vec![0_u8; count * 2]);
                     device
-                        .run(&[dispatch.expect("a post norm")])
+                        .run(&[kernels
+                            .convert_f16(count as u32, read, &mut converted)
+                            .expect("a conversion")])
                         .expect("it runs");
-                    let label = format!("{rows}x{columns} scale {scale:?} next {next}");
-                    let (want, got) = (read_f32s(&sum), read_f32s(&fused_sum));
-                    assert!(
-                        want.iter().all(|value| value.is_finite()),
-                        "{label}: finite"
-                    );
-                    for (index, (a, b)) in want.iter().zip(&got).enumerate() {
-                        assert_eq!(a.to_bits(), b.to_bits(), "{label}: sum {index}");
-                    }
-                    if next {
-                        let (want, got) = (read_f32s(&next_normed), read_f32s(&fused_normed));
-                        for (index, (a, b)) in want.iter().zip(&got).enumerate() {
-                            assert_eq!(a.to_bits(), b.to_bits(), "{label}: next norm {index}");
+                    for copy in [false, true] {
+                        // the one dispatch
+                        let mut fused_sum = filled(device, &vec![0xff_u8; count * 4]);
+                        let mut fused_normed = filled(device, &vec![0xff_u8; count * 4]);
+                        let mut fused_copy = filled(device, &vec![0xff_u8; count * 2]);
+                        let copy_out = copy.then_some(&mut fused_copy);
+                        let dispatch = if next {
+                            kernels.gemma4_post_norm_f32(
+                                shape,
+                                &x_buffer,
+                                &weight_buffer,
+                                &h_buffer,
+                                &mut fused_sum,
+                                scale,
+                                Some((&next_buffer, &mut fused_normed)),
+                                copy_out,
+                            )
+                        } else {
+                            kernels.gemma4_post_norm_f32(
+                                shape,
+                                &x_buffer,
+                                &weight_buffer,
+                                &h_buffer,
+                                &mut fused_sum,
+                                scale,
+                                None::<(&MetalBuffer, &mut MetalBuffer)>,
+                                copy_out,
+                            )
+                        };
+                        device
+                            .run(&[dispatch.expect("a post norm")])
+                            .expect("it runs");
+                        let label =
+                            format!("{rows}x{columns} scale {scale:?} next {next} copy {copy}");
+                        if copy {
+                            assert_eq!(
+                                fused_copy.as_bytes(),
+                                converted.as_bytes(),
+                                "{label}: the half copy"
+                            );
                         }
+                        let (want, got) = (read_f32s(&sum), read_f32s(&fused_sum));
+                        assert!(
+                            want.iter().all(|value| value.is_finite()),
+                            "{label}: finite"
+                        );
+                        for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{label}: sum {index}");
+                        }
+                        if next {
+                            let (want, got) = (read_f32s(&next_normed), read_f32s(&fused_normed));
+                            for (index, (a, b)) in want.iter().zip(&got).enumerate() {
+                                assert_eq!(a.to_bits(), b.to_bits(), "{label}: next norm {index}");
+                            }
+                        }
+                        checked += 1;
                     }
-                    checked += 1;
                 }
             }
         }
     }
-    assert_eq!(checked, 48);
+    assert_eq!(checked, 96);
 }
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**

@@ -221,9 +221,37 @@ fn prompt_rows(
                 (&query, &buffers.tables[seat]),
                 (&buffers.keys, &buffers.values),
                 &mut output,
+                None::<&mut MetalBuffer>,
             )
             .expect("a dispatch")])
         .expect("it runs");
+    // the variant that also writes the half copy the output product reads: the same floats, and the copy
+    // `f32_to_f16` of them
+    let mut copied = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+    let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
+    device
+        .run(&[kernels
+            .gemma4_attention_prompt(
+                shape,
+                (&query, &buffers.tables[seat]),
+                (&buffers.keys, &buffers.values),
+                &mut copied,
+                Some(&mut copy),
+            )
+            .expect("a dispatch")])
+        .expect("it runs");
+    assert_eq!(
+        output.as_bytes(),
+        copied.as_bytes(),
+        "the floats with the copy"
+    );
+    let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
+    device
+        .run(&[kernels
+            .convert_f16(queries.len() as u32, &output, &mut converted)
+            .expect("a conversion")])
+        .expect("it runs");
+    assert_eq!(copy.as_bytes(), converted.as_bytes(), "the half copy");
     read_f32s(&output)
 }
 
@@ -907,7 +935,8 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 #[test]
 #[ignore = "a timing diagnostic"]
 fn gemma4_prompt_walk_speed() {
-    const POSITIONS: usize = 32_768;
+    const POSITIONS: usize = 131_072;
+    const WINDOW_32K: usize = 32_768;
     const PASS: usize = 512;
     let opened = open!();
     let (shape, rows) = layout(5, 5, 1);
@@ -918,9 +947,10 @@ fn gemma4_prompt_walk_speed() {
     let buffers = PoolBuffers::new(&opened.device, &pool);
     for (label, layer, first) in [
         ("full, start", full, 0),
-        ("full, middle", full, POSITIONS / 2 - PASS),
-        ("full, end", full, POSITIONS - PASS),
-        ("sliding, end", sliding, POSITIONS - PASS),
+        ("full, middle", full, WINDOW_32K / 2 - PASS),
+        ("full, end", full, WINDOW_32K - PASS),
+        ("sliding, end", sliding, WINDOW_32K - PASS),
+        ("full, 120K", full, 122_880 - PASS),
     ] {
         let queries = queries(PASS, layer, 0x77);
         let queries = &queries[..];
@@ -938,6 +968,7 @@ fn gemma4_prompt_walk_speed() {
                         (&query, &buffers.tables[0]),
                         (&buffers.keys, &buffers.values),
                         &mut output,
+                        None::<&mut MetalBuffer>,
                     )
                     .expect("a dispatch")])
                 .expect("it runs");

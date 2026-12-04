@@ -271,6 +271,8 @@ struct ChunkPipelines {
 struct Gemma4AttentionPipelines {
     width: u32,
     prompt: MetalPipeline,
+    /// [`Self::prompt`] that also writes the half copy of its output.
+    prompt_half: MetalPipeline,
     partials: MetalPipeline,
     /// The decode partials of a pass of at most [`GEMMA4_SPREAD_ROWS_MOST`] rows: a threadgroup a KV head, its SIMD
     /// groups the chunk's value columns (the same bits as [`Self::partials`]).
@@ -549,8 +551,9 @@ pub struct KernelSet {
     fill_u32: MetalPipeline,
     rms_norm_f32: MetalPipeline,
     residual_rms_norm_f32: MetalPipeline,
-    /// `gemma4_post_norm_f32` and its three variants: plain, `NEXT`, `SCALED`, both.
-    gemma4_post_norm: [MetalPipeline; 4],
+    /// `gemma4_post_norm_f32`'s eight variants, at `half * 4 + scaled * 2 + next`: plain, `NEXT`, `SCALED`, both, then
+    /// the same four writing the half copy.
+    gemma4_post_norm: [MetalPipeline; 8],
     /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone.
     gemma4_head_norm: [MetalPipeline; 3],
     residual_rms_norm_f16_f32: MetalPipeline,
@@ -584,7 +587,7 @@ pub struct KernelSet {
     encoder_rotary_f32: MetalPipeline,
     kv_append_rows_f16: MetalPipeline,
     encoder_elementwise_f32: MetalPipeline,
-    gemma4_gelu_gate_f32: MetalPipeline,
+    gemma4_gelu_gate_f32: [MetalPipeline; 2],
     #[cfg(test)]
     gemma4_rotary_f32: MetalPipeline,
     #[cfg(test)]
@@ -900,6 +903,9 @@ impl KernelSet {
                             Ok(Gemma4AttentionPipelines {
                                 width,
                                 prompt: pipeline(&format!("gemma4_attention_prompt_{width}"))?,
+                                prompt_half: pipeline(&format!(
+                                    "gemma4_attention_prompt_f16_{width}"
+                                ))?,
                                 partials: pipeline(&format!("gemma4_attention_partials_{width}"))?,
                                 partials_spread: pipeline(&format!(
                                     "gemma4_attention_partials_spread_{width}"
@@ -1052,6 +1058,10 @@ impl KernelSet {
                 pipeline("gemma4_post_norm_next_f32")?,
                 pipeline("gemma4_post_norm_scaled_f32")?,
                 pipeline("gemma4_post_norm_scaled_next_f32")?,
+                pipeline("gemma4_post_norm_f16_f32")?,
+                pipeline("gemma4_post_norm_next_f16_f32")?,
+                pipeline("gemma4_post_norm_scaled_f16_f32")?,
+                pipeline("gemma4_post_norm_scaled_next_f16_f32")?,
             ],
             residual_rms_norm_f16_f32: pipeline("residual_rms_norm_f16_f32")?,
             rms_norm_f16_f32: pipeline("rms_norm_f16_f32")?,
@@ -1085,7 +1095,10 @@ impl KernelSet {
             encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
             kv_append_rows_f16: pipeline("kv_append_rows_f16")?,
             encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
-            gemma4_gelu_gate_f32: pipeline("gemma4_gelu_gate_f32")?,
+            gemma4_gelu_gate_f32: [
+                pipeline("gemma4_gelu_gate_f32")?,
+                pipeline("gemma4_gelu_gate_f16_f32")?,
+            ],
             #[cfg(test)]
             gemma4_rotary_f32: pipeline("gemma4_rotary_f32")?,
             #[cfg(test)]
@@ -1335,7 +1348,8 @@ impl KernelSet {
     /// **Gemma 4's GELU-tanh gate**: `output[i] = gelu_tanh(gate[i]) · other[j]` over `shape`'s values, `j = i`, or
     /// with `other_rows` `(width, stride)` element `i % width` of row `i / width` of an operand whose rows are `stride`
     /// values apart (one layer's rows of the per-layer input). Every value is its own, so a value's bits are the same
-    /// in any count.
+    /// in any count. Under `half` each value is also written as its half copy (`f32_to_f16`'s rounding of the same float),
+    /// the copy the next matrix-unit product reads in place of a conversion.
     pub fn gemma4_gelu_gate_f32<'a>(
         &'a self,
         shape: ElementwiseShape,
@@ -1343,6 +1357,7 @@ impl KernelSet {
         gate: impl KernelInput<'a>,
         other: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let (width, stride) = other_rows.unwrap_or((0, 0));
         let other_bytes = match other_rows {
@@ -1364,15 +1379,24 @@ impl KernelSet {
         at_least("gate", gate.byte_len(), shape.bytes())?;
         at_least("other", other.byte_len(), other_bytes)?;
         at_least("output", output.byte_len(), shape.bytes())?;
-        let threads =
-            ELEMENTWISE_THREADS.min(self.gemma4_gelu_gate_f32.max_threads_per_threadgroup());
+        let pipeline = &self.gemma4_gelu_gate_f32[usize::from(half.is_some())];
+        let half = match half {
+            Some(half) => {
+                at_least("half copy", half.byte_len(), shape.bytes() / 2)?;
+                half.bind()
+            }
+            // the variant without the copy writes none
+            None => MetalBinding::Inline(vec![0; 2]),
+        };
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
         Ok(MetalDispatch::checked(
-            &self.gemma4_gelu_gate_f32,
+            pipeline,
             vec![
                 gate.bind(),
                 other.bind(),
                 output.bind(),
                 MetalBinding::Inline(words(&[shape.count(), width, stride])),
+                half,
             ],
             [(shape.count() as usize).div_ceil(threads), 1, 1],
             [threads, 1, 1],
@@ -1459,6 +1483,8 @@ impl KernelSet {
     /// same threadgroup width, each product and sum rounded on its own
     /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). A row of at most eight columns a thread is held in
     /// registers, every read issued before the first reduction; a wider one is walked by the loop. Contiguous rows.
+    /// Under `half` the value the next product reads (the next norm under `next`, else the sum) is also written as its
+    /// half copy, `f32_to_f16`'s rounding of the same float.
     #[allow(clippy::too_many_arguments)]
     pub fn gemma4_post_norm_f32<'a, W: KernelInput<'a>, N: KernelOutput<'a>>(
         &'a self,
@@ -1469,6 +1495,7 @@ impl KernelSet {
         sum: impl KernelOutput<'a>,
         scale: Option<f32>,
         next: Option<(W, N)>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         if shape.input_stride() != shape.columns() {
             return Err(MetalError::InvalidShape {
@@ -1480,8 +1507,17 @@ impl KernelSet {
         at_least("weight", weight.byte_len(), shape.weight_bytes())?;
         at_least("h", h.byte_len(), shape.matrix_bytes())?;
         at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
-        let pipeline =
-            &self.gemma4_post_norm[usize::from(scale.is_some()) * 2 + usize::from(next.is_some())];
+        let pipeline = &self.gemma4_post_norm[usize::from(half.is_some()) * 4
+            + usize::from(scale.is_some()) * 2
+            + usize::from(next.is_some())];
+        let half = match half {
+            Some(half) => {
+                at_least("half copy", half.byte_len(), shape.matrix_bytes() / 2)?;
+                half.bind()
+            }
+            // a variant without the copy writes none
+            None => MetalBinding::Inline(vec![0; 2]),
+        };
         let (next_weight, normed) = match next {
             Some((next_weight, normed)) => {
                 at_least("next weight", next_weight.byte_len(), shape.weight_bytes())?;
@@ -1520,6 +1556,7 @@ impl KernelSet {
                     shape.epsilon().to_bits(),
                     scale.unwrap_or(1.0).to_bits(),
                 ])),
+                half,
             ],
             [shape.rows() as usize, 1, 1],
             [threads, 1, 1],
@@ -3849,6 +3886,7 @@ impl KernelSet {
         (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
         (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
         output: impl KernelOutput<'a>,
+        half: Option<impl KernelOutput<'a>>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_prompt")?;
         Self::admit_gemma4_reads(
@@ -3858,8 +3896,21 @@ impl KernelSet {
             (keys.byte_len(), values.byte_len()),
         )?;
         at_least("output", output.byte_len(), shape.query_bytes())?;
+        let pipeline = if half.is_some() {
+            &entry.prompt_half
+        } else {
+            &entry.prompt
+        };
+        let half = match half {
+            Some(half) => {
+                at_least("half copy", half.byte_len(), shape.query_bytes() / 2)?;
+                half.bind()
+            }
+            // the variant without the copy writes none
+            None => MetalBinding::Inline(vec![0; 2]),
+        };
         Ok(MetalDispatch::checked(
-            &entry.prompt,
+            pipeline,
             vec![
                 query.bind(),
                 keys.bind(),
@@ -3876,6 +3927,7 @@ impl KernelSet {
                     shape.paging().block_positions(),
                 ])),
                 MetalBinding::Inline(words(&shape.reading_words())),
+                half,
             ],
             // a threadgroup a head's sixteen rows, its four SIMD groups sharing them
             [
@@ -3883,7 +3935,7 @@ impl KernelSet {
                 (shape.tokens() as usize).div_ceil(16),
                 1,
             ],
-            [fixed_threads(&entry.prompt, 4 * SIMD_WIDTH)?, 1, 1],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 

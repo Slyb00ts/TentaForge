@@ -1342,6 +1342,65 @@ inline void chunk_values_at(thread const half (&p)[2][16], thread const Ref (&re
     chunk_values_ops(p, v, fm, fn, exchange, o);
 }
 
+// **Gemma 4's prompt walk reads a column group's values half a group ahead** (2026-12-04): the value operands of sub-block
+// `sb` of group `c` (element group (ik * 2 + nn) * 2 + ri), loaded while the sub-block before them runs its ops
+// (`chunk_values_sub_op`, `chunk_values_ops`' two ops of that sub-block in their order from zero), so no bit moves. The
+// walk at the end of a 32K window went from 9.1-9.4 to 8.8-8.9 ms (`gemma4_prompt_walk_speed`). A whole group ahead, on
+// four or eight SIMD groups, spilled and lost 20 to 25 %; the keys ahead in the scores (`KeysAhead`) lost 15 %.
+template <typename Ref>
+inline void chunk_values_sub_load(thread const Ref (&refs)[2][2][2], uint fn, uint c, uint sb, thread half4 (&v)[8]) {
+    #pragma unroll
+    for (uint ik = 0; ik < 2; ++ik) {
+        #pragma unroll
+        for (uint nn = 0; nn < 2; ++nn) {
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+#ifndef ATTENTION_PROBE_NO_VALUE_LOADS
+                v[(ik * 2 + nn) * 2 + ri] = chunk_load4(refs[sb][ik][ri], c * 32 + nn * 16 + fn);
+#else
+                v[(ik * 2 + nn) * 2 + ri] = half4(half(fn), half(c), half(nn), half(ri + ik + sb));
+#endif
+            }
+        }
+    }
+}
+
+// The two sixteen-key ops of sub-block `sb` into `o`, in their order.
+inline void chunk_values_sub_op(thread const half (&p)[2][16], thread const half4 (&v)[8], uint sb, uint fm, uint fn,
+                                Exchange exchange, thread float (&o)[16]) {
+    constexpr auto descriptor_o = matmul2d_descriptor(
+        16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor_o, execution_simdgroup> op_o;
+    #pragma unroll
+    for (uint ik = 0; ik < 2; ++ik) {
+        half value_hand[16];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            value_hand[i * 4 + 0] = v[ik * 4 + i].x;
+            value_hand[i * 4 + 1] = v[ik * 4 + i].y;
+            value_hand[i * 4 + 2] = v[ik * 4 + i].z;
+            value_hand[i * 4 + 3] = v[ik * 4 + i].w;
+        }
+        half p_hand[8];
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            p_hand[i] = p[sb][ik * 8 + i];
+        }
+        auto va = op_o.get_left_input_cooperative_tensor<half, half, float>();
+        auto vb = op_o.get_right_input_cooperative_tensor<half, half, float>();
+        auto vc = op_o.get_destination_cooperative_tensor<decltype(va), decltype(vb), float>();
+        operand_in<OPERAND_A16>(va, p_hand, exchange, fm, fn);
+        operand_in<OPERAND_C>(vb, value_hand, exchange, fm, fn);
+#ifndef ATTENTION_PROBE_NO_VALUE_OPS
+        result_in(vc, o, exchange, fm, fn);
+        op_o.run(va, vb, vc);
+        result_out(vc, o, exchange, fm, fn);
+#else
+        o[ik] += float(vb[0]) + float(va[0]);
+#endif
+    }
+}
+
 // The query fragment of a lane's two rows: row r of the fragment is the query `row_query(r)`
 // points at (a token of a head for the prompt, a head of a KV head for a decode row).
 template <uint D>
@@ -2189,7 +2248,9 @@ inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, devic
 // Under the hand layout the rows' query fragments live once in threadgroup memory (2026-12-04, 16 KB at width 512), each lane reading its own
 // eight halves of a step as it scores: held in every lane's registers they took 128 of them, and the walk at 32K
 // positions ran 2.2 times slower (`gemma4_prompt_walk_speed`); the same halves, so the same scores.
-template <uint D>
+// Under HALF each output value is also written as the half copy the output product reads (`f32_to_f16`'s rounding of
+// the same float), at the same element of `half_output`.
+template <uint D, bool HALF>
 kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     device const uchar *keys [[buffer(1)]],
                                     device const uchar *values [[buffer(2)]],
@@ -2197,6 +2258,7 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     device const uint *table [[buffer(4)]],
                                     constant PagedAttentionParams &params [[buffer(5)]],
                                     constant Gemma4Reading &reading [[buffer(6)]],
+                                    device half *half_output [[buffer(7)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -2315,10 +2377,29 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
             }
             typename decltype(rows)::ValueRef value_refs[2][2][2];
             chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
+            half4 v_next[8];
+            chunk_values_sub_load(value_refs, fn, own_first, 0, v_next);
             #pragma unroll
             for (uint c = 0; c < OWN_GROUPS; ++c) {
                 float o[16];
-                chunk_values_at<D>(p, value_refs, fm, fn, own_first + c, exchange, o);
+                #pragma unroll
+                for (uint e = 0; e < 16; ++e) {
+                    o[e] = 0.0f;
+                }
+                #pragma unroll
+                for (uint sb = 0; sb < 2; ++sb) {
+                    half4 v_now[8];
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) {
+                        v_now[i] = v_next[i];
+                    }
+                    if (sb == 0) {
+                        chunk_values_sub_load(value_refs, fn, own_first + c, 1, v_next);
+                    } else if (c + 1 < OWN_GROUPS) {
+                        chunk_values_sub_load(value_refs, fn, own_first + c + 1, 0, v_next);
+                    }
+                    chunk_values_sub_op(p, v_now, sb, fm, fn, exchange, o);
+                }
                 #pragma unroll
                 for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
@@ -2348,7 +2429,12 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                 for (uint nn = 0; nn < 2; ++nn) {
                     float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0], accumulated[c][nn * 8 + ri * 4 + 1],
                                       accumulated[c][nn * 8 + ri * 4 + 2], accumulated[c][nn * 8 + ri * 4 + 3]);
-                    *(device float4 *)(destination + (own_first + c) * 32 + nn * 16 + fn) = v * inverse;
+                    const float4 value = v * inverse;
+                    *(device float4 *)(destination + (own_first + c) * 32 + nn * 16 + fn) = value;
+                    if (HALF) {
+                        *(device half4 *)(half_output + (ulong(row_token[ri]) * query_heads + head) * D +
+                                          (own_first + c) * 32 + nn * 16 + fn) = half4(value);
+                    }
                 }
             }
         }
@@ -2535,14 +2621,17 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
         device const uint *table [[buffer(4)]], constant ChunkParams &params [[buffer(5)]],          \
         constant Gemma4Reading &reading [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]], \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
-#define GEMMA4_ATTENTION_INSTANCES(width)                                                            \
-    template [[host_name("gemma4_attention_prompt_" #width)]] kernel void                            \
-    gemma4_attention_prompt<width>(                                                                  \
+#define GEMMA4_ATTENTION_PROMPT(name, width, halves)                                                 \
+    template [[host_name(name)]] kernel void gemma4_attention_prompt<width, halves>(                 \
         device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
         device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                \
         device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]], \
-        constant Gemma4Reading &reading [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]], \
-        uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]); \
+        constant Gemma4Reading &reading [[buffer(6)]], device half *half_output [[buffer(7)]],       \
+        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],       \
+        uint simd_group [[simdgroup_index_in_threadgroup]]);
+#define GEMMA4_ATTENTION_INSTANCES(width)                                                            \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_" #width, width, false)                        \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_f16_" #width, width, true)                     \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_" #width, width, false)                    \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_spread_" #width, width, true)
 GEMMA4_ATTENTION_INSTANCES(256)

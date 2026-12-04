@@ -667,6 +667,29 @@ impl DenseEngine {
         })
     }
 
+    /// Whether a product of `plane` over `rows` held in memory reads the half copy of its input ([`Self::encode_product`]'s
+    /// road for it): the kernel that writes that input may then write the copy itself and set `half_given`. A wrong
+    /// answer costs only time: a copy no product reads is a write too many, and a product given none converts.
+    pub(super) fn arena_product_reads_half(&self, plane: Plane, rows: u32) -> bool {
+        let int8 = self.i8.as_ref().is_some_and(|i8| {
+            !(self.rows_mode || (rows < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows))
+                && i8.planes.contains_key(&plane.offset)
+        });
+        let (Ok(format), Ok(columns)) = (format_of(plane.kind), u32::try_from(plane.columns))
+        else {
+            return false;
+        };
+        if int8 || !self.matrix_decode {
+            return false;
+        }
+        if self.kernels.nax_decode_serves(format, columns)
+            && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
+        {
+            return !self.kernels.nax_decode_reads_f32(format);
+        }
+        self.kernels.mpp_gemm_serves(format, rows, columns)
+    }
+
     /// **Encodes `output = input · planeᵀ`** with the plane read from the arena held in memory, or
     /// — for a streamed layer — from the staging slot its unit was staged into.
     #[allow(clippy::too_many_arguments)]
