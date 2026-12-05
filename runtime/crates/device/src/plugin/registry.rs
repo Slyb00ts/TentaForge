@@ -210,6 +210,10 @@ fn declares(
         CapabilityPredicate::SampledSoftCap => {
             capabilities.sampled_soft_cap && capabilities.sampled_rows
         }
+        // A handle at its own end is a group 28 handle: declared only beside that group (ABI 73).
+        CapabilityPredicate::PrefixAtOwnEnd => {
+            capabilities.prefix_at_own_end && capabilities.cache_sharing
+        }
         // A run of prompt chunks is group 31's chunks of one seat: declared only beside it (ABI 72).
         CapabilityPredicate::PromptChunkRun => {
             capabilities.prompt_chunk_run && capabilities.batched_prefill

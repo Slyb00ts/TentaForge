@@ -3219,6 +3219,9 @@ struct ScriptedSteps {
     snapshot_in_pass: bool,
     /// The store promises exact cuts on its grid (`SnapshotStore::cut_exact`); no real backend does yet.
     snapshot_cut_exact: bool,
+    /// **Its handles attach only at their own end with no store** (ABI 73, a ring's handles): what the plugin executor
+    /// answers for a device declaring `prefix-at-own-end` and a model whose layers name a window.
+    at_own_end: bool,
     /// How many drops the backend refuses before it takes them again (critic L5).
     refuse_drops: usize,
     /// **Whether it writes several seats' prompt chunks in one call** (ABI 30, ADR-0058), and every
@@ -3558,6 +3561,7 @@ impl ScriptedSteps {
             snapshot_grid: PREFILL_CHUNK,
             snapshot_in_pass: false,
             snapshot_cut_exact: false,
+            at_own_end: false,
             refuse_drops: 0,
             packs_prefill: false,
             prefill_calls: Vec::new(),
@@ -3864,6 +3868,13 @@ impl ScriptedSteps {
     /// Offers a recurrent snapshot store of `pages` pages (ADR-0053): with `not_rewinding`, every
     /// published handle is a snapshot that stands at its own end, published only while the seat
     /// stands exactly there and attached only there.
+    /// Shares blocks whose handles attach only at their own end (ABI 73): a ring's handles.
+    fn sharing_at_own_end(mut self) -> Self {
+        self.shares = true;
+        self.at_own_end = true;
+        self
+    }
+
     fn snapshotting(mut self, pages: usize) -> Self {
         self.shares = true;
         self.snapshot_pages = Some(pages);
@@ -5251,6 +5262,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 cut_exact: self.snapshot_cut_exact,
             }
         })
+    }
+
+    fn attaches_at_own_end(&self) -> bool {
+        self.snapshot_store().is_some() || (self.at_own_end && self.rewinds)
     }
 
     fn pin_seat(&mut self, slot: tenta_executor::slot::RequestSlotId, pinned: bool) {
@@ -21552,6 +21567,85 @@ fn a_recurrent_seat_publishes_a_snapshot_and_a_hit_attaches_exactly_there() {
     assert_eq!(second.committed_tokens(), first.committed_tokens());
     let counts = world.runtime.prefix_cache_counts().expect("a live cache");
     assert_eq!((counts.hits, counts.reused_tokens), (1, positions as u64));
+}
+
+/// **The plugin executor takes the end rule by ABI 73 only beside group 28, on a device declaring `prefix-at-own-end`,
+/// for a model whose layers name a window** (the amendment's decision 2): each condition alone answers `false`.
+///
+/// **Mutation.** Drop any one of the three conditions from `execute::own_end_offered`: a row flips.
+#[test]
+fn the_end_rule_is_offered_beside_sharing_on_the_predicate_for_a_windowed_model() {
+    use tenta_device::plugin::groups::CapabilityPredicate;
+    let declared = 1_u64 << CapabilityPredicate::PrefixAtOwnEnd.bit();
+    let other = 1_u64 << CapabilityPredicate::CacheSharing.bit();
+    for (sharing, predicates, windowed, offered) in [
+        (true, declared | other, true, true),
+        (false, declared | other, true, false),
+        (true, other, true, false),
+        (true, declared | other, false, false),
+    ] {
+        assert_eq!(
+            crate::execute::own_end_offered(sharing, predicates, windowed),
+            offered,
+            "{sharing} {predicates:#x} {windowed}"
+        );
+    }
+}
+
+/// **A ring's handles attach only at their own end, by the snapshot rule with no store** (ABI 73, ADR-0013 amendment of
+/// 2026-12-05 on handles at their own end): a prompt published at its last chunk point is attached there by its repeat,
+/// and a prompt that shares only a beginning shorter than that handle (a chunk of it) attaches nothing, where a tree of blocks attaches
+/// the shared chunk inside the handle.
+///
+/// **Mutation.** Leave `attaching_at_own_end` out of `note_snapshot_store`, or answer `attaches_at_own_end` from the
+/// store alone in the fixture: the branching prompt attaches inside the handle and this fails.
+#[test]
+fn a_rings_handle_attaches_only_at_its_own_end() {
+    // shares the first half of the long prompt only, then goes another way
+    let branch = || {
+        let content = format!("{}{}", "Witaj ".repeat(40), "Halo ".repeat(80));
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+    };
+    let run = |steps: ScriptedSteps| {
+        let mut world = ConcurrentWorld::over(steps).expect("a one-seat world");
+        let first = run_one(&mut world, &long_generation()).expect("the first request is answered");
+        let published = share_words(&world, "publish");
+        run_one(&mut world, &unrelated_generation()).expect("the unrelated request is answered");
+        run_one(&mut world, &branch()).expect("the branching request is answered");
+        let branched = share_words(&world, "attach");
+        run_one(&mut world, &unrelated_generation()).expect("the unrelated request is answered");
+        let repeat = run_one(&mut world, &long_generation()).expect("the repeat is answered");
+        assert_eq!(repeat.committed_tokens(), first.committed_tokens());
+        (
+            first.prompt_tokens(),
+            published,
+            branched,
+            share_words(&world, "attach"),
+        )
+    };
+    let (prompt, published, branched, attached) =
+        run(ScriptedSteps::new(vec![0; 64]).sharing_at_own_end());
+    let end = prompt - prompt % PREFILL_CHUNK;
+    assert!(end >= PREFILL_CHUNK, "the prompt holds a whole chunk");
+    assert_eq!(
+        published.iter().map(|(_, _, at)| *at).collect::<Vec<_>>(),
+        vec![end],
+        "one handle, at the prompt's last chunk point"
+    );
+    assert!(
+        branched.is_empty(),
+        "a ring's handle was attached short of its end: {branched:?}"
+    );
+    assert_eq!(
+        attached.last().map(|(handle, _, at)| (*handle, *at)),
+        Some((published[0].0, end)),
+        "the repeat attaches the handle at its end"
+    );
+    let (_, _, blocks_branched, _) = run(ScriptedSteps::new(vec![0; 64]).sharing_blocks());
+    assert!(
+        !blocks_branched.is_empty(),
+        "a tree of blocks attaches the shared beginning inside a handle"
+    );
 }
 
 /// **A store that snapshots inside a pass publishes at its grid, not at the pass** (ABI 34): the

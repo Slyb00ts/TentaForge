@@ -1206,9 +1206,13 @@ pub struct SharedPrefixes {
     /// The tier a chain leaving the device is offered to (ADR-0052 decision 9).
     below: Box<dyn PrefixBlockTier>,
     /// **The snapshot store's pages and one page's bytes, when every handle of this tree carries a
-    /// recurrent snapshot** (ADR-0053): the tree of a model whose seats cannot rewind. `None` is
-    /// ADR-0052's tree of blocks alone.
+    /// recurrent snapshot** (ADR-0053): the tree of a model whose seats cannot rewind. `None` for every
+    /// other tree: the page budget is group 29's alone.
     snapshots: Option<(usize, u64)>,
+    /// **Every handle of this tree attaches only at its own end** (ADR-0053 decision 4; ADR-0013 amendment of 2026-12-05
+    /// on handles at their own end): a tree of snapshots, or of a ring's handles. Publications at the chunk that ends
+    /// there, lookups at a handle's end, prompts weighed where they will attach. `false` is ADR-0052's tree of blocks.
+    at_own_end: bool,
     /// Handles whose drop the backend refused, asked again before the next publication or eviction.
     parked_drops: Vec<u64>,
     /// **The requests still prefilling a prompt they will publish** (TF-P02-120), registered by
@@ -1268,6 +1272,7 @@ impl SharedPrefixes {
             counts: PrefixCacheCounts::default(),
             below: Box::new(DropTier),
             snapshots: None,
+            at_own_end: false,
             parked_drops: Vec::new(),
             leaders: Vec::new(),
             next_leader: 1,
@@ -1482,7 +1487,7 @@ impl SharedPrefixes {
                 .take_while(|(mine, theirs)| mine == theirs)
                 .count();
             for &owed in &leader.owed {
-                let positions = if self.snapshots.is_some() {
+                let positions = if self.at_own_end {
                     let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
                     let on_grid = chunk > 0 && owed.is_multiple_of(chunk) && owed >= chunk;
                     let reachable = owed <= common
@@ -1520,12 +1525,21 @@ impl SharedPrefixes {
     /// publication into a full store gives back the handle used longest ago first.
     pub fn holding_snapshots(&mut self, pages: usize, page_bytes: u64) {
         self.snapshots = Some((pages, page_bytes));
+        self.at_own_end = true;
     }
 
-    /// Whether this tree's handles carry recurrent snapshots.
+    /// **This tree's handles attach only at their own end and hold no page** (ABI 73, ADR-0013 amendment of 2026-12-05
+    /// on handles at their own end): a ring's handles, whose sliding lanes keep only the window behind their end. The
+    /// rule of [`Self::holding_snapshots`] with no page budget: a handle's blocks are the pool's, given back by the
+    /// tree's ordinary eviction.
+    pub fn attaching_at_own_end(&mut self) {
+        self.at_own_end = true;
+    }
+
+    /// Whether this tree's handles attach only at their own end: recurrent snapshots or a ring's handles.
     #[must_use]
-    pub const fn snapshots(&self) -> bool {
-        self.snapshots.is_some()
+    pub const fn at_own_end(&self) -> bool {
+        self.at_own_end
     }
 
     /// **The handles to give back before one more snapshot of `scope` is published**: none while
@@ -1574,11 +1588,14 @@ impl SharedPrefixes {
     }
 
     /// **Whether the snapshot store has a page no handle holds** (ADR-0053): a publication that must evict
-    /// nothing lands only then. `false` for a tree of blocks alone.
+    /// nothing lands only then. `true` for a tree at its own end with no page budget (a ring's handles), `false` for a
+    /// tree of blocks alone.
     #[must_use]
     pub(crate) fn spare_page(&self) -> bool {
-        self.snapshots
-            .is_some_and(|(pages, _)| self.tree.handles() < pages)
+        match self.snapshots {
+            Some((pages, _)) => self.tree.handles() < pages,
+            None => self.at_own_end,
+        }
     }
 
     /// **A handle whose drop the backend refused**, kept to ask again (critic L5): it has left the
@@ -1612,7 +1629,7 @@ impl SharedPrefixes {
         prompt: usize,
         grid: usize,
     ) {
-        if self.snapshots.is_none() {
+        if !self.at_own_end {
             return;
         }
         self.seen.count(keys, prompt, grid);
@@ -1645,7 +1662,7 @@ impl SharedPrefixes {
         prompt: usize,
         grid: usize,
     ) {
-        if self.snapshots.is_none() {
+        if !self.at_own_end {
             return;
         }
         let fingerprint = prompt_fingerprint(&root, keys, prompt);
@@ -1666,7 +1683,7 @@ impl SharedPrefixes {
     /// there. Counts and moves nothing.
     #[must_use]
     pub fn seen_tokens(&self, keys: &[BlockKey], prompt: usize, grid: usize) -> usize {
-        if self.snapshots.is_none() || grid == 0 || !grid.is_multiple_of(SHARED_BLOCK_TOKENS) {
+        if !self.at_own_end || grid == 0 || !grid.is_multiple_of(SHARED_BLOCK_TOKENS) {
             return 0;
         }
         let mut deepest = 0;
@@ -1724,7 +1741,7 @@ impl SharedPrefixes {
             end,
             leader,
         } = want;
-        if self.snapshots.is_none() {
+        if !self.at_own_end {
             return Weight::Wanted;
         }
         if chunk == 0 || point == 0 || !point.is_multiple_of(SHARED_BLOCK_TOKENS) {
@@ -1884,7 +1901,7 @@ impl SharedPrefixes {
         tokens: &[u32],
         chunk: usize,
     ) -> Option<(u64, usize)> {
-        if self.snapshots.is_some() {
+        if self.at_own_end {
             // **Only a handle's own end** (ADR-0053 decision 4): its snapshot stands there and
             // nowhere else. Its end is on the grid by construction; it is checked anyway.
             let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
@@ -1906,7 +1923,7 @@ impl SharedPrefixes {
     /// snapshots counts only a handle's own end, as its lookups do.
     #[must_use]
     pub fn peek(&self, (scope, root): (PrefixScope, BlockKey), tokens: &[u32]) -> usize {
-        if self.snapshots.is_some() {
+        if self.at_own_end {
             let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
             return self
                 .tree
@@ -2008,7 +2025,7 @@ impl SharedPrefixes {
             .tree
             .longest(&(scope, root), tokens)
             .is_some_and(|hit| self.reattached.contains(&hit.handle));
-        let inserted = if self.snapshots.is_some() {
+        let inserted = if self.at_own_end {
             self.tree
                 .insert_ending(&(scope, root), tokens, &keys, handle)
         } else {
@@ -2502,6 +2519,38 @@ mod tests {
             cache.lookup(scope, &tokens[..1024], 256),
             Some((short, 512))
         );
+    }
+
+    /// **A ring's tree takes the same end rule with no page budget** (ABI 73, ADR-0013 amendment of 2026-12-05 on
+    /// handles at their own end): a lookup attaches only a handle's own end, a publication always finds a spare page
+    /// and no handle is ever chosen to give one back; the tree of blocks beside it still attaches inside a handle.
+    ///
+    /// **Mutation.** Leave `attaching_at_own_end` unset, or answer `spare_page` `false` with no budget: a row flips.
+    #[test]
+    fn a_rings_tree_hits_only_a_handles_own_end_and_counts_no_pages() {
+        let scope = keyed(PrefixScope::All);
+        let tokens: Vec<u32> = (0..2000).collect();
+        let mut blocks = SharedPrefixes::new();
+        let handle = blocks.mint();
+        assert!(blocks.published(scope, &tokens[..1024], handle).is_empty());
+        assert_eq!(
+            blocks.lookup(scope, &tokens[..1000], 256),
+            Some((handle, 768)),
+            "a tree of blocks attaches inside a handle"
+        );
+        let mut ring = SharedPrefixes::new();
+        ring.attaching_at_own_end();
+        assert!(ring.at_own_end());
+        let long = ring.mint();
+        assert!(ring.published(scope, &tokens[..1024], long).is_empty());
+        assert_eq!(ring.lookup(scope, &tokens[..1500], 256), Some((long, 1024)));
+        assert_eq!(ring.lookup(scope, &tokens[..1000], 256), None);
+        for at in [256, 512, 768] {
+            let handle = ring.mint();
+            assert!(ring.published(scope, &tokens[..at], handle).is_empty());
+        }
+        assert!(ring.spare_page(), "a ring's handles hold blocks, not pages");
+        assert!(ring.snapshot_room(PrefixScope::All).is_empty());
     }
 
     /// The weighing of one point of `tokens`, a prompt opened as leader `leader`: whether it is

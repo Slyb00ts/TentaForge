@@ -2946,6 +2946,35 @@ fn sampled_soft_cap_is_declared_only_beside_sampled_rows() {
 }
 
 #[test]
+fn prefix_at_own_end_is_declared_only_beside_cache_sharing() {
+    let scopes = crate::compliance::ConfirmedScopes::new();
+    let class = crate::descriptor::AdapterClass::Programmable;
+    for (cache_sharing, prefix_at_own_end, held) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let mut capabilities = crate::DeviceCapabilities::minimal();
+        capabilities.cache_sharing = cache_sharing;
+        capabilities.prefix_at_own_end = prefix_at_own_end;
+        assert_eq!(
+            predicates_of(&capabilities, &scopes, &class, &[])
+                .holds(CapabilityPredicate::PrefixAtOwnEnd),
+            held,
+            "sharing {cache_sharing} declared {prefix_at_own_end}"
+        );
+    }
+    assert!(!crate::DeviceCapabilities::minimal().prefix_at_own_end);
+    assert!(
+        crate::plugin::groups::PLUGIN_FUNCTION_GROUPS
+            .iter()
+            .flat_map(|entry| entry.functions())
+            .all(|function| function.required_when() != Some(CapabilityPredicate::PrefixAtOwnEnd))
+    );
+    assert_eq!(CapabilityPredicate::PrefixAtOwnEnd.bit(), 60);
+}
+
+#[test]
 fn opened_identity_capability_is_read_off_its_own_flag() {
     // W07.
     let scopes = crate::compliance::ConfirmedScopes::new();
@@ -2989,10 +3018,10 @@ fn opened_identity_capability_is_read_off_its_own_flag() {
         Ok(u64::from(u32::MAX))
     );
     assert_eq!(
-        PredicateSet::from_bits((1 << 60) - 1).map(PredicateSet::bits),
-        Ok((1 << 60) - 1)
+        PredicateSet::from_bits((1 << 61) - 1).map(PredicateSet::bits),
+        Ok((1 << 61) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 60).is_err());
+    assert!(PredicateSet::from_bits(1 << 61).is_err());
     assert_eq!(
         PredicateSet::from_bits((1 << 31) - 1).map(PredicateSet::bits),
         Ok((1 << 31) - 1)
@@ -3246,7 +3275,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(72),
+        supported: AbiVersion(73),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3396,9 +3425,11 @@ fn abi33_refuses_other_versions() {
         // 2352 bytes is refused by its version, an ABI 70 table of 2352 by its size. (The array stays at its length: the
         // test's frame holds every case's tables.) ABI 71 (the soft-cap word) changes no table size. ABI 72 appends group
         // 48's wrapper (`PluginTables` 2368 -> 2392 bytes): an ABI 71 table of 2368 bytes is refused by its version, an ABI
-        // 72 table of 2368 by its size.
+        // 72 table of 2368 by its size. ABI 73 (the handle at its own end) changes no table size: an ABI 72 table of 2392
+        // bytes is refused by its version, an ABI 73 table of 2368 by its size.
         ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
-        ("v72, 2368 bytes", with(72, 2368), size_mismatch(2368)),
+        ("v72, 2392 bytes", with(72, 2392), mismatch(72)),
+        ("v73, 2368 bytes", with(73, 2368), size_mismatch(2368)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3434,14 +3465,14 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(72, 2392).admit(), Ok(()));
+    assert_eq!(with(73, 2392).admit(), Ok(()));
 }
 
 #[test]
 fn the_conformance_world_does_not_declare_opened_identity() {
     // W12, device-crate part. `tests/abi_conformance.rs` pins 19 predicates and the CPU backend's
     // `probe_reports_no_false_support` names bit 13 as false.
-    assert_eq!(CAPABILITY_PREDICATES.len(), 60);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 61);
     let world = ConformanceWorld::fixed();
     assert_eq!(
         world.expected_predicates,
@@ -4810,8 +4841,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 72);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(72));
+    assert_eq!(PLUGIN_ABI_VERSION, 73);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(73));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -5685,7 +5716,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::OpenedDeviceIdentity;
     assert_eq!(predicate.bit(), 13);
     assert_eq!(predicate.name(), "opened-device-identity");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[13], predicate);
     assert_eq!(
         CapabilityPredicate::ALL[12],
@@ -5795,7 +5826,7 @@ fn model_execution_state_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelExecutionState;
     assert_eq!(predicate.bit(), 14);
     assert_eq!(predicate.name(), "model-execution-state");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[14], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
@@ -5883,7 +5914,7 @@ fn serving_support_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ServingSupport;
     assert_eq!(predicate.bit(), 15);
     assert_eq!(predicate.name(), "serving-support");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[15], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
@@ -5952,7 +5983,7 @@ fn model_step_rows_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelStepRows;
     assert_eq!(predicate.bit(), 16);
     assert_eq!(predicate.name(), "model-step-rows");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[16], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
@@ -6049,7 +6080,7 @@ fn placement_capabilities_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::PlacementCapabilities;
     assert_eq!(predicate.bit(), 17);
     assert_eq!(predicate.name(), "placement-capabilities");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[17], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
@@ -6143,7 +6174,7 @@ fn weight_streaming_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::WeightStreaming;
     assert_eq!(predicate.bit(), 18);
     assert_eq!(predicate.name(), "weight-streaming");
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(CapabilityPredicate::ALL[18], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 48);
@@ -7996,12 +8027,12 @@ fn the_predicate_list_the_enum_and_the_derivation_are_one_set() {
     }
     // Since ABI 30 the mask is a `u64` and the list runs to bit 32 (the batched prefill): a mask of
     // the first thirty-three bits reads back whole, and any bit above it is refused.
-    assert_eq!(CapabilityPredicate::ALL.len(), 60);
+    assert_eq!(CapabilityPredicate::ALL.len(), 61);
     assert_eq!(
-        PredicateSet::from_bits((1 << 60) - 1).map(PredicateSet::bits),
-        Ok((1 << 60) - 1)
+        PredicateSet::from_bits((1 << 61) - 1).map(PredicateSet::bits),
+        Ok((1 << 61) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 60).is_err());
+    assert!(PredicateSet::from_bits(1 << 61).is_err());
 }
 
 #[test]

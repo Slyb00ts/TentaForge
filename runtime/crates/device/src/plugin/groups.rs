@@ -524,6 +524,14 @@ capability_predicates! {
     /// run): `prefill_chunk_run` in group 48, mandatory under it and declared only beside `batched-prefill`. A plugin
     /// that declares it absent is handed one chunk a `prefill_rows` word; a worker-hosted plugin declares it absent.
     PromptChunkRun = 59 => "prompt-chunk-run",
+    /// A prefix handle attaches only at its own end (ABI 73, ADR-0013 amendment of 2026-12-05 on handles at their own
+    /// end): the seat it is published from holds a windowed lane as a ring, so a handle keeps of that lane only the
+    /// blocks its own end reads, and a seat attached at fewer positions would read blocks the handle never held.
+    /// Declared only beside `cache-sharing`; it gates no group. A plugin that declares it publishes and attaches such a
+    /// handle only at its end, and the host takes the rule of a tree of snapshots (publication when the chunk ending there
+    /// lands, a lookup at a handle's end) for every model of that device whose layers name a window. A worker-hosted
+    /// plugin carries it in its capability word as any other bit.
+    PrefixAtOwnEnd = 60 => "prefix-at-own-end",
 }
 
 impl fmt::Display for CapabilityPredicate {

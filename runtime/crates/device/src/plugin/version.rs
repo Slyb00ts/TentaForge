@@ -611,7 +611,16 @@ use std::fmt;
 /// admission. Group 45 stays reserved for the layer-cut prompt pass. No bridge opcode: a worker-hosted plugin declares
 /// the group absent. `PluginTables` grows 2368 -> 2392; conformance checks 60 `prompt-chunk-run-follows-declaration`
 /// and 61 `prompt-chunk-run-answers-the-chunks` (61 checks), 136 opcodes; ABI 71 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 72;
+///
+/// Version 73 (ADR-0013 amendment of 2026-12-05 on handles at their own end) adds the predicate `prefix-at-own-end`
+/// (bit 60, declared only beside `cache-sharing`, gating no group): a device that holds a windowed lane as a ring keeps of
+/// it, in a group 28 handle, only the blocks the handle's own end reads, so the handle attaches only at that end. The host
+/// takes a tree of snapshots' rule for such a model (ADR-0053 decisions 4 and 5: publication when the chunk ending there
+/// lands, a lookup at a handle's end, a publication only where a prompt seen will attach it) from this predicate or from
+/// group 29, one rule with two sources; the snapshot store's page budget stays group 29's alone. No table size, group,
+/// opcode or check changes (`PluginTables` 2392 bytes, 61 checks, 136 opcodes); the worker bridge carries the bit in the
+/// capability word it carries; ABI 72 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 73;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

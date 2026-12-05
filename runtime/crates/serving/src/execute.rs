@@ -1172,6 +1172,19 @@ impl PreparedRows {
 
 /// **Whether a capability blob's predicate bits declare `predicate`**: its mask, `1 << bit()`.
 #[must_use]
+/// **Whether a plugin executor's handles attach only at their own end by ABI 73** (ADR-0013 amendment of 2026-12-05 on
+/// handles at their own end, decision 2): group 28 is offered (`sharing`), the device declares `prefix-at-own-end` and
+/// the model's layers name a window (`windowed`, [`crate::model::AdmittedModel::has_windowed_layers`]). A model with no
+/// window on the same device keeps the tree of blocks.
+pub(crate) const fn own_end_offered(sharing: bool, predicates: u64, windowed: bool) -> bool {
+    sharing
+        && windowed
+        && declares_predicate(
+            predicates,
+            tenta_device::plugin::groups::CapabilityPredicate::PrefixAtOwnEnd,
+        )
+}
+
 pub(crate) const fn declares_predicate(
     predicates: u64,
     predicate: tenta_device::plugin::groups::CapabilityPredicate,
@@ -1928,6 +1941,14 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// (ABI 27 group 29, ADR-0053), or `None`: the default, and every model whose seats rewind.
     fn snapshot_store(&self) -> Option<crate::prefix_cache::SnapshotStore> {
         None
+    }
+
+    /// **Whether this executor's prefix handles attach only at their own end** (ADR-0053 decision 4; ABI 73, ADR-0013
+    /// amendment of 2026-12-05 on handles at their own end): one rule, two sources. A model whose seats cannot rewind
+    /// with a snapshot store (group 29), and a model whose seats rewind on a device declaring `prefix-at-own-end` whose
+    /// layers name a window (a ring's handles keep only the window behind their end). The default is the first.
+    fn attaches_at_own_end(&self) -> bool {
+        self.snapshot_store().is_some()
     }
 
     /// **Publishes `slot`'s first `positions` positions as `handle`**, for `owner` under `scope`
@@ -3168,6 +3189,9 @@ pub struct AdapterModelStepExecutor {
     /// **Whether this executor's seats share prompt prefix blocks** (ABI 26 group 28, ADR-0052):
     /// a model binding, seats that rewind, and `cache-sharing` declared, read once at construction.
     sharing_offered: bool,
+    /// **The device declares `prefix-at-own-end` (ABI 73) and the model's layers name a window**, beside group 28: its
+    /// handles attach only at their own end ([`ModelStepExecutor::attaches_at_own_end`]).
+    own_end_offered: bool,
     /// **Whether the backend declares ABI 41 group 38 `SeatLifecycle`** (ADR-0067), read once at
     /// construction: seats are then taken with `acquire_seat` and given back with `retire_seat`.
     lifecycle_offered: bool,
@@ -3499,6 +3523,7 @@ impl AdapterModelStepExecutor {
             draft_busy: std::cell::Cell::new(false),
             drafter_seat_ask: None,
             sharing_offered: false,
+            own_end_offered: false,
             lifecycle_offered: false,
             pin_offered: false,
             spill_offered: false,
@@ -3670,6 +3695,16 @@ impl AdapterModelStepExecutor {
                 predicates,
                 tenta_device::plugin::groups::CapabilityPredicate::CacheSharing,
             );
+        // **ABI 73's handles at their own end ride group 28**, for a model whose layers name a window: the device holds
+        // its sliding lanes as rings (ADR-0013 amendment of 2026-12-05 on handles at their own end, decision 3).
+        built.own_end_offered = own_end_offered(
+            built.sharing_offered,
+            predicates,
+            built
+                .model
+                .as_deref()
+                .is_some_and(crate::model::AdmittedModel::has_windowed_layers),
+        );
         // **ABI 59's prefix spill rides group 28** (its handles are the ones it spills).
         built.prefix_spill_offered = built.model_binding.is_some()
             && declares_predicate(
@@ -9167,6 +9202,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn snapshot_store(&self) -> Option<crate::prefix_cache::SnapshotStore> {
         self.snapshot_store
+    }
+
+    fn attaches_at_own_end(&self) -> bool {
+        self.snapshot_store.is_some() || self.own_end_offered
     }
 
     fn publish_prefix(
@@ -18206,12 +18245,21 @@ impl ExecutorFlowRuntime {
     /// would publish nothing and miss every lookup in silence. The runtime refuses the cache once,
     /// says why, and asks the backend nothing more.
     fn note_snapshot_store(&self, chunk: usize) {
-        let store = self
+        let (store, at_own_end) = self
             .executor
             .try_borrow()
             .ok()
-            .and_then(|executor| executor.snapshot_store());
+            .map_or((None, false), |executor| {
+                (executor.snapshot_store(), executor.attaches_at_own_end())
+            });
         let Some(store) = store else {
+            // **A ring's handles** (ABI 73): the end rule with no page budget, on the chunk grid a handle stands on.
+            if at_own_end {
+                self.noted_chunk.set(chunk);
+                if let Ok(mut shared) = self.shared.try_borrow_mut() {
+                    shared.attaching_at_own_end();
+                }
+            }
             return;
         };
         if store.grid == 0 || !chunk.is_multiple_of(store.grid) {
@@ -18263,7 +18311,7 @@ impl ExecutorFlowRuntime {
         let Some(key) = self.prefix_key(asking) else {
             return 0;
         };
-        let grid = self.snapshot_grid();
+        let grid = self.own_end_grid();
         self.shared.try_borrow().map_or(0, |shared| {
             // **A tree of snapshots publishes only what was seen twice** (TF-P02-133): the replica
             // that saw a prompt's beginning is where its copy publishes and the next one hits.
@@ -18275,18 +18323,20 @@ impl ExecutorFlowRuntime {
         })
     }
 
-    /// **The grid a snapshot stands on**, when this executor keeps recurrent snapshots and the
-    /// cache is live (ADR-0053), or `None`.
-    fn snapshot_grid(&self) -> Option<usize> {
+    /// **The grid a handle at its own end stands on**, when this executor's handles attach only there and the cache is
+    /// live, or `None`: a snapshot store's grid (ADR-0053), and for a ring's handles (ABI 73) the chunk the last open
+    /// used, which none before the first open.
+    fn own_end_grid(&self) -> Option<usize> {
         if !self.cache_live() {
             return None;
         }
-        self.executor
-            .try_borrow()
-            .ok()
-            .and_then(|executor| executor.snapshot_store())
-            .map(|store| store.grid)
-            .filter(|grid| *grid > 0)
+        let executor = self.executor.try_borrow().ok()?;
+        match executor.snapshot_store() {
+            Some(store) => Some(store.grid),
+            None if executor.attaches_at_own_end() => Some(self.noted_chunk.get()),
+            None => None,
+        }
+        .filter(|grid| *grid > 0)
     }
 
     /// **The grid prompts are counted on** (TF-P02-133): the chunk grid the last open used, so a
@@ -18304,7 +18354,7 @@ impl ExecutorFlowRuntime {
     #[must_use]
     pub fn notes_prompt_arrivals(&self) -> bool {
         // A waiting prompt also refreshes the use of the idle context it continues (whole-context LRU).
-        self.reusing || self.snapshot_grid().is_some()
+        self.reusing || self.own_end_grid().is_some()
     }
 
     /// **A request of `asking` with `tokens` arrived and waits for a seat** (TF-P02-133): counted
@@ -18315,7 +18365,7 @@ impl ExecutorFlowRuntime {
     /// whose next turn is queued keeps its context against another request's eviction while it waits.
     pub fn note_prompt_arrival(&self, asking: RequestIdentity, tokens: &[u32]) {
         self.touch_contexts(asking, tokens);
-        let Some(grid) = self.snapshot_grid() else {
+        let Some(grid) = self.own_end_grid() else {
             return;
         };
         let Some(key) = self.prefix_key(asking) else {
@@ -18329,10 +18379,12 @@ impl ExecutorFlowRuntime {
         let keys = crate::prefix_cache::block_keys(&key.1, tokens);
         let grid = self.noted_grid(grid);
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
-            if let Some(store) = store
-                && !shared.snapshots()
-            {
-                shared.holding_snapshots(store.pages, store.page_bytes);
+            if !shared.at_own_end() {
+                match store {
+                    Some(store) => shared.holding_snapshots(store.pages, store.page_bytes),
+                    // a ring's handles: the grid is the chunk's, so an open noted it already
+                    None => shared.attaching_at_own_end(),
+                }
             }
             shared.note_prompt(key, &keys, tokens.len(), grid);
         }
@@ -18806,7 +18858,7 @@ impl ExecutorFlowRuntime {
             let snapshots = self
                 .shared
                 .try_borrow()
-                .is_ok_and(|shared| shared.snapshots());
+                .is_ok_and(|shared| shared.at_own_end());
             let republished = self
                 .executor
                 .try_borrow_mut()
@@ -21929,7 +21981,7 @@ impl ExecutorFlowRuntime {
         let snapshots = self
             .shared
             .try_borrow()
-            .is_ok_and(|shared| shared.snapshots());
+            .is_ok_and(|shared| shared.at_own_end());
         let store = self.executor.try_borrow().ok()?.snapshot_store()?;
         (snapshots
             && store.cut_exact
@@ -21972,7 +22024,7 @@ impl ExecutorFlowRuntime {
         let snapshots = self
             .shared
             .try_borrow()
-            .map_or(true, |shared| shared.snapshots());
+            .map_or(true, |shared| shared.at_own_end());
         // **A store that snapshots inside a pass** (ABI 34): the grid is the store's, whole blocks
         // dividing the pass, however wide the pass is.
         if snapshots
@@ -22701,7 +22753,7 @@ impl ExecutorFlowRuntime {
             let Ok(mut shared) = self.shared.try_borrow_mut() else {
                 return;
             };
-            if !shared.snapshots() {
+            if !shared.at_own_end() {
                 return;
             }
             let want = crate::prefix_cache::SnapshotWant {
@@ -23385,12 +23437,12 @@ impl ExecutorFlowRuntime {
         // here and kept by the publisher.
         // (a staged request too: it stands outside the cache as an imaged seat does)
         let imaged = self.outside_the_cache(plan.slot);
-        let seen_keys = self.snapshot_grid().filter(|_| !imaged).and_then(|_| {
+        let seen_keys = self.own_end_grid().filter(|_| !imaged).and_then(|_| {
             let key = self.prefix_key(asking)?;
             let snapshots = self
                 .shared
                 .try_borrow()
-                .is_ok_and(|shared| shared.snapshots());
+                .is_ok_and(|shared| shared.at_own_end());
             snapshots.then(|| {
                 let keys = crate::prefix_cache::block_keys(&key.1, prompt_tokens);
                 if let Ok(mut shared) = self.shared.try_borrow_mut() {
@@ -23418,7 +23470,7 @@ impl ExecutorFlowRuntime {
                 let snapshots = self
                     .shared
                     .try_borrow()
-                    .is_ok_and(|shared| shared.snapshots());
+                    .is_ok_and(|shared| shared.at_own_end());
                 // **Where a seat that cannot rewind may be snapshotted** (ADR-0053 decision 5, its
                 // amendment of 2026-10-28, TF-P02-133): every grid point past what it reused, each
                 // weighed when the chunk ending there lands — published only where another prompt

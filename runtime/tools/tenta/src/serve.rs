@@ -2760,16 +2760,16 @@ impl ResidentServing {
         };
         // **Mixed rounds, as this backend declares them for this model** (TF-P02-128). A leading
         // member's words mirror no mixed call, and its executor offers none.
-        let (seats_rewind, drafter_attached, chunk_run) =
-            executor
-                .try_borrow()
-                .map_or((false, true, false), |executor| {
-                    (
-                        executor.seats_rewind(),
-                        executor.drafts(),
-                        executor.runs_chunk_runs(),
-                    )
-                });
+        let (seats_rewind, drafter_attached, chunk_run, attaches_at_own_end) = executor
+            .try_borrow()
+            .map_or((false, true, false, false), |executor| {
+                (
+                    executor.seats_rewind(),
+                    executor.drafts(),
+                    executor.runs_chunk_runs(),
+                    executor.attaches_at_own_end(),
+                )
+            });
         // **The pass rules, built in one place** (ADR-0069 step 6 S6-1a): the driver reads its batched prefill call
         // and mixed rounds from them ([`seat_pool`]), the executor its drafter's verify widths and whether a mixed pass
         // feeds the drafter, here, before any request.
@@ -2784,6 +2784,7 @@ impl ResidentServing {
                 drafter_table,
                 tower: tower.is_some(),
                 chunk_run,
+                attaches_at_own_end,
             },
         );
         if let Ok(mut executor) = executor.try_borrow_mut() {

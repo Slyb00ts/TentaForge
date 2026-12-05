@@ -807,6 +807,14 @@ impl AdmittedModel {
         self.declared_shape().is_ok_and(|shape| shape.rewinds())
     }
 
+    /// **Whether any layer of the admitted model reads its keys and values through a window** (a sliding layer): the
+    /// model a device declaring `prefix-at-own-end` (ABI 73) holds as rings, whose handles attach only at their own end.
+    #[must_use]
+    pub fn has_windowed_layers(&self) -> bool {
+        self.declared_shape()
+            .is_ok_and(|shape| shape_has_windowed_layers(&shape))
+    }
+
     /// One tensor of the admitted file, by the name the file spells it with.
     pub fn tensor(&self, name: &str) -> ServingResult<AdmittedTensor<'_>> {
         AdmittedTensor::of(self.source().payload_source(), name)
@@ -1985,6 +1993,16 @@ fn end_tokens_disagreement(
     None
 }
 
+/// **Whether an owning layer of `shape` reads its keys and values through a window** (a sliding layer): the rule of
+/// [`AdmittedModel::has_windowed_layers`].
+fn shape_has_windowed_layers(shape: &tenta_core_types::ModelShape) -> bool {
+    (0..shape.layers).any(|layer| {
+        shape
+            .layer_kv(layer)
+            .is_some_and(|kv| kv.owns(layer) && kv.widths.window.is_some())
+    })
+}
+
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) mod tests {
     use super::*;
@@ -2273,6 +2291,28 @@ pub(crate) mod tests {
     ///
     /// **Mutation.** Answer `true` for a shape that cannot be read, or force `seats_rewind` to
     /// `true`: this fails.
+    /// **Only Gemma 4's shapes name a window** (ABI 73: the models whose handles attach at their own end on a device
+    /// declaring `prefix-at-own-end`): every registered Gemma 4 text shape answers `true`, Bielik's, Qwen's and every
+    /// other registered shape `false`, and a model whose shape cannot be read `false`.
+    ///
+    /// **Mutation.** Answer from every layer instead of the owning ones, or `window.is_none()`: a row flips.
+    #[test]
+    fn only_gemma4_shapes_name_a_window() {
+        let shapes = tenta_execution_artifact::registered_shapes().expect("the registered shapes");
+        assert!(shapes.iter().any(|(name, _)| name.starts_with("bielik")));
+        let mut gemma = 0;
+        for (name, shape) in &shapes {
+            let windowed = shape_has_windowed_layers(shape);
+            assert_eq!(windowed, name.starts_with("gemma4"), "{name}");
+            gemma += usize::from(windowed);
+        }
+        assert!(gemma >= 2, "the Gemma 4 shapes are registered");
+        let (path, model) = tiny_model("windowed");
+        assert!(!model.has_windowed_layers());
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
     #[test]
     fn a_model_whose_shape_cannot_be_read_does_not_rewind() {
         let (path, model) = tiny_model("rewind");

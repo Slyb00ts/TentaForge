@@ -128,7 +128,7 @@ fn declared() -> PredicateSet {
         .with(PromptChunkRun);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 60);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 61);
     set
 }
 
