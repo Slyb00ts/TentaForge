@@ -1132,6 +1132,126 @@ fn gemma4_prompt_time() {
 /// The decode steps [`gemma4_prompt_profile_by_kernel`] and [`gemma4_decode_step_time`] take.
 const DECODE_STEPS: usize = 64;
 
+/// **Gemma 4 E4B's one-row step with a family of kernels left out** (diagnostic, never a gate): after a prompt of 2,048
+/// tokens, steps of one fixed token with each family's dispatches not encoded ([`crate::device::ABLATED`]), every family
+/// twice in alternation, the best and the median device time a step. The difference from the whole step is what the
+/// family costs in place, beside its neighbours, where the profile isolates each dispatch. The rows are wrong where a
+/// family is left out; only the time is read.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_e4b_decode_step_ablation() {
+    const STEPS: usize = 24;
+    let families: [(&str, &[&str]); 11] = [
+        ("whole step", &[]),
+        (
+            "Q4_0 products",
+            &["nax_decode_q40_s16_f32", "nax_decode_q40_f32"],
+        ),
+        (
+            "head",
+            &["nax_decode_q6k", "q6_k_rows_f32", "pick_rows_f32"],
+        ),
+        ("per-layer F16 projection", &["nax_decode_f16"]),
+        ("GELU gate", &["gemma4_gelu_gate_f32"]),
+        ("post norm", &["gemma4_post_norm_f32"]),
+        (
+            "norms into the next layer",
+            &[
+                "gemma4_post_norm_next_f32",
+                "gemma4_post_norm_scaled_next_f32",
+                "gemma4_post_norm_scaled_f32",
+                "rms_norm_f32",
+            ],
+        ),
+        (
+            "head norms and rotary",
+            &[
+                "gemma4_head_norm_rotary_f32",
+                "gemma4_head_norm_rotary_pool_f32",
+                "gemma4_head_norm_pool_f32",
+            ],
+        ),
+        (
+            "attention",
+            &[
+                "gemma4_attention_partials_spread_256",
+                "gemma4_attention_partials_spread_512",
+                "gemma4_attention_combine",
+            ],
+        ),
+        (
+            "small element-wise",
+            &[
+                "f32_to_f16",
+                "scale_in_place_f32",
+                "encoder_elementwise_f32",
+                "residual_add_f32",
+            ],
+        ),
+        (
+            "everything but the Q4_0 products",
+            &[
+                "nax_decode_q6k",
+                "q6_k_rows_f32",
+                "pick_rows_f32",
+                "nax_decode_f16",
+                "gemma4_gelu_gate_f32",
+                "gemma4_post_norm_f32",
+                "gemma4_post_norm_next_f32",
+                "gemma4_post_norm_scaled_next_f32",
+                "gemma4_post_norm_scaled_f32",
+                "rms_norm_f32",
+                "gemma4_head_norm_rotary_f32",
+                "gemma4_head_norm_rotary_pool_f32",
+                "gemma4_head_norm_pool_f32",
+                "gemma4_attention_partials_spread_256",
+                "gemma4_attention_partials_spread_512",
+                "gemma4_attention_combine",
+                "f32_to_f16",
+                "scale_in_place_f32",
+                "encoder_elementwise_f32",
+                "residual_add_f32",
+            ],
+        ),
+    ];
+    let Some(image) = Image::e4b() else { return };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, 1, 2_048 + 2 * families.len() * STEPS + 2);
+    let arena = arena(&weights);
+    engine
+        .step_from(device, &arena, 0, 0, &prompt(9, 2_048), PASS, Pick::Nothing)
+        .expect("the prompt");
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); families.len()];
+    for _ in 0..2 {
+        for (at, (_, names)) in families.iter().enumerate() {
+            crate::device::ABLATED.with(|ablated| {
+                *ablated.borrow_mut() = names.iter().map(|name| (*name).to_owned()).collect();
+            });
+            for _ in 0..STEPS {
+                engine
+                    .step(device, &arena, 0, &[1_000], Pick::Logits)
+                    .expect("a decode step");
+                times[at]
+                    .push(crate::pool_view::ArenaHost::pool(&engine).occupancy(0) as f64 / 1e6);
+            }
+        }
+    }
+    crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+    let mut whole = 0.0;
+    for (at, (family, _)) in families.iter().enumerate() {
+        let times = &mut times[at];
+        times.sort_by(f64::total_cmp);
+        let (best, median) = (times[0], times[times.len() / 2]);
+        if at == 0 {
+            whole = median;
+        }
+        println!(
+            "GEMMA4E4BABLATION {family}: device best {best:.3} ms, median {median:.3} ms, the family in place {:.3} ms",
+            whole - median
+        );
+    }
+}
+
 /// **A Gemma 4 decode step's served time on one seat** (diagnostic, never a gate; no instrument, so the steps are the
 /// engine's own command buffers): after a prompt of 2,048 tokens, 64 greedy steps, the mean wall time a step and the
 /// tokens a second it makes. Run it apart from the profile, whose instrument splits every dispatch.

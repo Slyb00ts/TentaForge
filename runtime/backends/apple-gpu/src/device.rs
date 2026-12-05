@@ -923,6 +923,32 @@ impl MetalDevice {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// **An ablation (a diagnostic of the tests alone)**: a batch on this thread encodes no dispatch whose kernel's name
+    /// is one of these, so a step's device time with a family left out says what the family costs in place, beside its
+    /// neighbours, where `--diagnostics apple-profile` isolates each dispatch. Its rows are wrong; only the time is read.
+    pub(crate) static ABLATED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`ABLATED`] leaves `dispatch` out (never outside the tests).
+fn ablated(dispatch: &MetalDispatch<'_>) -> bool {
+    #[cfg(test)]
+    {
+        ABLATED.with(|names| {
+            names
+                .borrow()
+                .iter()
+                .any(|name| name == dispatch.pipeline.function())
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = dispatch;
+        false
+    }
+}
+
 impl<'s> MetalBatch<'s> {
     /// Builds one dispatch over the batch's set and encodes it. A refused dispatch encodes nothing;
     /// the batch stays usable.
@@ -940,6 +966,9 @@ impl<'s> MetalBatch<'s> {
                 largest_read(&dispatch),
             )
         });
+        if ablated(&dispatch) {
+            return Ok(());
+        }
         let encoded = dispatch.encode()?;
         self.batch.encode(&encoded, true);
         self.dispatches += 1;
@@ -967,6 +996,9 @@ impl<'s> MetalBatch<'s> {
                 largest_read(&dispatch),
             )
         });
+        if ablated(&dispatch) {
+            return Ok(());
+        }
         let encoded = dispatch.encode()?;
         self.batch.encode(&encoded, false);
         self.dispatches += 1;
