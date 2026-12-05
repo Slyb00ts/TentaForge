@@ -1478,6 +1478,13 @@ fn cut_for_write<E: AmdPoolEngine>(
 ) -> io::Result<()> {
     let names_store = {
         let pool = engine.pool_mut();
+        // **a seat of ring lanes is cut only by its lanes** (`SeatLanes::rewind`, ADR-0069 amendment of 2026-12-05):
+        // a pool of them holds no store below the card before the roads commit, so no write's word cuts one here
+        if pool.lanes.lanes() > 1 {
+            return Err(io::Error::other(format!(
+                "seat {seat} of a pool of ring lanes cut for its write below the card: not carried yet"
+            )));
+        }
         pool.extents.is_some() && pool.table.release_leaves_store(seat, positions)
     };
     {

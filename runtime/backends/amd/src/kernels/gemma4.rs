@@ -54,7 +54,7 @@ use tenta_execution_artifact::{
     GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
     gemma4_weight_parts,
 };
-use tenta_pool_runtime::{KvRows, RowPlace};
+use tenta_pool_runtime::{KvLanes, KvRows, RowPlace};
 use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
@@ -128,11 +128,30 @@ impl Plane {
     }
 }
 
+/// **Whether a served Gemma 4 pool's sliding layers are rings of their window** (ADR-0069 amendment of 2026-12-05):
+/// off, the pool is one lane of every row ([`KvRows::one_lane`]), its arenas, table and pricing what they were before
+/// the lanes; on, the model's lanes ([`KvRows::lanes`]). The one switch of the series' engine side.
+pub(crate) const GEMMA4_RINGS: bool = false;
+
+/// **The lanes a served Gemma 4 pool is laid out by** ([`GEMMA4_RINGS`]): the one definition the pool's cut, the
+/// program, the table and the pricing read.
+pub(crate) fn gemma4_lanes(rows: &KvRows) -> KvLanes {
+    if GEMMA4_RINGS {
+        rows.lanes()
+    } else {
+        rows.one_lane()
+    }
+}
+
 /// One layer of the engine.
 #[derive(Debug)]
 struct Layer {
     sliding: bool,
     place: RowPlace,
+    /// **The lane and the slot of the layer's row** ([`KvLanes::of_row`]): the layer reads the slot's arenas and the
+    /// lane's table row.
+    lane: usize,
+    slot: usize,
     head: usize,
     /// The layer's key/value heads (the 12B's eight on a sliding layer and one on a full one).
     kv_heads: usize,
@@ -187,9 +206,9 @@ pub(crate) struct Gemma4Weights {
     pub(crate) table: Option<(u64, u64)>,
 }
 
-/// **The caller's key/value pool, as the programs read it**: one key arena and one value arena a
-/// `tenta_pool_runtime::KvRows` row (a position's row of `row_bytes` half-precision bytes); each run names its seat's own
-/// table row ([`Gemma4Run::table`]). The engine owns none of it: the seats, the blocks, their
+/// **The caller's key/value pool, as the programs read it**: one key arena and one value arena a lane's slot
+/// ([`gemma4_lanes`]: a block of a lane holds a position's row of `row_bytes` half-precision bytes in each slot); each
+/// run names its seat's own table row of each lane ([`Gemma4Run::tables`]). The engine owns none of it: the seats, the blocks, their
 /// mapping and every road below the card (spill, swap, the stores, the prefix cache) are the dense machinery's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Gemma4PoolView {
@@ -199,17 +218,17 @@ pub(crate) struct Gemma4PoolView {
 }
 
 impl Gemma4PoolView {
-    /// The keys and values of the layer at `place`.
-    fn place(&self, place: RowPlace) -> io::Result<PoolPlace> {
+    /// The keys and values of the layer at `place`, its row in the arenas of slot `slot`.
+    fn place(&self, slot: usize, place: RowPlace) -> io::Result<PoolPlace> {
         Ok(PoolPlace {
             keys: *self
                 .keys
-                .get(place.row)
-                .ok_or_else(|| refused("a Gemma 4 layer's row past the pool's arenas"))?,
+                .get(slot)
+                .ok_or_else(|| refused("a Gemma 4 layer's slot past the pool's arenas"))?,
             values: *self
                 .values
-                .get(place.row)
-                .ok_or_else(|| refused("a Gemma 4 layer's row past the pool's arenas"))?,
+                .get(slot)
+                .ok_or_else(|| refused("a Gemma 4 layer's slot past the pool's arenas"))?,
             row_bytes: self.row_bytes,
             offset: place.offset as u64,
         })
@@ -220,7 +239,8 @@ impl Gemma4PoolView {
 struct Scratch {
     tokens: MemoryBuffer,
     /// The rows' (first table entry, position) pairs: the wave's, then the rows read's, one pair of halves a chained
-    /// lane ([`CHAIN_LANES`]; an ordinary step takes lane zero's).
+    /// lane ([`CHAIN_LANES`]; an ordinary step takes lane zero's), each half one table a pool lane (the rows' table rows
+    /// of that lane, [`Gemma4Engine::row_table_at`]).
     row_table: MemoryBuffer,
     state: MemoryBuffer,
     kept: MemoryBuffer,
@@ -283,13 +303,15 @@ pub(crate) enum Picked {
     Sampled(SampledPickRepr),
 }
 
-/// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie in the table row at
-/// address `table` (`u32` block numbers from the seat's first block: the pool's row of the seat, or a staged seat's
-/// stage row), which holds `held` positions and has `mapped` positions' blocks mapped there; the logits `logits` asks
-/// for answered (its last token's, or every token's in order). Two runs of one step never name overlapping table rows.
-#[derive(Clone, Copy, Debug)]
+/// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie, one table row a pool
+/// lane, at the addresses `tables` (`u32` block numbers from the seat's first block: the pool's row of the seat's lane
+/// based its origin's entries before it, or a staged seat's stage row), which holds `held` positions and has `mapped`
+/// positions' blocks mapped there; the logits `logits` asks for answered (its last token's, or every token's in
+/// order). Two runs of one step never name overlapping table rows of a lane.
+#[derive(Clone, Debug)]
 pub(crate) struct Gemma4Run<'a> {
-    pub(crate) table: u64,
+    /// One a pool lane ([`gemma4_lanes`]), in lane order.
+    pub(crate) tables: Vec<u64>,
     pub(crate) held: usize,
     pub(crate) mapped: usize,
     pub(crate) tokens: &'a [u32],
@@ -300,14 +322,16 @@ pub(crate) struct Gemma4Run<'a> {
 }
 
 impl Gemma4Run<'_> {
-    /// **The bytes of the table row this run reads**: one `u32` block number a mapped block (at least one), from
-    /// `table`. Two runs whose ranges overlap would write one block twice, whether they name one address or not.
-    fn table_entries(&self) -> (u64, u64) {
+    /// **The bytes of lane `lane`'s table row this run reads**: one `u32` block number a mapped block (at least one),
+    /// from its table. Two runs whose ranges of one lane overlap would write one block twice, whether they name one
+    /// address or not.
+    fn table_entries(&self, lane: usize) -> (u64, u64) {
         let blocks = self
             .mapped
             .div_ceil(super::chunk::KV_BLOCK_POSITIONS)
             .max(1) as u64;
-        (self.table, self.table.saturating_add(blocks * 4))
+        let table = self.tables.get(lane).copied().unwrap_or(0);
+        (table, table.saturating_add(blocks * 4))
     }
 }
 
@@ -388,14 +412,14 @@ impl Figures {
 /// a tile of sixteen rows written across the bus took 12.3 ms a decode step (2026-12-03, the dense engine's products).
 const LOGITS_AT: usize = 22;
 
-/// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures` and a per-layer input of
-/// `width`: a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize) -> [usize; 24] {
+/// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures`, a per-layer input of
+/// `width` and a pool of `lanes` lanes (the row table holds a table a lane): a wave's rows of each.
+fn scratch_bytes(figures: &Figures, width: usize, lanes: usize) -> [usize; 24] {
     let rows = GEMMA4_WAVE_ROWS;
     let f32s = |count: usize| rows * count * 4;
     [
         rows * 4,
-        CHAIN_LANES * 2 * rows * GEMMA4_ROW_ENTRY_BYTES,
+        CHAIN_LANES * 2 * lanes * rows * GEMMA4_ROW_ENTRY_BYTES,
         f32s(figures.hidden),
         f32s(figures.hidden),
         f32s(figures.hidden),
@@ -470,14 +494,17 @@ fn angle_tables(
 
 /// **What a Gemma 4 program holds on the card beside its weights and its pool** (ABI 22 `plan_working_set_bytes`,
 /// priced from the image's metadata as the engine cuts it): its runner's code and queue, the constants span, every
-/// scratch buffer of a wave and the resident angle tables of the served window of `window` positions, each in the
-/// pages its allocation takes.
+/// scratch buffer of a wave (the row table one table a pool lane) and the resident angle tables of the served window
+/// of `window` positions, each in the pages its allocation takes; in host memory beside its logits, the pool's block
+/// table of `seats` seats (one row a lane of a seat, `ceil(window / 16) + 1` entries a row: ADR-0069 amendment of
+/// 2026-12-05, decision 8).
 ///
 /// # Errors
 ///
 /// Metadata with no Gemma 4 block, or a figure past sixty-four bits.
 pub(crate) fn gemma4_working_set(
     metadata: &ResidentMetadata,
+    seats: usize,
     window: usize,
     cwsr_size: u32,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
@@ -487,6 +514,9 @@ pub(crate) fn gemma4_working_set(
         .ok_or_else(|| invalid("a Gemma 4 image carries the Gemma 4 text block"))?;
     let figures = Figures::of(block);
     let width = block.layers.len() * figures.per_layer;
+    let lanes = KvRows::of(&metadata.shape)
+        .map(|rows| gemma4_lanes(&rows).lanes().len())
+        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
     let constants = metadata
         .sources
         .iter()
@@ -504,7 +534,7 @@ pub(crate) fn gemma4_working_set(
         cwsr_size,
         DispatchRunner::kernarg_kind(),
     ));
-    let bytes = scratch_bytes(&figures, width);
+    let bytes = scratch_bytes(&figures, width, lanes);
     let mut scratch: Vec<u64> = bytes
         .iter()
         .enumerate()
@@ -521,9 +551,29 @@ pub(crate) fn gemma4_working_set(
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
         + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
-        + crate::kernels::transfer::TRANSFER_STAGING_BYTES;
+        + crate::kernels::transfer::TRANSFER_STAGING_BYTES
+        + allocated(block_table_bytes(seats, lanes, window)?);
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
+}
+
+/// **The bytes of a Gemma 4 pool's block table** for `seats` seats of `lanes` lanes over a window of `window`
+/// positions: a row a lane of a seat, the window's blocks and the slack entry a row, four bytes an entry (the table the
+/// dense engine's cut writes, `BlockTable::to_le_bytes`).
+///
+/// # Errors
+///
+/// A window the geometry refuses, or a figure past the address space.
+pub(crate) fn block_table_bytes(seats: usize, lanes: usize, window: usize) -> io::Result<u64> {
+    let geometry = dense_geometry_of(seats.max(1), window, 1)?;
+    let entries = geometry.blocks() + tenta_cache::BlockTable::SLACK_ENTRIES;
+    seats
+        .max(1)
+        .checked_mul(lanes)
+        .and_then(|rows| rows.checked_mul(entries))
+        .and_then(|entries| entries.checked_mul(4))
+        .map(|bytes| bytes as u64)
+        .ok_or_else(|| invalid("a Gemma 4 block table past the address space"))
 }
 
 /// **One of the dense engine's dispatches as an entry of Gemma's runner**: the entry and the argument block written as
@@ -571,6 +621,8 @@ pub(crate) struct Gemma4Engine {
     positions: usize,
     skip_from: Option<usize>,
     rows: KvRows,
+    /// **The lanes the pool is laid out by** ([`gemma4_lanes`]).
+    lanes: KvLanes,
     scratch: Scratch,
     /// **The tiled attention's seat records** (the card's memory, which the host writes across the bus while the wave
     /// is queued): a slot of a wave's rows' records for each layer and each half of the row table, one set a chained
@@ -580,9 +632,9 @@ pub(crate) struct Gemma4Engine {
     /// read by the attention alone): each workgroup's sums at its wave rows, and a counter a tile, head and half.
     /// One region for both lanes of a chained step: their passes run one after the other on the card.
     spread: MemoryBuffer,
-    /// The current wave's segments of each half (the wave's rows, the rows read past the skip): consecutive rows of
-    /// one seat at consecutive positions.
-    segments: [Vec<TiledRows>; 2],
+    /// The current wave's segments of each half (the wave's rows, the rows read past the skip), one list a pool lane
+    /// (each segment naming that lane's table row): consecutive rows of one seat at consecutive positions.
+    segments: [Vec<Vec<TiledRows>>; 2],
     /// **The picks' selection page** (ADR-0063, ABI 45 group 42): a row drawn on the card writes its word and its
     /// sixteen-byte record here, and nothing else of the row crosses to the host.
     selection: SelectionBuffer,
@@ -776,6 +828,7 @@ impl Gemma4Engine {
         let all = block.layers.len();
         let rows = KvRows::of(&metadata.shape)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
+        let lanes = gemma4_lanes(&rows);
         let sources = Sources {
             metadata,
             constants_len: constants.len(),
@@ -838,9 +891,14 @@ impl Gemma4Engine {
                 .ok_or_else(|| {
                     invalid("a Gemma 4 layer has no place of its width in the pool's rows")
                 })?;
+            let (lane, slot) = lanes
+                .of_row(place.row)
+                .ok_or_else(|| invalid("a Gemma 4 layer's row has no lane"))?;
             layers.push(Layer {
                 sliding,
                 place,
+                lane,
+                slot,
                 head,
                 kv_heads,
                 values_from_keys,
@@ -974,7 +1032,7 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        let scratch = Self::scratch(context, &figures, all * per_layer)?;
+        let scratch = Self::scratch(context, &figures, all * per_layer, lanes.lanes().len())?;
         let positions = angle_positions(window)?;
         let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
         let mut records = MemoryBuffer::allocate(
@@ -1016,6 +1074,7 @@ impl Gemma4Engine {
             records,
             spread,
             segments: [Vec::new(), Vec::new()],
+            lanes,
             selection,
             next_beside: false,
             lane: 0,
@@ -1026,7 +1085,12 @@ impl Gemma4Engine {
         })
     }
 
-    fn scratch(context: &NativeContext, figures: &Figures, width: usize) -> io::Result<Scratch> {
+    fn scratch(
+        context: &NativeContext,
+        figures: &Figures,
+        width: usize,
+        lanes: usize,
+    ) -> io::Result<Scratch> {
         let [
             tokens,
             row_table,
@@ -1054,7 +1118,7 @@ impl Gemma4Engine {
             chain_ids,
         ] = {
             let mut at = 0;
-            scratch_bytes(figures, width).map(|bytes| {
+            scratch_bytes(figures, width, lanes).map(|bytes| {
                 at += 1;
                 if at - 1 == LOGITS_AT {
                     MemoryBuffer::allocate(
@@ -1107,7 +1171,8 @@ impl Gemma4Engine {
         self.runner.report_stamps(phase);
     }
 
-    /// **The rows of the pool this model reads**: the caller lays out one key and one value arena a row.
+    /// **The rows of the pool this model reads**: the caller lays out one key and one value arena a lane's slot
+    /// ([`Self::lanes`]).
     pub(crate) const fn rows(&self) -> &KvRows {
         &self.rows
     }
@@ -1116,19 +1181,27 @@ impl Gemma4Engine {
     /// run's tokens inside the vocabulary, its first position at most what its seat holds and its last inside what the
     /// caller mapped.
     fn admit(&self, pool: &Gemma4PoolView, runs: &[Gemma4Run<'_>]) -> io::Result<()> {
-        if pool.keys.len() != self.rows.rows()
-            || pool.values.len() != self.rows.rows()
+        if pool.keys.len() != self.lanes.width()
+            || pool.values.len() != self.lanes.width()
             || pool.row_bytes != (self.rows.row_elements() * 2) as u64
         {
             return Err(refused(
                 "a Gemma 4 pool not laid out by the model's key/value rows",
             ));
         }
+        let lanes = self.lanes.lanes().len();
         for (index, run) in runs.iter().enumerate() {
-            let (start, end) = run.table_entries();
-            if runs[..index].iter().any(|earlier| {
-                let (earlier_start, earlier_end) = earlier.table_entries();
-                earlier_start < end && start < earlier_end
+            if run.tables.len() != lanes {
+                return Err(refused(
+                    "a Gemma 4 run that does not name one table row a pool lane",
+                ));
+            }
+            if (0..lanes).any(|lane| {
+                let (start, end) = run.table_entries(lane);
+                runs[..index].iter().any(|earlier| {
+                    let (earlier_start, earlier_end) = earlier.table_entries(lane);
+                    earlier_start < end && start < earlier_end
+                })
             }) {
                 return Err(refused(
                     "a Gemma 4 step names one seat twice: two runs' table rows overlap",
@@ -1489,20 +1562,40 @@ impl Gemma4Engine {
         Ok((answers, picked))
     }
 
-    /// The entries (the seat's table row, the position) of `rows`, written at the `half`'th half of the row table.
-    fn write_rows(&mut self, rows: &[(u64, usize)], half: usize) -> io::Result<()> {
-        let entries: Vec<u8> = rows
-            .iter()
-            .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
-            .collect();
-        self.scratch
-            .row_table
-            .write(self.row_table_at(half), &entries)
+    /// The entries (the seat's table row of each pool lane, the position) of `rows` (each row's run and position),
+    /// written at the `half`'th half of the row table, one table a pool lane; answers each pool lane's segments.
+    fn write_rows(
+        &mut self,
+        runs: &[Gemma4Run<'_>],
+        rows: &[(usize, usize)],
+        half: usize,
+    ) -> io::Result<Vec<Vec<TiledRows>>> {
+        let mut segments = Vec::with_capacity(self.lanes.lanes().len());
+        for lane in 0..self.lanes.lanes().len() {
+            let places: Vec<(u64, usize)> = rows
+                .iter()
+                .map(|(run, position)| (runs[*run].tables[lane], *position))
+                .collect();
+            if !places.is_empty() {
+                let entries: Vec<u8> = places
+                    .iter()
+                    .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
+                    .collect();
+                self.scratch
+                    .row_table
+                    .write(self.row_table_at(half, lane), &entries)?;
+            }
+            segments.push(segments_of(&places));
+        }
+        Ok(segments)
     }
 
-    /// **The byte offset of the `half`'th half of the row table** of the lane being queued.
-    const fn row_table_at(&self, half: usize) -> usize {
-        (self.lane * 2 + half) * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES
+    /// **The byte offset of the `half`'th half of the row table of pool lane `pool_lane`** of the chained lane being
+    /// queued.
+    fn row_table_at(&self, half: usize, pool_lane: usize) -> usize {
+        ((self.lane * 2 + half) * self.lanes.lanes().len() + pool_lane)
+            * GEMMA4_WAVE_ROWS
+            * GEMMA4_ROW_ENTRY_BYTES
     }
 
     /// The resident angle table of a sliding or a full layer.
@@ -1721,16 +1814,15 @@ impl Gemma4Engine {
                 self.scratch.tokens.va()
             }
         };
-        let places: Vec<(u64, usize)> = wave
+        let places: Vec<(usize, usize)> = wave
             .iter()
-            .map(|(run, position, _)| (runs[*run].table, *position))
+            .map(|(run, position, _)| (*run, *position))
             .collect();
-        self.write_rows(&places, 0)?;
-        let kept_places: Vec<(u64, usize)> = deciding.iter().map(|(_, row)| places[*row]).collect();
-        if !kept_places.is_empty() {
-            self.write_rows(&kept_places, 1)?;
-        }
-        self.segments = [segments_of(&places), segments_of(&kept_places)];
+        let wave_segments = self.write_rows(runs, &places, 0)?;
+        let kept_places: Vec<(usize, usize)> =
+            deciding.iter().map(|(_, row)| places[*row]).collect();
+        let kept_segments = self.write_rows(runs, &kept_places, 1)?;
+        self.segments = [wave_segments, kept_segments];
         let s = |buffer: &MemoryBuffer| buffer.va();
         let (state, normed) = (s(&self.scratch.state), s(&self.scratch.normed));
         // the word table times the embedding scale
@@ -2013,6 +2105,7 @@ impl Gemma4Engine {
         let layer = &self.layers[ordinal];
         let (head, sliding, place, feed_forward) =
             (layer.head, layer.sliding, layer.place, layer.feed_forward);
+        let (lane, slot) = (layer.lane, layer.slot);
         let (kv_heads, values_from_keys, attention) =
             (layer.kv_heads, layer.values_from_keys, layer.attention);
         let (query, key_value, output) = (layer.query, layer.key_value, layer.output);
@@ -2044,7 +2137,7 @@ impl Gemma4Engine {
             s(&scratch.small),
             s(&scratch.small_gated),
         );
-        let row_table = s(&scratch.row_table) + self.row_table_at(half) as u64;
+        let row_table = s(&scratch.row_table) + self.row_table_at(half, lane) as u64;
         let angles = self.angles(sliding);
         let heads = figures.query_heads;
         let tile = s(&scratch.tile);
@@ -2063,7 +2156,7 @@ impl Gemma4Engine {
         } else {
             k + (kv_heads * head * 4) as u64
         };
-        let pool_place = pool.place(place)?;
+        let pool_place = pool.place(slot, place)?;
         // the query's head norm and its rotary
         let queries = NormArguments::new(
             qn,
@@ -2108,16 +2201,19 @@ impl Gemma4Engine {
             let (chain, workgroups) =
                 NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
             self.runner
-                .push_reading(Gemma4Kernel::Norm, workgroups, &chain, place.row)?;
+                .push_reading(Gemma4Kernel::Norm, workgroups, &chain, slot)?;
         } else {
             self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
         }
         // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
         let row_bytes = (heads * head * 4) as u64;
-        let slot = self.lane * lane_records_bytes(self.layers.len())
+        let records_at = self.lane * lane_records_bytes(self.layers.len())
             + (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
-        let mut block = Vec::with_capacity(self.segments[half].len() * GEMMA4_SEAT_RECORD_BYTES);
-        for segment in &self.segments[half] {
+        let segments = self.segments[half]
+            .get(lane)
+            .ok_or_else(|| refused("a Gemma 4 layer's lane past the wave's tables"))?;
+        let mut block = Vec::with_capacity(segments.len() * GEMMA4_SEAT_RECORD_BYTES);
+        for segment in segments {
             let at = segment.row as u64 * row_bytes;
             let record = TiledAttentionRecord::new(
                 attended + at,
@@ -2131,15 +2227,15 @@ impl Gemma4Engine {
             .map_err(argument)?;
             block.extend_from_slice(&record.bytes());
         }
-        self.records.write(slot, &block)?;
-        let seats = self.segments[half].len() as u32;
-        let records = self.records.va() + slot as u64;
+        self.records.write(records_at, &block)?;
+        let seats = segments.len() as u32;
+        let records = self.records.va() + records_at as u64;
         // the layer's program, chosen at the load by its shape
         self.runner.push_reading(
             attention,
             tiled_attention_workgroups(attention, seats),
             &tiled_attention_arguments(records, self.spread.va()),
-            place.row,
+            slot,
         )?;
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile)
         self.product(output, projected, rows)?;
@@ -2240,7 +2336,11 @@ impl Gemma4Engine {
 
 #[cfg(test)]
 mod wave_tests {
-    use super::{GEMMA4_HEAD_ROWS, GEMMA4_WAVE_ROWS, Gemma4Run, wave_ends};
+    use super::{
+        GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, Gemma4Run, block_table_bytes,
+        dense_geometry_of, gemma4_lanes, wave_ends,
+    };
+    use tenta_pool_runtime::KvRows;
     use tenta_schedule::shared_kv::RowsRead;
 
     fn rows(runs: &[Gemma4Run<'_>]) -> Vec<(usize, usize, u32)> {
@@ -2257,12 +2357,42 @@ mod wave_tests {
 
     fn run(tokens: &[u32], first: usize, logits: RowsRead) -> Gemma4Run<'_> {
         Gemma4Run {
-            table: 0,
+            tables: vec![0],
             held: first,
             mapped: first + tokens.len(),
             tokens,
             first,
             logits,
+        }
+    }
+
+    /// **With the rings off a Gemma 4 pool is the pool before the lanes** (ADR-0069 amendment of 2026-12-05, the
+    /// engine commit's condition): on every closed shape one lane of every row, a row's slot the row itself (the arena it
+    /// read before), the wave's row table one table, and the priced block table the bytes the cut's table writes for
+    /// the seats' regions.
+    ///
+    /// **Mutation caught:** rings left on, a layer reading another arena than its row's, a row table priced for more
+    /// lanes than the pool holds, or a block table priced off what the cut writes.
+    #[test]
+    fn with_the_rings_off_a_gemma4_pool_is_the_pool_before_the_lanes() {
+        const { assert!(!GEMMA4_RINGS) };
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            let rows = KvRows::of(&shape).expect("rows");
+            let lanes = gemma4_lanes(&rows);
+            assert_eq!((lanes.lanes().len(), lanes.width()), (1, rows.rows()));
+            for row in 0..rows.rows() {
+                assert_eq!(lanes.of_row(row), Some((0, row)));
+            }
+            for (seats, window) in [(1, 4_096), (8, 32_768), (32, 131_072)] {
+                let geometry =
+                    dense_geometry_of(seats, window, rows.row_elements()).expect("a geometry");
+                let table = tenta_cache::BlockTable::pooled(geometry, 64).expect("a table");
+                assert_eq!(
+                    block_table_bytes(seats, lanes.lanes().len(), window).expect("priced"),
+                    table.to_le_bytes().len() as u64
+                );
+            }
         }
     }
 

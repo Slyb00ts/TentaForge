@@ -345,7 +345,7 @@ impl Rig {
             .map(|ask| {
                 let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
                 Gemma4Run {
-                    table: self.pool.table.va() + (ask.seat * entries * 4) as u64,
+                    tables: vec![self.pool.table.va() + (ask.seat * entries * 4) as u64],
                     held: *held,
                     mapped: blocks.len() * 16,
                     tokens: ask.tokens,
@@ -401,7 +401,7 @@ impl Rig {
             .map(|ask| {
                 let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
                 Gemma4Run {
-                    table: self.pool.table.va() + (ask.seat * entries * 4) as u64,
+                    tables: vec![self.pool.table.va() + (ask.seat * entries * 4) as u64],
                     held: *held,
                     mapped: blocks.len() * 16,
                     tokens: ask.tokens,
@@ -923,7 +923,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
     let view = rig.pool.view();
     let table = rig.pool.table.va() + (seat * rig.pool.entries * 4) as u64;
     let run = |tokens: &'static [u32], first: usize, held: usize, mapped: usize| Gemma4Run {
-        table,
+        tables: vec![table],
         held,
         mapped,
         tokens,
@@ -947,7 +947,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
             &[
                 run(&[100], 40, 40, 48),
                 Gemma4Run {
-                    table: table + 4,
+                    tables: vec![table + 4],
                     ..run(&[101], 0, 0, 16)
                 },
             ],

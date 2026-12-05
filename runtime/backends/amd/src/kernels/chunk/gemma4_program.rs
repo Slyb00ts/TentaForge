@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::kernels::gemma4::{
-    Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights, Picked, RowDraw, StepAnswers,
+    GEMMA4_WAVE_ROWS, Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights, Picked, RowDraw,
+    StepAnswers, gemma4_lanes,
 };
 use tenta_execution_artifact::ResidentMetadata;
 use tenta_pool_runtime::KvRows;
@@ -25,7 +26,23 @@ pub(crate) struct Gemma4Part {
     /// ([`NativePrefillEngine::gemma4_take_rows`]): the Bielik plan's batched step leaves its rows on the card for the
     /// head the same way.
     pub(super) pending: Vec<Vec<f32>>,
+    /// **Each chained pass on the card's runs, `(seat, first)`**, oldest first: their marks are committed once the
+    /// chain has drained ([`NativePrefillEngine::gemma4_complete_chained`]).
+    pub(super) chained_runs: std::collections::VecDeque<Vec<(usize, usize)>>,
+    /// **One a seat: its chained passes since its rings last dropped** (ADR-0069 amendment of 2026-12-05, decision 4):
+    /// a seat with a ring refuses its chain at [`GEMMA4_RING_CHAIN`].
+    pub(super) chained_since_drop: Vec<usize>,
 }
+
+/// **The most rows one seat of a ring writes and has not committed at once** (ADR-0069 amendment of 2026-12-05,
+/// decision 4): a prompt is stepped in pieces of a wave ([`NativePrefillEngine::gemma4_prefill_span`]), each committed
+/// before the next, so `W` is a wave's rows.
+pub(crate) const GEMMA4_RING_ROWS: usize = GEMMA4_WAVE_ROWS;
+
+/// **The chained steps a seat with a ring runs before its chain is drained** (`C` of the amendment's decision 4: one
+/// block): a head drops only at a commit with no chained pass in flight, so a ring grows by at most `C` rows between
+/// drops, whatever the length of the response.
+pub(crate) const GEMMA4_RING_CHAIN: usize = 16;
 
 impl Gemma4Part {
     /// The model's layer count, from its metadata.
@@ -95,7 +112,24 @@ impl NativePrefillEngine {
         };
         let context = runner.context();
         let started_with = budget_baseline(context, pool)?;
-        let geometry = dense_geometry_of(sequences, positions, rows.row_elements())?;
+        // **the pool's lanes** (ADR-0069 amendment of 2026-12-05): a seat of `L` lanes is `L` regions of the table, an
+        // arena a lane's slot; one lane of every row while the rings are off, the pool before the lanes
+        let lanes = gemma4_lanes(&rows);
+        let regions = sequences
+            .checked_mul(lanes.lanes().len())
+            .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
+        // **a pool of ring lanes holds no store below the card before the roads carry its lanes** (the series' roads
+        // commit: the seat and prefix images, the staged gap by lane): its host store and disk tier are not cut
+        let budget = if lanes.lanes().len() > 1 {
+            budget.map(|budget| DenseBudget {
+                host_store: 0,
+                disk_store: None,
+                ..budget
+            })
+        } else {
+            budget
+        };
+        let geometry = dense_geometry_of(regions, positions, rows.row_elements())?;
         let streams = crate::kernels::catalogue::CacheStreams::HALF;
         let place = |on_card: WeightsOnCard| {
             place_dense_weights(DenseWeightsAsk {
@@ -107,7 +141,7 @@ impl NativePrefillEngine {
                 started_with,
                 pool,
                 geometry,
-                cache_layers: rows.rows(),
+                cache_layers: lanes.width(),
                 streams,
             })
         };
@@ -169,16 +203,34 @@ impl NativePrefillEngine {
             geometry,
             pool,
             started_with,
-            cache_layers: rows.rows(),
+            cache_layers: lanes.width(),
             kv_in_host,
             streams,
             budget,
             whole_on_one_card: true,
             rank_of_a_group: false,
             weights_stream: false,
-            sequences,
+            sequences: regions,
             stage_sets,
         })?;
+        let mut seat_pool = tenta_pool_runtime::SeatPool::cut(
+            tenta_cache::kv_table::KvTable::Whole(map),
+            kv_extents,
+            regions,
+            account_cap,
+            &crate::kernels::schedule::arena_geometry(&key_cache, &value_cache, kv_extents),
+        );
+        let seat_lanes = tenta_pool_runtime::SeatLanes::of(
+            &lanes,
+            KV_BLOCK_POSITIONS,
+            sequences,
+            GEMMA4_RING_ROWS.max(GEMMA4_RING_CHAIN),
+        )
+        .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
+        if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
+            seat_lanes.hold_rings(table).map_err(io::Error::other)?;
+        }
+        seat_pool.lay_lanes(seat_lanes).map_err(io::Error::other)?;
         let engine = Self {
             program: ProgramPart::Gemma4(Box::new(Gemma4Part {
                 weights,
@@ -186,6 +238,8 @@ impl NativePrefillEngine {
                 table_part: (part.offset, table_in_host),
                 engine: None,
                 pending: Vec::new(),
+                chained_runs: std::collections::VecDeque::new(),
+                chained_since_drop: vec![0; sequences],
             })),
             stage: None,
             tensor: None,
@@ -201,13 +255,7 @@ impl NativePrefillEngine {
             opened_with: context.opened_with(),
             weight_bytes: arena_bytes,
             block_table,
-            pool: tenta_pool_runtime::SeatPool::cut(
-                tenta_cache::kv_table::KvTable::Whole(map),
-                kv_extents,
-                sequences,
-                account_cap,
-                &crate::kernels::schedule::arena_geometry(&key_cache, &value_cache, kv_extents),
-            ),
+            pool: seat_pool,
             fitted_from,
             pool_asked: pool,
             fitted_to,
@@ -337,9 +385,108 @@ impl NativePrefillEngine {
             .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
         let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws)?;
         // the pass ran: a rise of its seats is owed no more step
-        let seats: Vec<usize> = runs.iter().map(|(seat, ..)| seat.index()).collect();
+        let seats: Vec<usize> = runs
+            .iter()
+            .flat_map(|(seat, ..)| self.lane_regions(seat.index()))
+            .collect();
         self.pool.note_stepped(&seats);
+        // **the pass committed: its seats' rings drop below what it read** (decision 3), where no chained pass on the
+        // card still reads the rows a drop moves
+        if self.gemma4_chained_in_flight() == 0 {
+            let committed: Vec<(usize, usize)> = runs
+                .iter()
+                .map(|&(seat, _, first, _)| (seat.index(), first))
+                .collect();
+            self.drop_ring_heads(&committed)?;
+        }
         Ok(answered)
+    }
+
+    /// **The regions of `seat`'s lanes**, in lane order (the seat itself on a pool of one lane).
+    pub(super) fn lane_regions(&self, seat: usize) -> Vec<usize> {
+        (0..self.pool.lanes.lanes())
+            .map(|lane| self.pool.lanes.region(seat, lane))
+            .collect()
+    }
+
+    /// **Drops each committed run's rings to the mark of its first row** (decision 3: no pass after it reads below the
+    /// tile of its first row less the window, and a rewind stands at its first row at least), each moved row sent to
+    /// the card's table; nothing on a pool of one lane. Called only where no chained pass is on the card, so no pass in
+    /// flight reads a row a drop moves.
+    pub(super) fn drop_ring_heads(&mut self, committed: &[(usize, usize)]) -> io::Result<()> {
+        if self.pool.lanes.lanes() == 1 {
+            return Ok(());
+        }
+        for &(seat, first) in committed {
+            let mark = self.pool.lanes.mark(seat, first, first);
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(Self::not_one_table());
+            };
+            let (rows, _freed) = lanes.commit(table, mark).map_err(io::Error::other)?;
+            for row in rows {
+                let region = row.region();
+                let _ = self.send_row(region, row)?;
+            }
+            if let ProgramPart::Gemma4(part) = &mut self.program
+                && let Some(count) = part.chained_since_drop.get_mut(seat)
+            {
+                *count = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// **The table rows of each of `seat`'s lanes a pass reads through `positions`**, each lane mapped through its own
+    /// positions from its head (`SeatLanes::map_and_rows`) and its row sent, answered as the address the program reads
+    /// position `p` at entry `p / 16` from: the lane's row based its origin's entries before it. A pool of one lane
+    /// maps its seat's row as every other program does ([`Self::row_for`]).
+    fn lane_tables(&mut self, seat: Seat, first: usize, positions: usize) -> io::Result<Vec<u64>> {
+        if self.pool.lanes.lanes() == 1 {
+            return Ok(vec![
+                self.row_for(seat, Claim::stage(first, positions - first))?
+                    .0,
+            ]);
+        }
+        let index = seat.index();
+        if index >= self.sequences {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a stage names a cache region this engine does not hold",
+            ));
+        }
+        let short: usize = (0..self.pool.lanes.lanes())
+            .map(|lane| {
+                let region = self.pool.lanes.region(index, lane);
+                let from = self.pool.lanes.origin(index, lane) * KV_BLOCK_POSITIONS;
+                self.blocks_short_of(region, positions.saturating_sub(from))
+            })
+            .sum();
+        if short > 0 && self.pool.extents.is_some() {
+            let _ = self.back_on_demand(short)?;
+        }
+        let mapped = {
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(Self::not_one_table());
+            };
+            lanes.map_and_rows(table, index, positions)
+        };
+        let rows = match mapped {
+            Ok(rows) => rows,
+            Err(refusal) => {
+                let region = self.pool.lanes.region(index, 0);
+                return Err(self.mapping_refusal(region, positions, refusal));
+            }
+        };
+        let mut tables = Vec::with_capacity(rows.len());
+        for (lane, row) in rows.into_iter().enumerate() {
+            let region = self.pool.lanes.region(index, lane);
+            let origin = self.pool.lanes.origin(index, lane) as u64;
+            let address = self.send_row(region, row)?.0;
+            tables.push(address - origin * 4);
+        }
+        Ok(tables)
     }
 
     /// **The pool as Gemma 4's program reads it**: the engine's arenas, a row a position.
@@ -368,13 +515,40 @@ impl NativePrefillEngine {
         let held: Vec<usize> = runs
             .iter()
             .map(|&(seat, ..)| {
-                self.pool
-                    .table
-                    .held(seat.index())
+                self.table()
+                    .and_then(|table| {
+                        self.pool
+                            .lanes
+                            .held_end(table, seat.index())
+                            .map_err(io::Error::other)
+                    })
                     .map(|blocks| blocks * KV_BLOCK_POSITIONS)
-                    .map_err(io::Error::other)
             })
             .collect::<io::Result<_>>()?;
+        // **a seat of ring lanes steps only where its rings hold the window it reads** (decision 6), and a run of it
+        // writes at most the rows its rings are bound for (decision 4)
+        if self.pool.lanes.lanes() > 1 {
+            for &(seat, tokens, first, _) in runs {
+                if !self.pool.lanes.stands_at(seat.index(), first) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "a Gemma 4 step of seat {} at {first} reads a window its rings dropped",
+                            seat.index()
+                        ),
+                    ));
+                }
+                if tokens.len() > GEMMA4_RING_ROWS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "a Gemma 4 run of {} rows past the {GEMMA4_RING_ROWS} its rings are bound for",
+                            tokens.len()
+                        ),
+                    ));
+                }
+            }
+        }
         // refused before a block is mapped, so a refused run leaves its seat holding what it held
         if runs
             .iter()
@@ -393,9 +567,9 @@ impl NativePrefillEngine {
         self.ready_rows(&ready)?;
         let mut stepped = Vec::with_capacity(runs.len());
         for (&(seat, tokens, first, logits), held) in runs.iter().zip(held) {
-            let row = self.row_for(seat, Claim::stage(first, tokens.len()))?;
+            let tables = self.lane_tables(seat, first, first + tokens.len())?;
             stepped.push(Gemma4Run {
-                table: row.0,
+                tables,
                 held,
                 mapped: first + tokens.len(),
                 tokens,
@@ -462,6 +636,18 @@ impl NativePrefillEngine {
             self.admit_unfrozen(stream.region as usize, stream.position as usize)
                 .map_err(ChainRefused::Refused)?;
         }
+        // **a seat with a ring breaks its chain once a block** (decision 4's `C`): its rings drop only once the chain
+        // has drained, so the host drains it and steps on
+        if self.pool.lanes.lanes() > 1
+            && let ProgramPart::Gemma4(part) = &self.program
+            && streams.iter().any(|stream| {
+                part.chained_since_drop
+                    .get(stream.region as usize)
+                    .is_some_and(|count| *count >= GEMMA4_RING_CHAIN)
+            })
+        {
+            return Err(busy("a seat with a ring drains its chain once a block"));
+        }
         let runs: Vec<(Seat, &[u32], usize, RowsRead)> = tokens
             .iter()
             .zip(streams)
@@ -488,9 +674,22 @@ impl NativePrefillEngine {
         engine.chained_submit(&view, &stepped, sources, draws)?;
         let seats: Vec<usize> = streams
             .iter()
-            .map(|stream| stream.region as usize)
+            .flat_map(|stream| self.lane_regions(stream.region as usize))
             .collect();
         self.pool.note_stepped(&seats);
+        if let ProgramPart::Gemma4(part) = &mut self.program {
+            part.chained_runs.push_back(
+                streams
+                    .iter()
+                    .map(|stream| (stream.region as usize, stream.position as usize))
+                    .collect(),
+            );
+            for stream in streams {
+                if let Some(count) = part.chained_since_drop.get_mut(stream.region as usize) {
+                    *count += 1;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -501,7 +700,17 @@ impl NativePrefillEngine {
     pub(crate) fn gemma4_complete_chained(
         &mut self,
     ) -> io::Result<(Vec<crate::kernels::gemma4::Picked>, Duration)> {
-        self.gemma4_engine()?.complete_chained()
+        let completed = self.gemma4_engine()?.complete_chained()?;
+        // **the chain drained: the passes it ran commit their marks** (decision 3: no pass on the card reads a row a
+        // drop moves now)
+        if self.gemma4_chained_in_flight() == 0 {
+            let committed: Vec<(usize, usize)> = match &mut self.program {
+                ProgramPart::Gemma4(part) => part.chained_runs.drain(..).flatten().collect(),
+                _ => Vec::new(),
+            };
+            self.drop_ring_heads(&committed)?;
+        }
+        Ok(completed)
     }
 
     /// **The chained passes of Gemma 4's program on the card**: none for an engine that runs another program.
@@ -560,13 +769,32 @@ impl NativePrefillEngine {
         let seat = self.active_sequence;
         self.admit_unfrozen(seat.index(), base)?;
         let began = std::time::Instant::now();
-        let read = if decide {
-            RowsRead::Last
-        } else {
-            RowsRead::None
-        };
-        let mut rows = self.gemma4_step(&[(seat, tokens, base, read)])?;
-        Ok((rows.pop().flatten(), began.elapsed()))
+        // **a seat of ring lanes writes its prompt in pieces of a wave** (decision 4), each committed before the next:
+        // where the waves are cut changes no row's bits (`wave_ends`)
+        // (a seat of one lane, or a prompt of no token, is one step: the program's own answer for either)
+        if self.pool.lanes.lanes() == 1 || tokens.is_empty() {
+            let read = if decide {
+                RowsRead::Last
+            } else {
+                RowsRead::None
+            };
+            let mut rows = self.gemma4_step(&[(seat, tokens, base, read)])?;
+            return Ok((rows.pop().flatten(), began.elapsed()));
+        }
+        let piece = GEMMA4_RING_ROWS;
+        let mut last = None;
+        let pieces = tokens.chunks(piece).count();
+        for (index, chunk) in tokens.chunks(piece).enumerate() {
+            let read = if decide && index + 1 == pieces {
+                RowsRead::Last
+            } else {
+                RowsRead::None
+            };
+            let at = base + index * piece;
+            let mut rows = self.gemma4_step(&[(seat, chunk, at, read)])?;
+            last = rows.pop().flatten();
+        }
+        Ok((last, began.elapsed()))
     }
 
     /// **[`Self::decode_step_logits_into`] for Gemma 4**: one token at `position` of the selected seat, its row into
@@ -786,8 +1014,26 @@ mod tests {
         // the rows are made ready and mapped by the preparation, which the step asks before it takes the tier's runs
         let prepare = body("fn gemma4_prepare<'t>(");
         let ready = prepare.find("self.ready_rows(&ready)?").expect("the room");
-        let mapped = prepare.find("self.row_for(seat,").expect("the rows");
+        let mapped = prepare.find("self.lane_tables(seat,").expect("the rows");
         assert!(ready < mapped);
+        // **every cut and release of a lane region is the seat's lanes'** (`SeatLanes::rewind` and `release`, ADR-0069
+        // amendment of 2026-12-05): this program cuts, releases and promises no region of the table itself
+        let program_side = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the program's side");
+        for call in [
+            "truncate_and_row(",
+            ".truncate(",
+            "table.release(",
+            "table.reserve(",
+            "map_and_row(",
+        ] {
+            assert!(
+                !program_side.contains(call),
+                "`{call}` cuts, releases, promises or maps a lane region past the seat's lanes"
+            );
+        }
         let step = body("fn gemma4_step_drawn(");
         let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("{needle}"));
         let prepared = at("self.gemma4_prepare(runs)?");
@@ -819,8 +1065,8 @@ mod tests {
                 .expect("a push after the pool's address")
         };
         let call = |at: usize| program[at..].split(")?;").next().expect("the call");
-        // **every dispatch that is handed the pool's address names the row it reads**: each use of a
-        // name bound from `pool.place(...)` is followed by a reading push that names that place's row
+        // **every dispatch that is handed the pool's address names the arena it reads**: each use of a
+        // name bound from `pool.place(...)` is followed by a reading push that names that place's slot
         let mut uses = 0;
         for bound in program.match_indices("= pool.place(").map(|(at, _)| at) {
             let name = program[..bound]
@@ -841,9 +1087,21 @@ mod tests {
                     "the use at byte {}",
                     after + at
                 );
+                // (the place's arena is its lane's slot, `pool.place(slot, place)`: the push names the slot, and the name
+                // is bound once a layer, from its row's lane, so no other figure shadows it before the push)
+                let arena = place.split(", ").next().expect("the slot");
+                assert_eq!(
+                    program.matches(&format!("let {arena} ")).count()
+                        + program.matches(&format!("let mut {arena} ")).count(),
+                    0,
+                    "`{arena}` bound by a plain `let`: a figure shadowing the layer's slot"
+                );
                 assert!(
-                    call(push_at).contains(&format!("{place}.row")),
-                    "the reading push at byte {push_at} names {place}.row"
+                    call(push_at)
+                        .trim_end()
+                        .trim_end_matches(',')
+                        .ends_with(&format!(", {arena}")),
+                    "the reading push at byte {push_at} names {arena}"
                 );
                 uses += 1;
             }
@@ -868,7 +1126,7 @@ mod tests {
         // on the load)
         assert!(flat.contains(
             "NormArguments::chained(&[keys, values, queries]).map_err(argument)?; \
-             self.runner.push_reading(Gemma4Kernel::Norm, workgroups, &chain, place.row)?;"
+             self.runner.push_reading(Gemma4Kernel::Norm, workgroups, &chain, slot)?;"
         ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);

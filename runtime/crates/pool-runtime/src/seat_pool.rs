@@ -76,6 +76,10 @@ pub struct SeatPool {
     pub kv_use: KvUse,
     /// **The positions each seat's last granted promise named**, zero for none.
     pub granted: Vec<usize>,
+    /// **A seat's lanes over the table** (ADR-0069 amendment of 2026-12-05, [`crate::SeatLanes`]): one unwindowed lane
+    /// a region from the cut, so a seat is its region; a backend that lays its pool out by a model's lanes sets its own
+    /// ([`Self::lay_lanes`]), and every promise, mapping, cut and release of a seat's lanes then goes through them.
+    pub lanes: crate::SeatLanes,
     /// **The cap on this pool's account of its card's ledger** (ABI 52), where the cut applied one.
     pub account_cap: Option<u64>,
     /// **The card blocks the next import may take at most** under a host store, set for every card
@@ -239,11 +243,13 @@ impl SeatPool {
         account_cap: Option<u64>,
         arenas: &[ArenaGeometry],
     ) -> Self {
+        let lanes = crate::SeatLanes::one(seats, table_block_positions(&table));
         Self {
             table,
             extents,
             kv_use: KvUse::new(seats),
             granted: vec![0; seats],
+            lanes,
             account_cap,
             import_card_cap: None,
             spill_jobs: SpillJobs::default(),
@@ -266,6 +272,23 @@ impl SeatPool {
             stepped_seats: Vec::new(),
             group_caps: None,
         }
+    }
+
+    /// **Lays the pool out by `lanes`** (a model's lanes, ADR-0069 amendment of 2026-12-05): refused, with nothing
+    /// changed, where the lanes' regions are not the pool's seats as cut (a seat of `L` lanes is `L` regions of it).
+    ///
+    /// # Errors
+    /// Lanes cut for another count of regions.
+    pub fn lay_lanes(&mut self, lanes: crate::SeatLanes) -> Result<(), String> {
+        if lanes.regions() != self.granted.len() {
+            return Err(format!(
+                "lanes of {} regions over a pool cut for {}",
+                lanes.regions(),
+                self.granted.len()
+            ));
+        }
+        self.lanes = lanes;
+        Ok(())
     }
 
     /// **The blocks committed for the host that a re-cut still owes** ([`Self::leaving_blocks`]).
@@ -1289,5 +1312,13 @@ impl SeatPool {
             free: spare,
             why,
         }))
+    }
+}
+
+/// **The positions of a block of `table`**: its geometry's, a grid card's tables' alike.
+fn table_block_positions(table: &KvTable) -> usize {
+    match table {
+        KvTable::Whole(table) => table.geometry().block_positions(),
+        KvTable::Sliced { table, .. } => table.geometry().block_positions(),
     }
 }

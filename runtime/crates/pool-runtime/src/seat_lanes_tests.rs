@@ -63,14 +63,19 @@ fn one_lane_is_the_tables_own_calls_on_every_registered_shape() {
             (Vec::new(), 0),
             "{name}"
         );
+        let cut = direct.truncate_and_row(1, 100).expect(name);
         assert_eq!(
             seat_lanes.rewind(&mut through, 1, 100).expect(name),
-            Rewound::Kept
+            (Rewound::Kept, vec![cut.0], cut.1),
+            "{name}"
         );
-        direct.truncate(1, 100).expect(name);
-        seat_lanes.release(&mut through, 2).expect(name);
         direct.reserve(2, 0).expect(name);
-        direct.release(2).expect(name);
+        let released = direct.truncate_and_row(2, 0).expect(name);
+        assert_eq!(
+            seat_lanes.release(&mut through, 2).expect(name),
+            (vec![released.0], released.1),
+            "{name}"
+        );
         assert_eq!(through.to_le_bytes(), direct.to_le_bytes(), "{name}");
         assert_eq!(through.free_blocks(), direct.free_blocks(), "{name}");
         for region in 0..3 {
@@ -230,14 +235,14 @@ fn no_seat_stands_where_its_ring_dropped_the_window() {
     // the committed position's window is held: a cut back to it (a speculative rejection's) stands
     assert!(lanes.stands_at(0, 2_048));
     assert_eq!(
-        lanes.rewind(&mut table, 0, 2_048).expect("cut"),
+        lanes.rewind(&mut table, 0, 2_048).expect("cut").0,
         Rewound::Kept
     );
     assert_eq!(lanes.held_end(&table, 0).expect("end"), 128);
     // a next turn that shares only 1,000 positions: its window starts below the rings' head
     assert!(!lanes.stands_at(0, 1_000));
     assert_eq!(
-        lanes.rewind(&mut table, 0, 1_000).expect("released"),
+        lanes.rewind(&mut table, 0, 1_000).expect("released").0,
         Rewound::Released
     );
     assert_eq!(table.free_blocks(), pool);
@@ -461,7 +466,7 @@ fn a_cut_below_a_pending_marks_head_makes_it_stale() {
     lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
     let kept = lanes.mark(0, 2_048, 2_048);
     assert_eq!(
-        lanes.rewind(&mut table, 0, 2_048).expect("cut"),
+        lanes.rewind(&mut table, 0, 2_048).expect("cut").0,
         Rewound::Kept
     );
     assert!(
@@ -473,7 +478,7 @@ fn a_cut_below_a_pending_marks_head_makes_it_stale() {
     lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
     let pending = lanes.mark(0, 2_048, 2_048);
     assert_eq!(
-        lanes.rewind(&mut table, 0, 1_600).expect("cut"),
+        lanes.rewind(&mut table, 0, 1_600).expect("cut").0,
         Rewound::Kept
     );
     let before = table.clone();
@@ -484,4 +489,34 @@ fn a_cut_below_a_pending_marks_head_makes_it_stale() {
     assert_eq!(table, before);
     assert_eq!(lanes.origin(0, ring), 0);
     assert!(lanes.stands_at(0, 1_600));
+}
+
+/// **A new generation forgets the marked heads** (the review's Low): after a release, the earlier request's mark at
+/// 2,048 names no head of the next request, so a cut of the next request to 1,600 at its own mark's tile keeps that
+/// mark live.
+///
+/// **Mutation caught:** a release that raises the generation but keeps the marked heads (every later cut below them
+/// then makes the new request's own marks stale, and its rings stop dropping).
+#[test]
+fn a_new_generation_forgets_the_marked_heads() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
+    let _old = lanes.mark(0, 2_048, 2_048);
+    lanes.release(&mut table, 0).expect("released");
+    assert!(lanes.marked.iter().all(|head| *head == 0));
+    lanes
+        .reserve(&mut table, 0, 4_096)
+        .expect("the next request");
+    lanes
+        .map_and_rows(&mut table, 0, 2_048)
+        .expect("its prompt");
+    let own = lanes.mark(0, 1_600, 1_600);
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 1_600).expect("cut").0,
+        Rewound::Kept
+    );
+    assert!(
+        lanes.commit(&mut table, own).is_ok(),
+        "its own mark stays live"
+    );
 }

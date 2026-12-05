@@ -3187,9 +3187,15 @@ impl AmdBackend {
             let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
             let window = usize::try_from(positions)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
-            let mut working =
-                crate::kernels::gemma4::gemma4_working_set(metadata, window, cwsr_size)
-                    .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            let seats_count = usize::try_from(seats)
+                .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            let mut working = crate::kernels::gemma4::gemma4_working_set(
+                metadata,
+                seats_count,
+                window,
+                cwsr_size,
+            )
+            .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
             working.device_weight_bytes = tenta_execution_artifact::gemma4_weight_parts(metadata)
                 .map(|[_, table]| table.offset + table.length)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;

@@ -3151,6 +3151,7 @@ impl NativePrefillEngine {
     /// # Errors
     /// A card that refuses a wait, a copy or a row.
     pub(crate) fn spill_seat_on_word(&mut self, seat: usize, blocks: usize) -> io::Result<usize> {
+        self.one_lane("a spill of a seat on the host's word")?;
         tenta_pool_runtime::SeatPool::spill_seat_on_word(
             &mut crate::kernels::schedule::AmdPoolHost(self),
             seat,
@@ -6392,13 +6393,36 @@ impl NativePrefillEngine {
         // The count comes from the table, where each block is pushed and where it is tested; it
         // was a difference of the free list's length before and after, taken here, which no test
         // without a card could reach — a critic answered a constant and every suite stayed green.
-        let (mapped, returned) = self
-            .pool
-            .table
-            .truncate_and_row(seat.index(), positions)
-            .map_err(io::Error::other)?;
-        let _row = self.send_row(seat.index(), mapped)?;
+        // **every lane of the seat at once** (`SeatLanes::rewind`, ADR-0069 amendment of 2026-12-05): a seat of one lane
+        // is its region's own cut; a seat whose rings dropped the window `positions` reads is released whole
+        let (_rewound, rows, returned) = {
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(Self::not_one_table());
+            };
+            lanes
+                .rewind(table, seat.index(), positions)
+                .map_err(io::Error::other)?
+        };
+        for row in rows {
+            let region = row.region();
+            let _row = self.send_row(region, row)?;
+        }
         Ok(returned)
+    }
+
+    /// **Promises `seat`'s lanes enough blocks to reach `positions`** (`SeatLanes::reserve`: every lane at once, a
+    /// refusal changing none), the table's answer.
+    fn reserve_lanes(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> io::Result<tenta_cache::CapacityResult<()>> {
+        let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+        let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+            return Err(Self::not_one_table());
+        };
+        Ok(lanes.reserve(table, seat, positions))
     }
 
     /// **Promise `seat` enough blocks to hold `positions`, or answer the shortfall.**
@@ -6418,7 +6442,7 @@ impl NativePrefillEngine {
             "a reservation names a cache region this engine does not hold",
         )?;
         let live = self.pool.table.promised_regions();
-        let mut answer = seat_rules::shortfall(self.pool.table.reserve(region, positions))?;
+        let mut answer = seat_rules::shortfall(self.reserve_lanes(region, positions)?)?;
         // **A pool backed on demand backs what the promise lacks** and asks again (the mixed
         // engine's rule at its own promise): a budget that cannot answers the room the table has
         // after the backing (a backing that stopped short keeps the extents it mapped), never
@@ -6427,7 +6451,7 @@ impl NativePrefillEngine {
             && self.pool.extents.is_some()
         {
             let _ = self.back_on_demand(wanted.saturating_sub(room))?;
-            answer = seat_rules::shortfall(self.pool.table.reserve(region, positions))?
+            answer = seat_rules::shortfall(self.reserve_lanes(region, positions)?)?
                 // a refused promise never answers room for itself
                 .map(|(wanted, room)| (wanted, room.min(wanted.saturating_sub(1))));
         }
@@ -6446,14 +6470,17 @@ impl NativePrefillEngine {
             )
         {
             // the region held no promise before this one
-            let _ = self.pool.table.reserve(region, 0);
+            self.reserve_lanes(region, 0)?.map_err(io::Error::other)?;
             return Ok(Some(shortfall));
         }
-        // the spill order and the fill ahead read which seats hold a promise (a live request)
-        if answer.is_none()
-            && let Some(granted) = self.pool.granted.get_mut(region)
-        {
-            *granted = positions;
+        // the spill order and the fill ahead read which seats hold a promise (a live request), each lane's region
+        if answer.is_none() {
+            for lane in 0..self.pool.lanes.lanes() {
+                let at = self.pool.lanes.region(region, lane);
+                if let Some(granted) = self.pool.granted.get_mut(at) {
+                    *granted = positions;
+                }
+            }
         }
         Ok(answer)
     }
@@ -6461,8 +6488,14 @@ impl NativePrefillEngine {
     /// How many blocks `seat`'s region holds now; zero for a seat this engine does not hold.
     #[must_use]
     pub fn held_blocks(&self, seat: Seat) -> usize {
-        self.table()
-            .map_or(0, |map| seat_rules::held_by(map, seat.index()))
+        // (a seat of lanes holds its blocks counted from position zero, `SeatLanes::held_end`; one lane is its region)
+        self.table().map_or(0, |map| {
+            if self.pool.lanes.lanes() == 1 {
+                seat_rules::held_by(map, seat.index())
+            } else {
+                self.pool.lanes.held_end(map, seat.index()).unwrap_or(0)
+            }
+        })
     }
 
     // ---- prefix blocks shared between seats (ABI 26 group 28, ADR-0052) ------------------------
@@ -6471,6 +6504,7 @@ impl NativePrefillEngine {
     /// whole number of blocks the seat holds, and answers the physical blocks in order. They are
     /// frozen in the seat from here on: no step of this engine writes below them again.
     pub fn share_prefix(&mut self, seat: Seat, positions: usize) -> io::Result<Vec<u32>> {
+        self.one_lane("a published prefix")?;
         seat_rules::admit_region(
             seat.index(),
             self.sequences,
@@ -6492,6 +6526,7 @@ impl NativePrefillEngine {
     /// **Maps a prefix handle's `blocks` as the beginning of the empty `seat`**, and puts the row
     /// on the card. The seat stands at `blocks.len()` blocks, every one frozen; nothing is copied.
     pub fn adopt_prefix(&mut self, seat: Seat, blocks: &[u32]) -> io::Result<()> {
+        self.one_lane("an attached prefix")?;
         seat_rules::admit_region(
             seat.index(),
             self.sequences,
@@ -6879,10 +6914,31 @@ impl NativePrefillEngine {
         Ok(())
     }
 
+    /// **Refuses a road a pool of ring lanes does not take yet** (ADR-0069 amendment of 2026-12-05: the series' roads
+    /// commit carries each lane's head in the seat and prefix images; a prefix handle holds its window only then): by
+    /// name, with nothing moved. Nothing on a pool of one lane.
+    fn one_lane(&self, road: &str) -> io::Result<()> {
+        if self.pool.lanes.lanes() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{road} of a Gemma 4 pool of ring lanes is not carried yet (ADR-0069 amendment of 2026-12-05: the \
+                     roads commit); serve it with --prefix-cache off"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// **Refuses a write that would land in a frozen block** (ADR-0052): a step of `seat` whose
-    /// first written position lies below what a published or attached prefix holds.
+    /// first written position lies below what a published or attached prefix holds (its first lane's region: a seat's
+    /// lanes are frozen together).
     fn admit_unfrozen(&self, seat: usize, first: usize) -> io::Result<()> {
-        let frozen = self.pool.table.frozen_positions(seat).unwrap_or(0);
+        let frozen = self
+            .pool
+            .table
+            .frozen_positions(self.pool.lanes.region(seat, 0))
+            .unwrap_or(0);
         if first < frozen {
             // The table's own refusal, so it crosses the plugin boundary as a cache refusal and not
             // as a lost device (`plugin::error::device_refusal`).
@@ -8709,6 +8765,7 @@ impl NativePrefillEngine {
         positions: usize,
         direction: PrefixDirection,
     ) -> io::Result<ClaimedCopy> {
+        self.one_lane("a seat or prefix image")?;
         // **the pool's staged seat is copied by no card kernel** (its blocks on the disk tier are
         // read through the stage window alone): refused by name before the write's word or the
         // room is asked, so the refusal cuts and claims nothing
@@ -13596,9 +13653,16 @@ pub(crate) mod tests {
             ),
             (
                 "truncate_and_row",
+                0,
+                "a seat gives blocks back through its lanes alone (`SeatLanes::rewind` and `release`, \
+                 ADR-0069 amendment of 2026-12-05), never by the table's own cut of a lane region: a \
+                 cut that skipped the lanes would leave a ring's origin behind its row",
+            ),
+            (
+                ".rewind(table, seat.index(), positions)",
                 1,
-                "a seat gives blocks back in `truncate_sequence` and nowhere else, so the row that \
-                 changed goes to the card by the one road every row change takes",
+                "a seat gives blocks back in `truncate_sequence` and nowhere else, every lane at once, \
+                 so each row that changed goes to the card by the one road every row change takes",
             ),
             (
                 "ClaimedCopy::from_claim(runs, direction)",

@@ -356,7 +356,9 @@ impl SeatLanes {
     /// **Cuts a seat to `position`** (a rewind, a next turn's shared prefix, an idle seat cut to a kept prefix): every
     /// lane keeps its blocks through `position` where the seat can stand there ([`Self::stands_at`]); otherwise the seat
     /// is released whole ([`Self::release`]), every lane, and its next step begins at position zero or at a prefix that
-    /// holds its window. A frozen block a lane's cut would end inside is the table's refusal, with no lane cut. **A cut
+    /// holds its window. A frozen block a lane's cut would end inside is the table's refusal, with no lane cut. Answers
+    /// what the cut did, the row of every lane it touched (in lane order, each to send where its bytes are `Some`, as
+    /// `BlockTable::truncate_and_row` answers it) and the blocks that reached the free list. **A cut
     /// below the head a pending mark names** (a step at `position` reads from a tile below it) makes the seat's marks
     /// stale, so their commits drop nothing the cut seat still reads; a mark already committed lies at or below every
     /// head, and a cut the seat stands at reads from past it, so it raises nothing.
@@ -365,11 +367,11 @@ impl SeatLanes {
         table: &mut BlockTable,
         seat: usize,
         position: usize,
-    ) -> CapacityResult<Rewound> {
+    ) -> CapacityResult<(Rewound, Vec<MappedRow>, usize)> {
         self.check(seat)?;
         if !self.stands_at(seat, position) {
-            self.release(table, seat)?;
-            return Ok(Rewound::Released);
+            let (rows, returned) = self.release(table, seat)?;
+            return Ok((Rewound::Released, rows, returned));
         }
         // a frozen block a cut ends inside is refused before any lane is cut
         if !position.is_multiple_of(self.block) {
@@ -384,9 +386,14 @@ impl SeatLanes {
                 }
             }
         }
+        let mut rows = Vec::with_capacity(self.lanes());
+        let mut returned = 0;
         for lane in 0..self.lanes() {
             let region = self.region(seat, lane);
-            table.truncate(region, self.lane_positions(seat, lane, position))?;
+            let (row, freed) =
+                table.truncate_and_row(region, self.lane_positions(seat, lane, position))?;
+            rows.push(row);
+            returned += freed;
         }
         let below = (0..self.lanes()).any(|lane| {
             self.window(lane).is_some()
@@ -400,25 +407,33 @@ impl SeatLanes {
         if below {
             self.new_generation(seat);
         }
-        Ok(Rewound::Kept)
+        Ok((Rewound::Kept, rows, returned))
     }
 
     /// **Releases a seat whole**: every lane's blocks back (a block another holder has stays that holder's), every
     /// lane's promise and head cleared, and the seat's generation raised, so a mark its request took drops nothing of
-    /// the next one's. Answers whether any row moved.
-    pub fn release(&mut self, table: &mut BlockTable, seat: usize) -> CapacityResult<bool> {
+    /// the next one's. Answers the row of every lane (in lane order, each to send where its bytes are `Some`) and the
+    /// blocks that reached the free list.
+    pub fn release(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+    ) -> CapacityResult<(Vec<MappedRow>, usize)> {
         self.check(seat)?;
         self.new_generation(seat);
-        let mut moved = false;
+        let mut rows = Vec::with_capacity(self.lanes());
+        let mut returned = 0;
         for lane in 0..self.lanes() {
             let region = self.region(seat, lane);
             table.reserve(region, 0)?;
-            moved |= table.release(region)?;
+            let (row, freed) = table.truncate_and_row(region, 0)?;
+            rows.push(row);
+            returned += freed;
             if let Some(origin) = self.origins.get_mut(region) {
                 *origin = 0;
             }
         }
-        Ok(moved)
+        Ok((rows, returned))
     }
 
     /// **How many seats hold a promise**: a seat once, whatever its lanes (condition 2 of the series: nothing that

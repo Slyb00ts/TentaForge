@@ -425,3 +425,26 @@ fn every_registered_shape_answers_its_lanes() {
         }
     }
 }
+
+/// **One lane of every row is the pool before the lanes** (decision 8): on every registered shape, the one lane holds
+/// every row in row order, a row's slot is the row itself, and the seat's lanes over it are one unwindowed lane.
+///
+/// **Mutation caught:** a one-lane layout that windows its lane, reorders its rows or names another slot for a row.
+#[test]
+fn one_lane_of_every_row_is_the_pool_before_the_lanes() {
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        let rows = KvRows::of(&shape).expect(name);
+        let lanes = rows.one_lane();
+        assert_eq!(lanes.width(), rows.rows(), "{name}");
+        assert_eq!(lanes.lanes().len(), 1, "{name}");
+        assert_eq!(lanes.lanes()[0].window, None, "{name}");
+        for row in 0..rows.rows() {
+            assert_eq!(lanes.of_row(row), Some((0, row)), "{name}");
+        }
+        assert_eq!(
+            crate::SeatLanes::of(&lanes, 16, 3, 256),
+            Some(crate::SeatLanes::one(3, 16)),
+            "{name}"
+        );
+    }
+}

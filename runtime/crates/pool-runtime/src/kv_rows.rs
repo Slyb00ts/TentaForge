@@ -150,6 +150,21 @@ impl KvRows {
         }
     }
 
+    /// **The pool as one lane of every row** (ADR-0069 amendment of 2026-12-05, decision 8): what a backend that has
+    /// not adopted the rings (or runs with them off) declares, every row a slot of the one unwindowed lane, so its
+    /// arenas, table and pricing are what they were before the lanes.
+    #[must_use]
+    pub fn one_lane(&self) -> KvLanes {
+        KvLanes {
+            width: self.rows,
+            lanes: vec![KvLane {
+                window: None,
+                rows: (0..self.rows).collect(),
+            }],
+            of_row: (0..self.rows).map(|row| (0, row)).collect(),
+        }
+    }
+
     /// **The window of row `row`'s layers**: `None` for full attention or past the rows.
     #[must_use]
     pub fn row_window(&self, row: usize) -> Option<usize> {
