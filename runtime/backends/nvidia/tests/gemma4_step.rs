@@ -1,19 +1,20 @@
 // =============================================================================
 // File: gemma4_step.rs
-// Description: Gemma 4 E2B stepped by the dense engine on an NVIDIA card (sm_86, sm_121a; sm_89 has no per-layer
-//              projection build and is refused): its logits against the CPU Gemma 4 oracle within twice the oracle's
-//              own drift on the same rows and its greedy tokens the oracle's outside that drift, under the architecture's default and the single-precision attention
-//              accumulators; a row's bits alone and in a batch of three, a prompt whole and in chunks of 16, the prefill
-//              skip on and off; every row of prompts of 2,560 and 8,450 tokens the same however its passes of up to
-//              1,536 rows are cut; the architecture's golden digests; the word gather's share of a decode step; and a
-//              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row.
+// Description: Gemma 4 stepped by the dense engine on an NVIDIA card (sm_86, sm_121a; sm_89 has no per-layer projection
+//              build and is refused). E2B and, where its file is present, E4B: logits against the CPU Gemma 4 oracle
+//              within twice the oracle's own drift on the same rows and greedy tokens the oracle's outside that drift,
+//              under the architecture's default and the single-precision attention accumulators; a row's bits alone and
+//              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off. E2B alone: every row
+//              of prompts of 2,560 and 8,450 tokens the same however its passes of up to 1,536 rows are cut; the
+//              architecture's golden digests; the word gather's share of a decode step; and a sampled pick on the card
+//              (the soft-cap of ABI 71 included) the definition's draw of the step's row.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]
 
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::dense::DenseEngine;
 use tenta_backend_nvidia::driver::{Arg, Card, Driver};
@@ -27,8 +28,15 @@ use tenta_backend_nvidia::kernel::Target;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 use tenta_schedule::shared_kv::RowsRead;
 
-/// The model file under the test-models directory.
+/// The model file under the test-models directory: E2B, every test's.
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
+
+/// E4B's file: two key/value heads a layer of either attention. The oracle and the seat-bit tests run it where present.
+const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
+
+/// **The models the oracle and the seat-bit tests run**, each where its file is present (E2B always: its tests fail on its
+/// absence).
+const MODELS: [&str; 2] = [MODEL, MODEL_E4B];
 
 /// The seats and their blocks: each seat its own run of `MAX_BLOCKS` blocks.
 const SEATS: usize = 3;
@@ -59,7 +67,7 @@ const DRIFT_FACTOR: f32 = 2.0;
 /// oracle drifts 1.415e-1 on its prompt row by itself, where every other row checked drifts 1.1e-2 to 7.5e-2.
 const TEXT_PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
 
-/// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
+/// **The image a load of a Gemma 4 file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes read from the file as stored.
 struct Image {
     metadata: ResidentMetadata,
@@ -68,11 +76,11 @@ struct Image {
 }
 
 impl Image {
-    fn read() -> Self {
+    fn read(model: &str) -> Self {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
-        let path = tenta_test_models::path(MODEL);
+        let path = tenta_test_models::path(model);
         let mut read = GgufReadConstruction::<std::io::Empty>::holding(
             GgufReadInput::Path {
                 path: path.to_owned().into(),
@@ -127,10 +135,22 @@ impl Image {
         }
     }
 
-    /// The image, read once a process.
-    fn get() -> &'static Self {
-        static IMAGE: OnceLock<Image> = OnceLock::new();
-        IMAGE.get_or_init(Self::read)
+    /// The image of `model`, read once for the tests that run it in a row: one image is held at a time (the 12B's and
+    /// 31B's files, 7.0 and 17.6 GB, join [`MODELS`] next), the one held before dropped before the next is read.
+    fn of(model: &'static str) -> Arc<Self> {
+        static HELD: Mutex<Option<(&'static str, Arc<Image>)>> = Mutex::new(None);
+        let mut held = HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((name, image)) = held.as_ref()
+            && *name == model
+        {
+            return Arc::clone(image);
+        }
+        *held = None;
+        let image = Arc::new(Self::read(model));
+        *held = Some((model, Arc::clone(&image)));
+        image
     }
 
     fn engine(&self, card: &Arc<Card>, accumulate: Option<AttentionAccumulate>) -> DenseEngine {
@@ -183,6 +203,23 @@ fn card() -> Arc<Card> {
 /// The architecture of `card`, one of the targets the backend builds for.
 fn target(card: &Card) -> Target {
     Target::of_capability(card.info().compute_capability).expect("a known card")
+}
+
+/// The models of `models` whose files are present; E2B always (its absence fails the test that reads it), another
+/// skipped with a line where its file is not.
+fn present(models: &[&'static str]) -> Vec<&'static str> {
+    models
+        .iter()
+        .copied()
+        .filter(|&model| {
+            let here =
+                model == MODEL || std::path::Path::new(tenta_test_models::path(model)).is_file();
+            if !here {
+                println!("skipped: {model} is not under the test models");
+            }
+            here
+        })
+        .collect()
 }
 
 /// `count` token ids drawn from `seed` among the vocabulary's ordinary rows, after the beginning of text (2).
@@ -357,7 +394,8 @@ fn run(
     (rows, fed)
 }
 
-/// **E2B's logits against the CPU oracle** (ignored: a card and the E2B file): three random prompts (7, 40 and 544
+/// **Each model's logits against the CPU oracle** (ignored: a card and the E2B file; E4B's too where present, [`MODELS`]):
+/// three random prompts (7, 40 and 544
 /// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the architecture's default
 /// accumulators (half on sm_86, single on sm_121a) and the single ones. The oracle's own drift is measured on
 /// every row of every prompt (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
@@ -378,8 +416,16 @@ fn run(
 #[test]
 #[ignore = "a card and the E2B file"]
 fn logits_answer_the_cpu_oracle_within_the_bound() {
-    let image = Image::get();
     let card = card();
+    for model in present(&MODELS) {
+        println!("== {model}");
+        logits_answer_the_oracle(&card, model);
+    }
+}
+
+/// [`logits_answer_the_cpu_oracle_within_the_bound`] on `model`.
+fn logits_answer_the_oracle(card: &Arc<Card>, model: &'static str) {
+    let image = Image::of(model);
     let decodes = 12;
     let prompts = [
         prompt(11, 7),
@@ -395,7 +441,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
         (None, "default accumulators"),
         (Some(AttentionAccumulate::F32), "single accumulators"),
     ] {
-        let mut engine = image.engine(&card, accumulate);
+        let mut engine = image.engine(card, accumulate);
         let half = engine.split_accumulate() == Some(AttentionAccumulate::F16);
         let mut worst = 0.0_f32;
         println!(
@@ -559,7 +605,8 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
     }
 }
 
-/// **A row's bits do not depend on the pass** (ignored: a card and the E2B file): seat 0's prompt and decode rows alone
+/// **A row's bits do not depend on the pass** (ignored: a card and the E2B file; E4B's too where present, [`MODELS`]): seat
+/// 0's prompt and decode rows alone
 /// and in a batch of three seats of other lengths (seat 0 at 24 tokens; seat 1 at 40, past two block boundaries; seat 2
 /// at 544, past the sliding window: the batch's longest row is not seat 0's); a prompt of 544 tokens whole, in chunks of 16 reading none but the last, and in chunks
 /// of 16 each reading its last row, its last row and the decode step after it; and the prefill skip off (every row read)
@@ -567,9 +614,17 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
 #[test]
 #[ignore = "a card and the E2B file"]
 fn a_rows_bits_do_not_depend_on_the_pass() {
-    let image = Image::get();
     let card = card();
-    let mut engine = image.engine(&card, None);
+    for model in present(&MODELS) {
+        println!("== {model}");
+        rows_bits_alone_and_in_a_batch(&card, model);
+    }
+}
+
+/// [`a_rows_bits_do_not_depend_on_the_pass`] on `model`.
+fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str) {
+    let image = Image::of(model);
+    let mut engine = image.engine(card, None);
     let vocabulary = image.vocabulary();
     // each seat's prompt: its last `BATCHED` tokens are stepped in the batch, the rest before it alone
     const BATCHED: usize = 24;
@@ -724,7 +779,7 @@ fn a_rows_bits_do_not_depend_on_the_pass() {
 #[test]
 #[ignore = "a card and the E2B file"]
 fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
-    let image = Image::get();
+    let image = Image::of(MODEL);
     let card = card();
     let longest = CUT_PROMPTS[CUT_PROMPTS.len() - 1];
     let max_blocks = (longest + 8).div_ceil(16);
@@ -799,7 +854,7 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
 #[test]
 #[ignore = "a card and the E2B file"]
 fn the_decode_digests_match_the_architectures_golden() {
-    let image = Image::get();
+    let image = Image::of(MODEL);
     let card = card();
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../../evidence/TF-P02-104/gemma4-e2b-digests-{}.txt",
@@ -843,7 +898,7 @@ fn the_decode_digests_match_the_architectures_golden() {
 #[test]
 #[ignore = "a card and the E2B file"]
 fn the_word_gathers_share_of_a_decode_step() {
-    let image = Image::get();
+    let image = Image::of(MODEL);
     let card = card();
     let mut engine = image.engine(&card, None);
     let start = prompt(61, 32);
@@ -932,7 +987,7 @@ fn the_word_gathers_share_of_a_decode_step() {
 #[ignore = "a card and the E2B file"]
 fn a_sampled_pick_on_the_card_is_the_draw_of_the_steps_row() {
     use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
-    let image = Image::get();
+    let image = Image::of(MODEL);
     let card = card();
     let mut engine = image.engine(&card, None);
     let prompts: Vec<Vec<u32>> = (0..SEATS as u32)

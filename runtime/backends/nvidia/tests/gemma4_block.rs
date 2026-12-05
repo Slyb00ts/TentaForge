@@ -3,7 +3,8 @@
 // Description: The Gemma 4 block's kernels on a card answer their host references bit for bit: the norms that feed a
 //              Q4_0 product (their activation blocks the CPU oracle's quantiser's), the sandwich norms and the output
 //              scale, the tanh GeGLU, the head norms and the rotary, the per-layer inputs, and the write of a layer's
-//              keys and values into its place of the position-major pool.
+//              key and value heads into its place of the pool (side by side in a position-major row, or a whole row
+//              head-major).
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_block -- --ignored --test-threads=1
 // =============================================================================
 
@@ -337,7 +338,8 @@ fn the_head_preparation_answers_its_reference_bit_for_bit() {
     let bench = bench();
     let mut draw = Draw(0x1234_5678);
     let m = 3_usize;
-    // E2B's eight query heads and one key/value head, and a layout of two key/value heads
+    // E2B's eight query heads and one key/value head, E4B's layout of two, the 12B's sliding sixteen over eight and the
+    // 31B's full thirty-two over four
     for (head, owning, q_heads, kv_heads) in [
         (256_usize, true, 8_usize, 1_usize),
         (256, false, 8, 1),
@@ -345,6 +347,8 @@ fn the_head_preparation_answers_its_reference_bit_for_bit() {
         (512, false, 8, 1),
         (256, true, 4, 2),
         (512, true, 4, 2),
+        (256, true, 16, 8),
+        (512, true, 32, 4),
     ] {
         let (_module, function) =
             bench.load(gemma4_head_prep_f32(bench.target, head as u32, owning).expect("head prep"));
@@ -555,20 +559,24 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
     }
 }
 
-/// **A layer's keys and values land at their place of E2B's position-major pool, bit for bit, and nowhere else**: rows
-/// of 512 elements; two sliding layers of 256 written into one row's two halves (offsets 0 and 256) and a full layer of
-/// 512 into another pool; rows at shuffled blocks and scattered positions; random 16-bit patterns, both infinities and
-/// NaNs of either sign among them, copied as they are, and every other element of the pool its fill.
+/// **A layer's keys and values land at their place of the pool, bit for bit, and nowhere else**, for every layout Gemma 4's
+/// program writes: E2B's rows of 512 (two one-head sliding layers in a row's halves, a one-head full layer filling a row),
+/// E4B's rows of 1,024 (two two-head sliding layers in a row's halves, a two-head full layer filling a row head-major) and a
+/// sliding layer of eight heads of 256 filling a row of 2,048 (the 12B's). A sliding layer's heads lie side by side at its
+/// place of a position-major row (`slot_stride = pitch`, `head_stride = head`); a full layer's are the plain attention's
+/// head-major block (`slot_stride = head`, `head_stride = 16 head`). Rows at shuffled blocks and scattered positions;
+/// random 16-bit patterns, both infinities and NaNs of either sign among them, copied as they are, and every other element
+/// of the pool its fill.
 ///
-/// **Mutation caught:** the pitch read as the layer's width (the second half's elements land in the next position), or
-/// the slot left out of the address.
+/// **Mutation caught:** the pitch read as the layer's width, the slot or the head left out of the address, the strides
+/// swapped, or a head's source read at the row's first head.
 #[test]
 #[ignore = "a card"]
-fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
+fn the_key_value_write_lands_at_its_place_of_the_pool() {
     let bench = bench();
     let (_module, function) = bench.load(gemma4_kv_write_f16(bench.target).expect("kv write"));
     let mut draw = Draw(0x5eed_1234);
-    let (pitch, block_positions, blocks, max_blocks) = (512_usize, 16_usize, 6_usize, 4_usize);
+    let (block_positions, blocks, max_blocks) = (16_usize, 6_usize, 4_usize);
     let fill = 0x3c00_u16;
     let positions: Vec<u32> = vec![0, 17, 33, 47, 5];
     let m = positions.len();
@@ -604,14 +612,24 @@ fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
                 .collect::<Vec<u8>>(),
         ),
     );
-    let pool_elements = blocks * block_positions * pitch;
-    for layers in [&[(0_usize, 256_usize), (256, 256)][..], &[(0, 512)][..]] {
+    // (the row's pitch, its layers: (offset, heads, head, head-major))
+    type Layer = (usize, usize, usize, bool);
+    let cases: [(usize, &[Layer]); 5] = [
+        (512, &[(0, 1, 256, false), (256, 1, 256, false)]),
+        (512, &[(0, 1, 512, true)]),
+        (1024, &[(0, 2, 256, false), (512, 2, 256, false)]),
+        (1024, &[(0, 2, 512, true)]),
+        (2048, &[(0, 8, 256, false)]),
+    ];
+    for (pitch, layers) in cases {
+        let pool_elements = blocks * block_positions * pitch;
         let (k_pool, v_pool) = (
             up_halves(&vec![fill; pool_elements]),
             up_halves(&vec![fill; pool_elements]),
         );
         let (mut want_k, mut want_v) = (vec![fill; pool_elements], vec![fill; pool_elements]);
-        for &(offset, width) in layers {
+        for &(offset, heads, head, head_major) in layers {
+            let width = heads * head;
             let mut k: Vec<u16> = (0..m * width).map(|_| draw.next() as u16).collect();
             let mut v: Vec<u16> = (0..m * width).map(|_| draw.next() as u16).collect();
             // both infinities and a quiet NaN of either sign, at the first and last elements of rows
@@ -624,6 +642,11 @@ fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
                 k[at] = bits;
                 v[m * width - 1 - at] = bits;
             }
+            let (head_stride, slot_stride) = if head_major {
+                (block_positions * head, head)
+            } else {
+                (head, pitch)
+            };
             let (kb, vb) = (up_halves(&k), up_halves(&v));
             let bytes = pool_elements * 2;
             let (k_view, v_view) = (
@@ -632,7 +655,7 @@ fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
             );
             bench.run(
                 &function,
-                kv_write_launch_config(m as u32, width as u32).expect("launch"),
+                kv_write_launch_config(m as u32, heads as u32, head as u32).expect("launch"),
                 &[
                     Arg::Ptr(&kb),
                     Arg::Ptr(&vb),
@@ -640,18 +663,25 @@ fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
                     Arg::View(&v_view),
                     Arg::Ptr(&tb),
                     Arg::Ptr(&pb),
-                    Arg::U32(width as u32),
+                    Arg::U32(head as u32),
+                    Arg::U32(heads as u32),
                     Arg::U32(pitch as u32),
+                    Arg::U32(head_stride as u32),
+                    Arg::U32(slot_stride as u32),
                     Arg::U32(max_blocks as u32),
                 ],
             );
-            for row in 0..m {
-                let at = (block_of(row) * block_positions
-                    + positions[row] as usize % block_positions)
-                    * pitch
-                    + offset;
-                want_k[at..at + width].copy_from_slice(&k[row * width..(row + 1) * width]);
-                want_v[at..at + width].copy_from_slice(&v[row * width..(row + 1) * width]);
+            for (row, position) in positions.iter().enumerate() {
+                let slot = *position as usize % block_positions;
+                for h in 0..heads {
+                    let at = block_of(row) * block_positions * pitch
+                        + slot * slot_stride
+                        + h * head_stride
+                        + offset;
+                    let from = (row * heads + h) * head;
+                    want_k[at..at + head].copy_from_slice(&k[from..from + head]);
+                    want_v[at..at + head].copy_from_slice(&v[from..from + head]);
+                }
             }
         }
         for (what, pool, want) in [("keys", &k_pool, &want_k), ("values", &v_pool, &want_v)] {
@@ -659,10 +689,15 @@ fn the_key_value_write_lands_at_its_place_of_the_position_major_pool() {
             let first = got.iter().zip(want.iter()).position(|(a, b)| a != b);
             assert_eq!(
                 first, None,
-                "{what} of the layers {layers:?}: element {first:?} differs"
+                "{what} of the layers {layers:?} in rows of {pitch}: element {first:?} differs"
             );
         }
     }
-    assert!(kv_write_launch_config(1, 513).is_none());
-    assert!(kv_write_launch_config(1, 1024).is_none());
+    assert!(kv_write_launch_config(1, 1, 513).is_none());
+    assert!(kv_write_launch_config(1, 1, 1024).is_none());
+    assert!(kv_write_launch_config(1, 0, 256).is_none());
+    assert_eq!(
+        kv_write_launch_config(3, 8, 256).map(|launch| launch.grid),
+        Some([3, 8, 1])
+    );
 }

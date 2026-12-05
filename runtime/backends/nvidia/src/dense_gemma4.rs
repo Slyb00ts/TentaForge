@@ -1,9 +1,10 @@
 // =============================================================================
 // File: dense_gemma4.rs
-// Description: Gemma 4's text forward pass (E2B: GGUF `gemma4`, Q4_0 layers, the Q6_K word and per-layer tables, the
-//              F16 per-layer projection) as a program of the dense engine on sm_86: the layers' keys and values at their
-//              places of the pool's rows (`tenta_pool_runtime::KvRows`), the sliding layers' windowed attention, the full
-//              layers' heads of 512, and the prefill skip past the last layer that owns keys and values.
+// Description: Gemma 4's text forward pass (E2B and E4B: GGUF `gemma4`, Q4_0 layers, the Q6_K word and per-layer tables,
+//              the F16 per-layer projection) as a program of the dense engine on sm_86 and sm_121a: the layers' key and
+//              value heads at their places of the pool's rows (`tenta_pool_runtime::KvRows`), the sliding layers'
+//              windowed attention, the full layers' heads of 512, and the prefill skip past the last layer that owns keys
+//              and values.
 // Example: let engine = DenseEngine::from_gemma4(&card, &metadata, &weights, &constants, limits)?;
 // =============================================================================
 
@@ -92,6 +93,8 @@ struct Gemma4Layer {
     sliding: bool,
     /// The width of its attention's heads.
     head: u32,
+    /// Its key/value heads (the block's row: one count an attention kind).
+    kv_heads: u32,
     /// Its producer's place in the pool's rows (its own where it owns its keys and values): the row and the offset in
     /// elements.
     row: usize,
@@ -596,7 +599,8 @@ impl DenseEngine {
     /// # Errors
     /// A card without the program's `F16` projection (sm_86 and sm_121a have it; refused by name at the load's admission
     /// and its placement, `plugin::placement::gemma4_card_refusal`), metadata that is not a Gemma 4 text block this
-    /// program reads (one key/value head, a full layer at a whole row, whole 256-column steps), a source missing or of
+    /// program reads (one head width and key/value head count an attention kind, a full layer at a whole row, whole
+    /// 256-column steps), a source missing or of
     /// another encoding or size, limits that hold no step, or a driver refusal.
     #[allow(clippy::too_many_lines)]
     pub fn from_gemma4(
@@ -628,8 +632,7 @@ impl DenseEngine {
             weights,
             constants,
         };
-        let (hidden, query_heads, kv_heads) =
-            (block.hidden, block.query_heads, block.widest_kv_heads());
+        let (hidden, query_heads) = (block.hidden, block.query_heads);
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
         let size = |value: u32| value as usize;
         let count = block.layers.len();
@@ -647,23 +650,23 @@ impl DenseEngine {
                 limits.pool_blocks
             )));
         }
-        if kv_heads != 1
-            || per_layer != gemma4_kernels::PER_LAYER_WIDTH
+        if per_layer != gemma4_kernels::PER_LAYER_WIDTH
             || !hidden.is_multiple_of(256)
             || block.sliding_window == 0
         {
             return Err(EngineError(format!(
-                "Gemma 4's program reads one key/value head, per-layer inputs of {} and a hidden width of whole \
-                 256-column steps beside a window, not {kv_heads} heads, {per_layer} and {hidden}",
+                "Gemma 4's program reads per-layer inputs of {} and a hidden width of whole 256-column steps beside a \
+                 window, not {per_layer} and {hidden}",
                 gemma4_kernels::PER_LAYER_WIDTH
             )));
         }
         let epsilon = f32::from_bits(block.epsilon_bits);
         let mut layers = Vec::with_capacity(count);
         let (mut sliding_width, mut full_width) = (None, None);
+        let (mut sliding_kv, mut full_kv) = (None, None);
         for (index, row) in block.layers.iter().enumerate() {
             let name = |suffix: &str| format!("blk.{index}.{suffix}");
-            let head = row.head_width;
+            let (head, kv_heads) = (row.head_width, row.kv_heads);
             let sliding = row.attention != GEMMA4_FULL_ATTENTION;
             let place = rows
                 .place(index)
@@ -691,6 +694,16 @@ impl DenseEngine {
                     "layer {index}: every sliding (or full) layer has one head width here"
                 )));
             }
+            let previous = if sliding {
+                sliding_kv.replace(kv_heads)
+            } else {
+                full_kv.replace(kv_heads)
+            };
+            if previous.is_some_and(|heads| heads != kv_heads) {
+                return Err(EngineError(format!(
+                    "layer {index}: every sliding (or full) layer has one key/value head count here"
+                )));
+            }
             let owns = size(row.producer) == index;
             let (queries, keys) = (size(query_heads * head), size(kv_heads * head));
             let (hidden_columns, feed_forward) = (size(hidden), size(row.feed_forward));
@@ -706,6 +719,7 @@ impl DenseEngine {
             layers.push(Gemma4Layer {
                 sliding,
                 head,
+                kv_heads,
                 row: place.row,
                 offset: u32::try_from(place.offset).map_err(fail)?,
                 feed_forward: row.feed_forward,
@@ -1100,7 +1114,7 @@ impl DenseEngine {
         let (k, b, stream) = (&gemma.kernels, &gemma.buffers, &self.stream);
         let layer = &gemma.layers[index];
         let (m, hidden, eps) = (rows.m, gemma.shape.hidden, gemma.epsilon);
-        let (q_heads, head) = (gemma.query_heads, layer.head);
+        let (q_heads, head, kv_heads) = (gemma.query_heads, layer.head, layer.kv_heads);
         let width = gemma.layers.len() as u32 * gemma.per_layer;
         let table_blocks = u32::try_from(self.limits.max_blocks).map_err(fail)?;
         gemma.product(&layer.query, &b.query, m, stream)?;
@@ -1122,7 +1136,7 @@ impl DenseEngine {
             k.head_prep
                 .get(&(head, owns))
                 .ok_or("a head preparation the program did not load")?,
-            gemma4_kernels::head_prep_launch_config(m, q_heads, 1, owns, head)
+            gemma4_kernels::head_prep_launch_config(m, q_heads, kv_heads, owns, head)
                 .ok_or("the head preparation's launch")?,
             &[
                 Arg::Ptr(&b.query),
@@ -1135,7 +1149,7 @@ impl DenseEngine {
                 Arg::Ptr(&b.key_half),
                 Arg::Ptr(&b.value_half),
                 Arg::U32(q_heads),
-                Arg::U32(1),
+                Arg::U32(kv_heads),
                 f(eps),
             ],
             stream,
@@ -1147,9 +1161,17 @@ impl DenseEngine {
                 view(k_pool, at, k_pool.len() - at)?,
                 view(v_pool, at, v_pool.len() - at)?,
             );
+            // a sliding layer's heads side by side at its place of a position-major row (the windowed attention's
+            // read); a full layer's whole row head-major (the plain attention's block): one head is the same either way
+            let (head_stride, slot_stride) = if layer.sliding {
+                (head, gemma.pitch)
+            } else {
+                (CUDA_POOL_BLOCK_POSITIONS * head, head)
+            };
             launch(
                 &k.kv_write,
-                gemma4_kernels::kv_write_launch_config(m, head).ok_or("the key/value write")?,
+                gemma4_kernels::kv_write_launch_config(m, kv_heads, head)
+                    .ok_or("the key/value write")?,
                 &[
                     Arg::Ptr(&b.key_half),
                     Arg::Ptr(&b.value_half),
@@ -1158,7 +1180,10 @@ impl DenseEngine {
                     Arg::Ptr(rows.table),
                     Arg::Ptr(rows.positions),
                     Arg::U32(head),
+                    Arg::U32(kv_heads),
                     Arg::U32(gemma.pitch),
+                    Arg::U32(head_stride),
+                    Arg::U32(slot_stride),
                     Arg::U32(table_blocks),
                 ],
                 stream,
@@ -1176,7 +1201,7 @@ impl DenseEngine {
             out: &b.attention,
             gate: None,
             q_heads,
-            kv_heads: 1,
+            kv_heads,
             head_dim: head,
             m,
             tokens_per: rows.per_seat,
@@ -1334,8 +1359,9 @@ impl Gemma4Kernels {
             })
             .collect::<R<Vec<_>>>()?;
         let mut flash = |width: u32, windowed: bool| -> R<FlashDecode> {
-            let plan = flash_decode_plan(t, width, layers_query_heads(layers, width), 1, limits)
-                .ok_or_else(|| unserved_attention(width, layers_query_heads(layers, width), 1))?;
+            let (q_heads, kv_heads) = layers_heads(layers, width);
+            let plan = flash_decode_plan(t, width, q_heads, kv_heads, limits)
+                .ok_or_else(|| unserved_attention(width, q_heads, kv_heads))?;
             let (decode, combine, tiles) = if windowed {
                 (
                     paged_flash_decode::paged_flash_decode_split_windowed_f16(
@@ -1421,23 +1447,26 @@ impl Gemma4Kernels {
     }
 }
 
-/// The query heads of the layers of head width `width`: the products' rows over the width.
-fn layers_query_heads(layers: &[Gemma4Layer], width: u32) -> u32 {
+/// The query and the key/value heads of the layers of head width `width`: the query product's rows over the width, and the
+/// layers' key/value count.
+fn layers_heads(layers: &[Gemma4Layer], width: u32) -> (u32, u32) {
     layers
         .iter()
         .find(|layer| layer.head == width)
-        .map_or(0, |layer| layer.query.n / width)
+        .map_or((0, 0), |layer| (layer.query.n / width, layer.kv_heads))
 }
 
 /// **The widths Gemma 4's program cuts its step buffers by**, read off its text block: the hidden width, the query heads,
-/// the sliding and the full layers' head widths, the widest feed-forward, every layer's per-layer input a row and the
-/// vocabulary. The build and the working set's price read them from the one block.
+/// the sliding and the full layers' head widths and key/value heads, the widest feed-forward, every layer's per-layer input
+/// a row and the vocabulary. The build and the working set's price read them from the one block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Gemma4Widths {
     hidden: u32,
     query_heads: u32,
     sliding: u32,
     full: u32,
+    sliding_kv: u32,
+    full_kv: u32,
     feed_forward: u32,
     inputs: u32,
     vocabulary: u32,
@@ -1446,18 +1475,21 @@ pub(crate) struct Gemma4Widths {
 impl Gemma4Widths {
     /// The widths of `block`, `None` for a block without sliding and full layers or past 32 bits.
     pub(crate) fn of(block: &Gemma4Metadata) -> Option<Self> {
-        let head = |full: bool| {
+        let kind = |full: bool| {
             block
                 .layers
                 .iter()
                 .find(|layer| (layer.attention == GEMMA4_FULL_ATTENTION) == full)
-                .map(|layer| layer.head_width)
+                .map(|layer| (layer.head_width, layer.kv_heads))
         };
+        let ((sliding, sliding_kv), (full, full_kv)) = (kind(false)?, kind(true)?);
         Some(Self {
             hidden: block.hidden,
             query_heads: block.query_heads,
-            sliding: head(false)?,
-            full: head(true)?,
+            sliding,
+            full,
+            sliding_kv,
+            full_kv,
             feed_forward: block.layers.iter().map(|layer| layer.feed_forward).max()?,
             inputs: u32::try_from(block.layers.len())
                 .ok()?
@@ -1473,6 +1505,12 @@ impl Gemma4Widths {
         } else {
             self.full
         }
+    }
+
+    /// The widest row of keys (or values) a layer of either attention writes: its key/value heads by its head width.
+    const fn widest_keys(&self) -> u32 {
+        let (sliding, full) = (self.sliding * self.sliding_kv, self.full * self.full_kv);
+        if sliding > full { sliding } else { full }
     }
 }
 
@@ -1494,11 +1532,13 @@ fn buffer_sizes(
         query_heads,
         sliding,
         full,
+        sliding_kv,
+        full_kv,
         feed_forward,
         inputs,
         ..
     } = *widths;
-    let widest = widths.widest();
+    let (widest, keys) = (widths.widest(), widths.widest_keys());
     let attention = query_heads * widest;
     let widest_k = u64::from(
         [
@@ -1511,11 +1551,11 @@ fn buffer_sizes(
         .max()
         .unwrap_or(hidden),
     );
-    let work = [sliding, full]
+    let work = [(sliding, sliding_kv), (full, full_kv)]
         .into_iter()
-        .map(|width| match target {
-            Some(t) => flash_decode_allocation(t, width, query_heads, 1, limits),
-            None => flash_decode_bytes(width, query_heads, 1, limits),
+        .map(|(width, kv_heads)| match target {
+            Some(t) => flash_decode_allocation(t, width, query_heads, kv_heads, limits),
+            None => flash_decode_bytes(width, query_heads, kv_heads, limits),
         })
         .max()
         .unwrap_or(0)
@@ -1534,10 +1574,10 @@ fn buffer_sizes(
         floats(sliding),
         floats(full),
         floats(attention),
-        floats(widest),
-        floats(widest),
-        u64::from(widest) * 2 * rows,
-        u64::from(widest) * 2 * rows,
+        floats(keys),
+        floats(keys),
+        u64::from(keys) * 2 * rows,
+        u64::from(keys) * 2 * rows,
         floats(attention),
         floats(widths.hidden),
         floats(feed_forward),
