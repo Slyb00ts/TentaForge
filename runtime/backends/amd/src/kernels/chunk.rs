@@ -6916,7 +6916,14 @@ impl NativePrefillEngine {
     /// [`crate::kernels::deep_store::disk_tier_seat_of`] over this engine's pool.
     #[cfg(test)]
     pub(crate) fn disk_tier_seat(&self, seat: usize) -> io::Result<(usize, usize, usize, u64)> {
-        crate::kernels::deep_store::disk_tier_seat_of(&self.pool, seat)
+        // (a seat of lanes holds its blocks over its lanes' regions: their deep blocks together)
+        let mut tier = (0, 0, 0, 0);
+        for (region, _) in self.pool.lanes.lane_regions(seat) {
+            let (slots, free, held, shifted) =
+                crate::kernels::deep_store::disk_tier_seat_of(&self.pool, region)?;
+            tier = (slots, free, tier.2 + held, shifted);
+        }
+        Ok(tier)
     }
 
     /// [`crate::kernels::deep_store::deep_leading_seat_of`] over this engine's pool.
@@ -8372,18 +8379,27 @@ impl NativePrefillEngine {
     /// **On a pool of ring lanes** an image holds every lane's blocks from its head (ADR-0013 amendment of 2026-12-05,
     /// `SeatLanes::image_blocks`), each block every arena's key and value bytes.
     pub fn prefix_bytes(&self, positions: usize) -> io::Result<PrefixBytes> {
-        let (keys, values) = self.layer_prefix_bytes(positions)?;
-        if self.pool.lanes.lanes() > 1 {
-            let (key, value) = self.layer_prefix_bytes(self.geometry.block_positions())?;
-            let blocks = self.image_block_count(positions);
-            let over = |bytes: usize| {
-                bytes
-                    .checked_mul(blocks)
-                    .ok_or_else(|| io::Error::other("a ring seat's image past the address space"))
-            };
-            return prefix_bytes_over(over(key)?, over(value)?, self.key_cache.len());
-        }
+        let (keys, values) = self.image_layer_bytes(positions)?;
         prefix_bytes_over(keys, values, self.key_cache.len())
+    }
+
+    /// **The bytes one layer's key and value carry in an image of `[0, positions)`**: a whole number of the cache's
+    /// blocks on a pool of one lane ([`Self::layer_prefix_bytes`]); on a pool of ring lanes every lane's blocks from its
+    /// head through the block `positions` ends in, at any position (a ring seat is parked exactly where it stands,
+    /// inside a block: its image's heads are those of `positions`, and the step after it writes the rest of that block
+    /// before anything reads it).
+    fn image_layer_bytes(&self, positions: usize) -> io::Result<(usize, usize)> {
+        let blocks = image_blocks_of(&self.pool.lanes, positions)?;
+        if self.pool.lanes.lanes() == 1 {
+            return self.layer_prefix_bytes(positions);
+        }
+        let (key, value) = self.layer_prefix_bytes(self.geometry.block_positions())?;
+        let over = |bytes: usize| {
+            bytes
+                .checked_mul(blocks)
+                .ok_or_else(|| io::Error::other("a ring seat's image past the address space"))
+        };
+        Ok((over(key)?, over(value)?))
     }
 
     fn move_prefix(
@@ -8398,7 +8414,7 @@ impl NativePrefillEngine {
                 "a prefix is at least one position and no longer than the cache holds",
             ));
         }
-        let (key_bytes, value_bytes) = self.layer_prefix_bytes(positions)?;
+        let (key_bytes, value_bytes) = self.image_layer_bytes(positions)?;
         // **Each stream is counted in its own row.** The pair comes back and this caller does not
         // use it: `move_prefix`'s copy is per block, not per prefix.
         //
@@ -9783,6 +9799,28 @@ struct GraftTarget {
 
 /// **The dispatch list a prefix copy is, built where a test can call it.**
 ///
+/// **The blocks an image of a seat's `[0, positions)` carries a layer** (`NativePrefillEngine::image_layer_bytes`): on a
+/// pool of ring lanes every lane's blocks from its head through the block `positions` ends in, at any position
+/// (`SeatLanes::image_blocks`, the blocks `SeatLanes::image_runs` reads and claims); on a pool of one lane the region's
+/// `positions / block`, refused off the block grid, as a prefix always was. Refused for no position.
+pub(crate) fn image_blocks_of(
+    lanes: &tenta_pool_runtime::SeatLanes,
+    positions: usize,
+) -> io::Result<usize> {
+    let block = KV_BLOCK_POSITIONS;
+    if positions == 0 || (lanes.lanes() == 1 && !positions.is_multiple_of(block)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a prefix is a whole number of the cache's own blocks",
+        ));
+    }
+    Ok(if lanes.lanes() > 1 {
+        lanes.image_blocks(positions)
+    } else {
+        positions / block
+    })
+}
+
 /// Taken out of [`NativePrefillEngine::move_prefix`] because the arithmetic in it had no test that
 /// could see it: a mutation dropping the run's first block from the device address — turning every
 /// region's copy into region zero's — compiled and left all one hundred and eighty-four tests
@@ -15670,6 +15708,53 @@ mod dense_room_tests {
             .unwrap_or_else(|| panic!("`{signature}` is in this file"));
         let rest = &source[from..];
         rest[..rest.find("\n    }\n").expect("its end")].to_owned()
+    }
+
+    /// **A ring seat's image off the block grid carries the blocks its runs read** (the switch's card set found the
+    /// refusal): on the 12B's lanes, a seat mapped through 2,300 positions (inside a block) is read by `image_runs` in
+    /// runs whose blocks sum to `image_blocks_of`'s count, every lane from its head; one lane refuses 2,300 and answers
+    /// 2,304's whole blocks; no position is refused on both.
+    ///
+    /// **Mutation caught:** a ring image held to the block grid (the refusal), or counted from block zero.
+    #[test]
+    fn a_ring_seats_image_off_the_grid_carries_the_blocks_its_runs_read() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(2);
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("rows")
+            .lanes();
+        let mut seat_lanes =
+            tenta_pool_runtime::SeatLanes::of(&lanes, super::KV_BLOCK_POSITIONS, 1, 256)
+                .expect("lanes");
+        let geometry = tenta_cache::CacheGeometry::new(
+            4_096,
+            seat_lanes.regions(),
+            8,
+            super::KV_BLOCK_POSITIONS,
+        )
+        .expect("a geometry");
+        let mut table = tenta_cache::BlockTable::pooled(geometry, 5_376).expect("a pool");
+        seat_lanes
+            .map_and_rows(&mut table, 0, 2_300)
+            .expect("mapped");
+        let (_, runs) = seat_lanes
+            .image_runs(&mut table, 0, 2_300, false)
+            .expect("read");
+        let read: usize = runs.iter().map(|(_, count)| *count).sum();
+        let counted = super::image_blocks_of(&seat_lanes, 2_300).expect("off the grid");
+        assert_eq!(counted, read);
+        assert!(counted < seat_lanes.lanes() * 2_300_usize.div_ceil(super::KV_BLOCK_POSITIONS));
+        let one = tenta_pool_runtime::SeatLanes::one(1, super::KV_BLOCK_POSITIONS);
+        assert!(super::image_blocks_of(&one, 2_300).is_err());
+        assert_eq!(
+            super::image_blocks_of(&one, 2_304).expect("whole blocks"),
+            144
+        );
+        assert!(
+            super::image_blocks_of(&one, 0).is_err()
+                && super::image_blocks_of(&seat_lanes, 0).is_err()
+        );
     }
 
     /// **A ring seat's image copy asks below the card as a seat of one lane does, over every lane** (road 4 of

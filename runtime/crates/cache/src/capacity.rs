@@ -1626,7 +1626,24 @@ impl BlockTable {
             return Ok(self.staged_room(index, needed));
         }
         let (room, own) = self.promise_room(index);
-        Ok(room.saturating_sub(own))
+        // **a promised region maps beside what the staged promises take below the store** (the switch's card set of
+        // 2026-12-05): its promise was granted beside them (a ring of the staged seat's own request), or before they
+        // were and counted in their room ([`Self::staged_room`]), so of their unmapped promises only the rest is the
+        // card's and the store's. Counted whole, a ring of a staged seat was refused its first block, and a seat
+        // promised before the stage its own promise. A region with no promise is promised as before: beside a staged
+        // request, requests that together pass the card and the store wait
+        let unmapped = self
+            .reserved
+            .get(index)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(self.filled.get(index).copied().unwrap_or(0));
+        let beside = if self.staged.is_empty() {
+            0
+        } else {
+            self.staged_gain().min(unmapped)
+        };
+        Ok((room + beside).saturating_sub(own))
     }
 
     /// **Lets one region at a time be staged, holding up to `slots` deep slots while it steps**
@@ -4171,6 +4188,20 @@ impl BlockTable {
             .iter()
             .zip(&self.filled)
             .map(|(reserved, filled)| reserved.saturating_sub(*filled))
+            .sum()
+    }
+
+    /// **The blocks the promises of every region but `regions` still map** ([`Self::promised_unmapped`] less those
+    /// regions' own): what a staged seat's step leaves the others, since its own map may take any free block while its
+    /// sinks make room.
+    #[must_use]
+    pub fn promised_unmapped_beside(&self, regions: &[usize]) -> usize {
+        self.reserved
+            .iter()
+            .zip(&self.filled)
+            .enumerate()
+            .filter(|(index, _)| !regions.contains(index))
+            .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum()
     }
 
@@ -7160,6 +7191,49 @@ mod spill_tests {
         // and a refusal from nothing staged leaves nothing staged
         assert!(table.reserve_together(&seat(96, 32)).is_err());
         assert!(table.staged_regions().is_empty());
+    }
+
+    /// **A staged request's rings map beside what its full lanes take below the store** (the switch's card set found
+    /// it, 2026-12-05): the seat of the test above staged on 8 card blocks and 3 store slots, its two full lanes promised
+    /// 4 blocks each and its rings 2. The rings were promised with the full lanes' deep part off their room, and every
+    /// mapping of a promised region is counted the same way ([`BlockTable::room_for`]), so both rings map their whole
+    /// promise and the full lanes then map from the card's rest. A release ends it.
+    ///
+    /// **Mutation caught:** the mapping's room counting the staged full lanes' whole unmapped promise against a
+    /// promised region (a ring's room is 1, its first two blocks are refused, and the first prompt pass of a staged
+    /// ring seat waits for ever), or the credit past the region's own unmapped promise (its room is 5: a region could
+    /// map past its promise into the room the staged promise needs).
+    #[test]
+    fn a_staged_requests_rings_map_beside_its_full_lanes_deep_part() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(3).expect("a store");
+        table.add_deep_store(6).expect("deep slots");
+        table.set_stage_window(4).expect("a window");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(3).expect("a ring");
+        let seat = |full: usize, ring: usize| [(0, full), (1, full), (2, ring), (3, ring)];
+        table
+            .reserve_together(&seat(64, 32))
+            .expect("twelve blocks");
+        assert_eq!(table.staged_regions(), [0, 1]);
+        assert_eq!(
+            table.room_for(2),
+            Ok(3),
+            "the credit is the ring's own unmapped promise, no more"
+        );
+        table.map_through(2, 32).expect("a ring's whole promise");
+        table.map_through(3, 32).expect("the other ring's");
+        table
+            .map_through(0, 32)
+            .expect("a full lane's first blocks");
+        table.map_through(1, 32).expect("the other full lane's");
+        assert_eq!(table.free_blocks(), 0);
+        // released: the rings' room is a promise's again
+        table.reserve_together(&seat(0, 0)).expect("released");
+        assert!(table.staged_regions().is_empty());
+        assert_eq!(table.reserve_together(&seat(0, 48)), Ok(()));
+        assert_eq!(table.room_for(2), table.room_for(3));
     }
 
     /// **A staged set's figures are the set's, not a lane's** (road (3c) of ADR-0069's amendment of 2026-12-05): two

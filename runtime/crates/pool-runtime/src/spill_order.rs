@@ -46,7 +46,8 @@ pub struct SeatHold {
     pub pinned: bool,
     /// **Whether it is the table's tiered region** (`BlockTable::tiered_region`): the one request
     /// whose own need passes the card. Live, its blocks above its floor give before the asker's
-    /// own ([`SpillOrder::gives`]); `before` is then its blocks held less that floor.
+    /// own ([`SpillOrder::gives`]); `before` is then its blocks held less that floor. A staged region gives the
+    /// same way (`BlockTable::is_staged`: its pass reads its blocks below the store), below its keep tail.
     pub tiered: bool,
     /// Whether a move (a transfer) holds it: it is never touched.
     pub moving: bool,

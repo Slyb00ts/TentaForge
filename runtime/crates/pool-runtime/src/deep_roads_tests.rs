@@ -830,6 +830,140 @@ fn deep_roads_the_staged_seat_never_rises_and_sinks_its_own_slots() {
     assert!(refusal.contains("sinking=0"), "{refusal}");
 }
 
+/// **A packed pass of a staged seat and a member promised before the stage maps both** (the switch's card set of
+/// 2026-12-05: such a pass refused the member's mapping after it began to run): seat 1 holds 2 blocks and is promised
+/// 6; seat 0, promised past the card and the store, is staged and has written 6 blocks. One pass writes seat 0's
+/// seventh block and seat 1's blocks 2 to 5: each seat's room is asked and its row mapped at once, as a device's pass
+/// does, again after every refusal (a word's spills and sinks landed and settled) until both map, within three words.
+/// The member's room (`BlockTable::room_for`) counts of the staged promise only what does not go below the store; the
+/// staged seat's blocks below its write spill before the member's own (the staged seat gives as the tiered one does)
+/// and its store slots sink for the member's room. A new request still waits.
+///
+/// **Mutation caught:** the member's room counting the staged promise's deep part against it, the member's own blocks
+/// spilled before the staged seat's (they fill the store and the pass waits for ever), or a staged member's store
+/// slots kept back from the pass's room: each pass finds no room in eight words.
+#[test]
+fn deep_roads_a_packed_pass_of_a_staged_seat_and_a_member_maps_both() {
+    let mut host = host_over(512, 16, 2, [0, 2, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    table(&mut host).add_deep_store(32).expect("deep slots");
+    table(&mut host).set_stage_window(16).expect("a window");
+    table(&mut host)
+        .reserve(1, 6 * 16)
+        .expect("seat 1's promise");
+    host.pool.granted[1] = 6 * 16;
+    table(&mut host)
+        .reserve(0, 19 * 16)
+        .expect("a promise past the card and the store");
+    host.pool.granted[0] = 19 * 16;
+    assert_eq!(host.pool.table.staged_regions(), [0]);
+    /// One pass's rooms and rows, `rows` each `(seat, from, through)` in blocks, asked again until both map.
+    fn pass(host: &mut Host, rows: &[(usize, usize, usize)]) -> usize {
+        let writes: Vec<(usize, usize)> = rows
+            .iter()
+            .map(|&(seat, from, _)| (seat, from * 16))
+            .collect();
+        for words in 1..=8 {
+            // (a mapping refused after its room was given fails the pass after it began: the device abandons its seats)
+            let mapped = rows.iter().all(|&(seat, from, through)| {
+                SeatPool::card_room_for(host, seat, from * 16, through * 16, &writes).is_ok() && {
+                    let mapped = table(host).map_through(seat, through * 16);
+                    assert!(
+                        mapped.is_ok(),
+                        "seat {seat}'s mapping refused after its room: {mapped:?}"
+                    );
+                    true
+                }
+            });
+            if mapped {
+                return words;
+            }
+            land(host);
+            SeatPool::settle(host, false).expect("settled");
+        }
+        panic!("the pass found no room in eight words");
+    }
+    for from in (0..16).step_by(2) {
+        pass(&mut host, &[(0, from, from + 2)]);
+    }
+    assert!(pass(&mut host, &[(0, 16, 17), (1, 2, 6)]) <= 3);
+    assert_eq!(
+        (table(&mut host).held(0), table(&mut host).held(1)),
+        (Ok(17), Ok(6))
+    );
+    // a request that would pass the card and the store beside the staged one still waits
+    assert!(table(&mut host).reserve(2, 16).is_err());
+}
+
+/// **A staged member of a packed pass gives down to the block it writes from** (the fresh review of 2026-12-05, High):
+/// AMD's keep tail of 17 blocks (a 256-row prompt pass over 16-position blocks), a card of 24 and a store of 10; seat 1
+/// is promised 8 blocks and holds none, seat 0 is staged past the card and the store and has written 21 blocks (3 free,
+/// nothing below the card) or 30 (its oldest in the store and the tier). One pass decodes seat 0's next block and
+/// writes seat 1's first prompt of 8 blocks: both map within two words.
+///
+/// **Mutation caught:** a staged member that keeps its keep tail on the card as a giver gives seat 1 at most 4 blocks,
+/// and while the store has free slots nothing sinks: the pass finds no room in eight words.
+#[test]
+fn deep_roads_a_staged_member_gives_down_to_its_write_block() {
+    fn pass(host: &mut Host, rows: &[(usize, usize, usize)]) -> usize {
+        let writes: Vec<(usize, usize)> = rows
+            .iter()
+            .map(|&(seat, from, _)| (seat, from * 16))
+            .collect();
+        for words in 1..=8 {
+            // (a mapping refused after its room was given fails the pass after it began)
+            let mapped = rows.iter().all(|&(seat, from, through)| {
+                SeatPool::card_room_for(host, seat, from * 16, through * 16, &writes).is_ok() && {
+                    let mapped = table(host).map_through(seat, through * 16);
+                    assert!(
+                        mapped.is_ok(),
+                        "seat {seat}'s mapping refused after its room: {mapped:?}"
+                    );
+                    true
+                }
+            });
+            if mapped {
+                return words;
+            }
+            land(host);
+            SeatPool::settle(host, false).expect("settled");
+        }
+        panic!("the pass found no room in eight words");
+    }
+    for written in [21, 30] {
+        let mut host = host_over(2048, 24, 10, [0, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+        host.constants.prompt_pass = 256;
+        assert_eq!(host.constants.keep_tail_blocks(), 17, "AMD's keep tail");
+        table(&mut host).add_deep_store(64).expect("deep slots");
+        table(&mut host).set_stage_window(40).expect("a window");
+        table(&mut host)
+            .reserve(1, 8 * 16)
+            .expect("seat 1's promise");
+        host.pool.granted[1] = 8 * 16;
+        table(&mut host)
+            .reserve(0, 60 * 16)
+            .expect("a promise past the card and the store");
+        host.pool.granted[0] = 60 * 16;
+        assert_eq!(host.pool.table.staged_regions(), [0]);
+        for from in 0..written {
+            pass(&mut host, &[(0, from, from + 1)]);
+        }
+        if written == 21 {
+            assert_eq!(
+                (host.pool.table.free_blocks(), host.pool.store_room()),
+                (3, 10),
+                "the review's walk: three blocks free, the store's slots free"
+            );
+        } else {
+            assert!(deep(&host, 0) > 0, "seat 0's oldest blocks lie in the tier");
+        }
+        assert!(pass(&mut host, &[(0, written, written + 1), (1, 0, 8)]) <= 2);
+        assert_eq!(
+            (table(&mut host).held(0), table(&mut host).held(1)),
+            (Ok(written + 1), Ok(8))
+        );
+    }
+}
+
 /// **A tier whose queue was given up takes no sink** (`SpillQueue::deep_lost`; the review of AMD's
 /// device queue, High: a sink enqueued on a lost queue is the card table's queue failure): the
 /// sink on need and the sink ahead of need plan nothing, drain nothing and change no row, where

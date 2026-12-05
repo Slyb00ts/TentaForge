@@ -177,8 +177,11 @@ impl SeatPool {
             // a seat a transfer in flight writes moves no block until it ends (A1 review M3)
             let moving = moving(seat);
             let held = if moving { 0 } else { self.table.held(seat)? };
-            let tiered = self.table.tiered_region() == Some(seat);
-            let kept = if tiered {
+            // (a staged region gives as the tiered one does, the review of 2026-12-05: its blocks go below the
+            // store and its pass reads them there, so a member of its pass spills them before its own, which its
+            // step reads back; spilled first, a member's own filled the store and left the pass no room to make)
+            let tiered = self.table.tiered_region() == Some(seat) || self.table.is_staged(seat);
+            let kept = if self.table.tiered_region() == Some(seat) {
                 keep.max(self.table.tier_floor_blocks())
             } else {
                 keep
@@ -442,6 +445,14 @@ impl SeatPool {
             let held = pool.table.held(region).map_err(table_error::<H>)?;
             wanted += reach.div_ceil(block_positions).saturating_sub(held);
         }
+        // **a staged seat's room leaves the others' promises their blocks** (the switch's card set, 2026-12-05): its own
+        // map takes any free block while its sinks make room, so its step asks beside its own blocks the ones the other
+        // promises still map past the store's free slots. Taken, a member of its pass found its lanes' room promised
+        // away and its mapping was refused after the pass began. Its spills into the store raise what it asks as much as
+        // they free; its sinks make the room (its own store slots, below)
+        if wanted > 0 && !staged.is_empty() {
+            wanted += pool.table.promised_card_beside(&regions);
+        }
         if wanted <= pool.table.free_blocks() {
             return Ok(());
         }
@@ -458,12 +469,24 @@ impl SeatPool {
         let mut holds = Self::holds_of(host, keep, &regions)?;
         // **no member of the step's batch gives a block its own step writes** (ADR-0069 section 3's keep tail, from the
         // asker's next block to every member's write range): a member's blocks spill only below the block it writes from
+        // **a staged member gives down to the block it writes from**, as the asker does (the review of 2026-12-05): its
+        // pass reads its store slots in place, so a keep tail on the card buys it nothing, and kept it left a packed
+        // pass's room short while the store still had slots, so nothing sank and the pass waited for ever
         for hold in &mut holds {
             if let Some(&(_, from)) = writes
                 .iter()
                 .find(|&&(member, _)| member == hold.seat && !regions.contains(&member))
             {
-                hold.before = hold.before.min(from / block_positions);
+                let written = from / block_positions;
+                hold.before = if host.pool_mut().table.is_staged(hold.seat) {
+                    host.pool_mut()
+                        .table
+                        .held(hold.seat)
+                        .map_err(table_error::<H>)?
+                        .min(written)
+                } else {
+                    hold.before.min(written)
+                };
             }
         }
         let own: Vec<(usize, usize)> = asking
@@ -520,6 +543,23 @@ impl SeatPool {
                         let (pool, mut device) = host.spill_parts();
                         sunk +=
                             pool.start_sink_job(&mut device, &[(region, before)], asked - sunk)?;
+                    }
+                    // **and for a member's room in its pass** (the review of 2026-12-05): a staged member reads
+                    // its blocks below the store through the stage window, so its slots below its keep tail and
+                    // the block it writes sink for another seat of the pass as for itself. Kept back, a member
+                    // promised before the stage found the store full of the staged seat's spills and nothing
+                    // else to sink, and the pass waited for ever
+                    for &(member, from) in writes {
+                        if sunk >= asked
+                            || regions.contains(&member)
+                            || !host.pool_mut().table.is_staged(member)
+                        {
+                            continue;
+                        }
+                        let before = (from / block_positions).saturating_sub(keep);
+                        let (pool, mut device) = host.spill_parts();
+                        sunk +=
+                            pool.start_sink_job(&mut device, &[(member, before)], asked - sunk)?;
                     }
                 }
             }
