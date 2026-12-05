@@ -529,7 +529,8 @@ pub struct TokenizerConstruction<S: TokenizerDocumentSource> {
     assembly_refusal: Option<TokenizerError>,
     assembly_model_reply: Option<String>,
     assembly_pre_reply: Option<String>,
-    tokenizer: Option<Tokenizer>,
+    /// Shared, so a caller on another thread reads the one vocabulary instead of a copy of it.
+    tokenizer: Option<std::sync::Arc<Tokenizer>>,
     first_cause: Option<TokenizerConstructionCause>,
     pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
 }
@@ -596,7 +597,12 @@ impl<S: TokenizerDocumentSource> TokenizerConstruction<S> {
     }
 
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
-        self.tokenizer.as_ref()
+        self.tokenizer.as_deref()
+    }
+
+    /// The same tokenizer as a shared handle: another owner reads it without a copy of its vocabulary.
+    pub fn shared_tokenizer(&self) -> Option<std::sync::Arc<Tokenizer>> {
+        self.tokenizer.clone()
     }
 
     pub fn into_ready(self) -> TokenizerConstructionOutcome<S> {
@@ -653,7 +659,12 @@ impl<S: TokenizerDocumentSource> TokenizerReady<S> {
         &self.original.source
     }
     pub fn tokenizer(&self) -> Option<&Tokenizer> {
-        self.original.tokenizer.as_ref()
+        self.original.tokenizer.as_deref()
+    }
+
+    /// The same tokenizer as a shared handle: another owner reads it without a copy of its vocabulary.
+    pub fn shared_tokenizer(&self) -> Option<std::sync::Arc<Tokenizer>> {
+        self.original.tokenizer.clone()
     }
 }
 impl<S: TokenizerDocumentSource + std::fmt::Debug> std::fmt::Debug for TokenizerReady<S> {
@@ -855,7 +866,7 @@ impl Tokenizer {
             );
             match parts {
                 (Some(contract), Some(vocabulary)) => {
-                    original.tokenizer = Some(Self {
+                    original.tokenizer = Some(std::sync::Arc::new(Self {
                         contract,
                         vocabulary,
                         algorithm,
@@ -863,7 +874,7 @@ impl Tokenizer {
                         add_eos,
                         add_space_prefix,
                         unigram,
-                    })
+                    }))
                 }
                 (contract, vocabulary) => {
                     original.contract.completed = contract;

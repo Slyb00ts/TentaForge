@@ -22,13 +22,21 @@
 //! thread per accepted connection (at most [`crate::gather::MAX_GATHERERS`]) and one waiter thread
 //! per idle connection. A gatherer reads a request whole, under a head deadline and a body floor
 //! (`crate::gather`), before posting it to the queue the loop takes connections from, so the loop
-//! never waits on a client's socket.
+//! never waits on a client's socket. While the loop holds a request ([`LoopHold`], from the
+//! request's acceptance until its answer begins), the gatherer then reads the request off those bytes as the
+//! loop would and makes a generation request's prompt (`crate::server::read_carried`,
+//! `crate::gathered_prompt`), after it gave its gatherer place back and under one of
+//! [`PROMPT_MAKERS`] permits, so the loop's passes do not wait while it parses the JSON and renders
+//! and encodes the prompt. With every permit taken, or with the loop holding no request, the
+//! request goes to the loop unread, as before: an idle loop reads and makes it at once, without
+//! waiting for another thread to wake. The loop still authenticates, admits and answers it.
 
 use crate::error::{ServingRefusal, ServingResult};
 use crate::gather::{
     ByteHold, GatherLimits, GatheredBytes, HEAD_SECONDS, MAX_GATHERED_BYTES, MAX_GATHERERS, gather,
 };
-use crate::server::HttpServer;
+use crate::gathered_prompt::PromptMakers;
+use crate::server::{CarriedRead, HttpServer};
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -399,6 +407,9 @@ pub struct Arrival {
     place: Option<Idle>,
     pub(crate) connection: KeptConnection,
     fresh: bool,
+    /// The request as its gatherer read it off `connection`'s carried bytes, which it then holds no more; `None`
+    /// where the loop reads them.
+    pub(crate) read: Option<CarriedRead>,
 }
 
 #[derive(Debug)]
@@ -419,6 +430,13 @@ struct DoorShared {
     budget: GatheredBytes,
     /// Requests on their way to the loop: a connection being gathered (its head or body not yet whole) or woken from the idle set and being gathered.
     inbound: AtomicUsize,
+    /// The served names' chat templates and encoders a gatherer makes a generation prompt with.
+    makers: PromptMakers,
+    /// Requests read and their prompts made off the loop now (at most [`PROMPT_MAKERS`]).
+    making: AtomicUsize,
+    /// How many requests the loop holds ([`LoopHold`]): only while it holds one is a request read and its prompt made
+    /// off the loop.
+    held: AtomicUsize,
 }
 
 /// A request on its way to the loop, counted in [`Doorway::inbound`] from the moment its gatherer starts until it is posted (or gone).
@@ -458,6 +476,46 @@ impl Drop for Gathering {
     }
 }
 
+/// **A request the loop holds**, from its acceptance until its answer begins ([`Doorway::hold`]). While the loop holds
+/// any, a gatherer reads the next request and makes its prompt (`read_ahead`), so the loop's passes for the requests
+/// it holds do not wait while that request is parsed, rendered and encoded. While it holds none, the request goes to
+/// the loop unread and the loop, with nothing else to do, reads and makes it at once on its own thread: a gatherer
+/// making it would only add its own wake on an idle core to the request's time to first token.
+///
+/// **Dropped before the first byte of what ends the request is written** (its whole answer, a stream's closing event
+/// or a refusal), never after: a client that sends its next request once it has read the answer finds the loop idle,
+/// as the loop is. A request either way is answered alike, so a count a gatherer reads just before it changes costs
+/// nothing but that choice.
+#[derive(Debug)]
+pub struct LoopHold(Arc<DoorShared>);
+
+impl Drop for LoopHold {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One permit among [`PROMPT_MAKERS`] to read a request and make its prompt off the loop, given back on drop.
+struct Making<'shared>(&'shared AtomicUsize);
+
+impl<'shared> Making<'shared> {
+    /// A permit, or `None` at once when every one is taken: the request then goes to the loop unread.
+    fn take(making: &'shared AtomicUsize) -> Option<Self> {
+        making
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                (held < PROMPT_MAKERS).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| Self(making))
+    }
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl DoorShared {
     fn fresh(&self) -> MutexGuard<'_, usize> {
         match self.fresh.lock() {
@@ -468,7 +526,8 @@ impl DoorShared {
 }
 
 /// **The text server's door with keep-alive** (K2): an acceptor thread and the idle waiters post
-/// connections to the one queue the loop takes them from. The loop reads, authenticates and serves
+/// connections to the one queue the loop takes them from, each request read and its prompt made
+/// ahead where the loop would read and make the same. The loop authenticates, admits and serves
 /// every request itself (R8); nothing here does.
 #[derive(Debug)]
 pub struct Doorway {
@@ -496,27 +555,43 @@ pub struct Doorway {
 /// holding room all the same.
 const ACCEPT_AHEAD: usize = 64;
 
-/// A waiter blocks in one `peek`; it needs little stack.
-const WAITER_STACK: usize = 64 << 10;
+/// **The stack of a gatherer and a waiter**, which read a request's JSON, render its chat template and encode its
+/// prompt besides waiting on its socket: Rust's default for a spawned thread, the stack a graph server's readers run
+/// the same JSON reader on. The JSON reader's nesting and the template's nesting, expression and call depths are
+/// bounded, so the stack either reaches is too (`a_gatherers_stack_holds_a_prompt_at_every_depth_bound`).
+pub(crate) const READER_STACK: usize = 2 << 20;
 
 /// How long the acceptor waits for a free gatherer before it answers `503`.
 const GATHER_PATIENCE: Duration = Duration::from_millis(300);
+
+/// **How many requests are read, and their prompts made, off the loop at once** (`read_ahead`): each holds one core
+/// while it parses, renders and encodes, so this many cores at most go to requests whose credential the loop has not
+/// checked. A request that finds every permit taken goes to the loop unread, which reads it and makes its prompt as it
+/// always did, so a permit never delays or refuses a request. Taken after the request's gatherer place is given back:
+/// the places bound the connections being received and nothing else.
+pub(crate) const PROMPT_MAKERS: usize = 4;
 
 /// How long the acceptor waits before it retries a failed `accept`.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
 impl Doorway {
     /// **Opens the doorway over `server`'s listener** under `limits`: the listener is put back to
-    /// blocking (the acceptor waits in `accept`) and the acceptor starts.
+    /// blocking (the acceptor waits in `accept`) and the acceptor starts. Its gatherers make a
+    /// generation request's prompt with `makers` (`PromptMakers::none()`: the loop makes each).
     ///
     /// # Errors
     /// The listener cannot be duplicated, set to blocking, or the acceptor not started.
-    pub fn open(server: &HttpServer, limits: KeepAliveLimits) -> ServingResult<Self> {
+    pub fn open(
+        server: &HttpServer,
+        limits: KeepAliveLimits,
+        makers: PromptMakers,
+    ) -> ServingResult<Self> {
         Self::open_under(
             server,
             limits,
             Duration::from_secs(HEAD_SECONDS),
             MAX_GATHERED_BYTES,
+            makers,
         )
     }
 
@@ -527,6 +602,7 @@ impl Doorway {
         limits: KeepAliveLimits,
         head: Duration,
         budget: u64,
+        makers: PromptMakers,
     ) -> ServingResult<Self> {
         let failed = |at: &'static str| {
             move |error: std::io::Error| ServingRefusal::Transport {
@@ -553,6 +629,9 @@ impl Doorway {
             gatherers: AtomicUsize::new(0),
             budget: GatheredBytes::new(budget),
             inbound: AtomicUsize::new(0),
+            makers,
+            making: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
         });
         let (post, arrivals) = channel();
         let acceptor = {
@@ -584,6 +663,13 @@ impl Doorway {
     #[must_use]
     pub fn limits(&self) -> KeepAliveLimits {
         self.shared.idle.limits()
+    }
+
+    /// **The loop holds one more request** until the [`LoopHold`] is dropped.
+    #[must_use]
+    pub fn hold(&self) -> LoopHold {
+        self.shared.held.fetch_add(1, Ordering::SeqCst);
+        LoopHold(Arc::clone(&self.shared))
     }
 
     /// **The next connection to read**: waits for one when `block`, answers `None` at once
@@ -673,6 +759,7 @@ impl Doorway {
             place,
             connection,
             fresh,
+            read,
         } = arrival;
         // The connection is the loop's from here: its idle place goes back.
         if let Some(place) = place {
@@ -686,6 +773,7 @@ impl Doorway {
             place: None,
             connection,
             fresh,
+            read,
         })
     }
 
@@ -707,7 +795,7 @@ impl Doorway {
         waiters.retain(|waiter| !waiter.is_finished());
         let spawned = std::thread::Builder::new()
             .name("tenta-idle".to_owned())
-            .stack_size(WAITER_STACK)
+            .stack_size(READER_STACK)
             .spawn(move || {
                 let mut stream = stream;
                 let mut connection = connection;
@@ -731,6 +819,7 @@ impl Doorway {
                 else {
                     return;
                 };
+                let (carry, read) = read_ahead(&shared, carry);
                 connection.carry = carry;
                 connection.held = held;
                 let _posted = post.send(Arrival {
@@ -738,6 +827,7 @@ impl Doorway {
                     place: Some(place),
                     connection,
                     fresh: false,
+                    read,
                 });
             });
         // A waiter that cannot start leaves the connection to its drop, which closes it.
@@ -813,7 +903,7 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<DoorShared>, post: &Sender<A
         let (shared, post) = (Arc::clone(shared), post.clone());
         let _started = std::thread::Builder::new()
             .name("tenta-gather".to_owned())
-            .stack_size(WAITER_STACK)
+            .stack_size(READER_STACK)
             .spawn(move || {
                 let _inbound = inbound;
                 let mut stream = stream;
@@ -822,7 +912,11 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<DoorShared>, post: &Sender<A
                 else {
                     return;
                 };
+                // the place bounds the connections being received: it is given back before the request is read
+                // and its prompt made, which a permit of its own bounds; `_inbound` keeps the request counted on its
+                // way until it is posted, so the loop's hold for a burst waits for it
                 drop(place);
+                let (carry, read) = read_ahead(&shared, carry);
                 {
                     let mut fresh = shared.fresh();
                     *fresh = fresh.saturating_add(1);
@@ -837,10 +931,28 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<DoorShared>, post: &Sender<A
                         ..KeptConnection::default()
                     },
                     fresh: true,
+                    read,
                 });
             });
     }
     shared.accepting_done.store(true, Ordering::SeqCst);
+}
+
+/// **The request `carry` holds, read off the loop** (`crate::server::read_carried`), and what of `carry` the loop
+/// still reads: nothing once it is read here, all of it otherwise. Read here only while the loop holds a request
+/// ([`LoopHold`]), and at most [`PROMPT_MAKERS`] at once, over bytes the body budget holds; with
+/// the loop idle or every permit taken the request goes to the loop unread at once.
+fn read_ahead(shared: &DoorShared, carry: Vec<u8>) -> (Vec<u8>, Option<CarriedRead>) {
+    if shared.held.load(Ordering::SeqCst) == 0 {
+        return (carry, None);
+    }
+    let Some(_making) = Making::take(&shared.making) else {
+        return (carry, None);
+    };
+    match crate::server::read_carried(&carry, &shared.gather, &shared.makers, &shared.budget) {
+        Some(read) => (Vec::new(), Some(read)),
+        None => (carry, None),
+    }
 }
 
 impl Drop for Doorway {
@@ -990,8 +1102,12 @@ mod tests {
         let server =
             crate::server::HttpServer::bound("127.0.0.1:0", crate::http::HttpLimits::strict())
                 .expect("bound");
-        let mut doorway =
-            super::Doorway::open(&server, KeepAliveLimits::production()).expect("open");
+        let mut doorway = super::Doorway::open(
+            &server,
+            KeepAliveLimits::production(),
+            crate::gathered_prompt::PromptMakers::none(),
+        )
+        .expect("open");
         doorway.wake = false;
         std::thread::sleep(Duration::from_millis(250));
         let (done, finished) = std::sync::mpsc::channel();
@@ -1025,7 +1141,12 @@ mod tests {
         let server =
             crate::server::HttpServer::bound("127.0.0.1:0", crate::http::HttpLimits::strict())
                 .expect("bound");
-        let doorway = super::Doorway::open(&server, KeepAliveLimits::production()).expect("open");
+        let doorway = super::Doorway::open(
+            &server,
+            KeepAliveLimits::production(),
+            crate::gathered_prompt::PromptMakers::none(),
+        )
+        .expect("open");
         let started = Instant::now();
         assert!(doorway.next_within(Duration::from_millis(20)).is_none());
         let took = started.elapsed();
@@ -1063,5 +1184,252 @@ mod tests {
         assert_eq!(KeepAliveLimits::for_tenants(1).idle_per_tenant, 32);
         assert_eq!(KeepAliveLimits::for_tenants(2), limits);
         assert_eq!(limits.idle, Duration::from_secs(5));
+    }
+
+    /// A chat template that says when a rendering began and renders only once it is let go: a prompt held in making.
+    struct Held {
+        began: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::ports::ChatTemplateRenderer for Held {
+        fn render(
+            &self,
+            turns: &[crate::ports::PromptTurn],
+        ) -> crate::error::ServingResult<crate::ports::PromptText> {
+            let _began = self
+                .began
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(());
+            let _went = self
+                .go
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(20));
+            crate::fixture::FixtureTemplate::new().render(turns)
+        }
+
+        fn template_version(&self) -> tenta_core_types::ContentHash {
+            crate::ports::ChatTemplateRenderer::template_version(
+                &crate::fixture::FixtureTemplate::new(),
+            )
+        }
+    }
+
+    /// A doorway whose makers render with a [`Held`] template, and the channels that see and let go its renderings.
+    fn held_doorway() -> (
+        crate::server::HttpServer,
+        super::Doorway,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (began, renderings) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        let template = Held {
+            began: std::sync::Mutex::new(began),
+            go: std::sync::Mutex::new(gone),
+        };
+        let makers = crate::gathered_prompt::PromptMakers::of(vec![(
+            crate::fixture::MODEL.to_owned(),
+            crate::gathered_prompt::PromptMaker::new(
+                std::sync::Arc::new(template),
+                std::sync::Arc::new(crate::fixture::FixtureEncoder::over(11)),
+                std::sync::Arc::new(crate::fixture::FixtureVerifier::new()),
+                crate::reasoning::ReasoningSpan::none(),
+                false,
+            ),
+        )]);
+        let server =
+            crate::server::HttpServer::bound("127.0.0.1:0", crate::http::HttpLimits::strict())
+                .expect("bound");
+        let doorway =
+            super::Doorway::open(&server, KeepAliveLimits::production(), makers).expect("open");
+        (server, doorway, renderings, go)
+    }
+
+    /// One chat request presenting the fixture's credential, written on a new connection held open.
+    fn send_chat(server: &crate::server::HttpServer) -> TcpStream {
+        let body = format!(
+            "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Witaj\"}}]}}",
+            crate::fixture::MODEL
+        );
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            crate::fixture::SECRET,
+            body.len()
+        );
+        let mut client = TcpStream::connect(server.address().expect("address")).expect("connect");
+        client.write_all(request.as_bytes()).expect("the request");
+        client
+    }
+
+    /// **A prompt is made after its gatherer place is given back, under a permit of its own, and a request that
+    /// finds every permit taken goes to the loop unread at once**: so a burst of connections is received exactly as
+    /// before prompts were made off the loop, with no request refused or held for a prompt being made. Seventy
+    /// connections, past the 64 gatherer places, arrive at a loop holding a request while every permit's rendering is
+    /// held, each taken as the loop takes them, and the four held ones arrive made once let go.
+    ///
+    /// **Mutation.** Make the prompt while the place is held, or wait for a permit: the places run out behind the held
+    /// renderings and a connection is answered `503` (it never arrives), or the burst waits on the renderings.
+    #[test]
+    fn a_burst_is_received_while_every_prompt_maker_is_busy() {
+        let (server, doorway, renderings, go) = held_doorway();
+        let _held = doorway.hold();
+        let burst = super::super::gather::MAX_GATHERERS + 6;
+        let clients: Vec<TcpStream> = (0..burst).map(|_| send_chat(&server)).collect();
+        for _ in 0..super::PROMPT_MAKERS {
+            renderings
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a rendering began");
+        }
+        let mut unread = 0;
+        let began = Instant::now();
+        while unread < burst - super::PROMPT_MAKERS && began.elapsed() < Duration::from_secs(20) {
+            if let Some(arrival) = doorway.next_within(Duration::from_millis(100)) {
+                assert!(
+                    arrival.read.is_none(),
+                    "a request was made without a permit"
+                );
+                unread += 1;
+            }
+        }
+        assert_eq!(
+            unread,
+            burst - super::PROMPT_MAKERS,
+            "a connection never arrived"
+        );
+        assert_eq!(doorway.shared.gatherers.load(super::Ordering::SeqCst), 0);
+        assert_eq!(
+            doorway.shared.making.load(super::Ordering::SeqCst),
+            super::PROMPT_MAKERS
+        );
+        for _ in 0..super::PROMPT_MAKERS {
+            go.send(()).expect("let go");
+        }
+        let mut made = 0;
+        let began = Instant::now();
+        while made < super::PROMPT_MAKERS && began.elapsed() < Duration::from_secs(20) {
+            if let Some(arrival) = doorway.next_within(Duration::from_millis(100)) {
+                assert!(arrival.read.is_some(), "a held request arrived unread");
+                made += 1;
+            }
+        }
+        assert_eq!(made, super::PROMPT_MAKERS);
+        assert_eq!(doorway.shared.making.load(super::Ordering::SeqCst), 0);
+        drop(clients);
+    }
+
+    /// **A request whose prompt is being made counts as on its way, and the loop takes it as soon as it is posted**:
+    /// the loop's hold for a burst (`Doorway::next_until`, a loop that holds the burst's first request) waits for a
+    /// request whose gatherer is making its prompt
+    /// (it stays counted in [`super::Doorway::inbound`] until it is posted) and takes it within 5 ms of the rendering
+    /// being let go, on loopback (the hold waits in 200 µs slices; what is left of the making after the let-go is a
+    /// fixture rendering and encode of a few microseconds).
+    ///
+    /// **Mutation.** Leave the request uncounted while its prompt is made (its `Inbound` dropped with the gatherer
+    /// place): the hold answers `None` at once and the request waits for the loop's next wake; this fails.
+    #[test]
+    fn a_request_being_made_is_waited_for_and_taken_when_posted() {
+        let (server, doorway, renderings, go) = held_doorway();
+        let _held = doorway.hold();
+        let _client = send_chat(&server);
+        renderings
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a rendering began");
+        assert_eq!(
+            doorway.inbound(),
+            1,
+            "a request being made is not on its way"
+        );
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let let_go = Instant::now();
+            go.send(()).expect("let go");
+            let_go
+        });
+        let arrival = doorway.next_until(Instant::now() + Duration::from_secs(5));
+        let taken = Instant::now();
+        let let_go = letting_go.join().expect("the letting go");
+        let arrival = arrival.expect("the hold ended without the request");
+        assert!(arrival.read.is_some(), "the request arrived unmade");
+        let latency = taken.saturating_duration_since(let_go);
+        assert!(
+            latency < Duration::from_millis(5),
+            "taken {latency:?} after its rendering was let go"
+        );
+    }
+
+    /// **A lone request is taken by an idle loop at once, unread**: a loop that holds no request is handed the request
+    /// as its gatherer received it, nothing parsed, rendered or encoded off the loop (the [`Held`] template is never
+    /// entered), and from a client's last byte to the loop's blocking wait (`Doorway::next(true)`) answering it the
+    /// median of 20 requests on loopback is under 2 ms (the gatherer's thread start and the read take some hundred
+    /// microseconds; a hand-off that waited for a timer or a poll would take its period). Once the loop holds a
+    /// request, the next one arrives made.
+    ///
+    /// **Mutations.** Make a prompt whatever the loop holds: no request arrives until the held rendering's 20 s pass,
+    /// and the median and the `Held` assertion fail. Post the arrival without waking the loop's wait (a timed poll in
+    /// its place): the median passes the bound. Never make one: the last request arrives unread.
+    #[test]
+    fn an_idle_loop_takes_a_lone_request_at_once() {
+        let (server, doorway, renderings, go) = held_doorway();
+        let mut latencies = Vec::new();
+        for _ in 0..20 {
+            let (sent, sending) = std::sync::mpsc::channel();
+            let address = server.address().expect("address");
+            let client = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                let body = format!(
+                    "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Witaj\"}}]}}",
+                    crate::fixture::MODEL
+                );
+                let request = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    crate::fixture::SECRET,
+                    body.len()
+                );
+                let mut stream = TcpStream::connect(address).expect("connect");
+                stream.write_all(request.as_bytes()).expect("the request");
+                sent.send(Instant::now()).expect("sent");
+                stream
+            });
+            let arrival = doorway.next(true).expect("an arrival");
+            let taken = Instant::now();
+            let last_byte = sending.recv().expect("the send time");
+            assert!(
+                arrival.read.is_none(),
+                "an idle loop's request arrived made"
+            );
+            latencies.push(taken.saturating_duration_since(last_byte));
+            drop(client.join().expect("the client"));
+        }
+        assert!(
+            renderings.try_recv().is_err(),
+            "a prompt was made for an idle loop"
+        );
+        latencies.sort();
+        let median = latencies[latencies.len() / 2];
+        assert!(
+            median < Duration::from_millis(2),
+            "a lone request was taken {median:?} after its last byte: {latencies:?}"
+        );
+        let held = doorway.hold();
+        let _client = send_chat(&server);
+        renderings
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a rendering began");
+        go.send(()).expect("let go");
+        let arrival = doorway
+            .next_within(Duration::from_secs(10))
+            .expect("an arrival");
+        assert!(
+            arrival.read.is_some(),
+            "a busy loop's request arrived unread"
+        );
+        assert_eq!(doorway.shared.held.load(super::Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(doorway.shared.held.load(super::Ordering::SeqCst), 0);
     }
 }

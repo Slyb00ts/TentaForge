@@ -154,6 +154,8 @@ pub struct ServingRequest {
     template_variables: Vec<(String, tenta_templates::TemplateData)>,
     /// The prompt this request was rendered and tokenized into, once it was ([`KeptPrompt`]).
     kept_prompt: KeptPromptCell,
+    /// The prompt its gatherer made off the loop ([`crate::gathered_prompt`]), for the loop's first preparation.
+    gathered_prompt: GatheredPromptCell,
 }
 
 /// **A generation request's prompt after the chat template and the tokenizer, kept with the request** (the review of
@@ -200,6 +202,27 @@ impl fmt::Debug for KeptPromptCell {
     }
 }
 
+/// Where a request carries the prompt its gatherer made. **A clone carries none**, as a clone keeps no
+/// [`KeptPrompt`].
+#[derive(Default)]
+struct GatheredPromptCell(Option<std::sync::Arc<crate::gathered_prompt::GatheredPrompt>>);
+
+impl Clone for GatheredPromptCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for GatheredPromptCell {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(if self.0.is_some() {
+            "GatheredPrompt(made)"
+        } else {
+            "GatheredPrompt(none)"
+        })
+    }
+}
+
 /// **What `/v1/vision/detect` asks of a profiled graph** (S4d step 4): the uploaded file's span in
 /// the received body and the request's own thresholds, each a decimal in `[0, 1]` that the
 /// profile admits once (processors.md §4.3, §5.5).
@@ -241,6 +264,7 @@ impl ServingRequest {
             tools: Vec::new(),
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
+            gathered_prompt: GatheredPromptCell::default(),
         }
     }
 
@@ -270,6 +294,7 @@ impl ServingRequest {
             tools: Vec::new(),
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
+            gathered_prompt: GatheredPromptCell::default(),
         }
     }
 
@@ -303,6 +328,7 @@ impl ServingRequest {
             tools: Vec::new(),
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
+            gathered_prompt: GatheredPromptCell::default(),
         })
     }
 
@@ -371,6 +397,7 @@ impl ServingRequest {
             tools: Vec::new(),
             template_variables: Vec::new(),
             kept_prompt: KeptPromptCell::default(),
+            gathered_prompt: GatheredPromptCell::default(),
         })
     }
 
@@ -468,6 +495,7 @@ impl ServingRequest {
     pub fn with_tools(mut self, tools: Vec<tenta_templates::TemplateData>) -> Self {
         self.tools = tools;
         self.kept_prompt = KeptPromptCell::default();
+        self.gathered_prompt = GatheredPromptCell::default();
         self
     }
 
@@ -479,6 +507,7 @@ impl ServingRequest {
     ) -> Self {
         self.template_variables = variables;
         self.kept_prompt = KeptPromptCell::default();
+        self.gathered_prompt = GatheredPromptCell::default();
         self
     }
 
@@ -505,8 +534,48 @@ impl ServingRequest {
     }
 
     /// Keeps the prompt this request was rendered and tokenized into; the first kept stands.
-    pub(crate) fn keep_prompt(&self, kept: KeptPrompt) {
-        let _first_stands = self.kept_prompt.0.set(std::sync::Arc::new(kept));
+    pub(crate) fn keep_prompt(&self, kept: std::sync::Arc<KeptPrompt>) {
+        let _first_stands = self.kept_prompt.0.set(kept);
+    }
+
+    /// The same request carrying the prompt its gatherer made.
+    pub(crate) fn with_gathered_prompt(
+        mut self,
+        gathered: crate::gathered_prompt::GatheredPrompt,
+    ) -> Self {
+        self.gathered_prompt = GatheredPromptCell(Some(std::sync::Arc::new(gathered)));
+        self
+    }
+
+    /// The prompt its gatherer made, **only where `template` and `encoder` are the very ports that made it** (or ports
+    /// the server declared to make the same prompt, a replica's) under `preprocessing` and `reasoning`; `None` where the
+    /// loop makes its own.
+    pub(crate) fn gathered_prompt(
+        &self,
+        template: &dyn crate::ports::ChatTemplateRenderer,
+        encoder: &dyn crate::ports::PromptEncoder,
+        preprocessing: &crate::encode::PreprocessingVersions,
+        reasoning: &crate::reasoning::ReasoningSpan,
+    ) -> Option<&crate::gathered_prompt::GatheredPrompt> {
+        self.gathered_prompt
+            .0
+            .as_deref()
+            .filter(|gathered| gathered.made_for(template, encoder, preprocessing, reasoning))
+    }
+
+    /// **The tokens its gatherer encoded this request's prompt into**, where `ports` are the ones that made them;
+    /// `None` where the caller encodes the prompt itself. What the replica router reads instead of a second encode.
+    #[must_use]
+    pub fn gathered_tokens(&self, ports: &crate::ports::InstalledPorts<'_>) -> Option<&[u32]> {
+        let (template, encoder) = (ports.template?, ports.encoder?);
+        let gathered = self.gathered_prompt.0.as_deref()?;
+        let preprocessing = crate::encode::PreprocessingVersions {
+            template: template.template_version(),
+            tokenizer: encoder.tokenizer_version(),
+        };
+        gathered
+            .made_by(template, encoder, &preprocessing)
+            .then(|| gathered.kept().tokens.as_slice())
     }
 
     /// The functions this request declares.

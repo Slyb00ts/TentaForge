@@ -78,6 +78,8 @@ pub use chat::{
     MultimodalPlaceholder, ResolvedPlaceholder, RoleSet, TemplateData, ToolCall,
 };
 pub use error::{TemplateRefusal, TemplateResult};
+/// The template engine's depth bounds: what a thread that renders a template needs its stack to hold.
+pub use jinja::{MAX_CALL_DEPTH, MAX_EXPRESSION_DEPTH, MAX_NESTING_DEPTH};
 pub use policy::{
     BosEosPolicy, GenerationPrompt, MAX_GENERATION_PROMPT_BYTES, MAX_TOKEN_SPELLING_BYTES,
 };

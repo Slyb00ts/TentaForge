@@ -80,6 +80,11 @@ use tenta_serving::{
 #[cfg(test)]
 use tenta_serving::{ModelStepExecutor, PhysicalDeviceId, RequestSlotId};
 
+use std::sync::Arc;
+use tenta_serving::gathered_prompt::{
+    PromptMaker, PromptMakers, SharedEncoder, SharedTemplate, SharedVerifier,
+};
+
 /// The tenant this binary's local operator is.
 const LOCAL_TENANT: u64 = 1;
 /// The security context this binary's local operator is admitted under.
@@ -1397,10 +1402,19 @@ pub struct TokenIdEncoder {
     version: ContentHash,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The prompts a [`TokenIdEncoder`] encoded on this thread, in order: the tests that say which requests a loop
+    /// encoded read it on the loop's thread.
+    static TOKEN_ID_ENCODES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl PromptEncoder for TokenIdEncoder {
     /// The identifiers are the prompt, so there is no marker to parse and the prompt's split into
     /// markup and content does not change what is read.
     fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {
+        #[cfg(test)]
+        TOKEN_ID_ENCODES.with(|encodes| encodes.borrow_mut().push(prompt.as_str().to_owned()));
         let text = prompt.as_str();
         if text.is_empty() {
             return Err(ServingRefusal::RequestFieldMissing { field: "messages" });
@@ -1429,42 +1443,6 @@ impl PromptEncoder for TokenIdEncoder {
 
     fn tokenizer_version(&self) -> ContentHash {
         self.version.clone()
-    }
-}
-
-/// Step 5 over the admitted model's own tokenizer, framed as chapter 40 resolved.
-///
-/// A thin holder rather than a second tokenizer: `encode` delegates to
-/// `AdmittedModel::encoder_with`, which is the core's. What this adds is the `Rc`, because the same
-/// admitted model is inside the device executor and a borrow could not span the call.
-#[derive(Debug)]
-pub struct AdmittedPromptEncoder {
-    model: Rc<AdmittedModel>,
-    framing: PromptFraming,
-}
-
-impl PromptEncoder for AdmittedPromptEncoder {
-    fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {
-        self.model.encoder_with(self.framing)?.encode(prompt)
-    }
-
-    fn tokenizer_version(&self) -> ContentHash {
-        self.model.tokenizer_version()
-    }
-
-    fn token_id_of(&self, spelling: &str) -> Option<u32> {
-        self.model
-            .encoder_with(self.framing)
-            .ok()?
-            .token_id_of(spelling)
-    }
-
-    // the core's, as `encode` is: without this word a served model's prompt has no stable prefix at all
-    fn tokens_ending_within(&self, tokens: &[u32], rendered: &str, bytes: usize) -> Option<usize> {
-        self.model
-            .encoder_with(self.framing)
-            .ok()?
-            .tokens_ending_within(tokens, rendered, bytes)
     }
 }
 
@@ -3227,7 +3205,8 @@ pub struct ServingPorts {
     /// End-of-generation tokens the file declares besides its end-of-sequence token.
     stop_tokens: Vec<u32>,
     operator: LocalOperator,
-    template: DirectPromptTemplate,
+    /// Step 4 without a template: a [`DirectPromptTemplate`].
+    template: SharedTemplate,
     /// Step 4 over the template the model file declares, built only when an operator asked for it.
     ///
     /// `Option`, and the emptiness is a declaration rather than an absence: a run that wrote
@@ -3237,9 +3216,12 @@ pub struct ServingPorts {
     /// `tenta run --prompt 512` never reaches. (Until 2026-08-27 that call *refused* on that file
     /// and this comment said so; the subset now evaluates it, and the reason for the `Option` is
     /// the cost rather than the refusal.)
-    declared_template: Option<ModelDeclaredTemplate>,
-    identifier_encoder: TokenIdEncoder,
-    admitted_encoder: Option<AdmittedPromptEncoder>,
+    declared_template: Option<SharedTemplate>,
+    /// Step 5 as the token-identifier parser: a [`TokenIdEncoder`].
+    identifier_encoder: SharedEncoder,
+    /// Step 5 over the admitted model's own tokenizer: an
+    /// [`tenta_serving::model::AdmittedPromptEncoder`].
+    admitted_encoder: Option<SharedEncoder>,
     catalog: LocalCatalog,
     clock: ProvisionedClock,
     secure_time: SecureTimeSource,
@@ -3585,25 +3567,26 @@ impl ServingPorts {
             sampling,
             stop_tokens,
             operator: LocalOperator::minted(now_seconds),
-            template: DirectPromptTemplate {
+            template: Arc::new(DirectPromptTemplate {
                 version: model.model_version(),
                 raw: raw_completions,
-            },
-            declared_template,
-            identifier_encoder: TokenIdEncoder {
+            }),
+            declared_template: declared_template
+                .map(|declared| Arc::new(declared) as SharedTemplate),
+            identifier_encoder: Arc::new(TokenIdEncoder {
                 vocabulary,
                 version: model.tokenizer_version(),
-            },
-            admitted_encoder: Some(AdmittedPromptEncoder {
-                model: Rc::clone(model),
+            }),
+            admitted_encoder: Some(Arc::new(tenta_serving::model::AdmittedPromptEncoder::over(
+                model,
                 // RoBERTa's pair template writes its whole frame, `<s>` and every `</s>`, so nothing is added to it
                 // whatever `--framing` says for a generating model beside it
-                framing: if encoder == EncoderDeclaration::FirstPositionClassifier {
+                if encoder == EncoderDeclaration::FirstPositionClassifier {
                     PromptFraming::NoneAdded
                 } else {
                     framing
                 },
-            }),
+            ))),
             catalog: LocalCatalog {
                 owner: TenantId::new(LOCAL_TENANT).map_err(|error| {
                     io::Error::other(format!("the local tenant identifier refused: {error}"))
@@ -3680,15 +3663,25 @@ impl ServingPorts {
     /// command line, `--framing` on the server. Without it step 5 is the token-identifier parser,
     /// which is what the three frozen answers of `ADR-0002` are answers to.
     fn installed(&self, tokenize: bool) -> io::Result<InstalledPorts<'_>> {
+        let (template, encoder) = self.prompt_ports(tokenize)?;
+        Ok(InstalledPorts {
+            verifier: Some(&self.operator),
+            template: Some(template.as_ref()),
+            encoder: Some(encoder.as_ref()),
+            catalog: Some(&self.catalog),
+        })
+    }
+
+    /// **Steps 4 and 5, chosen in one place** for the four ports ([`Self::installed`]) and for the
+    /// gatherers' prompt maker (`ServingHost::prompt_makers`), which share the very objects: a
+    /// prompt a gatherer made is taken by the entry only where its ports are these.
+    fn prompt_ports(&self, tokenize: bool) -> io::Result<(&SharedTemplate, &SharedEncoder)> {
         // Step 4, chosen the same way step 5 is and in the same place. Which renderer stands here
         // was declared once, when the ports were built; this reads the answer rather than taking it
         // again, because two places that decide one thing is the shape this file already documents
         // for the encoder.
-        let template: &dyn ChatTemplateRenderer = match &self.declared_template {
-            Some(declared) => declared,
-            None => &self.template,
-        };
-        let encoder: &dyn PromptEncoder = match (tokenize, &self.admitted_encoder) {
+        let template = self.declared_template.as_ref().unwrap_or(&self.template);
+        let encoder = match (tokenize, &self.admitted_encoder) {
             (true, Some(admitted)) => admitted,
             (true, None) => {
                 return Err(io::Error::new(
@@ -3698,12 +3691,7 @@ impl ServingPorts {
             }
             (false, _) => &self.identifier_encoder,
         };
-        Ok(InstalledPorts {
-            verifier: Some(&self.operator),
-            template: Some(template),
-            encoder: Some(encoder),
-            catalog: Some(&self.catalog),
-        })
+        Ok((template, encoder))
     }
 
     /// The ports over an executor that is not a model file: token identifiers only.
@@ -3727,16 +3715,16 @@ impl ServingPorts {
             sampling: tenta_serving::DeclaredSampling::default(),
             stop_tokens: Vec::new(),
             operator: LocalOperator::minted(now_seconds),
-            template: DirectPromptTemplate {
+            template: Arc::new(DirectPromptTemplate {
                 version: template_version,
                 raw: true,
-            },
+            }),
             // No model file, so no template to read out of one.
             declared_template: None,
-            identifier_encoder: TokenIdEncoder {
+            identifier_encoder: Arc::new(TokenIdEncoder {
                 vocabulary,
                 version: tokenizer_version,
-            },
+            }),
             admitted_encoder: None,
             catalog: LocalCatalog {
                 owner: TenantId::new(LOCAL_TENANT).map_err(|error| {
@@ -5028,9 +5016,20 @@ struct Seated {
     streaming: bool,
     /// Whether a chat-completions stream ends with a frame carrying the usage (`stream_options`).
     include_usage: bool,
+    /// The loop's hold on this request ([`tenta_serving::keepalive::LoopHold`]), from its acceptance until its answer
+    /// begins ([`Self::answer_begins`]); `None` on a server without the doorway.
+    hold: Option<tenta_serving::keepalive::LoopHold>,
 }
 
 impl Seated {
+    /// **What ends this request is about to be written** (its answer, a stream's closing event or a refusal): the loop
+    /// lets go of it first, so a client that sends its next request once it has read this one's end finds the loop
+    /// idle, as the loop is, and that request is read and made on the loop. Called before the first byte of every
+    /// such write.
+    fn answer_begins(&mut self) {
+        self.hold = None;
+    }
+
     /// **The tenant this connection is kept under after an answer or a `status` refusal, or
     /// `None` to close it** (keep-alive, K1, K4): keep-alive on, the request and the bounds let the
     /// connection continue, a whole answer (no event stream, no `5xx`), and the request's
@@ -5113,6 +5112,7 @@ fn answer_encoded(
     outcome: ServingResult<ServingOutcome>,
     keep: bool,
 ) -> (Answered, bool) {
+    seated.answer_begins();
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(refusal) => {
@@ -5152,6 +5152,7 @@ fn answer_encoded(
 /// `keep` is whether a whole (not streamed) answer keeps the connection; the second value is
 /// whether the answer was written whole.
 fn answer_seated(seated: &mut Seated, answer: ServingAnswer, keep: bool) -> (Answered, bool) {
+    seated.answer_begins();
     let head = seated.started.load(std::sync::atomic::Ordering::SeqCst);
     let outcome = ServingOutcome::Generated(Box::new(answer));
     if head {
@@ -5300,6 +5301,12 @@ pub struct ModelHost {
     /// The reasoning span this model's entry divides its answers at, kept so the startup line can
     /// print the declaration the operator actually made.
     reasoning: ReasoningSpan,
+    /// **Whether this model's runtime reads a prompt's stable prefix at its entry's prefill chunk**
+    /// (`FlowRuntime::reads_stable_prefix`), read once when the host is built: the answer stands on
+    /// the snapshot store the load set and on the configuration, both fixed for the server's life.
+    /// The doorway's gatherers measure the figure only where it is true; the entry asks again at
+    /// every preparation all the same.
+    reads_stable_prefix: bool,
 }
 
 impl std::fmt::Debug for ModelHost {
@@ -5560,6 +5567,10 @@ pub struct ServingHost {
     room_retry: std::cell::Cell<Duration>,
     /// When the idle wait last woke for an idle timer ([`Self::next_connection`], [`IDLE_TIMER_WAKES_APART`]).
     idle_timer_woke: std::cell::Cell<Option<Instant>>,
+    /// **How long the loop stays after an answer is written, before its connection is settled** (a test): what lets a
+    /// test see a hold kept past the answer's last byte, which on loopback the loop otherwise lets go of first.
+    #[cfg(test)]
+    answered_pause: Duration,
 }
 
 /// When the serve loop last printed tier counts, and each model's counts then.
@@ -6062,6 +6073,9 @@ impl ServingHost {
             // window on every request, which is the defect a resident `Assembly` was introduced to
             // fix.
             let serving = seat_pool(entry, &assembly.runtime, resident.pass_rules())?;
+            let reads_stable_prefix = serving.entry().prefill_chunk_tokens().is_some_and(|chunk| {
+                tenta_serving::FlowRuntime::reads_stable_prefix(&assembly.runtime, chunk)
+            });
             println!("tenta serve model={name} {}", resident.mixed_line);
             built.push(ModelHost {
                 name,
@@ -6075,6 +6089,7 @@ impl ServingHost {
                 framing,
                 tokenize,
                 reasoning,
+                reads_stable_prefix,
             });
         }
         // **The pool's warm-up** (the memory plan's S3, its first stage): every model alone on its card promises a scratch
@@ -6106,6 +6121,8 @@ impl ServingHost {
             tier_lines: RefCell::new((None, Vec::new())),
             room_retry: std::cell::Cell::new(ROOM_RETRY_LEAST),
             idle_timer_woke: std::cell::Cell::new(None),
+            #[cfg(test)]
+            answered_pause: Duration::ZERO,
         })
     }
 
@@ -6115,6 +6132,13 @@ impl ServingHost {
     #[cfg(test)]
     pub(crate) fn charge_every_turn_alike(&mut self) {
         self.turn_cost = |_| Duration::from_millis(1);
+    }
+
+    /// **Stays `pause` after every answer before settling its connection** (tests of when the loop lets go of a
+    /// request).
+    #[cfg(test)]
+    pub(crate) fn pause_after_every_answer(&mut self, pause: Duration) {
+        self.answered_pause = pause;
     }
 
     pub fn keep_connections_alive(&mut self, limits: tenta_serving::keepalive::KeepAliveLimits) {
@@ -6173,8 +6197,9 @@ impl ServingHost {
             return Ok(self.server.accept_and_read(clock));
         };
         if self.doorway.get().is_none() {
-            let opened = tenta_serving::keepalive::Doorway::open(&self.server, limits)
-                .map_err(refusal_as_io)?;
+            let opened =
+                tenta_serving::keepalive::Doorway::open(&self.server, limits, self.prompt_makers())
+                    .map_err(refusal_as_io)?;
             let _set = self.doorway.set(opened);
         }
         let Some(doorway) = self.doorway.get() else {
@@ -6211,6 +6236,43 @@ impl ServingHost {
             None => Ok(None),
             Some(arrival) => self.server.read_arrival(arrival, clock).map(Some),
         })
+    }
+
+    /// **The prompt makers of this server's text models**, one a served name: the template and the
+    /// encoder each composition's ports install (`ServingPorts::prompt_ports`), shared with the
+    /// doorway's gatherers, which make a generation prompt off the loop
+    /// (`tenta_serving::gathered_prompt`); a replica's are declared to make the same prompt as the
+    /// first composition of its name. Each carries the credential its ports verify, so a gatherer
+    /// makes a prompt only for a request presenting it, and whether the composition reads a stable
+    /// prefix ([`ModelHost::reads_stable_prefix`], read when the host was built, so no borrow of a
+    /// composition is asked here). An encoder model serves no generation and has none, nor does a
+    /// composition whose ports refuse a text prompt (its loop refuses each such request, as before).
+    fn prompt_makers(&self) -> PromptMakers {
+        let mut makers: Vec<(String, PromptMaker)> = Vec::new();
+        for model in &self.models {
+            if model.resident.ports.encoder != EncoderDeclaration::None {
+                continue;
+            }
+            let Ok((template, encoder)) = model.resident.ports.prompt_ports(model.tokenize) else {
+                continue;
+            };
+            let (template, encoder) = (Arc::clone(template), Arc::clone(encoder));
+            let measures = model.reads_stable_prefix;
+            match makers.iter_mut().find(|(name, _)| *name == model.name) {
+                Some((_, maker)) => maker.serving_also(template, encoder, measures),
+                None => makers.push((
+                    model.name.clone(),
+                    PromptMaker::new(
+                        template,
+                        encoder,
+                        Arc::new(model.resident.ports.operator.clone()) as SharedVerifier,
+                        model.reasoning.clone(),
+                        measures,
+                    ),
+                )),
+            }
+        }
+        PromptMakers::of(makers)
     }
 
     /// The indexes of the compositions serving `name`: one for a model served alone, the group's
@@ -6353,11 +6415,17 @@ impl ServingHost {
         drivers: &[std::cell::RefMut<'_, ConcurrentServing<ExecutorFlowRuntime>>],
         clock: &dyn tenta_serving::SecureClock,
     ) -> Option<Routing> {
-        let tokens = ports[index]
-            .template()
-            .and_then(|template| template.render_with(request.turns(), &request.render_context()))
-            .and_then(|rendered| ports[index].encoder()?.encode(&rendered))
-            .ok()?;
+        // the tokens its gatherer encoded where these ports made them, never a second encode on the loop
+        let tokens = match request.gathered_tokens(&ports[index]) {
+            Some(tokens) => tokens.to_vec(),
+            None => ports[index]
+                .template()
+                .and_then(|template| {
+                    template.render_with(request.turns(), &request.render_context())
+                })
+                .and_then(|rendered| ports[index].encoder()?.encode(&rendered))
+                .ok()?,
+        };
         let tenant = drivers[index]
             .credential_tenant(
                 request.credential(),
@@ -6708,6 +6776,8 @@ impl ServingHost {
     /// **A connection after its answer** (K1, K2): kept for its next request under `tenant` when
     /// the answer was written whole with `Connection: keep-alive`, closed otherwise.
     fn settle(&self, seated: Seated, tenant: Option<u64>, written: bool) {
+        #[cfg(test)]
+        std::thread::sleep(self.answered_pause);
         match (tenant, written, self.doorway.get()) {
             (Some(tenant), true, Some(doorway)) => {
                 doorway.park(seated.stream, seated.connection, tenant);
@@ -7303,6 +7373,10 @@ impl ServingHost {
                     connection,
                     streaming,
                     include_usage,
+                    hold: self
+                        .doorway
+                        .get()
+                        .map(tenta_serving::keepalive::Doorway::hold),
                 };
                 // **The routing decision, and the only one in this file.** The name is the
                 // request's own `model` field, read by the core's parser; nothing here invents one
@@ -7315,6 +7389,7 @@ impl ServingHost {
                         known: self.served_names(),
                     };
                     // Before any model's entry has seen the request: closed (K1).
+                    seated.answer_begins();
                     let _written = write_said_refusal(
                         &mut seated.stream,
                         &refusal,
@@ -7334,6 +7409,7 @@ impl ServingHost {
                             subject: "the model's replicas",
                             reason: "every replica's card is lost".to_owned(),
                         };
+                        seated.answer_begins();
                         let _written = write_said_refusal(
                             &mut seated.stream,
                             &refusal,
@@ -7725,6 +7801,7 @@ impl ServingHost {
                             let refusal = ServingRefusal::PortNotInstalled {
                                 port: "tensor graph",
                             };
+                            seated.answer_begins();
                             let _written = write_said_refusal(
                                 &mut seated.stream,
                                 &refusal,
@@ -8150,6 +8227,7 @@ impl ServingHost {
                                 clock,
                                 &mut *audit,
                             );
+                            seated.answer_begins();
                             let written = write_said_refusal(
                                 &mut seated.stream,
                                 &refusal,
@@ -8454,6 +8532,7 @@ impl ServingHost {
                             &mut *audit,
                         )
                     };
+                    seated.answer_begins();
                     let written = write_said_refusal(
                         &mut seated.stream,
                         &refusal,
@@ -8531,6 +8610,7 @@ impl ServingHost {
                                 self.models[index].name
                             );
                             let head = seated.started.load(std::sync::atomic::Ordering::SeqCst);
+                            seated.answer_begins();
                             let _written = write_said_refusal(
                                 &mut seated.stream,
                                 &refusal,
@@ -8574,6 +8654,7 @@ impl ServingHost {
                     "tenta serve round_end_answered ticket={ticket} while=queued waited_ms={}",
                     since.elapsed().as_millis()
                 );
+                seated.answer_begins();
                 let _written =
                     write_said_refusal(&mut seated.stream, &refusal, seated.dialect, false, false);
                 answered.push(Answered::Refused(refusal));
@@ -8590,6 +8671,7 @@ impl ServingHost {
                     request.get()
                 );
                 let head = seated.started.load(std::sync::atomic::Ordering::SeqCst);
+                seated.answer_begins();
                 let _written =
                     write_said_refusal(&mut seated.stream, &refusal, seated.dialect, head, false);
                 answered.push(Answered::Refused(refusal));
@@ -8663,6 +8745,7 @@ impl ServingHost {
                         subject: "the model's replicas",
                         reason: "every replica's card is lost".to_owned(),
                     };
+                    client.seated.answer_begins();
                     let _written = write_said_refusal(
                         &mut client.seated.stream,
                         &refusal,
@@ -8721,11 +8804,13 @@ impl ServingHost {
     ) {
         for (_request, mut seated) in open[index].drain(..) {
             let head = seated.started.load(std::sync::atomic::Ordering::SeqCst);
+            seated.answer_begins();
             let _written =
                 write_said_refusal(&mut seated.stream, refusal, seated.dialect, head, false);
             answered.push(Answered::Refused(refusal.clone()));
         }
         for Waiting { mut seated, .. } in waiting[index].drain(..) {
+            seated.answer_begins();
             let _written =
                 write_said_refusal(&mut seated.stream, refusal, seated.dialect, false, false);
             answered.push(Answered::Refused(refusal.clone()));
@@ -10157,6 +10242,8 @@ pub(crate) mod tests {
         least_chunk: usize,
         /// Every position count `reserve_seat` was asked for, in order, where a test reads them.
         asked_promises: Option<Rc<RefCell<Vec<usize>>>>,
+        /// The recurrent snapshot store this executor answers it holds: none by default, a dense model's answer.
+        snapshot_store: Option<tenta_serving::prefix_cache::SnapshotStore>,
     }
 
     impl ScriptedExecutor {
@@ -10195,7 +10282,14 @@ pub(crate) mod tests {
                 asked_lost: None,
                 least_chunk: 0,
                 asked_promises: None,
+                snapshot_store: None,
             })
+        }
+
+        /// The same executor, answering that it holds `store` (ABI 27 group 29).
+        fn holding_snapshots(mut self, store: tenta_serving::prefix_cache::SnapshotStore) -> Self {
+            self.snapshot_store = Some(store);
+            self
         }
 
         /// The same executor, recording each paced step's device time into `spans`.
@@ -10335,6 +10429,10 @@ pub(crate) mod tests {
     impl ModelStepExecutor for ScriptedExecutor {
         fn declarations(&self) -> &BackendDeclarations {
             &self.declarations
+        }
+
+        fn snapshot_store(&self) -> Option<tenta_serving::prefix_cache::SnapshotStore> {
+            self.snapshot_store
         }
         // this executor runs no batch: nothing is ever prepared for a seat
         fn holds_prepared_pick(&self, _slot: RequestSlotId) -> bool {
@@ -13522,7 +13620,12 @@ pub(crate) mod tests {
 
     /// One generation request; `close` adds `Connection: close`.
     fn kept_request(credential: &str, close: bool) -> String {
-        let body = identifier_body(&[0, 1, 2], 5, "");
+        kept_prompt_request(credential, &[0, 1, 2], close)
+    }
+
+    /// [`kept_request`] asking for `prompt`'s identifiers.
+    fn kept_prompt_request(credential: &str, prompt: &[usize], close: bool) -> String {
+        let body = identifier_body(prompt, 5, "");
         format!(
             "POST /v1/serve HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {credential}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{body}",
@@ -13628,6 +13731,332 @@ pub(crate) mod tests {
         assert!(keeps(&answers[0].1) && keeps(&answers[1].1), "{answers:?}");
         assert!(closes(&answers[2].1), "{answers:?}");
         assert!(ended.is_some(), "the connection ends after the close");
+    }
+
+    /// **A model's prompt maker measures the stable prefix exactly where the model reads one**
+    /// (ADR-0034 amendment of 2026-12-05): through the host's own wiring (`bound_entries`, then
+    /// `prompt_makers`, as the doorway is opened with them), a dense model, whose executor holds no
+    /// snapshot store, has a maker that measures nothing, and a model whose store cuts exactly on a
+    /// grid finer than its chunk has one that measures; a store with snapshots in a pass, which the
+    /// entry never reads a figure for, measures nothing either. Asked while `serve_round` holds every
+    /// composition borrowed, as the doorway is opened, the answer is the same.
+    ///
+    /// **Mutation.** Decide `measures` by a borrow of the composition that a failed borrow answers
+    /// `true`: the dense model's maker measures under the round's borrows and this fails.
+    #[test]
+    fn a_maker_measures_where_its_model_reads_a_stable_prefix() {
+        let host_over = |store: Option<tenta_serving::prefix_cache::SnapshotStore>| {
+            let mut executor = ScriptedExecutor::new(vec![0]).expect("a scripted executor");
+            if let Some(store) = store {
+                executor = executor.holding_snapshots(store);
+            }
+            let resident = ResidentServing::over_ports(
+                ports(),
+                Rc::new(RefCell::new(executor)) as tenta_serving::SharedExecutor,
+                versions(),
+                HOSTED_WINDOW,
+            );
+            ServingHost::bound(
+                resident,
+                "127.0.0.1:0",
+                Selection::Greedy,
+                DeclaredFraming::of_token_identifiers(),
+                false,
+            )
+            .expect("a bound server")
+        };
+        let store = |in_pass: bool| tenta_serving::prefix_cache::SnapshotStore {
+            page_bytes: 4096,
+            pages: 8,
+            grid: tenta_serving::prefix_cache::SHARED_BLOCK_TOKENS,
+            in_pass,
+            cut_exact: true,
+        };
+        for (store, measures) in [
+            (None, false),
+            (Some(store(false)), true),
+            (Some(store(true)), false),
+        ] {
+            let host = host_over(store);
+            let name = host.models[0].name.clone();
+            assert_eq!(
+                host.prompt_makers().measures(&name),
+                Some(measures),
+                "{store:?}"
+            );
+            // as the doorway is opened: inside a round, every composition borrowed
+            let _serving = host.models[0].serving.borrow_mut();
+            let _assembly = host.models[0].assembly.borrow_mut();
+            assert_eq!(
+                host.prompt_makers().measures(&name),
+                Some(measures),
+                "{store:?}"
+            );
+        }
+    }
+
+    /// How many times this thread's [`TokenIdEncoder`]s encoded a prompt holding `prompt`'s identifiers.
+    fn encodes_here(prompt: &[usize]) -> usize {
+        let identifiers = prompt_as_identifiers(prompt);
+        TOKEN_ID_ENCODES.with(|encodes| {
+            encodes
+                .borrow()
+                .iter()
+                .filter(|text| text.contains(&identifiers))
+                .count()
+        })
+    }
+
+    /// **A request that reaches an idle loop is read and encoded on the loop** (ADR-0034 amendment of 2026-12-05):
+    /// three requests on a kept connection, each sent once the one before it is answered (a gatherer's first, a
+    /// waiter's next two), find the loop holding nothing, so their gatherers hand them on unread and the loop, the
+    /// thread serving the rounds, encodes each of them, as before prompts were made off the loop. A request presenting
+    /// another credential is refused without an encode.
+    ///
+    /// **Mutation.** Make prompts off the loop whatever it holds (`read_ahead` without its test of the count): a request
+    /// is made by its gatherer and the loop encodes it not at all. When the loop lets go of a request is held by
+    /// [`a_sequential_client_finds_the_loop_idle_on_every_road`].
+    #[test]
+    fn an_idle_loops_request_is_encoded_on_the_loop() {
+        let prompts: [&[usize]; 3] = [&[4, 5, 6, 4], &[5, 6, 4, 5], &[6, 4, 5, 6]];
+        let host = kept_host(Duration::from_secs(5), 32);
+        let address = host.address().expect("the listener's address");
+        let credential = host.credential().to_owned();
+        let client = std::thread::spawn(move || {
+            let mut conn = KeptClient::open(address);
+            let mut answers = Vec::new();
+            for (at, prompt) in prompts.iter().enumerate() {
+                conn.send(&kept_prompt_request(&credential, prompt, at == 2));
+                answers.push(conn.answer());
+            }
+            let mut stranger = KeptClient::open(address);
+            stranger.send(&kept_prompt_request(
+                "not-the-credential",
+                &[6, 6, 5, 5],
+                true,
+            ));
+            answers.push(stranger.answer());
+            answers
+        });
+        let answered = serve_requests(&host, 4);
+        let answers: Vec<_> = client
+            .join()
+            .expect("the client")
+            .into_iter()
+            .map(|answer| answer.expect("an answer").0)
+            .collect();
+        assert_eq!(answers, [200, 200, 200, 401], "{answered:?}");
+        for prompt in prompts {
+            assert!(
+                encodes_here(prompt) > 0,
+                "the loop did not encode the prompt of {prompt:?}, which reached it idle"
+            );
+        }
+        assert_eq!(
+            encodes_here(&[6, 6, 5, 5]),
+            0,
+            "a stranger's prompt was encoded"
+        );
+    }
+
+    /// **A sequential client finds the loop idle on every road, every time**: 50 requests, each sent once the answer
+    /// before it was read (a stream up to its `[DONE]`, as a client reads it, not to the close), cycle over a streamed
+    /// chat completion (its own connection: a stream is delimited by the close), a chat completion and a native request
+    /// on one kept connection, and a chat completion the entry refuses at its seat. The loop stays 20 ms after every
+    /// answer before settling its connection, so a request the client sends meanwhile meets a loop whose last request
+    /// is written but not yet put away. Every served request's prompt is encoded on the loop's thread, none made
+    /// ahead: the loop lets go of a request ([`tenta_serving::keepalive::LoopHold`]) before the first byte of what ends
+    /// it, never after.
+    ///
+    /// **Mutations.** Drop `answer_begins` from `answer_seated` (the hold goes with the connection, after the closing
+    /// event): a streamed request's next is made ahead. Drop it before the seat's refusal: the request after a refusal
+    /// is.
+    #[test]
+    fn a_sequential_client_finds_the_loop_idle_on_every_road() {
+        const REQUESTS: usize = 50;
+        let prompt_of = |at: usize| [5, at / 25 % 5, at / 5 % 5, at % 5, 6];
+        let mut host = hosted(vec![0; 1_000]);
+        host.pause_after_every_answer(Duration::from_millis(20));
+        host.keep_connections_alive(tenta_serving::keepalive::KeepAliveLimits {
+            idle: Duration::from_secs(5),
+            idle_connections: 32,
+            idle_per_tenant: 32,
+            requests_per_connection: 1_000,
+        });
+        let address = host.address().expect("the listener's address");
+        let credential = host.credential().to_owned();
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let chat = |content: &str, stream: bool| {
+                let body = format!(
+                    "{{\"model\":\"{LOCAL_MODEL}\",\"stream\":{stream},\"max_tokens\":2,\
+                     \"messages\":[{{\"role\":\"user\",\"content\":\"{content}\"}}]}}"
+                );
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer \
+                     {credential}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let mut kept: Option<KeptClient> = None;
+            let mut statuses = Vec::new();
+            for at in 0..REQUESTS {
+                let prompt = prompt_of(at);
+                let status = match at % 4 {
+                    0 => {
+                        let mut streamed =
+                            std::net::TcpStream::connect(address).expect("connected");
+                        streamed
+                            .set_read_timeout(Some(Duration::from_secs(30)))
+                            .expect("a read timeout");
+                        streamed
+                            .write_all(chat(&prompt_as_identifiers(&prompt), true).as_bytes())
+                            .expect("written");
+                        let mut answer = Vec::new();
+                        let mut chunk = [0_u8; 4096];
+                        // read as a client does: up to the sentinel, not to the close
+                        while !String::from_utf8_lossy(&answer).contains("data: [DONE]") {
+                            match streamed.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => answer.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let answer = String::from_utf8_lossy(&answer).into_owned();
+                        assert!(answer.contains("data: [DONE]"), "{answer}");
+                        status_of(&answer)
+                    }
+                    road => {
+                        let request = match road {
+                            1 => chat(&prompt_as_identifiers(&prompt), false),
+                            2 => kept_prompt_request(&credential, &prompt, false),
+                            // refused at its seat: the entry's encode reads no identifier in it
+                            _ => chat("hi", false),
+                        };
+                        let conn = kept.get_or_insert_with(|| KeptClient::open(address));
+                        conn.send(&request);
+                        let (status, head) = conn.answer().expect("an answer");
+                        if !keeps(&head) {
+                            kept = None;
+                        }
+                        status
+                    }
+                };
+                statuses.push(status);
+            }
+            statuses
+        });
+        let answered = serve_requests(&host, REQUESTS);
+        let statuses = client.join().expect("the client");
+        for (at, status) in statuses.iter().enumerate() {
+            if at % 4 == 3 {
+                assert!(
+                    (400..500).contains(status),
+                    "request {at}: {status} {answered:?}"
+                );
+                continue;
+            }
+            assert_eq!(*status, 200, "request {at}: {answered:?}");
+            assert!(
+                encodes_here(&prompt_of(at)) > 0,
+                "request {at} (road {}) was made ahead of a loop that held nothing",
+                at % 4
+            );
+        }
+    }
+
+    /// **A request that reaches a loop holding a request is encoded off the loop** (ADR-0034 amendment of 2026-12-05):
+    /// the host's own prompt makers (`ServingHost::prompt_makers`) reach the doorway's gatherers, which make a request's
+    /// prompt with the very ports the loop installs while the loop holds a request. A streamed request of 24 tokens,
+    /// each step paced at 25 ms, holds the one seat; once its first frame is read two more requests and a stranger
+    /// arrive. The loop's thread encodes the streamed request (it reached an idle loop) and neither of the two, which
+    /// wait behind it and are answered; the stranger is made by nobody and refused (the loop's note of a waiting prompt
+    /// for the prefix cache, `note_waiting`, still reads a queued stranger's prompt as it did before).
+    ///
+    /// **Mutation.** Open the doorway with `PromptMakers::none()`, hand the makers other ports than `installed`'s, drop
+    /// the carried read in `read_connection`, or never take a hold on an accepted request: the loop encodes the
+    /// two and this fails.
+    #[test]
+    fn a_request_reaching_a_busy_loop_is_encoded_off_the_loop() {
+        let behind: [&[usize]; 2] = [&[4, 5, 6, 4], &[5, 6, 4, 5]];
+        let mut host = hosted_paced(vec![0; 64], Duration::from_millis(25));
+        host.keep_connections_alive(tenta_serving::keepalive::KeepAliveLimits {
+            idle: Duration::from_secs(5),
+            idle_connections: 32,
+            idle_per_tenant: 32,
+            requests_per_connection: 1_000,
+        });
+        let address = host.address().expect("the listener's address");
+        let credential = host.credential().to_owned();
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let body = format!(
+                "{{\"model\":\"{LOCAL_MODEL}\",\"stream\":true,\"max_tokens\":24,\
+                 \"messages\":[{{\"role\":\"user\",\"content\":\"0,1\"}}]}}"
+            );
+            let mut streamed = std::net::TcpStream::connect(address).expect("connected");
+            streamed
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("a read timeout");
+            streamed
+                .write_all(
+                    format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer \
+                         {credential}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .expect("the streamed request is written");
+            let mut first = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !String::from_utf8_lossy(&first).contains("data: ") {
+                match streamed.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => first.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let mut waiting: Vec<KeptClient> = behind
+                .iter()
+                .map(|prompt| {
+                    let mut conn = KeptClient::open(address);
+                    conn.send(&kept_prompt_request(&credential, prompt, true));
+                    conn
+                })
+                .collect();
+            let mut stranger = KeptClient::open(address);
+            stranger.send(&kept_prompt_request(
+                "not-the-credential",
+                &[6, 6, 5, 5],
+                true,
+            ));
+            let mut rest = String::new();
+            let _read = streamed.read_to_string(&mut rest);
+            let streamed = String::from_utf8_lossy(&first).into_owned() + &rest;
+            let mut answers: Vec<_> = waiting.iter_mut().map(KeptClient::answer).collect();
+            answers.push(stranger.answer());
+            (streamed, answers)
+        });
+        let answered = serve_requests(&host, 4);
+        let (streamed, answers) = client.join().expect("the client");
+        assert_eq!(status_of(&streamed), 200, "{streamed}");
+        assert!(streamed.contains("[DONE]"), "{streamed}");
+        let answers: Vec<_> = answers
+            .into_iter()
+            .map(|answer| answer.expect("an answer").0)
+            .collect();
+        assert_eq!(answers, [200, 200, 401], "{answered:?}");
+        assert!(
+            encodes_here(&[0, 1]) > 0,
+            "the streamed request reached an idle loop and was not encoded on it"
+        );
+        for prompt in behind {
+            assert_eq!(
+                encodes_here(prompt),
+                0,
+                "the loop encoded the prompt of {prompt:?}, which reached it busy"
+            );
+        }
     }
 
     /// **Pipelined requests on a text server are read in order** (K7): two requests written at

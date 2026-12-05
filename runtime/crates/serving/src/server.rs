@@ -444,6 +444,148 @@ struct SpeechAsk0 {
     voice: bool,
 }
 
+/// Whether `head` is a speech upload's on a server whose speech routes exist (`speech_bound > 0`): read whole under
+/// the speech bound by the loop ([`HttpServer::read_speech`]), never by a gatherer.
+fn speech_head(head: &HttpHead, speech_bound: u64) -> bool {
+    speech_bound > 0
+        && [
+            crate::speech_route::TRANSCRIPTIONS_ROUTE,
+            crate::speech_route::TRANSLATIONS_ROUTE,
+            crate::speech_route::SPEECH_ROUTE,
+        ]
+        .contains(&(head.method(), head.target()))
+}
+
+/// **A text request its gatherer read off the bytes it received** (ADR-0034 amendment of 2026-12-05): what the
+/// loop's reader reads from the same carried bytes — the head, the route, the media type and the JSON, a refusal
+/// among them — and, for a generation request, its prompt made ahead ([`crate::gathered_prompt::make_ahead`]).
+/// The loop takes it in place of reading once its own checks of the connection passed
+/// ([`HttpServer::read_arrival`]) and answers it exactly as it answers what it reads itself.
+pub(crate) struct CarriedRead {
+    /// Whether the request lets its connection carry another; `None` where its head did not parse.
+    persistent: Option<bool>,
+    /// The shape a refusal of it is written in.
+    dialect: WireDialect,
+    read: ServingResult<Read>,
+    /// The bytes past the request (the beginning of a pipelining client's next one), as the loop's reader keeps
+    /// them.
+    leftover: Vec<u8>,
+    /// The gathered-bytes budget's hold on a made prompt's tokens, given back when the loop takes the request.
+    prompt_hold: Option<crate::gather::ByteHold>,
+}
+
+impl std::fmt::Debug for CarriedRead {
+    // The request itself is left out: it holds the credential it presented.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CarriedRead")
+            .field("persistent", &self.persistent)
+            .field("dialect", &self.dialect)
+            .field("read", &self.read.as_ref().map(|_| "read"))
+            .field("leftover", &self.leftover.len())
+            .field("prompt_hold", &self.prompt_hold)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl CarriedRead {
+    /// The text request read, or the refusal the loop writes for it.
+    pub(crate) fn into_request(self) -> ServingResult<ServingRequest> {
+        match self.read? {
+            Read::Text(parsed) => Ok(parsed.request),
+            Read::Stats(_) | Read::Models(..) | Read::Speech(_) => {
+                panic!("a text request was carried")
+            }
+        }
+    }
+}
+
+/// The bytes a gatherer received, served as the loop's reader serves a connection's carried bytes; `short` once a
+/// read asks past them, where the loop's reader would have gone to the socket.
+struct CarriedBytes<'b> {
+    bytes: &'b [u8],
+    served: usize,
+    short: bool,
+}
+
+impl std::io::Read for CarriedBytes<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.bytes.get(self.served..).unwrap_or_default();
+        if left.is_empty() && !into.is_empty() {
+            self.short = true;
+        }
+        let n = left.len().min(into.len());
+        if let (Some(to), Some(from)) = (into.get_mut(..n), left.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.served += n;
+        Ok(n)
+    }
+}
+
+/// **Reads a text request off the bytes its gatherer received** (`bytes`: the request first, as the loop is handed
+/// them), under the server's bounds `limits`, and makes a generation request's prompt with `makers`, its tokens
+/// charged to `budget`. `None` where the loop reads it itself, as before: a speech upload, or a request whose reading
+/// would ask the socket for more.
+pub(crate) fn read_carried(
+    bytes: &[u8],
+    limits: &crate::gather::GatherLimits,
+    makers: &crate::gathered_prompt::PromptMakers,
+    budget: &crate::gather::GatheredBytes,
+) -> Option<CarriedRead> {
+    let mut reader = BufReader::new(CarriedBytes {
+        bytes,
+        served: 0,
+        short: false,
+    });
+    let mut dialect = WireDialect::Native;
+    let (persistent, read) = match HttpHead::read_from(&mut reader, &limits.http) {
+        Err(refusal) => (None, Err(refusal)),
+        Ok(head) if speech_head(&head, limits.speech_bound) => return None,
+        Ok(head) => (
+            Some(head.persistent()),
+            HttpServer::parse_read(
+                head,
+                &mut reader,
+                &mut dialect,
+                &limits.http,
+                &limits.body_limits,
+            ),
+        ),
+    };
+    if reader.get_ref().short {
+        return None;
+    }
+    let mut leftover = reader.buffer().to_vec();
+    leftover.extend_from_slice(
+        reader
+            .get_ref()
+            .bytes
+            .get(reader.get_ref().served..)
+            .unwrap_or_default(),
+    );
+    let mut prompt_hold = None;
+    let read = read.map(|read| match read {
+        Read::Text(parsed) => {
+            let mut parsed = *parsed;
+            let (request, hold) =
+                crate::gathered_prompt::make_ahead(parsed.request, makers, budget);
+            parsed.request = request;
+            prompt_hold = hold;
+            Read::Text(Box::new(parsed))
+        }
+        other => other,
+    });
+    Some(CarriedRead {
+        persistent,
+        dialect,
+        read,
+        leftover,
+        prompt_hold,
+    })
+}
+
 /// What [`HttpServer::parse`] read off one connection, before the entry has seen any of it.
 pub(crate) struct Parsed {
     request: ServingRequest,
@@ -454,8 +596,13 @@ pub(crate) struct Parsed {
     include_usage: bool,
     /// The model name the chat-completions shape echoes on every frame.
     model: String,
-    /// The second the secure clock read once, carried to every frame of this answer.
-    created: u64,
+}
+
+/// **The second an answer is created at**, read once from the clock the entry is authorised against and carried to
+/// every frame of the answer. The entry refuses a request outright when secure time cannot be read, so a `0` here is a
+/// value no answer is written with.
+fn created_at(clock: &dyn SecureClock) -> u64 {
+    clock.now().map_or(0, |now| now.seconds())
 }
 
 /// One served answer, and what it has to be written as.
@@ -484,7 +631,7 @@ pub const WRITE_STALL: Duration = Duration::from_secs(2);
 pub struct HttpServer {
     pub(crate) listener: TcpListener,
     pub(crate) limits: HttpLimits,
-    body_limits: GrammarLimits,
+    pub(crate) body_limits: GrammarLimits,
     /// The longest upload `/v1/audio/transcriptions` takes; `0` is a server that has no speech
     /// model, for which the route does not exist.
     speech_bound: u64,
@@ -652,14 +799,15 @@ impl HttpServer {
                 });
             }
         };
-        self.read_connection(stream, KeptConnection::closing(), clock)
+        self.read_connection(stream, KeptConnection::closing(), None, clock)
             .map(Some)
     }
 
     /// **Reads a connection a [`crate::keepalive::Doorway`] handed over** — newly accepted, or a
     /// kept one whose next request has begun — exactly as [`Self::accept_and_read`] reads a newly
     /// accepted one: the same bounds, the same order, the same refusals, each written as a status
-    /// with `Connection: close`.
+    /// with `Connection: close`. A request its gatherer already read ([`CarriedRead`]) is taken as
+    /// read, after the same checks of the connection.
     ///
     /// # Errors
     /// Every refusal before the entry, already written to the connection.
@@ -669,9 +817,12 @@ impl HttpServer {
         clock: &dyn SecureClock,
     ) -> ServingResult<Arrived> {
         let Arrival {
-            stream, connection, ..
+            stream,
+            connection,
+            read,
+            ..
         } = arrival;
-        self.read_connection(stream, connection, clock)
+        self.read_connection(stream, connection, read, clock)
     }
 
     /// **Reads a transcription form whole, under the speech bound**: the media type names a boundary,
@@ -782,11 +933,13 @@ impl HttpServer {
         }
     }
 
-    /// One connection's request, read on the calling thread (the text loop, R8).
+    /// One connection's request, read on the calling thread (the text loop, R8), or taken as its
+    /// gatherer read it off the same bytes (`carried`).
     fn read_connection(
         &self,
         mut stream: TcpStream,
         mut connection: KeptConnection,
+        carried: Option<CarriedRead>,
         clock: &dyn SecureClock,
     ) -> ServingResult<Arrived> {
         let mut dialect = WireDialect::Native;
@@ -807,23 +960,31 @@ impl HttpServer {
                     at: "write deadline",
                     kind: error.kind(),
                 })?;
+            // Read by its gatherer off the bytes this reader would have served: what it read stands.
+            if let Some(carried) = carried {
+                if let Some(persistent) = carried.persistent {
+                    connection.persistent = persistent;
+                }
+                dialect = carried.dialect;
+                connection.carry = carried.leftover;
+                return carried.read;
+            }
             // Without a deadline the reader is the socket under its idle bound, as it always was;
             // it serves the bytes a pipelining client sent with the previous request first (K7).
             let mut reader =
                 BufReader::new(DeadlineReader::new(&mut stream, self.idle()).carrying(carry));
             let head = HttpHead::read_from(&mut reader, &self.limits)?;
             connection.persistent = head.persistent();
-            let parsed = if self.speech_bound > 0
-                && [
-                    crate::speech_route::TRANSCRIPTIONS_ROUTE,
-                    crate::speech_route::TRANSLATIONS_ROUTE,
-                    crate::speech_route::SPEECH_ROUTE,
-                ]
-                .contains(&(head.method(), head.target()))
-            {
+            let parsed = if speech_head(&head, self.speech_bound) {
                 self.read_speech(head, &mut reader).map(Read::Speech)
             } else {
-                self.parse_read(head, &mut reader, &mut dialect, clock)
+                Self::parse_read(
+                    head,
+                    &mut reader,
+                    &mut dialect,
+                    &self.limits,
+                    &self.body_limits,
+                )
             };
             connection.carry = leftover(reader);
             parsed
@@ -864,6 +1025,7 @@ impl HttpServer {
                 return Err(refusal);
             }
         };
+        let created = created_at(clock);
         let writer = stream
             .try_clone()
             .map_err(|error| ServingRefusal::Transport {
@@ -877,7 +1039,7 @@ impl HttpServer {
                     std::sync::Arc::clone(&started),
                     dialect,
                     &parsed.model,
-                    parsed.created,
+                    created,
                 )
                 .finding_calls(crate::tool_calls::ToolSchemas::of(parsed.request.tools()))
                 .including_usage(parsed.include_usage),
@@ -900,7 +1062,7 @@ impl HttpServer {
             stream,
             dialect,
             model: parsed.model,
-            created: parsed.created,
+            created,
             started,
             streaming: parsed.streaming,
             include_usage: parsed.include_usage,
@@ -1038,24 +1200,25 @@ impl HttpServer {
         head: HttpHead,
         reader: &mut BufReader<S>,
         dialect: &mut WireDialect,
-        clock: &dyn SecureClock,
     ) -> ServingResult<Parsed> {
         // The JSON routes read their body as they always did, under their own bound; only the
         // graph routes are decided from the head before the body (`serve_graph_route`).
         let http = HttpRequest::with_body(head, reader, &self.limits)?;
-        self.parse_request(&http, dialect, clock)
+        Self::parse_request(&http, dialect, &self.body_limits)
     }
 
     /// [`Self::parse`] for a loop that can also answer the statistics route: that one request is
-    /// not a [`ServingRequest`], so it comes back as the credential it presented.
+    /// not a [`ServingRequest`], so it comes back as the credential it presented. Under a server's
+    /// bounds and nothing else of it, so a gatherer reads a request with it as the loop does
+    /// ([`read_carried`]).
     fn parse_read<S: std::io::Read>(
-        &self,
         head: HttpHead,
         reader: &mut BufReader<S>,
         dialect: &mut WireDialect,
-        clock: &dyn SecureClock,
+        limits: &HttpLimits,
+        body_limits: &GrammarLimits,
     ) -> ServingResult<Read> {
-        let http = HttpRequest::with_body(head, reader, &self.limits)?;
+        let http = HttpRequest::with_body(head, reader, limits)?;
         if (http.method(), http.target()) == STATS_ROUTE {
             *dialect = WireDialect::Native;
             return Ok(Read::Stats(PresentedCredential::presented(http.bearer())));
@@ -1070,18 +1233,16 @@ impl HttpServer {
                 ));
             }
         }
-        self.parse_request(&http, dialect, clock)
-            .map(|parsed| Read::Text(Box::new(parsed)))
+        Self::parse_request(&http, dialect, body_limits).map(|parsed| Read::Text(Box::new(parsed)))
     }
 
     /// [`Self::parse`] after the body is read: the route, the media type, the credential and the
-    /// dialect's reader. Shared with a receiving server's loop (S4d2), whose reader thread reads
-    /// the request and whose loop parses and serves it.
+    /// dialect's reader, under the JSON bound `body_limits`. Shared with a receiving server's loop
+    /// (S4d2), whose reader thread reads the request and whose loop parses and serves it.
     pub(crate) fn parse_request(
-        &self,
         http: &HttpRequest,
         dialect: &mut WireDialect,
-        clock: &dyn SecureClock,
+        body_limits: &GrammarLimits,
     ) -> ServingResult<Parsed> {
         let Some((_, _, resolved)) = ROUTES
             .iter()
@@ -1128,12 +1289,12 @@ impl HttpServer {
         // chose says it gets. Neither flag reaches `ServingRequest`, and neither reaches the core.
         let (request, streaming, include_usage) = match *dialect {
             WireDialect::Native => (
-                read_request(http.body(), credential, &self.body_limits)?,
+                read_request(http.body(), credential, body_limits)?,
                 asks_for_event_stream(http.header("accept")),
                 false,
             ),
             WireDialect::ChatCompletions => {
-                let intake = read_chat_completions(http.body(), credential, &self.body_limits)?;
+                let intake = read_chat_completions(http.body(), credential, body_limits)?;
                 (
                     intake.request().clone(),
                     intake.stream(),
@@ -1142,28 +1303,22 @@ impl HttpServer {
             }
             // An encoder answer is one object: neither encoder shape defines a stream.
             WireDialect::Embeddings { .. } => {
-                let (request, encoding) =
-                    read_embeddings(http.body(), credential, &self.body_limits)?;
+                let (request, encoding) = read_embeddings(http.body(), credential, body_limits)?;
                 *dialect = WireDialect::Embeddings { encoding };
                 (request, false, false)
             }
             WireDialect::Rerank { .. } => {
-                let (request, top_n) = read_rerank(http.body(), credential, &self.body_limits)?;
+                let (request, top_n) = read_rerank(http.body(), credential, body_limits)?;
                 *dialect = WireDialect::Rerank { top_n };
                 (request, false, false)
             }
         };
         let model = request.model().to_owned();
-        // Read once, from the clock the entry is authorised against, and carried to every frame of
-        // this answer. The entry refuses a request outright when secure time cannot be read, so a
-        // `0` here is a value no answer is written with.
-        let created = clock.now().map_or(0, |now| now.seconds());
         Ok(Parsed {
             request,
             streaming,
             include_usage,
             model,
-            created,
         })
     }
 
@@ -1244,7 +1399,7 @@ impl HttpServer {
                             kind: error.kind(),
                         }
                     })?;
-                    self.parse(head, &mut reader, dialect, clock)?
+                    self.parse(head, &mut reader, dialect)?
                 }
             }
         };
@@ -1253,8 +1408,8 @@ impl HttpServer {
             streaming,
             include_usage,
             model,
-            created,
         } = parsed;
+        let created = created_at(clock);
 
         // One entry, one call, two sinks. Everything the request travels through — admission,
         // tokenization, the plan, sampling, detokenization, the commit and the outbox — is the same
@@ -1743,9 +1898,9 @@ impl HttpServer {
         audit: &mut dyn AuditSink,
     ) -> (ServingResult<ServingOutcome>, Vec<u8>) {
         let mut dialect = WireDialect::Native;
-        let served = self
-            .parse_request(http, &mut dialect, clock)
-            .and_then(|parsed| {
+        let served =
+            Self::parse_request(http, &mut dialect, &self.body_limits).and_then(|parsed| {
+                let created = created_at(clock);
                 let (mut runtime, mut encoder, mut results) = (GraphOnly, GraphOnly, GraphOnly);
                 let mut collected = CollectingTransport::new();
                 let outcome = entry.serve(
@@ -1759,7 +1914,7 @@ impl HttpServer {
                     audit,
                     &mut collected,
                 )?;
-                Ok((outcome, parsed.model, parsed.created))
+                Ok((outcome, parsed.model, created))
             });
         let mut bytes = Vec::new();
         let served = served.and_then(|(outcome, model, created)| {

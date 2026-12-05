@@ -827,10 +827,20 @@ impl AdmittedModel {
             AdmittedModelSource::SourceAdmitted(original) => original.tokenizer(),
             AdmittedModelSource::FieldwiseFixture(original) => original.tokenizer(),
         };
-        tokenizer.ok_or_else(|| ServingRefusal::ModelAdmissionRefused {
-            subject: "completed tokenizer",
-            reason: "the original ready tokenizer is absent".to_owned(),
-        })
+        tokenizer.ok_or_else(absent_tokenizer)
+    }
+
+    /// **The tokenizer this file declares, as a shared handle**: an owner on another thread (a gatherer making a
+    /// prompt ahead, `crate::gathered_prompt`) reads the one vocabulary [`Self::tokenizer`] lends, never a copy.
+    pub fn shared_tokenizer(&self) -> ServingResult<std::sync::Arc<Tokenizer>> {
+        #[cfg(not(all(test, feature = "fixture")))]
+        let tokenizer = self.tokenized_source.shared_tokenizer();
+        #[cfg(all(test, feature = "fixture"))]
+        let tokenizer = match &self.tokenized_source {
+            AdmittedModelSource::SourceAdmitted(original) => original.shared_tokenizer(),
+            AdmittedModelSource::FieldwiseFixture(original) => original.shared_tokenizer(),
+        };
+        tokenizer.ok_or_else(absent_tokenizer)
     }
 
     /// How many tokens the model's vocabulary holds.
@@ -1021,6 +1031,14 @@ impl AdmittedModel {
             )
             .map_err(ServingRefusal::Tokenizer)?;
         Ok(suppressed.is_empty())
+    }
+}
+
+/// The refusal of a model whose ready tokenizer is absent.
+fn absent_tokenizer() -> ServingRefusal {
+    ServingRefusal::ModelAdmissionRefused {
+        subject: "completed tokenizer",
+        reason: "the original ready tokenizer is absent".to_owned(),
     }
 }
 
@@ -1677,7 +1695,22 @@ pub struct FrozenPromptEncoder<'model> {
     added: AddedTokens,
 }
 
-impl FrozenPromptEncoder<'_> {
+impl<'model> FrozenPromptEncoder<'model> {
+    /// **Step 5 over `tokenizer`**, a model's own ([`AdmittedModel::shared_tokenizer`]), pinned as `version` and
+    /// framed as `framing`: what [`AdmittedModel::encoder_with`] answers, for [`AdmittedPromptEncoder`], which holds
+    /// the tokenizer itself.
+    const fn over(
+        tokenizer: &'model Tokenizer,
+        version: &'model ContentHash,
+        framing: PromptFraming,
+    ) -> Self {
+        Self {
+            tokenizer,
+            version,
+            added: framing.added_tokens(),
+        }
+    }
+
     /// Which framing tokens this encoder adds.
     #[must_use]
     pub const fn framing(&self) -> AddedTokens {
@@ -1735,6 +1768,62 @@ impl PromptEncoder for FrozenPromptEncoder<'_> {
             // the encoder's own statement of the space it puts before each fragment, never read off the text
             self.tokenizer.prefixes_text_after_markers(),
         )
+    }
+}
+
+/// **Step 5 over an admitted model's own tokenizer, held apart from the model**, framed as chapter 40 resolved.
+///
+/// A thin holder rather than a second tokenizer: `encode` delegates to [`FrozenPromptEncoder`], as
+/// [`AdmittedModel::encoder_with`] builds it. What this adds is the shared handle on the model's tokenizer
+/// ([`AdmittedModel::shared_tokenizer`]): the one the admitted model holds, read by a serving loop's ports and by
+/// the gatherers that make a prompt ahead of it ([`crate::gathered_prompt`]), never a copy of its vocabulary.
+#[derive(Debug)]
+pub struct AdmittedPromptEncoder {
+    tokenizer: ServingResult<std::sync::Arc<Tokenizer>>,
+    version: ContentHash,
+    framing: PromptFraming,
+}
+
+impl AdmittedPromptEncoder {
+    /// The encoder over `model`'s own tokenizer, framed as `framing`.
+    #[must_use]
+    pub fn over(model: &AdmittedModel, framing: PromptFraming) -> Self {
+        Self {
+            tokenizer: model.shared_tokenizer(),
+            version: model.tokenizer_version(),
+            framing,
+        }
+    }
+
+    /// The frozen encoder over the shared tokenizer, or the admitted model's refusal of an absent one.
+    fn frozen(&self) -> ServingResult<FrozenPromptEncoder<'_>> {
+        let tokenizer = self.tokenizer.as_ref().map_err(Clone::clone)?;
+        Ok(FrozenPromptEncoder::over(
+            tokenizer,
+            &self.version,
+            self.framing,
+        ))
+    }
+}
+
+impl PromptEncoder for AdmittedPromptEncoder {
+    fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {
+        self.frozen()?.encode(prompt)
+    }
+
+    fn tokenizer_version(&self) -> ContentHash {
+        self.version.clone()
+    }
+
+    fn token_id_of(&self, spelling: &str) -> Option<u32> {
+        self.frozen().ok()?.token_id_of(spelling)
+    }
+
+    // the frozen encoder's, as `encode` is: without this word a served model's prompt has no stable prefix at all
+    fn tokens_ending_within(&self, tokens: &[u32], rendered: &str, bytes: usize) -> Option<usize> {
+        self.frozen()
+            .ok()?
+            .tokens_ending_within(tokens, rendered, bytes)
     }
 }
 

@@ -17367,6 +17367,7 @@ mod cached_room;
 /// The chat-completions dialect over a socket. See the module for why it is its own file.
 mod chat_completions;
 mod device_lost;
+mod gathered_prompts;
 mod mixed_rounds;
 mod prefill_slices;
 mod prefix_leaders;

@@ -1022,6 +1022,10 @@ grow without somebody saying so.
   `gemma4_artifact::gemma4_resident` answers; `ManifestProducer::produce_gemma4` and the binary's load snapshot use it
   without naming it. Each count falls when a backend's engine names the type.
 
+- **2026-12-05, ADR-0034 amendment of 2026-12-05 (prompts made by the gatherers).** `tenta` 21 -> **20**:
+  `serve::AdmittedPromptEncoder` moved to `tenta-serving` (`model::AdmittedPromptEncoder`), where a gatherer's prompt
+  maker and the binary's ports both read it; the binary names it there, so neither count gains it.
+
 ## Counts
 
 - **2026-09-22, `TF-P02-029`, ADR-0034 Stage 3 S3 (the binary loads through the ABI).** `tenta`
@@ -1189,7 +1193,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
   the plugin and the `greedy-picks-drafter` example, which the count does not read.
 
 - `task-validator` — 2
-- `tenta` — 21
+- `tenta` — 20
 - `tenta-adapters` — 16
 - `tenta-architectures` — 9
 - `tenta-audio` — 1

@@ -66,7 +66,7 @@ impl GatheredBytes {
     }
 
     /// Reserves `bytes`, or `None` when that would pass the limit.
-    fn reserve(&self, bytes: u64) -> Option<ByteHold> {
+    pub(crate) fn reserve(&self, bytes: u64) -> Option<ByteHold> {
         self.held
             .try_update(
                 std::sync::atomic::Ordering::SeqCst,
@@ -112,6 +112,9 @@ pub(crate) struct GatherLimits {
     /// The longest speech upload (`0`: the server has no speech route), for the speech routes
     /// alone, so a JSON route never gathers more than `body_ceiling`.
     pub(crate) speech_bound: u64,
+    /// The JSON bound the loop's reader parses a body under, so a gatherer parses it alike
+    /// (`crate::server::read_carried`).
+    pub(crate) body_limits: tenta_structured_output::limits::GrammarLimits,
 }
 
 impl GatherLimits {
@@ -122,6 +125,7 @@ impl GatherLimits {
             http: server.limits,
             body_ceiling: server.limits.max_body_bytes,
             speech_bound: server.speech_bound(),
+            body_limits: server.body_limits,
         }
     }
 }
@@ -350,6 +354,7 @@ mod tests {
             KeepAliveLimits::production(),
             head,
             super::MAX_GATHERED_BYTES,
+            crate::gathered_prompt::PromptMakers::none(),
         )
         .expect("a doorway");
         let stop = Arc::new(AtomicBool::new(false));
@@ -483,6 +488,7 @@ mod tests {
             KeepAliveLimits::production(),
             Duration::from_secs(30),
             super::MAX_GATHERED_BYTES,
+            crate::gathered_prompt::PromptMakers::none(),
         )
         .expect("a doorway");
         let held: Vec<TcpStream> = (0..super::MAX_GATHERERS)
@@ -509,7 +515,12 @@ mod tests {
     fn a_client_that_never_reads_cannot_hold_the_loop_past_the_write_stall() {
         let server = HttpServer::bound("127.0.0.1:0", HttpLimits::strict()).expect("a listener");
         let address = server.address().expect("the address");
-        let doorway = Doorway::open(&server, KeepAliveLimits::production()).expect("a doorway");
+        let doorway = Doorway::open(
+            &server,
+            KeepAliveLimits::production(),
+            crate::gathered_prompt::PromptMakers::none(),
+        )
+        .expect("a doorway");
         let mut client = TcpStream::connect(address).expect("the client");
         client.write_all(STATS).expect("the request");
         let clock = crate::fixture::clock();
@@ -554,7 +565,12 @@ mod tests {
     fn a_stalled_body_is_answered_408_at_the_body_deadline_not_the_head_deadline() {
         let server = HttpServer::bound("127.0.0.1:0", HttpLimits::strict()).expect("a listener");
         let address = server.address().expect("the address");
-        let _doorway = Doorway::open(&server, KeepAliveLimits::production()).expect("a doorway");
+        let _doorway = Doorway::open(
+            &server,
+            KeepAliveLimits::production(),
+            crate::gathered_prompt::PromptMakers::none(),
+        )
+        .expect("a doorway");
         let mut client = TcpStream::connect(address).expect("the client");
         client
             .write_all(b"POST /v1/serve HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab")
@@ -597,6 +613,7 @@ mod tests {
             KeepAliveLimits::production(),
             Duration::from_secs(2),
             budget,
+            crate::gathered_prompt::PromptMakers::none(),
         )
         .expect("a doorway");
         let large = b"POST /v1/serve HTTP/1.1\r\nHost: x\r\nContent-Length: 921600\r\n\r\nx";
@@ -669,7 +686,12 @@ mod tests {
     fn the_hold_waits_only_while_a_request_is_on_its_way() {
         let server = HttpServer::bound("127.0.0.1:0", HttpLimits::strict()).expect("a listener");
         let address = server.address().expect("the address");
-        let doorway = Doorway::open(&server, KeepAliveLimits::production()).expect("a doorway");
+        let doorway = Doorway::open(
+            &server,
+            KeepAliveLimits::production(),
+            crate::gathered_prompt::PromptMakers::none(),
+        )
+        .expect("a doorway");
         // nothing on its way: at once
         let began = Instant::now();
         assert!(doorway.next_until(began + Duration::from_secs(1)).is_none());

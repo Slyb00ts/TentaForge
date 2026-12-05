@@ -829,6 +829,17 @@ impl ServingEntry {
         }
     }
 
+    /// **The prefill chunk this entry's configuration pins** (`ConfigKey::PrefillChunkTokens`), the chunk a
+    /// preparation asks the runtime about when it decides whether a prompt's stable prefix is read; `None` where the
+    /// configuration names none.
+    #[must_use]
+    pub fn prefill_chunk_tokens(&self) -> Option<usize> {
+        self.configuration
+            .hardware(ConfigKey::PrefillChunkTokens)
+            .ok()
+            .and_then(|chunk| usize::try_from(chunk.value()).ok())
+    }
+
     /// The same entry, dividing a thinking model's answer at these markers.
     ///
     /// A builder rather than a fourth argument to [`Self::new`]: every composition that does not
@@ -1849,8 +1860,31 @@ impl ServingEntry {
         // template's cost is step 4's, not the tokenizer's: a span opened before the match would
         // report the render as tokenization and make the rate below describe two steps.
         let tokenize_started;
-        // the encode's wall where this request's prompt was made at an earlier preparation
+        // the encode's wall where this request's prompt was made at an earlier preparation, or by its gatherer
         let mut kept_wall = None;
+        // **whether the prompt's stable prefix is read** (a model whose snapshot store promises exact cuts on a grid
+        // finer than its prefill chunk: the end cut of a prompt's last chunk), asked of the runtime as it stands now
+        let reads = request.service() == ServiceClass::Generation
+            && configuration
+                .hardware(ConfigKey::PrefillChunkTokens)
+                .ok()
+                .and_then(|chunk| usize::try_from(chunk.value()).ok())
+                .is_some_and(measures_stable_prefix);
+        // **the prompt its gatherer made, where it is exactly what this preparation would make**
+        // ([`crate::gathered_prompt`]): these ports made it, under these versions and this span, and its stable prefix
+        // was measured to its end wherever this preparation reads one
+        let gathered = match request.service() {
+            ServiceClass::Generation
+                if request
+                    .kept_prompt(&preprocessing, &self.reasoning)
+                    .is_none() =>
+            {
+                request
+                    .gathered_prompt(template, prompt_encoder, &preprocessing, &self.reasoning)
+                    .filter(|gathered| gathered.measured() || !reads)
+            }
+            _ => None,
+        };
         match request.service() {
             // **a request put back to its queue is rendered and tokenized once** ([`crate::request::KeptPrompt`]):
             // everything else of this function is asked again
@@ -1876,95 +1910,66 @@ impl ServingEntry {
                     }
                 }
             }
-            ServiceClass::Generation => {
+            // **the prompt its gatherer made**: rendered and tokenized off the loop by these very ports; the stable
+            // prefix is taken where this preparation reads it
+            ServiceClass::Generation if gathered.is_some() => {
                 trace.entered(FlowStep::ApplyChatTemplate);
-                let rendered = template.render_with(request.turns(), &request.render_context())?;
-                // Measured rather than assumed: a declared span divides this request's answer only
-                // if the prompt this request actually sent ends inside one. A template that wrote no
-                // opener — `--chat-template none`, a completion, a model that does not think — is
-                // not divided, and the reply is whole.
-                reasoning_open = self.reasoning.opened_by(&rendered);
                 trace.entered(FlowStep::Tokenize);
-                let encode_started = Instant::now();
-                tokens = prompt_encoder.encode(&rendered)?;
-                let encoded = encode_started.elapsed();
-                // **the stable prefix, measured only where something reads it** (a model whose snapshot store
-                // promises exact cuts on a grid finer than its prefill chunk: the end cut of a prompt's last chunk)
-                // and never for a prompt with images (a seat holding image rows publishes no prefix, and the pads'
-                // expansion below moves every count). **A failure while measuring is no figure, never a refusal**
-                // (the review of b4f0ed8bc: a template that raises without its generation prompt, or a sandbox
-                // budget the second rendering trips, refused a request that would have been served, for a figure
-                // that only places a hint): no cut, said on stderr.
-                let reads = configuration
-                    .hardware(ConfigKey::PrefillChunkTokens)
-                    .ok()
-                    .and_then(|chunk| usize::try_from(chunk.value()).ok())
-                    .is_some_and(measures_stable_prefix);
-                if reads && request.turns().iter().all(|turn| turn.images.is_empty()) {
-                    // **where the conversation's last turn is not a user's** (a tool's result, an assistant turn), a
-                    // third rendering: the conversation and one more user turn. A template may render the turns
-                    // after the last user query otherwise than it will once a later user turn exists (Qwen3.5
-                    // 0.8B keeps their empty reasoning block only until then), so what a following USER turn
-                    // shares is shorter than the plain rendering by the whole agentic tail. The stable text is
-                    // what the prompt shares with BOTH. **The choice it makes**: for an agent's next step, which
-                    // adds no user turn and would share the plain rendering whole, the cut is placed further back
-                    // than that step needs; the price of being right when a user turn follows. A plain chat
-                    // (its last turn a user's) pays nothing more. A third rendering the template refuses (some
-                    // refuse a user turn after a user turn's place, or an empty one) leaves the plain one alone.
-                    let context = request.render_context();
-                    let follow_up = request
-                        .turns()
-                        .last()
-                        .filter(|turn| turn.role != "user")
-                        .and_then(|_| {
-                            let mut turns = request.turns().to_vec();
-                            turns.push(crate::ports::PromptTurn::of("user", ""));
-                            match template.render_without_generation_prompt(&turns, &context) {
-                                Ok(rendering) => rendering,
-                                Err(refusal) => {
-                                    if self
-                                        .stable_prefix_unmeasured_said
-                                        .insert(format!("{} a following user turn", request.model()))
-                                    {
-                                        eprintln!(
-                                            "tenta stable_prefix=plain model={} reason=a-following-user-turn-not-rendered refusal={refusal:?}",
-                                            request.model()
-                                        );
-                                    }
-                                    None
-                                }
-                            }
-                        });
-                    let measured = template
-                        .render_without_generation_prompt(request.turns(), &context)
-                        .map(|plain| {
-                            plain.and_then(|plain| {
-                                let mut against = vec![&plain];
-                                against.extend(follow_up.as_ref());
-                                stable_prefix_of(prompt_encoder, &rendered, &against, &tokens)
-                            })
-                        });
-                    match measured {
-                        Ok(stable) => stable_prefix_tokens = stable,
-                        // said once a model: a template that refuses the plain rendering refuses it for every
-                        // request
-                        Err(refusal) => {
-                            if self
-                                .stable_prefix_unmeasured_said
-                                .insert(request.model().to_owned())
-                            {
-                                eprintln!(
-                                    "tenta stable_prefix=none model={} reason=not-measured refusal={refusal:?}",
-                                    request.model()
-                                );
-                            }
+                tokenize_started = Instant::now();
+                if let Some(gathered) = gathered {
+                    let made = gathered.kept();
+                    tokens.clone_from(&made.tokens);
+                    reasoning_open = made.reasoning_open;
+                    stable_prefix_tokens = made.stable_prefix_tokens.filter(|_| reads);
+                    kept_wall = Some(made.tokenize_wall);
+                    // what its measurement met is said as this preparation's own measurement would have said it
+                    if reads {
+                        for note in gathered.notes() {
+                            say_stable_note(
+                                &mut self.stable_prefix_unmeasured_said,
+                                request.model(),
+                                note,
+                            );
                         }
                     }
+                    // kept as this preparation would have kept it: the gatherer's own where the figures agree
+                    request.keep_prompt(if stable_prefix_tokens == made.stable_prefix_tokens {
+                        std::sync::Arc::clone(made)
+                    } else {
+                        std::sync::Arc::new(crate::request::KeptPrompt {
+                            preprocessing: made.preprocessing.clone(),
+                            reasoning: made.reasoning.clone(),
+                            tokens: tokens.clone(),
+                            reasoning_open,
+                            stable_prefix_tokens,
+                            tokenize_wall: made.tokenize_wall,
+                        })
+                    });
                 }
-                // the tokenizer's wall is the encode's alone: the measurement above is not tokenization
+            }
+            ServiceClass::Generation => {
+                trace.entered(FlowStep::ApplyChatTemplate);
+                // **the stable prefix, measured only where something reads it** and never for a prompt with images (a
+                // seat holding image rows publishes no prefix, and the pads' expansion below moves every count)
+                let measure = reads && request.turns().iter().all(|turn| turn.images.is_empty());
+                let model = request.model();
+                let said = &mut self.stable_prefix_unmeasured_said;
+                let made = make_prompt(
+                    template,
+                    prompt_encoder,
+                    &self.reasoning,
+                    request,
+                    measure,
+                    &mut |note| say_stable_note(said, model, &note),
+                )?;
+                trace.entered(FlowStep::Tokenize);
+                tokens = made.tokens;
+                reasoning_open = made.reasoning_open;
+                stable_prefix_tokens = made.stable_prefix_tokens;
+                // the tokenizer's wall is the encode's alone: the template and the measurement are not tokenization
                 tokenize_started = Instant::now()
-                    .checked_sub(encoded)
-                    .unwrap_or(encode_started);
+                    .checked_sub(made.encoded)
+                    .unwrap_or_else(Instant::now);
                 // ADR-0065 §4: the host decodes every image of the request in prompt order, and
                 // the one placeholder the template wrote for each becomes one pad per row the
                 // tower will answer. Done here, before the flow plan and the admission, so the
@@ -1986,14 +1991,14 @@ impl ServingEntry {
                     let rows: Vec<usize> = images.iter().map(|image| image.rows).collect();
                     tokens = crate::image_input::expand_image_pads(&tokens, pad, &rows)?;
                 }
-                request.keep_prompt(crate::request::KeptPrompt {
+                request.keep_prompt(std::sync::Arc::new(crate::request::KeptPrompt {
                     preprocessing: preprocessing.clone(),
                     reasoning: self.reasoning.clone(),
                     tokens: tokens.clone(),
                     reasoning_open,
                     stable_prefix_tokens,
                     tokenize_wall: tokenize_started.elapsed(),
-                });
+                }));
             }
             ServiceClass::Reranking
                 if matches!(
@@ -3043,6 +3048,118 @@ pub(crate) struct EncodeJob<'r> {
     pub(crate) timeline: EmissionTimeline,
 }
 
+/// A generation request's prompt as steps 4 and 5 made it ([`make_prompt`]).
+pub(crate) struct MadePrompt {
+    pub(crate) tokens: Vec<u32>,
+    /// Whether the rendered prompt leaves the declared reasoning span open.
+    pub(crate) reasoning_open: bool,
+    /// The prompt's stable prefix ([`stable_prefix_of`]), where it was measured and has a figure.
+    pub(crate) stable_prefix_tokens: Option<usize>,
+    /// The encode's own wall clock: the template and the measurement are not tokenization.
+    pub(crate) encoded: Duration,
+}
+
+/// What measuring a prompt's stable prefix met instead of a figure. **A failure while measuring is no figure, never a
+/// refusal** (the review of b4f0ed8bc: a template that raises without its generation prompt, or a sandbox budget the
+/// second rendering trips, refused a request that would have been served, for a figure that only places a hint).
+#[derive(Debug)]
+pub(crate) enum StableNote {
+    /// The third rendering (the conversation and one more user turn) was refused: the plain one is measured alone.
+    FollowingUserTurn(ServingRefusal),
+    /// The plain rendering was refused: no figure.
+    NotMeasured(ServingRefusal),
+}
+
+/// **Says on stderr what measuring `model`'s stable prefix met**, once a model and kind (`said`): a template that
+/// refuses a rendering refuses it for every request.
+fn say_stable_note(said: &mut std::collections::BTreeSet<String>, model: &str, note: &StableNote) {
+    match note {
+        StableNote::FollowingUserTurn(refusal) => {
+            if said.insert(format!("{model} a following user turn")) {
+                eprintln!(
+                    "tenta stable_prefix=plain model={model} reason=a-following-user-turn-not-rendered refusal={refusal:?}"
+                );
+            }
+        }
+        StableNote::NotMeasured(refusal) => {
+            if said.insert(model.to_owned()) {
+                eprintln!(
+                    "tenta stable_prefix=none model={model} reason=not-measured refusal={refusal:?}"
+                );
+            }
+        }
+    }
+}
+
+/// **Steps 4 and 5 of a generation request**: `request`'s conversation rendered by `template`, whether it leaves
+/// `reasoning` open, its encoding by `encoder` and, where `measure`, its stable prefix ([`stable_prefix_of`]), each
+/// refusal met while measuring handed to `noted`. One function for the loop's preparation and a gatherer's
+/// ([`crate::gathered_prompt::make_ahead`]), so the two make the same prompt.
+pub(crate) fn make_prompt(
+    template: &dyn crate::ports::ChatTemplateRenderer,
+    encoder: &dyn crate::ports::PromptEncoder,
+    reasoning: &crate::reasoning::ReasoningSpan,
+    request: &ServingRequest,
+    measure: bool,
+    noted: &mut dyn FnMut(StableNote),
+) -> ServingResult<MadePrompt> {
+    let rendered = template.render_with(request.turns(), &request.render_context())?;
+    // Measured rather than assumed: a declared span divides this request's answer only if the prompt this request
+    // actually sent ends inside one. A template that wrote no opener — `--chat-template none`, a completion, a model
+    // that does not think — is not divided, and the reply is whole.
+    let reasoning_open = reasoning.opened_by(&rendered);
+    let encode_started = Instant::now();
+    let tokens = encoder.encode(&rendered)?;
+    let encoded = encode_started.elapsed();
+    let mut stable_prefix_tokens = None;
+    if measure {
+        // **where the conversation's last turn is not a user's** (a tool's result, an assistant turn), a third
+        // rendering: the conversation and one more user turn. A template may render the turns after the last user
+        // query otherwise than it will once a later user turn exists (Qwen3.5 0.8B keeps their empty reasoning block
+        // only until then), so what a following USER turn shares is shorter than the plain rendering by the whole
+        // agentic tail. The stable text is what the prompt shares with BOTH. **The choice it makes**: for an agent's
+        // next step, which adds no user turn and would share the plain rendering whole, the cut is placed further
+        // back than that step needs; the price of being right when a user turn follows. A plain chat (its last turn
+        // a user's) pays nothing more. A third rendering the template refuses (some refuse a user turn after a user
+        // turn's place, or an empty one) leaves the plain one alone.
+        let context = request.render_context();
+        let follow_up = request
+            .turns()
+            .last()
+            .filter(|turn| turn.role != "user")
+            .and_then(|_| {
+                let mut turns = request.turns().to_vec();
+                turns.push(crate::ports::PromptTurn::of("user", ""));
+                match template.render_without_generation_prompt(&turns, &context) {
+                    Ok(rendering) => rendering,
+                    Err(refusal) => {
+                        noted(StableNote::FollowingUserTurn(refusal));
+                        None
+                    }
+                }
+            });
+        let measured = template
+            .render_without_generation_prompt(request.turns(), &context)
+            .map(|plain| {
+                plain.and_then(|plain| {
+                    let mut against = vec![&plain];
+                    against.extend(follow_up.as_ref());
+                    stable_prefix_of(encoder, &rendered, &against, &tokens)
+                })
+            });
+        match measured {
+            Ok(stable) => stable_prefix_tokens = stable,
+            Err(refusal) => noted(StableNote::NotMeasured(refusal)),
+        }
+    }
+    Ok(MadePrompt {
+        tokens,
+        reasoning_open,
+        stable_prefix_tokens,
+        encoded,
+    })
+}
+
 /// **How many of a prompt's first tokens a following turn's prompt begins with**, measured against the template's
 /// own other renderings of the same conversation (`against`: without its generation prompt, and for a conversation
 /// whose last turn is not a user's the same with one more user turn); never by searching the text or the tokens
@@ -3225,6 +3342,12 @@ impl PreparedRequest {
     /// Whether the rendered prompt left the declared reasoning span open.
     pub(crate) const fn reasoning_opened(&self) -> bool {
         self.reasoning_open
+    }
+
+    /// The prompt's stable prefix as the preparation read it.
+    #[cfg(test)]
+    pub(crate) const fn stable_prefix_tokens(&self) -> Option<usize> {
+        self.stable_prefix_tokens
     }
 
     /// The functions this request declared.
