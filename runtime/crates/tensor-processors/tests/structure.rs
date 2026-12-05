@@ -27,6 +27,8 @@ const EXPORTS: &[(&str, &str)] = &[
         "onnx/mediapipe-hand/handpose_estimation_mediapipe_2023feb.onnx",
         "hand",
     ),
+    ("onnx/buffalo_s/det_500m.onnx", "scrfd"),
+    ("onnx/hsemotion/enet_b0_8_best_afew.onnx", "hsemotion"),
 ];
 
 /// The export a test rewrites: YOLO11n face (a Concat, strided Convs, Reshapes on initializer shapes, Sigmoids).

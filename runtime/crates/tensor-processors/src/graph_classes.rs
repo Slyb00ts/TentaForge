@@ -8,7 +8,7 @@
 //! **A graph is served by its class, never by its file's checksum.** Each row is an architecture as one converter exported it;
 //! a re-training of that export has the same structure digest, so it is the same class. A listing is
 //! [`crate::structure::GraphStructure::export_listing`] of the export named beside it, written by the `structure-listing`
-//! example. SCRFD and HSEmotion take their rows from a machine that holds their exports.
+//! example.
 
 use crate::structure::{ClassRule, FLOAT, GraphClass, INT32, PortRule};
 
@@ -425,4 +425,76 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
         outputs: 4,
         exports: &[include_str!("../assets/graph-classes/hand-1.listing")],
     },
+    // SCRFD 500M (InsightFace `buffalo_s`, `det_500m`)
+    ClassRule {
+        class: GraphClass {
+            family: "scrfd",
+            revision: 1,
+        },
+        opsets: one(11),
+        required: SCRFD_OPERATORS,
+        allowed: SCRFD_OPERATORS,
+        inputs: &[PortRule {
+            element: FLOAT,
+            dims: &[Some(1), Some(3), None, None],
+        }],
+        outputs: 9,
+        exports: &[include_str!("../assets/graph-classes/scrfd-1.listing")],
+    },
+    // HSEmotion (`enet_b0_8_best_afew`)
+    ClassRule {
+        class: GraphClass {
+            family: "hsemotion",
+            revision: 1,
+        },
+        opsets: one(11),
+        required: HSEMOTION_OPERATORS,
+        allowed: HSEMOTION_OPERATORS,
+        inputs: &[PortRule {
+            element: FLOAT,
+            dims: &[None, Some(3), Some(224), Some(224)],
+        }],
+        outputs: 1,
+        exports: &[include_str!("../assets/graph-classes/hsemotion-1.listing")],
+    },
+];
+
+/// SCRFD 500M's operators, every one its export runs.
+const SCRFD_OPERATORS: &[&str] = &[
+    "Add",
+    "Concat",
+    "Conv",
+    "Gather",
+    "Relu",
+    "Reshape",
+    "Resize",
+    "Shape",
+    "Sigmoid",
+    "Slice",
+    "Transpose",
+    "Unsqueeze",
+];
+
+/// HSEmotion's operators, every one its export runs.
+const HSEMOTION_OPERATORS: &[&str] = &[
+    "Add",
+    "Cast",
+    "Concat",
+    "ConstantOfShape",
+    "Conv",
+    "Div",
+    "Flatten",
+    "Gather",
+    "Gemm",
+    "GlobalAveragePool",
+    "Mul",
+    "Pad",
+    "ReduceMean",
+    "Reshape",
+    "Shape",
+    "Sigmoid",
+    "Slice",
+    "Sub",
+    "Transpose",
+    "Unsqueeze",
 ];
