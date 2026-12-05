@@ -380,6 +380,14 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         if args.len() != usize::from(kernel.kernarg_bytes()) || workgroups == 0 {
             return Err(invalid("a Whisper dispatch of another argument block"));
         }
+        // (a diagnostic's ablation: a dispatch of a named program is not queued; test builds only)
+        #[cfg(test)]
+        if ABLATED.with(|ablated| {
+            let name = format!("{kernel:?}");
+            ablated.borrow().contains(&name)
+        }) {
+            return Ok(());
+        }
         if workgroups
             .checked_mul(u32::from(kernel.threads()))
             .is_none()
@@ -1308,6 +1316,15 @@ pub(crate) fn half_value(bits: u16) -> f32 {
         }
         _ => sign * (1.0 + mantissa / 1024.0) * 2.0_f32.powi(exponent - 15),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// **The programs a diagnostic leaves out of every pass** (`gemma4_engine_device_tests`' ablation): a dispatch of a
+    /// program named here, by its `Debug` name, is not queued. Its consumers read stale memory, so a run under it times
+    /// the rest of the step and answers nothing.
+    pub(crate) static ABLATED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]

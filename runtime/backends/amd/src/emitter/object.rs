@@ -1304,13 +1304,13 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
     }
 }
 
-/// The norm: `v0` to `v66`, nine granules.
+/// The norm: `v0` to `v81`, eleven granules.
 fn gemma4_norm_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-norm-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::Norm.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_0008,
+        compute_pgm_rsrc1: 0xe00f_000a,
         source_bytes: Gemma4Kernel::Norm.source_ir(),
         program: gemma4_norm_program().to_vec(),
     }

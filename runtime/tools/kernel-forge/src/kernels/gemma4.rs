@@ -128,7 +128,20 @@ pub fn norm() -> String {
     out.line("v_lshlrev_b32 v7, 2, v7");
     out.label(".Ln_input_placed");
     out.line("s_lshr_b32 s18, s13, 8");
-    norm_reduce(&mut out, "a", true, 0);
+    out.comment("every load of the norm issued before one wait: the lane's values, its weights and the output it adds into");
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_fetched{j}"));
+        out.line(&format!(
+            "global_load_dword v{}, v7, s[6:7] offset:{}",
+            NORM_VALUES + j,
+            1024 * j
+        ));
+        out.label(&format!(".Ln_fetched{j}"));
+    }
+    norm_fetch(&mut out, "a", "s[8:9]", Some("s[4:5]"));
+    out.line("s_wait_loadcnt 0x0");
+    norm_reduce(&mut out, "a", 0);
     out.line("s_cmp_eq_u64 s[10:11], 0");
     out.line("s_cselect_b32 s20, 0, 1");
     out.line("s_cmp_eq_u64 s[10:11], 0");
@@ -140,7 +153,9 @@ pub fn norm() -> String {
     out.comment("the second norm of the stored segment, its wave sums in their own words");
     out.line("s_bitcmp1_b32 s15, 1");
     out.line("s_cbranch_scc0 .Ln_tile");
-    norm_reduce(&mut out, "b", false, NORM_SECOND_SUMS);
+    norm_fetch(&mut out, "b", "s[32:33]", None);
+    out.line("s_wait_loadcnt 0x0");
+    norm_reduce(&mut out, "b", NORM_SECOND_SUMS);
     norm_apply(&mut out, "b", "s[32:33]", "s[34:35]", false);
     out.label(".Ln_tile");
     norm_rotary(&mut out);
@@ -335,32 +350,56 @@ fn norm_pool(out: &mut Source) {
 
 /// The lane's values of the norm: `v[8:15]`.
 const NORM_VALUES: u32 = 8;
-/// The lane's weights (and the output's values the add reads): `v[52:66]`, above every register the program's other
+/// The lane's weights: `v[52:66]`, above every register the program's other
 /// stages hold while the weights are read, since the lane's values `v[8:22]` reach past where they began at a width
 /// of 2,048 (the pool's conversions reach `v54` once the weights are read).
 const NORM_WEIGHTS: u32 = 52;
+/// The output's values the add reads: `v[67:81]`, loaded beside the lane's values and weights.
+const NORM_ADDS: u32 = 67;
 /// The group segment's words of the second norm's wave sums, past the first's.
 pub const NORM_SECOND_SUMS: u32 = 32;
 /// Where the stored segment passes to the tile in the group segment, past both norms' wave sums.
 pub const NORM_TILE_BYTES: u32 = 64;
 
-/// **One norm's `r` into `v28`**: the squares of the lane's values (loaded from `x` first where `load`) added in
-/// ascending order, the wave's by the xor butterfly, the eight waves' through the group segment at `sums` by the
-/// fixed tree, then `r = 1 / sqrt(sum / W + eps)`.
-fn norm_reduce(out: &mut Source, stage: &str, load: bool, sums: u32) {
+/// **One norm's loads issued, none waited on**: the lane's weights into `v[52:66]` where a weight is given and, where
+/// `output` is given and the add flag is set, the output's values the add reads into `v[67:81]`. The caller waits once
+/// for these and the values the norm reads, so the lane's loads are in flight together.
+fn norm_fetch(out: &mut Source, stage: &str, weight_address: &str, output: Option<&str>) {
+    out.line("v_lshlrev_b32 v29, 2, v0");
+    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_{stage}_fetched{j}"));
+        out.line(&format!("s_cmp_eq_u64 {weight_address}, 0"));
+        out.line(&format!("s_cbranch_scc1 .Ln_{stage}_no_weight{j}"));
+        out.line(&format!(
+            "global_load_dword v{}, v29, {weight_address} offset:{}",
+            NORM_WEIGHTS + j,
+            1024 * j
+        ));
+        out.label(&format!(".Ln_{stage}_no_weight{j}"));
+        if let Some(output) = output {
+            out.line("s_bitcmp1_b32 s15, 0");
+            out.line(&format!("s_cbranch_scc0 .Ln_{stage}_fetched{j}"));
+            out.line(&format!(
+                "global_load_dword v{}, v2, {output} offset:{}",
+                NORM_ADDS + j,
+                1024 * j
+            ));
+        }
+        out.label(&format!(".Ln_{stage}_fetched{j}"));
+    }
+}
+
+/// **One norm's `r` into `v28`**: the squares of the lane's values (already in its registers) added in ascending
+/// order, the wave's by the xor butterfly, the eight waves' through the group segment at `sums` by the fixed tree,
+/// then `r = 1 / sqrt(sum / W + eps)`.
+fn norm_reduce(out: &mut Source, stage: &str, sums: u32) {
     let (sum, scratch) = (24, 25);
     out.line(&format!("v_mov_b32 v{sum}, 0"));
     for j in 0..(NORM_WIDEST / NORM_THREADS) {
         let value = NORM_VALUES + j;
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_loaded{j}"));
-        if load {
-            out.line(&format!(
-                "global_load_dword v{value}, v7, s[6:7] offset:{}",
-                1024 * j
-            ));
-            out.line("s_wait_loadcnt 0x0");
-        }
         out.line(&format!("v_mul_f32 v{scratch}, v{value}, v{value}"));
         out.line(&format!("v_add_f32 v{sum}, v{sum}, v{scratch}"));
         out.label(&format!(".Ln_{stage}_loaded{j}"));
@@ -409,8 +448,8 @@ fn norm_reduce(out: &mut Source, stage: &str, load: bool, sums: u32) {
     out.line("v_lshlrev_b32 v29, 2, v0");
 }
 
-/// **One norm's values stored**: each `(x · r) · w` (`x · r` where the weight's address is 0); where `full`, added
-/// into the output under the add flag and multiplied by the scale where one is given.
+/// **One norm's values stored** (its weights and the output's values fetched by [`norm_fetch`]): each `(x · r) · w`
+/// (`x · r` where the weight's address is 0); where `full`, added into the output under the add flag and multiplied by the scale where one is given.
 fn norm_apply(out: &mut Source, stage: &str, weight_address: &str, output: &str, full: bool) {
     for j in 0..(NORM_WIDEST / NORM_THREADS) {
         let (value, weight) = (NORM_VALUES + j, NORM_WEIGHTS + j);
@@ -419,22 +458,12 @@ fn norm_apply(out: &mut Source, stage: &str, weight_address: &str, output: &str,
         out.line(&format!("v_mul_f32 v{value}, v{value}, v28"));
         out.line(&format!("s_cmp_eq_u64 {weight_address}, 0"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_unweighted{j}"));
-        out.line(&format!(
-            "global_load_dword v{weight}, v29, {weight_address} offset:{}",
-            1024 * j
-        ));
-        out.line("s_wait_loadcnt 0x0");
         out.line(&format!("v_mul_f32 v{value}, v{value}, v{weight}"));
         out.label(&format!(".Ln_{stage}_unweighted{j}"));
         if full {
             out.line("s_bitcmp1_b32 s15, 0");
             out.line(&format!("s_cbranch_scc0 .Ln_{stage}_written{j}"));
-            out.line(&format!(
-                "global_load_dword v{weight}, v2, {output} offset:{}",
-                1024 * j
-            ));
-            out.line("s_wait_loadcnt 0x0");
-            out.line(&format!("v_add_f32 v{value}, v{weight}, v{value}"));
+            out.line(&format!("v_add_f32 v{value}, v{}, v{value}", NORM_ADDS + j));
             out.label(&format!(".Ln_{stage}_written{j}"));
             out.line("s_cmp_eq_u32 s20, 0");
             out.line(&format!("s_cbranch_scc1 .Ln_{stage}_store{j}"));

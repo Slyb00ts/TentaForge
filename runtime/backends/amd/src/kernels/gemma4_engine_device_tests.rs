@@ -2017,3 +2017,94 @@ fn chained_passes_answer_the_unchained_picks(
         }
     }
 }
+
+/// **Gemma 4 12B's one-seat decode step with each family left out in turn** (a diagnostic, never a gate; the
+/// coordinator's order of 2026-12-05): one seat past a 2,048-token prompt, 64 decode steps timed on the wall, unstamped,
+/// first whole and then with the dispatches of one family not queued (`whisper_runner::ABLATED`). A step's time less
+/// a family's ablated time is that family's cost in place.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+fn gemma4_12b_one_seat_step_by_family_in_place() {
+    use crate::kernels::whisper_runner::ABLATED;
+    let context = card();
+    let image = Image::read(TWELVE);
+    let mut engine = image.engine(
+        &context,
+        PoolSize {
+            blocks: 1_024,
+            seats: 2,
+            positions: 4_096,
+        },
+    );
+    let seat = engine.open_seat().expect("a seat");
+    let prompt = tokens(2_048, 7);
+    engine
+        .step(&[Ask {
+            seat,
+            tokens: &prompt,
+            first: 0,
+            logits: true,
+        }])
+        .expect("a prompt");
+    let families: [(&str, &[&'static str]); 9] = [
+        ("whole", &[]),
+        ("q4_0-products", &["Q40", "Q40T32", "Q40T16"]),
+        ("head-q6_k", &["Q6", "Q6T32", "Q6T16"]),
+        ("norms", &["Norm"]),
+        (
+            "attention",
+            &[
+                "AttentionTiledSliding",
+                "AttentionTiledFull",
+                "AttentionTiledSlidingKv2",
+                "AttentionTiledFullKv2",
+                "AttentionTiledSlidingQ16Kv8",
+                "AttentionTiledFullQ16Kv1",
+            ],
+        ),
+        ("gelu", &["GeluGate"]),
+        ("gather-scale", &["Gather", "ScaleAdd", "Half"]),
+        (
+            "picks-copy",
+            &[
+                "CopyFlat",
+                "ArgmaxPick",
+                "SampledPick",
+                "ChainIds",
+                "SoftCap",
+            ],
+        ),
+        ("whole-again", &[]),
+    ];
+    let steps = 64;
+    let mut at = 2_048;
+    for (name, programs) in families {
+        ABLATED.with(|ablated| {
+            *ablated.borrow_mut() = programs.iter().map(|program| program.to_string()).collect();
+        });
+        // (one step to settle, then the timed ones)
+        let timed = |count: usize, at: &mut usize, engine: &mut Rig| {
+            let began = std::time::Instant::now();
+            for _ in 0..count {
+                let token = [tokens(1, *at as u64)[0]];
+                engine
+                    .step(&[Ask {
+                        seat,
+                        tokens: &token,
+                        first: *at,
+                        logits: true,
+                    }])
+                    .expect("a decode step");
+                *at += 1;
+            }
+            began.elapsed().as_secs_f64()
+        };
+        timed(2, &mut at, &mut engine);
+        let seconds = timed(steps, &mut at, &mut engine);
+        eprintln!(
+            "tenta gemma4_ablation family={name} steps={steps} ms_a_step={:.3}",
+            seconds * 1e3 / steps as f64
+        );
+    }
+    ABLATED.with(|ablated| ablated.borrow_mut().clear());
+}
