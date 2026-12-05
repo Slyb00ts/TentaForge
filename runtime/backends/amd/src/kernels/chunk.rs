@@ -8652,15 +8652,16 @@ impl NativePrefillEngine {
         if !self.pool.table.is_staged(region) {
             return Ok(row);
         }
-        if let (false, Some(kept)) = (changed, stage.kept_row()) {
-            return Ok(kept);
+        if let (false, Some(kept)) = (changed, stage.kept_rows()) {
+            return Ok(kept.first().copied().unwrap_or(row));
         }
-        Ok(crate::kernels::schedule::kv_stage::staged_row_of(
+        Ok(crate::kernels::schedule::kv_stage::staged_rows_of(
             &self.pool.table,
             self.transfer.stage_window(),
             Some(stage),
-            region,
+            &[region],
         )?
+        .and_then(|rows| rows.first().copied())
         .unwrap_or(row))
     }
 
@@ -14834,8 +14835,8 @@ pub(crate) mod tests {
         assert!(
             flat.contains("let Some(stage) = self.kv_stage.as_mut() else { return Ok(row); };")
                 && flat.contains("if !self.pool.table.is_staged(region) { return Ok(row); }")
-                && flat.contains("if let (false, Some(kept)) = (changed, stage.kept_row()) {")
-                && flat.contains("kv_stage::staged_row_of(")
+                && flat.contains("if let (false, Some(kept)) = (changed, stage.kept_rows()) {")
+                && flat.contains("kv_stage::staged_rows_of(")
                 && flat.trim_end().ends_with(".unwrap_or(row))"),
             "a seat that is not the pool's staged one is answered a row no mapping made: {flat}"
         );

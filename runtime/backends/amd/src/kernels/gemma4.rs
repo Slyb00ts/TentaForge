@@ -2180,6 +2180,14 @@ impl Gemma4Engine {
         let (head, sliding, place, feed_forward) =
             (layer.head, layer.sliding, layer.place, layer.feed_forward);
         let (lane, slot) = (layer.lane, layer.slot);
+        // **a staged pass loads only a full lane's slot** (`KvLanes::load_of_row`'s rule): a ring's layer reads its own
+        // blocks on the card, never the stage window; one lane of every row loads every row
+        let load = self
+            .lanes
+            .lanes()
+            .get(lane)
+            .is_some_and(|kind| kind.window.is_none())
+            .then_some(slot);
         let (kv_heads, values_from_keys, attention) =
             (layer.kv_heads, layer.values_from_keys, layer.attention);
         let (query, key_value, output) = (layer.query, layer.key_value, layer.output);
@@ -2275,7 +2283,7 @@ impl Gemma4Engine {
             let (chain, workgroups) =
                 NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
             self.runner
-                .push_reading(Gemma4Kernel::Norm, workgroups, &chain, slot)?;
+                .push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;
         } else {
             self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
         }
@@ -2305,11 +2313,11 @@ impl Gemma4Engine {
         let seats = segments.len() as u32;
         let records = self.records.va() + records_at as u64;
         // the layer's program, chosen at the load by its shape
-        self.runner.push_reading(
+        self.runner.push_loading(
             attention,
             tiled_attention_workgroups(attention, seats),
             &tiled_attention_arguments(records, self.spread.va()),
-            slot,
+            load,
         )?;
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile)
         self.product(output, projected, rows)?;

@@ -320,7 +320,7 @@ fn every_gemma4_shapes_rows_take_one_staging_set_each() {
     {
         let rows = KvRows::of(shape).expect("the rows");
         let sets = rows
-            .stage_sets()
+            .stage_sets(&rows.one_lane())
             .unwrap_or_else(|| panic!("{name}: no staging sets"));
         let reads: Vec<Option<usize>> = (0..shape.layers)
             .filter_map(|layer| rows.place(layer))

@@ -339,15 +339,15 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     }
 
     /// [`Self::push`] for a dispatch that reads load `load` of a staged pass (a row of the pool's
-    /// arenas, `kv_stage::stage_marks`): its gate and handoff are placed by it.
-    pub(crate) fn push_reading(
+    /// arenas, `kv_stage::stage_marks`), where it reads one: its gate and handoff are placed by it.
+    pub(crate) fn push_loading(
         &mut self,
         kernel: K,
         workgroups: u32,
         args: &[u8],
-        load: usize,
+        load: Option<usize>,
     ) -> io::Result<()> {
-        self.queue_dispatch(kernel, workgroups, args, true, Some(load))
+        self.queue_dispatch(kernel, workgroups, args, true, load)
     }
 
     /// **Says whether the dispatches queued from now are a staged pass's**: a full argument arena

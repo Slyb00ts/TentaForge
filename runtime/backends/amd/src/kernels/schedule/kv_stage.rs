@@ -72,13 +72,17 @@ const STAGED_PASS_WAIT: Duration = Duration::from_secs(120);
 /// a copy (`transfer::TRANSFER_WAIT`).
 const STAGED_LAYER_WAIT: Duration = crate::kernels::transfer::TRANSFER_WAIT;
 
-/// **What a pool with a stage window keeps for its staged passes**: the staged table (one row,
-/// the staged seat's, in host memory the card reads), the ready and consumed signals of every
+/// **What a pool with a stage window keeps for its staged passes**: the staged table (the staged
+/// seat's rows, one a full lane of the seat, in host memory the card reads), the ready and consumed signals of every
 /// load (an attention layer's row; up to [`LOADS_A_ROW`] loads a row where a pass reads a row
 /// again apart), the set each row's window names, and the runs the pass being planned reads.
 pub(crate) struct KvStage {
     row: MemoryBuffer,
     entries: usize,
+    /// The rows the staged table holds: a seat's full lanes ([`Self::hold_rows`]), one by default.
+    rows: usize,
+    /// The rows written for the pass being planned.
+    written: usize,
     signals: RingSignals,
     layers: usize,
     /// The set each row's arenas name in the window ([`crate::kernels::deep_store::StageWindow::row_sets`]).
@@ -126,6 +130,8 @@ impl KvStage {
         Ok(Self {
             row,
             entries,
+            rows: 1,
+            written: 0,
             signals: RingSignals::open(context, layers * LOADS_A_ROW * 2)?,
             layers,
             row_sets,
@@ -134,20 +140,49 @@ impl KvStage {
         })
     }
 
+    /// **Holds a staged table of `rows` rows**, one a full lane of a seat (a pool laid out in lanes stages a seat's
+    /// full lanes together, `BlockTable::reserve_together`), allocated at the pool's cut, never while serving.
+    ///
+    /// # Errors
+    /// An allocation the card refuses.
+    pub(crate) fn hold_rows(&mut self, context: &NativeContext, rows: usize) -> io::Result<()> {
+        let rows = rows.max(1);
+        let mut row = MemoryBuffer::allocate(
+            context,
+            (rows * row_entries(self.entries) * 4) as u64,
+            MemoryKind::HostData,
+        )?;
+        row.zero()?;
+        self.row = row;
+        self.rows = rows;
+        self.pass = None;
+        self.written = 0;
+        Ok(())
+    }
+
     /// Forgets the runs of a pass that was not submitted.
     pub(crate) fn forget(&mut self) {
         self.pass = None;
     }
 
-    /// **The staged row of the pass being planned**, where one was written for it
-    /// ([`staged_row_of`]) and its pass not yet submitted or forgotten.
-    pub(crate) fn kept_row(&self) -> Option<RowVa> {
-        self.pass.as_ref()?;
-        let table = RingTable {
+    /// The staged table as the card addresses it, a row `row_entries` entries.
+    fn table(&self) -> RingTable {
+        RingTable {
             va: self.row.va(),
             row_bytes: (row_entries(self.entries) * 4) as u64,
-        };
-        Some(RowVa::staged(table.row(0)))
+        }
+    }
+
+    /// **The staged rows of the pass being planned**, where they were written for it
+    /// ([`staged_rows_of`]) and its pass not yet submitted or forgotten.
+    pub(crate) fn kept_rows(&self) -> Option<Vec<RowVa>> {
+        self.pass.as_ref()?;
+        let table = self.table();
+        Some(
+            (0..self.written)
+                .map(|row| RowVa::staged(table.row(row)))
+                .collect(),
+        )
     }
 
     /// The runs of the pass being planned, taken.
@@ -163,61 +198,73 @@ fn row_entries(entries: usize) -> usize {
     entries.max(1) + tenta_cache::capacity::BlockTable::SLACK_ENTRIES
 }
 
-/// **A staged seat's row**: the seat's `blocks` with every id from `deep_base` on (a block of
-/// the tier) named as the window's block of its slot, `first_block + slot`, every other id as
-/// it is, then the slack entries past them repeating the row's last block (the pool's rows' tail,
-/// `BlockTable::SLACK_ENTRIES`: the flash attention's read past a chunk in the row's last block
-/// lands there), and the table's unmapped mark past those to `entries` and its slack; beside it
-/// the runs of the tier the slots are read from.
+/// **A staged seat's rows** (one a full lane of the seat, all over one window): each row's
+/// `blocks` with every id from `deep_base` on (a block of the tier) named as the window's block of
+/// its slot, `first_block + slot` (the rows' distinct tier blocks share the window's slots in
+/// ascending id), every other id as it is, then the slack entries past them repeating the row's
+/// last block (the pool's rows' tail, `BlockTable::SLACK_ENTRIES`: the flash attention's read past
+/// a chunk in the row's last block lands there), and the table's unmapped mark past those to
+/// `entries` and its slack; beside them the runs of the tier the slots are read from.
 ///
 /// # Errors
-/// More blocks on the tier than the window has slots, a window that starts below the first
-/// deep id, or more blocks than a row holds.
+/// More distinct blocks on the tier than the window has slots, a window that starts below the
+/// first deep id, or more blocks than a row holds.
 pub(crate) fn staged_table(
-    blocks: &[u32],
+    rows: &[&[u32]],
     deep_base: u32,
     (first_block, slots): (u32, u32),
     entries: usize,
-) -> io::Result<(Vec<u32>, Vec<StagedRun>)> {
-    if first_block < deep_base || blocks.len() > entries {
+) -> io::Result<(Vec<Vec<u32>>, Vec<StagedRun>)> {
+    if let Some(blocks) = rows.iter().find(|blocks| blocks.len() > entries) {
         return Err(io::Error::other(format!(
-            "a stage window from block {first_block} below the tier's first id {deep_base}, or \
-             a row of {} blocks past the table's {entries}",
+            "a staged row of {} blocks past the table's {entries}",
             blocks.len()
         )));
     }
+    if first_block < deep_base {
+        return Err(io::Error::other(format!(
+            "a stage window from block {first_block} below the tier's first id {deep_base}"
+        )));
+    }
+    let window_rows: Vec<WindowRow<'_>> = rows
+        .iter()
+        .map(|blocks| WindowRow {
+            table: blocks,
+            used_blocks: blocks.len(),
+            written: &(0..0),
+        })
+        .collect();
     let plan = window_plan(
         WindowGeometry {
             resident_blocks: deep_base,
             window_slots: slots,
         },
-        &[WindowRow {
-            table: blocks,
-            used_blocks: blocks.len(),
-            written: &(0..0),
-        }],
+        &window_rows,
     )
     .map_err(|refusal| io::Error::other(format!("a staged seat's row: {refusal}")))?;
     let shift = first_block - deep_base;
-    let mut row = vec![tenta_cache::capacity::UNMAPPED; row_entries(entries)];
-    for (entry, id) in row
-        .iter_mut()
-        .zip(plan.tables.first().into_iter().flatten())
-        .take(blocks.len())
-    {
-        *entry = if *id >= deep_base { *id + shift } else { *id };
-    }
-    if let Some(last) = blocks
-        .len()
-        .checked_sub(1)
-        .and_then(|last| row.get(last).copied())
-    {
-        let slack = tenta_cache::capacity::BlockTable::SLACK_ENTRIES;
-        for entry in row.iter_mut().skip(blocks.len()).take(slack) {
-            *entry = last;
-        }
-    }
-    Ok((row, plan.stage_in))
+    let slack = tenta_cache::capacity::BlockTable::SLACK_ENTRIES;
+    let tables = rows
+        .iter()
+        .zip(&plan.tables)
+        .map(|(blocks, named)| {
+            let mut row = vec![tenta_cache::capacity::UNMAPPED; row_entries(entries)];
+            for (entry, id) in row.iter_mut().zip(named).take(blocks.len()) {
+                *entry = if *id >= deep_base { *id + shift } else { *id };
+            }
+            if let Some(last) = blocks
+                .len()
+                .checked_sub(1)
+                .and_then(|last| row.get(last).copied())
+            {
+                for entry in row.iter_mut().skip(blocks.len()).take(slack) {
+                    *entry = last;
+                }
+            }
+            row
+        })
+        .collect();
+    Ok((tables, plan.stage_in))
 }
 
 /// **Where a staged pass is cut, by the one rule** ([`stage_marks`]): each dispatch's load is the
@@ -291,31 +338,46 @@ impl StageOrder for LayerSignals<'_> {
     }
 }
 
-/// **The staged table's row for `seat` of a pool, where a pass must read it through the window**,
-/// over either engine: `None` for every seat but the pool's staged one, and for the staged seat
-/// while none of its blocks is on the tier (its row is then the block table's, as any seat's).
-/// The table is written and the pass's reads are kept for its submission.
+/// **The staged table's rows for `regions` of a pool (a seat's region, or a seat's full lanes'),
+/// where a pass must read them through the window**, over either engine: `None` unless every one
+/// of `regions` is staged (any seat but the pool's staged one, and a seat's rings, which never
+/// stage), and for the staged regions while none of their blocks is on the tier (their rows are
+/// then the block table's, as any seat's). The table is written, a row a region in `regions`'
+/// order, and the pass's reads are kept for its submission.
 ///
 /// # Errors
-/// A row the window cannot hold, a staged seat on a pool that holds no window, or the table's
-/// write refused.
-pub(crate) fn staged_row_of(
+/// Rows the window cannot hold, more rows than the stage holds, a staged seat on a pool that holds
+/// no window, or the table's write refused.
+pub(crate) fn staged_rows_of(
     table: &tenta_cache::kv_table::KvTable,
     window: Option<&crate::kernels::deep_store::StageWindow>,
     stage: Option<&mut KvStage>,
-    seat: usize,
-) -> io::Result<Option<RowVa>> {
+    regions: &[usize],
+) -> io::Result<Option<Vec<RowVa>>> {
     let Some(stage) = stage else {
         return Ok(None);
     };
-    if !table.is_staged(seat) {
+    if regions.is_empty() || !regions.iter().all(|region| table.is_staged(*region)) {
         return Ok(None);
     }
-    let held = table.held(seat).map_err(io::Error::other)?;
-    let blocks = table.region_blocks(seat, held).map_err(io::Error::other)?;
+    if regions.len() > stage.rows {
+        return Err(io::Error::other(format!(
+            "a staged seat of {} rows over a staged table of {}",
+            regions.len(),
+            stage.rows
+        )));
+    }
+    let blocks = regions
+        .iter()
+        .map(|region| {
+            let held = table.held(*region)?;
+            table.region_blocks(*region, held)
+        })
+        .collect::<Result<Vec<Vec<u32>>, _>>()
+        .map_err(io::Error::other)?;
     let deep_base =
         u32::try_from(table.store_base() + table.store_slots()).map_err(io::Error::other)?;
-    if !blocks.iter().any(|block| *block >= deep_base) {
+    if !blocks.iter().flatten().any(|block| *block >= deep_base) {
         return Ok(None);
     }
     let window =
@@ -324,15 +386,22 @@ pub(crate) fn staged_row_of(
         u32::try_from(window.first_block()).map_err(io::Error::other)?,
         u32::try_from(window.slots()).map_err(io::Error::other)?,
     );
-    let (row, runs) = staged_table(&blocks, deep_base, geometry, stage.entries)?;
-    let raw: Vec<u8> = row.iter().flat_map(|entry| entry.to_le_bytes()).collect();
+    let named: Vec<&[u32]> = blocks.iter().map(Vec::as_slice).collect();
+    let (rows, runs) = staged_table(&named, deep_base, geometry, stage.entries)?;
+    let raw: Vec<u8> = rows
+        .iter()
+        .flatten()
+        .flat_map(|entry| entry.to_le_bytes())
+        .collect();
     stage.row.write(0, &raw)?;
     stage.pass = Some(runs);
-    let table = RingTable {
-        va: stage.row.va(),
-        row_bytes: raw.len() as u64,
-    };
-    Ok(Some(RowVa::staged(table.row(0))))
+    stage.written = rows.len();
+    let staged = stage.table();
+    Ok(Some(
+        (0..rows.len())
+            .map(|row| RowVa::staged(staged.row(row)))
+            .collect(),
+    ))
 }
 
 /// **What a staged pass is submitted over**, of either engine: the card's runner, the weights'
@@ -784,14 +853,15 @@ impl StagedReads<'_> {
 }
 
 impl ScheduleEngine {
-    /// [`staged_row_of`] over this engine's pool.
+    /// [`staged_rows_of`] over this engine's pool, for a seat of one region.
     pub(super) fn staged_row(&mut self, seat: usize) -> io::Result<Option<RowVa>> {
-        staged_row_of(
+        Ok(staged_rows_of(
             &self.pool.table,
             self.transfer.stage_window(),
             self.kv_stage.as_mut(),
-            seat,
-        )
+            &[seat],
+        )?
+        .and_then(|rows| rows.first().copied()))
     }
 
     /// [`submit_staged_pass`] over this engine's card, each segment shaped as a plan of one card
@@ -850,7 +920,8 @@ mod tests {
     fn a_staged_row_names_a_window_block_for_every_block_on_the_tier() {
         // card ids below 100, the store's [100, 140), the tier's from 140; the window from 160
         let blocks = [142, 141, 150, 120, 139, 7, 8];
-        let (row, runs) = staged_table(&blocks, 140, (160, 4), 10).expect("a row");
+        let (rows, runs) = staged_table(&[&blocks], 140, (160, 4), 10).expect("a row");
+        let row = rows[0].clone();
         // slots in ascending id: 141 -> 0, 142 -> 1, 150 -> 2
         assert_eq!(
             row,
@@ -874,16 +945,47 @@ mod tests {
             ]
         );
         // a row with no block on the tier is the row
-        let (row, runs) = staged_table(&[5, 139], 140, (160, 4), 3).expect("a row");
-        assert_eq!((row, runs), (vec![5, 139, 139, UNMAPPED], Vec::new()));
+        let (rows, runs) = staged_table(&[&[5, 139]], 140, (160, 4), 3).expect("a row");
+        assert_eq!(
+            (rows, runs),
+            (vec![vec![5, 139, 139, UNMAPPED]], Vec::new())
+        );
         // a row whose last block lies on the tier, as long as the table: its slack names the slot
-        let (row, _) = staged_table(&[5, 141], 140, (160, 4), 2).expect("a row");
-        assert_eq!(row, [5, 160, 160]);
+        let (rows, _) = staged_table(&[&[5, 141]], 140, (160, 4), 2).expect("a row");
+        assert_eq!(rows, [[5, 160, 160]]);
         // an empty row names nothing
-        let (row, _) = staged_table(&[], 140, (160, 4), 2).expect("a row");
-        assert_eq!(row, [UNMAPPED; 3]);
+        let (rows, _) = staged_table(&[&[]], 140, (160, 4), 2).expect("a row");
+        assert_eq!(rows, [[UNMAPPED; 3]]);
+        // **a seat's full lanes share the window**: their distinct tier blocks take its slots in
+        // ascending id, a block of one lane never another's slot, one run list for the pass
+        let (rows, runs) =
+            staged_table(&[&[150, 7, 141], &[142, 8]], 140, (160, 4), 3).expect("two rows");
+        // slots: 141 -> 0, 142 -> 1, 150 -> 2
+        assert_eq!(rows, [vec![162, 7, 160, 160], vec![161, 8, 8, UNMAPPED]]);
+        assert_eq!(
+            runs,
+            [
+                StagedRun {
+                    store_first: 141,
+                    slot_first: 0,
+                    count: 2
+                },
+                StagedRun {
+                    store_first: 150,
+                    slot_first: 2,
+                    count: 1
+                },
+            ]
+        );
+        // the window counts the rows' blocks together
+        assert!(
+            staged_table(&[&[141, 142], &[143]], 140, (160, 2), 3)
+                .expect_err("refused")
+                .to_string()
+                .contains("3 distinct blocks")
+        );
         let refused = |blocks: &[u32], window: (u32, u32), entries: usize| {
-            staged_table(blocks, 140, window, entries)
+            staged_table(&[blocks], 140, window, entries)
                 .expect_err("refused")
                 .to_string()
         };
@@ -1047,7 +1149,7 @@ mod tests {
         let shapes = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         for ((shape, _), name) in shapes.iter().zip(["e2b", "e4b", "12b", "31b"]) {
             let rows = tenta_pool_runtime::KvRows::of(shape).expect("the rows");
-            let sets = rows.stage_sets().expect("the rows' sets");
+            let sets = rows.stage_sets(&rows.one_lane()).expect("the rows' sets");
             let mut reads = vec![None, None];
             for layer in 0..shape.layers {
                 let kv = shape.layer_kv(layer).expect("an attention layer");
@@ -1079,6 +1181,33 @@ mod tests {
                     assert_eq!(sets, parity, "{name}");
                 }
             }
+            // **laid out in lanes** (the rings on): an arena is a lane's slot, and only the full lanes' layers load
+            // (`KvLanes::load_of_row`): the pass the program pushes is admitted over the slots' sets
+            let lanes = rows.lanes();
+            let slot_sets = rows
+                .stage_sets(&lanes)
+                .unwrap_or_else(|| panic!("{name}: no slot sets"));
+            assert_eq!(slot_sets.len(), lanes.width(), "{name}");
+            let mut reads = vec![None, None];
+            let mut ring_layers = 0;
+            for layer in 0..shape.layers {
+                let kv = shape.layer_kv(layer).expect("an attention layer");
+                let row = rows.place(layer).expect("a place").row;
+                let load = lanes.load_of_row(row);
+                ring_layers += usize::from(load.is_none());
+                reads.push(None);
+                if kv.owns(layer) {
+                    reads.extend([load, load]);
+                }
+                reads.extend([None, load, None, None]);
+            }
+            assert!(ring_layers > 0, "{name}: a ring layer loads nothing");
+            let (loads, rows_of) = tenta_pool_runtime::stage_reads::loads_of_rows(&reads);
+            assert!(!rows_of.is_empty(), "{name}: the full lanes load");
+            staged_loads_fit(&slot_sets, &rows_of)
+                .unwrap_or_else(|error| panic!("{name} in lanes: {error}"));
+            stage_marks(&loads, rows_of.len())
+                .unwrap_or_else(|error| panic!("{name} in lanes: {error}"));
         }
     }
 }

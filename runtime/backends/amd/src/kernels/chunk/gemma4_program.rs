@@ -145,17 +145,9 @@ impl NativePrefillEngine {
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
         let pool = lane_pool(pool, lanes.lanes().len())?;
-        // **a pool of ring lanes cuts its host store** (the shared roads read a seat by its lanes,
-        // `SeatLanes::lane_regions`) **and no disk tier before a staged pass reads a seat's full lanes** (the staged table
-        // is still one region's)
-        let budget = if lanes.lanes().len() > 1 {
-            budget.map(|budget| DenseBudget {
-                disk_store: None,
-                ..budget
-            })
-        } else {
-            budget
-        };
+        // (a pool of ring lanes cuts its host store and its disk tier as one lane does: the shared roads read a seat by
+        // its lanes, `SeatLanes::lane_regions`, the table stages a seat's full lanes together and a staged pass reads
+        // them through one window, `kv_stage::staged_rows_of`)
         let geometry = dense_geometry_of(regions, positions, rows.row_elements())?;
         let streams = crate::kernels::catalogue::CacheStreams::HALF;
         let place = |on_card: WeightsOnCard| {
@@ -208,7 +200,7 @@ impl NativePrefillEngine {
             .as_ref()
             .and_then(|budget| budget.disk_store.as_ref())
         {
-            Some(_) => Some(rows.stage_sets().ok_or_else(|| {
+            Some(_) => Some(rows.stage_sets(&lanes).ok_or_else(|| {
                 io::Error::other("a Gemma 4 pool whose rows no staged pass can read over two sets")
             })?),
             None => None,
@@ -223,7 +215,7 @@ impl NativePrefillEngine {
             kv_extents,
             map,
             transfer,
-            kv_stage,
+            mut kv_stage,
             account_cap,
         } = cut_dense_pool(DensePoolAsk {
             context,
@@ -240,6 +232,15 @@ impl NativePrefillEngine {
             sequences: regions,
             stage_sets,
         })?;
+        // (a staged seat's rows: one a full lane, the lanes staged together)
+        if let Some(stage) = kv_stage.as_mut() {
+            let full = lanes
+                .lanes()
+                .iter()
+                .filter(|lane| lane.window.is_none())
+                .count();
+            stage.hold_rows(context, full)?;
+        }
         let mut seat_pool = tenta_pool_runtime::SeatPool::cut(
             tenta_cache::kv_table::KvTable::Whole(map),
             kv_extents,
@@ -533,12 +534,43 @@ impl NativePrefillEngine {
                 return Err(self.mapping_refusal(region, positions, refusal));
             }
         };
+        let changed = rows.iter().any(|row| row.to_send().is_some());
         let mut tables = Vec::with_capacity(rows.len());
         for (lane, row) in rows.into_iter().enumerate() {
             let region = self.pool.lanes.region(index, lane);
             let origin = self.pool.lanes.origin(index, lane) as u64;
             let address = self.send_row(region, row)?.0;
             tables.push(address - origin * 4);
+        }
+        // **a staged seat's full lanes read their rows through the staged table** (the dense engine's rule,
+        // `staged_or`, over every full lane at once: their tier blocks share the window); its rings, never staged,
+        // keep their mapped rows, and any other seat every row
+        let full: Vec<usize> = (0..self.pool.lanes.lanes())
+            .filter(|lane| self.pool.lanes.window(*lane).is_none())
+            .collect();
+        let regions: Vec<usize> = full
+            .iter()
+            .map(|lane| self.pool.lanes.region(index, *lane))
+            .collect();
+        if let Some(stage) = self.kv_stage.as_mut()
+            && !regions.is_empty()
+            && regions
+                .iter()
+                .all(|region| self.pool.table.is_staged(*region))
+        {
+            let staged = match (changed, stage.kept_rows()) {
+                (false, Some(kept)) if kept.len() == regions.len() => Some(kept),
+                _ => crate::kernels::schedule::kv_stage::staged_rows_of(
+                    &self.pool.table,
+                    self.transfer.stage_window(),
+                    Some(stage),
+                    &regions,
+                )?,
+            };
+            for (lane, row) in full.iter().zip(staged.into_iter().flatten()) {
+                let origin = self.pool.lanes.origin(index, *lane) as u64;
+                tables[*lane] = row.0 - origin * 4;
+            }
         }
         Ok(tables)
     }
@@ -1262,7 +1294,7 @@ mod tests {
         assert!(prepared < taken && taken < dispatched);
         let program = include_str!("../gemma4.rs");
         // (the program's own tests are no dispatch of a step)
-        // (whitespace collapsed and a method chain's breaks joined: `self.runner .push_reading(` is the push)
+        // (whitespace collapsed and a method chain's breaks joined: `self.runner .push_loading(` is the push)
         let program = program
             .split("\n#[cfg(test)]\nmod ")
             .next()
@@ -1273,7 +1305,7 @@ mod tests {
             .replace(" .", ".");
         let program = program.as_str();
         let pushes = [
-            "self.runner.push_reading(",
+            "self.runner.push_loading(",
             "self.runner.push(",
             "self.push(",
         ];
@@ -1286,7 +1318,11 @@ mod tests {
         };
         let call = |at: usize| program[at..].split(")?;").next().expect("the call");
         // **every dispatch that is handed the pool's address names the arena it reads**: each use of a
-        // name bound from `pool.place(...)` is followed by a reading push that names that place's slot
+        // name bound from `pool.place(...)` is followed by a loading push that names the load of that place's slot
+        // (the slot where the layer's lane is a full one, none for a ring's: `KvLanes::load_of_row`'s rule)
+        assert!(program.contains(
+            "let load = self.lanes.lanes().get(lane).is_some_and(|kind| kind.window.is_none()).then_some(slot);"
+        ));
         let mut uses = 0;
         for bound in program.match_indices("= pool.place(").map(|(at, _)| at) {
             let name = program[..bound]
@@ -1303,7 +1339,7 @@ mod tests {
             for (at, _) in program[after..].match_indices(name) {
                 let (push_at, push) = next_push(after + at);
                 assert!(
-                    push.starts_with("self.runner.push_reading"),
+                    push.starts_with("self.runner.push_loading"),
                     "the use at byte {}",
                     after + at
                 );
@@ -1316,12 +1352,13 @@ mod tests {
                     0,
                     "`{arena}` bound by a plain `let`: a figure shadowing the layer's slot"
                 );
+                assert_eq!(arena, "slot", "the place's arena is the layer's slot");
                 assert!(
                     call(push_at)
                         .trim_end()
                         .trim_end_matches(',')
-                        .ends_with(&format!(", {arena}")),
-                    "the reading push at byte {push_at} names {arena}"
+                        .ends_with(", load"),
+                    "the loading push at byte {push_at} names the slot's load"
                 );
                 uses += 1;
             }
@@ -1340,13 +1377,13 @@ mod tests {
             "let attention = layer_attention(block, row, rows.row_elements()).ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
         ));
         assert!(flat.contains("(layer.kv_heads, layer.values_from_keys, layer.attention)"));
-        assert_eq!(flat.matches("push_reading( attention,").count(), 1);
-        assert!(flat.contains("self.runner.push_reading( attention,"));
+        assert_eq!(flat.matches("push_loading( attention,").count(), 1);
+        assert!(flat.contains("self.runner.push_loading( attention,"));
         // (the norms that write the pool, the key's and the value's, chained with the query's in one dispatch gated
         // on the load)
         assert!(flat.contains(
             "NormArguments::chained(&[keys, values, queries]).map_err(argument)?; \
-             self.runner.push_reading(Gemma4Kernel::Norm, workgroups, &chain, slot)?;"
+             self.runner.push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;"
         ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);

@@ -243,7 +243,7 @@ impl TestPool {
             rank_of_a_group: false,
             weights_stream: false,
             sequences: size.seats,
-            stage_sets: rows.stage_sets(),
+            stage_sets: rows.stage_sets(&rows.one_lane()),
         })
         .expect("the dense engine's pool cut");
         assert_eq!(cut.key_cache.len(), rows.rows());

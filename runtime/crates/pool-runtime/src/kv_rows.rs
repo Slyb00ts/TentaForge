@@ -190,19 +190,21 @@ impl KvRows {
         self.places.get(layer).copied().flatten()
     }
 
-    /// **The staging set of each row** for a staged pass that reads the layers in order
-    /// ([`crate::stage_reads::stage_sets_of_rows`] over each layer's row): a row its layers read
-    /// apart is read from the tier again each time, into the set its first read took. `None` where
-    /// the order cannot be staged over the sets.
+    /// **The staging set of each slot of the pool laid out by `lanes`** for a staged pass that reads the layers in
+    /// order ([`crate::stage_reads::stage_sets_of_rows`] over each layer's slot, one a pool arena): a slot its layers read
+    /// apart is read from the tier again each time, into the set its first read took. **Only the full lanes' layers
+    /// read the tier** (a staged seat's rings stay on the card, ADR-0069 amendment of 2026-12-05): a ring's layer reads
+    /// its own blocks and is no load. One lane of every row ([`Self::one_lane`]) is every layer's row, as before the
+    /// lanes. `None` where the order cannot be staged over the sets.
     #[must_use]
-    pub fn stage_sets(&self) -> Option<Vec<usize>> {
+    pub fn stage_sets(&self, lanes: &KvLanes) -> Option<Vec<usize>> {
         let reads: Vec<usize> = self
             .places
             .iter()
             .flatten()
-            .map(|place| place.row)
+            .filter_map(|place| lanes.load_of_row(place.row))
             .collect();
-        crate::stage_reads::stage_sets_of_rows(&reads, self.rows)
+        crate::stage_reads::stage_sets_of_rows(&reads, lanes.width())
     }
 
     /// The key/value elements one position holds in the pool, one side: every row at its width.
@@ -256,6 +258,18 @@ impl KvLanes {
     #[must_use]
     pub fn of_row(&self, row: usize) -> Option<(usize, usize)> {
         self.of_row.get(row).copied()
+    }
+
+    /// **The load a staged pass reads row `row` by**: its slot (the pool arena that holds it) where its lane is a full
+    /// one, whose blocks a staged seat keeps on the tier; `None` for a ring's row (a staged seat's rings stay on the
+    /// card) and a row past the pool. One lane of every row: the row itself.
+    #[must_use]
+    pub fn load_of_row(&self, row: usize) -> Option<usize> {
+        let (lane, slot) = self.of_row(row)?;
+        self.lanes
+            .get(lane)
+            .is_some_and(|lane| lane.window.is_none())
+            .then_some(slot)
     }
 }
 

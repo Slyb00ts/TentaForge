@@ -7162,6 +7162,86 @@ mod spill_tests {
         assert!(table.staged_regions().is_empty());
     }
 
+    /// **A staged set's figures are the set's, not a lane's** (road (3c) of ADR-0069's amendment of 2026-12-05): two
+    /// full lanes of one seat (regions 0 and 1) on 8 card blocks, 3 store slots, 6 deep slots and a stage window of 4.
+    /// While the set is staged a second seat is refused; one lane's store slots sink for either lane and for no other
+    /// region; a lane's sink stops at the window less what every lane of the set holds below the store; a lane's room
+    /// counts its sibling's blocks below the store; and a limit on the card counts the window the set still has.
+    ///
+    /// **Mutation caught:** the sinkable slots, the sink cap, the room's gain or the limit's gain counted over the asking
+    /// region alone, or a second seat promised beside the staged set.
+    #[test]
+    fn a_staged_sets_sinks_rooms_and_limits_are_the_sets() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let table_of = || {
+            let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+            table.add_store(3).expect("a store");
+            table.add_deep_store(6).expect("deep slots");
+            table.set_stage_window(4).expect("a window");
+            table
+        };
+        let mut table = table_of();
+        table
+            .reserve_together(&[(0, 96), (1, 96)])
+            .expect("twelve blocks");
+        assert_eq!(table.staged_regions(), [0, 1]);
+        // a second seat waits while the set holds the card and the store
+        let refused = Err(CapacityRefusal::PoolExhausted { wanted: 1, free: 0 });
+        assert_eq!(table.reserve(2, 16), refused);
+        assert_eq!(table.reserve_together(&[(2, 16), (3, 16)]), refused);
+        assert_eq!(table.staged_regions(), [0, 1]);
+        // lane 0's three oldest blocks spilled: they sink for lane 0 and for lane 1, for nobody else
+        table.map_through(0, 64).expect("four blocks");
+        table.map_through(1, 64).expect("four blocks");
+        let (_, spilled) = table.spill(0, 3, 4).expect("a spill");
+        assert_eq!(spilled.len(), 3);
+        table.map_through(0, 96).expect("six blocks");
+        table.map_through(1, 80).expect("five blocks");
+        assert_eq!(
+            [Some(0), Some(1), Some(2)].map(|region| table.sinkable_store_slots(region)),
+            [3, 3, 0]
+        );
+        let plan = table.plan_sink(0, 3, 6).expect("a plan");
+        assert_eq!(plan.moves().len(), 3);
+        table.commit_shift(plan).expect("a commit");
+        // a lane's room counts its sibling's three below the store
+        assert_eq!((table.room_for(0), table.room_for(1)), (Ok(3), Ok(4)));
+        // lane 1's sink stops at the window less lane 0's three
+        let (_, spilled) = table.spill(1, 3, 5).expect("a spill");
+        assert_eq!(spilled.len(), 3);
+        assert_eq!(
+            (
+                table.sinkable_store_slots(Some(0)),
+                table.sinkable_store_slots(Some(1))
+            ),
+            (1, 1)
+        );
+        let plan = table.plan_sink(1, 3, 5).expect("a plan");
+        assert_eq!(plan.moves().len(), 1, "one slot of the window is left");
+        table.cancel_shift(plan);
+        // **a limit counts the window the set still has**: three and one below the store leave it nothing, so the
+        // card's eight unmapped blocks need five of its blocks beside the store's three
+        let mut table = table_of();
+        for (region, blocks) in [(0, 3), (1, 1)] {
+            table.map_through(region, blocks * 16).expect("mapped");
+            let (_, spilled) = table.spill(region, blocks, blocks).expect("a spill");
+            assert_eq!(spilled.len(), blocks);
+            let plan = table.plan_sink(region, blocks, blocks).expect("a plan");
+            table.commit_shift(plan).expect("a commit");
+        }
+        table
+            .reserve_together(&[(0, 96), (1, 96)])
+            .expect("staged with four below the store");
+        assert_eq!(table.staged_regions(), [0, 1]);
+        assert_eq!(
+            table.clone().limit_blocks(4),
+            Err(CapacityRefusal::PoolExhausted { wanted: 8, free: 7 })
+        );
+        table
+            .limit_blocks(5)
+            .expect("five card blocks and the store");
+    }
+
     /// (Staging on a table without a window changes no answer: its window gives no slot.)
     #[test]
     fn one_region_past_the_card_and_the_store_is_staged_within_the_stage_window() {
