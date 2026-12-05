@@ -549,6 +549,16 @@ pub fn answered_verify_lanes(
         .map(|entry| usize::try_from(entry.parameters[0]).unwrap_or(usize::MAX))
 }
 
+/// **Whether an effective plan orders a lone decode row in its own one-row order**: it lists `lone-decode-row` (role 23,
+/// ADR-0050 amendment of 2026-12-05).
+#[must_use]
+pub(crate) fn orders_a_lone_decode_row(
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> bool {
+    plan.iter()
+        .any(|entry| entry.role == tenta_device::plugin::repr::precision_role::LONE_DECODE_ROW)
+}
+
 /// **What a plain step over `seats` seats costs** (TF-P02-130): measured there, or along the
 /// line through the two measured counts nearest it (the cost a seat between them, never below
 /// zero), or the one measured count, or `None` before any.
@@ -748,6 +758,9 @@ pub struct PreparedRows {
     /// 41, a seat that cannot rewind): each stands one position past what its request knows, so
     /// the executor poisons it ([`Self::take_dropped_ahead`]).
     dropped_ahead: Vec<RequestSlotId>,
+    /// **The adopted steps dropped untaken on seats that rewind** ([`Self::take_cut_back`]): each seat stands one
+    /// position past what its request knows, and the executor cuts it back to the step's position.
+    cut_back: Vec<BatchedStep>,
     /// Rows that were dropped unclaimed, kept as buffers for the next batch to fill. Bounded by
     /// [`Self::widest_held`]: a buffer past that many is freed rather than kept, so a caller that
     /// never claims a row — `DeviceExecutor` never calls [`Self::buffer`] — does not grow this
@@ -783,6 +796,7 @@ impl PreparedRows {
             picks: Vec::new(),
             sampled: Vec::new(),
             dropped_ahead: Vec::new(),
+            cut_back: Vec::new(),
             spare: Vec::new(),
             widest_held: 0,
             cannot_rewind: false,
@@ -837,11 +851,16 @@ impl PreparedRows {
         self.replace_slot(slot);
     }
 
-    /// Records `held` as a seat standing ahead of its request if `held` is an adopted pick, or any pick of a seat
-    /// that cannot rewind ([`Self::seats_cannot_rewind`]).
+    /// Records `held` as a seat standing ahead of its request if `held` is any pick of a seat that cannot rewind
+    /// ([`Self::seats_cannot_rewind`]), and as a seat to cut back to `held`'s position if it is an adopted pick of a
+    /// seat that rewinds.
     fn note_dropped(&mut self, held: &HeldPick) {
-        if (held.ahead || self.cannot_rewind) && !self.dropped_ahead.contains(&held.step.slot) {
-            self.dropped_ahead.push(held.step.slot);
+        if self.cannot_rewind {
+            if !self.dropped_ahead.contains(&held.step.slot) {
+                self.dropped_ahead.push(held.step.slot);
+            }
+        } else if held.ahead {
+            self.cut_back.push(held.step);
         }
     }
 
@@ -850,6 +869,25 @@ impl PreparedRows {
     /// it back, so the executor poisons it and its next word refuses by name.
     pub fn take_dropped_ahead(&mut self) -> Vec<RequestSlotId> {
         std::mem::take(&mut self.dropped_ahead)
+    }
+
+    /// **The adopted steps dropped untaken on seats that rewind since the last call**, taken: each seat ran its
+    /// step's position, which its request has not taken, so the executor cuts it back to that position.
+    pub(crate) fn take_cut_back(&mut self) -> Vec<BatchedStep> {
+        std::mem::take(&mut self.cut_back)
+    }
+
+    /// **Removes every adopted pick and answers their steps**: the seats a word other than a decode step finds
+    /// standing one position ahead.
+    fn take_every_adopted(&mut self) -> Vec<BatchedStep> {
+        let taken: Vec<BatchedStep> = self
+            .picks
+            .iter()
+            .filter(|held| held.ahead)
+            .map(|held| held.step)
+            .collect();
+        self.picks.retain(|held| !held.ahead);
+        taken
     }
 
     /// **Takes `slot`'s adopted pick without reporting its seat as left ahead**: the request that
@@ -2967,6 +3005,22 @@ impl ChainPick {
     }
 }
 
+/// **What settling a chained round does with a seat that rewinds** ([`AdapterModelStepExecutor::settle_chain`]); a
+/// seat that cannot rewind adopts its step either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewindingSettle {
+    /// Every seat is cut back to where its request stands: what every word but a prompt chunk does.
+    CutBack,
+    /// **A prompt chunk of the named seat runs beside the round** (ADR-0062 amendment of 2026-12-05 on the chained pick
+    /// kept beside a prompt chunk): every greedy step whose pick is a token is adopted, as on a seat that cannot
+    /// rewind, so the device's work on it is kept for the round after the chunk; the named seat's own step (a request
+    /// that ended on the seat the chunk now writes) and every other step are cut back. **A plan that orders a lone
+    /// decode row** (`lone-decode-row`, role 23) adopts nothing: every step is cut back, as [`Self::CutBack`] does,
+    /// since a seat left alone in the next round's fresh ticket would run the one-row order where the unchained road
+    /// runs it in the batch.
+    AdoptBeside(RequestSlotId),
+}
+
 /// **A chained greedy round accepted and not yet collected** (ABI 44 group 41, ADR-0013 amendment
 /// of 2026-11-06): its seats stand one position beyond what the core knows, and each seat's step
 /// is the one the core takes next only if it feeds the entry's token at its position.
@@ -3050,6 +3104,11 @@ pub struct AdapterModelStepExecutor {
     /// [`crate::model::AdmittedModel::seats_rewind`] of `model`, read whenever the model is set;
     /// `false` with no model.
     rewinds: bool,
+    /// **The effective plan orders a lone decode row in its own one-row order** (`lone-decode-row`, role 23; ADR-0050
+    /// amendment of 2026-12-05): a pass's rows then decide a decode row's bits, so a chained round is never adopted
+    /// beside a prompt chunk ([`RewindingSettle::AdoptBeside`]), which could leave a seat alone in the next round's fresh
+    /// ticket where the unchained road runs it in the batch.
+    lone_row_ordered: bool,
     /// Whether the backend's ordinary `BUSY` of a step moved nothing ([`ModelStepExecutor::busy_has_no_effect`]): told by
     /// the composition root, which knows the backend and the composition ([`Self::with_busy_without_effect`]).
     busy_has_no_effect: BusyWithoutEffect,
@@ -3512,6 +3571,7 @@ impl AdapterModelStepExecutor {
                 .model
                 .as_deref()
                 .is_some_and(crate::model::AdmittedModel::seats_rewind),
+            lone_row_ordered: false,
             busy_has_no_effect: BusyWithoutEffect::NONE,
             plan_block_bytes: None,
             model: options.model,
@@ -3719,6 +3779,15 @@ impl AdapterModelStepExecutor {
                 built.verify_offered = false;
             }
         }
+        // **A plan that orders a lone decode row in its own order** (role 23), off the sealed model's effective plan
+        built.lone_row_ordered = declares_predicate(
+            predicates,
+            tenta_device::plugin::groups::CapabilityPredicate::ComputePrecision,
+        ) && built
+            .workspace_seat_context()
+            .ok()
+            .and_then(|seat| built.resources.execution().get_precision_plan(&seat).ok())
+            .is_some_and(|plan| orders_a_lone_decode_row(&plan));
         // **Group 28 the same way**, and only for seats that rewind: a model whose seats fold a
         // recurrence holds state no block shares (ADR-0052 decision 8), so it is never asked.
         built.sharing_offered = built.model_binding.is_some()
@@ -4793,7 +4862,13 @@ impl AdapterModelStepExecutor {
     ///
     /// **On seats that rewind** the round is discarded as if it had never run: its picks are
     /// dropped (never output, never counted, never settled) and every seat is cut back to where the
-    /// core knows it stands.
+    /// core knows it stands. **Beside a prompt chunk** ([`RewindingSettle::AdoptBeside`]) a greedy step whose pick
+    /// is a token is adopted instead, as below: the chunk took the device between two rounds, and the round it
+    /// settles is the one the decoding seats take next (not where the plan orders a lone decode row, role 23). An
+    /// adopted step a request does not take is cut back where it is dropped ([`Self::settle_dropped_ahead`]), before
+    /// any word that reads or rewrites its seat other than the seat's own decode step ([`Self::cut_adopted`]), and
+    /// before every word that takes the in-flight round in other than a decode step ([`Self::absorb_in_flight`]), so a
+    /// seat that rewinds never stands ahead of its request at another word.
     ///
     /// **On seats that cannot rewind** the round is **adopted** (ADR-0013 amendment of 2026-11-06;
     /// `evidence/TF-P02-104/chained-greedy-hybrid-adoption-design-20261106.md`): a recurrent state
@@ -4805,7 +4880,7 @@ impl AdapterModelStepExecutor {
     /// prepared pick. A request that ends instead releases the seat with the pick
     /// ([`ModelStepExecutor::stands_ahead`]). A collect that answers no picks leaves the seats where
     /// nothing can say, and they are poisoned.
-    fn settle_chain(&mut self) {
+    fn settle_chain(&mut self, settle: RewindingSettle) {
         let Some(live) = self.chained.take() else {
             return;
         };
@@ -4823,7 +4898,32 @@ impl AdapterModelStepExecutor {
             },
         );
         if self.rewinds {
-            self.rewind_entries(&live.entries);
+            let RewindingSettle::AdoptBeside(prompt) = settle else {
+                self.rewind_entries(&live.entries);
+                return;
+            };
+            if self.lone_row_ordered {
+                self.rewind_entries(&live.entries);
+                return;
+            }
+            let Ok(picks) = picks else {
+                self.rewind_entries(&live.entries);
+                return;
+            };
+            let (kept, cut): (Vec<_>, Vec<_>) = live
+                .entries
+                .iter()
+                .zip(picks.iter().map(adopted_pick))
+                .map(|(entry, pick)| (*entry, pick))
+                .partition(|(entry, pick)| {
+                    entry.slot != prompt
+                        && entry.token != GreedyPickRepr::NONE_TOKEN
+                        && pick.token != GreedyPickRepr::NONE_TOKEN
+                });
+            let (kept, kept_picks): (Vec<ChainEntry>, Vec<RowPick>) = kept.into_iter().unzip();
+            self.adopt_entries(&kept, &kept_picks);
+            let cut: Vec<ChainEntry> = cut.into_iter().map(|(entry, _)| entry).collect();
+            self.rewind_entries(&cut);
             return;
         }
         match picks {
@@ -4877,16 +4977,31 @@ impl AdapterModelStepExecutor {
     /// step ahead. Only for seats with no live ticket, of a model whose seats rewind.
     fn rewind_entries(&mut self, entries: &[ChainEntry]) {
         for entry in entries {
-            let cut = self.seat_context(entry.slot).ok().and_then(|seat| {
-                self.resources
-                    .execution()
-                    .truncate_seat(&seat, entry.position)
-                    .ok()
-            });
-            self.forget_slot(entry.slot);
-            if cut.is_none() {
-                self.poison(entry.slot, "a chained step that could not be cut back");
-            }
+            self.cut_back(entry.slot, entry.position);
+        }
+    }
+
+    /// Cuts `slot`'s seat back to `position`, poisoning it where the backend refuses.
+    fn cut_back(&mut self, slot: RequestSlotId, position: u64) {
+        let cut = self.seat_context(slot).ok().and_then(|seat| {
+            self.resources
+                .execution()
+                .truncate_seat(&seat, position)
+                .ok()
+        });
+        self.forget_slot(slot);
+        if cut.is_none() {
+            self.poison(slot, "a chained step that could not be cut back");
+        }
+    }
+
+    /// **Cuts `slot`'s adopted step back** where the seats rewind ([`RewindingSettle::AdoptBeside`]): a word about to
+    /// read or rewrite the seat finds it where its request stands, never one step ahead.
+    fn cut_adopted(&mut self, slot: RequestSlotId) {
+        if self.rewinds
+            && let Some(step) = self.prepared.take_adopted(slot)
+        {
+            self.cut_back(step.slot, step.position);
         }
     }
 
@@ -4918,11 +5033,15 @@ impl AdapterModelStepExecutor {
 
     /// **Poisons the seats an adopted pick was dropped from untaken** ([`PreparedRows::take_dropped_ahead`]):
     /// each stands one step past what its request knows (ABI 44, a seat that cannot rewind), so
-    /// its next word refuses by name rather than folding a position twice.
-    fn poison_dropped_ahead(&mut self) {
+    /// its next word refuses by name rather than folding a position twice. **A seat that rewinds is cut back**
+    /// to the dropped step's position instead ([`PreparedRows::take_cut_back`]).
+    fn settle_dropped_ahead(&mut self) {
         let dropped = self.prepared.take_dropped_ahead();
         if !dropped.is_empty() {
             self.poison_entries(dropped, "an entry removed untaken");
+        }
+        for step in self.prepared.take_cut_back() {
+            self.cut_back(step.slot, step.position);
         }
     }
 
@@ -4986,7 +5105,7 @@ impl AdapterModelStepExecutor {
             };
             let Some(source) = source else {
                 self.chained = live;
-                self.settle_chain();
+                self.settle_chain(RewindingSettle::CutBack);
                 return Ok(None);
             };
             taken.push(source);
@@ -5017,7 +5136,7 @@ impl AdapterModelStepExecutor {
                 Some(ticket) => Some(ticket),
                 None => {
                     self.chained = live;
-                    self.settle_chain();
+                    self.settle_chain(RewindingSettle::CutBack);
                     return Ok(None);
                 }
             }
@@ -5670,7 +5789,7 @@ impl AdapterModelStepExecutor {
         run: &DraftRun,
         picks: bool,
     ) -> ServingResult<Vec<DecodedRow>> {
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         self.admit_unpoisoned(run.slot)?;
         // **a plain step answered with a pick left no row for the walk to start from: the verify is the seat's
         // ordinary steps, never a refusal** (AMD's two-model cell of 2026-11-20: a round short of records was made
@@ -6718,9 +6837,17 @@ impl AdapterModelStepExecutor {
     /// **Takes the enqueued plain round in**: collected first where it was not, then its rows held
     /// as the synchronous road holds them ([`Self::hold_step_rows`]), or, for a refused collect,
     /// nothing prepared, as a refused synchronous batch leaves it. Called before any row is read
-    /// and before any word that drops or moves a held row.
-    fn absorb_in_flight(&mut self) {
-        self.settle_chain();
+    /// and before any word that drops or moves a held row. **Unless the word is a decode step (`step_word`), a seat
+    /// that rewinds and holds an adopted step is cut back to that step's position** ([`RewindingSettle::AdoptBeside`]):
+    /// every other word finds the seat where its request stands, and a decode step either takes its seat's adopted step
+    /// or drops it ([`Self::settle_dropped_ahead`]) and touches no other seat.
+    fn absorb_in_flight(&mut self, step_word: bool) {
+        self.settle_chain(RewindingSettle::CutBack);
+        if self.rewinds && !step_word {
+            for step in self.prepared.take_every_adopted() {
+                self.cut_back(step.slot, step.position);
+            }
+        }
         self.settle_in_flight();
         let Some(flight) = self.in_flight.get_mut().take() else {
             return;
@@ -7611,11 +7738,17 @@ impl AdapterModelStepExecutor {
         token: u32,
         position: u64,
     ) -> ServingResult<Vec<f32>> {
-        // The chain this seat rides is what this step may take; every other word settles it.
+        let step = BatchedStep {
+            slot,
+            token,
+            position,
+        };
+        // The chain this seat rides, and a step of it adopted, are what this step may take; every other word
+        // settles it.
         let kept = self
             .chained
             .take_if(|live| live.entries.iter().any(|entry| entry.slot == slot));
-        self.absorb_in_flight();
+        self.absorb_in_flight(true);
         self.chained = kept;
         self.admit_vocabulary_head()?;
         self.validate_slot(slot)?;
@@ -7626,13 +7759,8 @@ impl AdapterModelStepExecutor {
         // of it is none. The driver builds a batch from a hint about steps not yet taken, and a
         // hint can be wrong — a request may be cancelled between the gather and its turn — so a
         // wrong hint costs one wasted dispatch and cannot produce a wrong answer.
-        let step = BatchedStep {
-            slot,
-            token,
-            position,
-        };
-        // **A step a settled chain adopted rides the chain again** (ABI 44, a seat that cannot
-        // rewind): answered by its pick below, with the step after it enqueued behind.
+        // **A step a settled chain adopted rides the chain again** (ABI 44): answered by its pick below, with the
+        // step after it enqueued behind.
         let rechain = self.prepared.adopted_for(&step).is_some()
             && self.chain_ready(std::slice::from_ref(&step));
         if !rechain && let Some(pick) = self.prepared.take_pick(slot, token, position) {
@@ -7648,7 +7776,7 @@ impl AdapterModelStepExecutor {
             self.delivered_sampled = Some(pick);
             return Ok(Vec::new());
         }
-        self.poison_dropped_ahead();
+        self.settle_dropped_ahead();
         if let Some(row) = self.prepared.take(slot, token, position) {
             // The batch ran this seat's step: its occupancy is the batch's, and the backend
             // reports it for this seat.
@@ -7682,18 +7810,17 @@ impl AdapterModelStepExecutor {
             }
             return Ok(Vec::new());
         }
-        self.settle_chain();
-        // **A seat that cannot rewind may now hold this very step, adopted** (the chain was not
-        // taken: the backend declined the round, or the settle above adopted it): the step already
-        // ran, so it is answered from its pick and never run again; a seat left ahead of any other
-        // step is poisoned and refused by name.
-        if !self.rewinds {
-            if let Some(pick) = self.prepared.take_pick(slot, token, position) {
-                return Ok(self.deliver_pick(slot, pick));
-            }
-            self.poison_dropped_ahead();
-            self.admit_unpoisoned(slot)?;
+        self.settle_chain(RewindingSettle::CutBack);
+        // **The seat may now hold this very step, adopted** (the chain was not taken: the backend
+        // declined the round, or the settle above adopted it): the step already ran, so it is
+        // answered from its pick and never run again; an adopted step this step does not take is cut
+        // back on a seat that rewinds, and a seat that cannot rewind left ahead of any other step is
+        // poisoned and refused by name.
+        if let Some(pick) = self.prepared.take_pick(slot, token, position) {
+            return Ok(self.deliver_pick(slot, pick));
         }
+        self.settle_dropped_ahead();
+        self.admit_unpoisoned(slot)?;
         // The diagnostic critical-path trace, off unless `--diagnostics hot-trace` asked for it. See
         // `tenta_device::hot_trace`: what costs wall clock is host work serialized between device
         // operations, and this is where that chain is.
@@ -8301,6 +8428,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     ) -> ServingResult<Vec<u32>> {
         // a draft's own answer: no earlier draft's BUSY is read for this one
         self.draft_busy.set(false);
+        self.cut_adopted(slot);
         self.flush_commits();
         if !self.drafter_attached {
             return Err(ServingRefusal::ExecutorRefused {
@@ -8510,7 +8638,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn prepare_verify_batch(&mut self, runs: &[DraftRun]) -> ServingResult<usize> {
         // an offer that makes no verify call answers no shortage of an earlier one
         self.verify_short.set(None);
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         if !self.verify_offered || runs.len() < 2 {
             return Ok(0);
         }
@@ -8545,7 +8673,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // A seat whose step a settled chain adopted (ABI 44) holds it here, so no verify round
         // starts over a seat that already ran its next step.
         let held = !self.verified.is_empty() || self.prepared.still_held(&plain).is_some();
-        self.poison_dropped_ahead();
+        self.settle_dropped_ahead();
         if held {
             return Ok(0);
         }
@@ -8749,7 +8877,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     // because the caller took the error rather than prefilling.
 
     fn truncate_seat(&mut self, slot: RequestSlotId, positions: usize) -> ServingResult<()> {
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         self.flush_commits();
         // **The slot's prepared rows are dropped in the same body that truncates.** A separate call
         // to do it was deleted once with every suite green: a row prepared above the truncation
@@ -8820,7 +8948,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .as_ref()
             .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
         {
-            self.settle_chain();
+            self.settle_chain(RewindingSettle::CutBack);
+        }
+        // A seat that rewinds whose promise goes (its request ended) is described as its request left it: an adopted
+        // step the request did not take is cut back.
+        if positions == 0 {
+            self.cut_adopted(slot);
         }
         self.flush_commits();
         if self.model_binding.is_none() {
@@ -8894,7 +9027,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 reason: "this backend declares no seat lifecycle".to_owned(),
             });
         }
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         self.flush_commits();
         self.prepared.drop_slot(slot);
         self.drop_prepared_prefill(slot);
@@ -9032,7 +9165,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // **a chained step in flight is settled first** (AMD's rerun of 2026-11-17: beside an encoder the 27B's plain
         // decode chained, the backend answered every spill 0 for its pass in flight, and the encode waited 897 s), as a
         // release does: on a seat that cannot rewind its pick is adopted for the step its request takes next
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         self.flush_commits();
         let seat = self.seat_context(slot)?;
         let moved = self
@@ -9060,7 +9193,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn release_seat(&mut self, slot: RequestSlotId) -> ServingResult<()> {
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         self.flush_commits();
         // A seat that stands one step ahead (ABI 44, an adopted pick) and whose release is refused
         // keeps its state with nothing on this side to say where: it is poisoned below. A seat that
@@ -9260,7 +9393,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         owner: RequestIdentity,
         scope: u32,
     ) -> ServingResult<bool> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         if !self.sharing_offered {
             return Ok(false);
@@ -9285,7 +9419,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         positions: usize,
         owner: RequestIdentity,
     ) -> ServingResult<usize> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         if !self.sharing_offered {
             return Ok(0);
@@ -9623,7 +9758,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         {
             return Ok(false);
         }
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         self.validate_slot(slot)?;
         let refused = |refusal: tenta_device::plugin::PluginRefusal| {
@@ -9964,7 +10100,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         use tenta_device::plugin::repr::SeatImageRepr;
         // Nothing of this executor is in flight when a window is read: the device is quiet for the seat whether or
         // not the backend orders a read behind the seat's last writer alone.
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         let Some(limits) = self.seat_image else {
             return Ok(false);
@@ -10022,7 +10159,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         image: &crate::prefix_cache::TierBytes,
     ) -> ServingResult<SeatImageImport> {
         use tenta_device::plugin::repr::{PREFIX_TRANSFER_WINDOW_BYTES, SeatImageRepr};
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         if self.seat_image.is_none() || image.is_empty() || positions == 0 {
             return Ok(SeatImageImport::Missed);
@@ -10169,7 +10307,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         positions: usize,
         handle: u64,
     ) -> ServingResult<bool> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        // a seat that rewinds is parked where its request stands
+        self.cut_adopted(slot);
         self.flush_commits();
         if self.model_binding.is_none() {
             return Ok(false);
@@ -10207,6 +10347,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn unpark_prefix(&mut self, slot: RequestSlotId, handle: u64) -> ServingResult<Option<usize>> {
+        self.cut_adopted(slot);
         self.flush_commits();
         if self.model_binding.is_none() {
             return Ok(None);
@@ -10322,7 +10463,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         positions: usize,
         bytes: &[u8],
     ) -> ServingResult<bool> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         if self.model_binding.is_none() {
             return Ok(false);
@@ -10348,7 +10490,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         positions: usize,
         bytes: &[u8],
     ) -> ServingResult<bool> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
+        self.cut_adopted(slot);
         self.flush_commits();
         if self.model_binding.is_none() {
             return Ok(false);
@@ -10514,9 +10657,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn decode_batched(&mut self, steps: &[BatchedStep]) -> ServingResult<usize> {
-        // The chained round in flight is what this round may take; every other word settles it.
+        // The chained round in flight, and the steps a settled one adopted, are what this round may take; every
+        // other word settles them.
         let kept = self.chained.take();
-        self.absorb_in_flight();
+        self.absorb_in_flight(true);
         self.chained = kept;
         self.flush_commits();
         self.admit_vocabulary_head()?;
@@ -10527,11 +10671,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // turn and a turn claims one row, so while any row of the last batch is still asked for
         // nothing is dispatched. See [`PreparedRows::still_held`], the rule both executors share.
         // The one exception is a round whose held picks are all steps a settled chain adopted
-        // (ABI 44, seats that cannot rewind): the chain answers them and runs the round after.
+        // (ABI 44): the chain answers them and runs the round after.
         let rechain = self.chain_ready(steps) && self.prepared.holds_only_adopted_of(steps);
         if !rechain {
             let held = self.prepared.still_held(steps);
-            self.poison_dropped_ahead();
+            self.settle_dropped_ahead();
             if let Some(held) = held {
                 return Ok(held);
             }
@@ -10597,15 +10741,15 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             }
             return Ok(steps.len());
         }
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::CutBack);
         // What a settled or declined chain adopted is held for the steps it answers: no batch runs
-        // over a seat that already ran its step.
-        if !self.rewinds {
-            let held = self.prepared.still_held(steps);
-            self.poison_dropped_ahead();
-            if let Some(held) = held {
-                return Ok(held);
-            }
+        // over a seat that already ran its step, on a seat that rewinds too (a round whose fresh
+        // ticket was refused `BUSY` beside adopted steps). An adopted step no step asks for is cut
+        // back here, before anything is dispatched.
+        let held = self.prepared.still_held(steps);
+        self.settle_dropped_ahead();
+        if let Some(held) = held {
+            return Ok(held);
         }
         // The diagnostic critical-path trace; see `tenta_device::hot_trace`. It opens here and not
         // at the entry because the two early returns above dispatch nothing and would otherwise be
@@ -10895,7 +11039,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         first_position: u64,
         decide_next_token: bool,
     ) -> ServingResult<Option<Vec<f32>>> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::AdoptBeside(slot));
         let whole = hot_trace::Span::start();
         let answer = self.prefill_one(slot, tokens, first_position, decide_next_token);
         whole.stop(hot_trace::Point::AbiPrefill);
@@ -10929,7 +11073,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         chunks: &[PrefillChunk],
         steps: &[MixedStep],
     ) -> ServingResult<usize> {
-        self.absorb_in_flight();
+        self.absorb_in_flight(false);
         // A drafter attached: a mixed pass captures no drafter context unless the backend feeds it (ADR-0062 S2).
         if !self.prefill_rows_offered
             || (self.drafter_attached && !self.mixed_feeds_drafter)
@@ -10948,7 +11092,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                 .prepared
                 .still_held(&steps.iter().map(|riding| riding.step).collect::<Vec<_>>())
                 .is_some();
-        self.poison_dropped_ahead();
+        self.settle_dropped_ahead();
         if held {
             return Ok(0);
         }
@@ -10957,17 +11101,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn open_request(&mut self, slot: RequestSlotId, drafts: bool) {
         // A chain entry of the seat's last request is one its end left standing; on a seat that
-        // cannot rewind it is adopted here and dropped by the open below, which poisons it.
-        if !self.rewinds
-            && self
-                .chained
-                .as_ref()
-                .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
+        // cannot rewind it is adopted here and dropped by the open below, which poisons it. A seat that rewinds is
+        // cut back here, before the new request writes it, and the round's other seats keep their steps.
+        if self
+            .chained
+            .as_ref()
+            .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
         {
-            self.settle_chain();
+            self.settle_chain(RewindingSettle::AdoptBeside(slot));
         }
         self.prepared.open_slot(slot);
-        self.poison_dropped_ahead();
+        self.settle_dropped_ahead();
         let index = slot.get() as usize;
         if self.plain_seats.len() <= index {
             self.plain_seats.resize(index + 1, false);
@@ -10986,7 +11130,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .as_ref()
             .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
         {
-            self.settle_chain();
+            self.settle_chain(RewindingSettle::CutBack);
         }
         // only a chain's adopted pick is handed back; whatever else is held for the seat goes with its release
         self.prepared.take_adopted(slot)
@@ -11142,7 +11286,8 @@ impl AdapterModelStepExecutor {
         first_position: u64,
         decide_next_token: bool,
     ) -> ServingResult<Option<Vec<f32>>> {
-        self.settle_chain();
+        self.settle_chain(RewindingSettle::AdoptBeside(slot));
+        self.cut_adopted(slot);
         // **A chunk the device has already written answers from what it wrote.** Taken whether it
         // matches or not: a prepared chunk the flow does not ask for is a seat that moved past its
         // request, and the step is refused rather than run over it.
@@ -11380,6 +11525,7 @@ impl AdapterModelStepExecutor {
                 })?;
         self.validate_slot(slot)?;
         self.admit_unpoisoned(slot)?;
+        self.cut_adopted(slot);
         if chunks.iter().any(|chunk| chunk.slot != slot)
             || self
                 .prepared_prefill
@@ -11547,6 +11693,9 @@ impl AdapterModelStepExecutor {
         steps: &[MixedStep],
     ) -> ServingResult<usize> {
         let _prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
+        for chunk in chunks {
+            self.cut_adopted(chunk.slot);
+        }
         self.flush_commits();
         self.admit_vocabulary_head()?;
         let slots: Vec<RequestSlotId> = chunks

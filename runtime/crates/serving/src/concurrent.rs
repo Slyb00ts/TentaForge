@@ -345,18 +345,26 @@ impl MixedRoundCounts {
     }
 }
 
-/// **One packed prefill slice in progress**: its budget, when it started, what its calls cost, the
-/// seats it wrote and the last of them (`ConcurrentServing::run_packed_slice`).
-struct PackedSlice {
+/// **One prefill slice in progress**, packed or lone: its budget, when it started, what its calls cost, the seats it
+/// wrote and the last of them (`ConcurrentServing::run_packed_slice`, `ConcurrentServing::prefill_turn`). **A slice
+/// paused for a decode round** (ADR-0062 amendment of 2026-12-05, [`tenta_schedule::planner::decode_round_due`]) keeps
+/// all of it, the seat it was writing and when it paused, and goes on at the next boundary with its hold moved by the
+/// pause ([`ConcurrentServing::slice_for_turn`]): a slice is closed, and its passed-over seats counted, only where it
+/// ends.
+struct PromptSlice {
     hold: tenta_schedule::planner::Slice,
     price: tenta_schedule::planner::ObservedCost,
     written: Vec<RequestSlotId>,
     last: Option<Turn>,
     calls: usize,
     chunks: usize,
+    /// The seat whose prompt the slice was writing when it paused, which it goes on with.
+    carrying: Option<RequestSlotId>,
+    /// When the slice paused, by the slice clock; `None` while it runs.
+    paused_at: Option<Instant>,
 }
 
-impl PackedSlice {
+impl PromptSlice {
     fn open(budget: std::time::Duration, started: Instant) -> Self {
         Self {
             hold: tenta_schedule::planner::Slice::open(budget, started),
@@ -365,7 +373,34 @@ impl PackedSlice {
             last: None,
             calls: 0,
             chunks: 0,
+            carrying: None,
+            paused_at: None,
         }
+    }
+}
+
+/// **The decode gap one slice segment keeps** (ADR-0062 amendment of 2026-12-05): the backend's gap, when the last
+/// decode round's offer began, when the segment began and the driver's figure of a round's cost. Built only where
+/// decoders wait ([`ConcurrentServing::gap_clock`]).
+#[derive(Clone, Copy, Debug)]
+struct GapClock {
+    gap: std::time::Duration,
+    offer: Instant,
+    segment: Instant,
+    round_cost: std::time::Duration,
+}
+
+impl GapClock {
+    /// Whether the slice pauses at `now` for a decode round before a call priced `next_call`
+    /// ([`tenta_schedule::planner::decode_round_due`]).
+    fn due(&self, now: Instant, next_call: std::time::Duration) -> bool {
+        tenta_schedule::planner::decode_round_due(
+            self.gap,
+            now.saturating_duration_since(self.offer),
+            next_call,
+            now.saturating_duration_since(self.segment),
+            self.round_cost,
+        )
     }
 }
 
@@ -389,6 +424,8 @@ enum SliceStep {
     Stop,
     /// The next call, carrying this seat's prompt first where one is named.
     Carry(Option<RequestSlotId>),
+    /// **A decode round first** ([`GapClock::due`]): the slice pauses, carrying this seat's prompt when it goes on.
+    Pause(Option<RequestSlotId>),
 }
 
 /// **The seats a swap is asked of, in the order it asks them** (ADR-0055): the decoding seats
@@ -571,6 +608,19 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     room_waits: u64,
     /// What mixed rounds did so far ([`Self::mixed_round_counts`]).
     mixed_counts: MixedRoundCounts,
+    /// **The slice paused for a decode round** (ADR-0062 amendment of 2026-12-05), which the next boundary's prompt
+    /// calls go on with ([`Self::slice_for_turn`]).
+    open_slice: Option<PromptSlice>,
+    /// When the last decode round's offer began, by the slice clock: what a slice's decode gap is measured from.
+    last_offer: Option<Instant>,
+    /// **What one decode round costs, as this driver saw it**: the time of each round's own offer and claims, on the
+    /// slice clock and inside this driver's turns only (never the boundary's other work, nor another model's turns on
+    /// the loop), decayed by a quarter a round. `None` before a round was seen.
+    round_cost: Option<std::time::Duration>,
+    /// The time the open round's own turns have taken so far ([`Self::round_cost`]); `None` outside a round.
+    round_spent: Option<std::time::Duration>,
+    /// The slices opened and the pauses taken so far ([`Self::decode_gap_counts`]).
+    gap_counts: (u64, u64),
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -682,6 +732,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             room_waits: 0,
             mixed_counts: MixedRoundCounts::default(),
             mixed_riding: Vec::new(),
+            open_slice: None,
+            last_offer: None,
+            round_cost: None,
+            round_spent: None,
+            gap_counts: (0, 0),
             finished: Vec::new(),
             failures: Vec::new(),
             isolation: declarations.isolation.mode,
@@ -787,6 +842,20 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// line a call ([`pass_cost_line`]), only where the backend states a row ([`BackendRules::pass_cost`]).
     pub const fn set_pass_cost_lines(&mut self, on: bool) {
         self.pass_cost_lines = on;
+    }
+
+    /// **The decode gap this driver's slices keep** ([`BackendRules::decode_gap`]), `None` for whole slices.
+    #[must_use]
+    pub const fn decode_gap(&self) -> Option<std::time::Duration> {
+        self.rules.decode_gap
+    }
+
+    /// **What the decode gap did so far** (ADR-0062 amendment of 2026-12-05), for the per-round report line: the
+    /// prompt slices opened, the pauses they took for a decode round, and the driver's figure of a round's cost
+    /// ([`Self::round_cost`]). A prompt written with no decoder waiting pauses nothing.
+    #[must_use]
+    pub const fn decode_gap_counts(&self) -> (u64, u64, Option<std::time::Duration>) {
+        (self.gap_counts.0, self.gap_counts.1, self.round_cost)
     }
 
     /// **What mixed rounds did so far** (TF-P02-128), for the per-round report line.
@@ -1634,11 +1703,16 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // A backend answers a batch it still holds as prepared too; only a new one opens a round.
         schedule.stop(tenta_device::hot_trace::Point::DriverSchedule);
         let offer = tenta_device::hot_trace::Span::start();
+        // a round's own turns are what its cost is learned from: the offer below and each claim's step
+        let turn_began = slice_now(runtime);
         // **Offered only between rounds** (TF-P02-021, eight clients): while a pass is still being
         // claimed the backend holds its rows and dispatches nothing, so a gather then only asked
         // each seat that had just committed for its next draft — one drafter pass a seat instead
         // of one for every seat once the round is over.
         if self.round_waiting.is_empty() {
+            self.last_offer = Some(slice_now(runtime));
+            // a round opens here: of the seats offered, or of this turn's one step where none was
+            self.round_spent = Some(std::time::Duration::ZERO);
             // **The rows a mixed call computed form this round** (TF-P02-128): every riding seat
             // takes the row held for its step, so nothing is gathered or dispatched again.
             let riding = std::mem::take(&mut self.mixed_riding);
@@ -1732,6 +1806,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             step.stop(tenta_device::hot_trace::Point::DriverStep);
             (seat.flight.request(), seat.flight.slot(), progress)
         };
+        self.note_round_turn(slice_now(runtime).saturating_duration_since(turn_began));
         // **A step that refused belongs to the seat that took it.** The refusal is recorded against
         // this request, the seat is abandoned rather than finished, and the turn names it — so a
         // caller holding this client's socket and three others writes the status on the right one.
@@ -2406,11 +2481,21 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return self.prefill_turn_packed(runtime);
         }
         let Some(mut chosen) = self.prefill_choice() else {
+            self.close_open_slice();
             return Ok(None);
         };
-        let hold = tenta_schedule::planner::Slice::open(self.prefill_slice, slice_now(runtime));
-        let mut price = tenta_schedule::planner::ObservedCost::default();
-        let mut written: Vec<usize> = Vec::new();
+        let mut slice = self.slice_for_turn(slice_now(runtime));
+        // a paused slice goes on with the prompt it was writing
+        if let Some(carried) = slice.carrying.take()
+            && let Some(index) = self.prefill_order().into_iter().find(|index| {
+                self.seated
+                    .get(*index)
+                    .is_some_and(|seat| seat.flight.slot() == carried && seat.room_wait.is_none())
+            })
+        {
+            chosen = index;
+        }
+        let gap = self.gap_clock(slice_now(runtime));
         let mut previous: Option<Turn> = None;
         let last = loop {
             let seat = self
@@ -2422,26 +2507,32 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 })?;
             let request = seat.flight.request();
             let slot = seat.flight.slot();
-            written.push(chosen);
+            slice.written.push(slot);
             let lines = self
                 .pass_cost_lines
                 .then_some(self.rules.pass_cost.as_ref())
                 .flatten();
-            let (committed, slice) =
-                prefill_for(runtime, seat, &mut self.room_waits, hold, &mut price, lines);
+            let (committed, written, paused) = prefill_for(
+                runtime,
+                seat,
+                &mut self.room_waits,
+                (slice.hold, gap),
+                &mut slice.price,
+                lines,
+            );
             // **a seat held before its first chunk hands the slice on** (the review of 71f5e223e, its L1): it wrote nothing,
             // so it is not counted as written (its starvation count stands) and the next prompt takes the slice
-            if committed == 0 && slice.is_ok() && seat.room_wait.is_some() {
-                written.pop();
+            if committed == 0 && written.is_ok() && seat.room_wait.is_some() {
+                slice.written.pop();
                 // (the slice's own rule for the next prompt: one whose whole remainder fits what is left, the review of
                 // e7fe3ec14, its L3)
-                let left = hold.left(slice_now(runtime));
+                let left = slice.hold.left(slice_now(runtime));
                 let next = self.prefill_choice().filter(|next| {
                     previous.is_none()
                         || self.seated.get(*next).is_some_and(|seat| {
                             tenta_schedule::planner::prompt_fits(
                                 self.rules.pass_cost.as_ref(),
-                                &price,
+                                &slice.price,
                                 prompt_left(seat),
                                 left,
                             )
@@ -2455,7 +2546,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     None => match previous {
                         Some(turn) => break turn,
                         None => {
-                            self.count_passed_over(&written);
+                            self.count_passed_over_slots(&slice.written);
                             return Ok(None);
                         }
                     },
@@ -2469,37 +2560,117 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 seat.step_busy = None;
                 seat.progressed = Instant::now();
             }
-            let remaining = match slice {
+            let remaining = match written {
                 Ok(remaining) => remaining,
                 Err(refusal) => {
-                    self.count_passed_over(&written);
+                    self.count_passed_over_slots(&slice.written);
                     if self.refused_or_waits(chosen, request, refusal, runtime)? {
                         return Ok(Some(Turn::Failed { request, slot }));
                     }
                     break Turn::Prefilled { request, slot };
                 }
             };
+            if paused {
+                self.pause_slice(slice, Some(slot), slice_now(runtime));
+                return Ok(Some(Turn::Prefilled { request, slot }));
+            }
             if remaining > 0 {
                 break Turn::Prefilled { request, slot };
             }
-            let left = hold.left(slice_now(runtime));
+            let now = slice_now(runtime);
+            let left = slice.hold.left(now);
             let next = self.prefill_choice().filter(|next| {
                 self.seated.get(*next).is_some_and(|seat| {
                     tenta_schedule::planner::prompt_fits(
                         self.rules.pass_cost.as_ref(),
-                        &price,
+                        &slice.price,
                         prompt_left(seat),
                         left,
                     )
                 })
             });
             match next {
+                // the next prompt is handed the slice after a decode round where one is due
+                Some(_) if gap.is_some_and(|gap| gap.due(now, slice.price.longest())) => {
+                    self.pause_slice(slice, None, now);
+                    return Ok(Some(Turn::Prefilled { request, slot }));
+                }
                 Some(next) => chosen = next,
                 None => break Turn::Prefilled { request, slot },
             }
         };
-        self.count_passed_over(&written);
+        self.count_passed_over_slots(&slice.written);
         Ok(Some(last))
+    }
+
+    /// **The slice this boundary's prompt calls run in**: the slice paused for the decode round just taken, its hold
+    /// moved by the pause, or a new slice of [`Self::set_prefill_slice`]'s hold opened at `now`.
+    fn slice_for_turn(&mut self, now: Instant) -> PromptSlice {
+        let Some(mut slice) = self.open_slice.take() else {
+            self.gap_counts.0 = self.gap_counts.0.saturating_add(1);
+            return PromptSlice::open(self.prefill_slice, now);
+        };
+        if let Some(paused_at) = slice.paused_at.take() {
+            slice.hold.resume(now.saturating_duration_since(paused_at));
+        }
+        slice.last = None;
+        slice
+    }
+
+    /// **The decode gap the slice segment starting at `segment` keeps**: `None`, the slice run whole as before, unless
+    /// the backend's rules state a gap ([`BackendRules::decode_gap`]), a decode round's offer has been made, and a seat
+    /// waits to decode (its prompt written and its next step pending). **A prompt with no decoder beside it never
+    /// pauses.**
+    fn gap_clock(&self, segment: Instant) -> Option<GapClock> {
+        let gap = self.rules.decode_gap?;
+        let offer = self.last_offer?;
+        self.seated
+            .iter()
+            .any(|seat| seat.ready() && seat.flight.pending_decode().is_some())
+            .then_some(GapClock {
+                gap,
+                offer,
+                segment,
+                round_cost: self.round_cost.unwrap_or_default(),
+            })
+    }
+
+    /// **A turn of the open round took `took`** (its offer, its claim's step): once the round's last seat has claimed, the
+    /// round's own time is taken into [`Self::round_cost`], decayed by a quarter a round.
+    fn note_round_turn(&mut self, took: std::time::Duration) {
+        let Some(spent) = self.round_spent.as_mut() else {
+            return;
+        };
+        *spent = spent.saturating_add(took);
+        if self.round_waiting.is_empty() {
+            let round = *spent;
+            self.round_spent = None;
+            self.round_cost = Some(
+                self.round_cost
+                    .map_or(round, |cost| (cost.saturating_mul(3) + round) / 4),
+            );
+        }
+    }
+
+    /// **Pauses `slice` for a decode round at `now`**, to go on with `carrying`'s prompt at the next boundary.
+    fn pause_slice(
+        &mut self,
+        mut slice: PromptSlice,
+        carrying: Option<RequestSlotId>,
+        now: Instant,
+    ) {
+        slice.carrying = carrying;
+        slice.paused_at = Some(now);
+        self.gap_counts.1 = self.gap_counts.1.saturating_add(1);
+        self.open_slice = Some(slice);
+    }
+
+    /// **Closes a paused slice no prompt is left to go on with**: its passed-over seats are counted, as at any slice's
+    /// end.
+    fn close_open_slice(&mut self) {
+        if let Some(slice) = self.open_slice.take() {
+            self.count_passed_over_slots(&slice.written);
+        }
     }
 
     /// **One prefill slice whose calls each carry the next chunks of several seats** (TF-P02-100,
@@ -2522,21 +2693,33 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// call's result, or on its own when the call was refused.
     fn prefill_turn_packed(&mut self, runtime: &R) -> ServingResult<Option<Turn>> {
         if self.prefill_choice().is_none() {
+            self.close_open_slice();
             return Ok(None);
         }
-        let mut slice = PackedSlice::open(self.prefill_slice, slice_now(runtime));
-        self.run_packed_slice(runtime, &mut slice, None)
+        let now = slice_now(runtime);
+        let mut slice = self.slice_for_turn(now);
+        let carrying = slice.carrying.take();
+        let gap = self.gap_clock(now);
+        let (turn, paused) = self.run_packed_slice(runtime, &mut slice, carrying, gap)?;
+        if let Some(carrying) = paused {
+            self.pause_slice(slice, carrying, slice_now(runtime));
+        }
+        Ok(turn)
     }
 
     /// **The calls of a packed slice from `carrying` on** ([`Self::prefill_turn_packed`]'s loop):
     /// each call is one packed pass ([`Self::packed_call`]), taken by its seats, until the slice's
-    /// budget is spent or the next prompt would only be started ([`Self::after_call`]).
+    /// budget is spent, the next prompt would only be started, or a decode round is due under `gap`
+    /// ([`Self::after_call`]). Answers the turn and, for a slice that pauses, the seat it goes on with
+    /// (`Some`); the caller keeps a paused slice.
+    #[allow(clippy::type_complexity)]
     fn run_packed_slice(
         &mut self,
         runtime: &R,
-        slice: &mut PackedSlice,
+        slice: &mut PromptSlice,
         mut carrying: Option<RequestSlotId>,
-    ) -> ServingResult<Option<Turn>> {
+        gap: Option<GapClock>,
+    ) -> ServingResult<(Option<Turn>, Option<Option<RequestSlotId>>)> {
         loop {
             // **the card's room of the call's seats, once the call is chosen** (the idle-before-live order, road B, the
             // review of 686098155, its M2): a seat now held leaves the call, which is chosen again without it (each pass
@@ -2584,12 +2767,18 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 {
                     self.open_prefill_spans(taken, call_started);
                     let claimed = self.claim_call(runtime, taken, &mut slice.written)?;
-                    match self.after_call(slice, taken, claimed, (call_started, slice_now(runtime)))
-                    {
-                        SliceStep::Failed(turn) => return Ok(Some(turn)),
+                    match self.after_call(
+                        slice,
+                        taken,
+                        claimed,
+                        (call_started, slice_now(runtime)),
+                        gap,
+                    ) {
+                        SliceStep::Failed(turn) => return Ok((Some(turn), None)),
                         SliceStep::Stop => break,
-                        SliceStep::Carry(_) if end_after => break,
+                        SliceStep::Carry(_) | SliceStep::Pause(_) if end_after => break,
                         SliceStep::Carry(next) => carrying = next,
+                        SliceStep::Pause(next) => return Ok((slice.last, Some(next))),
                     }
                     continue;
                 }
@@ -2607,15 +2796,22 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // the take below (a take of a held chunk costs microseconds).
             self.open_prefill_spans(&call, call_started);
             let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
-            match self.after_call(slice, &call, claimed, (call_started, slice_now(runtime))) {
-                SliceStep::Failed(turn) => return Ok(Some(turn)),
+            match self.after_call(
+                slice,
+                &call,
+                claimed,
+                (call_started, slice_now(runtime)),
+                gap,
+            ) {
+                SliceStep::Failed(turn) => return Ok((Some(turn), None)),
                 SliceStep::Stop => break,
-                SliceStep::Carry(_) if end_after => break,
+                SliceStep::Carry(_) | SliceStep::Pause(_) if end_after => break,
                 SliceStep::Carry(next) => carrying = next,
+                SliceStep::Pause(next) => return Ok((slice.last, Some(next))),
             }
         }
         self.count_passed_over_slots(&slice.written);
-        Ok(slice.last)
+        Ok((slice.last, None))
     }
 
     /// **The chunks of one prompt chunk run** (ABI 72, group 48; [`tenta_schedule::planner::plan_chunk_run`]): where
@@ -2627,7 +2823,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         &self,
         runtime: &R,
         call: &[(RequestSlotId, crate::execute::PrefillChunk)],
-        slice: &PackedSlice,
+        slice: &PromptSlice,
     ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
         let [(slot, _)] = call else {
             return Vec::new();
@@ -2698,13 +2894,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// (its turn names it, the starvation counts taken); a spent budget ends it; a head whose
     /// prompt has chunks left is carried into the next call; a head written hands the slice on
     /// only to a prompt whose whole remainder fits what is left ([`tenta_schedule::planner::prompt_fits`]: the backend's
-    /// stated row where it states one, else [`tenta_schedule::planner::ObservedCost::fits`]).
+    /// stated row where it states one, else [`tenta_schedule::planner::ObservedCost::fits`]). **Where `gap` is kept and
+    /// a decode round is due before a call like this one** ([`GapClock::due`]), a slice that would carry on pauses
+    /// instead, to go on after the round with the same seat; the hold's own end is read first, so a slice that has
+    /// spent its hold ends as before.
     fn after_call(
         &mut self,
-        slice: &mut PackedSlice,
+        slice: &mut PromptSlice,
         call: &[(RequestSlotId, crate::execute::PrefillChunk)],
         claimed: ClaimedCall,
         (call_started, now): (Instant, Instant),
+        gap: Option<GapClock>,
     ) -> SliceStep {
         slice.calls += 1;
         slice.chunks += call.len();
@@ -2756,8 +2956,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return SliceStep::Stop;
         }
         let head = call.first().map(|(slot, _)| *slot);
+        let due = gap.is_some_and(|gap| gap.due(now, took));
         match claimed.head_remaining {
-            // The head's prompt has chunks left: the slice keeps writing it.
+            // The head's prompt has chunks left: the slice keeps writing it, after a decode round where one is due.
+            Some(remaining) if remaining > 0 && due => SliceStep::Pause(head),
             Some(remaining) if remaining > 0 => SliceStep::Carry(head),
             // Written: the slice hands on only to a prompt whose whole remainder fits.
             _ => {
@@ -2772,10 +2974,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                         )
                     })
                 });
-                if fits {
-                    SliceStep::Carry(None)
-                } else {
-                    SliceStep::Stop
+                match (fits, due) {
+                    (true, true) => SliceStep::Pause(None),
+                    (true, false) => SliceStep::Carry(None),
+                    (false, _) => SliceStep::Stop,
                 }
             }
         }
@@ -2957,26 +3159,49 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.open_prefill_spans(&call, call_began);
         self.mixed_riding = steps.iter().map(|riding| riding.step.slot).collect();
-        let mut slice = PackedSlice::open(self.prefill_slice, started);
+        let mut slice = self.slice_for_turn(started);
+        // a paused slice's head is this call's head or rides beside it; the slice goes on as the call leaves it
+        slice.carrying = None;
+        let (calls, chunks) = (slice.calls, slice.chunks);
+        // the decode rows rode this round's first call: the gap is measured from it
+        let gap = self.gap_clock(started).map(|gap| GapClock {
+            offer: started,
+            ..gap
+        });
         let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
         span.stop(tenta_device::hot_trace::Point::DriverMixedRound);
-        let turn = match self.after_call(&mut slice, &call, claimed, (started, slice_now(runtime)))
-        {
-            SliceStep::Failed(turn) => Some(turn),
+        let (turn, paused) = match self.after_call(
+            &mut slice,
+            &call,
+            claimed,
+            (started, slice_now(runtime)),
+            gap,
+        ) {
+            SliceStep::Failed(turn) => (Some(turn), None),
+            SliceStep::Stop | SliceStep::Carry(_) | SliceStep::Pause(_) if end_after => {
+                self.count_passed_over_slots(&slice.written);
+                (slice.last, None)
+            }
             SliceStep::Stop => {
                 self.count_passed_over_slots(&slice.written);
-                slice.last
+                (slice.last, None)
             }
-            SliceStep::Carry(_) if end_after => {
-                self.count_passed_over_slots(&slice.written);
-                slice.last
-            }
-            SliceStep::Carry(next) => self.run_packed_slice(runtime, &mut slice, next)?,
+            SliceStep::Pause(next) => (slice.last, Some(next)),
+            SliceStep::Carry(next) => self.run_packed_slice(runtime, &mut slice, next, gap)?,
         };
         self.mixed_counts.rounds = self.mixed_counts.rounds.saturating_add(1);
         self.mixed_counts.rows = self.mixed_counts.rows.saturating_add(steps.len() as u64);
-        self.mixed_counts.chunks = self.mixed_counts.chunks.saturating_add(slice.chunks as u64);
-        self.mixed_counts.calls = self.mixed_counts.calls.saturating_add(slice.calls as u64);
+        self.mixed_counts.chunks = self
+            .mixed_counts
+            .chunks
+            .saturating_add(slice.chunks.saturating_sub(chunks) as u64);
+        self.mixed_counts.calls = self
+            .mixed_counts
+            .calls
+            .saturating_add(slice.calls.saturating_sub(calls) as u64);
+        if let Some(carrying) = paused {
+            self.pause_slice(slice, carrying, slice_now(runtime));
+        }
         Ok(Some(turn))
     }
 
@@ -4010,16 +4235,17 @@ fn note_room_answer<R: FlowRuntime>(
 /// or the slice's `hold` is spent ([`tenta_schedule::planner::Slice::spent`], by the wall clock as before). `price` records every chunk it runs, which
 /// [`tenta_schedule::planner::ObservedCost::fits`] prices the next prompt by. Before every chunk, the first included, the card's room is asked
 /// ([`chunk_room_of`], the idle-before-live order, road B): a chunk held for another model's give waits at the
-/// boundary, and a want said a chunk early ends the seat's slice after this chunk. Answers the chunks it committed and
-/// the prompt tokens left.
+/// boundary, and a want said a chunk early ends the seat's slice after this chunk. **Where `gap` is kept and a decode
+/// round is due before a chunk like the last one** ([`GapClock::due`]), the seat's share pauses. Answers the chunks it
+/// committed, the prompt tokens left and whether it paused.
 fn prefill_for<R: FlowRuntime>(
     runtime: &R,
     seat: &mut Seat<R>,
     room_waits: &mut u64,
-    hold: tenta_schedule::planner::Slice,
+    (hold, gap): (tenta_schedule::planner::Slice, Option<GapClock>),
     price: &mut tenta_schedule::planner::ObservedCost,
     lines: Option<&tenta_execution_artifact::pass_cost::PassCostRow>,
-) -> (usize, ServingResult<usize>) {
+) -> (usize, ServingResult<usize>, bool) {
     let mut committed = 0_usize;
     loop {
         let held = seat.room_wait.is_some();
@@ -4029,7 +4255,7 @@ fn prefill_for<R: FlowRuntime>(
             room_waits,
         );
         if room == ChunkRoom::Hold {
-            return (committed, Ok(seat.flight.prefill_remaining()));
+            return (committed, Ok(seat.flight.prefill_remaining()), false);
         }
         let flight = &mut seat.flight;
         // **the chunk is timed by the clock the slice is timed by** (a fixture's virtual time where it keeps one): read
@@ -4038,7 +4264,7 @@ fn prefill_for<R: FlowRuntime>(
         let before = flight.prefill_remaining();
         let remaining = match flight.prefill_slice(1) {
             Ok(remaining) => remaining,
-            Err(refusal) => return (committed, Err(refusal)),
+            Err(refusal) => return (committed, Err(refusal), false),
         };
         committed += 1;
         let took = slice_now(runtime).saturating_duration_since(chunk);
@@ -4050,8 +4276,12 @@ fn prefill_for<R: FlowRuntime>(
                 eprintln!("{line}");
             }
         }
-        if remaining == 0 || hold.spent(slice_now(runtime)) || room == ChunkRoom::EndSlice {
-            return (committed, Ok(remaining));
+        let now = slice_now(runtime);
+        if remaining == 0 || hold.spent(now) || room == ChunkRoom::EndSlice {
+            return (committed, Ok(remaining), false);
+        }
+        if gap.is_some_and(|gap| gap.due(now, took)) {
+            return (committed, Ok(remaining), true);
         }
     }
 }

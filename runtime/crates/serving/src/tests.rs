@@ -2870,6 +2870,11 @@ struct ScriptedSteps {
     /// one. A test asserting "the scheduler alternated" reads this rather than its own bookkeeping,
     /// because its own bookkeeping would pass whether or not the executor ever saw two sequences.
     order: Vec<(u32, StepKind)>,
+    /// **When each step of [`Self::order`] ended, on the virtual clock** ([`Self::on_virtual_time`]; zero without one):
+    /// what a test of the decode gap reads.
+    order_times: Vec<Duration>,
+    /// **How long every decode step takes** ([`Self::pausing_decode`]), so a decode round costs time on purpose.
+    decode_pause: Duration,
     /// Whether this executor has a host store at all.
     ///
     /// **Not a bound.** The runtime holds the budget and makes room before it asks, so a second
@@ -3430,6 +3435,8 @@ impl ScriptedSteps {
             offered: Vec::new(),
             prefilled: Vec::new(),
             order: Vec::new(),
+            order_times: Vec::new(),
+            decode_pause: Duration::ZERO,
             parks: false,
             lifecycle: None,
             records_short: false,
@@ -4265,6 +4272,19 @@ impl ScriptedSteps {
     fn pausing_prefill(mut self, pause: Duration) -> Self {
         self.prefill_pause = pause;
         self
+    }
+
+    /// Takes `pause` over every decode step.
+    fn pausing_decode(mut self, pause: Duration) -> Self {
+        self.decode_pause = pause;
+        self
+    }
+
+    /// The virtual clock's time now, zero without one.
+    fn virtual_elapsed(&self) -> Duration {
+        self.virtual_time
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, spent)| spent.get())
     }
 
     /// Spends its pauses on a virtual clock, which times the driver's slices.
@@ -6207,6 +6227,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         }
         self.write_region(seat, first_position, tokens)?;
         self.order.push((slot.get(), StepKind::Prefill));
+        self.order_times.push(self.virtual_elapsed());
         self.prefilled
             .push((first_position, tokens.len(), decide_next_token));
         for (offset, token) in tokens.iter().enumerate() {
@@ -6475,7 +6496,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         }
         self.settle_stash(slot)?;
         self.write_region(slot.get() as usize, position, &[token])?;
+        if !self.decode_pause.is_zero() {
+            self.spend(self.decode_pause);
+        }
         self.order.push((slot.get(), StepKind::Decode));
+        self.order_times.push(self.virtual_elapsed());
         self.decoded.push((token, position));
         self.wrote.push((slot.get(), position, token));
         self.hold(
@@ -17381,6 +17406,7 @@ mod adapter_conformance;
 mod cached_room;
 /// The chat-completions dialect over a socket. See the module for why it is its own file.
 mod chat_completions;
+mod decode_gap;
 mod device_lost;
 mod gathered_prompts;
 mod mixed_rounds;

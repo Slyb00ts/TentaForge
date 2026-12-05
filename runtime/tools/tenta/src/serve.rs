@@ -5690,6 +5690,26 @@ impl ModelHost {
         (driver, runtime)
     }
 
+    /// **What the decode gap did on this model** (ADR-0062 amendment of 2026-12-05): its gap (`None` for whole slices),
+    /// the prompt slices opened, the pauses they took for a decode round and the driver's figure of a round's cost.
+    #[must_use]
+    pub fn decode_gap_counts(
+        &self,
+    ) -> (
+        Option<std::time::Duration>,
+        u64,
+        u64,
+        Option<std::time::Duration>,
+    ) {
+        self.serving
+            .try_borrow()
+            .map(|serving| {
+                let (slices, pauses, round) = serving.decode_gap_counts();
+                (serving.decode_gap(), slices, pauses, round)
+            })
+            .unwrap_or_default()
+    }
+
     /// **What mixed rounds did on this model** (TF-P02-128), or `None` where its rounds do not mix.
     #[must_use]
     pub fn mixed_round_counts(&self) -> Option<tenta_serving::concurrent::MixedRoundCounts> {

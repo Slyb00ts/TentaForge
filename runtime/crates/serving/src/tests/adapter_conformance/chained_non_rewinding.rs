@@ -474,9 +474,10 @@ fn a_reused_seat_never_takes_the_last_requests_adopted_pick() {
     fixture.shutdown();
 }
 
-/// **A request open drops what its slot held, and an adopted pick is never dropped silently**
-/// (requirement a, hazard 2): an open drops the slot's picks; an adopted pick survives the take of
-/// the step before it and the batch that still asks that step, and one dropped untaken is reported.
+/// **A request open drops what its slot held, and an adopted pick is never dropped silently** (requirement a, hazard
+/// 2): an open drops the slot's picks; an adopted pick survives the take of the step before it and the batch that still
+/// asks that step, and one dropped untaken is reported: here, rows of seats that rewind (the default), as a step to cut
+/// the seat back to (ADR-0062 amendment of 2026-12-05 on the chained pick kept beside a prompt chunk).
 #[test]
 fn an_open_drops_the_slots_picks_and_adopted_ones_are_never_dropped_silently() {
     let step = |slot: u32, token: u32, position: u64| BatchedStep {
@@ -520,16 +521,18 @@ fn an_open_drops_the_slots_picks_and_adopted_ones_are_never_dropped_silently() {
     // an adopted pick nobody asks for, or asked for at another token, is reported
     prepared.adopt_pick(step(1, 2, 6), pick(3));
     assert_eq!(prepared.still_held(&[step(0, 4, 9)]), None);
-    assert_eq!(prepared.take_dropped_ahead(), vec![RequestSlotId::new(1)]);
+    assert_eq!(prepared.take_cut_back(), vec![step(1, 2, 6)]);
     prepared.adopt_pick(step(1, 2, 6), pick(3));
     assert_eq!(prepared.take_pick(RequestSlotId::new(1), 5, 6), None);
-    assert_eq!(prepared.take_dropped_ahead(), vec![RequestSlotId::new(1)]);
+    assert_eq!(prepared.take_cut_back(), vec![step(1, 2, 6)]);
     // an open over an adopted pick is reported; a release (drop) is not
     prepared.adopt_pick(step(1, 2, 6), pick(3));
     prepared.open_slot(RequestSlotId::new(1));
-    assert_eq!(prepared.take_dropped_ahead(), vec![RequestSlotId::new(1)]);
+    assert_eq!(prepared.take_cut_back(), vec![step(1, 2, 6)]);
     prepared.adopt_pick(step(1, 2, 6), pick(3));
     prepared.drop_slot(RequestSlotId::new(1));
+    assert!(prepared.take_cut_back().is_empty());
+    // none of it poisons a seat that rewinds
     assert!(prepared.take_dropped_ahead().is_empty());
 }
 

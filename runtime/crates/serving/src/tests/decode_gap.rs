@@ -1,0 +1,503 @@
+// =============================================================================
+// File: tests/decode_gap.rs
+// Description: A slice beside decoding seats pauses for a decode round before a call that would end past the
+//              backend's decode gap, and goes on after it with the rest of its hold; a prompt with no decoder
+//              beside it runs exactly as before. Virtual time, no card.
+// Example: cargo test -p tenta-serving --features fixture decode_gap
+// =============================================================================
+
+//! The scripted executor spends a prompt chunk's and a decode step's pause on a virtual clock that times the driver's
+//! slices, and records when each step ended ([`super::ScriptedSteps::order_times`]); these tests read that record.
+
+use super::{ConcurrentWorld, ScriptedSteps, StepKind, credential, generation};
+use crate::concurrent::{BackendRules, MixedRounds, Turn};
+use crate::config::ConfigKey;
+use crate::fixture::MODEL;
+use crate::ports::PromptTurn;
+use crate::request::ServingRequest;
+use std::time::Duration;
+
+/// A prompt of `words` repetitions: the fixture encodes a byte a token and cuts chunks of 128.
+fn prompt_of(words: usize) -> ServingRequest {
+    let content = "Witaj ".repeat(words);
+    ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+}
+
+/// What one run of [`decoding_beside_long`] left.
+struct Run {
+    /// Every step of the executor from the long prompt's seating on, with when it ended.
+    order: Vec<(u32, StepKind, Duration)>,
+    /// The long prompt's chunks.
+    chunks: Vec<(u64, usize, bool)>,
+    /// Both answers' committed tokens.
+    answers: Vec<Vec<u32>>,
+    /// The driver's slices opened and pauses taken.
+    slices: u64,
+    pauses: u64,
+    /// The pauses taken before the decode steps became faster ([`Beside::faster`]).
+    pauses_before_faster: u64,
+}
+
+/// How [`decoding_beside_long`] runs.
+#[derive(Clone, Copy)]
+struct Beside {
+    /// The packed road, or the lone one.
+    packed: bool,
+    /// What a prompt chunk takes.
+    chunk: Duration,
+    /// What a decode step takes.
+    decode: Duration,
+    /// The slice's hold.
+    hold: Duration,
+    /// The decode gap.
+    gap: Option<Duration>,
+    /// **The time other drivers' turns take on the loop between two turns of this one** (several models on one loop),
+    /// spent on the virtual clock before every turn of the run.
+    outside: Duration,
+    /// Once the prompt has this many chunks written, every decode step takes this long instead.
+    faster: Option<(usize, Duration)>,
+}
+
+impl Beside {
+    /// 20 ms a chunk, `decode` a step, a 240 ms hold (twelve chunks), the decode gap `gap`, nothing outside.
+    const fn new(packed: bool, decode: Duration, gap: Option<Duration>) -> Self {
+        Self {
+            packed,
+            chunk: Duration::from_millis(20),
+            decode,
+            hold: Duration::from_millis(240),
+            gap,
+            outside: Duration::ZERO,
+            faster: None,
+        }
+    }
+}
+
+/// One decoding seat, then a long prompt of thirty chunks seated beside it, as `setup` says.
+fn decoding_beside_long(setup: Beside) -> Run {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 96], vec![1, 0, 1, 0]])
+        .pausing_prefill(setup.chunk)
+        .pausing_decode(setup.decode)
+        .on_virtual_time();
+    if setup.packed {
+        steps = steps.packing_prefill();
+    }
+    let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+    world.serving.set_prefill_slice(setup.hold);
+    world.serving.set_rules(&BackendRules {
+        decode_gap: setup.gap,
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    // eight turns of seat 0 alone: the driver's figure of a round's cost settles near a step's
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    let from = world.steps.borrow().order.len();
+    let chunks_from = world.steps.borrow().prefilled.len();
+    world
+        .seat(&prompt_of(640))
+        .expect("the long prompt, seat 1");
+    let mut pauses_before_faster = None;
+    for _ in 0..10_000 {
+        world.steps.borrow().spend(setup.outside);
+        if let Some((chunks, decode)) = setup.faster
+            && pauses_before_faster.is_none()
+            && world.steps.borrow().prefilled.len() - chunks_from >= chunks
+        {
+            pauses_before_faster = Some(world.serving.decode_gap_counts().1);
+            world.steps.borrow_mut().decode_pause = decode;
+        }
+        let turn = world.advance().expect("a turn");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<_> = world.serving.take_answers();
+    answers.sort_by_key(|answer| answer.request().get());
+    let (slices, pauses, _) = world.serving.decode_gap_counts();
+    let steps = world.steps.borrow();
+    Run {
+        order: steps.order[from..]
+            .iter()
+            .zip(&steps.order_times[from..])
+            .map(|((seat, kind), at)| (*seat, *kind, *at))
+            .collect(),
+        chunks: steps.prefilled[chunks_from..].to_vec(),
+        answers: answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect(),
+        slices,
+        pauses,
+        pauses_before_faster: pauses_before_faster.unwrap_or(pauses),
+    }
+}
+
+/// The longest time between two decode steps of seat 0 while seat 1's prompt is written (from its first chunk's end to
+/// its last's).
+fn longest_decode_gap(run: &Run) -> Duration {
+    let prompt = |step: &&(u32, StepKind, Duration)| step.0 == 1 && step.1 == StepKind::Prefill;
+    let first = run.order.iter().find(prompt).expect("a prompt chunk").2;
+    let last = run.order.iter().rfind(prompt).expect("a prompt chunk").2;
+    let decodes: Vec<Duration> = run
+        .order
+        .iter()
+        .filter(|step| step.0 == 0 && step.1 == StepKind::Decode)
+        .map(|step| step.2)
+        .collect();
+    decodes
+        .windows(2)
+        .filter(|pair| pair[1] > first && pair[0] < last)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .max()
+        .unwrap_or_default()
+}
+
+/// **Beside a decoding seat a slice pauses for a decode round before a call that would end past the gap, on both
+/// roads, and its prompt is written as a whole slice writes it** (ADR-0062 amendment of 2026-12-05): with 20 ms chunks
+/// and 2 ms decode steps, a 50 ms gap keeps every decode gap within 50 ms where the whole 240 ms slice holds the seat
+/// for more than 200 ms; the long prompt's chunks and both answers are those of whole slices; the slice survives the
+/// rounds, so the hold counts prompt time only and as many slices open as without the gap.
+///
+/// **Mutation caught.** Ignoring the gap in `after_call` or `prefill_for` (never `Pause`) leaves the 240 ms gap; opening
+/// a new slice at every boundary instead of going on with the paused one (`slice_for_turn` dropping `open_slice`) opens
+/// a slice a pause; pricing the next call at zero in the check lets a call end past the gap.
+#[test]
+fn a_slice_beside_a_decoder_pauses_before_a_call_past_the_gap() {
+    let gap = Duration::from_millis(50);
+    let decode = Duration::from_millis(2);
+    for packed in [false, true] {
+        let whole = decoding_beside_long(Beside::new(packed, decode, None));
+        let paused = decoding_beside_long(Beside::new(packed, decode, Some(gap)));
+        assert!(
+            whole.chunks.len() >= 15,
+            "packed={packed}: the prompt was not long enough: {:?}",
+            whole.chunks
+        );
+        assert!(
+            longest_decode_gap(&whole) > Duration::from_millis(200),
+            "packed={packed}: the control does not hold the decoder for a slice: {:?}",
+            longest_decode_gap(&whole)
+        );
+        assert!(
+            longest_decode_gap(&paused) <= gap,
+            "packed={packed}: a decode gap past {gap:?}: {:?}",
+            longest_decode_gap(&paused)
+        );
+        for run in [&whole, &paused] {
+            let last_chunk = run
+                .order
+                .iter()
+                .rposition(|step| step.0 == 1 && step.1 == StepKind::Prefill);
+            let last_decode = run
+                .order
+                .iter()
+                .rposition(|step| step.0 == 0 && step.1 == StepKind::Decode);
+            assert!(
+                last_decode > last_chunk,
+                "packed={packed}: the decoder ended before the prompt was written"
+            );
+        }
+        assert_eq!(whole.pauses, 0, "packed={packed}: no gap, no pause");
+        assert!(paused.pauses > 0, "packed={packed}");
+        assert_eq!(
+            paused.chunks, whole.chunks,
+            "packed={packed}: the gap changed the prompt's chunks"
+        );
+        assert_eq!(
+            paused.answers, whole.answers,
+            "packed={packed}: the gap changed an answer"
+        );
+        assert_eq!(
+            paused.slices, whole.slices,
+            "packed={packed}: a paused slice was not the slice that went on"
+        );
+    }
+}
+
+/// **A slice never spends more than a third of the device on decode rounds** ([`tenta_schedule::planner::PROMPT_SHARE`]):
+/// with 30 ms decode steps, 20 ms chunks and a 10 ms gap every call is past the gap, and still at least three chunks
+/// (60 ms, twice the round) run between two decode steps, from the prompt's first segment on: the driver learned a
+/// round's cost from the rounds before the prompt.
+///
+/// **Mutation caught.** Dropping the floor from `decode_round_due` (or a `PROMPT_SHARE` of zero) pauses after every
+/// chunk; never learning a round's cost leaves it at zero and does the same.
+#[test]
+fn a_slice_writes_twice_a_rounds_cost_before_it_pauses() {
+    for packed in [false, true] {
+        let run = decoding_beside_long(Beside::new(
+            packed,
+            Duration::from_millis(30),
+            Some(Duration::from_millis(10)),
+        ));
+        let prompt_end = run
+            .order
+            .iter()
+            .rposition(|step| step.0 == 1 && step.1 == StepKind::Prefill)
+            .expect("a prompt chunk");
+        // the chunks of each run between two decode steps, the last run (the prompt's end) aside
+        let mut runs = Vec::new();
+        let mut chunks = 0_usize;
+        for step in &run.order[..=prompt_end] {
+            match step {
+                (1, StepKind::Prefill, _) => chunks += 1,
+                (0, StepKind::Decode, _) if chunks > 0 => {
+                    runs.push(chunks);
+                    chunks = 0;
+                }
+                _ => {}
+            }
+        }
+        assert!(run.pauses >= 3, "packed={packed}: {runs:?}");
+        assert!(
+            runs.iter().all(|chunks| *chunks >= 3),
+            "packed={packed}: a segment shorter than twice a round: {runs:?}"
+        );
+    }
+}
+
+/// **A prompt with no decoder beside it never takes the new road** (ADR-0062 amendment of 2026-12-05): a long prompt
+/// alone, under a gap, runs turn for turn and chunk for chunk what it runs with no gap, opens the same slices and
+/// pauses none; the per-round line says `pauses=0`.
+///
+/// **Mutation caught.** Building the gap's clock with no seat decoding (`gap_clock` without its decoder check) pauses
+/// the lone prompt and moves its turns.
+#[test]
+fn a_prompt_alone_runs_as_before_under_a_gap() {
+    let lone = |packed: bool, gap: Option<Duration>| {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![1, 0, 1, 0], vec![1, 0, 1, 0]])
+            .pausing_prefill(Duration::from_millis(20))
+            .on_virtual_time();
+        if packed {
+            steps = steps.packing_prefill();
+        }
+        let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+        world.serving.set_prefill_slice(Duration::from_millis(200));
+        world.serving.set_rules(&BackendRules {
+            decode_gap: gap,
+            ..BackendRules::UNBATCHED
+        });
+        // an offer was made before the prompt: the gap's clock has its start
+        world.seat(&generation()).expect("a first request");
+        for _ in 0..100 {
+            if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        world.serving.take_answers();
+        world.seat(&prompt_of(640)).expect("the long prompt");
+        let mut turns = Vec::new();
+        for _ in 0..10_000 {
+            let turn = world.advance().expect("a turn");
+            turns.push((turn, world.steps.borrow().order.len()));
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let (slices, pauses, _) = world.serving.decode_gap_counts();
+        let steps = world.steps.borrow();
+        (
+            turns,
+            steps.order.clone(),
+            steps.order_times.clone(),
+            slices,
+            pauses,
+        )
+    };
+    for packed in [false, true] {
+        let whole = lone(packed, None);
+        let gapped = lone(packed, Some(Duration::from_millis(10)));
+        assert_eq!(gapped.4, 0, "packed={packed}: a lone prompt paused");
+        assert!(gapped.3 >= 2, "packed={packed}: the prompt took one slice");
+        assert_eq!(gapped, whole, "packed={packed}");
+    }
+}
+
+/// **A round's cost is the round's own time, never the loop's** (several models on one loop): with 200 ms of other
+/// drivers' turns between every two turns of this one, 2 ms decode steps and a 50 ms gap, every call is past the gap
+/// and the driver's round stays 2 ms, so the slice keeps pausing for the decoder through the whole prompt, and the
+/// prompt is written as whole slices write it.
+///
+/// **Mutation caught.** Learning a round's cost from a pause's length, which holds the other drivers' turns: the figure
+/// passes half the hold after the first pause, the floor never passes again, and the slice stops pausing.
+#[test]
+fn a_rounds_cost_is_its_own_time_not_the_loops() {
+    for packed in [false, true] {
+        let outside = |gap| Beside {
+            outside: Duration::from_millis(200),
+            ..Beside::new(packed, Duration::from_millis(2), gap)
+        };
+        let whole = decoding_beside_long(outside(None));
+        let paused = decoding_beside_long(outside(Some(Duration::from_millis(50))));
+        assert!(
+            paused.pauses >= 20,
+            "packed={packed}: the slice stopped pausing: {} pauses over {} chunks",
+            paused.pauses,
+            paused.chunks.len()
+        );
+        assert_eq!(paused.chunks, whole.chunks, "packed={packed}");
+        assert_eq!(paused.answers, whole.answers, "packed={packed}");
+    }
+}
+
+/// **A round's cost learned while rounds were slow comes down when they are fast** (the figure is learned from every
+/// round, paused slice or not): with 25 ms decode steps the floor (twice a round) passes the 40 ms hold and no slice
+/// pauses; once the steps take 2 ms the figure decays round by round and the slices pause again.
+///
+/// **Mutation caught.** Learning only from a round a paused slice waits for (or from a pause's length): the first pause,
+/// taken before any figure was learned, leaves a slow round's figure, the floor never passes again, nothing pauses, and
+/// nothing is learned again.
+#[test]
+fn a_rounds_cost_learned_slow_comes_down_when_rounds_are_fast() {
+    for packed in [false, true] {
+        let run = decoding_beside_long(Beside {
+            chunk: Duration::from_millis(10),
+            hold: Duration::from_millis(40),
+            faster: Some((4, Duration::from_millis(2))),
+            ..Beside::new(
+                packed,
+                Duration::from_millis(25),
+                Some(Duration::from_millis(25)),
+            )
+        });
+        assert!(
+            run.pauses >= run.pauses_before_faster + 2,
+            "packed={packed}: no pause once the rounds were fast: {} pauses, {} before",
+            run.pauses,
+            run.pauses_before_faster
+        );
+    }
+}
+
+/// What one run of [`mixed_beside_long`] left.
+struct Mixed {
+    /// Every step of the executor from the long prompt's seating on.
+    order: Vec<(u32, StepKind)>,
+    /// The long prompt's chunks.
+    chunks: Vec<(u64, usize, bool)>,
+    /// Both answers' committed tokens.
+    answers: Vec<Vec<u32>>,
+    /// The device calls that wrote prompt chunks, mixed and packed.
+    calls: usize,
+    /// The driver's mixed round counts.
+    counts: crate::concurrent::MixedRoundCounts,
+    /// The pauses taken.
+    pauses: u64,
+}
+
+/// **One decoding seat beside a long prompt on a mixing backend**: 20 ms a prompt chunk, 10 ms a decode step (a riding
+/// row's claim included), a 240 ms hold, the decode gap `gap`.
+fn mixed_beside_long(gap: Option<Duration>) -> Mixed {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 96], vec![1, 0, 1, 0]])
+        .forming_rounds()
+        .packing_prefill()
+        .pausing_prefill(Duration::from_millis(20))
+        .pausing_decode(Duration::from_millis(10))
+        .on_virtual_time()
+        .strictly()
+        .mixing_decode_rows();
+    let mut world = ConcurrentWorld::wide(steps, true, 2).expect("a two-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        mixed: Some(MixedRounds { pass_rows: 512 }),
+        decode_gap: gap,
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    let (from, chunks_from, calls_from) = {
+        let steps = world.steps.borrow();
+        (
+            steps.order.len(),
+            steps.prefilled.len(),
+            steps.mixed_calls.len() + steps.prefill_calls.len(),
+        )
+    };
+    world
+        .seat(&prompt_of(640))
+        .expect("the long prompt, seat 1");
+    for _ in 0..10_000 {
+        let turn = world.advance().expect("a turn");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<_> = world.serving.take_answers();
+    answers.sort_by_key(|answer| answer.request().get());
+    let (_, pauses, _) = world.serving.decode_gap_counts();
+    let counts = world.serving.mixed_round_counts();
+    let steps = world.steps.borrow();
+    Mixed {
+        order: steps.order[from..].to_vec(),
+        chunks: steps.prefilled[chunks_from..].to_vec(),
+        answers: answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect(),
+        calls: steps.mixed_calls.len() + steps.prefill_calls.len() - calls_from,
+        counts,
+        pauses,
+    }
+}
+
+/// The prompt chunks seat 1 wrote between two of seat 0's decode steps, while seat 0 decoded beside the prompt (the
+/// run after its last decode left out).
+fn segments(order: &[(u32, StepKind)]) -> Vec<usize> {
+    let mut runs = Vec::new();
+    let mut chunks = 0_usize;
+    for step in order {
+        match step {
+            (1, StepKind::Prefill) => chunks += 1,
+            (0, StepKind::Decode) if chunks > 0 => {
+                runs.push(chunks);
+                chunks = 0;
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+/// **A mixed round's slice pauses too, its gap measured from the call its decode rows rode, and its counts are its own
+/// calls'** (ADR-0062 amendment of 2026-12-05): with 20 ms chunks and a 10 ms round, a 35 ms gap pauses right after the
+/// mixed call (the next call would end at 40 ms) and a 45 ms gap after the call behind it (60 ms), so seat 1's
+/// prompt is written one and two chunks between two of seat 0's steps. The chunks and answers are those of whole
+/// slices, and the mixed counts never pass what the device ran.
+///
+/// **Mutation caught.** A mixed round that never pauses at its first call (carrying on into the packed calls) writes
+/// two chunks at 35 ms; measuring the gap from the round's offer (`offer` not moved to the call) writes one at 45 ms;
+/// counting a resumed slice's chunks and calls from its start, not from the round's own, passes the device's.
+#[test]
+fn a_mixed_rounds_slice_pauses_from_its_call_and_counts_its_own() {
+    let whole = mixed_beside_long(None);
+    assert!(whole.counts.rounds > 0, "the control mixed no round");
+    for (gap, chunks) in [(35, 1), (45, 2)] {
+        let run = mixed_beside_long(Some(Duration::from_millis(gap)));
+        let runs = segments(&run.order);
+        assert!(run.pauses >= 3, "{gap} ms: {runs:?}");
+        assert!(
+            runs.len() > 3 && runs[..runs.len() - 1].iter().all(|run| *run == chunks),
+            "{gap} ms: the segments were not of {chunks}: {runs:?}"
+        );
+        assert_eq!(run.chunks, whole.chunks, "{gap} ms");
+        assert_eq!(run.answers, whole.answers, "{gap} ms");
+        assert!(
+            run.counts.chunks as usize <= run.chunks.len()
+                && run.counts.calls as usize <= run.calls,
+            "{gap} ms: the counts passed the device's: {:?} against {} chunks and {} calls",
+            run.counts,
+            run.chunks.len(),
+            run.calls
+        );
+    }
+}

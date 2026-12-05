@@ -8160,6 +8160,379 @@ fn greedy_and_sampled_seats_chain_as_one_round_and_answer_the_unchained_picks() 
     );
 }
 
+/// **Seats that rewind keep a chained round a prompt chunk settles and answer the picks of the unchained road, greedy
+/// and sampled with a seed** (ADR-0062 amendment of 2026-12-05 on the chained pick kept beside a prompt chunk): two
+/// greedy seats and one seat drawing on the device ride the chain in batched rounds while another seat's prompt is
+/// written a chunk every third round, which settles the round in flight. The greedy seats' steps are adopted (held, not
+/// cut back) and answered from their picks by the next round, which enqueues the round after behind them; the drawing
+/// seat's step is cut back and run again. Twice, right after a chunk, a greedy seat takes a step the chain did not
+/// assume (another token at its position), once in a batch and once as its own word: its adopted step is dropped and
+/// the seat cut back. Every pick, value and draw equals the unchained road's, and no position of the other greedy seat
+/// is stepped twice.
+///
+/// **Mutation caught.** Answering a step from the adopted pick of another token (a dropped pick taken, in the batch's
+/// `still_held` or the seat's own `take_pick`) changes that seat's picks and fails the equality; settling beside the
+/// chunk by cutting back leaves nothing held after the chunk.
+#[test]
+fn seats_that_rewind_keep_a_round_a_prompt_chunk_settles_and_answer_the_unchained_picks() {
+    use crate::execute::{BatchedStep, DecodedRow, SampledSeat};
+    use tenta_request_runtime::sample::DeviceDraw;
+    let vocab = 8_u32;
+    let slots = [
+        RequestSlotId::new(0),
+        RequestSlotId::new(1),
+        RequestSlotId::new(2),
+    ];
+    let prompt = RequestSlotId::new(3);
+    let drawing = SampledSeat {
+        draw: DeviceDraw {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed: 7,
+        },
+        offset: 0,
+    };
+    let mut runs: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    for chained in [false, true] {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 5);
+        executor.set_chained_greedy(chained);
+        executor.set_rewinds(true);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+        }
+        executor.select_row_argmax(slots[0], true);
+        executor.select_sampled_picks(slots[1], Some(drawing));
+        executor.select_row_argmax(slots[2], true);
+        executor.reserve_seat(prompt, 64).expect("seat reserved");
+        let mut state: Vec<(u32, u64)> = vec![(2, 4), (5, 9), (1, 6)];
+        let mut prompt_at = 0_u64;
+        let mut run = Vec::new();
+        for round in 0..18_u32 {
+            let chunk = round % 3 == 2;
+            if chunk {
+                executor
+                    .prefill(prompt, &[1, 2], prompt_at, false)
+                    .expect("another seat's prompt chunk");
+                prompt_at += 2;
+                if chained {
+                    assert_eq!(executor.chain_in_flight(), None, "the chunk settled it");
+                    assert!(
+                        executor.holds_prepared_pick(slots[0])
+                            && executor.holds_prepared_pick(slots[2]),
+                        "round {round}: the greedy seats' steps were adopted"
+                    );
+                    assert!(
+                        !executor.holds_prepared_pick(slots[1]),
+                        "round {round}: the drawing seat's step was cut back"
+                    );
+                }
+            }
+            // right after the chunks of rounds 11 and 14, seat 0 takes a step the chain did not assume; round 14's
+            // steps are each seat's own word, with no batch offered first
+            if round == 11 || round == 14 {
+                state[0].0 = (state[0].0 + 1) % vocab;
+            }
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            if round != 14 {
+                executor
+                    .decode_batched(&steps)
+                    .unwrap_or_else(|error| panic!("chained {chained} round {round}: {error:?}"));
+            }
+            for step in &steps {
+                let token = if step.slot == slots[1] {
+                    let pick = match executor
+                        .decode_sampled(step.slot, step.token, step.position)
+                        .expect("a sampled step")
+                    {
+                        DecodedRow::Sampled(pick) => pick,
+                        other => panic!("a drawing seat was answered {other:?}"),
+                    };
+                    run.push((step.slot.get(), pick.token, pick.draws));
+                    pick.token
+                } else {
+                    let pick = match executor
+                        .decode_greedy(step.slot, step.token, step.position)
+                        .expect("a greedy step")
+                    {
+                        DecodedRow::Pick(pick) => pick,
+                        other => panic!("a marked seat was answered {other:?}"),
+                    };
+                    run.push((step.slot.get(), pick.token, pick.value.to_bits()));
+                    pick.token
+                };
+                state[step.slot.get() as usize] = (token, step.position + 1);
+            }
+        }
+        if chained {
+            let positions: Vec<u64> = fixture::batched_steps()
+                .iter()
+                .flatten()
+                .filter(|(at, _, _)| *at == slots[2].get())
+                .map(|(_, _, position)| *position)
+                .collect();
+            let mut unique = positions.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                positions.len(),
+                "an adopted step was run again: {positions:?}"
+            );
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        executor.release_seat(prompt).expect("released");
+        assert_eq!(executor.chain_in_flight(), None);
+        runs.push(run);
+        fixture.shutdown();
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "chained rounds beside a prompt answer the unchained road's picks"
+    );
+}
+
+/// The seeded draw of the drawing seat in [`adopted_beside_a_chunk`].
+fn adopted_drawing() -> crate::execute::SampledSeat {
+    crate::execute::SampledSeat {
+        draw: tenta_request_runtime::sample::DeviceDraw {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed: 7,
+        },
+        offset: 0,
+    }
+}
+
+/// Takes every step of `steps` through its seat's own word and checks each pick against the oracle: seat 1 draws
+/// ([`adopted_drawing`]), the others take the argmax. Answers the next steps.
+fn take_round_checked(
+    executor: &mut AdapterModelStepExecutor,
+    vocab: u32,
+    steps: &[BatchedStep],
+) -> Vec<BatchedStep> {
+    use crate::execute::DecodedRow;
+    use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
+    steps
+        .iter()
+        .map(|step| {
+            let row = expected_row(vocab, step.slot.get(), step.token, step.position);
+            let token = if step.slot.get() == 1 {
+                let pick = match executor
+                    .decode_sampled(step.slot, step.token, step.position)
+                    .expect("a sampled step")
+                {
+                    DecodedRow::Sampled(pick) => pick,
+                    other => panic!("a drawing seat was answered {other:?}"),
+                };
+                let want = SampledPickRepr::of_row(&row, &adopted_drawing().params(step.position));
+                assert_eq!(
+                    (pick.token, pick.draws),
+                    (want.token, want.draws),
+                    "{step:?}"
+                );
+                pick.token
+            } else {
+                let pick = match executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                {
+                    DecodedRow::Pick(pick) => pick,
+                    other => panic!("a marked seat was answered {other:?}"),
+                };
+                assert_eq!(pick.token, GreedyPickRepr::of_row(&row).token, "{step:?}");
+                pick.token
+            };
+            BatchedStep {
+                slot: step.slot,
+                token,
+                position: step.position + 1,
+            }
+        })
+        .collect()
+}
+
+/// **Seats that rewind holding adopted steps** (ADR-0062 amendment of 2026-12-05, the chained pick kept beside a
+/// prompt chunk): seats 0 and 2 take the argmax, seat 1 draws with a seed, and all three ride the chain over two
+/// batched rounds; then seat 3's prompt chunk settles the round in flight, so seats 0 and 2 hold their adopted steps
+/// and seat 1 was cut back. Answers the fixture, the executor and the three seats' next steps.
+fn adopted_beside_a_chunk(
+    vocab: u32,
+) -> (
+    ConformingFixture,
+    AdapterModelStepExecutor,
+    Vec<BatchedStep>,
+) {
+    let (fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 5);
+    executor.set_chained_greedy(true);
+    executor.set_rewinds(true);
+    let slots = [0, 1, 2, 3].map(RequestSlotId::new);
+    for slot in slots {
+        executor.reserve_seat(slot, 64).expect("seat reserved");
+    }
+    executor.select_row_argmax(slots[0], true);
+    executor.select_sampled_picks(slots[1], Some(adopted_drawing()));
+    executor.select_row_argmax(slots[2], true);
+    let mut steps: Vec<BatchedStep> = [(2, 4), (5, 9), (1, 6)]
+        .iter()
+        .zip(slots)
+        .map(|((token, position), slot)| BatchedStep {
+            slot,
+            token: *token,
+            position: *position,
+        })
+        .collect();
+    for _ in 0..2 {
+        executor.decode_batched(&steps).expect("a chained round");
+        steps = take_round_checked(&mut executor, vocab, &steps);
+    }
+    assert!(executor.chain_in_flight().is_some(), "the chain is live");
+    executor
+        .prefill(slots[3], &[1, 2], 0, false)
+        .expect("another seat's prompt chunk");
+    assert!(
+        executor.holds_prepared_pick(slots[0])
+            && executor.holds_prepared_pick(slots[2])
+            && !executor.holds_prepared_pick(slots[1]),
+        "the greedy seats' steps were adopted beside the chunk"
+    );
+    (fixture, executor, steps)
+}
+
+/// **A round whose fresh ticket is refused `BUSY` beside adopted steps runs no batch over them** (ADR-0062 amendment of
+/// 2026-12-05 on the chained pick kept beside a prompt chunk, decision 4): the drawing seat's own ticket is refused, so
+/// the round is not chained; the adopted steps are still
+/// held for the steps that ask for them, nothing is dispatched, and each seat takes its step on its own word. Every
+/// pick is the oracle's.
+///
+/// **Mutation caught.** Skipping `still_held` after a declined chain on seats that rewind: a plain batch is
+/// dispatched over the adopted seats' positions.
+#[test]
+fn a_refused_fresh_ticket_beside_adopted_steps_runs_no_batch_over_them() {
+    let vocab = 8_u32;
+    let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
+    let dispatched = fixture::batched_steps().len();
+    fixture::chained_enqueue_is_busy(true);
+    let prepared = executor
+        .decode_batched(&steps)
+        .expect("a round refused BUSY is not a failure");
+    fixture::chained_enqueue_is_busy(false);
+    assert_eq!(
+        fixture::batched_steps().len(),
+        dispatched,
+        "a batch was dispatched over the adopted steps: {:?}",
+        fixture::batched_steps().last()
+    );
+    assert_eq!(
+        prepared, 2,
+        "the two adopted steps are what the round holds"
+    );
+    let steps = take_round_checked(&mut executor, vocab, &steps);
+    executor.decode_batched(&steps).expect("the next round");
+    take_round_checked(&mut executor, vocab, &steps);
+    for slot in 0..4 {
+        executor
+            .release_seat(RequestSlotId::new(slot))
+            .expect("released");
+    }
+    fixture.shutdown();
+}
+
+/// **A seat holding an adopted step is parked where its request stands** (the same amendment, decision 5): a swap
+/// parks a seat that rewinds through its positions rounded up to a block; the park cuts the adopted step back first, lands,
+/// and the seat holds no adopted step after it.
+///
+/// **Mutation caught.** Parking without the cut (`park_prefix` reads the adopted step as a seat that cannot rewind
+/// would): the rounded count is not the step's position and the park answers no room, so the swap is refused.
+#[test]
+fn a_park_of_a_seat_holding_an_adopted_step_lands_where_its_request_stands() {
+    let vocab = 8_u32;
+    let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
+    let seat = steps[0];
+    let block = fixture::FIXTURE_BLOCK_POSITIONS as usize;
+    let rounded = (seat.position as usize).div_ceil(block) * block;
+    assert_ne!(
+        rounded as u64, seat.position,
+        "the witness needs a count past the step"
+    );
+    assert!(
+        executor
+            .park_prefix(seat.slot, rounded, 91)
+            .expect("the park answered"),
+        "the park of a seat holding an adopted step was refused"
+    );
+    assert!(!executor.holds_prepared_pick(seat.slot));
+    for slot in 0..4 {
+        executor
+            .release_seat(RequestSlotId::new(slot))
+            .expect("released");
+    }
+    fixture.shutdown();
+}
+
+/// **A word that takes the in-flight round in finds every seat that rewinds where its request stands** (the same
+/// amendment, decision 3): a truncation of the prompt's seat cuts back every adopted step, and the seats' next steps then run
+/// on the device and answer the oracle's picks.
+///
+/// **Mutation caught.** `absorb_in_flight` never cutting: the adopted steps are still held after the word.
+#[test]
+fn a_word_that_takes_the_round_in_cuts_adopted_steps_back() {
+    let vocab = 8_u32;
+    let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
+    executor
+        .truncate_seat(RequestSlotId::new(3), 0)
+        .expect("the prompt's seat truncated");
+    for step in &steps {
+        assert!(!executor.holds_prepared_pick(step.slot), "{step:?}");
+    }
+    executor.decode_batched(&steps).expect("the next round");
+    take_round_checked(&mut executor, vocab, &steps);
+    for slot in 0..4 {
+        executor
+            .release_seat(RequestSlotId::new(slot))
+            .expect("released");
+    }
+    fixture.shutdown();
+}
+
+/// **A promise given back cuts the seat's own adopted step back** (the same amendment, decision 3): `reserve_seat` to
+/// zero (a request's end) leaves the seat where its request stood, and another seat's adopted step stays.
+///
+/// **Mutation caught.** `reserve_seat` to zero without its cut: the adopted step is still held.
+#[test]
+fn a_promise_given_back_cuts_its_seats_adopted_step_back() {
+    let vocab = 8_u32;
+    let (mut fixture, mut executor, steps) = adopted_beside_a_chunk(vocab);
+    executor
+        .reserve_seat(steps[0].slot, 0)
+        .expect("the promise given back");
+    assert!(!executor.holds_prepared_pick(steps[0].slot));
+    assert!(
+        executor.holds_prepared_pick(steps[2].slot),
+        "another seat's adopted step stays"
+    );
+    for slot in 0..4 {
+        executor
+            .release_seat(RequestSlotId::new(slot))
+            .expect("released");
+    }
+    fixture.shutdown();
+}
+
 /// **A model whose engine draws no chained sampled pick is asked once** (ABI 70, the review of 569b117d2): the
 /// fixture answers a sampled round `BUSY` with the record `CHAINED_PICKS_ABSENT`, the host latches the model, every
 /// later sampled round runs unchained without asking, and the picks are the unchained road's; a greedy round still

@@ -9226,6 +9226,17 @@ fn serve_over_http(
                     mixed.declined_refused,
                 );
             }
+            // **What the decode gap did, a line a round** (ADR-0062 amendment of 2026-12-05): a prompt written with no
+            // decoder beside it opens slices and pauses none.
+            let (gap, slices, pauses, round) = model.decode_gap_counts();
+            println!(
+                "tenta decode_gap model={} gap_ms={} slices={} pauses={} round_us={}",
+                model.label(),
+                gap.map_or_else(|| "off".to_owned(), |gap| gap.as_millis().to_string()),
+                slices,
+                pauses,
+                round.map_or_else(|| "none".to_owned(), |round| round.as_micros().to_string()),
+            );
             // **What the speculation round gate decided so far** (TF-P02-130).
             if let Some(counts) = model.speculation_counts() {
                 println!(

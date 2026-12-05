@@ -2349,8 +2349,26 @@ pub(crate) fn compose_pass_rules(
             && facts.seats_rewind
             && !facts.drafter_attached
             && !facts.attaches_at_own_end,
+        decode_gap: decode_gap(backend),
     };
     (rules, line)
+}
+
+/// **The longest a decode round waits behind prompt calls while decoders wait, by backend** (ADR-0062 amendment of
+/// 2026-12-05; [`tenta_serving::concurrent::BackendRules::decode_gap`]): the smallest gap that holds a 120K prompt's
+/// first token within 5 % of a whole-slice start beside eight decoders. NVIDIA's row is measured: Gemma 4 E2B on one
+/// RTX 3090 over HTTP, +3.8 to +4.4 % at 125 ms where 100 ms crossed 5 % (`evidence/TF-P02-104/nvidia-decode-gap-20261205.md`).
+/// AMD's, the Apple GPU's and the CPU's rows take the same 125 ms and are not yet measured: each is measured by that
+/// backend's own session in its own cell.
+pub(crate) const fn decode_gap(backend: Backend) -> Option<std::time::Duration> {
+    match backend {
+        Backend::Amd => Some(std::time::Duration::from_millis(125)),
+        Backend::Cpu => Some(std::time::Duration::from_millis(125)),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => Some(std::time::Duration::from_millis(125)),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => Some(std::time::Duration::from_millis(125)),
+    }
 }
 
 /// **The pass cost row [`compose_pass_rules`] hands the planner** (the coordinator's ruling after S6-1d: one source, no
@@ -6590,6 +6608,41 @@ mod pass_rules_tests {
     use super::*;
     use tenta_serving::concurrent::BackendRules;
 
+    /// **Every backend's rules carry its row of the decode gap table, a gap shorter than a slice's hold** (ADR-0062
+    /// amendment of 2026-12-05): a gap at or past the hold would never pause a slice.
+    ///
+    /// **Mutation caught.** Composing the rules with no gap (`decode_gap: None`), or a row at the hold, fails here.
+    #[test]
+    fn the_rules_carry_the_backends_decode_gap_shorter_than_the_hold() {
+        let shape = qwen38_27b();
+        let facts = PassFacts {
+            seats_rewind: true,
+            shape: &shape,
+            cards: 1,
+            plan: EXACT,
+            drafter_attached: false,
+            drafter_table: DrafterTable::None,
+            tower: false,
+            chunk_run: false,
+            attaches_at_own_end: false,
+        };
+        let figures = DeviceFigures {
+            pass_rows: 256,
+            prefill_call_rows: 0,
+            pass_rule: String::new(),
+            compute_capability: None,
+        };
+        for backend in [Backend::Amd, Backend::Cpu] {
+            let (rules, _) = compose_pass_rules(backend, facts, figures.clone());
+            let gap = rules.decode_gap.expect("a row");
+            assert_eq!(Some(gap), decode_gap(backend));
+            assert!(
+                !gap.is_zero() && gap < tenta_serving::HOLD,
+                "{backend:?}: {gap:?}"
+            );
+        }
+    }
+
     /// The exact plan with an f16 cache, the one every mixed-round proof ran under.
     const EXACT: crate::precision::ServedMixedPlan = crate::precision::ServedMixedPlan {
         exact_compute: true,
@@ -6656,8 +6709,8 @@ mod pass_rules_tests {
         }
     }
 
-    /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral): a chunk's pass, one chunk a call, mixed
-    /// rounds refused with the start line's words byte for byte, no mixed pass feeding the drafter, and the DSpine and
+    /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral) but for its decode gap: a chunk's pass, one
+    /// chunk a call, mixed rounds refused with the start line's words byte for byte, no mixed pass feeding the drafter, and the DSpine and
     /// DFlash 2 tables and the DSpine round cost the backend's own (the pair's cost row, none on one card).
     ///
     /// **Mutation (run).** Read the DFlash table for a DSpine drafter in `compose_pass_rules`: the DSpine rows differ
@@ -6667,7 +6720,13 @@ mod pass_rules_tests {
         let shape = qwen38_27b();
         let (rules, line) =
             compose_pass_rules(Backend::Amd, hybrid(&shape, DrafterTable::None), fixed());
-        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            rules,
+            BackendRules {
+                decode_gap: decode_gap(Backend::Amd),
+                ..BackendRules::UNBATCHED
+            }
+        );
         assert_eq!(
             line,
             "mixed_rounds=off reason=\"a one-token chunk runs the prompt road's attention, \
@@ -6861,14 +6920,20 @@ mod pass_rules_tests {
         assert!(narrowed > 1_000, "{narrowed} widths narrowed");
     }
 
-    /// **The CPU's row is today's**: the qwen35-hybrid's mixed round unproven, said by name; no drafter table, whatever
+    /// **The CPU's row is today's** but for its decode gap: the qwen35-hybrid's mixed round unproven, said by name; no drafter table, whatever
     /// drafter is named (the CPU runs none).
     #[test]
     fn the_cpu_is_unproven_and_states_no_tables() {
         let shape = qwen38_27b();
         let (rules, line) =
             compose_pass_rules(Backend::Cpu, hybrid(&shape, DrafterTable::None), fixed());
-        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            rules,
+            BackendRules {
+                decode_gap: decode_gap(Backend::Cpu),
+                ..BackendRules::UNBATCHED
+            }
+        );
         assert_eq!(
             line,
             "mixed_rounds=off reason=\"not proven bit for bit yet: a serving run of the CPU \
@@ -6880,7 +6945,13 @@ mod pass_rules_tests {
             hybrid(&shape, DrafterTable::DSpine { devices: 1 }),
             fixed(),
         );
-        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            rules,
+            BackendRules {
+                decode_gap: decode_gap(Backend::Cpu),
+                ..BackendRules::UNBATCHED
+            }
+        );
         assert_eq!(
             line,
             "mixed_rounds=off reason=\"a drafter is attached; a mixed pass captures no drafter \
@@ -6951,6 +7022,7 @@ mod pass_rules_tests {
                 drafter_verify_rows: None,
                 pass_cost: None,
                 chunk_run: false,
+                decode_gap: decode_gap(Backend::Nvidia),
             }
         );
         assert_eq!(

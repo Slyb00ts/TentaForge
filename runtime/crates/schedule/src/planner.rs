@@ -97,6 +97,34 @@ impl Slice {
         self.hold
             .saturating_sub(now.saturating_duration_since(self.started))
     }
+
+    /// **The slice goes on after a decode round of `paused`** ([`decode_round_due`]): the hold counts prompt time only,
+    /// so its start moves by the pause.
+    pub fn resume(&mut self, paused: Duration) {
+        self.started = self.started.checked_add(paused).unwrap_or(self.started);
+    }
+}
+
+/// **How many times the prompt time since the last decode round must pass that round's cost before a slice pauses for
+/// the next one** (ADR-0062 amendment of 2026-12-05): with decoders waiting, a slice never spends more than a third of
+/// the device on decode rounds, whatever the gap asks.
+pub const PROMPT_SHARE: u32 = 2;
+
+/// **Whether a slice pauses for a decode round before its next call** (ADR-0062 amendment of 2026-12-05): the next call
+/// (`next_call`, priced as the call just run) would end past `gap` since the last decode round's offer began
+/// (`since_offer`), and the prompt has had [`PROMPT_SHARE`] times the round's cost (`round_cost`, the driver's own
+/// figure; zero before one was seen) since that round (`prompt_since_round`). Asked only after a call, so a slice
+/// segment always runs one call, and only where decoders wait: a slice with none never pauses.
+#[must_use]
+pub fn decode_round_due(
+    gap: Duration,
+    since_offer: Duration,
+    next_call: Duration,
+    prompt_since_round: Duration,
+    round_cost: Duration,
+) -> bool {
+    since_offer.saturating_add(next_call) > gap
+        && prompt_since_round >= round_cost.saturating_mul(PROMPT_SHARE)
 }
 
 /// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
@@ -120,6 +148,12 @@ impl ObservedCost {
     #[must_use]
     pub const fn observed_any(&self) -> bool {
         self.fastest.is_some()
+    }
+
+    /// **The longest chunk observed**, zero before one ran: what a slice prices one more chunk at.
+    #[must_use]
+    pub const fn longest(&self) -> Duration {
+        self.longest
     }
 
     /// One chunk of `tokens` prompt tokens took `took`.
@@ -806,6 +840,10 @@ pub struct BackendRules {
     /// set by the composition root only where the plugin declares `prompt-chunk-run` and the model's seats rewind
     /// ([`plan_chunk_run`]).
     pub chunk_run: bool,
+    /// **The longest a decode round waits behind prompt calls while decoders wait** (ADR-0062 amendment of
+    /// 2026-12-05, [`decode_round_due`]): a slice pauses for a round before a call that would end past it, and goes on
+    /// after the round with what is left of its hold. `None` runs every slice whole, as before.
+    pub decode_gap: Option<Duration>,
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -901,6 +939,7 @@ impl BackendRules {
         drafter_verify_rows: None,
         pass_cost: None,
         chunk_run: false,
+        decode_gap: None,
     };
 }
 
@@ -1291,10 +1330,11 @@ mod tests {
         BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
         DraftedRun, HOLD, MixedRounds, ObservedCost, PROMPT_PASS_ROWS, PassCost, PassCostRow,
         PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice, StepReady,
-        VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides, lane_prefix,
-        multi_token_runs, offer_stands, pack_mixed, pack_prompts, packed_width, plan_chunk_run,
-        plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes, prompt_fits, reads_picks,
-        stated_prompt_cost, verify_calls, verify_gate_inputs, verify_width,
+        VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
+        decode_round_due, lane_prefix, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
+        packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes,
+        prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
+        verify_width,
     };
     use std::time::{Duration, Instant};
 
@@ -1546,6 +1586,54 @@ mod tests {
             HOLD,
             "a clock behind the start reads as the start"
         );
+    }
+
+    /// **A slice resumed after a pause holds what it had left** (ADR-0062 amendment of 2026-12-05): its hold counts
+    /// prompt time only.
+    ///
+    /// **Mutation (run).** Resume without moving the start: the paused slice is spent and this fails.
+    #[test]
+    fn a_resumed_slice_holds_what_it_had_left() {
+        let started = Instant::now();
+        let mut slice = Slice::open(HOLD, started);
+        // a quarter of the hold written, then a pause of three seconds
+        let pause = Duration::from_secs(3);
+        slice.resume(pause);
+        let back = started + HOLD / 4 + pause;
+        assert_eq!(slice.left(back), HOLD - HOLD / 4);
+        assert!(!slice.spent(back));
+        assert!(slice.spent(started + pause + HOLD));
+    }
+
+    /// **A decode round is due before a call that would end past the gap, once the prompt has had twice the round's
+    /// cost** (ADR-0062 amendment of 2026-12-05): at the gap's edge it is not due, one nanosecond past it it is; a
+    /// prompt that has had less than [`PROMPT_SHARE`] rounds' cost since the round is never paused, whatever the gap.
+    ///
+    /// **Mutation (run).** Compare with `>=` (a call ending exactly at the gap pauses), or drop the floor: this fails.
+    #[test]
+    fn a_decode_round_is_due_past_the_gap_and_the_floor() {
+        let ms = Duration::from_millis;
+        let gap = ms(125);
+        // since the offer 100, the next call 25: ends at the gap
+        assert!(!decode_round_due(gap, ms(100), ms(25), ms(90), ms(5)));
+        assert!(decode_round_due(
+            gap,
+            ms(100),
+            ms(25) + Duration::from_nanos(1),
+            ms(90),
+            ms(5)
+        ));
+        // the floor: a round of 50 asks 100 of prompt since it
+        assert!(!decode_round_due(gap, ms(200), ms(25), ms(99), ms(50)));
+        assert!(decode_round_due(gap, ms(200), ms(25), ms(100), ms(50)));
+        // no round seen: no floor
+        assert!(decode_round_due(
+            gap,
+            ms(200),
+            ms(25),
+            Duration::ZERO,
+            Duration::ZERO
+        ));
     }
 
     /// **A packed call takes the head's grid and widths that fit, and a mixed call the tokens that fit its room** (S6-0's
