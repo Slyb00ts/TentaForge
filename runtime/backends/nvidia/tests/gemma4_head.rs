@@ -1,9 +1,9 @@
 // =============================================================================
-// File: sm86_gemma4_head.rs
+// File: gemma4_head.rs
 // Description: Gemma 4's tied head on a card answers the CPU Gemma 4 oracle bit for bit: the output norm's activation
 //              blocks of 256 are the oracle's quantiser's, and the Q6_K product its product, at every token count; the
 //              token embedding's gather over the head's interleaved table answers the file layout's gather.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_head -- --ignored --test-threads=1
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_head -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]

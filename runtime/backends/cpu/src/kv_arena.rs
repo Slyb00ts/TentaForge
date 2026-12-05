@@ -52,6 +52,21 @@ use tenta_pool_runtime::{
     ArenaGeometry, ArenaId, ArenaKind, DeviceAddr, MapOutcome, SeatPool, Short,
 };
 
+/// **How many entries past a row's last mapped block the CPU's attention reads in a block table** (the bound
+/// `BlockTable::SLACK_ENTRIES` holds every backend to): none. The CPU reads no table entry at all: a row's blocks are
+/// copied from its mapped prefix alone (`grow` and `table_row`, `region_blocks(region, mapped)`), and its kernels read
+/// slices built from those blocks (`Reading::runs`).
+pub(crate) const TABLE_ENTRIES_READ_PAST: usize = 0;
+
+// **Held to the shared table's bound in every build** (ADR-0069's one table): a kernel that reads further past a row
+// than the table's slack fails to compile here, not on a card.
+const _: () = assert!(
+    BlockTable::SLACK_ENTRIES
+        .checked_sub(TABLE_ENTRIES_READ_PAST)
+        .is_some(),
+    "the CPU's attention reads past a row further than the block table's slack"
+);
+
 /// **The bytes of one extent of one arena** (ADR-0069 step 4): a few megabytes, so a pool is backed and given
 /// back finely and a seat's window lies in a handful of extents (a 7B's 64 blocks, a 0.8B's 128).
 pub(crate) const CPU_EXTENT_PLANE_BYTES: u64 = 2 << 20;

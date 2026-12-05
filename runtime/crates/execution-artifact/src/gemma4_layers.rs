@@ -1,7 +1,7 @@
 // =============================================================================
 // File: gemma4_layers.rs
-// Description: Gemma 4's residual stream layer by layer (`--diagnostics gemma4-layers=<dir>`): the CPU engine and the
-//              Apple GPU's engine write the rows a pass reads after every layer's attention sum, feed-forward and output, and a
+// Description: Gemma 4's residual stream layer by layer (`--diagnostics gemma4-layers=<dir>`): the CPU's, the Apple
+//              GPU's and AMD's engines write the rows a pass reads after every layer's attention sum, feed-forward and output, and a
 //              run given another run's directory (`gemma4-layers-against=<dir>`) prints each layer's distance from it.
 //              Diagnostic only: no instrument changes an answer.
 // Example: tenta run --backend apple-gpu --diagnostics gemma4-layers=/x/device,gemma4-layers-against=/x/oracle ...

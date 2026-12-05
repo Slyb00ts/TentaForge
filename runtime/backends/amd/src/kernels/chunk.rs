@@ -8480,9 +8480,11 @@ impl NativePrefillEngine {
         }
         // **Map first, then write the row back, then answer with the address.** The order is the
         // whole contract: a dispatch touching position `P` of this region against a row the card
-        // has not been given would read an unmapped entry, and an unmapped entry is `u32::MAX` —
-        // outside every pool this tree allocates, so a page fault rather than another region's
-        // data. That is why the sentinel is what it is.
+        // has not been given would read an unmapped entry, and an unmapped entry is `u32::MAX`,
+        // which is no guard: the kernels add a 32-bit offset built from it to the arena's base with
+        // no bound, so it wraps to memory past the arena, a silent read. Only the mapping before the
+        // dispatch, and the slack entry past it (`BlockTable::SLACK_ENTRIES`, held by the kernels'
+        // `TABLE_ENTRIES_READ_PAST`), keep every read inside the region.
         //
         // Only a changed row is sent. `map_through` answers that, and answers `false` for the case
         // that is the rule: one more token in a block the region already holds. Re-sending
@@ -9098,7 +9100,7 @@ impl NativePrefillEngine {
     ) -> io::Result<Dispatch> {
         let (key_va, value_va) = self.cache_va(layer as usize);
         // Attention reads the region up to and including this dispatch's last position, plus the
-        // entry past it that the flash attention loads and never uses. Every entry past the
+        // entry past it that the flash attention loads and never uses. The slack entry past the
         // region's prefix repeats its highest mapped block, so mapping through the last position
         // covers wherever that read lands.
         let through = Claim::stage(first_position as usize, tokens);

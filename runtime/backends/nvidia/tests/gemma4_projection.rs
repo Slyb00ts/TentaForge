@@ -1,11 +1,11 @@
 // =============================================================================
-// File: sm86_gemma4_projection.rs
+// File: gemma4_projection.rs
 // Description: Gemma 4's F16 per-layer projection on a card answers the CPU Gemma 4 oracle's exact product bit for bit,
 //              at every token count of the matrix-vector product, and the tiled prompt product answers the
 //              matrix-vector product's bits at every token count, alone and in pieces of eight; a pass that projects
 //              every token's rows before the cut and only each seat's last token's past it answers the whole
 //              product's bits where it writes, and writes nowhere else.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_projection -- --ignored --test-threads=1
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_projection -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]

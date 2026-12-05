@@ -6,6 +6,7 @@
 
 use super::{Rewound, SeatLanes, promise_backed, ring_blocks};
 use crate::KvRows;
+use tenta_cache::capacity::UNMAPPED;
 use tenta_cache::{BlockTable, CacheGeometry, CapacityRefusal};
 
 const LANE_BLOCK: usize = 16;
@@ -415,10 +416,14 @@ fn a_commit_hands_back_every_row_it_moved() {
             .iter()
             .find(|row| row.region() == region)
             .expect("the ring's row");
+        // the row from its start through its old end (the head dropped, the row moved down): every entry past is
+        // `UNMAPPED` on the card already
+        let bytes = sent.to_send().expect("the ring's moved row");
         assert_eq!(
-            sent.to_send(),
-            Some(&table.row_le_bytes(region).expect("a row")[..])
+            bytes,
+            &table.row_le_bytes(region).expect("a row")[..bytes.len()]
         );
+        assert!(bytes.len() >= 4 * (old.iter().filter(|entry| **entry != UNMAPPED).count()));
         let new = entries(&table);
         // every block the next pass reads, at its new entry
         for block in origin..=(position + 1) / LANE_BLOCK {

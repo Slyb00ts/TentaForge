@@ -117,8 +117,11 @@ impl KvStage {
         row_sets: Vec<usize>,
     ) -> io::Result<Self> {
         let layers = row_sets.len();
-        let mut row =
-            MemoryBuffer::allocate(context, (entries.max(1) * 4) as u64, MemoryKind::HostData)?;
+        let mut row = MemoryBuffer::allocate(
+            context,
+            (row_entries(entries) * 4) as u64,
+            MemoryKind::HostData,
+        )?;
         row.zero()?;
         Ok(Self {
             row,
@@ -142,7 +145,7 @@ impl KvStage {
         self.pass.as_ref()?;
         let table = RingTable {
             va: self.row.va(),
-            row_bytes: (self.entries * 4) as u64,
+            row_bytes: (row_entries(self.entries) * 4) as u64,
         };
         Some(RowVa::staged(table.row(0)))
     }
@@ -153,10 +156,19 @@ impl KvStage {
     }
 }
 
+/// **The entries of a staged row of `entries` blocks**: the blocks and the slack past them
+/// (`BlockTable::SLACK_ENTRIES`), the entries the attention reads past a row's last block
+/// (`TABLE_ENTRIES_READ_PAST`), as the pool's own rows hold.
+fn row_entries(entries: usize) -> usize {
+    entries.max(1) + tenta_cache::capacity::BlockTable::SLACK_ENTRIES
+}
+
 /// **A staged seat's row**: the seat's `blocks` with every id from `deep_base` on (a block of
 /// the tier) named as the window's block of its slot, `first_block + slot`, every other id as
-/// it is, and `entries` long (the table's unmapped mark past the seat's blocks); beside it the
-/// runs of the tier the slots are read from.
+/// it is, then the slack entries past them repeating the row's last block (the pool's rows' tail,
+/// `BlockTable::SLACK_ENTRIES`: the flash attention's read past a chunk in the row's last block
+/// lands there), and the table's unmapped mark past those to `entries` and its slack; beside it
+/// the runs of the tier the slots are read from.
 ///
 /// # Errors
 /// More blocks on the tier than the window has slots, a window that starts below the first
@@ -187,12 +199,23 @@ pub(crate) fn staged_table(
     )
     .map_err(|refusal| io::Error::other(format!("a staged seat's row: {refusal}")))?;
     let shift = first_block - deep_base;
-    let mut row = vec![tenta_cache::capacity::UNMAPPED; entries];
+    let mut row = vec![tenta_cache::capacity::UNMAPPED; row_entries(entries)];
     for (entry, id) in row
         .iter_mut()
         .zip(plan.tables.first().into_iter().flatten())
+        .take(blocks.len())
     {
         *entry = if *id >= deep_base { *id + shift } else { *id };
+    }
+    if let Some(last) = blocks
+        .len()
+        .checked_sub(1)
+        .and_then(|last| row.get(last).copied())
+    {
+        let slack = tenta_cache::capacity::BlockTable::SLACK_ENTRIES;
+        for entry in row.iter_mut().skip(blocks.len()).take(slack) {
+            *entry = last;
+        }
     }
     Ok((row, plan.stage_in))
 }
@@ -816,12 +839,13 @@ mod tests {
 
     /// **A staged seat's row names a window block for every block on the tier and nothing else
     /// moves**: card and store ids stay, the deep ids take slots in ascending id (so a run of the
-    /// tier is a run of slots), their entries the window's block of the slot, and the row ends in
-    /// the table's unmapped mark. More deep blocks than slots, a window below the tier's first id
-    /// and a row past the table are refused.
+    /// tier is a run of slots), their entries the window's block of the slot, the slack entry past
+    /// them repeats the row's last block (even one the window names, and a row as long as the
+    /// table) and the row ends in the table's unmapped mark. More deep blocks than slots, a window
+    /// below the tier's first id and a row past the table are refused.
     ///
     /// **Mutation.** Name a slot from the first deep id instead of the window's first block, shift
-    /// a store id too, or leave the row's tail zero: each fails.
+    /// a store id too, leave the slack entry unmapped or the row's tail zero: each fails.
     #[test]
     fn a_staged_row_names_a_window_block_for_every_block_on_the_tier() {
         // card ids below 100, the store's [100, 140), the tier's from 140; the window from 160
@@ -830,7 +854,9 @@ mod tests {
         // slots in ascending id: 141 -> 0, 142 -> 1, 150 -> 2
         assert_eq!(
             row,
-            [161, 160, 162, 120, 139, 7, 8, UNMAPPED, UNMAPPED, UNMAPPED]
+            [
+                161, 160, 162, 120, 139, 7, 8, 8, UNMAPPED, UNMAPPED, UNMAPPED
+            ]
         );
         assert_eq!(
             runs,
@@ -849,7 +875,13 @@ mod tests {
         );
         // a row with no block on the tier is the row
         let (row, runs) = staged_table(&[5, 139], 140, (160, 4), 3).expect("a row");
-        assert_eq!((row, runs), (vec![5, 139, UNMAPPED], Vec::new()));
+        assert_eq!((row, runs), (vec![5, 139, 139, UNMAPPED], Vec::new()));
+        // a row whose last block lies on the tier, as long as the table: its slack names the slot
+        let (row, _) = staged_table(&[5, 141], 140, (160, 4), 2).expect("a row");
+        assert_eq!(row, [5, 160, 160]);
+        // an empty row names nothing
+        let (row, _) = staged_table(&[], 140, (160, 4), 2).expect("a row");
+        assert_eq!(row, [UNMAPPED; 3]);
         let refused = |blocks: &[u32], window: (u32, u32), entries: usize| {
             staged_table(blocks, 140, window, entries)
                 .expect_err("refused")

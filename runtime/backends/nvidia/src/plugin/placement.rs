@@ -41,7 +41,7 @@ pub(crate) const fn runs_prompt_pass(rows: u64) -> bool {
 }
 /// **The grid a program's prompt may be cut on with the same bits**, zero where it states none: Gemma 4's program
 /// [`NVIDIA_PROMPT_PASS`] (its rows are the same bits however its prompt is cut and wherever a row lies in its pass,
-/// `sm86_gemma4_step`'s pass tests), every other program none. The seat capacity's `minimum_prefill_chunk` and the
+/// `gemma4_step`'s pass tests), every other program none. The seat capacity's `minimum_prefill_chunk` and the
 /// effective plan's reuse grid (`prompt-pass`'s `parameters[1]`).
 pub(crate) const fn prompt_cut_grid(gemma4: bool) -> u64 {
     if gemma4 { NVIDIA_PROMPT_PASS } else { 0 }
@@ -381,17 +381,18 @@ pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision k
      E4M3 key/value cache";
 pub(crate) const GEMMA4_NO_STORE_BELOW: &str = "a Gemma 4 pool takes no key/value store below the NVIDIA card yet \
      (the host store, role 19, and the disk tier, role 21): its program reads no history streamed from below the card";
-pub(crate) const GEMMA4_SM86_ONLY: &str = "a Gemma 4 text model (profile kind 16) runs on an sm_86 NVIDIA card only: \
-     its per-layer F16 projection has no build for another architecture";
+pub(crate) const GEMMA4_NO_PROJECTION_BUILD: &str = "a Gemma 4 text model (profile kind 16) runs on an NVIDIA card whose \
+     per-layer F16 projection has a measured build (sm_86, sm_121a): this card's architecture has none";
 
-/// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_SM86_ONLY`] where its per-layer
-/// projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86.
+/// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_NO_PROJECTION_BUILD`] where its
+/// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86 and
+/// sm_121a.
 pub(crate) fn gemma4_card_refusal(compute_capability: (u32, u32)) -> Option<&'static str> {
     let target = crate::engine::target_of_capability(compute_capability).ok();
     target
         .and_then(|target| crate::emitter::kernels::gemma4_projection::gemv_build(target, 1))
         .is_none()
-        .then_some(GEMMA4_SM86_ONLY)
+        .then_some(GEMMA4_NO_PROJECTION_BUILD)
 }
 
 /// **The entry of a precision plan Gemma 4's program does not take**, by its sentence: a key/value host store (role 19)
@@ -3508,8 +3509,8 @@ mod tests {
     /// **Every road Gemma 4's program does not take on this backend is refused by its sentence before anything moves**:
     /// a tensor group's placement ([`GEMMA4_ONE_CARD`]), a plan naming the key/value host store (role 19) or disk store
     /// (role 21) ([`GEMMA4_NO_STORE_BELOW`]) or the E4M3 cache ([`GEMMA4_HALF_POOL`]); a plan of the pool's accounting
-    /// alone is run. The working set itself refuses a card other than sm_86 ([`GEMMA4_SM86_ONLY`]: a 4090, a GB10 and a
-    /// card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
+    /// alone is run. The working set itself refuses a card of no projection build
+    /// ([`GEMMA4_NO_PROJECTION_BUILD`]: a 4090 and a card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
     /// plan word answer.
     ///
     /// **Mutation.** Drop any one test: its row answers another sentence (or none) and fails.
@@ -3557,10 +3558,11 @@ mod tests {
             Some(GEMMA4_HALF_POOL)
         );
         assert_eq!(gemma4_card_refusal((8, 6)), None);
-        for other in [(8, 9), (12, 1), (7, 5)] {
+        assert_eq!(gemma4_card_refusal((12, 1)), None);
+        for other in [(8, 9), (7, 5)] {
             assert_eq!(
                 gemma4_card_refusal(other),
-                Some(GEMMA4_SM86_ONLY),
+                Some(GEMMA4_NO_PROJECTION_BUILD),
                 "{other:?}"
             );
         }
@@ -3612,9 +3614,9 @@ mod tests {
             )
         };
         assert!(parts((8, 6), vec![accounting]).is_ok());
+        assert!(parts((12, 1), vec![accounting]).is_ok());
         for (capability, plan, why) in [
-            ((8, 9), vec![accounting], GEMMA4_SM86_ONLY),
-            ((12, 1), vec![accounting], GEMMA4_SM86_ONLY),
+            ((8, 9), vec![accounting], GEMMA4_NO_PROJECTION_BUILD),
             (
                 (8, 6),
                 vec![

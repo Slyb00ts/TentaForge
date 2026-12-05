@@ -8,7 +8,7 @@
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu gemma4_engine -- --include-ignored
 // =============================================================================
 
-//! **What is held, as NVIDIA's `sm86_gemma4_step` holds its engine.** The E2B file is read as a load would carry it (the
+//! **What is held, as NVIDIA's `gemma4_step` holds its engine.** The E2B file is read as a load would carry it (the
 //! serving crate's resident metadata, every source's bytes as stored) and cut into the dense engine directly
 //! (`DenseEngine::new` over the image's metadata, an arena of its weights); prompts run through the engine's own roads
 //! (`step_from` in passes of the given width, `step` and `step_batch`), several multi-row runs through one pass by the

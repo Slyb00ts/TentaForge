@@ -1331,26 +1331,51 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
 }
 
 /// **The seat and the engine's row a shared table's row names** (a relocation's `MappedRow`: `at` its offset in bytes, `bytes`
-/// the whole row): the table's rows hold `max_blocks` entries and its slack entry (`BlockTable::SLACK_ENTRIES`), which the
-/// engine's table does not keep, so a row's seat is `at` over the table's row stride and the engine takes its first
-/// `max_blocks` entries. `None` for an offset off a row's start or bytes that are not one row of the table.
+/// the row from its first entry through its end, `BlockTable::SLACK_ENTRIES` past its held blocks or the end it had before):
+/// the table's rows hold `max_blocks` entries and the slack entry, which the engine's table does not keep, so a row's seat
+/// is `at` over the table's row stride and the engine takes its first `max_blocks` entries, the ones past the bytes and
+/// every `UNMAPPED` one past the last that names a block repeating that block ([`engine_row`]). `None` for an offset off a
+/// row's start, no bytes, or bytes that are not whole entries of one row.
 pub(crate) fn engine_row_of(
     at: usize,
     bytes: &[u8],
     max_blocks: usize,
 ) -> Option<(usize, Vec<u32>)> {
     let stride = 4 * (max_blocks + tenta_cache::capacity::BlockTable::SLACK_ENTRIES);
-    if !at.is_multiple_of(stride) || bytes.len() != stride {
+    if !at.is_multiple_of(stride)
+        || bytes.is_empty()
+        || bytes.len() > stride
+        || !bytes.len().is_multiple_of(4)
+    {
         return None;
     }
-    let row = bytes
+    Some((at / stride, engine_row(bytes, max_blocks)))
+}
+
+/// **The engine's whole row of `max_blocks` entries from a shared table's row** (`bytes`, little-endian, from its first
+/// entry; the table names no block past its slack entry, `BlockTable::SLACK_ENTRIES`): every entry past the last that names
+/// a block repeats it, as the engine's table has always held a row. NVIDIA's attention reads no entry past a row's last
+/// mapped block ([`crate::emitter::kernels::TABLE_ENTRIES_READ_PAST`]); the engine keeps its whole rows as they were, so
+/// its host code that walks a row (a stream's cut, a pool's map) sees what it saw.
+pub(crate) fn engine_row(bytes: &[u8], max_blocks: usize) -> Vec<u32> {
+    let mut row: Vec<u32> = bytes
         .as_chunks::<4>()
         .0
         .iter()
         .take(max_blocks)
         .map(|word| u32::from_le_bytes(*word))
         .collect();
-    Some((at / stride, row))
+    row.resize(max_blocks, tenta_cache::capacity::UNMAPPED);
+    if let Some(last) = row
+        .iter()
+        .rposition(|entry| *entry != tenta_cache::capacity::UNMAPPED)
+    {
+        let repeat = row[last];
+        for entry in &mut row[last + 1..] {
+            *entry = repeat;
+        }
+    }
+    row
 }
 
 /// **The cut's in-place default** (ADR-0069 2b-4b-1): a compaction's copies and the give-back past `keep`, the one road
@@ -1686,7 +1711,11 @@ mod tests {
         assert_eq!(row, entries[..4]);
         assert_eq!(&row[..3], &[1, 2, 3]);
         assert_eq!(engine_row_of(at + 4, &bytes, 4), None, "inside a row");
-        assert_eq!(engine_row_of(at, &bytes[..16], 4), None, "not one row");
+        assert_eq!(engine_row_of(at, &bytes[..6], 4), None, "not whole entries");
+        assert_eq!(engine_row_of(at, &[], 4), None, "no entry");
+        // the bytes a change sends (through the slack): the engine's row is the whole row, its tail the slack's block
+        let (seat, sent) = engine_row_of(at, &bytes[..16], 4).expect("seat 1's changed row");
+        assert_eq!((seat, sent), (1, vec![1, 2, 3, 3]));
     }
 
     /// **NVIDIA's constants row**: an extent of the pool's growable extent, the keep tail the store's `SpillRule::keep`

@@ -2963,12 +2963,13 @@ fn mapping_a_region_answers_with_the_row_to_send_and_only_when_it_moved() {
         table.row_offset_bytes(1).expect("a region of this table"),
         "the row is offered at somebody else's offset"
     );
+    // the block and its slack entry: every entry past them is `UNMAPPED` on a card that held the row before
+    assert_eq!(row.len(), 2 * 4);
     assert_eq!(
         row,
-        table.row_le_bytes(1).expect("a region of this table"),
+        table.row_le_bytes(1).expect("a region of this table")[..row.len()],
         "the bytes offered are not this region's row"
     );
-    assert_eq!(row.len(), table.row_entries() * 4);
 
     // (2) The same claim again is not a second upload. This is the case that decides whether a
     // decode copies a row per token or not at all.
@@ -3071,15 +3072,23 @@ fn no_entry_a_kernel_can_read_names_a_block_the_region_does_not_hold() {
                 .expect("the highest block asked for");
             for at in 0..=per_region {
                 let entry = table.card_entry(0, at).expect("an entry of this row");
-                assert_ne!(
-                    entry, UNMAPPED,
-                    "{positions}x{regions}x{layers}x{block}: entry {at} of a region holding \
-                     {depth} blocks is `UNMAPPED`, and the kernel reads index {depth}"
-                );
-                if at >= depth {
+                if at <= depth {
+                    assert_ne!(
+                        entry, UNMAPPED,
+                        "{positions}x{regions}x{layers}x{block}: entry {at} of a region holding \
+                         {depth} blocks is `UNMAPPED`, and the kernel reads index {depth}"
+                    );
+                }
+                if at == depth {
                     assert_eq!(
                         entry, held,
-                        "entry {at} past the region's {depth} blocks does not repeat its highest"
+                        "the slack entry past the region's {depth} blocks does not repeat its highest"
+                    );
+                }
+                if at > depth {
+                    assert_eq!(
+                        entry, UNMAPPED,
+                        "entry {at} past the slack of a region holding {depth} blocks names a block"
                     );
                 }
             }
@@ -3444,11 +3453,16 @@ fn a_pooled_table_spends_a_block_when_a_region_reaches_it() {
     assert_eq!(table.free_blocks(), 6);
 }
 
-/// The slack entry follows the last mapped block, so the read past the end that the flash attention
-/// performs lands inside the region rather than on whatever the next one mapped.
+/// **The slack entry follows the last mapped block, and every entry past it is `UNMAPPED`**: the read past the end the
+/// flash attention performs (the entry `needed`, one past what a dispatch walks) lands on the region's own last block,
+/// and nothing past [`BlockTable::SLACK_ENTRIES`] names any block, so a read past the bound no kernel makes is a read
+/// of `u32::MAX`'s block, past the pool, never another region's block.
+///
+/// **Mutation caught:** a tail left to the window's end (every entry repeated, the cost the bound removes), a slack
+/// entry not at the held count, or a shrink of the row that leaves its old tail naming blocks.
 #[test]
 fn the_slack_entry_of_a_pooled_row_repeats_that_rows_last_block() {
-    use crate::capacity::{BlockTable, CacheGeometry};
+    use crate::capacity::{BlockTable, CacheGeometry, UNMAPPED};
 
     let geometry = CacheGeometry::new(256, 2, 8, 16).expect("a geometry");
     let mut table = BlockTable::pooled(geometry, 32).expect("a pooled table");
@@ -3457,58 +3471,100 @@ fn the_slack_entry_of_a_pooled_row_repeats_that_rows_last_block() {
         .mapped(0, 2)
         .expect("a region")
         .expect("a mapped block");
-    // `card_entry` rather than `mapped`: the tail is not a holding of this region, it is what the
-    // card reads there. `mapped` answers `None` for it, and must.
-    let slack = table
-        .card_entry(0, table.blocks_per_region())
-        .expect("the slack entry");
-    assert_eq!(
-        slack, last,
-        "the slack entry names a block this region does not hold"
-    );
-    assert_eq!(
-        table
-            .mapped(0, table.blocks_per_region())
-            .expect("a region"),
-        None,
-        "the slack entry is not a block this region holds, and `release` must not return it"
-    );
-
-    // **And the entry the kernel really reads is not the slack entry.** The flash attention
-    // computes `next_position >> LOGKVBLOCK` at the bottom of its loop, so a region holding three
-    // blocks has that read land at index three — not at `blocks_per_region()`. Every entry from the
-    // prefix to the end of the row therefore carries the repeat, and none of them is `UNMAPPED`.
-    for block in 3..=table.blocks_per_region() {
+    // `card_entry` rather than `mapped`: the slack is not a holding of this region, it is what the card reads there.
+    // `mapped` answers `None` for it, and must.
+    assert_eq!(table.card_entry(0, 3).expect("the slack entry"), last);
+    assert_eq!(table.mapped(0, 3).expect("a region"), None);
+    for block in 4..=table.blocks_per_region() {
         assert_eq!(
             table.card_entry(0, block).expect("an entry of this row"),
-            last,
-            "entry {block} of a region holding three blocks is not that region's last block; \
-             under a pool this was `UNMAPPED`, which is a read of block u32::MAX"
+            UNMAPPED,
+            "entry {block} past the slack of a region holding three blocks names a block"
         );
     }
 
-    // **And it does not follow a shrink.** A caller asking for fewer positions than the region
-    // already holds must not move the slack backwards: the blocks above are still mapped and the
-    // read past the end has to land at the end of what the region holds, not in the middle of it.
+    // **And it does not follow a shrink of the ask.** A caller asking for fewer positions than the region already
+    // holds must not move the slack backwards: the blocks above are still mapped.
     table.map_through(0, 16).expect("less than it holds");
-    let slack = table
-        .card_entry(0, table.blocks_per_region())
-        .expect("the slack entry");
-    assert_eq!(
-        slack, last,
-        "asking for less moved the slack entry backwards"
-    );
+    assert_eq!(table.card_entry(0, 3).expect("the slack entry"), last);
 
     // It follows growth rather than staying where it was.
     table.map_through(0, 96).expect("six blocks");
-    let last = table
+    let grown = table
         .mapped(0, 5)
         .expect("a region")
         .expect("a mapped block");
-    let slack = table
-        .card_entry(0, table.blocks_per_region())
-        .expect("the slack entry");
-    assert_eq!(slack, last);
+    assert_eq!(table.card_entry(0, 6).expect("the slack entry"), grown);
+    assert_eq!(table.card_entry(0, 7).expect("past the slack"), UNMAPPED);
+
+    // And a cut clears the old tail: past the new slack nothing names a block.
+    table.truncate(0, 32).expect("two blocks kept");
+    let kept = table
+        .mapped(0, 1)
+        .expect("a region")
+        .expect("a mapped block");
+    assert_eq!(table.card_entry(0, 2).expect("the slack entry"), kept);
+    for block in 3..=table.blocks_per_region() {
+        assert_eq!(table.card_entry(0, block).expect("an entry"), UNMAPPED);
+    }
+}
+
+/// **A card that lands only the bytes each change hands back holds the table's whole rows**: a row is sent through the
+/// farther of its old and new ends ([`BlockTable::SLACK_ENTRIES`] past the held blocks), and every entry past both was
+/// `UNMAPPED` before and is after. A card buffer uploaded whole once (as every backend's is, from
+/// [`BlockTable::to_le_bytes`]) and written with each change's bytes at its offset equals the whole table after every
+/// growth, cut, head drop and release of several regions.
+///
+/// **Mutation caught:** bytes cut at the new end alone (a shrink leaves the old tail naming given-back blocks on the
+/// card), a tail filled past the slack but not sent, or an end not tracked across a cut that cleared the row piecewise.
+#[test]
+fn a_card_written_with_each_changed_row_holds_the_whole_table() {
+    use crate::capacity::{BlockTable, CacheGeometry, MappedRow};
+
+    let geometry = CacheGeometry::new(512, 3, 8, 16).expect("a geometry");
+    let mut table = BlockTable::pooled(geometry, 96).expect("a pool");
+    let mut card = table.to_le_bytes();
+    let land = |card: &mut Vec<u8>, row: &MappedRow| {
+        if let Some(bytes) = row.to_send() {
+            card[row.at()..row.at() + bytes.len()].copy_from_slice(bytes);
+        }
+    };
+    let steps: [(&str, usize, usize); 12] = [
+        ("map", 0, 40),
+        ("map", 1, 300),
+        ("map", 0, 200),
+        ("cut", 1, 33),
+        ("map", 2, 512),
+        ("drop", 0, 3),
+        ("map", 0, 260),
+        ("cut", 2, 0),
+        ("map", 1, 480),
+        ("cut", 0, 16),
+        ("drop", 1, 20),
+        ("cut", 1, 0),
+    ];
+    for (step, region, amount) in steps {
+        match step {
+            "map" => {
+                table.reserve(region, amount).expect("promised");
+                let row = table.map_and_row(region, amount).expect("mapped");
+                land(&mut card, &row);
+            }
+            "cut" => {
+                let (row, _) = table.truncate_and_row(region, amount).expect("cut");
+                land(&mut card, &row);
+            }
+            _ => {
+                let (row, _) = table.drop_head(region, amount).expect("dropped");
+                land(&mut card, &row);
+            }
+        }
+        assert_eq!(
+            card,
+            table.to_le_bytes(),
+            "after {step} of region {region} by {amount} the card holds another table"
+        );
+    }
 }
 
 /// A pool larger than the rows can address is refused: a block nothing can name is a block nobody
@@ -3866,12 +3922,17 @@ fn a_truncated_region_gives_back_exactly_the_blocks_above_what_it_keeps() {
     assert_eq!(rounding.truncate(0, 17).expect("a region"), 1);
     assert_eq!(rounding.free_blocks(), pool - 2);
 
-    // (2) Every entry past the prefix repeats the block it kept, to the end of the row.
-    for block in 1..=per_region {
+    // (2) The slack entry past the prefix repeats the block it kept, and no entry past it names a block.
+    assert_eq!(
+        table.card_entry(1, 1).expect("the slack entry"),
+        first,
+        "the slack entry of a truncated row names a block the region gave back"
+    );
+    for block in 2..=per_region {
         assert_eq!(
             table.card_entry(1, block).expect("an entry of this row"),
-            first,
-            "entry {block} of a truncated row names a block the region gave back"
+            crate::capacity::UNMAPPED,
+            "entry {block} of a truncated row names a block"
         );
     }
 
@@ -3999,7 +4060,10 @@ fn a_truncation_answers_with_the_row_to_send_and_only_when_it_moved() {
         .to_send()
         .expect("a truncation that gave blocks back moved the row")
         .to_vec();
-    assert_eq!(sent, table.row_le_bytes(2).expect("a row"));
+    // through the farther of the old end (three blocks and the slack) and the new: the entries past it already were
+    // `UNMAPPED` on the card
+    assert_eq!(sent.len(), 4 * 4);
+    assert_eq!(sent, table.row_le_bytes(2).expect("a row")[..sent.len()]);
     let whole = table.to_le_bytes();
     assert_eq!(
         &whole[row.at()..row.at() + sent.len()],
@@ -4393,8 +4457,13 @@ fn shared_prefix_blocks_are_counted_once_and_freed_by_their_last_holder() {
     assert_eq!(table.free_blocks(), free_before);
     assert_eq!(table.held(1).expect("a region"), 3);
     assert_eq!(table.frozen_positions(1).expect("a region"), 48);
-    // Every entry past the attached prefix repeats its last block, as `map_through` leaves a row.
-    assert_eq!(table.card_entry(1, 5).expect("an entry"), published[2]);
+    // The slack entry past the attached prefix repeats its last block, as `map_through` leaves a row; nothing past it
+    // names a block.
+    assert_eq!(table.card_entry(1, 3).expect("an entry"), published[2]);
+    assert_eq!(
+        table.card_entry(1, 5).expect("an entry"),
+        crate::capacity::UNMAPPED
+    );
     // Seat 1 grows past the attach into a fresh private block.
     table.map_through(1, 60).expect("room");
     let private = table.mapped(1, 3).expect("a block").expect("mapped");

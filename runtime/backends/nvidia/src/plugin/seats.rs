@@ -663,17 +663,14 @@ impl NvidiaSeatPool {
         self.row_of(seat)
     }
 
-    /// `seat`'s row for `Engine::set_table_row`: one pool block id per block of the window.
+    /// `seat`'s row for `Engine::set_table_row`: one pool block id per block of the window, every entry past the table's
+    /// slack repeating it (`pool_device::engine_row`).
     fn row_of(&self, seat: usize) -> NvidiaResult<Vec<u32>> {
         let bytes = self.map().row_le_bytes(seat).map_err(refused)?;
-        let blocks = self.window / BLOCK;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(blocks)
-            .map(|word| u32::from_le_bytes(*word))
-            .collect())
+        Ok(crate::engine::pool_device::engine_row(
+            &bytes,
+            self.window / BLOCK,
+        ))
     }
 
     /// **Takes a prefix handle's reference on `seat`'s first `blocks` blocks** (group 28 `publish_prefix`): the blocks

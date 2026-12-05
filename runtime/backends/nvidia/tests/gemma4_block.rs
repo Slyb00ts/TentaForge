@@ -1,10 +1,10 @@
 // =============================================================================
-// File: sm86_gemma4_block.rs
+// File: gemma4_block.rs
 // Description: The Gemma 4 block's kernels on a card answer their host references bit for bit: the norms that feed a
 //              Q4_0 product (their activation blocks the CPU oracle's quantiser's), the sandwich norms and the output
 //              scale, the tanh GeGLU, the head norms and the rotary, the per-layer inputs, and the write of a layer's
 //              keys and values into its place of the position-major pool.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_block -- --ignored --test-threads=1
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_block -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]

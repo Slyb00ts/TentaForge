@@ -6,6 +6,24 @@
 // Example: mxfp4_gemm::mxfp4_w4a4_gemm(Target::Sm121a)
 // =============================================================================
 
+/// **How many entries past a row's last mapped block NVIDIA's attention reads in a block table** (the bound
+/// `tenta_cache::BlockTable::SLACK_ENTRIES` holds every backend to): none. Every kernel that walks a row clamps the
+/// position to the row's last before it loads the entry: `decode_attention` (attention.rs, the `selp` of a position past
+/// `len` to the stream's own), `decode_attention_wide` (attention.rs, `min` to the last position), `prompt_attention`
+/// (attention.rs, its prefetch clamped to `lmax - 1`), `paged_flash_prompt` (paged_flash.rs, `min(pos, kmax - 1)` before
+/// the entry), `paged_flash_decode` (paged_flash_decode.rs, the same) and `paged_flash_split` (paged_flash_split.rs, the
+/// hoisted entries `min(block, (kmax - 1) >> 4)`); the drafter reads its own ring, never the table.
+pub const TABLE_ENTRIES_READ_PAST: usize = 0;
+
+// **Held to the shared table's bound in every build** (ADR-0069's one table): a kernel that reads further past a row
+// than the table's slack fails to compile here, not on a card.
+const _: () = assert!(
+    tenta_cache::capacity::BlockTable::SLACK_ENTRIES
+        .checked_sub(TABLE_ENTRIES_READ_PAST)
+        .is_some(),
+    "NVIDIA's attention reads past a row further than the block table's slack"
+);
+
 pub mod argmax;
 pub mod asr_kernels;
 pub mod attention;

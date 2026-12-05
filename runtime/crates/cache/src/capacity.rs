@@ -601,11 +601,16 @@ pub struct BlockTable {
     /// **How many blocks of each region are genuinely mapped.** Always a prefix: [`Self::
     /// map_through`] maps from block zero and [`Self::release`] clears the whole row.
     ///
-    /// It exists because the entries past that prefix are **not** `UNMAPPED` — they repeat the
-    /// region's highest mapped block, so a kernel reading one block past the end lands inside this
-    /// region. Without this count `release` would read those repeats as mappings and push the same
-    /// physical block onto the free list several times.
+    /// It exists because the entry past that prefix is **not** `UNMAPPED` — the slack entry
+    /// repeats the region's highest mapped block, so a kernel reading one block past the end lands
+    /// inside this region. Without this count `release` would read that repeat as a mapping and
+    /// push the same physical block onto the free list twice.
     filled: Vec<usize>,
+    /// **One past the last entry of each region's row that may name a block** ([`Self::fill_tail`]): the held blocks,
+    /// the [`Self::SLACK_ENTRIES`] past them and, until the next tail is filled, whatever a cut left past those. Every
+    /// entry from here to the row's end is `UNMAPPED`, so a tail is filled and a row sent through this end, never
+    /// through the window's whole row.
+    row_ends: Vec<usize>,
     /// **How many blocks each region has been promised**, whether it has mapped them yet or not.
     ///
     /// A request is admitted against its worst case — its prompt and every token it may generate —
@@ -989,11 +994,22 @@ impl BlockTable {
     /// named a block outside the region would make the read that is never used into a read of
     /// somebody else's memory.
     ///
-    /// **The slack entry is the last of those the read can land on, not the only one.** The index
-    /// the kernel computes is `needed`, so a region holding three of two hundred and fifty-six
-    /// blocks has that read land at index three. Every entry from the highest mapped block to the
-    /// end of the row therefore repeats it; this constant is what makes the row one entry longer
-    /// than a full region needs, so a **full** region has somewhere for the same read to land.
+    /// **It is the bound every backend's attention is held to** (`T`): each backend states, as a
+    /// constant beside its kernels, how many entries past a row's last mapped block its attention
+    /// reads, and a host test of that backend holds it at or below this. The index a kernel
+    /// computes is `needed`, so a region holding three of two hundred and fifty-six blocks has
+    /// that read land at index three: the slack entry is the one at the held count, and this
+    /// constant is also what makes the row one entry longer than a full region needs, so a
+    /// **full** region has somewhere for the same read to land.
+    ///
+    /// **Past the slack every entry is [`UNMAPPED`]** (since 2026-12-05; the tail had repeated the
+    /// last block to the window's end, which every row change filled and sent whole, 8,192 entries
+    /// at a 131,072-position window, and a ring sent it for each of its lanes). **`UNMAPPED` is no
+    /// guard**: AMD's kernels build a 32-bit offset from an entry and add it to the arena's base with
+    /// no buffer bound, so `u32::MAX` wraps to an address about 4 GiB past the arena, a silent read
+    /// of other memory, and on the Apple GPU a read out of a buffer is undefined, not a fault. What
+    /// holds every read inside a row is each backend's `TABLE_ENTRIES_READ_PAST`, asserted at compile
+    /// time to be at most this constant: no kernel reads an entry past the slack.
     pub const SLACK_ENTRIES: usize = 1;
 
     /// **How many physical blocks the kernels can address**: `2^32 / 32768`.
@@ -1053,6 +1069,7 @@ impl BlockTable {
             free_unordered: false,
             run_grain: 0,
             filled: vec![blocks_per_region; geometry.regions()],
+            row_ends: vec![row_entries; geometry.regions()],
             reserved: vec![0; geometry.regions()],
             refs: Vec::new(),
             frozen: vec![0; geometry.regions()],
@@ -1405,6 +1422,7 @@ impl BlockTable {
             free_unordered: false,
             run_grain: 0,
             filled: vec![0; geometry.regions()],
+            row_ends: vec![0; geometry.regions()],
             reserved: vec![0; geometry.regions()],
             refs: vec![0; blocks],
             frozen: vec![0; geometry.regions()],
@@ -2639,8 +2657,7 @@ impl BlockTable {
             *slot = held;
         }
 
-        // **Every entry past the region's prefix repeats its highest mapped block — not just the
-        // slack entry at the end of the row.**
+        // **The slack entry past the region's prefix repeats its highest mapped block.**
         //
         // Two corrections live here. The first: the repeat was computed from `needed`, which moved
         // it *backwards* when a caller asked for fewer positions than the region already held — a
@@ -2653,8 +2670,10 @@ impl BlockTable {
         // tests for a next tile afterwards, so the index it reads past the end is `needed` — three,
         // for a region holding three of two hundred and fifty-six blocks. Under the identity table
         // that is a real block of the region; under a pool it was `UNMAPPED`, which is the read
-        // [`Self::SLACK_ENTRIES`] exists to prevent. The tail is filled to the end of the row, so
-        // wherever that read lands it lands on a block this region owns.
+        // [`Self::SLACK_ENTRIES`] exists to prevent. The slack entries past the prefix repeat its
+        // last block, and every kernel's read past the prefix is held to them
+        // (`TABLE_ENTRIES_READ_PAST`), so wherever that read lands it lands on a block this region
+        // owns; an entry past the slack is `UNMAPPED`, which no kernel may read.
         //
         // **It is its own function because the tail follows the prefix down as well as up.**
         // [`Self::truncate`] gives blocks back, and a tail still repeating a block that has
@@ -2664,7 +2683,9 @@ impl BlockTable {
         Ok(wanted > 0 || tail)
     }
 
-    /// **Points every entry past a region's prefix at the highest block the prefix holds.**
+    /// **Points the slack entries past a region's prefix at the highest block the prefix holds,
+    /// and clears every entry past them** ([`Self::SLACK_ENTRIES`], `row_ends`): the work is the
+    /// slack and the entries the row held past its new end, never the window's whole row.
     ///
     /// `UNMAPPED` when the prefix is empty — the only state in which no entry of the row names a
     /// block, and a region holding nothing is a region no dispatch may be pointed at before it
@@ -2685,14 +2706,43 @@ impl BlockTable {
             }
         }
         let mut moved = false;
-        for block in held..self.row_entries {
+        let end = self.row_end(held);
+        let index = self.geometry.region(region)?.index();
+        let written = self.row_ends.get(index).copied().unwrap_or(0);
+        for block in held..end {
             let entry = self.entry_index(region, block)?;
             if let Some(slot) = self.entries.get_mut(entry) {
                 moved |= *slot != repeat;
                 *slot = repeat;
             }
         }
+        // **past the tail every entry is `UNMAPPED`** (no kernel reads there, [`Self::SLACK_ENTRIES`]): a row that
+        // moved down clears what it held past its new end
+        for block in end..written.max(end) {
+            let entry = self.entry_index(region, block)?;
+            if let Some(slot) = self.entries.get_mut(entry)
+                && *slot != UNMAPPED
+            {
+                *slot = UNMAPPED;
+                moved = true;
+            }
+        }
+        if let Some(slot) = self.row_ends.get_mut(index) {
+            *slot = end;
+        }
         Ok(moved)
+    }
+
+    /// **One past the last entry of a region's row that names a block** when it holds `held` blocks: the blocks and
+    /// the [`Self::SLACK_ENTRIES`] past them a kernel may read, none for a region that holds nothing. Every entry from
+    /// there to the row's end is `UNMAPPED`.
+    fn row_end(&self, held: usize) -> usize {
+        if held == 0 {
+            0
+        } else {
+            held.saturating_add(Self::SLACK_ENTRIES)
+                .min(self.row_entries)
+        }
     }
 
     /// **Gives the pool a host store of `slots` slots** ([`Self::spill`]): store ids run from the pool's
@@ -4408,10 +4458,11 @@ impl BlockTable {
     /// common case and the reason this is not "send the row every token": one more position in a
     /// block the region already holds changes nothing.
     pub fn map_and_row(&mut self, region: usize, positions: usize) -> CapacityResult<MappedRow> {
+        let before = self.written_end(region)?;
         let moved = self.map_through(region, positions)?;
         let at = self.row_offset_bytes(region)?;
         let row = if moved {
-            Some(self.row_le_bytes(region)?)
+            Some(self.row_le_bytes_since(region, before)?)
         } else {
             None
         };
@@ -4668,10 +4719,11 @@ impl BlockTable {
         region: usize,
         positions: usize,
     ) -> CapacityResult<(MappedRow, usize)> {
+        let before = self.written_end(region)?;
         let (unmapped, returned) = self.truncate_counted(region, positions)?;
         let at = self.row_offset_bytes(region)?;
         let row = if unmapped > 0 {
-            Some(self.row_le_bytes(region)?)
+            Some(self.row_le_bytes_since(region, before)?)
         } else {
             None
         };
@@ -4735,6 +4787,7 @@ impl BlockTable {
         if blocks > held {
             return Err(refused);
         }
+        let before = self.written_end(region)?;
         let at = self.row_offset_bytes(region)?;
         if blocks == 0 {
             return Ok((
@@ -4794,7 +4847,7 @@ impl BlockTable {
         Ok((
             MappedRow {
                 at,
-                row: Some(self.row_le_bytes(region)?),
+                row: Some(self.row_le_bytes_since(region, before)?),
                 region: index,
             },
             returned,
@@ -4815,6 +4868,27 @@ impl BlockTable {
             .checked_mul(self.row_entries)
             .and_then(|base| base.checked_add(block))
             .ok_or(CapacityRefusal::OffsetOverflow { at: block })
+    }
+
+    /// **One past the last entry of `region`'s row that may name a block now** (`row_ends`): what a card that holds
+    /// every row this table sent holds past it is `UNMAPPED`.
+    fn written_end(&self, region: usize) -> CapacityResult<usize> {
+        let index = self.geometry.region(region)?.index();
+        Ok(self.row_ends.get(index).copied().unwrap_or(0))
+    }
+
+    /// **The part of a region's row an operation changed**, from its first entry: through the farther of the row's end
+    /// before the operation (`before`, [`Self::written_end`]) and after it ([`Self::row_end`]). Every entry past both ends was
+    /// `UNMAPPED` before and is after, so a card that held the row before holds it whole once these bytes land; a
+    /// ring's row is its ring and its tail, not the window's whole row.
+    fn row_le_bytes_since(&self, region: usize, before: usize) -> CapacityResult<Vec<u8>> {
+        let end = before.max(self.row_end(self.held(region)?));
+        let start = self.entry_index(region, 0)?;
+        let row = self
+            .entries
+            .get(start..start + end)
+            .ok_or(CapacityRefusal::OffsetOverflow { at: start + end })?;
+        Ok(row.iter().flat_map(|entry| entry.to_le_bytes()).collect())
     }
 
     /// **One region's row, little-endian, ready to be written back on its own.**
@@ -4953,15 +5027,11 @@ mod relocation_tests {
                 .collect()
         };
         assert_eq!(row(1)[..2], [2, 0]);
-        assert!(
-            row(1)[2..].iter().all(|entry| *entry == 0),
-            "the tail repeat too"
-        );
+        assert_eq!(row(1)[2], 0, "the slack entry follows the rename");
+        assert!(row(1)[3..].iter().all(|entry| *entry == UNMAPPED));
         assert_eq!(row(2)[..3], [2, 0, 1]);
-        assert!(
-            row(2)[3..].iter().all(|entry| *entry == 1),
-            "the tail repeat too"
-        );
+        assert_eq!(row(2)[3], 1, "the slack entry follows the rename");
+        assert!(row(2)[4..].iter().all(|entry| *entry == UNMAPPED));
         assert_eq!((table.holders(0), table.holders(3)), (3, 0));
         assert_eq!((table.holders(1), table.holders(4)), (1, 0));
         assert_eq!(table.frozen_positions(2).expect("asked"), 32);
@@ -5015,11 +5085,15 @@ mod ring_head_tests {
         assert_eq!(table.free_blocks(), free + 2);
         assert_eq!(table.held(0).expect("held"), 2);
         let entries = row(&table, 0);
-        assert_eq!(&entries[..2], &[2, 3]);
-        assert!(entries[2..].iter().all(|entry| *entry == 3), "{entries:?}");
+        assert_eq!(&entries[..3], &[2, 3, 3]);
+        assert!(
+            entries[3..].iter().all(|entry| *entry == UNMAPPED),
+            "{entries:?}"
+        );
+        // through the old end (four blocks and the slack): the old tail's entries are cleared on the card too
         assert_eq!(
             sent.to_send(),
-            Some(&table.row_le_bytes(0).expect("a row")[..]),
+            Some(&table.row_le_bytes(0).expect("a row")[..5 * 4]),
             "the moved row is sent"
         );
         // the promise stays: the two blocks dropped are the room the ring grows into
@@ -5288,10 +5362,8 @@ mod spill_tests {
         );
         let sent = entries(&row);
         assert_eq!(&sent[..4], &[6, 7, 4, 5]);
-        assert!(
-            sent[4..].iter().all(|entry| *entry == 5),
-            "the tail repeats a card block: {sent:?}"
-        );
+        assert_eq!(sent[4], 5, "the slack entry repeats a card block: {sent:?}");
+        assert!(sent[5..].iter().all(|entry| *entry == UNMAPPED), "{sent:?}");
         assert_eq!(table.free_blocks(), 2);
         assert_eq!(table.store_free(), 2);
         assert_eq!(

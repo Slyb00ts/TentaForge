@@ -1,13 +1,13 @@
 // =============================================================================
-// File: sm86_gemma4_step.rs
-// Description: Gemma 4 E2B stepped by the dense engine on an sm_86 card: its logits against the CPU Gemma 4 oracle
-//              within twice the oracle's own drift on the same rows and its greedy tokens the oracle's outside that
-//              drift, under the half and the single-precision attention accumulators; a row's bits alone and in a
-//              batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; every row of prompts
-//              of 2,560 and 8,450 tokens the same however its passes of up to 1,536 rows are cut; the architecture's
-//              golden digests; the word gather's share of a decode step; and a sampled pick on the card (the soft-cap
-//              of ABI 71 included) the definition's draw of the step's row.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_step -- --ignored --test-threads=1
+// File: gemma4_step.rs
+// Description: Gemma 4 E2B stepped by the dense engine on an NVIDIA card (sm_86, sm_121a; sm_89 has no per-layer
+//              projection build and is refused): its logits against the CPU Gemma 4 oracle within twice the oracle's
+//              own drift on the same rows and its greedy tokens the oracle's outside that drift, under the architecture's default and the single-precision attention
+//              accumulators; a row's bits alone and in a batch of three, a prompt whole and in chunks of 16, the prefill
+//              skip on and off; every row of prompts of 2,560 and 8,450 tokens the same however its passes of up to
+//              1,536 rows are cut; the architecture's golden digests; the word gather's share of a decode step; and a
+//              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]
@@ -176,12 +176,13 @@ impl Image {
 
 fn card() -> Arc<Card> {
     let card = Driver::load().expect("driver").open(0).expect("card");
-    assert_eq!(
-        Target::of_capability(card.info().compute_capability).expect("a known card"),
-        Target::Sm86,
-        "the test is written for sm_86"
-    );
+    target(&card);
     card
+}
+
+/// The architecture of `card`, one of the targets the backend builds for.
+fn target(card: &Card) -> Target {
+    Target::of_capability(card.info().compute_capability).expect("a known card")
 }
 
 /// `count` token ids drawn from `seed` among the vocabulary's ordinary rows, after the beginning of text (2).
@@ -357,9 +358,9 @@ fn run(
 }
 
 /// **E2B's logits against the CPU oracle** (ignored: a card and the E2B file): three random prompts (7, 40 and 544
-/// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the half accumulators (sm_86's
-/// default) and the single ones. The oracle's own drift is measured on every row of every prompt
-/// (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
+/// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the architecture's default
+/// accumulators (half on sm_86, single on sm_121a) and the single ones. The oracle's own drift is measured on
+/// every row of every prompt (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
 /// largest magnitude; and the change of its top-two gap, the same two tokens' gap in the flipped run) and printed
 /// beside the prompt. By the coordinator's
 /// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within
@@ -367,7 +368,7 @@ fn run(
 /// where the oracle's top-two gap is less than [`DRIFT_FACTOR`] times the oracle's own change of that gap (the same two
 /// tokens' gap in the flipped run), and every other row's greedy token is the oracle's (the coordinator's rulings of
 /// 2026-12-03, the tighter reading). Under single accumulators that greedy rule binds; under sm_86's half
-/// accumulators, the owner's documented lossy exception (`--attention-accumulate f32` opts out), a differing pick past
+/// accumulators (the engine's `split_accumulate`), the owner's documented lossy exception (`--attention-accumulate f32` opts out), a differing pick past
 /// a near-tie is reported with the oracle's gap, its own change and the card's gap, never failed, and the relative
 /// bound binds under both. The engine and the oracle step the same tokens, so a row past a near-tie is compared as well.
 /// Each case's worst row (the largest ratio to its bound), the oracle's drift there, the ratio, the least gap of a row
@@ -391,10 +392,11 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
     let mut oracle_rows = Vec::new();
     let mut drifts: Vec<Vec<(f32, f32)>> = Vec::new();
     for (accumulate, name) in [
-        (None, "half accumulators"),
+        (None, "default accumulators"),
         (Some(AttentionAccumulate::F32), "single accumulators"),
     ] {
         let mut engine = image.engine(&card, accumulate);
+        let half = engine.split_accumulate() == Some(AttentionAccumulate::F16);
         let mut worst = 0.0_f32;
         println!(
             "{name}: | prompt | decode tokens | worst row | card against oracle | oracle's drift there | ratio | greedy tokens differing outside the drift | near-ties inside the drift (row: gap, the gap's own change, agree) |"
@@ -504,7 +506,7 @@ fn logits_answer_the_cpu_oracle_within_the_bound() {
                     ));
                 } else {
                     let (oracle_best, oracle_second) = top_two(want);
-                    if accumulate.is_none() && argmax(got) != oracle_best {
+                    if half && argmax(got) != oracle_best {
                         // sm_86's half accumulators are the owner's documented lossy exception: reported, not failed
                         differing.push(format!(
                             "{step}: oracle {oracle_best} by {gap:.3}, the gap's own change {gap_drift:.3}, the card {} \
@@ -789,17 +791,20 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     }
 }
 
-/// **The golden digests of E2B on sm_86** (ignored: a card and the E2B file): a prompt of 32 tokens and 24 greedy decode
-/// steps alone, every row finite, each row's FNV-1a digest of its bits against
-/// `evidence/TF-P02-104/gemma4-e2b-digests-sm86.txt` (`TENTA_WRITE_DIGESTS=1` writes it). The decode steps run past the
+/// **The golden digests of E2B on the card's architecture** (ignored: a card and the E2B file): a prompt of 32 tokens and
+/// 24 greedy decode steps alone, every row finite, each row's FNV-1a digest of its bits against
+/// `evidence/TF-P02-104/gemma4-e2b-digests-<architecture>.txt` (`sm86`, `sm121a`; `TENTA_WRITE_DIGESTS=1` writes it).
+/// The decode steps run past the
 /// recorded graph's first replays, so a replayed row is held to the eager one's digest.
 #[test]
 #[ignore = "a card and the E2B file"]
 fn the_decode_digests_match_the_architectures_golden() {
     let image = Image::get();
     let card = card();
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../evidence/TF-P02-104/gemma4-e2b-digests-sm86.txt");
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../evidence/TF-P02-104/gemma4-e2b-digests-{}.txt",
+        target(&card).key()
+    ));
     let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
     let mut engine = image.engine(&card, None);
     let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
@@ -876,7 +881,7 @@ fn the_word_gathers_share_of_a_decode_step() {
         card.alloc(hidden * 4).expect("alloc"),
     );
     ids.write(&4_242_u32.to_le_bytes()).expect("write");
-    let ptx = gemma4_q6_k_gather_f32(Target::Sm86).expect("gather");
+    let ptx = gemma4_q6_k_gather_f32(target(&card)).expect("gather");
     let module = card.load_ptx(ptx.image.text()).expect("module");
     let function = module.function(&ptx.descriptor.name).expect("function");
     let config = gather_launch_config(1, hidden as u32).expect("launch");

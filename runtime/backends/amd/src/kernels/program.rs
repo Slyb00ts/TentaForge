@@ -207,6 +207,29 @@ pub struct Dispatch {
     pub arguments: Vec<(usize, u64)>,
 }
 
+/// **How many entries past a row's last mapped block AMD's attention reads in a block table** (the bound
+/// `tenta_cache::BlockTable::SLACK_ENTRIES` holds every backend to): one. The plain flash attention
+/// (`attention_flash_gfx1201_v1.s`, kernel-forge `attention_flash.rs`, the bottom of its key loop) computes the next
+/// tile's block `s26 >> LOGKVBLOCK` and loads its entry before it tests `s27 < s25`, so its last turn reads the entry
+/// at `needed`, one past the blocks it walked, into address registers no load uses. The wide attention a seat's tile
+/// walks (`attention_flash_wide.rs`, Gemma 4's tiled programs among them) counts its key tiles from the tile's last
+/// query, which a chunk's last tile may hold past the seat's last token, so it reaches at most the same entry. The
+/// others read none past: the FP8 prompt attention clamps its tiles to the chunk's last position
+/// (`attention_flash_fp8.rs`, held by `the_walk_stops_at_the_chunk_s_last_block`), the FP8-cache attention clamps the
+/// same, the decode rows clamp a partial turn's second bank to the last position (`attention_decode_rows.rs`, `s_min_u32
+/// s58, ..., s61`), the verify rows walk positions below each row's reach (`attention_wide_rows.rs`), and the int4 and
+/// fused decode look an entry up only for a run that starts below the row's length.
+pub const TABLE_ENTRIES_READ_PAST: usize = 1;
+
+// **Held to the shared table's bound in every build** (ADR-0069's one table): a kernel that reads further past a row
+// than the table's slack fails to compile here, not on a card.
+const _: () = assert!(
+    tenta_cache::capacity::BlockTable::SLACK_ENTRIES
+        .checked_sub(TABLE_ENTRIES_READ_PAST)
+        .is_some(),
+    "AMD's attention reads past a row further than the block table's slack"
+);
+
 /// **Every program this backend builds, and the geometry it is dispatched with.**
 ///
 /// One list. There were two — `Stage` in the dense engine and `QwenOp` in the recurrence one — and

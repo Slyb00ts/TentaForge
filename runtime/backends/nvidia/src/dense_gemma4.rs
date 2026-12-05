@@ -594,8 +594,8 @@ impl DenseEngine {
     /// memory mapped as table rows name blocks, as the Llama-family program's are.
     ///
     /// # Errors
-    /// A card without the program's `F16` projection (sm_86 only, refused by name at the load's admission and its
-    /// placement, `plugin::placement::gemma4_card_refusal`), metadata that is not a Gemma 4 text block this
+    /// A card without the program's `F16` projection (sm_86 and sm_121a have it; refused by name at the load's admission
+    /// and its placement, `plugin::placement::gemma4_card_refusal`), metadata that is not a Gemma 4 text block this
     /// program reads (one key/value head, a full layer at a whole row, whole 256-column steps), a source missing or of
     /// another encoding or size, limits that hold no step, or a driver refusal.
     #[allow(clippy::too_many_lines)]

@@ -36,6 +36,24 @@ use crate::shape::{
     ENCODER_TILE_ROWS, EncoderAttentionShape, GEMMA4_ATTENTION_WIDTHS, Gemma4AttentionShape,
 };
 
+/// **How many entries past a row's last mapped block the Apple GPU's attention reads in a block table** (the bound
+/// `tenta_cache::BlockTable::SLACK_ENTRIES` holds every backend to): none. `attention_decode` (kernels.metal) walks
+/// `position < positions` exactly; `attention_prefill` and `encoder_attention_paged_f16` (kernels.metal) clamp a position
+/// to the last before its entry; the matrix-unit prompt, chunk and decode walks (kernels_mpp.metal: the FP8 stage,
+/// `chunk_scores_within`, `chunk_value_refs`, the decode partials, Gemma 4's sliding and full) clamp every position to
+/// `total_positions - 1` (`positions - 1`) before `cache.row()`, and the encoder's read ahead takes
+/// `table[min(.., last_block)]`. The drafters read their own rings, never the table.
+pub const TABLE_ENTRIES_READ_PAST: usize = 0;
+
+// **Held to the shared table's bound in every build** (ADR-0069's one table): a kernel that reads further past a row
+// than the table's slack fails to compile here, not on a card.
+const _: () = assert!(
+    tenta_cache::capacity::BlockTable::SLACK_ENTRIES
+        .checked_sub(TABLE_ENTRIES_READ_PAST)
+        .is_some(),
+    "the Apple GPU's attention reads past a row further than the block table's slack"
+);
+
 /// The source every kernel compiles from, at run time.
 pub const KERNEL_SOURCE: &str = include_str!("kernels.metal");
 

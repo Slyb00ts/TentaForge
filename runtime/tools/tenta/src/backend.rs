@@ -1011,7 +1011,7 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
             // the CPU's switch here; the Apple GPU's is read with its others below
             Instrumented::CpuAndAppleGpu => match known.name {
                 "stage-times" => tenta_backend_cpu::diagnostics::stage_times(),
-                // one switch for the CPU's engine and the Apple GPU's, which writes through the same module
+                // one switch for the CPU's engine, the Apple GPU's and AMD's, which write through the same module
                 "gemma4-layers" => tenta_backend_cpu::gemma4_layers::enable(
                     list.text(known.name)
                         .map(std::path::PathBuf::from)
@@ -2553,7 +2553,7 @@ pub(crate) fn apple_tested_pass(
 /// backend's longest pass (1,024 rows) for a model of Gemma 4's text family, served on one card
 /// (`one_card`: no span, no member). `classes` is the one model's own (a server of several models resolves each
 /// model's precision and pass over its own class, `configure_precision`), so the pass is the model's whatever it is
-/// served beside. A row's bits do not depend on the pass that holds it or where in the pass it lies (`sm86_gemma4_step`:
+/// served beside. A row's bits do not depend on the pass that holds it or where in the pass it lies (`gemma4_step`:
 /// `a_rows_bits_do_not_depend_on_the_pass`, `a_rows_bits_do_not_depend_on_where_the_passes_are_cut`), so each pass
 /// reads every weight once for four times the rows and the products run on taller tiles: on the 3090, served cold, 2K
 /// 0.1126 -> 0.0960 s, 8K 0.4504 -> 0.3853 s, 32K 2.1402 -> 1.8677 s to the first token, the texts the same and the

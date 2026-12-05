@@ -1,9 +1,9 @@
 // =============================================================================
-// File: sm86_q4_0_product.rs
+// File: q4_0_product.rs
 // Description: The Q4_0 product on a card answers the CPU Gemma 4 oracle bit for bit: the activation quantiser's codes and
 //              scales, the matrix-vector product at every token count it is built for, and the dense engine's tile
 //              product (`kquant_gemm::q40_gemm`) at every tiling, on Gemma 4 E2B's shapes and ragged ones.
-// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_q4_0_product -- --ignored --test-threads=1
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test q4_0_product -- --ignored --test-threads=1
 // =============================================================================
 
 #![cfg(any(target_os = "linux", windows))]

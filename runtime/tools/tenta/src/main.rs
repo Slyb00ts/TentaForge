@@ -613,7 +613,7 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      stage-times  the hybrid engine prints each pass's host time per stage (the
                        products by kind, attention, convolution, delta rule, norms, residuals,
                        head) against the pass's wall
-                     gemma4-layers=<dir>  (the CPU and the Apple GPU) Gemma 4's residual stream after
+                     gemma4-layers=<dir>  (the CPU, the Apple GPU and AMD) Gemma 4's residual stream after
                        each layer's attention sum and output, the rows each pass answers, one file a
                        pass in <dir>
                      gemma4-layers-against=<dir>  with gemma4-layers, each layer's distance from the

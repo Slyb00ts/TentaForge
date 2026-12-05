@@ -84,7 +84,7 @@ const GB10_PROMPT_ROWS: u32 = 128;
 /// The `Q4_0` prompt tiling (Gemma 4's products, [`kquant_gemm::q40_gemm`]) above [`Q40_PROMPT_ROWS`] tokens: four row
 /// tiles and eight token groups a block. At 1,024 tokens on an RTX 3090 it runs E2B's six product shapes at 71.7 to 80.5
 /// TOPS against 63.3 to 71.0 for the default tiling (`evidence/TF-P02-104/nvidia-gemma4-q40-tiles-20261203.md`); at
-/// 512 the two are even. Every tiling answers the same bits (`tests/sm86_q4_0_product.rs`).
+/// 512 the two are even. Every tiling answers the same bits (`tests/q4_0_product.rs`).
 const Q40_PROMPT_TILING: (u32, usize) = (4, 8);
 
 /// The `Q4_0` product's token count above which it takes [`Q40_PROMPT_TILING`].

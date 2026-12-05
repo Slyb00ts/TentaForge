@@ -649,9 +649,21 @@ pub(crate) struct Gemma4Engine {
     /// **Whether a wave carries only the rows read past the last owning layer** (decision 7). Always on; a test turns
     /// it off to hold the rows read to the bits of a wave that carries every row.
     pub(crate) skip: bool,
+    /// **`--diagnostics gemma4-layers`** (`tenta_execution_artifact::gemma4_layers`): the card a wave's rows are read
+    /// into, held only where the instrument was on at the load, and the wave being read (none otherwise: no buffer,
+    /// no dispatch, no bit of any answer moves).
+    layer_rows: Option<(NativeContext, Option<LayerRows>)>,
     /// The test fault: the wave after this many more fails once its dispatches are queued.
     #[cfg(test)]
     pub(crate) fail_after_waves: Option<usize>,
+}
+
+/// **One wave's rows read layer by layer** (`--diagnostics gemma4-layers`): host memory of `[layer][stage][run][hidden]`
+/// rows, each a copy of a row the wave answers after one of a layer's stages, and the row of the state each run's row
+/// stands at now (its place in the wave, then in the kept rows past the skip).
+struct LayerRows {
+    buffer: MemoryBuffer,
+    rows: Vec<usize>,
 }
 
 /// Reads an image's sources by name, each held to its span, encoding and dimensions (the oracle's checks).
@@ -1080,6 +1092,8 @@ impl Gemma4Engine {
             lane: 0,
             chained: std::collections::VecDeque::new(),
             skip: true,
+            layer_rows: tenta_execution_artifact::gemma4_layers::on()
+                .then(|| (context.clone(), None)),
             #[cfg(test)]
             fail_after_waves: None,
         })
@@ -1762,6 +1776,37 @@ impl Gemma4Engine {
         )
     }
 
+    /// **Hands the wave's layer rows to `gemma4_layers::record`** once the wave ran (`--diagnostics gemma4-layers`;
+    /// nothing where the wave read none).
+    fn record_layer_rows(&mut self, runs: usize) -> io::Result<()> {
+        let Some((_, read)) = &mut self.layer_rows else {
+            return Ok(());
+        };
+        let Some(read) = read.take() else {
+            return Ok(());
+        };
+        let (layers, hidden) = (self.layers.len(), self.figures.hidden);
+        let values = layers * tenta_execution_artifact::gemma4_layers::STAGES * runs * hidden;
+        let rows = read.buffer.read_f32(0, values)?;
+        tenta_execution_artifact::gemma4_layers::record("amd", (layers, runs, hidden), &rows);
+        Ok(())
+    }
+
+    /// **Copies each answered run's row of `source` after `stage` of layer `ordinal`** into the wave's layer rows
+    /// (`--diagnostics gemma4-layers`; nothing where the wave reads none): the same exact copy as the skip's.
+    fn read_stage(&mut self, ordinal: usize, stage: usize, source: u64) -> io::Result<()> {
+        let Some((_, Some(read))) = &self.layer_rows else {
+            return Ok(());
+        };
+        let (target, rows) = (read.buffer.va(), read.rows.clone());
+        let stages = tenta_execution_artifact::gemma4_layers::STAGES;
+        for (run, row) in rows.iter().enumerate() {
+            let to = (ordinal * stages + stage) * rows.len() + run;
+            self.copy_row(target, to, source, *row, self.figures.hidden)?;
+        }
+        Ok(())
+    }
+
     /// **One wave**: its rows through every layer, answering the rows `deciding` names (each its run and its index in
     /// the wave), in that order, each as `draws` says: its logits, or `None` where it was picked on the card (the pick
     /// pushed to `picked`).
@@ -1866,6 +1911,32 @@ impl Gemma4Engine {
             self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
             self.scale_add(inputs, first, Some(second), count * width, scales.sum)?;
         }
+        // `--diagnostics gemma4-layers`: a wave that answers logits (not a chained pass, a staged one or a verify run's)
+        // reads its answered rows after each layer's stages into host memory
+        let reading = chain.is_none()
+            && staged.is_none()
+            && !deciding.is_empty()
+            && runs
+                .iter()
+                .all(|run| !matches!(run.logits, RowsRead::Every));
+        if let Some((context, read)) = &mut self.layer_rows {
+            *read = None;
+            if reading {
+                let bytes = self.layers.len()
+                    * tenta_execution_artifact::gemma4_layers::STAGES
+                    * deciding.len()
+                    * hidden
+                    * 4;
+                *read = Some(LayerRows {
+                    buffer: MemoryBuffer::allocate(
+                        context,
+                        (bytes as u64).next_multiple_of(4096),
+                        MemoryKind::HostData,
+                    )?,
+                    rows: deciding.iter().map(|(_, row)| *row).collect(),
+                });
+            }
+        }
         // the rows the wave holds: every row, until the skip keeps the rows read
         let (mut state, mut inputs, mut rows, mut half) = (state, inputs, count, 0_usize);
         let mut stopped = false;
@@ -1885,6 +1956,9 @@ impl Gemma4Engine {
                     }
                 }
                 (state, inputs, rows, half, cut) = (kept, kept_inputs, deciding.len(), 1, true);
+                if let Some((_, Some(read))) = &mut self.layer_rows {
+                    read.rows = (0..deciding.len()).collect();
+                }
             }
             // the next layer's attention norm chained into this layer's end, where the next layer runs on the
             // same rows (not across the skip's cut)
@@ -2040,6 +2114,7 @@ impl Gemma4Engine {
             })?;
         }
         self.flush(staged)?;
+        self.record_layer_rows(deciding.len())?;
         let vocabulary_word = u32::try_from(vocabulary)
             .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
         let mut answered = Vec::with_capacity(read);
@@ -2254,6 +2329,7 @@ impl Gemma4Engine {
         .and_then(|args| args.tiling(tile))
         .map_err(argument)?;
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
+        self.read_stage(ordinal, 0, state)?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
         self.product(gate, gate_out, rows)?;
         // (the up product reads the gate's tile and writes its own buffer)
@@ -2265,10 +2341,12 @@ impl Gemma4Engine {
             .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.product(down, projected, rows)?;
+        self.read_stage(ordinal, 1, projected)?;
         // a model with no per-layer input ends the layer on the feed-forward's sum:
         // h = (h + rms(D · …) · w_post_ffn) · layer_output_scale
         let Some((input_gate, projection, post_norm)) = per_layer_input else {
-            return self.layer_end(state, projected, (norms.4, norms.5), rows, chain);
+            self.layer_end(state, projected, (norms.4, norms.5), rows, chain)?;
+            return self.read_stage(ordinal, 2, state);
         };
         // (the input gate's tile of h written by the same dispatch)
         self.norm_tiled(state, projected, norms.4, rows, true, None)?;
@@ -2285,7 +2363,8 @@ impl Gemma4Engine {
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.product(projection, projected, rows)?;
-        self.layer_end(state, projected, (post_norm, norms.5), rows, chain)
+        self.layer_end(state, projected, (post_norm, norms.5), rows, chain)?;
+        self.read_stage(ordinal, 2, state)
     }
 
     /// **A layer's end**: `h = (h + rms(x) · w) · layer_output_scale` from the `x` at `projected` (the per-layer
