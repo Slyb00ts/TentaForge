@@ -298,8 +298,10 @@ pub(crate) const fn state_encoding(format: StateFormat) -> u32 {
 ///
 /// **The storage** (ADR-0050 amendment of 2026-12-02): `FP16`'s `parameters[1]` beside any term count, `0` every activation
 /// stored as `f32` and `1` every float value between two of the graph's steps stored as binary16 ([`Stored::F16`]); any other value
-/// is not a word and is not computed. The prompt and the decode share one storage as they share the format, and the answer says the
-/// storage as given. `f32` and `NATIVE` store as `f32`.
+/// is not a word and is not computed. Beside storage `1`, `parameters[2]` is the Conv the half storage starts at (the ADR-0050 amendment
+/// of 2026-12-04, half storage from a Conv: counted from one in the program's order, zero the whole graph; the values are the planner's
+/// `produced_from_conv`); beside storage `0` it is zero. The prompt and the decode share one storage as they share the format, and the
+/// answer says the storage as given. `f32` and `NATIVE` store as `f32`.
 ///
 /// # Errors
 /// The first required entry that is not computed.
@@ -307,7 +309,8 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
     let mut operands = crate::plugin::graph::DEFAULT_CONV_OPERANDS;
     let mut matmuls = None;
     let mut storage = Stored::F32;
-    let mut chosen: Option<(u32, u64, u64)> = None;
+    let mut half_from = 0_u32;
+    let mut chosen: Option<(u32, u64, u64, u64)> = None;
     let mut answers = Vec::with_capacity(plan.len());
     for entry in plan {
         let refuse = |why: &str| {
@@ -336,11 +339,16 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
         );
         // `FP16` is the pair road (`parameters[0]` zero), one binary16 term an operand (`1`, a speech graph's word, ADR-0050
         // amendment of 2026-12-01) or the pairs on the Convs and the MatMuls (`2`, the amendment of 2026-12-04), its activations
-        // stored as `f32` (`parameters[1]` zero) or binary16 (`1`, the amendment of 2026-12-02); no other term count or storage is
-        // computed
+        // stored as `f32` (`parameters[1]` zero) or binary16 (`1`, the amendment of 2026-12-02), the binary16 storage from the Conv
+        // `parameters[2]` names (zero the whole graph, the amendment of 2026-12-04); no other term count or storage is computed
         let computed = if activation {
             matches!(entry.encoding, Role::NATIVE | PLAN_F32)
-                || (entry.encoding == FP16 && entry.parameters[0] <= 2 && entry.parameters[1] <= 1)
+                || (entry.encoding == FP16
+                    && entry.parameters[0] <= 2
+                    && entry.parameters[1] <= 1
+                    && (entry.parameters[2] == 0
+                        || (entry.parameters[1] == 1
+                            && u32::try_from(entry.parameters[2]).is_ok())))
         } else {
             entry.encoding == Role::NATIVE
         };
@@ -363,9 +371,14 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
         if activation && entry.encoding != Role::NATIVE {
             // the term count and the storage are `FP16`'s words alone; another format ignores its parameters
             let format = if entry.encoding == FP16 {
-                (entry.encoding, entry.parameters[0], entry.parameters[1])
+                (
+                    entry.encoding,
+                    entry.parameters[0],
+                    entry.parameters[1],
+                    entry.parameters[2],
+                )
             } else {
-                (entry.encoding, 0, 0)
+                (entry.encoding, 0, 0, 0)
             };
             if chosen.is_some_and(|before| before != format) {
                 if entry.requirement == Role::REQUIRED {
@@ -396,6 +409,11 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
             } else {
                 Stored::F32
             };
+            half_from = if storage == Stored::F16 {
+                u32::try_from(entry.parameters[2]).unwrap_or(0)
+            } else {
+                0
+            };
         }
         answers.push(Role::answer(
             entry,
@@ -408,6 +426,7 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<ResolvedGraph, String> {
         operands,
         matmuls,
         storage,
+        half_from,
         answers,
     })
 }
@@ -422,6 +441,9 @@ pub(crate) struct ResolvedGraph {
     pub(crate) matmuls: Option<ConvMmaOperands>,
     /// How the arena's float values are stored.
     pub(crate) storage: Stored,
+    /// The Conv the binary16 storage starts at (`parameters[2]` beside storage `1`, the ADR-0050 amendment of 2026-12-04), zero for the
+    /// whole graph.
+    pub(crate) half_from: u32,
     /// The answer to each entry.
     pub(crate) answers: Vec<Role>,
 }
@@ -1677,6 +1699,36 @@ mod tests {
             );
             assert!(resolved.answers.iter().all(|a| !a.honoured()));
         }
+        // the Conv the binary16 storage starts at (the amendment of 2026-12-04): beside storage 1, answered as given; beside storage 0
+        // no word; and the prompt and the decode one Conv
+        let from = |requirement, storage, conv| {
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+                .map(|which| Role::request(which, requirement, FP16, [0, storage, conv, 0]))
+        };
+        let resolved = resolve_graph(&from(Role::REQUIRED, 1, 34)).expect("computed");
+        assert_eq!((resolved.storage, resolved.half_from), (Stored::F16, 34));
+        assert!(
+            resolved
+                .answers
+                .iter()
+                .all(|a| a.honoured() && a.parameters[..3] == [0, 1, 34])
+        );
+        assert_eq!(
+            resolve_graph(&from(Role::REQUIRED, 1, 0))
+                .expect("whole")
+                .half_from,
+            0
+        );
+        assert!(resolve_graph(&from(Role::REQUIRED, 0, 34)).is_err());
+        let resolved = resolve_graph(&from(Role::PREFERRED, 0, 34)).expect("preferred");
+        assert_eq!((resolved.storage, resolved.half_from), (Stored::F32, 0));
+        assert!(
+            resolve_graph(&[
+                Role::request(role::PROMPT_ACTIVATION, Role::REQUIRED, FP16, [0, 1, 34, 0]),
+                Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, FP16, [0, 1, 33, 0]),
+            ])
+            .is_err()
+        );
         // the prompt and the decode one storage: a mismatch refused when required, answered coupled when preferred
         let split = |requirement| {
             [

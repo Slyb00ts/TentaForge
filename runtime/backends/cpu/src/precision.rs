@@ -1148,4 +1148,24 @@ mod tests {
             assert!(why.contains("prompt-activation"), "{why}");
         }
     }
+
+    /// **A graph's half storage from a Conv is refused by name here** (the ADR-0050 amendment of 2026-12-04): the CPU computes no
+    /// `FP16` activation, so a required activation role with the storage word and the Conv it starts at (`[0, 1, 34, 0]`) is refused
+    /// on every resolution, naming an activation role and the parameters.
+    ///
+    /// **Mutation caught:** an activation role's parameters ignored, or a required uncomputed activation answered native.
+    #[test]
+    fn a_required_half_storage_from_a_conv_is_refused() {
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let plan = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+            .map(|which| Role::request(which, Role::REQUIRED, fp16, [0, 1, 34, 0]));
+        for refused in [resolve_plan(&plan), resolve_plan_hybrid(&plan, true)] {
+            let why = refused.expect_err("refused");
+            assert!(
+                (why.contains("prompt-activation") || why.contains("decode-activation"))
+                    && why.contains("[0, 1, 34, 0]"),
+                "{why}"
+            );
+        }
+    }
 }

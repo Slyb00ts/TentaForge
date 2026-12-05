@@ -141,11 +141,12 @@ impl Hosted {
     }
 }
 
-/// The plan of a detection graph: the operand pairs (`FP16`, no term count) and the storage word `storage`, both roles required.
-fn plan(storage: u64) -> Vec<Role> {
+/// The plan of a detection graph: the operand pairs (`FP16`, no term count), the storage word `storage` and the Conv its binary16
+/// storage starts at (`from`, zero the whole graph), both roles required.
+fn plan(storage: u64, from: u64) -> Vec<Role> {
     [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
         .into_iter()
-        .map(|which| Role::request(which, Role::REQUIRED, PLAN_FP16, [0, storage, 0, 0]))
+        .map(|which| Role::request(which, Role::REQUIRED, PLAN_FP16, [0, storage, from, 0]))
         .collect()
 }
 
@@ -171,23 +172,25 @@ struct Answers {
     took: u64,
     /// The storage word the load answered (`parameters[1]` of its activation roles).
     answered: Vec<u64>,
+    /// The Conv its binary16 storage starts at as answered (`parameters[2]`).
+    answered_from: Vec<u64>,
     /// The arena a seat the host's account charged the load (the plan's answer, ABI 69).
     arena: u64,
 }
 
-/// Loads `file` with the storage word `storage`, runs every frame of `frames` alone and then all of them in one call of as many
-/// requests, and releases it.
+/// Loads `file` with the storage word `storage` from the Conv `from` (zero the whole graph), runs every frame of `frames` alone and
+/// then all of them in one call of as many requests, and releases it.
 fn answers(
     hosted: &Hosted,
     file: &[u8],
     bindings: &[(&str, u64)],
-    storage: u64,
+    (storage, from): (u64, u64),
     frames: &[HostTensor],
 ) -> Answers {
     let loan = hosted.source();
     let source = loan.current().expect("the operation");
     let mut session = hosted.session();
-    session.set_precision_plan(plan(storage));
+    session.set_precision_plan(plan(storage, from));
     let before = hosted.device_free();
     let loaded: LoadedGraph = session
         .load_onnx(
@@ -203,7 +206,7 @@ fn answers(
         .unwrap_or_else(|failure| panic!("the load: {:?}", failure.cause));
     let took = before.saturating_sub(hosted.device_free());
     let arena = loaded.arena_bytes_per_seat();
-    let answered = loaded
+    let (answered, answered_from) = loaded
         .precision()
         .iter()
         .filter(|entry| {
@@ -214,9 +217,9 @@ fn answers(
         })
         .map(|entry| {
             assert!(entry.honoured(), "an activation role is honoured");
-            entry.parameters[1]
+            (entry.parameters[1], entry.parameters[2])
         })
-        .collect();
+        .unzip();
     let bytes_of = |run: tenta_serving::ports::GraphRun| -> Vec<Vec<u8>> {
         run.outputs
             .iter()
@@ -253,6 +256,7 @@ fn answers(
         together,
         took,
         answered,
+        answered_from,
         arena,
     }
 }
@@ -296,8 +300,8 @@ fn holds(name: &str, path: &str, bindings: &[(&str, u64)], dims: &[u64], bound: 
             bytes: frame(dims.iter().product(), &mut state),
         })
         .collect();
-    let exact = answers(&hosted, &file, bindings, 0, &frames);
-    let half = answers(&hosted, &file, bindings, 1, &frames);
+    let exact = answers(&hosted, &file, bindings, (0, 0), &frames);
+    let half = answers(&hosted, &file, bindings, (1, 0), &frames);
     hosted.close();
     // (a) the word as asked
     assert_eq!(exact.answered, [0, 0], "{name}: storage 0 answered");
@@ -410,4 +414,74 @@ fn yolo_face_half_stored_answers_alone_and_together() {
         &[1, 3, 640, 640],
         0.05,
     );
+}
+
+/// **PP-OCRv5 detection half-stored from its neck** (the ADR-0050 amendment of 2026-12-04, half storage from a Conv; the owner's decision
+/// for the GB10's row): loaded with the storage word `1` from its 34th Conv, the load answers that Conv; four images in one call on four
+/// seats are each the same bits as alone; every output is closer to the `f32`-stored load's than the whole-graph half load's is (the
+/// backbone's values keep `f32`); and its arena lies between the two loads'.
+///
+/// **Mutation.** Ignore the Conv (the cut answers the whole-graph half's bits, no closer), cut at the program's first Conv (the same), or
+/// answer the word without storing anything half (the bits equal the `f32` load's): an assertion fails.
+#[test]
+#[ignore = "opens card 0"]
+fn ppocr_detection_half_stored_from_its_neck() {
+    let path = "onnx/ppocrv5/ppocrv5_det.onnx";
+    let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
+        eprintln!("skipped: PP-OCRv5 detection is not under the test models ({path})");
+        return;
+    };
+    let bindings = [
+        ("DynamicDimension.0", 1),
+        ("DynamicDimension.1", 960),
+        ("DynamicDimension.2", 960),
+    ];
+    let hosted = Hosted::open();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let frames: Vec<HostTensor> = (0..SEATS)
+        .map(|_| HostTensor {
+            dtype: GRAPH_DTYPE_F32,
+            dims: vec![1, 3, 960, 960],
+            bytes: frame(3 * 960 * 960, &mut state),
+        })
+        .collect();
+    let exact = answers(&hosted, &file, &bindings, (0, 0), &frames);
+    let whole = answers(&hosted, &file, &bindings, (1, 0), &frames);
+    let neck = answers(&hosted, &file, &bindings, (1, 34), &frames);
+    hosted.close();
+    assert_eq!(neck.answered, [1, 1], "storage 1 answered");
+    assert_eq!(neck.answered_from, [34, 34], "the Conv answered");
+    assert_eq!(whole.answered_from, [0, 0], "the whole graph answered");
+    for (k, (alone, together)) in neck.alone.iter().zip(&neck.together).enumerate() {
+        assert!(
+            alone == together,
+            "image {k} differs between alone and together"
+        );
+    }
+    for (k, ((cut, half), exact)) in neck
+        .alone
+        .iter()
+        .zip(&whole.alone)
+        .zip(&exact.alone)
+        .enumerate()
+    {
+        assert!(cut != exact, "image {k}: the neck's values round");
+        for (port, ((c, h), e)) in cut.iter().zip(half).zip(exact).enumerate() {
+            let (from_neck, _, finite) = widest(c, e);
+            let (from_start, _, _) = widest(h, e);
+            eprintln!(
+                "image {k} output {port}: largest difference against f32, from the neck {from_neck:e}, the whole graph {from_start:e}"
+            );
+            assert!(finite, "image {k} output {port} is finite");
+            assert!(
+                from_neck < from_start,
+                "image {k} output {port}: the neck's cut is no closer to f32 ({from_neck} against {from_start})"
+            );
+        }
+    }
+    eprintln!(
+        "arena a seat: f32 {}, from the neck {}, the whole graph {}",
+        exact.arena, neck.arena, whole.arena
+    );
+    assert!(whole.arena <= neck.arena && neck.arena <= exact.arena);
 }

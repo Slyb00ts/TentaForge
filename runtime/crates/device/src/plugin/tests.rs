@@ -34131,12 +34131,13 @@ fn a_unit_plan_for_another_profile_and_unasked_unit_tiers_fence_in_both_modes() 
     fixture::configure(Behaviour::conforming());
 }
 
-/// **An activation role carries two words** (ADR-0050 amendments of 2026-12-01 and 2026-12-02): `parameters[0]` the operand terms
-/// and `parameters[1]` a graph's activation storage cross in a plan and in an honoured answer. The storage is `0` or `1`, and `1`
-/// only beside `FP16`: a storage of `2`, a storage of `1` beside `f32` and a third word are refused, in a plan and in an answer.
+/// **An activation role carries three words** (ADR-0050 amendments of 2026-12-01, 2026-12-02 and 2026-12-04): `parameters[0]` the
+/// operand terms, `parameters[1]` a graph's activation storage and `parameters[2]` the Conv its binary16 storage starts at cross in a
+/// plan and in an honoured answer. The storage is `0` or `1`, and `1` only beside `FP16`; the Conv stands only beside storage `1` and
+/// fits 32 bits; a fourth word is refused, in a plan and in an answer.
 ///
-/// **Mutation.** Keep one meaningful parameter for the activation roles (the storage word is refused before it reaches a backend),
-/// admit a third, admit a storage past `1`, or admit storage `1` beside another encoding: this fails.
+/// **Mutation.** Keep two meaningful parameters for the activation roles (the Conv is refused before it reaches a backend), admit a
+/// fourth, admit a storage past `1`, admit storage `1` beside another encoding, or admit a Conv beside storage `0`: this fails.
 #[test]
 fn an_activation_role_carries_its_terms_and_its_storage() {
     use crate::plugin::repr::{
@@ -34147,7 +34148,7 @@ fn an_activation_role_carries_its_terms_and_its_storage() {
         precision_role::PROMPT_ACTIVATION,
         precision_role::DECODE_ACTIVATION,
     ] {
-        assert_eq!(precision_role::meaningful_parameters(role), Some(2));
+        assert_eq!(precision_role::meaningful_parameters(role), Some(3));
     }
     let plan = |parameters| {
         [
@@ -34184,7 +34185,11 @@ fn an_activation_role_carries_its_terms_and_its_storage() {
         )
     });
     assert!(admit_precision_answer(&stored, &dropped, function).is_err());
-    assert!(admit_precision_plan(&plan([0, 1, 1, 0]), function).is_err());
+    // the Conv the storage starts at, beside storage 1 alone
+    assert!(admit_precision_plan(&plan([0, 1, 34, 0]), function).is_ok());
+    assert!(admit_precision_plan(&plan([0, 0, 34, 0]), function).is_err());
+    assert!(admit_precision_plan(&plan([0, 1, 1 << 32, 0]), function).is_err());
+    assert!(admit_precision_plan(&plan([0, 1, 0, 1]), function).is_err());
     // the storage word's values: 0 and 1 only, and 1 only beside FP16
     assert!(admit_precision_plan(&plan([0, 0, 0, 0]), function).is_ok());
     assert!(admit_precision_plan(&plan([1, 1, 0, 0]), function).is_ok());

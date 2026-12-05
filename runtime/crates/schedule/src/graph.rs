@@ -4339,6 +4339,33 @@ enum Fit {
     Before,
 }
 
+/// **The values a half storage from a Conv may store as binary16** (the ADR-0050 amendment of
+/// 2026-12-04, half storage from a Conv): the results of the program's nodes from its `first`-th
+/// Conv on, counted from one in the program's order (a `ConvTranspose` is no Conv); `first` zero is
+/// every node's result, the whole graph. A program of fewer Convs answers none, so its values keep
+/// their dtype's width. A backend half-stores only values of this set that its own rule stores as
+/// binary16; the cut is a measured row of a profile, so every backend that computes the word reads
+/// the same values.
+#[must_use]
+pub fn produced_from_conv(program: &GraphProgram, first: u32) -> std::collections::BTreeSet<u32> {
+    let start = if first == 0 {
+        Some(0)
+    } else {
+        program
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| matches!(node.op, GraphOp::Conv { .. }))
+            .nth(first as usize - 1)
+            .map(|(at, _)| at)
+    };
+    start
+        .and_then(|start| program.nodes.get(start..))
+        .map_or_else(std::collections::BTreeSet::new, |nodes| {
+            nodes.iter().map(|node| node.result).collect()
+        })
+}
+
 /// **Whether two values' dimensions hold the same elements in the same order**: equal once every
 /// axis of extent one is left out (row-major, an axis of one moves no element). A dimension that is
 /// an expression is compared as it is written, never evaluated.

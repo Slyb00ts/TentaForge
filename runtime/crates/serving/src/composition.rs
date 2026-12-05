@@ -299,7 +299,8 @@ pub fn activation_versions(
 /// **The activation storage** (`parameters[1]`, ADR-0050 amendment of 2026-12-02): a nonzero storage word is hashed after the
 /// operand terms (the terms then written even where they are zero, so no pair of words spells another), and a half-stored graph
 /// shares no pin or golden with the `f32`-stored road; a storage of `0` hashes nothing, so every pin written before the word is
-/// unchanged and `COMPOSITION_VERSION` does not move.
+/// unchanged and `COMPOSITION_VERSION` does not move. The Conv a half storage starts at (`parameters[2]`, the amendment of
+/// 2026-12-04) is hashed after the storage where it is nonzero, so a graph half-stored from a Conv shares no pin with the whole graph's.
 ///
 /// # Errors
 ///
@@ -328,15 +329,24 @@ pub fn graph_conv_configuration(
     }
     // one binary16 term an operand (ADR-0050 amendment of 2026-12-01) and the pairs on the MatMuls too (the amendment of
     // 2026-12-04) answer other bits than the pairs: a nonzero term count is hashed; the pair road's zero keeps the pin it always had
-    let (terms, storage) = plan
+    let (terms, storage, from) = plan
         .iter()
         .find(|entry| entry.role == precision_role::PROMPT_ACTIVATION)
-        .map_or((0, 0), |entry| (entry.parameters[0], entry.parameters[1]));
+        .map_or((0, 0, 0), |entry| {
+            (
+                entry.parameters[0],
+                entry.parameters[1],
+                entry.parameters[2],
+            )
+        });
     if terms != 0 || storage != 0 {
         writer.u64(terms);
     }
     if storage != 0 {
         writer.u64(storage);
+        if from != 0 {
+            writer.u64(from);
+        }
     }
     let schema = SchemaId::new(GRAPH_CONV_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
     writer.hash(schema).map_err(hashing)
@@ -617,19 +627,23 @@ mod tests {
     const PAIRS_PIN: &str = "5ce0180dac0894cc484a8438ace277420c8a3ec487abbf602621c65059482213";
     /// One term's pin, likewise.
     const ONE_TERM_PIN: &str = "150519cb77668321690705d4e40e1355b4b899c76aee52b440ed8ba528879f7f";
+    /// The pairs stored in half over the whole graph, as the function wrote it before it read the Conv a storage starts at.
+    const PAIRS_HALF_PIN: &str = "85f363afcfd1a8a8de0933961489da796eee9601e550869f1f6cae1e75cc85c3";
 
     /// **A half-stored graph has a pin of its own, and storage `0` keeps every pin it had** (ADR-0050 amendment of 2026-12-02):
     /// the storage word `0` hashes nothing, so the pairs' and the one-term pins are those written before the word (frozen below as
     /// the hex of the hashes this function gave before it read the word); the storage word `1` beside either term count is a pin
     /// that differs from both counts' `f32`-stored pins and from each other.
     ///
-    /// **Mutation.** Hash the storage word where it is `0`, leave it out where it is `1`, or write it without the terms (the pairs
-    /// stored in half then spell one term stored in `f32`): a row below fails.
+    /// The Conv a half storage starts at (the amendment of 2026-12-04) is a pin of its own a Conv, and zero keeps the whole graph's.
+    ///
+    /// **Mutation.** Hash the storage word where it is `0`, leave it out where it is `1`, write it without the terms (the pairs
+    /// stored in half then spell one term stored in `f32`), hash the Conv where it is zero, or leave it out: a row below fails.
     #[test]
     fn a_half_stored_graph_has_a_pin_of_its_own_and_storage_zero_keeps_the_pin() {
         let configuration = pins().configuration().clone();
         let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
-        let pin = |terms: u64, storage: u64| {
+        let pin_from = |terms: u64, storage: u64, from: u64| {
             let plan = [
                 precision_role::PROMPT_ACTIVATION,
                 precision_role::DECODE_ACTIVATION,
@@ -639,11 +653,12 @@ mod tests {
                     which,
                     PrecisionRoleRepr::PREFERRED,
                     fp16,
-                    [terms, storage, 0, 0],
+                    [terms, storage, from, 0],
                 )
             });
             graph_conv_configuration(&configuration, &plan).expect("pin")
         };
+        let pin = |terms: u64, storage: u64| pin_from(terms, storage, 0);
         let hex = |hash: &ContentHash| {
             hash.digest()
                 .iter()
@@ -661,6 +676,13 @@ mod tests {
             assert_ne!(half, &configuration);
         }
         assert_ne!(pairs_half, one_term_half);
+        // a half storage from a Conv (the amendment of 2026-12-04): a pin of its own a Conv; the whole graph's (zero) is the pin the
+        // storage word had before the Conv was read
+        assert_eq!(hex(&pairs_half), PAIRS_HALF_PIN);
+        let neck = pin_from(0, 1, 34);
+        assert_ne!(neck, pairs_half);
+        assert_ne!(neck, pin(0, 0));
+        assert_ne!(neck, pin_from(0, 1, 33));
     }
 
     /// **An encoder's attention precision is part of its pins**: half-precision attention beside a format the model computes

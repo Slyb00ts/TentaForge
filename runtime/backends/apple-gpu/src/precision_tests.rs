@@ -743,6 +743,13 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
             .map(|which| Role::request(which, requirement, PLAN_FP16, [1, 1, 0, 0]))
     };
     assert!(resolve_graph_plan_on(&stored(Role::REQUIRED)).is_err());
+    // the Conv a half storage starts at (the amendment of 2026-12-04) stands only beside storage 1: refused where required
+    for terms in [0, 1] {
+        let from = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+            .map(|which| Role::request(which, Role::REQUIRED, PLAN_FP16, [terms, 1, 34, 0]));
+        let refusal = resolve_graph_plan_on(&from).expect_err("the Conv is not computed");
+        assert!(refusal.contains("prompt-activation"), "{refusal}");
+    }
     let (terms, answers) = resolve_graph_plan_on(&stored(Role::PREFERRED)).expect("preferred");
     assert_eq!(terms, 0);
     assert!(answers.iter().all(|a| (a.encoding, a.parameters, a.reason)

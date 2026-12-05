@@ -1720,4 +1720,22 @@ mod tests {
         .expect("preferred");
         assert_eq!(answers[0].encoding, Role::NATIVE);
     }
+
+    /// **A graph's half storage from a Conv is refused by name here** (the ADR-0050 amendment of 2026-12-04): AMD computes no
+    /// `FP16` activation, so a required activation role with the storage word and the Conv it starts at (`[0, 1, 34, 0]`) is refused,
+    /// naming the role, and a preferred one answered native.
+    ///
+    /// **Mutation caught:** a required uncomputed prompt activation run as the exact one.
+    #[test]
+    fn a_required_half_storage_from_a_conv_is_refused() {
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let plan = |requirement| {
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+                .map(|which| Role::request(which, requirement, fp16, [0, 1, 34, 0]))
+        };
+        let why = resolve_plan(&plan(Role::REQUIRED), None).expect_err("refused");
+        assert!(why.contains("prompt-activation"), "{why}");
+        let (_, answers) = resolve_plan(&plan(Role::PREFERRED), None).expect("preferred");
+        assert!(answers.iter().all(|answer| answer.encoding == Role::NATIVE));
+    }
 }

@@ -835,15 +835,29 @@ const SIXTEEN_BIT_CONV_PROFILES: &[&str] =
 /// not lose. The same profile on a target with no row keeps its `f32`-stored default (the pairs of
 /// [`SIXTEEN_BIT_CONV_PROFILES`] where that list names it).
 ///
-/// - `yolo-face-v1` on NVIDIA's sm_121a (the GB10): the guard held, the worst box 0.733 px against a 2 px bar
+/// A row's third column is the Conv its half storage starts at (`parameters[2]`, the ADR-0050 amendment of 2026-12-04, half
+/// storage from a Conv: counted from one in the program's order, zero the whole graph): the values before it keep `f32`.
+///
+/// - `yolo-face-v1` on NVIDIA's sm_121a (the GB10), the whole graph: the guard held, the worst box 0.733 px against a 2 px bar
 ///   (`evidence/TF-P02-104/gb10-half-storage-yolox-pose-face-20261202.md`); served at 22e30c2a0, half against the pairs,
 ///   +2.5 % on the means at one client with the graph run 8 % shorter, +19 % at 8 clients and +27 % at 32
 ///   (`evidence/TF-P02-104/gb10-half-storage-face-listed-20261202.md`).
+/// - `ppocr-det-v1` on sm_121a from its 34th Conv, the neck's first (the owner's decision of 2026-12-04): the neck and the head
+///   half-stored, the backbone `f32`, whose first sixteen Convs drive the OCR route's CER. The guard held: CER 0.0013 % against
+///   0.01 %, no count differs on either route, the worst box 3.06 px. Served at eight and thirty-two clients 1.13 to 1.19 times
+///   the `f32`-stored road, 1.00 to 1.01 times TensorRT FP16 at eight and 1.05 to 1.09 at thirty-two
+///   (`evidence/TF-P02-104/gb10-ppocr-half-stages-20261204.md`, section 4).
 ///
-/// sm_86, sm_89, AMD and the Apple GPU take a row only after their own guard and served A/B; the YOLOX, PP-OCR detection and
-/// pose profiles missed their guards on the GB10 and take none. Only the backends sent a graph plan ([`sends_graph_plan`]) see
-/// the word, and one that does not read it answers storage `0`.
-const HALF_ACTIVATION_PROFILES: &[(&str, &str)] = &[("yolo-face-v1", "sm121a")];
+/// sm_86, sm_89, AMD and the Apple GPU take a row only after their own guard and served A/B; the YOLOX and pose profiles missed
+/// their guards on the GB10 and take none. Only the backends sent a graph plan ([`sends_graph_plan`]) see the word, and one that
+/// does not read it answers storage `0`.
+const HALF_ACTIVATION_PROFILES: &[(&str, &str, u64)] = &[
+    ("yolo-face-v1", "sm121a", 0),
+    ("ppocr-det-v1", "sm121a", PPOCR_DET_NECK_CONV),
+];
+
+/// PP-OCRv5 detection's neck begins at its 34th Conv (the first lateral Conv on the backbone's outputs, ONNX node 364 of 526).
+const PPOCR_DET_NECK_CONV: u64 = 34;
 
 /// **The storage word of a half-stored graph** (ADR-0050 amendment of 2026-12-02, item 1): the activation roles' `parameters[1]`
 /// beside `FP16`; `0` (`f32`) is every other plan's.
@@ -885,13 +899,15 @@ fn graph_plan_listing(
     profile: Option<&str>,
     target: Option<&str>,
     options: &Options,
-    half_stored: &[(&str, &str)],
+    half_stored: &[(&str, &str, u64)],
 ) -> Vec<Role> {
-    let stored_half = profile.zip(target).is_some_and(|(name, on)| {
+    let listed = profile.zip(target).and_then(|(name, on)| {
         half_stored
             .iter()
-            .any(|(listed, row)| *listed == name && *row == on)
+            .find(|(listed, row, _)| *listed == name && *row == on)
+            .map(|(_, _, from)| *from)
     });
+    let stored_half = listed.is_some();
     let sixteen =
         stored_half || profile.is_some_and(|name| SIXTEEN_BIT_CONV_PROFILES.contains(&name));
     let (requirement, encoding) = if options.umbrella == Some(Umbrella::Exact) {
@@ -901,12 +917,13 @@ fn graph_plan_listing(
     } else {
         (Role::PREFERRED, F32_ACTIVATION)
     };
-    stored_roles(requirement, encoding, 0, stored_half, options)
+    stored_roles(requirement, encoding, 0, listed, options)
 }
 
 /// **A graph's two activation roles with their storage word**: `encoding` and its operand `terms` as the graph's plan chose
 /// them, the storage word `1` beside `FP16` where the operator wrote `--activation-storage half` or, nothing written, where a
-/// row lists the profile on the load's target (`listed`); `--activation-storage f32` writes `0` everywhere. The word stands
+/// row lists the profile on the load's target (`listed`, the Conv its storage starts at, written as `parameters[2]`: the ADR-0050
+/// amendment of 2026-12-04; a written `half` is the whole graph, `0`); `--activation-storage f32` writes `0` everywhere. The word stands
 /// only beside `FP16`: an `f32` plan is left as it is, so `half` never moves a graph's products to half precision too. A
 /// written `half` that reaches the plan makes the whole entry required, its format with it, so a backend that does not
 /// compute it refuses the load by name.
@@ -914,22 +931,24 @@ fn stored_roles(
     requirement: u32,
     encoding: u32,
     terms: u64,
-    listed: bool,
+    listed: Option<u64>,
     options: &Options,
 ) -> Vec<Role> {
-    let half = encoding == FP16
-        && match options.activation_storage {
-            Some(ActivationStorage::Half) => true,
-            Some(ActivationStorage::F32) => false,
+    // the Conv the half storage starts at: a row's own where nothing is written, the whole graph under a written `half`
+    let from = (encoding == FP16)
+        .then_some(match options.activation_storage {
+            Some(ActivationStorage::Half) => Some(0),
+            Some(ActivationStorage::F32) => None,
             None => listed,
-        };
-    let requirement = if half && options.activation_storage.is_some() {
+        })
+        .flatten();
+    let requirement = if from.is_some() && options.activation_storage.is_some() {
         Role::REQUIRED
     } else {
         requirement
     };
-    let storage = if half { HALF_ACTIVATION_STORAGE } else { 0 };
-    activation_roles(requirement, encoding, [terms, storage, 0, 0])
+    let (storage, from) = from.map_or((0, 0), |from| (HALF_ACTIVATION_STORAGE, from));
+    activation_roles(requirement, encoding, [terms, storage, from, 0])
 }
 
 /// **The plan a graph load under `realization` on `target` is sent** ([`graph_plan`] where [`sends_graph_plan`], else none;
@@ -1046,13 +1065,13 @@ fn speech_plan_of(operands: SpeechOperands, options: &Options) -> Vec<Role> {
     }
     // no speech graph is listed among the half-stored profiles: only a written `--activation-storage half` stores one in half
     match operands {
-        SpeechOperands::Exact => stored_roles(Role::PREFERRED, F32_ACTIVATION, 0, false, options),
-        SpeechOperands::Pairs => stored_roles(Role::PREFERRED, FP16, 0, false, options),
+        SpeechOperands::Exact => stored_roles(Role::PREFERRED, F32_ACTIVATION, 0, None, options),
+        SpeechOperands::Pairs => stored_roles(Role::PREFERRED, FP16, 0, None, options),
         SpeechOperands::PairsOnBoth => {
-            stored_roles(Role::PREFERRED, FP16, PAIRS_ON_BOTH, false, options)
+            stored_roles(Role::PREFERRED, FP16, PAIRS_ON_BOTH, None, options)
         }
         SpeechOperands::OneTerm => {
-            stored_roles(Role::PREFERRED, FP16, ONE_OPERAND_TERM, false, options)
+            stored_roles(Role::PREFERRED, FP16, ONE_OPERAND_TERM, None, options)
         }
     }
 }
@@ -2704,14 +2723,29 @@ mod tests {
             umbrella: Some(Umbrella::Exact),
             ..Options::default()
         };
-        let listed = [("ppocr-det-v1", "sm86"), ("yunet-v1", "sm89")];
-        // a listed row: half products with the storage word, whether or not its products were half before
-        for (name, on) in listed {
+        let listed = [("ppocr-det-v1", "sm86", 34), ("yunet-v1", "sm89", 0)];
+        // a listed row: half products with the storage word and the row's Conv, whether or not its products were half before
+        for (name, on, from) in listed {
             let plan = super::graph_plan_listing(Some(name), Some(on), &default, &listed);
             assert_eq!(
                 words(&plan),
-                vec![(Role::PREFERRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
+                vec![(Role::PREFERRED, FP16, [0, HALF_ACTIVATION_STORAGE, from, 0]); 2],
                 "{name} on {on}"
+            );
+            // a written `half` is the whole graph, the row's Conv or not
+            let written = Options {
+                activation_storage: Some(ActivationStorage::Half),
+                ..Options::default()
+            };
+            assert_eq!(
+                words(&super::graph_plan_listing(
+                    Some(name),
+                    Some(on),
+                    &written,
+                    &listed
+                )),
+                vec![(Role::REQUIRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
+                "{name} on {on}: a written half"
             );
             assert!(
                 tenta_serving::plugin::admit_precision_plan(
@@ -2831,7 +2865,7 @@ mod tests {
             vec![(Role::REQUIRED, F32_ACTIVATION, [0; 4]); 2],
             "exact"
         );
-        for unlisted in ["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yunet-v1"] {
+        for unlisted in ["yolox-v1", "yolo-pose-v1", "yunet-v1"] {
             assert_eq!(
                 super::graph_plan_of(Some(unlisted), gb10, &default)[0].parameters[1],
                 0,
@@ -2839,7 +2873,7 @@ mod tests {
             );
         }
         // the invariant of every row: a detection profile the pairs list names, a target the host keys, planned through the road
-        for (index, (name, on)) in HALF_ACTIVATION_PROFILES.iter().enumerate() {
+        for (index, (name, on, from)) in HALF_ACTIVATION_PROFILES.iter().enumerate() {
             assert!(
                 tenta_serving::graph::DETECTION_PROFILES
                     .iter()
@@ -2856,13 +2890,14 @@ mod tests {
                 "{name}: {on} is a target's key"
             );
             assert!(
-                !HALF_ACTIVATION_PROFILES[..index].contains(&(*name, *on)),
+                !HALF_ACTIVATION_PROFILES[..index]
+                    .iter()
+                    .any(|(other, row, _)| other == name && row == on),
                 "{name} on {on} is one row"
             );
-            assert_eq!(
-                super::graph_plan_of(Some(name), Some(on), &default)[0].parameters[1],
-                HALF_ACTIVATION_STORAGE
-            );
+            let planned = super::graph_plan_of(Some(name), Some(on), &default)[0].parameters;
+            assert_eq!(planned[1], HALF_ACTIVATION_STORAGE);
+            assert_eq!(planned[2], *from, "{name} on {on}: the row's Conv");
         }
     }
 
@@ -2960,7 +2995,7 @@ mod tests {
             .is_err()
         );
         let default = Options::default();
-        let listed = [("ppocr-det-v1", "sm121a")];
+        let listed = [("ppocr-det-v1", "sm121a", 34)];
         let gb10 = Some("sm121a");
         for name in ["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"] {
             assert_eq!(

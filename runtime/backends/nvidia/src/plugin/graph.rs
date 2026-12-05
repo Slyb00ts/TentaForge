@@ -69,7 +69,7 @@ use tenta_schedule::graph::{
     GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, NodeStep, PadFold, PadFolding, PlacedCopy,
     PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations, compose_copies,
     concat_part_run, fold_channel_norms, fold_pads, fuse_views, group_steps, place_copies,
-    plan_stated_steps, resize_linear_axis, slice_run,
+    plan_stated_steps, produced_from_conv, resize_linear_axis, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -459,8 +459,9 @@ fn plan_of(
     weight_offsets: Vec<u64>,
     rules: Rules,
     target: Target,
-    storage: kernels::Stored,
+    storage: impl Into<ArenaStorage>,
 ) -> Result<Plan, NvidiaGraphError> {
+    let storage = storage.into();
     // a table's values live in the seat's copy of the inputs, which no output is read from
     if byte_ports
         .iter()
@@ -583,6 +584,25 @@ struct ListPlan {
 /// What a chain runs of a dispatch is judged at the largest and at the smallest extents the load admits, and a group is taken only where
 /// both give the same chain: the decision is the load's, for every binding.
 ///
+/// **How a load's arena stores its float values**: the storage word's width (the ADR-0050 amendment of 2026-12-02) and, under
+/// binary16, the Conv it starts at (`from_conv`, the amendment of 2026-12-04: counted from one in the program's order, zero the whole
+/// graph; the values are the planner's [`produced_from_conv`]). Values before the cut keep their dtype's width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArenaStorage {
+    pub(crate) width: kernels::Stored,
+    pub(crate) from_conv: u32,
+}
+
+impl From<kernels::Stored> for ArenaStorage {
+    /// A width over the whole graph.
+    fn from(width: kernels::Stored) -> Self {
+        Self {
+            width,
+            from_conv: 0,
+        }
+    }
+}
+
 /// **The stored width** (the ADR-0045 amendment of 2026-12-02, stored width): under `storage` [`kernels::Stored::F16`] every dispatch of each
 /// list handed to the planner that writes a value of [`half_values`] still in the arena states `stored_width: Some(2)` ([`state_widths`]),
 /// and no other states anything; under `f32` no dispatch states a width and the plan is the one before the word, byte for byte. A half list
@@ -597,11 +617,20 @@ fn plan_graph_list(
     program: &GraphProgram,
     fused: &mut FusedProgram,
     rules: Rules,
-    storage: kernels::Stored,
+    storage: ArenaStorage,
 ) -> Result<ListPlan, NvidiaGraphError> {
     let views = views_of(program, fused);
-    let half_roots = if storage == kernels::Stored::F16 {
-        half_values(program, &fused.arena, &views)
+    let half_roots = if storage.width == kernels::Stored::F16 {
+        let half = half_values(program, &fused.arena, &views);
+        if storage.from_conv == 0 {
+            half
+        } else {
+            // half storage from a Conv (the ADR-0050 amendment of 2026-12-04): the planner's values from it on
+            let from = produced_from_conv(program, storage.from_conv);
+            half.into_iter()
+                .filter(|value| from.contains(value))
+                .collect()
+        }
     } else {
         BTreeSet::new()
     };
@@ -3373,9 +3402,10 @@ struct Load {
     /// The operands the matrix unit multiplies (a one-group Conv's and a MatMul's), each `None` for the exact `f32` kernels (the plan's
     /// activation role, set between the begin and the first chunk).
     operands: GraphOperands,
-    /// How the plan stores the arena's float values (the activation roles' storage word, ADR-0050 amendment of 2026-12-02): `f32` from
-    /// the begin, binary16 where the precision plan asks for it, and then the load's plan is the half one ([`set_precision_plan`]).
-    storage: kernels::Stored,
+    /// How the plan stores the arena's float values (the activation roles' storage word, ADR-0050 amendment of 2026-12-02, and the Conv
+    /// it starts at, the amendment of 2026-12-04): `f32` from the begin, binary16 where the precision plan asks for it, and then the
+    /// load's plan is the half one ([`set_precision_plan`]).
+    storage: ArenaStorage,
     /// The device bytes charged to the card's graph account for this load's own seats' buffers; the weights span is
     /// charged once, in [`Span`], to the load that allocated it.
     charge: u64,
@@ -3749,7 +3779,7 @@ pub(crate) fn begin(
                 conv: DEFAULT_CONV_OPERANDS,
                 matmul: None,
             },
-            storage: kernels::Stored::F32,
+            storage: kernels::Stored::F32.into(),
             charge: seats_charge,
             ledger,
             span: span_id,
@@ -3927,10 +3957,15 @@ pub(crate) fn set_precision_plan(
         operands,
         matmuls,
         storage,
+        half_from,
         answers,
     } = match super::precision::resolve_graph(plan) {
         Ok(resolved) => resolved,
         Err(why) => return Ok(Err(why)),
+    };
+    let storage = ArenaStorage {
+        width: storage,
+        from_conv: half_from,
     };
     if storage != record.storage {
         let planned = plan_of(

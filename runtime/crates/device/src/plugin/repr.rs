@@ -6595,8 +6595,9 @@ pub mod precision_role {
     #[must_use]
     pub const fn meaningful_parameters(role: u32) -> Option<usize> {
         Some(match role {
-            // the operand terms and (ADR-0050 amendment of 2026-12-02) a graph's activation storage
-            PROMPT_ACTIVATION | DECODE_ACTIVATION => 2,
+            // the operand terms, (ADR-0050 amendment of 2026-12-02) a graph's activation storage and (the amendment of
+            // 2026-12-04) the Conv its binary16 storage starts at
+            PROMPT_ACTIVATION | DECODE_ACTIVATION => 3,
             VOCABULARY_HEAD | ATTENTION_ACCUMULATE => 1,
             // The pass, and in an answer the grid a reused prefix may end on (zero: the pass;
             // ADR-0052 amendment). A request names the pass only.
@@ -6768,13 +6769,17 @@ impl PrecisionRoleRepr {
 
     /// **The one spelling of a graph's activation storage** (ADR-0050 amendment of 2026-12-02): an activation role's
     /// `parameters[1]` is `0` (`f32`) or `1` (binary16), and `1` only beside `FP16`; any other value is not a word.
+    /// `parameters[2]` is the Conv the binary16 storage starts at (the amendment of 2026-12-04: counted from one, zero the whole
+    /// graph, at most `u32::MAX`), and stands only beside storage `1`.
     fn admit_activation_storage(&self, function: GroupFunction) -> PluginResult<()> {
         if matches!(
             self.role,
             precision_role::PROMPT_ACTIVATION | precision_role::DECODE_ACTIVATION
         ) && (self.parameters[1] > 1
             || (self.parameters[1] == 1
-                && self.encoding != tenta_core_types::encoding_code::PLAN_FP16))
+                && self.encoding != tenta_core_types::encoding_code::PLAN_FP16)
+            || (self.parameters[2] != 0
+                && (self.parameters[1] != 1 || u32::try_from(self.parameters[2]).is_err())))
         {
             return Err(PluginRefusal::MalformedBuffer { function });
         }
