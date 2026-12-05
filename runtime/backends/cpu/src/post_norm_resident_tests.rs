@@ -373,7 +373,13 @@ fn a_small_post_norm_encoder_answers_its_rows_through_the_encode_word() {
         let backend = executor::backend();
         let load = backend.residents().models[&resident.model.0.raw];
         let row = &backend.residents().loads[&load];
-        let charged = workspace_charge(&image.snapshot.shape, window, PAGE).expect("charged");
+        // the load charged the host's own page (16 KiB on an Apple CPU), not the table tests' 4 KiB
+        let charged = workspace_charge(
+            &image.snapshot.shape,
+            window,
+            crate::placement::page_bytes(),
+        )
+        .expect("charged");
         assert_eq!(row.positions, window as usize);
         assert_eq!(
             (row.workspace_reserved, row.workspace_backed),
@@ -471,7 +477,12 @@ fn a_small_post_norm_encoder_answers_its_rows_through_the_encode_word() {
     assert_eq!(ledger.cache, 0);
     assert_eq!(
         ledger.working,
-        workspace_charge(&image.snapshot.shape, window, PAGE).expect("charged")
+        workspace_charge(
+            &image.snapshot.shape,
+            window,
+            crate::placement::page_bytes()
+        )
+        .expect("charged")
     );
     assert_eq!(ledger.consistent, 1);
     host.adapter

@@ -3266,12 +3266,14 @@ pub(crate) fn hold_promise(
                 .reach()
                 .saturating_sub(account.own_mapped())
                 .saturating_sub(held);
-            let short = in_p
-                .saturating_sub(of_p)
-                .max(in_p.saturating_sub(under_cap(&account, cap, held)))
-                .max(in_p.saturating_sub(backend.room_beside(0)));
-            let short = if short == 0 { in_p } else { short };
-            crate::plugin::note_refusal(&format!("records-short bytes={short} need=state"));
+            crate::plugin::note_refusal(&promise_short_sentence(
+                in_p,
+                (
+                    in_p.saturating_sub(of_p),
+                    in_p.saturating_sub(under_cap(&account, cap, held)),
+                    in_p.saturating_sub(backend.room_beside(0)),
+                ),
+            ));
             Ok(Some(room))
         };
         // a raise the device's budget or its room refuses asks once more after other workspaces' idle seats went back: one
@@ -3301,6 +3303,24 @@ pub(crate) fn hold_promise(
         trim(backend, load, slot)?;
     }
     Ok(None)
+}
+
+/// **The group 39 sentence of a promise the device's budget could not hold** (`in_p` the raise, the gaps of `P` beside
+/// every hold, of the load's cap and of the device's room beside every unbacked promise): `need=state` with the largest
+/// gap (the raise itself where none names one), which the host's give rule reads; **`need=room` where only the device's
+/// live room is short** (ADR-0013 amendment of 2026-12-05): `P` and the cap hold the raise, the idle seats of this
+/// process were already asked, and what is missing is memory held outside this server, which the host waits for and
+/// never answers as never fitting.
+pub(crate) fn promise_short_sentence(
+    in_p: u64,
+    (of_p, of_cap, of_room): (u64, u64, u64),
+) -> String {
+    if of_p == 0 && of_cap == 0 && of_room > 0 {
+        return format!("records-short bytes={of_room} need=room");
+    }
+    let short = of_p.max(of_cap).max(of_room);
+    let short = if short == 0 { in_p } else { short };
+    format!("records-short bytes={short} need=state")
 }
 
 /// **What the device's one budget leaves a load's seats now** (ABI 50, A12; `get_seat_capacity`): the
@@ -3680,5 +3700,31 @@ mod ask_tests {
                 freeing(freed, charge.reserve, charge.backed)
             });
         assert_eq!((freed.records, freed.promised), (16 << 20, 2 << 20));
+    }
+
+    /// **A promise short of the device's room alone says `need=room`; any gap of `P` or the cap says `need=state`**
+    /// (ADR-0013 amendment of 2026-12-05): the host waits for room held outside the server and gives its own records
+    /// for a gap of the budget.
+    ///
+    /// **Mutation.** Answer `need=state` for the room alone, or `need=room` beside a gap of `P`: this fails.
+    #[test]
+    fn a_promise_short_of_the_devices_room_alone_names_it() {
+        use super::promise_short_sentence;
+        assert_eq!(
+            promise_short_sentence(8192, (0, 0, 4096)),
+            "records-short bytes=4096 need=room"
+        );
+        assert_eq!(
+            promise_short_sentence(8192, (2048, 0, 4096)),
+            "records-short bytes=4096 need=state"
+        );
+        assert_eq!(
+            promise_short_sentence(8192, (0, 1024, 0)),
+            "records-short bytes=1024 need=state"
+        );
+        assert_eq!(
+            promise_short_sentence(8192, (0, 0, 0)),
+            "records-short bytes=8192 need=state"
+        );
     }
 }

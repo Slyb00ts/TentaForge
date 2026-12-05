@@ -31520,6 +31520,33 @@ fn a_words_record_is_the_one_it_wrote() {
     );
 }
 
+/// **A reservation short of the device's room asked again reads its own record again** (ADR-0013 amendment of
+/// 2026-12-05): the device answers the same `records-short bytes=<N> need=room` to each ask of a waiting request; the
+/// same sentence standing before the word is this word's where the last short reservation kept it, and is not where a
+/// word in between wrote another or the last reservation kept none.
+///
+/// **Mutation (run).** Answer [`crate::execute::fresh_record`] alone: the second assertion fails.
+#[test]
+fn a_reservation_short_of_the_devices_room_reads_its_record_again() {
+    use crate::execute::reserve_record_of;
+    let room = |bytes: u64| Some((2_u32, format!("records-short bytes={bytes} need=room")));
+    assert_eq!(reserve_record_of(None, room(4096), None), room(4096));
+    assert_eq!(
+        reserve_record_of(room(4096), room(4096), room(4096)),
+        room(4096)
+    );
+    assert_eq!(reserve_record_of(room(4096), room(4096), None), None);
+    assert_eq!(reserve_record_of(room(4096), room(4096), room(8192)), None);
+    assert_eq!(
+        crate::execute::records_short_of("records-short bytes=4096 need=room", "room")
+            .map(|short| short.bytes),
+        Some(4096)
+    );
+    assert!(
+        crate::execute::records_short_of("records-short bytes=4096 need=room", "ring").is_none()
+    );
+}
+
 /// **A reserve reads only a ring record it wrote, gives once a record, and a ring past the pool never fits** (the
 /// review of d59f1cf0b, its High, live on NVIDIA: its reserve answers a shortfall `OK` and wrote no record, so the
 /// reserve read a step's `records-short bytes=488243200 need=ring` standing on the device, and the cache arm exported

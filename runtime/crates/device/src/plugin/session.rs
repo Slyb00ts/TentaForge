@@ -2606,6 +2606,23 @@ impl ExecutionFront {
         })
     }
 
+    /// **Promises a seat room for `positions`** (group 15): granted, or the blocks wanted and the room the pool shows,
+    /// nothing promised.
+    ///
+    /// **A short answer may write its own group 39 record**, read by the host only where it differs from the one read
+    /// before the word or repeats the one the model's last short reservation kept with the same answer. Exactly these, never a prefix:
+    ///
+    /// - `MEMORY`: `records-short bytes=<N> need=ring`, `N >= 1`: the rings the prompt streams through are short by
+    ///   `N` bytes of the pool's room; the host's room road gives cached prefixes for them (NVIDIA).
+    /// - `MEMORY`: `records-short bytes=<N> need=room`, `N >= 1` (ADR-0013 amendment of 2026-12-05): the budget and the
+    ///   account's cap hold the promise, and the device's live room does not (`tenta_cache`'s `ShortOf::Room` under
+    ///   `RoomRule::BeforeMap`, or a pool limit that room cut): memory held outside this server, by another process
+    ///   of a unified device. The host waits for it at the head of the model's queue up to the drain's bound, then
+    ///   answers `503`; it never reads it as never fitting. Written by the Apple GPU and the CPU, the backends whose
+    ///   ledgers read the live room; AMD and NVIDIA (`RoomRule::Observed`, the driver refuses a map it cannot give)
+    ///   write none.
+    ///
+    /// A short answer with no record, or another one, is a short of the pool's or the budget's own arithmetic.
     pub fn reserve_seat(
         &self,
         seat: &crate::plugin::repr::SeatContextRepr,

@@ -2022,7 +2022,8 @@ impl SeatPool {
         let before = self.promised.get(seat).copied().unwrap_or(0);
         let shortfall = tenta_schedule::seat::shortfall(self.map_mut().reserve(seat, positions))
             .map_err(refused)?;
-        if shortfall.is_some() {
+        if let Some((wanted, room)) = shortfall {
+            self.note_room_short(wanted, room);
             return Ok(shortfall);
         }
         let block = CACHE_BLOCK_POSITIONS as usize;
@@ -2046,6 +2047,15 @@ impl SeatPool {
             // a refused map, so the pool's limit shows what the device has
             if short.why == tenta_cache::one_budget::ShortOf::Room {
                 let _ = self.refuse_map(short.asked, short.free);
+                // group 39's sentence of a reservation short of the device's live room (ADR-0013 amendment of
+                // 2026-12-05), written after the refused map's own
+                crate::reason::note(
+                    tenta_device::plugin::repr::RefusalReasonRepr::MEMORY,
+                    &format!(
+                        "records-short bytes={} need=room",
+                        short.asked.saturating_sub(short.free).max(1)
+                    ),
+                );
             }
             let block_bytes = self
                 .budget
@@ -2057,6 +2067,26 @@ impl SeatPool {
             )));
         }
         Ok(None)
+    }
+
+    /// **A reservation short of what the pool's limit gives, where the device's live room cut that limit**: the blocks
+    /// `P_effective` lost to refused maps (`pool_shrunk`) would have held the `wanted - room` blocks short, so the
+    /// reservation is short of the device's room (memory held outside this process), not of the budget's arithmetic;
+    /// group 39 says so, `records-short bytes=<N> need=room` (ADR-0013 amendment of 2026-12-05), and the host waits for
+    /// that room instead of answering never fits. A short the budget itself makes writes nothing here.
+    fn note_room_short(&self, wanted: usize, room: usize) {
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        let block_bytes = budget.block_bytes.max(1);
+        let short_bytes = (wanted.saturating_sub(room) as u64).saturating_mul(block_bytes);
+        let shrunk = budget.ledger.pool_shrunk();
+        if short_bytes > 0 && short_bytes <= shrunk {
+            crate::reason::note(
+                tenta_device::plugin::repr::RefusalReasonRepr::MEMORY,
+                &format!("records-short bytes={short_bytes} need=room"),
+            );
+        }
     }
 
     /// **Holds ahead in the device's ledger the bytes the promises may still map** (`OneBudget(P)` over a pool of cache
@@ -2980,6 +3010,71 @@ mod tests {
     /// short; a promise past what the device's budget leaves is a shortfall with the earlier promise kept; a dropped
     /// promise and a cut give the room back, and a promise the budget cannot back is taken back whole.
     ///
+    /// **A reservation short of the device's live room says so in group 39; one short of the budget's arithmetic does not**
+    /// (ADR-0013 amendment of 2026-12-05, the Mac's 12B at 120K answered never fits for room another process held): under
+    /// a 64 MiB budget on a device whose room is the test's, a promise past the caches as cut writes no `need=room`; with
+    /// seat 0 promised 640 blocks (768 mapped, 48 MiB) and the device's room gone, seat 1's 200 blocks find 128, the
+    /// growth's map is refused and `P_effective` loses the 16 MiB it could not map, and the reservation asked again is
+    /// short 72 blocks of that lost room: `records-short bytes=4718592 need=room`, and the same sentence at the next ask.
+    ///
+    /// **Mutation.** Write the sentence for every short, or for none: this fails.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_reservation_short_of_the_devices_room_names_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        const MIB: u64 = 1 << 20;
+        const WORD_DEVICE: u64 = 0x5EA7_0001;
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("the device");
+        let room = std::sync::Arc::new(AtomicU64::new(1 << 40));
+        let ledger = tenta_cache::device_ledger::DeviceLedger::with_room(
+            tenta_cache::device_ledger::RoomRule::BeforeMap,
+            std::sync::Arc::new({
+                let room = std::sync::Arc::clone(&room);
+                move || room.load(Relaxed)
+            }),
+        );
+        let page = crate::platform::page_bytes().expect("a page");
+        let p = 64 * MIB;
+        let plan = SeatPlan {
+            seats: 2,
+            window: 16_384,
+            pool_blocks: 2048,
+            cache: crate::placement::CacheKind::Half,
+            budget: Some(p),
+            account_cap: 0,
+            owner: 0,
+        };
+        let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
+        pool.start_lazy(256, 2).expect("256 blocks cut");
+        pool.hold_under(&ledger, p, 2, page)
+            .expect("16 MiB of caches under 64");
+        crate::reason::word_device(WORD_DEVICE);
+        let record = || {
+            let reason = crate::reason::last(WORD_DEVICE);
+            String::from_utf8_lossy(&reason.detail[..reason.detail_len as usize]).into_owned()
+        };
+        assert_eq!(
+            pool.reserve(0, 640 * 16).expect("an answer"),
+            Some((640, 256))
+        );
+        assert!(!record().contains("need=room"), "{}", record());
+        assert_eq!(pool.reserve_grown(0, 640 * 16).expect("a promise"), None);
+        room.store(0, Relaxed);
+        assert!(
+            pool.reserve_grown(1, 200 * 16)
+                .expect("an answer")
+                .is_some()
+        );
+        assert!(pool.budget_figures().expect("a budget").shrunk > 0);
+        let short = pool.reserve(1, 200 * 16).expect("an answer");
+        assert_eq!(short, Some((200, 128)));
+        assert_eq!(record(), "records-short bytes=4718592 need=room");
+        assert_eq!(pool.reserve(1, 200 * 16).expect("an answer"), short);
+        assert_eq!(record(), "records-short bytes=4718592 need=room");
+        crate::reason::carry_word(None);
+    }
+
     /// **Mutation.** Promise past the caches as cut, keep a refused promise, or grow to exactly the ask: this fails.
     #[test]
     #[ignore = "opens the Metal device"]

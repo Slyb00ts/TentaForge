@@ -219,6 +219,17 @@ pub enum ServingRefusal {
         ring_blocks: usize,
     },
 
+    /// **The device's memory this request needs is held outside this server** (ADR-0013 amendment of 2026-12-05):
+    /// the backend's short reservation named the device's live room (`records-short bytes=<N> need=room`), the
+    /// request waited at the head of its model's queue up to the drain's bound with nothing of this server left to
+    /// give, and the room did not come. Not the request's and not forever (another process gives it back), so a
+    /// `503`, never [`Self::KvPoolNeverFits`]'s `400`.
+    KvPoolRoomHeldOutside {
+        wanted_blocks: usize,
+        room_blocks: usize,
+        waited_secs: u64,
+    },
+
     /// A configuration key was resolved and no level had declared it. Not a default: a key nobody
     /// declared has no value, and inventing one is the case chapter 40 is written against.
     ConfigurationValueMissing { key: &'static str },
@@ -752,6 +763,16 @@ impl fmt::Display for ServingRefusal {
                 "a request in flight is writing {positions} positions this prompt begins with; \
                  the request is seated once they are published"
             ),
+            Self::KvPoolRoomHeldOutside {
+                wanted_blocks,
+                room_blocks,
+                waited_secs,
+            } => write!(
+                formatter,
+                "the device's memory this request needs is held outside this server: the key and value \
+                 pool could give it {room_blocks} of the {wanted_blocks} blocks it may need, and none came \
+                 in {waited_secs} s; retry once that memory is free"
+            ),
             Self::KvPoolNeverFits {
                 needed_blocks,
                 pool_blocks,
@@ -1182,6 +1203,8 @@ impl ServingRefusal {
             // something it did not get wrong (TF-P02-113).
             Self::DeviceLost { .. }
             | Self::Flow(StepCommitRefusal::ExecutorDeviceLost { .. }) => 503,
+            // the device's memory is held outside this server: unavailable now, not the request's fault
+            Self::KvPoolRoomHeldOutside { .. } => 503,
             Self::RateLimitExceeded { .. }
             | Self::QuotaExhausted { .. }
             | Self::ConcurrencyExceeded { .. }
@@ -1455,6 +1478,7 @@ impl ServingRefusal {
             Self::KvPoolExhausted { .. }
             | Self::SeatPoolExhausted { .. }
             | Self::KvPoolDrainBound { .. }
+            | Self::KvPoolRoomHeldOutside { .. }
             | Self::KvPoolNeverFits { .. } => Some(self.to_string()),
             // the backend's own record stays in the log: the client is told the fact and what to do
             Self::StepCutForRoom { .. }

@@ -2098,6 +2098,14 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **Whether the last short reservation, answered `wanted` blocks against `room`, was short of the device's live
+    /// room** (`records-short bytes=<N> need=room`, ADR-0013 amendment of 2026-12-05): only for a refusal of those same
+    /// figures, so a record an earlier request's reservation kept is never read for another refusal (a tower's pool,
+    /// another request short by the budget's arithmetic). The default has none.
+    fn reserve_room_short(&self, _wanted: usize, _room: usize) -> bool {
+        false
+    }
+
     // ---- asynchronous tier moves (ABI 54 group 44, H1) ----------------------------------------------
 
     /// **Whether this executor moves cached prefixes to the tier below without the serve loop waiting** (group 44): the
@@ -3145,6 +3153,10 @@ pub struct AdapterModelStepExecutor {
     /// **The record the last short seat reservation wrote** ([`fresh_record`]), `None` where it wrote none or the
     /// reservation was granted ([`ModelStepExecutor::reserve_short`]).
     reserve_record: RefCell<Option<(u32, String)>>,
+    /// The short answer the kept record came with: `(positions, wanted, room)`. A record standing again is this word's
+    /// only beside the same answer ([`reserve_record_of`]), and the serve loop reads it only for a refusal of the same
+    /// figures ([`ModelStepExecutor::reserve_room_short`]).
+    reserve_answer: Cell<Option<(u64, usize, usize)>>,
     /// [`ModelStepExecutor::draft_was_busy`]: cleared at every draft's entry and set where the draft word itself was
     /// refused `PluginRefused` with `BUSY`. A fenced device, a lost worker, a panic and the host's own refusals are
     /// other variants and leave it clear, so each gives the drafter up. **A terminal `BUSY` is not told apart**: it
@@ -3483,6 +3495,7 @@ impl AdapterModelStepExecutor {
             import_refused_for_memory: std::cell::Cell::new(false),
             exhausted_record: RefCell::new(None),
             reserve_record: RefCell::new(None),
+            reserve_answer: Cell::new(None),
             draft_busy: std::cell::Cell::new(false),
             drafter_seat_ask: None,
             sharing_offered: false,
@@ -8724,7 +8737,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let seat = self.seat_context(slot)?;
         // the device's record before the word, so a record the word did not write is not read as its own
         let before = self.device_record();
-        self.reserve_record.replace(None);
+        let previous = self.reserve_record.replace(None);
+        let previous_answer = self.reserve_answer.replace(None);
         match self
             .resources
             .execution()
@@ -8739,8 +8753,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     let room = usize::try_from(answer.blocks_available).unwrap_or(usize::MAX);
                     // the record this short answer wrote, kept with it where the word wrote one (a ring the pool could
                     // not fit, `records-short bytes=<N> need=ring`, [`ModelStepExecutor::reserve_short`])
-                    self.reserve_record
-                        .replace(fresh_record(before, self.device_record()));
+                    let answer = (positions as u64, wanted, room);
+                    self.reserve_answer.set(Some(answer));
+                    self.reserve_record.replace(reserve_record_of(
+                        before,
+                        self.device_record(),
+                        previous.filter(|_| previous_answer == Some(answer)),
+                    ));
                     self.tell(&ExecutorEvent::PoolShort {
                         slot: slot.get(),
                         positions,
@@ -9344,6 +9363,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn seat_acquire_wait(&self) -> Option<AcquireWait> {
         let (code, detail) = self.record_of_the_exhausted_answer()?;
         acquire_wait_of(code, &detail)
+    }
+
+    fn reserve_room_short(&self, wanted: usize, room: usize) -> bool {
+        self.reserve_answer
+            .get()
+            .is_some_and(|(_, kept_wanted, kept_room)| (kept_wanted, kept_room) == (wanted, room))
+            && self.reserve_short("room").is_some()
     }
 
     fn reserve_short(&self, need: &str) -> Option<BusyShort> {
@@ -12189,6 +12215,21 @@ pub(crate) fn records_short_of(detail: &str, need: &str) -> Option<BusyShort> {
         records: true,
         lane: false,
     })
+}
+
+/// **The record a short reservation wrote** ([`fresh_record`]), and **the same sentence again where the last short
+/// reservation of this executor kept it** (ADR-0013 amendment of 2026-12-05): a request waiting for the device's room
+/// asks again and the device answers the same `need=room`; read as not this word's it was taken for none and the wait
+/// ended as never fits. A record another word wrote in between differs from the kept one and is read as before.
+pub(crate) fn reserve_record_of(
+    before: Option<(u32, String)>,
+    after: Option<(u32, String)>,
+    previous: Option<(u32, String)>,
+) -> Option<(u32, String)> {
+    let repeated = after
+        .clone()
+        .filter(|after| before.as_ref() == Some(after) && previous.as_ref() == Some(after));
+    fresh_record(before, after).or(repeated)
 }
 
 /// **The record a word wrote**: the device's record read after it, where it differs from the one read before it (the
@@ -25765,6 +25806,25 @@ impl ExecutorFlowRuntime {
             || self.records_wanted.get()
             || self.record_gives_stand()
             || self.demotions_coming() > 0
+    }
+
+    /// **Whether `refusal` is this model's last short reservation, short of the device's live room** (group 39's
+    /// `records-short bytes=<N> need=room`, ADR-0013 amendment of 2026-12-05): the device could not give now what the
+    /// promise needs beside what it holds, memory held outside this server (another process on a unified device) and
+    /// not the pool's or the budget's arithmetic. Read only for a `KvPoolExhausted` of the reservation's own figures, so
+    /// a record an earlier request kept is never read for another refusal. The serve loop then waits for it up to the
+    /// drain's bound and never reads the short pool as never fitting.
+    pub fn room_held_outside(&self, refusal: &ServingRefusal) -> bool {
+        let ServingRefusal::KvPoolExhausted {
+            wanted_blocks,
+            room_blocks,
+        } = refusal
+        else {
+            return false;
+        };
+        self.executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.reserve_room_short(*wanted_blocks, *room_blocks))
     }
 
     /// **Whether a seat given for a record has not landed yet** ([`Self::record_gives`]): the serve round then

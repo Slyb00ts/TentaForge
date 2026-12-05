@@ -1570,24 +1570,23 @@ impl Gemma4Engine {
         rows: &[(usize, usize)],
         half: usize,
     ) -> io::Result<Vec<Vec<TiledRows>>> {
-        let mut segments = Vec::with_capacity(self.lanes.lanes().len());
-        for lane in 0..self.lanes.lanes().len() {
-            let places: Vec<(u64, usize)> = rows
-                .iter()
-                .map(|(run, position)| (runs[*run].tables[lane], *position))
-                .collect();
-            if !places.is_empty() {
-                let entries: Vec<u8> = places
+        (0..self.lanes.lanes().len())
+            .map(|lane| {
+                let places: Vec<(u64, usize)> = rows
                     .iter()
-                    .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
+                    .map(|(run, position)| (runs[*run].tables[lane], *position))
                     .collect();
-                self.scratch
-                    .row_table
-                    .write(self.row_table_at(half, lane), &entries)?;
-            }
-            segments.push(segments_of(&places));
-        }
-        Ok(segments)
+                if !places.is_empty() {
+                    let entries: Vec<u8> = places
+                        .iter()
+                        .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
+                        .collect();
+                    let at = self.row_table_at(half, lane);
+                    self.scratch.row_table.write(at, &entries)?;
+                }
+                Ok(segments_of(&places))
+            })
+            .collect()
     }
 
     /// **The byte offset of the `half`'th half of the row table of pool lane `pool_lane`** of the chained lane being

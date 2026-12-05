@@ -4876,6 +4876,9 @@ struct Idle {
     /// a request larger than what the pool shows beside idle seats that give their records back at the next boundary
     /// waits; told never fits it was refused 400 where it fits once they retire).
     device: bool,
+    /// The model's last short reservation named the device's live room (group 39's `need=room`): memory held outside
+    /// this server, which a wait may see given back; never read as never fits.
+    room_outside: bool,
 }
 
 /// **The refusal a request is answered with once its wait for room ends.** A pool short while requests of its model are in
@@ -4884,7 +4887,10 @@ struct Idle {
 /// at 3 GiB: every request on the idle server was answered 429 "it fits when a request in flight finishes" with none in
 /// flight, a wait that never clears): the room the pool shows then is all it can give, so a request it cannot promise is
 /// refused at once by name, with the blocks it needs and the pool's room, the never-fits rule's own sentence. A short pool
-/// that names no figure (the backend's word carried none) keeps its own refusal.
+/// that names no figure (the backend's word carried none) keeps its own refusal. **Never fits is the pool's and the
+/// budget's arithmetic alone** (the coordinator's ruling of 2026-12-05, the Mac's 12B at 120K: a reservation short of the
+/// device's live room, which another process held, was answered 400 "at most 96 blocks" with prefixes cached): a short
+/// that named the device's room (`need=room`) and outlived the drain's bound is a `503`, the room held outside.
 fn ended_wait_refusal(
     refusal: ServingRefusal,
     idle: Idle,
@@ -4892,6 +4898,15 @@ fn ended_wait_refusal(
     expected: impl FnOnce() -> Option<std::time::Duration>,
 ) -> ServingRefusal {
     match refusal {
+        // the device's room held outside this server, past the drain's bound: unavailable, not the request's
+        ServingRefusal::KvPoolExhausted {
+            wanted_blocks,
+            room_blocks,
+        } if idle.room_outside => ServingRefusal::KvPoolRoomHeldOutside {
+            wanted_blocks,
+            room_blocks,
+            waited_secs: waited.as_secs(),
+        },
         ServingRefusal::KvPoolExhausted {
             wanted_blocks,
             room_blocks,
@@ -8050,6 +8065,36 @@ impl ServingHost {
                             });
                             break;
                         }
+                        // **The device's memory is held outside this server** (group 39's `need=room`, ADR-0013
+                        // amendment of 2026-12-05: a unified device's other processes, or another process on the card):
+                        // the request waits at the head of its queue for it up to the drain's bound, as for a give
+                        // below, and is never answered never fits for it
+                        Err(tenta_serving::SeatRefused {
+                            refusal: refusal @ ServingRefusal::KvPoolExhausted { .. },
+                            transport,
+                        }) if open[index].is_empty()
+                            && runtime.room_held_outside(&refusal)
+                            && since.elapsed() < tenta_serving::drain::limits().hard =>
+                        {
+                            note_room_wait(
+                                &mut room_waits,
+                                (&self.models[index].name, ticket),
+                                "device-room-outside",
+                                since,
+                                "",
+                            );
+                            waiting[index].push_front(Waiting {
+                                ticket,
+                                since,
+                                probed,
+                                request,
+                                transport,
+                                seated,
+                                routing,
+                            });
+                            room_asked = true;
+                            break;
+                        }
                         Err(tenta_serving::SeatRefused { refusal, .. }) => {
                             note_room_wait_over(
                                 &mut room_waits,
@@ -8066,6 +8111,7 @@ impl ServingHost {
                                     && !runtime.device_room_can_give()
                                     && !runtime.tier_moves_in_flight()
                                     && !runtime.own_room_on_its_way(),
+                                room_outside: runtime.room_held_outside(&refusal),
                             };
                             // **a never-fits answered below the pool says so beside the wait's lines** (the 3090's cell of
                             // 2026-11-25: `pool_blocks: 16` of a pool of 1,926, the room held by promises a waiting
@@ -8077,7 +8123,7 @@ impl ServingHost {
                                     wanted_blocks,
                                     room_blocks,
                                 },
-                            ) = (idle.device, &refusal)
+                            ) = (idle.device && !idle.room_outside, &refusal)
                                 && wanted_blocks > room_blocks
                                 && let Some((blocks, free)) = runtime.kv_pool_figures()
                                 && (*room_blocks as u64) < blocks
@@ -17475,7 +17521,8 @@ mod ended_wait_tests {
     /// the device in flight (its blocks may come back) the short pool stands; a short pool that names no figure keeps its
     /// refusal; room on its way past the deadline is the drain bound.
     ///
-    /// **Mutation (run).** Answer the idle device the pool's own refusal: the first assertion fails.
+    /// **Mutation (run).** Answer the idle device the pool's own refusal: the first assertion fails. Read `room_outside`
+    /// as never fits: the 503's assertion fails.
     #[test]
     fn a_short_pool_on_an_idle_device_never_fits() {
         let short = || ServingRefusal::KvPoolExhausted {
@@ -17486,6 +17533,7 @@ mod ended_wait_tests {
         let idle = Idle {
             model: true,
             device: true,
+            room_outside: false,
         };
         let never = ended_wait_refusal(short(), idle, waited, || None);
         assert_eq!(
@@ -17522,6 +17570,7 @@ mod ended_wait_tests {
         let busy = Idle {
             model: false,
             device: false,
+            room_outside: false,
         };
         assert!(matches!(
             ended_wait_refusal(short(), busy, waited, || Some(
@@ -17535,10 +17584,41 @@ mod ended_wait_tests {
         let another_model = Idle {
             model: true,
             device: false,
+            room_outside: false,
         };
         assert_eq!(
             ended_wait_refusal(short(), another_model, waited, || None),
             short()
+        );
+        // **a short the device's live room made** (group 39's `need=room`, ADR-0013 amendment of 2026-12-05): memory held
+        // outside this server, past the drain's bound, is a 503 naming it, never never-fits on an idle device
+        let outside = ended_wait_refusal(
+            short(),
+            Idle {
+                room_outside: true,
+                ..idle
+            },
+            waited,
+            || None,
+        );
+        assert_eq!(
+            outside,
+            ServingRefusal::KvPoolRoomHeldOutside {
+                wanted_blocks: 35,
+                room_blocks: 32,
+                waited_secs: 3,
+            }
+        );
+        assert_eq!(
+            outside.http_status(),
+            503,
+            "the room held outside is not the request's"
+        );
+        assert!(
+            outside
+                .to_string()
+                .contains("the device's memory this request needs is held outside this server"),
+            "{outside}"
         );
         let unnamed = ServingRefusal::KvPoolExhausted {
             wanted_blocks: 0,
