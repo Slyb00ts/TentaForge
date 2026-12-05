@@ -5,6 +5,21 @@
 // =============================================================================
 
         .text
+        // s61 the workgroup's segment of its block: the chain's blocks of 128 bytes taken in turn while the
+        // segment lies past a block's segments and its flag bit 4 says another block follows (s[0:1] moved to it)
+        s_mov_b32 s61, ttmp9
+.Ln_block:
+        s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_wait_kmcnt 0x0
+        s_cmp_lt_u32 s61, s12
+        s_cbranch_scc1 .Ln_block_found
+        s_bitcmp1_b32 s15, 4
+        s_cbranch_scc0 .Ln_end
+        s_sub_u32 s61, s61, s12
+        s_add_u32 s0, s0, 128
+        s_addc_u32 s1, s1, 0
+        s_branch .Ln_block
+.Ln_block_found:
         // s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
@@ -20,10 +35,10 @@
         // s58 the input's segments a row, or 0 where the input's segments lie back to back
         s_load_dword s58, s[0:1], 0x78
         s_wait_kmcnt 0x0
-        s_cmp_ge_u32 ttmp9, s12
+        s_cmp_ge_u32 s61, s12
         s_cbranch_scc1 .Ln_end
         // v1: the lane's first element; v2 its byte offset in the segment's rows
-        s_mul_i32 s17, ttmp9, s13
+        s_mul_i32 s17, s61, s13
         v_add_nc_u32 v1, s17, v0
         v_lshlrev_b32 v2, 2, v1
         // v7 the lane's input byte offset: the segment's own, or where s58 names the input's segments a row,
@@ -31,11 +46,11 @@
         v_mov_b32 v7, v2
         s_cmp_eq_u32 s58, 0
         s_cbranch_scc1 .Ln_input_placed
-        s_lshr_b32 s59, ttmp9, s38
+        s_lshr_b32 s59, s61, s38
         s_mul_i32 s59, s59, s58
         s_lshl_b32 s60, 1, s38
         s_sub_u32 s60, s60, 1
-        s_and_b32 s60, ttmp9, s60
+        s_and_b32 s60, s61, s60
         s_add_u32 s59, s59, s60
         s_mul_i32 s59, s59, s13
         v_add_nc_u32 v7, s59, v0
@@ -934,7 +949,7 @@
         // s36 W/2, s39 its bytes; s37 the row (t >> s38), its entry's position, then the angle row's bytes: position * W * 4
         s_lshr_b32 s36, s13, 1
         s_lshl_b32 s39, s36, 2
-        s_lshr_b32 s37, ttmp9, s38
+        s_lshr_b32 s37, s61, s38
         s_lshl_b32 s37, s37, 4
         s_add_u32 s42, s42, s37
         s_addc_u32 s43, s43, 0
@@ -1336,10 +1351,10 @@
         s_bitcmp1_b32 s15, 3
         s_cbranch_scc0 .Ln_pooled
         // s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54
-        s_lshr_b32 s48, ttmp9, s38
+        s_lshr_b32 s48, s61, s38
         s_lshl_b32 s49, 1, s38
         s_sub_u32 s49, s49, 1
-        s_and_b32 s49, ttmp9, s49
+        s_and_b32 s49, s61, s49
         s_load_dwordx2 s[42:43], s[0:1], 0x60
         s_wait_kmcnt 0x0
         s_lshl_b32 s48, s48, 4
@@ -1509,10 +1524,10 @@
         s_lshr_b32 s24, s13, 3
         s_wait_dscnt 0x0
         // s25 segment t's place: (t >> 4) * 32 W + (t & 15) * 16
-        s_lshr_b32 s25, ttmp9, 4
+        s_lshr_b32 s25, s61, 4
         s_lshl_b32 s26, s13, 5
         s_mul_i32 s25, s25, s26
-        s_and_b32 s26, ttmp9, 15
+        s_and_b32 s26, s61, 15
         s_lshl_b32 s26, s26, 4
         s_add_u32 s25, s25, s26
         // pass 0: lane q = 0 + the lane converts values 8q .. 8q + 7 where q < W / 8

@@ -158,8 +158,8 @@ impl RunnerProgram for PostNormKernel {
 impl RunnerProgram for Gemma4Kernel {
     const CODE_BYTES: u64 = GRAPH_MODULE_BYTES * Gemma4Kernel::ALL.len() as u64;
     const MODULE_BYTES: u64 = GRAPH_MODULE_BYTES;
-    // the attention's 72 bytes, rounded to the arena's 64-byte alignment
-    const KERNARG_SLOT: usize = 128;
+    // the norm's chain of three blocks of 128 bytes (a layer's key, value and query head norms in one dispatch)
+    const KERNARG_SLOT: usize = 384;
     fn all() -> &'static [Self] {
         &Self::ALL
     }
@@ -348,18 +348,6 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         load: usize,
     ) -> io::Result<()> {
         self.queue_dispatch(kernel, workgroups, args, true, Some(load))
-    }
-
-    /// [`Self::push_reading`] beside the dispatch before it ([`Self::push_beside`]): a dispatch of the same load
-    /// after the one that is gated on it (the value's norm beside the key's, both written into the pool's row).
-    pub(crate) fn push_reading_beside(
-        &mut self,
-        kernel: K,
-        workgroups: u32,
-        args: &[u8],
-        load: usize,
-    ) -> io::Result<()> {
-        self.queue_dispatch(kernel, workgroups, args, false, Some(load))
     }
 
     /// **Says whether the dispatches queued from now are a staged pass's**: a full argument arena

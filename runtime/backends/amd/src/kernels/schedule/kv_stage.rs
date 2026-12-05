@@ -528,7 +528,7 @@ pub(crate) fn staged_loads_fit(row_sets: &[usize], rows_of: &[usize]) -> io::Res
             Some(set) if *set == load % STAGE_SETS => {}
             Some(set) => {
                 return Err(io::Error::other(format!(
-                    "load {load} of a staged pass reads row {row} into set {}, where the window                      names the row in set {set}",
+                    "load {load} of a staged pass reads row {row} into set {}, the window's set {set}",
                     load % STAGE_SETS
                 )));
             }
@@ -1001,8 +1001,9 @@ mod tests {
     /// 2026-12-05: with the rows packed by kind the 12B's full layers share row 5 and row 26, and
     /// a pass that took a row for a load read row 5 after row 7 took its set, every staged pass of
     /// the 12B refused). The rows a wave's dispatches name, as the program queues them (an owning
-    /// layer's key norm, its value norm beside it and its attention; a shared layer's attention;
-    /// the products and norms between naming none), taken as loads by the shared
+    /// layer's key norm with its value and query norms chained into it, and its attention; a
+    /// shared layer's attention; the products and norms between naming none), taken as loads by
+    /// the shared
     /// `loads_of_rows`, fall in the sets the rows' window names (`KvRows::stage_sets`) and pass
     /// `stage_marks`, for E2B, E4B, the 12B and the 31B; a pass that read each row as one load
     /// is refused on the 12B and the 31B, as it was.

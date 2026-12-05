@@ -141,6 +141,17 @@ impl NativePrefillEngine {
                 part.offset
             )));
         }
+        // (a staged pass reads a row its layers share apart once a reading, each into the set the row's window names:
+        // `KvRows::stage_sets`; asked only where a disk tier is)
+        let stage_sets = match budget
+            .as_ref()
+            .and_then(|budget| budget.disk_store.as_ref())
+        {
+            Some(_) => Some(rows.stage_sets().ok_or_else(|| {
+                io::Error::other("a Gemma 4 pool whose rows no staged pass can read over two sets")
+            })?),
+            None => None,
+        };
         let DensePoolCut {
             fitted_from,
             fitted_to,
@@ -166,11 +177,7 @@ impl NativePrefillEngine {
             rank_of_a_group: false,
             weights_stream: false,
             sequences,
-            // (a staged pass reads a row its layers share apart once a reading, each into the set the row's window
-            // names: `KvRows::stage_sets`)
-            stage_sets: Some(rows.stage_sets().ok_or_else(|| {
-                io::Error::other("a Gemma 4 pool whose rows no staged pass can read over two sets")
-            })?),
+            stage_sets,
         })?;
         let engine = Self {
             program: ProgramPart::Gemma4(Box::new(Gemma4Part {
@@ -789,13 +796,18 @@ mod tests {
         assert!(prepared < taken && taken < dispatched);
         let program = include_str!("../gemma4.rs");
         // (the program's own tests are no dispatch of a step)
+        // (whitespace collapsed and a method chain's breaks joined: `self.runner .push_reading(` is the push)
         let program = program
             .split("\n#[cfg(test)]\nmod ")
             .next()
-            .expect("the program");
+            .expect("the program")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" .", ".");
+        let program = program.as_str();
         let pushes = [
             "self.runner.push_reading(",
-            "self.runner.push_reading_beside(",
             "self.runner.push(",
             "self.push(",
         ];
@@ -847,18 +859,17 @@ mod tests {
         assert_eq!(flat.matches("Gemma4Kernel::AttentionTiled").count(), 0);
         assert_eq!(flat.matches("tiled_attention(TiledShape {").count(), 1);
         assert!(flat.contains(
-            "let attention = layer_attention(block, row, rows.row_elements()) .ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
+            "let attention = layer_attention(block, row, rows.row_elements()).ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
         ));
         assert!(flat.contains("(layer.kv_heads, layer.values_from_keys, layer.attention)"));
         assert_eq!(flat.matches("push_reading( attention,").count(), 1);
         assert!(flat.contains("self.runner.push_reading( attention,"));
-        // (the norms that write the pool: the key's gated on the load, the value's beside it)
-        assert!(flat.contains("self.runner.push_reading( Gemma4Kernel::Norm, keys.workgroups(),"));
-        assert!(
-            flat.contains(
-                "self.runner.push_reading_beside( Gemma4Kernel::Norm, values.workgroups(),"
-            )
-        );
+        // (the norms that write the pool, the key's and the value's, chained with the query's in one dispatch gated
+        // on the load)
+        assert!(flat.contains(
+            "NormArguments::chained(&[keys, values, queries]).map_err(argument)?; \
+             self.runner.push_reading(Gemma4Kernel::Norm, workgroups, &chain, place.row)?;"
+        ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);
     }

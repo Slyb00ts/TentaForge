@@ -1608,36 +1608,6 @@ impl Gemma4Engine {
         self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
     }
 
-    /// **`out = rotary(norm(x) · w)` over `rows · heads` heads of `head`, of `x`'s rows of `heads_a_row` heads** in one
-    /// dispatch: the head norm, then
-    /// the CPU oracle's `rotate_halves` bits over the stored head by the angle row of row `t / heads`'s position in
-    /// `row_table`, from the resident table `angles`.
-    #[allow(clippy::too_many_arguments)]
-    fn head_norm_rotary(
-        &mut self,
-        out: u64,
-        x: u64,
-        weight: Option<u64>,
-        rows: usize,
-        (heads, heads_a_row): (usize, usize),
-        head: usize,
-        angles: u64,
-        row_table: u64,
-    ) -> io::Result<()> {
-        let args = NormArguments::new(
-            out,
-            x,
-            weight.map(|offset| self.constants.va() + offset),
-            (rows * heads) as u64,
-            head as u64,
-            self.figures.epsilon,
-        )
-        .and_then(|args| args.rotating(angles, self.positions as u64, row_table, heads as u64))
-        .and_then(|args| args.reading_rows(heads_a_row as u64))
-        .map_err(argument)?;
-        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
-    }
-
     /// [`Self::norm`] over `rows` rows of the hidden width that also writes the products' tile of what it stores
     /// (the [`Self::tile`] of `out` in the same dispatch, bit for bit).
     #[allow(clippy::too_many_arguments)]
@@ -2094,9 +2064,22 @@ impl Gemma4Engine {
             k + (kv_heads * head * 4) as u64
         };
         let pool_place = pool.place(place)?;
+        // the query's head norm and its rotary
+        let queries = NormArguments::new(
+            qn,
+            q,
+            Some(self.constants.va() + norms.1),
+            (rows * heads) as u64,
+            head as u64,
+            figures.epsilon,
+        )
+        .and_then(|args| args.rotating(angles, self.positions as u64, row_table, heads as u64))
+        .and_then(|args| args.reading_rows(heads_a_row as u64))
+        .map_err(argument)?;
         if let Some(key_norm) = key_value {
-            // the key's head norm and its rotary, and the value's norm, each written into the pool by the same
-            // dispatch (the key/value write's rounding and place); the key's first, a load of a staged pass (the
+            // **the key's head norm and its rotary, the value's norm and the query's in one dispatch** (the norm's
+            // chain: each workgroup its own block's program, bit for bit): the key's and the value's written into the
+            // pool by the same workgroups (the key/value write's rounding and place); a load of a staged pass (the
             // pool's row it names)
             let key_heads = kv_heads as u64;
             let keys = NormArguments::new(
@@ -2111,12 +2094,6 @@ impl Gemma4Engine {
             .and_then(|args| args.pooling(pool_place, false, row_table, key_heads))
             .and_then(|args| args.reading_rows(heads_a_row as u64))
             .map_err(argument)?;
-            self.runner.push_reading(
-                Gemma4Kernel::Norm,
-                keys.workgroups(),
-                &keys.kernarg(),
-                place.row,
-            )?;
             let values = NormArguments::new(
                 vn,
                 v,
@@ -2128,27 +2105,13 @@ impl Gemma4Engine {
             .and_then(|args| args.pooling(pool_place, true, row_table, key_heads))
             .and_then(|args| args.reading_rows(heads_a_row as u64))
             .map_err(argument)?;
-            // (the value's and the query's norms beside the key's: each reads and writes its own buffers, the value's
-            // the same load of a staged pass behind the key's gate)
-            self.runner.push_reading_beside(
-                Gemma4Kernel::Norm,
-                values.workgroups(),
-                &values.kernarg(),
-                place.row,
-            )?;
-            self.beside();
+            let (chain, workgroups) =
+                NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
+            self.runner
+                .push_reading(Gemma4Kernel::Norm, workgroups, &chain, place.row)?;
+        } else {
+            self.push(Gemma4Kernel::Norm, queries.workgroups(), &queries.kernarg())?;
         }
-        // the query's head norm and its rotary in one dispatch
-        self.head_norm_rotary(
-            qn,
-            q,
-            Some(norms.1),
-            rows,
-            (heads, heads_a_row),
-            head,
-            angles,
-            row_table,
-        )?;
         // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
         let row_bytes = (heads * head * 4) as u64;
         let slot = self.lane * lane_records_bytes(self.layers.len())

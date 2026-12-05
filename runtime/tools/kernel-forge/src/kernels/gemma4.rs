@@ -12,6 +12,8 @@ use crate::asm::Source;
 /// The pattern of a binary32 NaN the gather answers for a non-finite row (the CPU's `f32::NAN`).
 const QUIET_NAN: u32 = 0x7fc0_0000;
 
+/// The bytes of one block of the norm's arguments; a chained block follows the one before at this distance.
+pub const NORM_BLOCK_BYTES: u32 = 128;
 /// Threads of the norm's workgroup: one segment a workgroup.
 pub const NORM_THREADS: u32 = 256;
 /// The widest segment the norm takes: fifteen values a lane (Gemma 4 12B's width of 3,840; E4B's is 2,560, E2B's
@@ -58,6 +60,12 @@ fn barrier(out: &mut Source) {
 /// memory, bit for bit (the sandwich's `h += norm(o) · w_post`, then `x' = norm(h) · w_ffn`); it is neither added nor
 /// scaled.
 ///
+/// **Where flag bit 4 is set, another block of arguments follows** [`NORM_BLOCK_BYTES`] past this one: the
+/// dispatch's workgroups past this block's segments are the next block's, segment `t - segments` of it, block after
+/// block, so the head norms of one layer's query, key and value (each its own block: its weight, its rotary or its pool)
+/// run as one dispatch, each workgroup the program a dispatch of its block alone would run, bit for bit. A workgroup
+/// past the last block's segments ends.
+///
 /// **Where a tile is given, the norm also writes the products' activation** (the dense engine's `norm_stage`): each
 /// value it stores last, rounded by `v_cvt_f16_f32` as `PrefillHalf` rounds it, at segment `t`'s place in the lane-major
 /// tile `PrefillHalf` writes (sixteen segments a group, sixteen bytes a lane of eight values ordered
@@ -68,6 +76,21 @@ pub fn norm() -> String {
         "gemma4_norm_gfx1201_v1.s",
         "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 3840), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
     );
+    out.comment("s61 the workgroup's segment of its block: the chain's blocks of 128 bytes taken in turn while the");
+    out.comment("segment lies past a block's segments and its flag bit 4 says another block follows (s[0:1] moved to it)");
+    out.line("s_mov_b32 s61, ttmp9");
+    out.label(".Ln_block");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_lt_u32 s61, s12");
+    out.line("s_cbranch_scc1 .Ln_block_found");
+    out.line("s_bitcmp1_b32 s15, 4");
+    out.line("s_cbranch_scc0 .Ln_end");
+    out.line("s_sub_u32 s61, s61, s12");
+    out.line(&format!("s_add_u32 s0, s0, {NORM_BLOCK_BYTES}"));
+    out.line("s_addc_u32 s1, s1, 0");
+    out.line("s_branch .Ln_block");
+    out.label(".Ln_block_found");
     out.comment("s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
@@ -83,10 +106,10 @@ pub fn norm() -> String {
     out.comment("s58 the input's segments a row, or 0 where the input's segments lie back to back");
     out.line("s_load_dword s58, s[0:1], 0x78");
     out.line("s_wait_kmcnt 0x0");
-    out.line("s_cmp_ge_u32 ttmp9, s12");
+    out.line("s_cmp_ge_u32 s61, s12");
     out.line("s_cbranch_scc1 .Ln_end");
     out.comment("v1: the lane's first element; v2 its byte offset in the segment's rows");
-    out.line("s_mul_i32 s17, ttmp9, s13");
+    out.line("s_mul_i32 s17, s61, s13");
     out.line("v_add_nc_u32 v1, s17, v0");
     out.line("v_lshlrev_b32 v2, 2, v1");
     out.comment("v7 the lane's input byte offset: the segment's own, or where s58 names the input's segments a row,");
@@ -94,11 +117,11 @@ pub fn norm() -> String {
     out.line("v_mov_b32 v7, v2");
     out.line("s_cmp_eq_u32 s58, 0");
     out.line("s_cbranch_scc1 .Ln_input_placed");
-    out.line("s_lshr_b32 s59, ttmp9, s38");
+    out.line("s_lshr_b32 s59, s61, s38");
     out.line("s_mul_i32 s59, s59, s58");
     out.line("s_lshl_b32 s60, 1, s38");
     out.line("s_sub_u32 s60, s60, 1");
-    out.line("s_and_b32 s60, ttmp9, s60");
+    out.line("s_and_b32 s60, s61, s60");
     out.line("s_add_u32 s59, s59, s60");
     out.line("s_mul_i32 s59, s59, s13");
     out.line("v_add_nc_u32 v7, s59, v0");
@@ -142,10 +165,10 @@ pub fn norm() -> String {
     out.line("s_lshr_b32 s24, s13, 3");
     out.line("s_wait_dscnt 0x0");
     out.comment("s25 segment t's place: (t >> 4) * 32 W + (t & 15) * 16");
-    out.line("s_lshr_b32 s25, ttmp9, 4");
+    out.line("s_lshr_b32 s25, s61, 4");
     out.line("s_lshl_b32 s26, s13, 5");
     out.line("s_mul_i32 s25, s25, s26");
-    out.line("s_and_b32 s26, ttmp9, 15");
+    out.line("s_and_b32 s26, s61, 15");
     out.line("s_lshl_b32 s26, s26, 4");
     out.line("s_add_u32 s25, s25, s26");
     // a pass of the workgroup's lanes converts 256 runs of eight; W / 8 runs past 2,048
@@ -219,7 +242,7 @@ fn norm_rotary(out: &mut Source) {
     out.comment("s36 W/2, s39 its bytes; s37 the row (t >> s38), its entry's position, then the angle row's bytes: position * W * 4");
     out.line("s_lshr_b32 s36, s13, 1");
     out.line("s_lshl_b32 s39, s36, 2");
-    out.line("s_lshr_b32 s37, ttmp9, s38");
+    out.line("s_lshr_b32 s37, s61, s38");
     out.line("s_lshl_b32 s37, s37, 4");
     out.line("s_add_u32 s42, s42, s37");
     out.line("s_addc_u32 s43, s43, 0");
@@ -269,10 +292,10 @@ fn norm_pool(out: &mut Source) {
     out.line("s_bitcmp1_b32 s15, 3");
     out.line("s_cbranch_scc0 .Ln_pooled");
     out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54");
-    out.line("s_lshr_b32 s48, ttmp9, s38");
+    out.line("s_lshr_b32 s48, s61, s38");
     out.line("s_lshl_b32 s49, 1, s38");
     out.line("s_sub_u32 s49, s49, 1");
-    out.line("s_and_b32 s49, ttmp9, s49");
+    out.line("s_and_b32 s49, s61, s49");
     out.line("s_load_dwordx2 s[42:43], s[0:1], 0x60");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_lshl_b32 s48, s48, 4");

@@ -2983,6 +2983,13 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SLIDING_GROUP_SEGMENT",
         },
+        // **Gemma 4's norm chain** (2026-12-05): the distance from one block of the norm's arguments to the next, which
+        // the program steps by and the backend writes the chain's blocks at.
+        HostConstant {
+            generated: u64::from(kernels::gemma4::NORM_BLOCK_BYTES),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "NORM_BLOCK_BYTES",
+        },
         // **Gemma 4's walks spread over workgroups** (2026-12-04): gfx1201's row of the same rule, and the region.
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_FULL_WALK_GROUPS as u64,

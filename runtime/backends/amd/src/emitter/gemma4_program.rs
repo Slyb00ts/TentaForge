@@ -22,8 +22,12 @@
 use super::{Emitter, EmitterError, NativeModule};
 use crate::kernels::program::Program;
 
-/// The norm's argument block, its workgroup (one segment) and the widest segment it takes.
-const NORM_KERNARG_BYTES: u16 = 128;
+/// One norm's block of arguments, and the blocks one dispatch chains ([`NormArguments::chained`]): a layer's key, value
+/// and query head norms.
+const NORM_BLOCK_BYTES: usize = 128;
+const NORM_BLOCKS: usize = 3;
+/// The norm's arguments (its chain's blocks), its workgroup (one segment) and the widest segment it takes.
+const NORM_KERNARG_BYTES: u16 = (NORM_BLOCK_BYTES * NORM_BLOCKS) as u16;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 3840;
 /// The GELU gate's argument block and workgroup.
@@ -524,8 +528,42 @@ impl NormArguments {
         Ok(self)
     }
 
+    /// The dispatch's arguments: this norm's block, alone.
     pub(crate) fn kernarg(&self) -> Vec<u8> {
-        let mut block = vec![0_u8; usize::from(NORM_KERNARG_BYTES)];
+        let mut block = self.block(false);
+        block.resize(usize::from(NORM_KERNARG_BYTES), 0);
+        block
+    }
+
+    /// **Up to three norms as one dispatch** (the program's chain, flag bit 4): each block's workgroups after the one
+    /// before's, every workgroup the program a dispatch of its own block alone would run, bit for bit. Answers the
+    /// arguments and the workgroups.
+    ///
+    /// # Errors
+    /// No norm, more than three, or workgroups past 32 bits.
+    pub(crate) fn chained(norms: &[Self]) -> Result<(Vec<u8>, u32), Gemma4ArgumentError> {
+        if norms.is_empty() || norms.len() > NORM_BLOCKS {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm chain of no norm or of more than three",
+            ));
+        }
+        let mut arguments = Vec::with_capacity(usize::from(NORM_KERNARG_BYTES));
+        let mut workgroups = 0_u32;
+        for (index, norm) in norms.iter().enumerate() {
+            arguments.extend(norm.block(index + 1 < norms.len()));
+            workgroups = workgroups
+                .checked_add(norm.workgroups())
+                .ok_or(Gemma4ArgumentError(
+                    "a Gemma 4 norm chain past 32-bit workgroups",
+                ))?;
+        }
+        arguments.resize(usize::from(NORM_KERNARG_BYTES), 0);
+        Ok((arguments, workgroups))
+    }
+
+    /// One block of arguments; `followed` sets flag bit 4 (another block follows).
+    fn block(&self, followed: bool) -> Vec<u8> {
+        let mut block = vec![0_u8; NORM_BLOCK_BYTES];
         put_u64(&mut block, 0x00, self.out);
         put_u64(&mut block, 0x08, self.x);
         put_u64(&mut block, 0x10, self.weight);
@@ -539,7 +577,8 @@ impl NormArguments {
             u32::from(self.add)
                 | (u32::from(self.then.is_some()) << 1)
                 | (u32::from(self.rotary.is_some()) << 2)
-                | (u32::from(self.pool.is_some()) << 3),
+                | (u32::from(self.pool.is_some()) << 3)
+                | (u32::from(followed) << 4),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -1264,8 +1303,8 @@ mod tests {
     #[test]
     fn every_program_states_its_block_and_workgroup() {
         for kernel in Gemma4Kernel::ALL {
-            // (the tiled attention's block is the address of its seats' records)
-            assert!(kernel.kernarg_bytes() >= 8 && kernel.kernarg_bytes() <= 128);
+            // (the tiled attention's block is the address of its seats' records; the norm's is its chain's three)
+            assert!(kernel.kernarg_bytes() >= 8 && kernel.kernarg_bytes() <= 384);
             assert!(kernel.threads() > 0);
             assert_eq!(Gemma4Kernel::ALL[kernel.index()], kernel);
         }
