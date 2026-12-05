@@ -730,6 +730,12 @@ pub trait FlowRuntime {
     /// Told before [`Self::gate_round`]; the default ignores it.
     fn note_prompts_waiting(&self, _waiting: usize) {}
 
+    /// **Whether the steps about to be gathered ride a prompt's call** (ADR-0062 amendment of 2026-12-05): `true` from a
+    /// mixed round's gather until the next boundary's round (its riders' rows claimed), so no seat drafts there and no
+    /// draft declines the call; `false` wherever a boundary's round makes no call (declined, held for room, refused, no
+    /// prompt waiting), before the lone road gathers the seats again. The default ignores it.
+    fn note_round_rides(&self, _rides: bool) {}
+
     /// **Runs the next prompt chunk of several seated requests in one call** (ADR-0058).
     ///
     /// The driver gathers what each prefilling seat's next chunk *would* be — its own pinned chunk

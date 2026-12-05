@@ -11702,7 +11702,9 @@ impl AdapterModelStepExecutor {
     ///
     /// **`steps` ride the same call as one-token deciding chunks** after `chunks` (TF-P02-128,
     /// ADR-0062 C1): each one's row is held for the decode naming exactly that step, and each crosses with the mark
-    /// its planner's word gave it ([`MixedStep::decode_row`]). Empty for an ordinary batched prefill.
+    /// its planner's word gave it ([`MixedStep::decode_row`]). Empty for an ordinary batched prefill. A step of a seat
+    /// marked for the argmax is flagged for its device pick (`prefill_greedy`, ABI 32 group 33; the ADR-0062 amendment
+    /// of 2026-12-05) where the backend offers the group, and its pick is held in place of its row.
     ///
     /// `subject` names the call in its refusals and events: `a batched prefill`, or `a prompt chunk`
     /// for one seat's own chunk carried alone ([`ModelStepExecutor::prefills_rows`]).
@@ -11712,7 +11714,7 @@ impl AdapterModelStepExecutor {
         chunks: &[PrefillChunk],
         steps: &[MixedStep],
     ) -> ServingResult<usize> {
-        let _prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
+        let prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
         for chunk in chunks {
             self.cut_adopted(chunk.slot);
         }
@@ -11776,8 +11778,22 @@ impl AdapterModelStepExecutor {
             }))
             .collect();
         let deciding = chunks.iter().filter(|chunk| chunk.decides).count() + steps.len();
+        // **A riding step of a seat marked for the argmax is answered with the device's pick** where the backend offers
+        // group 33 (ADR-0062 amendment of 2026-12-05): its row never crosses. Prompt chunks answer their rows.
+        let rider_flags: Vec<u8> = steps
+            .iter()
+            .map(|riding| {
+                u8::from(self.greedy_offered != Some(false) && self.argmax_marked(riding.step.slot))
+            })
+            .collect();
+        let flags: Vec<u8> = chunks
+            .iter()
+            .map(|_| 0)
+            .chain(rider_flags.iter().copied())
+            .collect();
+        let flagged = flags.iter().filter(|flag| **flag == 1).count();
         let vocabulary = self.vocabulary as usize;
-        let mut buffers: Vec<Vec<f32>> = (0..deciding)
+        let mut buffers: Vec<Vec<f32>> = (0..deciding - flagged)
             .map(|_| {
                 let mut row = self.row_buffer();
                 row.resize(vocabulary, 0.0);
@@ -11785,20 +11801,83 @@ impl AdapterModelStepExecutor {
             })
             .collect();
         guard_row_tails(&mut buffers);
+        let mut answers = vec![GreedyPickRepr::default(); flagged];
         let started = std::time::Instant::now();
         let span = hot_trace::Span::start();
         let answer = {
             let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-            self.resources.execution().prefill_rows(
-                self.resources.executable(),
-                &seat,
-                &inputs,
-                &mut rows,
-            )
+            if flagged == 0 {
+                self.resources.execution().prefill_rows(
+                    self.resources.executable(),
+                    &seat,
+                    &inputs,
+                    &mut rows,
+                )
+            } else {
+                self.resources.execution().prefill_greedy(
+                    self.resources.executable(),
+                    &seat,
+                    &inputs,
+                    &flags,
+                    &mut rows,
+                    &mut answers,
+                )
+            }
         };
         span.stop(hot_trace::Point::AbiPrefillRows);
+        // a backend without the word refuses it before it runs: latched off, the call is made again with rows alone
+        if flagged > 0
+            && self.greedy_offered.is_none()
+            && let Err(refusal) = &answer
+            && matches!(
+                refusal.code(),
+                tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_GROUP
+                    | tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_FUNCTION
+                    | tenta_device::plugin::error::RefusalCode::MISSING_OUTPUT
+            )
+        {
+            for row in buffers {
+                self.prepared.give_back(row);
+            }
+            self.greedy_offered = Some(false);
+            // the refused word's time is counted here, the call made again counts its own
+            drop(prompt);
+            return self.prefill_rows_call(subject, chunks, steps);
+        }
+        if flagged > 0 && answer.is_ok() {
+            self.greedy_offered = Some(true);
+        }
         if matches!(answer, Ok(written) if written as usize == deciding) {
-            let deciding_inputs = || inputs.iter().filter(|input| input.decides);
+            if flagged > 0 {
+                crate::no_number_rows::picks(
+                    "prefill_greedy",
+                    &answers,
+                    |index| {
+                        steps
+                            .iter()
+                            .zip(&rider_flags)
+                            .filter(|(_, flag)| **flag == 1)
+                            .nth(index)
+                            .map_or((u32::MAX, u64::MAX), |(riding, _)| {
+                                (riding.step.slot.get(), riding.step.position)
+                            })
+                    },
+                    || {
+                        crate::no_number_rows::chunks(
+                            inputs.iter().map(|input| {
+                                (input.slot, input.first_position, input.tokens.len())
+                            }),
+                        )
+                    },
+                );
+            }
+            let deciding_inputs = || {
+                inputs
+                    .iter()
+                    .zip(&flags)
+                    .filter(|(input, flag)| input.decides && **flag == 0)
+                    .map(|(input, _)| input)
+            };
             for (index, row) in buffers.iter().enumerate() {
                 crate::no_number_rows::row(
                     "prefill_rows",
@@ -11865,7 +11944,8 @@ impl AdapterModelStepExecutor {
                 if matches!(
                     refusal,
                     tenta_device::plugin::PluginRefusal::PluginRefused {
-                        function: tenta_device::plugin::groups::GroupFunction::PrefillRows,
+                        function: tenta_device::plugin::groups::GroupFunction::PrefillRows
+                            | tenta_device::plugin::groups::GroupFunction::PrefillGreedy,
                         status: tenta_device::plugin::Status::PARTIAL,
                     }
                 ) {
@@ -11909,6 +11989,16 @@ impl AdapterModelStepExecutor {
                 "the backend left the end of a row it declared written",
             ));
         }
+        // **a pick is bounded by the served vocabulary**: the session bounds it only by the rows the call carries, and a
+        // call of riders all picked carries none
+        let vocabulary_words = self.vocabulary;
+        if let Some(bad) = answers
+            .iter()
+            .find(|answer| answer.admit(vocabulary_words).is_err())
+        {
+            let reason = format!("the backend answered a malformed pick: {bad:?}");
+            return Err(broken(self, buffers, &reason));
+        }
         for row in &mut buffers {
             words_from_le(row);
         }
@@ -11917,9 +12007,24 @@ impl AdapterModelStepExecutor {
             let row = if chunk.decides { rows.next() } else { None };
             self.prepared_prefill.push((chunk.clone(), row));
         }
-        // **A riding decode row is held as a batched decode's row is**, keyed on its whole step.
-        for (riding, row) in steps.iter().zip(rows) {
-            self.prepared.hold(riding.step, row);
+        // **A riding decode row is held as a batched decode's row is**, keyed on its whole step, and a riding step's
+        // device pick as a batched greedy step's pick is.
+        let mut picks = answers.iter();
+        for (riding, flag) in steps.iter().zip(&rider_flags) {
+            if *flag == 1 {
+                if let Some(pick) = picks.next() {
+                    self.prepared.hold_pick(
+                        riding.step,
+                        RowPick {
+                            token: pick.token,
+                            candidates: pick.candidates,
+                            value: f32::from_bits(pick.value),
+                        },
+                    );
+                }
+            } else if let Some(row) = rows.next() {
+                self.prepared.hold(riding.step, row);
+            }
         }
         self.last_occupancy = Some(started.elapsed());
         self.last_slot = Some(first);
@@ -13020,6 +13125,10 @@ pub(crate) struct SpeculationTally {
     /// **The requests that wait for the round being gathered** (seated and still writing their
     /// prompts; [`FlowRuntime::note_prompts_waiting`]): what a verify round's extra time is charged to.
     prompts_waiting: std::cell::Cell<usize>,
+    /// **Whether the seats being gathered step plain to ride a prompt's call** ([`FlowRuntime::note_round_rides`]): a
+    /// draft would decline the round's mixed call (the ADR-0062 amendment of 2026-12-05). Set from that gather until its
+    /// riders have claimed their rows, withdrawn wherever the call is not made.
+    riders_plain: std::cell::Cell<bool>,
     /// Whether the gate's last decision was the plain round that re-measures a stale plain price
     /// ([`PLAIN_REFRESH_ROUNDS`]): a plain step for every seat that leaves
     /// [`Self::gate_drafting`], the side of the crossover, where it stood.
@@ -15743,6 +15852,11 @@ impl ExecutorBackend {
                     .saturating_add(position)
                     .saturating_sub(1),
             ) {
+                break 'draft Vec::new();
+            }
+            // **a seat steps plain where its round rides a prompt's call** (the ADR-0062 amendment of 2026-12-05): a draft
+            // would decline the call
+            if speculation.tally.riders_plain.get() {
                 break 'draft Vec::new();
             }
             // **a seat whose plain step a batch already prepared with a device pick takes that step** (AMD's
@@ -27965,6 +28079,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
     fn note_prompts_waiting(&self, waiting: usize) {
         if let Some(tally) = &self.speculation {
             tally.prompts_waiting.set(waiting);
+        }
+    }
+
+    fn note_round_rides(&self, rides: bool) {
+        if let Some(tally) = &self.speculation {
+            tally.riders_plain.set(rides);
         }
     }
 

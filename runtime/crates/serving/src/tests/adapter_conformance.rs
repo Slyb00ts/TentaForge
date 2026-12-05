@@ -7488,6 +7488,316 @@ fn a_mixed_prefill_hands_the_riding_step_the_row_of_its_one_token_chunk() {
     fixture.shutdown();
 }
 
+/// The mixed call of the greedy-rider witnesses: a prompt chunk on seat 0 beside the riding steps of seats 1 and 2.
+fn greedy_rider_call() -> (
+    [crate::execute::PrefillChunk; 1],
+    [crate::execute::MixedStep; 2],
+) {
+    let step = |slot: u32, token: u32| crate::execute::MixedStep {
+        step: crate::execute::BatchedStep {
+            slot: RequestSlotId::new(slot),
+            token,
+            position: 3,
+        },
+        decode_row: true,
+    };
+    (
+        [crate::execute::PrefillChunk {
+            slot: RequestSlotId::new(0),
+            first_position: 0,
+            tokens: vec![1, 2, 3],
+            decides: true,
+            prompt_end: 3,
+        }],
+        [step(1, 7), step(2, 5)],
+    )
+}
+
+/// **A riding step of a seat marked for the argmax is answered with the device's pick** (ABI 32 group 33, the ADR-0062
+/// amendment of 2026-12-05): the call crosses as `prefill_greedy` flagged on that step alone, the marked seat's decode
+/// takes a pick equal to the scan of the row its one-token chunk answers, the unmarked rider takes that row itself,
+/// the prompt chunk keeps its row, and nothing is dispatched twice.
+///
+/// **Mutation.** Flag no rider, every rider, or the prompt chunk; or hold a flagged rider's slot a row: the word's
+/// flags, a pick or a row fails.
+#[test]
+fn a_greedy_rider_of_a_mixed_call_is_answered_with_its_device_pick() {
+    use crate::execute::DecodedRow;
+    use tenta_device::plugin::groups::GroupFunction;
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    let vocab = 8;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 3);
+    let seats = [0, 1, 2].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    executor.select_row_argmax(seats[1], true);
+    let (chunks, steps) = greedy_rider_call();
+    let (batches, greedy) = (
+        fixture::prefill_batches().len(),
+        fixture::greedy_calls().len(),
+    );
+    assert_eq!(
+        executor
+            .prepare_mixed_prefill_batch(&chunks, &steps)
+            .expect("a call"),
+        3
+    );
+    assert_eq!(
+        fixture::greedy_calls()[greedy..],
+        [(GroupFunction::PrefillGreedy, vec![0, 1, 0])],
+        "the marked rider alone is flagged"
+    );
+    let want = GreedyPickRepr::of_row(&fixture::fixture_prefill_row(1, 3, &[7], 0, vocab as usize));
+    match executor
+        .decode_greedy(seats[1], 7, 3)
+        .expect("the marked rider's step")
+    {
+        DecodedRow::Pick(pick) => {
+            assert_eq!(
+                (pick.token, pick.candidates, pick.value.to_bits()),
+                (want.token, want.candidates, want.value)
+            );
+        }
+        DecodedRow::Row(_) => panic!("a marked rider was answered a row"),
+        DecodedRow::Sampled(_) => panic!("a greedy rider was answered a sampled pick"),
+    }
+    let row = executor
+        .decode(seats[2], 5, 3)
+        .expect("the unmarked rider's row");
+    assert_eq!(
+        bits_of(&row),
+        bits_of(&fixture::fixture_prefill_row(2, 3, &[5], 0, vocab as usize))
+    );
+    let prompt = executor
+        .prefill(seats[0], &[1, 2, 3], 0, true)
+        .expect("the held chunk")
+        .expect("a deciding row");
+    assert_eq!(
+        bits_of(&prompt),
+        bits_of(&fixture::fixture_prefill_row(
+            0,
+            0,
+            &[1, 2, 3],
+            0,
+            vocab as usize
+        ))
+    );
+    assert_eq!(
+        fixture::prefill_batches().len(),
+        batches + 1,
+        "a held row, pick or chunk was dispatched again"
+    );
+    assert_eq!(executor.greedy_discovery(), Some(true));
+    fixture.shutdown();
+}
+
+/// **A backend without group 33 answers a marked rider its row**: the flagged word is refused before it runs, the
+/// group is latched off and the same call crosses as `prefill_rows`, once.
+///
+/// **Mutation.** Leave the refusal to the caller instead of latching and calling again: the mixed call fails.
+#[test]
+fn a_backend_without_greedy_rows_answers_a_marked_rider_its_row() {
+    use crate::execute::DecodedRow;
+    use tenta_device::plugin::api::{GreedyRowsApi, OptionalApiTable};
+    let vocab = 8;
+    let mut tables = conforming_tables();
+    tables.greedy_rows = OptionalApiTable::absent(GreedyRowsApi::empty());
+    let (mut fixture, mut executor, _binding, port, workspace) =
+        create_model_bound_parts_seated(vocab, Behaviour::conforming(), tables, 3, &|_| {});
+    let seats = [0, 1, 2].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    executor.select_row_argmax(seats[1], true);
+    let (chunks, steps) = greedy_rider_call();
+    let batches = fixture::prefill_batches().len();
+    assert_eq!(
+        executor
+            .prepare_mixed_prefill_batch(&chunks, &steps)
+            .expect("a call"),
+        3
+    );
+    assert_eq!(
+        fixture::prefill_batches().len(),
+        batches + 1,
+        "one call ran"
+    );
+    match executor
+        .decode_greedy(seats[1], 7, 3)
+        .expect("the marked rider's step")
+    {
+        DecodedRow::Row(row) => assert_eq!(
+            bits_of(&row),
+            bits_of(&fixture::fixture_prefill_row(1, 3, &[7], 0, vocab as usize))
+        ),
+        DecodedRow::Pick(_) => panic!("a backend without the group answered a pick"),
+        DecodedRow::Sampled(_) => panic!("a greedy rider was answered a sampled pick"),
+    }
+    assert_eq!(executor.greedy_discovery(), Some(false));
+    std::mem::forget((port, workspace));
+    fixture.shutdown();
+}
+
+/// **A malformed pick refuses the mixed call** and holds nothing: the session fences a record that breaks
+/// `GreedyPickRepr::admit` (ABI 32), the call is refused and the riding seat's step is refused after it.
+/// A witness of the session's fence on the mixed road; the host holds no record of a refused call.
+#[test]
+fn a_malformed_rider_pick_refuses_the_mixed_call() {
+    let vocab = 8;
+    let mut behaviour = Behaviour::conforming();
+    behaviour.greedy_answers_a_broken_record = true;
+    let (mut fixture, mut executor, _binding, port, workspace) =
+        create_model_bound_parts_seated(vocab, behaviour, conforming_tables(), 3, &|_| {});
+    let seats = [0, 1, 2].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    executor.select_row_argmax(seats[1], true);
+    let (chunks, steps) = greedy_rider_call();
+    let refusal = executor
+        .prepare_mixed_prefill_batch(&chunks, &steps)
+        .expect_err("a broken record is refused");
+    assert!(
+        refusal.to_string().contains("pick") || refusal.to_string().contains("greedy"),
+        "refused for another reason: {refusal}"
+    );
+    assert!(
+        executor.decode_greedy(seats[1], 7, 3).is_err(),
+        "a broken pick was held"
+    );
+    std::mem::forget((port, workspace));
+    fixture.shutdown();
+}
+
+/// **Several marked riders take their own picks, in order** (the ADR-0062 amendment of 2026-12-05): beside a prompt
+/// chunk, riders on seats 1 and 3 are marked and the rider on seat 2 between them is not; each marked rider takes the
+/// scan of its own one-token row and the unmarked one its row.
+///
+/// **Mutation.** Hold the picks in another order (the records reversed, or every marked rider given the first record):
+/// a pick fails.
+#[test]
+fn several_greedy_riders_take_their_own_picks_in_order() {
+    use crate::execute::DecodedRow;
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    let vocab = 8;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 4);
+    let seats = [0, 1, 2, 3].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    executor.select_row_argmax(seats[1], true);
+    executor.select_row_argmax(seats[3], true);
+    let step = |slot: u32, token: u32| crate::execute::MixedStep {
+        step: crate::execute::BatchedStep {
+            slot: RequestSlotId::new(slot),
+            token,
+            position: 3,
+        },
+        decode_row: true,
+    };
+    let (chunks, _) = greedy_rider_call();
+    let steps = [step(1, 7), step(2, 5), step(3, 2)];
+    let want = |slot: u32, token: u32| {
+        GreedyPickRepr::of_row(&fixture::fixture_prefill_row(
+            slot,
+            3,
+            &[token],
+            0,
+            vocab as usize,
+        ))
+    };
+    let (first, last) = (want(1, 7), want(3, 2));
+    assert_ne!(
+        (first.token, first.value),
+        (last.token, last.value),
+        "the two marked riders' picks must differ for the order to be seen"
+    );
+    let greedy = fixture::greedy_calls().len();
+    assert_eq!(
+        executor
+            .prepare_mixed_prefill_batch(&chunks, &steps)
+            .expect("a call"),
+        4
+    );
+    assert_eq!(
+        fixture::greedy_calls()[greedy..],
+        [(
+            tenta_device::plugin::groups::GroupFunction::PrefillGreedy,
+            vec![0, 1, 0, 1]
+        )]
+    );
+    for (slot, token, want) in [(1, 7, first), (3, 2, last)] {
+        match executor
+            .decode_greedy(RequestSlotId::new(slot), token, 3)
+            .expect("a marked rider's step")
+        {
+            DecodedRow::Pick(pick) => assert_eq!(
+                (pick.token, pick.candidates, pick.value.to_bits()),
+                (want.token, want.candidates, want.value),
+                "seat {slot}'s pick"
+            ),
+            DecodedRow::Row(_) | DecodedRow::Sampled(_) => panic!("seat {slot} took no pick"),
+        }
+    }
+    let row = executor
+        .decode(seats[2], 5, 3)
+        .expect("the unmarked rider's row");
+    assert_eq!(
+        bits_of(&row),
+        bits_of(&fixture::fixture_prefill_row(2, 3, &[5], 0, vocab as usize))
+    );
+    fixture.shutdown();
+}
+
+/// **A rider's pick past the served vocabulary refuses the mixed call and poisons its seats** (the ADR-0062 amendment
+/// of 2026-12-05): a prompt chunk that does not decide beside a marked rider carries no row, so the session bounds the
+/// pick by nothing; the host's own bound refuses it, and the rider's step is refused after it.
+///
+/// **Mutation.** Drop the vocabulary check on the records in `prefill_rows_call`: the call answers and the pick past the
+/// vocabulary is held.
+#[test]
+fn a_rider_pick_past_the_vocabulary_refuses_the_mixed_call() {
+    let vocab = 8;
+    let mut behaviour = Behaviour::conforming();
+    behaviour.greedy_answers_past_the_vocabulary = true;
+    let (mut fixture, mut executor, _binding, port, workspace) =
+        create_model_bound_parts_seated(vocab, behaviour, conforming_tables(), 3, &|_| {});
+    let seats = [0, 1].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    executor.select_row_argmax(seats[1], true);
+    let chunks = [crate::execute::PrefillChunk {
+        slot: seats[0],
+        first_position: 0,
+        tokens: vec![1, 2, 3],
+        decides: false,
+        prompt_end: 64,
+    }];
+    let steps = [crate::execute::MixedStep {
+        step: crate::execute::BatchedStep {
+            slot: seats[1],
+            token: 7,
+            position: 3,
+        },
+        decode_row: true,
+    }];
+    let refusal = executor
+        .prepare_mixed_prefill_batch(&chunks, &steps)
+        .expect_err("a pick past the vocabulary is refused");
+    assert!(
+        refusal.to_string().contains("malformed pick"),
+        "refused for another reason: {refusal}"
+    );
+    assert!(
+        executor.decode_greedy(seats[1], 7, 3).is_err(),
+        "the rider's seat steps on"
+    );
+    std::mem::forget((port, workspace));
+    fixture.shutdown();
+}
+
 /// **A call naming a seat twice, or a seat still holding a chunk, is refused before it crosses**,
 /// and holds nothing.
 ///

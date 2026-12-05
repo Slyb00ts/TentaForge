@@ -3074,7 +3074,22 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// The riding seats form the round that follows ([`Self::advance`]), which claims their held
     /// rows and dispatches nothing. A first call the executor prepared nothing for runs today's
     /// round, with nothing moved (`declined_refused`).
+    ///
+    /// **The seats gathered for the call step undrafted** (ADR-0062 amendment of 2026-12-05,
+    /// [`FlowRuntime::note_round_rides`]): the word stands from the gather until the next boundary's
+    /// round, the riders' rows claimed; a round that makes no call withdraws it here, before the lone
+    /// road gathers the seats again, so a round declined, held for room or refused, and every round
+    /// once no prompt waits, keep their drafts.
     fn mixed_turn(&mut self, runtime: &R) -> ServingResult<Option<Option<Turn>>> {
+        let turn = self.mixed_round(runtime);
+        if !matches!(turn, Ok(Some(_))) {
+            runtime.note_round_rides(false);
+        }
+        turn
+    }
+
+    /// [`Self::mixed_turn`]'s round: `Ok(None)` where it makes no call.
+    fn mixed_round(&mut self, runtime: &R) -> ServingResult<Option<Option<Turn>>> {
         if self.rules.mixed.is_none() {
             return Ok(None);
         }
@@ -3092,6 +3107,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let mut ready = Vec::with_capacity(self.seated.len());
         // The drafts below are priced against the prompts waiting now.
         runtime.note_prompts_waiting(self.prompts_waiting());
+        // the steps gathered here ride the round's call undrafted: a draft would decline it
+        runtime.note_round_rides(true);
         for seat in self.seated.iter().filter(|seat| seat.ready()) {
             let Some(pending) = seat.flight.pending_decode() else {
                 continue;

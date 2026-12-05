@@ -387,6 +387,10 @@ pub struct Behaviour {
     /// `verify_sampled` answer every record with a nonzero reserved word: a record the host must
     /// refuse.
     pub greedy_answers_a_broken_record: bool,
+    /// Every word that answers greedy records (`step_greedy`, `prefill_greedy`, `verify_greedy` and the sampled words'
+    /// greedy entries) answers each token that is one far past any vocabulary a test serves (`2^20`), the record
+    /// otherwise whole: a pick only the host's own vocabulary bound refuses where the call carries no row.
+    pub greedy_answers_past_the_vocabulary: bool,
     /// `step_greedy`, `prefill_greedy`, (ABI 33) `verify_greedy` and (ABI 45) `step_sampled` and
     /// `verify_sampled` answer one entry fewer than they answered: a count the host cannot pair
     /// with the entries.
@@ -496,6 +500,7 @@ impl Behaviour {
             transfer_alignment: 0,
             seat_image_limits_malformed: false,
             greedy_answers_a_broken_record: false,
+            greedy_answers_past_the_vocabulary: false,
             greedy_answers_one_short: false,
             voice_answers_past_the_bound: false,
             voice_answers_a_broken_description: false,
@@ -9793,11 +9798,15 @@ fn write_greedy_records(
         return Err(Status::INVALID);
     }
     let broken = state().behaviour.greedy_answers_a_broken_record;
+    let past = state().behaviour.greedy_answers_past_the_vocabulary;
     for (slot, record) in current.iter_mut().zip(records) {
         if let Some(record) = record {
             *slot = *record;
             if broken {
                 slot.reserved = 1;
+            }
+            if past && slot.token != crate::plugin::repr::GreedyPickRepr::NONE_TOKEN {
+                slot.token = 1 << 20;
             }
         }
     }

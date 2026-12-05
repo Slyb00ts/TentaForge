@@ -6,7 +6,8 @@
 //              inside a wider prompt pass and differs from a decode step of it; a 1,024-row pass equals four 256-row
 //              passes, rows and stored state; a prompt start off a group origin is refused by name; a decode step and a
 //              verify run from one state answer the same per-token rows; a mixed pass's prompt run equals the same run
-//              in a plain prompt pass and its marked decode row a decode step. On the first four layers of the 27B
+//              in a plain prompt pass and its marked decode row a decode step; a mixed pass's greedy picks on the card are
+//              the host's picks of its rows. On the first four layers of the 27B
 //              MXFP4 file (three recurrent, one attention). Ignored: a GPU process on card 0.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --lib prompt_class -- --ignored --nocapture --test-threads 1
 // =============================================================================
@@ -344,6 +345,94 @@ fn a_mixed_pass_answers_each_runs_class_as_its_own_pass() {
             &state(&engine, slot as u32),
             plain,
             "seat {slot}'s state differs"
+        );
+    }
+}
+
+/// **A mixed pass's greedy picks on the card are the host's picks of its rows** (ABI 32 group 33, ADR-0062 amendment of
+/// 2026-12-05): beside a prompt run of 48 rows and a one-token prompt run, two marked decode rows; the pick kernel over
+/// the pass's four head rows answers, record for record, `GreedyPickRepr::of_row` of the full row `logits` reads back
+/// (token, candidates, value bits and the zero word), so a rider picked on the card answers what its row scanned on the
+/// host answers; so do a following decode step's two rows, picked in the step's own wait (`step_picks`, a decode pass
+/// by length).
+#[test]
+#[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES and reads the Qwen 3.8 27B file"]
+fn a_mixed_passs_card_picks_are_the_host_picks_of_its_rows() {
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    let mut engine = open();
+    reset(&engine);
+    for slot in 0..SEATS as u32 {
+        prompt(&mut engine, slot, 0, 256);
+    }
+    let run_tokens: Vec<u32> = (256..304).map(token).collect();
+    let one = [token(256)];
+    let other = [token(300)];
+    engine
+        .step_runs(
+            &[
+                MixedRun {
+                    slot: 0,
+                    first: 256,
+                    tokens: &run_tokens,
+                    decode: false,
+                },
+                MixedRun {
+                    slot: 1,
+                    first: 256,
+                    tokens: &one,
+                    decode: false,
+                },
+                MixedRun {
+                    slot: 2,
+                    first: 256,
+                    tokens: &one,
+                    decode: true,
+                },
+                MixedRun {
+                    slot: 3,
+                    first: 256,
+                    tokens: &other,
+                    decode: true,
+                },
+            ],
+            &[47, 48, 49, 50],
+        )
+        .expect("a mixed pass");
+    let picks = engine.greedy_picks(4).expect("the card's picks");
+    assert_eq!(picks.len(), 4);
+    for (row, card) in picks.iter().enumerate() {
+        let logits = engine.logits(row).expect("logits");
+        assert!(logits.iter().all(|v| v.is_finite()), "a row of no number");
+        let host = GreedyPickRepr::of_row(&logits);
+        assert_eq!(
+            *card,
+            [host.token, host.candidates, host.value, host.reserved],
+            "head row {row}: the card's pick differs from the host's pick of its row"
+        );
+    }
+    // a decode pass by length (one row a seat, the plugin's road where no mixed pass runs): its picks made in the
+    // step's own wait are the host's picks of its rows too
+    let decode = [
+        StepRow {
+            slot: 2,
+            token: token(257),
+            position: 257,
+        },
+        StepRow {
+            slot: 3,
+            token: token(301),
+            position: 257,
+        },
+    ];
+    let picks = engine.step_picks(&decode).expect("a decode step's picks");
+    assert_eq!(picks.len(), 2);
+    for (row, card) in picks.iter().enumerate() {
+        let logits = engine.logits(row).expect("logits");
+        let host = GreedyPickRepr::of_row(&logits);
+        assert_eq!(
+            *card,
+            [host.token, host.candidates, host.value, host.reserved],
+            "decode row {row}: the card's pick differs from the host's pick of its row"
         );
     }
 }

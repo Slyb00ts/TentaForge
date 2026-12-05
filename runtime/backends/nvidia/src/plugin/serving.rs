@@ -5404,6 +5404,12 @@ mod tests {
         image_banks: FakeBanks,
         /// The grid its prompt may be cut on (`StepEngine::prompt_cut_grid`; zero: none).
         cut_grid: u64,
+        /// Picks greedily on its card the way a card engine does (`GreedyPickRepr::of_row` of the last rows), else
+        /// answers none; the row counts it was asked to pick.
+        card_picks: bool,
+        picks_asked: Vec<usize>,
+        /// The logits rows read back, counted.
+        rows_read: std::cell::Cell<usize>,
     }
 
     /// The bytes of one of the fake's staging banks: a few blocks', so a short image crosses several slots.
@@ -6603,7 +6609,24 @@ mod tests {
         fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
             // the word's rows down (a host copy of its own)
             pool_views::SEEN.with(|seen| seen.borrow_mut().push(pool_views::Seen::WordCopy));
+            self.rows_read.set(self.rows_read.get() + 1);
             self.last.get(row).cloned().ok_or_else(|| "row".into())
+        }
+
+        fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+            if !self.card_picks {
+                return Ok(None);
+            }
+            self.picks_asked.push(rows);
+            let last = self.last.get(..rows).ok_or("rows")?;
+            Ok(Some(
+                last.iter()
+                    .map(|row| {
+                        let pick = tenta_device::plugin::repr::GreedyPickRepr::of_row(row);
+                        [pick.token, pick.candidates, pick.value, pick.reserved]
+                    })
+                    .collect(),
+            ))
         }
     }
 
@@ -10806,6 +10829,107 @@ mod tests {
         let mut one = [vec![0.0f32; VOCABULARY]];
         let mut views: Vec<&mut [f32]> = one.iter_mut().map(Vec::as_mut_slice).collect();
         assert!(together.prefill_rows(&refused, &mut views).is_err());
+        assert_eq!(together.engine.calls.len(), calls, "nothing ran");
+    }
+
+    /// **Flagged chunks are picked on the card and their rows never cross** (ABI 32 group 33, ADR-0062 amendment of
+    /// 2026-12-05): two flagged decode rows (heads 0 and 2, a prompt chunk's head between them) answer
+    /// `GreedyPickRepr::of_row` of the rows their lone words answer, in order, and the prompt chunk its row. A mixed pass
+    /// picks every head row in one call and reads one row; a pass by length picks its decode group's two rows in the
+    /// step's own wait (`step_picks`) and reads the prompt chunk's row alone. An engine with no pick on its card answers
+    /// the same records from the rows it reads.
+    ///
+    /// **Mutation.** Read every row whatever its flag, scan the flagged rows on the host where the card picks (either
+    /// road), take a mixed pass's record by the answer's index rather than the head's, give a flagged chunk a row
+    /// destination, or leave a scanned row's record unwritten: a count or a record fails.
+    #[test]
+    fn flagged_chunks_are_picked_on_the_card_and_never_read() {
+        use tenta_device::plugin::repr::GreedyPickRepr;
+        let call = || {
+            let mut decode = chunk_of(0, true, 4, 1, 7);
+            decode.decode_row = true;
+            let mut other = chunk_of(1, true, 4, 1, 5);
+            other.decode_row = true;
+            vec![decode, chunk_of(2, true, 0, 6, 8), other]
+        };
+        let prefixed = |mixed: bool, card_picks: bool| {
+            let mut served = served(5, 20, 16);
+            served.engine.mixed = mixed;
+            served.engine.card_picks = card_picks;
+            for slot in [0u32, 1] {
+                let chunk = chunk_of(slot, true, 0, 4, slot + 1);
+                let row = served.row_bytes();
+                served
+                    .prefill(chunk.slot, chunk.first, &chunk.tokens, row)
+                    .expect("a prefix");
+            }
+            served
+        };
+        // what each chunk's lone word answers
+        let mut alone = prefixed(false, false);
+        let row = alone.row_bytes();
+        let lone: Vec<Vec<f32>> = call()
+            .iter()
+            .map(|chunk| {
+                alone
+                    .prefill(chunk.slot, chunk.first, &chunk.tokens, row)
+                    .expect("a lone chunk")
+            })
+            .collect();
+        let want = [
+            GreedyPickRepr::of_row(&lone[0]),
+            GreedyPickRepr::of_row(&lone[2]),
+        ];
+        assert_ne!(
+            want[0], want[1],
+            "the two picks must differ for the order to be seen"
+        );
+        let flags = [1u8, 0, 1];
+        for (mixed, card_picks, read, asked) in [
+            (true, true, 1, vec![3]),
+            (true, false, 3, Vec::new()),
+            (false, true, 1, vec![2]),
+            (false, false, 3, Vec::new()),
+        ] {
+            let mut together = prefixed(mixed, card_picks);
+            let read_before = together.engine.rows_read.get();
+            let calls = together.engine.calls.len();
+            let mut rows = vec![vec![0.0f32; VOCABULARY]; 1];
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut answers = [GreedyPickRepr::default(); 2];
+            assert_eq!(
+                together.prefill_greedy_rows(&call(), &flags, &mut views, &mut answers),
+                Ok(3),
+                "mixed {mixed}, card picks {card_picks}"
+            );
+            assert_eq!(
+                answers, want,
+                "the flagged decode rows' picks (mixed {mixed}, card picks {card_picks})"
+            );
+            assert_eq!(rows[0], lone[1], "the prompt chunk's row");
+            assert_eq!(
+                together.engine.rows_read.get() - read_before,
+                read,
+                "the rows read back (mixed {mixed}, card picks {card_picks})"
+            );
+            assert_eq!(
+                together.engine.picks_asked, asked,
+                "the rows picked on the card (mixed {mixed}, card picks {card_picks})"
+            );
+            if mixed {
+                assert_eq!(together.engine.calls.len(), calls + 1, "one pass");
+            }
+        }
+        // a flag a chunk, a record a flagged deciding chunk: anything else is refused before anything moves
+        let mut together = prefixed(true, true);
+        let calls = together.engine.calls.len();
+        let mut rows = vec![vec![0.0f32; VOCABULARY]; 3];
+        let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+        assert!(
+            together
+                .prefill_greedy_rows(&call(), &flags, &mut views, &mut [])
+                .is_err()
+        );
         assert_eq!(together.engine.calls.len(), calls, "nothing ran");
     }
 

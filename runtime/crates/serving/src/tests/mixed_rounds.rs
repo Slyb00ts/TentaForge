@@ -819,3 +819,181 @@ fn a_swap_waits_for_every_riding_row_to_be_claimed() {
     );
     assert_eq!(mixed, today, "mixing under swaps changed an answer");
 }
+
+/// What one run of [`speculating_riders`] shows.
+#[derive(Debug)]
+struct SpeculatingRun {
+    /// Every answer's committed tokens, in request order.
+    answers: Vec<Vec<u32>>,
+    /// The driver's mixed round counts.
+    counts: crate::concurrent::MixedRoundCounts,
+    /// The mixed calls that carried a riding step.
+    ridden: usize,
+    /// The verify passes that carried a draft while the prompt was being written, and after it was written.
+    drafted_beside: usize,
+    drafted_after: usize,
+}
+
+/// Two decoders whose prompts repeat a phrase their scripts keep repeating (prompt lookup drafts it), then a prompt of
+/// 70 words, over a verifying executor whose seats rewind or not and which prepares mixed calls or refuses them all
+/// (`declined_refused`); speculation and the driver's mixing as asked.
+fn speculating_riders(
+    speculating: bool,
+    mixed: Option<MixedRounds>,
+    rewinds: bool,
+    prepares: bool,
+) -> SpeculatingRun {
+    let phrase = |seat: usize| -> Vec<u32> { (0..3).map(|i| ((i + seat) % 5) as u32).collect() };
+    let scripts: Vec<Vec<u32>> = (0..3)
+        .map(|seat| {
+            let phrase = phrase(seat);
+            // past the request's ceiling of 32 tokens, so a draft never asks past the script
+            let mut script: Vec<u32> = (0..48).map(|at| phrase[at % 3]).collect();
+            script.push(SCRIPT_END_OF_SEQUENCE);
+            script
+        })
+        .collect();
+    let mut steps = ScriptedSteps::new(Vec::new()).holding(scripts);
+    if !rewinds {
+        steps = steps.not_rewinding();
+    }
+    steps = steps.verifying().forming_rounds().packing_prefill();
+    if prepares {
+        steps = steps.mixing_decode_rows();
+    }
+    let steps = steps.on_virtual_time().strictly();
+    let mut world = ConcurrentWorld::wide(steps, true, 3).expect("a world");
+    world.runtime = world.runtime.speculating(speculating);
+    world.serving.set_prefill_slice(Duration::ZERO);
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        mixed,
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    for seat in 0..2 {
+        let spelled: String = phrase(seat)
+            .iter()
+            .map(|token| char::from(b'B' + *token as u8))
+            .collect();
+        world
+            .seat(&ServingRequest::generation(
+                credential(),
+                MODEL,
+                vec![PromptTurn::of("user", &format!("{spelled}\n{spelled}"))],
+            ))
+            .expect("a decoder");
+    }
+    for _ in 0..8 {
+        world.advance().expect("a decoder's turn");
+    }
+    world.seat(&prompt_of(70)).expect("a prompt");
+    let (mut drafted_beside, mut drafted_after, mut written) = (0, 0, false);
+    for _ in 0..10_000 {
+        let prefilling = world
+            .serving
+            .seat_progress()
+            .iter()
+            .any(|seat| seat.prefilling);
+        written |= !prefilling;
+        let passes = world.steps.borrow().verify_passes.len();
+        let turn = world.advance().expect("a turn");
+        let drafted = world.steps.borrow().verify_passes[passes..]
+            .iter()
+            .filter(|pass| pass.iter().any(|(_, _, tokens)| tokens.len() > 1))
+            .count();
+        if prefilling {
+            drafted_beside += drafted;
+        } else if written {
+            drafted_after += drafted;
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers = world.serving.take_answers();
+    let failures = world.serving.take_failures();
+    assert!(
+        failures.is_empty(),
+        "a request failed (speculating {speculating}, rewinds {rewinds}, mixed {mixed:?}, prepares {prepares}): {failures:?}"
+    );
+    assert_eq!(answers.len(), 3, "every request finishes");
+    answers.sort_by_key(|answer| answer.request().get());
+    let ridden = world
+        .steps
+        .borrow()
+        .mixed_calls
+        .iter()
+        .filter(|(_, steps)| !steps.is_empty())
+        .count();
+    SpeculatingRun {
+        answers: answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect(),
+        counts: world.serving.mixed_round_counts(),
+        ridden,
+        drafted_beside,
+        drafted_after,
+    }
+}
+
+/// **Where the planner composes a mixed call of the undrafted steps, no seat drafts and the decode rows ride the
+/// prompt's call** (the ADR-0062 amendment of 2026-12-05): two decoders whose prompt lookup drafts beside a prompt of
+/// 70 words, on seats that rewind and on seats that cannot, are never declined for a draft, ride mixed calls, draft
+/// nothing while the prompt is written and draft again once it is, and answer exactly the tokens speculation off and
+/// mixing off answer. A driver that does not mix, one whose pass is too narrow for any chunk of the prompt beside the
+/// riders (every round declined), and one whose executor refuses every mixed call keep their drafts beside the prompt.
+///
+/// **Mutation.** Leave the drafts on (drop the `riders_plain` test in `draft_of`, or never tell the runtime the round
+/// rides): the mixed calls are declined for drafts. Keep the word on a declined round or a refused call: that driver
+/// drafts nothing beside the prompt. Keep it past the boundary: nothing drafts after the prompt.
+#[test]
+fn riders_step_plain_where_their_round_rides_a_prompts_call() {
+    let plain = speculating_riders(false, None, false, true).answers;
+    for rewinds in [false, true] {
+        let mixed = speculating_riders(true, ON, rewinds, true);
+        assert_eq!(
+            mixed.counts.declined_drafts, 0,
+            "a mixed call was declined for a draft (rewinds {rewinds}): {:?}",
+            mixed.counts
+        );
+        assert!(mixed.ridden > 0, "no decode row rode (rewinds {rewinds})");
+        assert_eq!(
+            mixed.drafted_beside, 0,
+            "a seat drafted while the prompt was written (rewinds {rewinds})"
+        );
+        assert!(
+            mixed.drafted_after > 0,
+            "nothing drafted once the prompt was written (rewinds {rewinds})"
+        );
+        assert_eq!(mixed.answers, plain, "an answer moved (rewinds {rewinds})");
+    }
+    let unmixed = speculating_riders(true, None, false, true);
+    assert_eq!(unmixed.answers, plain, "an answer moved");
+    assert_eq!(unmixed.ridden, 0);
+    // past the one verify round gathered before the prompt was seated
+    assert!(
+        unmixed.drafted_beside > 1,
+        "a driver that does not mix drafted beside the prompt in {} pass(es)",
+        unmixed.drafted_beside
+    );
+    // a pass of 32 rows holds no chunk of the prompt (128 a chunk, its tail 36) beside the two riders
+    let narrow = speculating_riders(true, Some(MixedRounds { pass_rows: 32 }), false, true);
+    assert_eq!(narrow.answers, plain, "an answer moved");
+    assert_eq!(narrow.counts.rounds, 0, "{:?}", narrow.counts);
+    assert!(narrow.counts.declined > 0, "{:?}", narrow.counts);
+    assert!(
+        narrow.drafted_beside > 1,
+        "a driver whose rounds never ride drafted beside the prompt in {} pass(es)",
+        narrow.drafted_beside
+    );
+    // an executor that prepares no mixed call: every round's call is refused and the round keeps its drafts
+    let refused = speculating_riders(true, ON, false, false);
+    assert_eq!(refused.answers, plain, "an answer moved");
+    assert_eq!(refused.ridden, 0, "{:?}", refused.counts);
+    assert!(refused.counts.declined_refused > 0, "{:?}", refused.counts);
+    assert!(
+        refused.drafted_beside > 1,
+        "a driver whose calls are refused drafted beside the prompt in {} pass(es)",
+        refused.drafted_beside
+    );
+}

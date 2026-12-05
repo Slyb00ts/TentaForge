@@ -26,6 +26,45 @@ use std::time::Instant;
 use super::{ServedModel, StepEngine, engine_failed, index};
 use crate::engine::{MixedRun, StepRow};
 use crate::plugin::error::{AfterEffect, NvidiaRefusal, NvidiaResult};
+use tenta_device::plugin::repr::GreedyPickRepr;
+
+/// Where a deciding chunk's answer goes: its row into destination `n` of `rows`, or its greedy pick into record `n`
+/// of `answers`.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    Row(usize),
+    Pick(usize),
+}
+
+/// What a pass answered a deciding chunk: its row read back, or its greedy pick made on the card.
+enum Got {
+    Row(Vec<f32>),
+    Picked(GreedyPickRepr),
+}
+
+/// A card pick's four words as the record `GreedyPickRepr` (token, candidates, value bits, zero).
+const fn record_of([token, candidates, value, reserved]: [u32; 4]) -> GreedyPickRepr {
+    GreedyPickRepr {
+        token,
+        candidates,
+        value,
+        reserved,
+    }
+}
+
+/// Writes a deciding chunk's read `row` where its answer goes: copied into its destination, or scanned into its record.
+fn answer_with(
+    answer: Option<Answer>,
+    row: &[f32],
+    rows: &mut [&mut [f32]],
+    answers: &mut [GreedyPickRepr],
+) {
+    match answer {
+        Some(Answer::Row(at)) => rows[at].copy_from_slice(row),
+        Some(Answer::Pick(at)) => answers[at] = GreedyPickRepr::of_row(row),
+        None => {}
+    }
+}
 
 /// One chunk of a batched prefill call.
 pub(crate) struct PrefillChunkIn {
@@ -63,68 +102,48 @@ impl<E: StepEngine> ServedModel<E> {
         })
     }
 
-    /// **`prefill_greedy`** (ABI 32 group 33): [`Self::prefill_rows`] with a flag a chunk. A deciding chunk flagged `1`
-    /// answers the pick of its last-position row into the next record of `answers`; every other deciding chunk's row
-    /// goes to the next destination of `rows`. The deciding rows are read and the flagged ones scanned here: they are
-    /// one row a request, at its first token.
-    pub(crate) fn prefill_greedy_rows(
-        &mut self,
-        chunks: &[PrefillChunkIn],
-        flags: &[u8],
-        rows: &mut [&mut [f32]],
-        answers: &mut [tenta_device::plugin::repr::GreedyPickRepr],
-    ) -> NvidiaResult<u64> {
-        let deciding: Vec<usize> = (0..chunks.len()).filter(|at| chunks[*at].decides).collect();
-        let flagged: Vec<usize> = deciding
-            .iter()
-            .copied()
-            .filter(|at| flags[*at] == 1)
-            .collect();
-        if flags.len() != chunks.len()
-            || flags.iter().any(|flag| *flag > 1)
-            || answers.len() != flagged.len()
-            || rows.len() + flagged.len() != deciding.len()
-        {
-            return Err(super::malformed(
-                "a flag a chunk, a row an unflagged deciding chunk, a record a flagged one",
-            ));
-        }
-        let mut scratch: Vec<Vec<f32>> =
-            flagged.iter().map(|_| vec![0.0; self.vocabulary]).collect();
-        let written = {
-            let mut slots: Vec<&mut [f32]> = Vec::with_capacity(deciding.len());
-            let mut destinations = rows.iter_mut();
-            let mut spare = scratch.iter_mut();
-            for at in &deciding {
-                if flags[*at] == 1 {
-                    slots.extend(spare.next().map(Vec::as_mut_slice));
-                } else {
-                    slots.extend(destinations.next().map(|row| &mut **row));
-                }
-            }
-            self.prefill_rows(chunks, &mut slots)?
-        };
-        for (answer, row) in answers.iter_mut().zip(&scratch) {
-            *answer = tenta_device::plugin::repr::GreedyPickRepr::of_row(row);
-        }
-        Ok(written)
-    }
-
-    /// **`prefill_rows`**: every chunk admitted before any runs (a refusal then has no effect), then the chunks in
-    /// passes of up to `max_rows` rows, each deciding chunk's last-position logits written into the next destination.
-    /// A failure after a dispatch began is [`NvidiaRefusal::PrefillRowsPartial`].
+    /// **`prefill_rows`**: [`Self::prefill_greedy_rows`] with no chunk flagged, every deciding chunk's last-position
+    /// logits written into the next destination.
     pub(crate) fn prefill_rows(
         &mut self,
         chunks: &[PrefillChunkIn],
         rows: &mut [&mut [f32]],
     ) -> NvidiaResult<u64> {
+        self.prefill_greedy_rows(chunks, &vec![0; chunks.len()], rows, &mut [])
+    }
+
+    /// **`prefill_greedy`** (ABI 32 group 33): every chunk admitted before any runs (a refusal then has no effect), then
+    /// the chunks in passes of up to `max_rows` rows. A deciding chunk flagged `1` answers the greedy pick of its
+    /// last-position row into the next record of `answers`, every other deciding chunk its row into the next destination
+    /// of `rows`. A mixed pass, and a decode pass by length (one row a seat), pick on the card and read back only the
+    /// unflagged rows; a prompt pass, or an engine with no pick on its card, reads a flagged row and scans it here, the
+    /// same record (`GreedyPickRepr::of_row`, which the card's pick kernel answers bit for bit). A failure after a
+    /// dispatch began is [`NvidiaRefusal::PrefillRowsPartial`].
+    pub(crate) fn prefill_greedy_rows(
+        &mut self,
+        chunks: &[PrefillChunkIn],
+        flags: &[u8],
+        rows: &mut [&mut [f32]],
+        answers: &mut [GreedyPickRepr],
+    ) -> NvidiaResult<u64> {
         let deciding = chunks.iter().filter(|chunk| chunk.decides).count();
-        if chunks.is_empty()
-            || rows.len() != deciding
-            || rows.iter().any(|row| row.len() != self.vocabulary)
-        {
+        if chunks.is_empty() || rows.iter().any(|row| row.len() != self.vocabulary) {
             return Err(super::malformed(
                 "a batched prefill answers one vocabulary-wide row per deciding chunk",
+            ));
+        }
+        let flagged = chunks
+            .iter()
+            .zip(flags)
+            .filter(|(chunk, flag)| chunk.decides && **flag == 1)
+            .count();
+        if flags.len() != chunks.len()
+            || flags.iter().any(|flag| *flag > 1)
+            || answers.len() != flagged
+            || rows.len() + flagged != deciding
+        {
+            return Err(super::malformed(
+                "a flag a chunk, a row an unflagged deciding chunk, a record a flagged one",
             ));
         }
         let mut seats = Vec::with_capacity(chunks.len());
@@ -171,11 +190,14 @@ impl<E: StepEngine> ServedModel<E> {
         self.admit_rings(&runs)?;
 
         let mut destination = vec![None; chunks.len()];
-        let mut next = 0;
+        let (mut next_row, mut next_pick) = (0, 0);
         for (at, chunk) in chunks.iter().enumerate() {
-            if chunk.decides {
-                destination[at] = Some(next);
-                next += 1;
+            if chunk.decides && flags[at] == 1 {
+                destination[at] = Some(Answer::Pick(next_pick));
+                next_pick += 1;
+            } else if chunk.decides {
+                destination[at] = Some(Answer::Row(next_row));
+                next_row += 1;
             }
         }
         // Chunks of different lengths (decode rows beside a prompt chunk, a tail chunk beside a full one) on an engine
@@ -197,7 +219,7 @@ impl<E: StepEngine> ServedModel<E> {
             for &seat in &seats {
                 self.not_pending(seat)?;
             }
-            return self.prefill_mixed(chunks, &seats, rows);
+            return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
         }
         let mut groups: Vec<Group> = Vec::new();
         for (at, chunk) in chunks.iter().enumerate() {
@@ -237,9 +259,7 @@ impl<E: StepEngine> ServedModel<E> {
                     .prefill(chunk.slot, chunk.first, &chunk.tokens, self.row_bytes())
                     .map_err(|refusal| partial(refusal, ran))?;
                 ran = true;
-                if let Some(target) = destination[at] {
-                    rows[target].copy_from_slice(&row);
-                }
+                answer_with(destination[at], &row, rows, answers);
                 continue;
             }
             let answered = self
@@ -271,15 +291,27 @@ impl<E: StepEngine> ServedModel<E> {
                     served.engine.pass_over_drafter(over);
                     // decode rows step as the decode word does; every other chunk is prompt rows
                     // the image plan reads the word's class too: a decode row's pad is no image substitution
-                    let stepped = if group.decode {
-                        served.stepped(&step, true, |engine| engine.step(&step, 1))
+                    // a decode group (one row a seat) with a flagged member picks on the card in the step's own wait
+                    let picking = group.decode
+                        && group
+                            .members
+                            .iter()
+                            .any(|at| matches!(destination[*at], Some(Answer::Pick(_))));
+                    let stepped = if picking {
+                        served.stepped(&step, true, |engine| engine.step_picks(&step))
+                    } else if group.decode {
+                        served
+                            .stepped(&step, true, |engine| engine.step(&step, 1))
+                            .map(|()| None)
                     } else {
-                        served.stepped(&step, false, |engine| {
-                            engine.step_prompt(&step, group.len, headless)
-                        })
+                        served
+                            .stepped(&step, false, |engine| {
+                                engine.step_prompt(&step, group.len, headless)
+                            })
+                            .map(|()| None)
                     };
                     served.engine.pass_over_drafter(false);
-                    stepped?;
+                    let picks = stepped?;
                     let mut read = Vec::new();
                     for (place, &at) in group.members.iter().enumerate() {
                         let chunk = &chunks[at];
@@ -287,17 +319,28 @@ impl<E: StepEngine> ServedModel<E> {
                         served
                             .seats
                             .set_held(seat, chunk.first as usize + group.len);
-                        if destination[at].is_some() {
-                            read.push((at, served.read_row(place * group.len + group.len - 1)?));
+                        match (destination[at], &picks) {
+                            (Some(Answer::Pick(_)), Some(records)) => {
+                                read.push((at, Got::Picked(record_of(records[place]))));
+                            }
+                            (Some(_), _) => read.push((
+                                at,
+                                Got::Row(served.read_row(place * group.len + group.len - 1)?),
+                            )),
+                            (None, _) => {}
                         }
                     }
                     Ok(read)
                 })
                 .map_err(|refusal| partial(refusal, true))?;
             ran = true;
-            for (at, row) in answered {
-                if let Some(target) = destination[at] {
-                    rows[target].copy_from_slice(&row);
+            for (at, got) in answered {
+                match (got, destination[at]) {
+                    (Got::Picked(record), Some(Answer::Pick(record_at))) => {
+                        answers[record_at] = record;
+                    }
+                    (Got::Row(row), answer) => answer_with(answer, &row, rows, answers),
+                    (Got::Picked(_), _) => {}
                 }
             }
             let elapsed = started.elapsed().as_nanos();
@@ -309,23 +352,34 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **The chunks of one call as one engine pass** ([`crate::engine::Engine::step_runs`]): `seats[i]` is chunk `i`'s
-    /// seat, every chunk already admitted. The head is read for the deciding chunks' last rows only, so a decode row
-    /// (a deciding chunk of one token) is answered exactly as `decode_batched` answers it.
+    /// seat, every chunk already admitted, `destination[i]` where its answer goes. The head is read for the deciding
+    /// chunks' last rows only, so a decode row (a deciding chunk of one token) is answered exactly as `decode_batched`
+    /// answers it. Where a chunk is flagged for its pick the engine picks every head row on the card
+    /// ([`StepEngine::greedy_picks`]) and only the unflagged rows cross; an engine that picks nothing on its card has
+    /// the flagged rows read and scanned here.
     fn prefill_mixed(
         &mut self,
         chunks: &[PrefillChunkIn],
         seats: &[usize],
+        destination: &[Option<Answer>],
         rows: &mut [&mut [f32]],
+        answers: &mut [GreedyPickRepr],
     ) -> NvidiaResult<u64> {
         let partial = rows_partial;
         let mut heads = Vec::new();
+        // each head's answer, in head order
+        let mut answer_of = Vec::new();
         let mut end = 0usize;
-        for chunk in chunks {
+        for (chunk, answer) in chunks.iter().zip(destination) {
             end += chunk.tokens.len();
-            if chunk.decides {
+            if let Some(answer) = answer {
                 heads.push(u32::try_from(end - 1).map_err(|_| NvidiaRefusal::TooLarge)?);
+                answer_of.push(*answer);
             }
         }
+        let picking = answer_of
+            .iter()
+            .any(|answer| matches!(answer, Answer::Pick(_)));
         let started = Instant::now();
         let answered = self
             .run(seats, |served| {
@@ -353,15 +407,37 @@ impl<E: StepEngine> ServedModel<E> {
                         chunk.first as usize + chunk.tokens.len(),
                     );
                 }
+                let picks = if picking {
+                    served
+                        .engine
+                        .greedy_picks(heads.len())
+                        .map_err(engine_failed("engine-greedy-picks"))?
+                } else {
+                    None
+                };
+                // a head crosses unless the card picked it
                 let mut read = Vec::with_capacity(heads.len());
-                for head in 0..heads.len() {
-                    read.push(served.read_row(head)?);
+                for (head, answer) in answer_of.iter().enumerate() {
+                    if !(matches!(answer, Answer::Pick(_)) && picks.is_some()) {
+                        read.push(served.read_row(head)?);
+                    }
                 }
-                Ok(read)
+                Ok((picks, read))
             })
             .map_err(partial)?;
-        for (target, row) in answered.into_iter().enumerate() {
-            rows[target].copy_from_slice(&row);
+        let (picks, read) = answered;
+        let mut read = read.into_iter();
+        for (head, answer) in answer_of.into_iter().enumerate() {
+            match (answer, &picks) {
+                (Answer::Pick(at), Some(records)) => answers[at] = record_of(records[head]),
+                _ => {
+                    let row = read.next().ok_or(NvidiaRefusal::Driver {
+                        call: "engine-logits",
+                        code: -1,
+                    })?;
+                    answer_with(Some(answer), &row, rows, answers);
+                }
+            }
         }
         let share = started.elapsed().as_nanos() / seats.len() as u128;
         for &seat in seats {
