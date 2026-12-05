@@ -94,6 +94,10 @@ pub enum CapacityRefusal {
     /// seat was released and seated again since the pass took it, so its heads name blocks of the new request. Nothing
     /// dropped.
     StaleMark { seat: usize },
+    /// **A ring whose head lies past the block an image of its seat begins at** (ADR-0013 amendment of 2026-12-05,
+    /// ring images): the lane dropped the window the image's end needs, so no image of that range can be taken. Nothing
+    /// moved.
+    WindowDropped { region: usize, head: usize },
 }
 
 impl fmt::Display for CapacityRefusal {
@@ -151,6 +155,11 @@ impl fmt::Display for CapacityRefusal {
             Self::StaleMark { seat } => write!(
                 formatter,
                 "the mark of seat {seat} was taken for an earlier request of the seat; it drops nothing"
+            ),
+            Self::WindowDropped { region, head } => write!(
+                formatter,
+                "region {region} is a ring whose head dropped past block {head}: it no longer holds the window an \
+                 image of that range begins at"
             ),
             Self::HeadHeld { region, blocks } => write!(
                 formatter,
@@ -833,11 +842,12 @@ impl PlannedFill {
 
 /// **An entry naming no physical block.** `u32::MAX` rather than zero, because zero is a block.
 ///
-/// A kernel never reads one: a region with any mapping at all carries **no** `UNMAPPED` entry —
-/// [`BlockTable::map_through`] fills the rest of the row with the region's highest mapped block —
-/// and a region with no mapping is a region no dispatch addresses. A read of one would be a read of
-/// block `u32::MAX`, outside every pool this tree can allocate: a fault rather than another
-/// region's data, which is the failure this value is chosen for.
+/// A kernel never reads one: a mapped region's slack entries repeat its highest mapped block, every
+/// kernel's read past a row is held to them (`TABLE_ENTRIES_READ_PAST`), and a region with no
+/// mapping is a region no dispatch addresses. **It is no guard**: a read of one is a read of block
+/// `u32::MAX`, which AMD's kernels turn into an address past the arena with no bound (a silent read
+/// of other memory, not a fault) and the Apple GPU into an undefined read. It is chosen over zero
+/// because zero is a block.
 ///
 /// **The tail fill is not decoration.** The flash attention computes the next tile's block index as
 /// `next_position >> LOGKVBLOCK` at the bottom of its loop and only then tests whether there is a
@@ -4445,8 +4455,8 @@ impl BlockTable {
     /// test can make. It exists because the version that lived in the engine could not be tested at
     /// all: a critic deleted the mapping and the write-back from `NativePrefillEngine::row_for`,
     /// leaving only the address arithmetic, and **all one hundred and eighty-eight tests passed**.
-    /// On hardware every dispatch would then read a row of `UNMAPPED` and fault; in the suite,
-    /// nothing. The engine still owns the write — it holds the buffer — but the decision and the
+    /// On hardware every dispatch would then read a row of `UNMAPPED`, an address past the arena
+    /// (on AMD a silent read of other memory, no fault); in the suite, nothing. The engine still owns the write — it holds the buffer — but the decision and the
     /// bytes are here, where they can be checked by value.
     ///
     /// The answer carries **both** the offset and what to send, because a caller that computed the

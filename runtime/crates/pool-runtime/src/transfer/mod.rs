@@ -47,7 +47,8 @@ pub use codec::{
 };
 pub use cursor::{ImportWindows, copy_window, write_window};
 pub use image::{
-    CardLayout, ENGINE_DENSE, ENGINE_MIXED, IMAGE_VERSION, ImageLayout, MAGIC, superseded_header,
+    CardLayout, ENGINE_DENSE, ENGINE_MIXED, IMAGE_VERSION, ImageLayout, LaneLayout, MAGIC,
+    superseded_header,
 };
 pub use import::{
     Began, ImportCards, ImportRoad, ImportStage, PrefixImport, begin_async_import,

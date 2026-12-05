@@ -538,6 +538,7 @@ fn layout() -> ImageLayout {
     ImageLayout {
         engine: ENGINE_MIXED,
         positions: 2048,
+        lanes: Vec::new(),
         cards: vec![
             CardLayout {
                 kv_bytes: 64,
@@ -643,6 +644,7 @@ fn both_headers_are_their_bytes_with_a_nonzero_ring() {
     let one = ImageLayout {
         engine: ENGINE_MIXED,
         positions: 0x0102_0304_0506_0708,
+        lanes: Vec::new(),
         cards: vec![CardLayout {
             kv_bytes: 0x1111_2222_3333_4444,
             state_bytes: 0x5555_6666,
@@ -795,4 +797,58 @@ fn a_copy_names_its_spans_region_at_the_spans_offset() {
             ]
         );
     }
+}
+
+/// **An image of a pool of ring lanes names its lanes, and images of the two layouts refuse each other** (ADR-0013
+/// amendment of 2026-12-05, ring images): a header of one lane is the one it was (the word after the card count zero,
+/// no lane record), a header of lanes round-trips with each lane's window, rows and head after the cards, a reader of
+/// one lane takes no image of lanes (and the reverse, and a head moved by one block), and a header naming one lane is
+/// no header.
+///
+/// **Mutation caught:** a lane record left out of the header or its length, the lanes left out of the comparison, a
+/// one-lane header that writes a lane word, or a lane count of one admitted.
+#[test]
+fn an_image_of_ring_lanes_names_them_and_the_two_layouts_refuse_each_other() {
+    let one = layout();
+    let header = one.header();
+    assert_eq!(header.len(), 32 + 2 * 32);
+    assert_eq!(&header[28..32], &[0, 0, 0, 0]);
+    let mut rings = layout();
+    rings.lanes = vec![
+        LaneLayout {
+            window: 0,
+            first_row: 0,
+            rows: 1,
+            head: 0,
+        },
+        LaneLayout {
+            window: 1_024,
+            first_row: 1,
+            rows: 5,
+            head: 64,
+        },
+    ];
+    let ring_header = rings.header();
+    assert_eq!(ring_header.len(), 32 + 2 * 32 + 2 * 16);
+    assert_eq!(&ring_header[28..32], &2_u32.to_le_bytes());
+    assert_eq!(ImageLayout::parse_header(&ring_header), Some(rings.clone()));
+    assert_eq!(rings.header_bytes(), ring_header.len());
+    assert_eq!(
+        rings.image_bytes(),
+        one.image_bytes().map(|bytes| bytes + 32)
+    );
+    let parsed = ImageLayout::parse_header(&ring_header).expect("a header");
+    assert!(parsed.same_shape(&rings));
+    assert!(!parsed.same_shape(&one));
+    assert!(
+        !ImageLayout::parse_header(&header)
+            .expect("a header")
+            .same_shape(&rings)
+    );
+    let mut moved = rings.clone();
+    moved.lanes[1].head = 65;
+    assert!(!parsed.same_shape(&moved));
+    let mut lone = rings.clone();
+    lone.lanes.truncate(1);
+    assert_eq!(ImageLayout::parse_header(&lone.header()), None);
 }

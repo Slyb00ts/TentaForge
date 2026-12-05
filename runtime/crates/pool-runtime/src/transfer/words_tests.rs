@@ -111,6 +111,7 @@ fn layout(cards: usize) -> ImageLayout {
     ImageLayout {
         engine: ENGINE_MIXED,
         positions: 64,
+        lanes: Vec::new(),
         cards: (0..cards)
             .map(|_| CardLayout {
                 kv_bytes: 8192,

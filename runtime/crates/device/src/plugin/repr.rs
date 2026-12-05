@@ -1755,7 +1755,10 @@ const _: () = assert!(
 /// starts in the transfer image, and the whole image's length.
 ///
 /// The image is the backend's own bytes for one prefix handle — its key/value blocks and, for a
-/// model that folds a recurrence, the snapshot kept with the handle — opaque to the host. It moves
+/// model that folds a recurrence, the snapshot kept with the handle — opaque to the host. **A pool
+/// whose sliding layers are rings** (ADR-0013 amendment of 2026-12-05) holds each windowed lane's
+/// blocks from its head, the tile of the handle's end less the window, as a recurrent image holds
+/// the state page at its end; the full lanes hold every position. It moves
 /// in windows ([`PREFIX_TRANSFER_WINDOW_BYTES`]) because one image can be far larger than a worker
 /// frame: a 2,048-position hybrid prefix is about 280 MB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1857,7 +1860,10 @@ impl PrefixTransferRepr {
 /// The image is the backend's own bytes for the positions `[start, start + len)` of the seat: group
 /// 30's layout (a header naming the engine, the range and every card's layout; the key/value blocks
 /// with their scales; for a model that folds a recurrence, the state page at the range's end), then
-/// a drafter section a backend may leave empty. Opaque to the host; it moves in windows of
+/// a drafter section a backend may leave empty. **The windowed lanes' exception** (ADR-0013
+/// amendment of 2026-12-05): where the seat's sliding layers are rings, each windowed lane holds its
+/// blocks from its head to the range's end, not every position of the range, and the header names
+/// the lanes and heads. Opaque to the host; it moves in windows of
 /// [`PREFIX_TRANSFER_WINDOW_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]

@@ -38,6 +38,7 @@ fn layouts() -> [(&'static str, ImageLayout); 3] {
             ImageLayout {
                 engine: ENGINE_DENSE,
                 positions: 2_048,
+                lanes: Vec::new(),
                 cards: vec![CardLayout {
                     kv_bytes: 128 * 2 * 32 * 16_384,
                     state_bytes: 0,
@@ -53,6 +54,7 @@ fn layouts() -> [(&'static str, ImageLayout); 3] {
             ImageLayout {
                 engine: ENGINE_MIXED,
                 positions: 155_648,
+                lanes: Vec::new(),
                 cards: vec![card(
                     9_728 * 2 * 16 * 16_640,
                     81_395_712 + 41_943_040,
@@ -65,6 +67,7 @@ fn layouts() -> [(&'static str, ImageLayout); 3] {
             ImageLayout {
                 engine: ENGINE_MIXED,
                 positions: 4_096,
+                lanes: Vec::new(),
                 cards: vec![
                     card(256 * 16 * 16_640, 40_697_856, 0),
                     card(256 * 16 * 16_640, 40_697_856, 0),
@@ -153,6 +156,7 @@ fn whole_images_are_their_frozen_digests() {
     let layout = ImageLayout {
         engine: ENGINE_MIXED,
         positions: 16 * blocks.len() as u64,
+        lanes: Vec::new(),
         cards: vec![CardLayout {
             kv_bytes: kv as u64,
             state_bytes: state as u64,

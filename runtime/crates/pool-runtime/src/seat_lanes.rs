@@ -45,6 +45,10 @@ pub struct SeatLanes {
     marked: Vec<usize>,
 }
 
+/// **What [`SeatLanes::image_runs`] answers**: the rows a claim mapped (to send, in lane order; none for a read) and the
+/// image's `(first physical block, count)` runs, lane by lane from each lane's head.
+pub type ImageRuns = (Vec<MappedRow>, Vec<(u32, usize)>);
+
 /// **A pass's mark** ([`SeatLanes::mark`]): the seat and, one a lane, the block its head may drop to once the pass
 /// commits (zero for a full lane), and the seat's generation it was taken in: a seat released and seated again
 /// refuses it ([`CapacityRefusal::StaleMark`]). Neither `Clone` nor `Copy`: it is the pass's, and ends with it.
@@ -380,6 +384,97 @@ impl SeatLanes {
             self.window(lane).is_none()
                 || self.first_read(lane, position) >= self.origin(seat, lane)
         })
+    }
+
+    /// **The block each lane of an image of a seat's `[0, end)` begins at** (ADR-0013 amendment of 2026-12-05, ring
+    /// images; ADR-0069 amendment of 2026-12-05, decisions 7 and 9): zero for a full lane, and for a windowed lane the
+    /// tile a step at `end` reads it from, `(end − (window − 1)) / block`, so a seat the image is restored into stands at
+    /// `end` ([`Self::stands_at`]) and holds nothing below its window. One lane is `[0]`: the image of a pool of one lane
+    /// is what it was.
+    #[must_use]
+    pub fn image_heads(&self, end: usize) -> Vec<usize> {
+        (0..self.lanes())
+            .map(|lane| self.first_read(lane, end))
+            .collect()
+    }
+
+    /// **The blocks an image of a seat's `[0, end)` holds**, over every lane from its head ([`Self::image_heads`]): `L`
+    /// times the range's blocks less what the windowed lanes leave below their heads.
+    #[must_use]
+    pub fn image_blocks(&self, end: usize) -> usize {
+        let blocks = end.div_ceil(self.block);
+        self.image_heads(end)
+            .iter()
+            .map(|head| blocks.saturating_sub(*head))
+            .sum()
+    }
+
+    /// **The runs of seat `seat`'s blocks an image of `[0, end)` holds** (ADR-0013 amendment of 2026-12-05, ring images):
+    /// lane by lane in lane order, each lane's blocks from its head ([`Self::image_heads`]) to the range's last block,
+    /// as `(first physical block, count)` runs; the image's bytes walk them in this order.
+    ///
+    /// **A read** (`claiming` false: a park, an export) reads what the lanes hold and maps nothing; a lane that dropped
+    /// past its head ([`CapacityRefusal::WindowDropped`]) or holds short of the end is refused, nothing moved. **A claim**
+    /// (`claiming` true: a restore, an import) takes an empty seat: every lane's head becomes its origin and every lane is
+    /// mapped through the end at once (`BlockTable::map_and_rows`: a refusal maps nothing and the heads go back to zero);
+    /// the rows to send come back in lane order. A seat holding a block is refused ([`CapacityRefusal::RegionHoldsBlocks`]).
+    pub fn image_runs(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        end: usize,
+        claiming: bool,
+    ) -> CapacityResult<ImageRuns> {
+        self.check(seat)?;
+        let blocks = end.div_ceil(self.block);
+        let heads = self.image_heads(end);
+        let mut rows = Vec::new();
+        if claiming {
+            for lane in 0..self.lanes() {
+                let region = self.region(seat, lane);
+                let held = table.held(region)?;
+                if held != 0 {
+                    return Err(CapacityRefusal::RegionHoldsBlocks { region, held });
+                }
+            }
+            for (lane, head) in heads.iter().enumerate() {
+                let region = self.region(seat, lane);
+                if let Some(origin) = self.origins.get_mut(region) {
+                    *origin = *head;
+                }
+            }
+            let maps: Vec<(usize, usize)> = (0..self.lanes())
+                .map(|lane| {
+                    (
+                        self.region(seat, lane),
+                        self.lane_positions(seat, lane, blocks * self.block),
+                    )
+                })
+                .collect();
+            match table.map_and_rows(&maps) {
+                Ok(mapped) => rows = mapped,
+                Err(refusal) => {
+                    for lane in 0..self.lanes() {
+                        let region = self.region(seat, lane);
+                        if let Some(origin) = self.origins.get_mut(region) {
+                            *origin = 0;
+                        }
+                    }
+                    return Err(refusal);
+                }
+            }
+        }
+        let mut runs: Vec<(u32, usize)> = Vec::new();
+        for (lane, head) in heads.iter().copied().enumerate() {
+            let region = self.region(seat, lane);
+            let origin = self.origin(seat, lane);
+            if head < origin {
+                return Err(CapacityRefusal::WindowDropped { region, head });
+            }
+            let (_, lane_runs) = table.claim_runs(region, head - origin..blocks - origin, false)?;
+            runs.extend(lane_runs);
+        }
+        Ok((rows, runs))
     }
 
     /// **How far a seat's request is promised**, in positions from zero: its full lanes' promise, each counted from

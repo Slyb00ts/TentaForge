@@ -802,3 +802,109 @@ fn a_cut_to_zero_the_pool_cannot_promise_keeps_each_lanes_promise() {
         .expect("promised from zero");
     assert!(promised(&lanes, &table)[ring] > before[ring]);
 }
+
+/// **An image of a seat holds each lane from its head, and a seat restored from it stands at its end** (ADR-0013
+/// amendment of 2026-12-05, ring images): the 12B's seat written to 2,048 positions in 256-row chunks gives the full
+/// lanes' blocks of `[0, 2,048)` and each ring's from the tile of 1,025 (block 64, past its origin 48: the last pass
+/// not yet committed), lane by lane; claimed into an empty
+/// seat, every ring's origin is its head, the seat stands at 2,048 and holds that many blocks; a ring that dropped past
+/// the image's head refuses it, and a seat holding a block refuses a claim, each with nothing moved. One lane is the
+/// region's own blocks from zero.
+///
+/// **Mutation caught:** a ring's image taken from its origin instead of its head (blocks below the window travel), a
+/// claimed ring left at origin zero (its row would name the window at the wrong entries), lanes walked out of order, a
+/// read that maps, or a refused claim that leaves a head.
+#[test]
+fn an_image_holds_each_lane_from_its_head_and_restores_standing_at_its_end() {
+    let mut lanes = gemma(2, 2, 256);
+    let mut pool = table(&lanes, 131_072, 6_000);
+    lanes.reserve(&mut pool, 0, 4_096).expect("promised");
+    lanes.reserve(&mut pool, 1, 4_096).expect("promised");
+    // the last chunk's pass not yet committed: the rings hold blocks below the image's head (origin 48, head 64)
+    for chunk in 0..8 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        if chunk < 7 {
+            let mark = lanes.mark(0, end, end);
+            lanes.commit(&mut pool, mark).expect("committed");
+        }
+    }
+    let heads = lanes.image_heads(2_048);
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    assert_eq!(heads[ring], 64);
+    assert_eq!(lanes.origin(0, ring), 48);
+    let expected: usize = heads.iter().map(|head| 128 - head).sum();
+    assert_eq!(lanes.image_blocks(2_048), expected);
+    // the read: lane by lane, each from its head, nothing mapped
+    let before = pool.to_le_bytes();
+    let (rows, runs) = lanes.image_runs(&mut pool, 0, 2_048, false).expect("read");
+    assert!(rows.is_empty());
+    assert_eq!(pool.to_le_bytes(), before);
+    let flat: Vec<u32> = runs
+        .iter()
+        .flat_map(|(first, count)| (*first..*first + *count as u32).collect::<Vec<_>>())
+        .collect();
+    let mut lane_order = Vec::new();
+    for (lane, head) in heads.iter().enumerate() {
+        let region = lanes.region(0, lane);
+        let origin = lanes.origin(0, lane);
+        for block in *head..128 {
+            lane_order.push(
+                pool.mapped(region, block - origin)
+                    .expect("in the row")
+                    .expect("mapped"),
+            );
+        }
+    }
+    assert_eq!(flat, lane_order);
+    // the claim: every ring's origin is its head, the seat stands at the image's end
+    let (rows, claimed) = lanes
+        .image_runs(&mut pool, 1, 2_048, true)
+        .expect("claimed");
+    assert_eq!(rows.len(), lanes.lanes());
+    assert_eq!(
+        claimed.iter().map(|(_, count)| count).sum::<usize>(),
+        expected
+    );
+    for (lane, head) in heads.iter().enumerate() {
+        assert_eq!(lanes.origin(1, lane), *head);
+    }
+    assert!(lanes.stands_at(1, 2_048));
+    assert_eq!(lanes.held_end(&pool, 1).expect("end"), 128);
+    // a seat holding a block refuses a claim, with nothing moved
+    let before = pool.to_le_bytes();
+    assert!(matches!(
+        lanes.image_runs(&mut pool, 1, 2_048, true),
+        Err(CapacityRefusal::RegionHoldsBlocks { .. })
+    ));
+    assert_eq!(pool.to_le_bytes(), before);
+    // a ring that dropped past the image's head refuses the image of that range
+    for chunk in 8..12 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut pool, mark).expect("committed");
+    }
+    assert!(matches!(
+        lanes.image_runs(&mut pool, 0, 2_048, false),
+        Err(CapacityRefusal::WindowDropped { head: 64, .. })
+    ));
+    // a claim the pool cannot place maps nothing and leaves no head
+    let mut small = gemma(2, 1, 256);
+    let mut short = table(&small, 131_072, 100);
+    let before = short.to_le_bytes();
+    assert!(small.image_runs(&mut short, 0, 2_048, true).is_err());
+    assert_eq!(short.to_le_bytes(), before);
+    assert!((0..small.lanes()).all(|lane| small.origin(0, lane) == 0));
+    // one lane: the region's own blocks from zero
+    let mut one = SeatLanes::one(1, LANE_BLOCK);
+    let mut plain = table(&one, 4_096, 64);
+    assert_eq!(one.image_heads(1_000), vec![0]);
+    assert_eq!(one.image_blocks(1_000), 63);
+    plain.map_and_row(0, 1_000).expect("mapped");
+    let (_, read) = one.image_runs(&mut plain, 0, 1_000, false).expect("read");
+    let (_, direct) = plain.claim_runs(0, 0..63, false).expect("runs");
+    assert_eq!(read, direct);
+}

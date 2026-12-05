@@ -4121,9 +4121,8 @@ impl LoadedModel {
         if positions == 0 || !positions.is_multiple_of(block) {
             return Ok(None);
         }
-        let blocks = positions / block;
         let word = |value: usize| u32::try_from(value).ok();
-        let card = |(key, value, layers, state): (usize, usize, usize, usize)| {
+        let card = |blocks: usize, (key, value, layers, state): (usize, usize, usize, usize)| {
             let kv = crate::kernels::transfer::kv_image_bytes(layers, blocks, (key, value)).ok()?;
             Some(CardLayout {
                 kv_bytes: kv as u64,
@@ -4146,10 +4145,15 @@ impl LoadedModel {
                     let (key, value, layers) = engine
                         .transfer_block_bytes()
                         .map_err(|error| device_refusal(&error))?;
-                    card((key, value, layers, 0)).map(|card| ImageLayout {
-                        engine: ENGINE_DENSE,
-                        positions: positions as u64,
-                        cards: vec![card],
+                    // (a pool of ring lanes: every lane's blocks from its head, and the lanes named; ADR-0013
+                    // amendment of 2026-12-05)
+                    card(engine.image_block_count(positions), (key, value, layers, 0)).map(|card| {
+                        ImageLayout {
+                            engine: ENGINE_DENSE,
+                            positions: positions as u64,
+                            lanes: engine.image_lanes(positions),
+                            cards: vec![card],
+                        }
                     })
                 }
                 ResidentEngine::Mixed(_) => None,
@@ -4163,7 +4167,7 @@ impl LoadedModel {
                     let shape = engine
                         .transfer_shape()
                         .map_err(|error| device_refusal(&error))?;
-                    let Some(card) = card(shape) else {
+                    let Some(card) = card(positions / block, shape) else {
                         return Ok(None);
                     };
                     cards.push(card);
@@ -4171,6 +4175,7 @@ impl LoadedModel {
                 Some(ImageLayout {
                     engine: ENGINE_MIXED,
                     positions: positions as u64,
+                    lanes: Vec::new(),
                     cards,
                 })
             }

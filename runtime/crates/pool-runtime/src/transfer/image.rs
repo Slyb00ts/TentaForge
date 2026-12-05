@@ -15,6 +15,14 @@
 //! drafter positions its state part carries `u32`; then per card, in rank order, its key/value
 //! bytes and its state bytes. For one card the header is 64 bytes.
 //!
+//! **A pool of ring lanes** (ADR-0013 amendment of 2026-12-05, ring images; ADR-0069 amendment of 2026-12-05): the
+//! word after the card count, zero for a pool of one lane, is the count of the pool's lanes, and after the cards come
+//! that many lane records of 16 bytes: the lane's window (zero for full attention), its first layer row, its rows, and
+//! the block its part of the image begins at (zero for a full lane, the tile of the end less the window for a ring).
+//! A card's key/value bytes hold every lane's blocks from its head, lane by lane. An image of one lane is byte for byte
+//! what it was, and a reader of one lane refuses a header that names lanes (and the reverse), so images of the two
+//! layouts refuse each other.
+//!
 //! **Version 2** (ADR-0053 amendment of 2026-10-25): a mixed engine's state part ends with the
 //! card's DFlash drafter section, when the card holds a drafter, and the card's last word names
 //! how many of its positions are carried (version 1 wrote zero there, and no drafter section).
@@ -57,8 +65,24 @@ pub fn superseded_header(first: &[u8]) -> Option<&'static str> {
 
 const HEADER_BYTES: usize = 32;
 const CARD_BYTES: usize = 32;
+const LANE_BYTES: usize = 16;
 /// The most cards a header names (a span's most).
 const MOST_CARDS: usize = 32;
+/// The most lanes a header names (a lane a layer row at most).
+const MOST_LANES: usize = 256;
+
+/// **One lane of a pool of ring lanes, as an image names it** (ADR-0013 amendment of 2026-12-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneLayout {
+    /// The lane's window; zero for full attention.
+    pub window: u32,
+    /// The lane's first layer row.
+    pub first_row: u32,
+    /// The layer rows the lane holds.
+    pub rows: u32,
+    /// The block the lane's part of the image begins at.
+    pub head: u32,
+}
 
 /// **One card's part of an image.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +110,9 @@ pub struct ImageLayout {
     pub engine: u32,
     pub positions: u64,
     pub cards: Vec<CardLayout>,
+    /// **The pool's lanes, where it has several** (ADR-0013 amendment of 2026-12-05); empty for a pool of one lane,
+    /// whose header is what it was.
+    pub lanes: Vec<LaneLayout>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
@@ -104,6 +131,7 @@ impl ImageLayout {
         self.engine == expected.engine
             && self.positions == expected.positions
             && self.cards.len() == expected.cards.len()
+            && self.lanes == expected.lanes
             && self.cards.iter().zip(&expected.cards).all(|(card, model)| {
                 CardLayout {
                     ring: model.ring,
@@ -115,7 +143,7 @@ impl ImageLayout {
     /// The header's bytes.
     #[must_use]
     pub fn header_bytes(&self) -> usize {
-        HEADER_BYTES + CARD_BYTES * self.cards.len()
+        HEADER_BYTES + CARD_BYTES * self.cards.len() + LANE_BYTES * self.lanes.len()
     }
 
     /// **The whole image's bytes**, or `None` past what a `u64` holds.
@@ -137,7 +165,7 @@ impl ImageLayout {
         out.extend_from_slice(&self.engine.to_le_bytes());
         out.extend_from_slice(&self.positions.to_le_bytes());
         out.extend_from_slice(&(self.cards.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&(self.lanes.len() as u32).to_le_bytes());
         for card in &self.cards {
             out.extend_from_slice(&card.kv_bytes.to_le_bytes());
             out.extend_from_slice(&card.state_bytes.to_le_bytes());
@@ -145,6 +173,12 @@ impl ImageLayout {
             out.extend_from_slice(&card.value_block.to_le_bytes());
             out.extend_from_slice(&card.layers.to_le_bytes());
             out.extend_from_slice(&card.ring.to_le_bytes());
+        }
+        for lane in &self.lanes {
+            out.extend_from_slice(&lane.window.to_le_bytes());
+            out.extend_from_slice(&lane.first_row.to_le_bytes());
+            out.extend_from_slice(&lane.rows.to_le_bytes());
+            out.extend_from_slice(&lane.head.to_le_bytes());
         }
         out
     }
@@ -159,21 +193,23 @@ impl ImageLayout {
 
     /// **The layout the header at the start of `prefix` states** (the first window of an image,
     /// read before the rest arrives), or `None` for bytes that do not begin with one: the wrong
-    /// magic or version, a nonzero reserved word, no cards, more than a span holds, a drafter count
-    /// on a card with no state part, or a length past a `u64`.
+    /// magic or version, no cards, more than a span holds, a lane count of one or past the most a
+    /// header names, a drafter count on a card with no state part, or a length past a `u64`.
     #[must_use]
     pub fn parse_header(prefix: &[u8]) -> Option<Self> {
         if prefix.get(..MAGIC.len())? != MAGIC || word(prefix, 8)? != IMAGE_VERSION {
             return None;
         }
         let cards = usize::try_from(word(prefix, 24)?).ok()?;
-        if cards == 0 || cards > MOST_CARDS || word(prefix, 28)? != 0 {
+        let lanes = usize::try_from(word(prefix, 28)?).ok()?;
+        if cards == 0 || cards > MOST_CARDS || lanes == 1 || lanes > MOST_LANES {
             return None;
         }
         let mut layout = Self {
             engine: word(prefix, 12)?,
             positions: long(prefix, 16)?,
             cards: Vec::with_capacity(cards),
+            lanes: Vec::with_capacity(lanes),
         };
         for card in 0..cards {
             let at = HEADER_BYTES + card * CARD_BYTES;
@@ -189,6 +225,15 @@ impl ImageLayout {
                 return None;
             }
             layout.cards.push(part);
+        }
+        for lane in 0..lanes {
+            let at = HEADER_BYTES + cards * CARD_BYTES + lane * LANE_BYTES;
+            layout.lanes.push(LaneLayout {
+                window: word(prefix, at)?,
+                first_row: word(prefix, at + 4)?,
+                rows: word(prefix, at + 8)?,
+                head: word(prefix, at + 12)?,
+            });
         }
         layout.image_bytes()?;
         Some(layout)

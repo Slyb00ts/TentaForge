@@ -11029,6 +11029,7 @@ mod tests {
         let expected = ImageLayout {
             engine: ENGINE_MIXED,
             positions: 256,
+            lanes: Vec::new(),
             cards: vec![CardLayout {
                 kv_bytes: 16 * 4,
                 state_bytes: 64,

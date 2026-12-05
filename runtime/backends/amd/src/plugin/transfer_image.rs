@@ -106,6 +106,7 @@ mod tests {
         ImageLayout {
             engine: ENGINE_MIXED,
             positions: 2048,
+            lanes: Vec::new(),
             cards: vec![card(32, 0), card(16, 12)],
         }
     }

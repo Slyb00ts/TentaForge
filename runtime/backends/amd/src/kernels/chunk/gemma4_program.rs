@@ -36,6 +36,9 @@ pub(crate) struct Gemma4Part {
     /// **One a seat: its chained passes since its rings last dropped** (ADR-0069 amendment of 2026-12-05, decision 4):
     /// a seat with a ring refuses its chain at [`GEMMA4_RING_CHAIN`].
     pub(super) chained_since_drop: Vec<usize>,
+    /// **The pool's lanes as an image names them** (ADR-0013 amendment of 2026-12-05, ring images): one a lane, its
+    /// window (zero for full attention), its first layer row and its rows; empty for a pool of one lane.
+    pub(super) image_lanes: Vec<(u32, u32, u32)>,
 }
 
 /// **The most rows one seat of a ring writes and has not committed at once** (ADR-0069 amendment of 2026-12-05,
@@ -119,6 +122,7 @@ impl NativePrefillEngine {
         // **the pool's lanes** (ADR-0069 amendment of 2026-12-05): a seat of `L` lanes is `L` regions of the table, an
         // arena a lane's slot; one lane of every row while the rings are off, the pool before the lanes
         let lanes = gemma4_lanes(&rows);
+        let image_lanes = image_lanes_of(&lanes)?;
         let regions = sequences
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
@@ -245,6 +249,7 @@ impl NativePrefillEngine {
                 pending: Vec::new(),
                 chained_runs: std::collections::VecDeque::new(),
                 ring_fault: None,
+                image_lanes,
                 chained_since_drop: vec![0; sequences],
             })),
             stage: None,
@@ -1035,6 +1040,35 @@ pub(super) const fn next_pass_first(first: usize, rows: usize, read: RowsRead) -
         RowsRead::None | RowsRead::Last if rows > 1 => first + rows,
         _ => first,
     }
+}
+
+/// **The lanes of a pool as an image's header names them** (ADR-0013 amendment of 2026-12-05): one a lane, its window
+/// (zero for full attention), its first layer row and its rows; none for a pool of one lane, whose header is what it
+/// was.
+///
+/// # Errors
+///
+/// A figure past a header's word.
+pub(super) fn image_lanes_of(
+    lanes: &tenta_pool_runtime::KvLanes,
+) -> io::Result<Vec<(u32, u32, u32)>> {
+    if lanes.lanes().len() == 1 {
+        return Ok(Vec::new());
+    }
+    let word = |value: usize| {
+        u32::try_from(value).map_err(|_| io::Error::other("a lane's figure past an image's word"))
+    };
+    lanes
+        .lanes()
+        .iter()
+        .map(|lane| {
+            Ok((
+                word(lane.window.unwrap_or(0))?,
+                word(lane.rows.first().copied().unwrap_or(0))?,
+                word(lane.rows.len())?,
+            ))
+        })
+        .collect()
 }
 
 /// **A pool asked in positions, as lane positions** (ADR-0069 amendment of 2026-12-05, decision 2): the host prices a

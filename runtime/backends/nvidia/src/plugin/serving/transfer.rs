@@ -64,6 +64,7 @@ pub(super) fn image_layout<E: StepEngine>(
             ENGINE_MIXED
         },
         positions,
+        lanes: Vec::new(),
         cards: vec![CardLayout {
             kv_bytes: engine.kv_image_bytes(usize::try_from(positions / BLOCK).ok()?),
             state_bytes: super::page_bytes(engine),

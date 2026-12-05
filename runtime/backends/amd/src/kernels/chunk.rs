@@ -8310,8 +8310,21 @@ impl NativePrefillEngine {
     /// suites green, and the count-of-three pin saw three intact lines. The rebind is the class
     /// this card cannot close in general; here it costs nothing to close, because every use is a
     /// comparison.
+    ///
+    /// **On a pool of ring lanes** an image holds every lane's blocks from its head (ADR-0013 amendment of 2026-12-05,
+    /// `SeatLanes::image_blocks`), each block every arena's key and value bytes.
     pub fn prefix_bytes(&self, positions: usize) -> io::Result<PrefixBytes> {
         let (keys, values) = self.layer_prefix_bytes(positions)?;
+        if self.pool.lanes.lanes() > 1 {
+            let (key, value) = self.layer_prefix_bytes(self.geometry.block_positions())?;
+            let blocks = self.image_block_count(positions);
+            let over = |bytes: usize| {
+                bytes
+                    .checked_mul(blocks)
+                    .ok_or_else(|| io::Error::other("a ring seat's image past the address space"))
+            };
+            return prefix_bytes_over(over(key)?, over(value)?, self.key_cache.len());
+        }
         prefix_bytes_over(keys, values, self.key_cache.len())
     }
 
@@ -8774,7 +8787,25 @@ impl NativePrefillEngine {
         positions: usize,
         direction: PrefixDirection,
     ) -> io::Result<ClaimedCopy> {
-        self.one_lane("a seat or prefix image")?;
+        // **a seat of ring lanes moves by its lanes' image** (ADR-0013 amendment of 2026-12-05, ring images): each lane's
+        // blocks from its head, lane by lane, a whole seat from position zero (a graft onto a seat that holds blocks
+        // carries no ring); a pool of ring lanes cuts no store or tier, so nothing below the card is asked
+        let runs = if self.pool.lanes.lanes() > 1 {
+            self.claim_lane_runs(now_at, positions, direction)?
+        } else {
+            self.claim_region_runs(now_at, positions, direction)?
+        };
+        Ok(ClaimedCopy::from_claim(runs, direction))
+    }
+
+    /// **[`Self::claim_runs`] on a pool of one lane**: the selected seat's region through the blocks the copy touches,
+    /// its row sent where the claim mapped.
+    fn claim_region_runs(
+        &mut self,
+        now_at: usize,
+        positions: usize,
+        direction: PrefixDirection,
+    ) -> io::Result<Vec<(u32, usize)>> {
         // **the pool's staged seat is copied by no card kernel** (its blocks on the disk tier are
         // read through the stage window alone): refused by name before the write's word or the
         // room is asked, so the refusal cuts and claims nothing
@@ -8816,7 +8847,75 @@ impl NativePrefillEngine {
         if let Some(mapped) = mapped {
             let _row = self.send_row(self.active_sequence.index(), mapped)?;
         }
-        Ok(ClaimedCopy::from_claim(runs, direction))
+        Ok(runs)
+    }
+
+    /// **[`Self::claim_runs`] on a pool of ring lanes**: the selected seat's image of `[0, positions)`
+    /// (`SeatLanes::image_runs`), read for a capture and claimed into the empty seat for a restore or an import, every
+    /// lane's row sent. A copy at `now_at` past zero (a graft) is refused by name, with nothing moved.
+    fn claim_lane_runs(
+        &mut self,
+        now_at: usize,
+        positions: usize,
+        direction: PrefixDirection,
+    ) -> io::Result<Vec<(u32, usize)>> {
+        if now_at != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a copy at {now_at} onto a seat of ring lanes: a seat's lanes move only as its whole image from \
+                     position zero"
+                ),
+            ));
+        }
+        let seat = self.active_sequence.index();
+        let (rows, runs): tenta_pool_runtime::ImageRuns = {
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(Self::not_one_table());
+            };
+            lanes
+                .image_runs(table, seat, positions, claims(direction))
+                .map_err(io::Error::other)?
+        };
+        for row in rows {
+            let region = row.region();
+            let _ = self.send_row(region, row)?;
+        }
+        Ok(runs)
+    }
+
+    /// **The blocks an image of `positions` holds**: every lane's from its head on a pool of ring lanes
+    /// (`SeatLanes::image_blocks`), the region's `positions / block` on a pool of one lane.
+    #[must_use]
+    pub fn image_block_count(&self, positions: usize) -> usize {
+        if self.pool.lanes.lanes() > 1 {
+            self.pool.lanes.image_blocks(positions)
+        } else {
+            positions / self.geometry.block_positions().max(1)
+        }
+    }
+
+    /// **The lanes an image of `positions` names** (ADR-0013 amendment of 2026-12-05, ring images): each lane's window,
+    /// rows and the block its part begins at; none on a pool of one lane, whose header is what it was.
+    #[must_use]
+    pub fn image_lanes(&self, positions: usize) -> Vec<tenta_pool_runtime::transfer::LaneLayout> {
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return Vec::new();
+        };
+        let heads = self.pool.lanes.image_heads(positions);
+        part.image_lanes
+            .iter()
+            .zip(heads)
+            .map(
+                |(&(window, first_row, rows), head)| tenta_pool_runtime::transfer::LaneLayout {
+                    window,
+                    first_row,
+                    rows,
+                    head: u32::try_from(head).unwrap_or(u32::MAX),
+                },
+            )
+            .collect()
     }
 
     /// The key and value cache of one layer. The layer is chosen by the buffer and the stream by
@@ -13656,9 +13755,10 @@ pub(crate) mod tests {
             ),
             (
                 "send_row",
-                5,
-                "a mapping becomes an address in `row_for`, in the copy path, in a truncation and in \
-                 an attached prefix (ADR-0052) — four calls and the one definition, and nowhere else",
+                6,
+                "a mapping becomes an address in `row_for`, in the copy path (a seat of one lane's \
+                 region, a seat of ring lanes' image), in a truncation and in an attached prefix \
+                 (ADR-0052) — five calls and the one definition, and nowhere else",
             ),
             (
                 "truncate_and_row",

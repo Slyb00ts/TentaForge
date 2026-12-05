@@ -358,6 +358,7 @@ pub(super) fn expected_layout(
     let layout = ImageLayout {
         engine: kind,
         positions,
+        lanes: Vec::new(),
         cards: vec![CardLayout {
             kv_bytes,
             state_bytes,
