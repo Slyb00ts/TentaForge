@@ -888,12 +888,12 @@ const HALF_ACTIVATION_STORAGE: u64 = 1;
 /// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, and the width
 /// its activations rest in, as the two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's
 /// own default is preferred: half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] lists or a row of
-/// [`HALF_ACTIVATION_PROFILES`] lists on the load's `target` (the second with the storage word), `f32` for any other. `bytes`
-/// are the file the load is given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an
-/// operator serves it under. `target` is [`crate::backend::graph_target`]'s, `None` where no target is read. A written
+/// [`HALF_ACTIVATION_PROFILES`] lists on the load's `target` (the second with the storage word), `f32` for any other. `profile`
+/// is the detection profile that serves the file by its structure (`tenta_serving::graph::ServedFile::profile`): the plan
+/// follows what the graph is, never the name an operator serves it under. `target` is [`crate::backend::graph_target`]'s, `None` where no target is read. A written
 /// `--activation-storage` replaces the table's storage word ([`stored_roles`]). The backend's answer names what ran.
 pub(crate) fn graph_plan(
-    bytes: &[u8],
+    profile: Option<&str>,
     speech: bool,
     target: Option<&str>,
     options: &Options,
@@ -901,11 +901,7 @@ pub(crate) fn graph_plan(
     if speech {
         speech_plan_of(SPEECH_OPERANDS, options)
     } else {
-        graph_plan_of(
-            tenta_serving::graph::detection_profile_name(bytes),
-            target,
-            options,
-        )
+        graph_plan_of(profile, target, options)
     }
 }
 
@@ -981,20 +977,20 @@ fn stored_roles(
 /// # Errors
 /// A half storage the backend is never asked for.
 pub(crate) fn graph_plan_sent(
-    bytes: &[u8],
+    profile: Option<&str>,
     speech: bool,
     realization: &str,
     target: Option<&str>,
     options: &Options,
 ) -> Result<Option<Vec<Role>>, String> {
     if sends_graph_plan(realization, speech) {
-        return Ok(Some(graph_plan(bytes, speech, target, options)));
+        return Ok(Some(graph_plan(profile, speech, target, options)));
     }
     // a backend sent no plan: the plan (and the profile's hash of the file) is built only to judge a written `half`
     if options.activation_storage != Some(ActivationStorage::Half) {
         return Ok(None);
     }
-    if half_stored(&graph_plan(bytes, speech, target, options)) {
+    if half_stored(&graph_plan(profile, speech, target, options)) {
         return Err(format!(
             "--activation-storage half: the {realization} backend computes this graph with its activations in f32 \
              and stores none in binary16"
@@ -2716,8 +2712,7 @@ mod tests {
                 preferred(F32_ACTIVATION)
             );
             // the file's bytes decide: a file no profile lists is `f32`, and a served name is no argument of the plan
-            let unlisted = b"a graph file no detection profile lists";
-            assert_eq!(tenta_serving::graph::detection_profile_name(unlisted), None);
+            let unlisted = None;
             assert_eq!(
                 encodings(&super::graph_plan(unlisted, false, target, &default)),
                 preferred(F32_ACTIVATION)
@@ -2978,7 +2973,7 @@ mod tests {
                 vec![(Role::REQUIRED, F32_ACTIVATION); 2]
             );
         }
-        let voice = super::graph_plan(b"a voice's graph", true, None, &default);
+        let voice = super::graph_plan(None, true, None, &default);
         assert_eq!(voice.len(), 2);
         for entry in &voice {
             assert_eq!(
@@ -3119,9 +3114,9 @@ mod tests {
         };
         let half = options(&[("--activation-storage", "half")]).expect("half");
         let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
-        let unlisted = b"a graph file no detection profile lists";
+        let unlisted = None;
         // a speech graph's plan is FP16: half reaches it
-        let voice = b"a voice's graph";
+        let voice = None;
         let sent = super::graph_plan_sent(voice, true, NVIDIA_REALIZATION_ID, None, &half)
             .expect("nvidia")
             .expect("a plan");

@@ -407,17 +407,18 @@ pub fn recognition_width_on(
         .clamp(1.0, canvas as f32) as u32)
 }
 
-/// The SHA-256 of `ppocrv5_rec.onnx` with the device pick appended ([`crate::pick_graph::with_device_pick`]): the file the recognizer profile is loaded as.
-pub const PPOCR_REC_PICK_SOURCE: [u8; 32] = [
-    0xa8, 0x96, 0x37, 0xe7, 0xe5, 0x61, 0x6a, 0xca, 0x0b, 0x1b, 0xa1, 0x85, 0xac, 0x3d, 0x7d, 0x04,
-    0xb6, 0xa1, 0x9c, 0x97, 0x52, 0x24, 0x88, 0x29, 0xa7, 0x96, 0x1f, 0x7c, 0xff, 0xbc, 0x8e, 0xdd,
-];
+/// **The class of the recognition export this profile serves** (ADR-0070 extended to `onnx-graph`): PP-OCRv5 mobile
+/// recognition, `ppocrv5_rec.onnx` (`ilaylow/PP_OCRv5_mobile_onnx@f97b337b`) and any re-training of it.
+pub const PPOCR_REC_CLASS: crate::structure::GraphClass = crate::structure::GraphClass {
+    family: "ppocr-rec",
+    revision: 1,
+};
 
-/// The retained census SHA-256 of `ppocrv5_rec.onnx` (`ilaylow/PP_OCRv5_mobile_onnx@f97b337b`): the file this profile is checked for.
-pub const PPOCR_REC_SOURCE: [u8; 32] = [
-    0x24, 0x3a, 0x0f, 0x06, 0xd8, 0x26, 0x76, 0x13, 0x23, 0xe9, 0x04, 0x5e, 0x9b, 0x11, 0x3a, 0xb2,
-    0xc1, 0x91, 0xc3, 0xaa, 0x50, 0x56, 0x55, 0x85, 0xe6, 0x28, 0x30, 0x0b, 0x8e, 0xda, 0x02, 0x24,
-];
+/// The structure digest of a recognition export of [`PPOCR_REC_CLASS`] with the device pick appended
+/// ([`crate::pick_graph::with_device_pick`]): the file the recognizer profile is loaded as.
+pub const PPOCR_REC_PICK_STRUCTURE: [u8; 32] = crate::structure::listed_digest(
+    "fe8bdf1db8e22f06fad34c5f0572755b0cc021cab604597ae6c2740151423b77",
+);
 
 /// The pinned PP-OCRv5 recognition output profile. Its input preparation and crop run in S8;
 /// S4b admits the exact output name, class count and bounded resolved time extent (§6–7).
@@ -442,12 +443,6 @@ impl RecognizerProfile {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         "ppocr-rec-v1"
-    }
-
-    /// The exact census model identity; this output profile grants no graph execution support.
-    #[must_use]
-    pub fn applies_to(&self, hash: &[u8; 32]) -> bool {
-        hash == &PPOCR_REC_SOURCE
     }
 
     /// **The oracle's binding** (tests, and the `row-oracle` feature of the dev-dependency): the graph's resolved `[1,T,C]` binary32 output

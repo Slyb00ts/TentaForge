@@ -20265,18 +20265,24 @@ fn graph_symbols() -> Vec<(String, u64)> {
 }
 
 /// **A graph file as every load of it reads it**: the file as the backend is given it (`tenta_serving::graph::graph_file`: a profile's cut,
-/// a byte input or the recognizer's pick) and its family's seats and call width (`tenta_serving::graph::family_seats`). Each is a function
-/// of the file's bytes and the backend, read once for every shape a voice loads of one file (two SHA-256 passes and a read of the
+/// a byte input or the recognizer's pick), its family's seats and call width and the detection profile that serves it, all of one read of
+/// its structure within the graph account. Each is a function of the file's bytes and the backend, read once for every shape a voice loads
+/// of one file (two SHA-256 passes and a read of the
 /// estimator's 257 MB were 0.33 s of each of its 36 loads on the GB10, `evidence/TF-P02-104/gb10-supertonic-four-rows-20261204.md`).
 pub(crate) struct GraphFile {
     bytes: Vec<u8>,
     picked: bool,
     family: (u32, u32),
+    profile: Option<&'static str>,
 }
 
 impl GraphFile {
-    /// Reads `declared`'s file for `realization`.
-    pub(crate) fn read(declared: &DeclaredModel, realization: &str) -> io::Result<Self> {
+    /// Reads `declared`'s file for `realization`, its structure read within a reservation of `account`.
+    pub(crate) fn read(
+        declared: &DeclaredModel,
+        realization: &str,
+        account: &std::sync::Arc<tenta_serving::graph_charges::GraphCharges>,
+    ) -> io::Result<Self> {
         let bytes = std::fs::read(&declared.path).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -20287,13 +20293,13 @@ impl GraphFile {
                 ),
             )
         })?;
-        let (bytes, picked) =
-            tenta_serving::graph::graph_file(bytes, realization).map_err(serve::refusal_as_io)?;
-        let family = tenta_serving::graph::family_seats(&bytes, realization);
+        let served = tenta_serving::graph::graph_file(bytes, realization, account)
+            .map_err(serve::refusal_as_io)?;
         Ok(Self {
-            bytes,
-            picked,
-            family,
+            bytes: served.bytes,
+            picked: served.picked,
+            family: served.family,
+            profile: served.profile,
         })
     }
 }
@@ -20317,7 +20323,7 @@ fn load_graph<'d, 'l>(
         loan,
         account,
         declared,
-        &GraphFile::read(declared, realization)?,
+        &GraphFile::read(declared, realization, account)?,
         realization,
         owner,
         declaration,
@@ -20351,6 +20357,7 @@ fn load_graph_at<'d, 'l>(
         bytes,
         picked,
         family,
+        profile,
     } = file;
     let (bytes, picked) = (bytes.as_slice(), *picked);
     // **The seats and the call width of this graph's family** (G1), or what the operator wrote.
@@ -20394,7 +20401,7 @@ fn load_graph_at<'d, 'l>(
     } else {
         crate::backend::graph_target(realization, device.card())
     };
-    let plan = precision::graph_plan_sent(bytes, speech, realization, target, precision)
+    let plan = precision::graph_plan_sent(*profile, speech, realization, target, precision)
         .map_err(|why| io::Error::other(format!("graph model `{}`: {why}", declared.name)))?;
     if let Some(plan) = plan {
         session.set_precision_plan(plan);

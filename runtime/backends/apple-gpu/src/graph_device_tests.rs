@@ -982,9 +982,13 @@ fn the_served_files_grouped_answer_the_ungrouped_bytes() {
         match std::fs::read(place) {
             Ok(bytes) => graphs.push((
                 name,
-                tenta_serving::graph::graph_file(bytes, REALIZATION)
-                    .unwrap_or_else(|r| panic!("{name}: {r:?}"))
-                    .0,
+                tenta_serving::graph::graph_file(
+                    bytes,
+                    REALIZATION,
+                    &std::sync::Arc::new(tenta_serving::graph_charges::GraphCharges::new(1 << 40)),
+                )
+                .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                .bytes,
                 bindings,
             )),
             Err(_) => eprintln!("SKIPPED in part: {name} is not on this machine"),
@@ -1918,9 +1922,13 @@ fn every_graph_family_answers_its_bytes_alone_and_in_flight() {
             // the bytes the file is served as here: a profile's cut, a detector's byte input, the recognizer's pick
             Ok(bytes) => graphs.push((
                 name,
-                tenta_serving::graph::graph_file(bytes, REALIZATION)
-                    .unwrap_or_else(|r| panic!("{name}: {r:?}"))
-                    .0,
+                tenta_serving::graph::graph_file(
+                    bytes,
+                    REALIZATION,
+                    &std::sync::Arc::new(tenta_serving::graph_charges::GraphCharges::new(1 << 40)),
+                )
+                .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                .bytes,
                 bindings,
             )),
             Err(_) => eprintln!(

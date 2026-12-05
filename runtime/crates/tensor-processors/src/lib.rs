@@ -83,8 +83,8 @@ pub use answer::{AnswerKeypoint, Detection, DetectionPayload, finish};
 pub use colour::{ColourMatrix, ColourRange, Nv12Colour, nv12_pixel, nv12_to_rgb};
 pub use ctc::{
     CtcDecodeFailure, CtcDecoder, CtcLine, CtcMemoryDemand, Dictionary, MAX_CTC_CLASSES,
-    MAX_CTC_STEPS, MAX_DICTIONARY_BYTES, PICK_IDS_PORT, PICK_VALUES_PORT, PPOCR_REC_PICK_SOURCE,
-    PPOCR_REC_SOURCE, RecognizerProfile, recognition_width,
+    MAX_CTC_STEPS, MAX_DICTIONARY_BYTES, PICK_IDS_PORT, PICK_VALUES_PORT, PPOCR_REC_CLASS,
+    PPOCR_REC_PICK_STRUCTURE, RecognizerProfile, recognition_width,
 };
 pub use db::{DbSpec, decode_db};
 pub use decode::{
@@ -105,10 +105,10 @@ pub use nms::{
 pub use normalise::{ChannelOrder, InputElement, NormaliseSpec, normalise};
 pub use ocr::{Crop, REC_CANVAS, REC_HEIGHT, REC_INPUT_BYTES, crop_quad, recognition_input};
 pub use profile::{
-    Answer, DecoderKind, GraphPort, HAND_CUT, HSEMOTION, HSEMOTION_CLASSES, MEDIAPIPE_HAND,
+    Answer, DecoderKind, Form, GraphPort, HAND_CUT, HSEMOTION, HSEMOTION_CLASSES, MEDIAPIPE_HAND,
     MEDIAPIPE_PALM, MOVENET, MOVENET_CUT, PALM_CUT, PPOCR_DET, PortElement, PortSpec, Prepared,
-    Profile, SCRFD, Thresholds, YOLO_FACE, YOLO_POSE, YOLOX, YOLOX_PERSONS, YOLOX_PERSONS_PROFILE,
-    YOLOX_VEHICLES, YOLOX_VEHICLES_PROFILE, YUNET,
+    Profile, Profiled, SCRFD, Thresholds, YOLO_FACE, YOLO_POSE, YOLOX, YOLOX_PERSONS,
+    YOLOX_PERSONS_PROFILE, YOLOX_VEHICLES, YOLOX_VEHICLES_PROFILE, YUNET, served_by,
 };
 pub use refusal::{PortMismatch, TensorProcessorRefusal};
 pub use resize::{resize_q8, resize_q8_at};

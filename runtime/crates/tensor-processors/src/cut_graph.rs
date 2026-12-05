@@ -28,8 +28,6 @@ const PORT_ELEMENT: u64 = 1;
 /// **A cut of a model's graph**: the files it is made in, the value that becomes the input port and the values that become the outputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphCut {
-    /// The SHA-256 of every model file this cut is checked for: only a listed file is cut.
-    pub sources: &'static [[u8; 32]],
     /// The value the kept nodes read in place of the model's own input stage, and its dimensions.
     pub input: PortSpec,
     /// The values the kept nodes end in, in port order, and their dimensions.

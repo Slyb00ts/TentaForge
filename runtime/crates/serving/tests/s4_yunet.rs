@@ -68,8 +68,14 @@ fn yunet() -> Vec<u8> {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../model-runtime/tests/fixtures/models/face_detection_yunet_2023mar.onnx"),
     );
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    assert!(YUNET.applies_to(&digest), "yunet-v1 is fixed to this file");
+    let account = Arc::new(tenta_serving::graph_charges::GraphCharges::new(1 << 40));
+    assert_eq!(
+        tenta_serving::graph::graph_file(bytes.clone(), "cpu", &account)
+            .expect("read")
+            .profile,
+        Some(YUNET.name),
+        "yunet-v1 serves this file's class"
+    );
     bytes
 }
 

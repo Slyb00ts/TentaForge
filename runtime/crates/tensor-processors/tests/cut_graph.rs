@@ -151,7 +151,6 @@ const fn port(name: &'static str, dims: &'static [u64]) -> PortSpec {
 const OUTPUTS: [PortSpec; 2] = [port("h", &[1, 2, 4, 4]), port("s", &[1, 3, 4, 4])];
 
 const CUT: GraphCut = GraphCut {
-    sources: &[[7; 32]],
     input: port("t", &[1, 3, 8, 8]),
     outputs: &OUTPUTS,
 };
@@ -239,11 +238,7 @@ fn the_cut_keeps_the_nodes_between_its_input_and_its_outputs() {
 #[test]
 fn a_cut_that_does_not_part_the_network_is_refused() {
     let refused = |cut: &GraphCut| with_cut(&export(), cut).map(|_| ()).map_err(|r| r.rule());
-    let with = |input: PortSpec, outputs: &'static [PortSpec]| GraphCut {
-        sources: &[],
-        input,
-        outputs,
-    };
+    let with = |input: PortSpec, outputs: &'static [PortSpec]| GraphCut { input, outputs };
     const STAGE: [PortSpec; 1] = [port("scaled", &[1])];
     const ITSELF: [PortSpec; 1] = [port("t", &[1])];
     const NOWHERE: [PortSpec; 1] = [port("missing", &[1])];

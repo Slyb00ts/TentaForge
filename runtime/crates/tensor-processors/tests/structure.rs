@@ -7,8 +7,14 @@
 // =============================================================================
 
 use std::collections::{BTreeMap, BTreeSet};
+use tenta_tensor_processors::byte_graph::with_byte_input;
+use tenta_tensor_processors::cut_graph::with_cut;
 use tenta_tensor_processors::graph_classes::GRAPH_CLASSES;
-use tenta_tensor_processors::structure::{GraphClass, GraphStructure, recognise};
+use tenta_tensor_processors::pick_graph::with_device_pick;
+use tenta_tensor_processors::structure::{GraphClass, GraphStructure, StructureRefusal, recognise};
+use tenta_tensor_processors::{
+    Form, PPOCR_REC_CLASS, PPOCR_REC_PICK_STRUCTURE, Profile, served_by,
+};
 
 /// The exports the vision roads pin, under the one test-models directory, with their class's family.
 const EXPORTS: &[(&str, &str)] = &[
@@ -51,6 +57,123 @@ fn class(family: &'static str) -> GraphClass {
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     GraphStructure::read(bytes).expect("the structure").digest()
+}
+
+/// The detector profiles, each with its class.
+const PROFILES: &[&Profile] = &[
+    &tenta_tensor_processors::YUNET,
+    &tenta_tensor_processors::SCRFD,
+    &tenta_tensor_processors::PPOCR_DET,
+    &tenta_tensor_processors::YOLO_FACE,
+    &tenta_tensor_processors::YOLO_POSE,
+    &tenta_tensor_processors::YOLOX,
+    &tenta_tensor_processors::HSEMOTION,
+    &tenta_tensor_processors::MOVENET,
+    &tenta_tensor_processors::MEDIAPIPE_PALM,
+    &tenta_tensor_processors::MEDIAPIPE_HAND,
+];
+
+fn hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// **Every form the host makes of an export is the one its profile lists, and is served by that profile**: an export cut by its
+/// profile's cut reads to [`Profile::cut_structure`], the loaded file with the byte input to [`Profile::byte_structure`], and the
+/// recognition export with the device pick to [`PPOCR_REC_PICK_STRUCTURE`]; [`served_by`] answers the export, the cut and the
+/// byte file each with its profile and form. The export re-trained (its trained weights noise) makes the same forms. A form a profile does not list yet is named with its digest, and the test fails.
+///
+/// **Mutation.** Change an edit (the cut's ports, the byte input's normalisation, the pick's ports), list one profile's form under
+/// another, or answer a form for a digest no profile lists: a form reads to another digest, or is served by no profile or the
+/// wrong one.
+#[test]
+fn every_form_the_host_makes_is_its_profiles() {
+    let mut unlisted = Vec::new();
+    for (name, family) in EXPORTS {
+        let Some(read) = export(name) else {
+            continue;
+        };
+        // the export, and the export re-trained (every trained weight's values others): one form a profile lists for both
+        let retrained = pb::with_graph(&read, pb::noise);
+        for bytes in [read, retrained] {
+            forms_of(name, family, &bytes, &mut unlisted);
+        }
+    }
+    unlisted.dedup();
+    assert!(unlisted.is_empty(), "forms not listed: {unlisted:#?}");
+}
+
+/// The forms [`every_form_the_host_makes_is_its_profiles`] makes of the export `bytes` of `family`, each not listed pushed to
+/// `unlisted`.
+fn forms_of(name: &str, family: &str, bytes: &[u8], unlisted: &mut Vec<String>) {
+    let bytes = bytes.to_vec();
+    if family == PPOCR_REC_CLASS.family {
+        let picked = with_device_pick(&bytes, "fetch_name_0").expect("the pick");
+        let found = digest(&picked);
+        if found != PPOCR_REC_PICK_STRUCTURE {
+            unlisted.push(format!("{family} pick {}", hex(&found)));
+        }
+        return;
+    }
+    let profile = PROFILES
+        .iter()
+        .copied()
+        .find(|profile| profile.class.family == family && profile.class.revision == 1)
+        .unwrap_or_else(|| panic!("no profile serves {family}"));
+    let served = |bytes: &[u8]| {
+        served_by(
+            &GraphStructure::read(bytes).expect("the structure"),
+            PROFILES,
+        )
+        .map(|served| (served.profile.name, served.form))
+    };
+    assert_eq!(served(&bytes), Some((profile.name, Form::Export)), "{name}");
+    let loaded = match profile.cut {
+        Some(cut) => {
+            let file = with_cut(&bytes, cut).expect("the cut");
+            let found = digest(&file);
+            if Some(found) == profile.cut_structure {
+                assert_eq!(served(&file), Some((profile.name, Form::Cut)), "{name} cut");
+            } else {
+                unlisted.push(format!("{family} cut {}", hex(&found)));
+            }
+            file
+        }
+        None => {
+            assert_eq!(profile.cut_structure, None, "{family}");
+            bytes
+        }
+    };
+    let with_bytes = with_byte_input(&loaded, &profile.normalise).expect("the byte input");
+    let found = digest(&with_bytes);
+    if Some(found) == profile.byte_structure {
+        assert_eq!(
+            served(&with_bytes),
+            Some((profile.name, Form::Bytes)),
+            "{name} bytes"
+        );
+    } else {
+        unlisted.push(format!("{family} bytes {}", hex(&found)));
+    }
+}
+
+/// **A read holds at most its bound**: within a bound past its text an export reads to the digest an unbounded read gives;
+/// within a bound below it, the read is refused by name (`Bound`) before it holds the text.
+///
+/// **Mutation.** Charge nothing for a value list, a name or a line, or charge after the list is read: the small bound reads the
+/// export, or the refusal is another.
+#[test]
+fn a_read_holds_at_most_its_bound() {
+    let Some(bytes) = export(REWRITTEN) else {
+        return;
+    };
+    let whole = GraphStructure::read(&bytes).expect("the structure");
+    let text: usize = whole.lines.iter().map(String::len).sum();
+    let bounded = GraphStructure::read_within(&bytes, 64 * text as u64).expect("within the bound");
+    assert_eq!(bounded.digest(), whole.digest());
+    assert_eq!(
+        GraphStructure::read_within(&bytes, text as u64 / 2).err(),
+        Some(StructureRefusal::Bound)
+    );
 }
 
 /// **Every pinned export is its class, and its listing is the asset's**: each export a machine holds reads to the class its row

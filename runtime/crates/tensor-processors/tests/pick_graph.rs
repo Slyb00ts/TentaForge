@@ -5,8 +5,10 @@
 // =============================================================================
 
 use sha2::{Digest, Sha256};
+use tenta_tensor_processors::graph_classes::GRAPH_CLASSES;
 use tenta_tensor_processors::pick_graph::with_device_pick;
-use tenta_tensor_processors::{PPOCR_REC_PICK_SOURCE, PPOCR_REC_SOURCE};
+use tenta_tensor_processors::structure::{GraphStructure, recognise};
+use tenta_tensor_processors::{PPOCR_REC_CLASS, PPOCR_REC_PICK_STRUCTURE};
 
 fn varint(mut value: u64) -> Vec<u8> {
     let mut out = Vec::new();
@@ -162,19 +164,17 @@ fn the_edit_replaces_the_named_output_and_keeps_the_rest() {
     );
 }
 
-/// **The pinned recognition file with its pick has the pinned digest.** The file is read from the model cache
-/// (`$HOME/.cache/tentaforge/models/ppocr-v5-recognition/ppocrv5_rec.onnx`, the model cache entry `ppocr-v5-recognition`, SHA-256 `PPOCR_REC_SOURCE`). A machine
+/// **The pinned recognition file with its pick has the listed structure.** The file is read from the model cache
+/// (`tenta_test_models::cached("ppocr-v5-recognition/ppocrv5_rec.onnx")`, the model cache entry `ppocr-v5-recognition`, of the class
+/// `PPOCR_REC_CLASS`). A machine
 /// without it **fails** here, loudly; the one way to skip is to say so, with `TENTA_SKIP_PINNED_MODEL_TESTS=1`, so that a run cannot pass by skipping
 /// unseen. The always-on guard of the edit's bytes is `a_hand_built_model_with_its_pick_has_the_pinned_digest`.
-/// **Mutation caught:** any change of the appended nodes, attributes or outputs moves the digest.
+/// **Mutation caught:** any change of the appended nodes, attributes or outputs moves the structure digest.
 #[test]
-fn the_pinned_recognizer_with_its_pick_has_the_pinned_digest() {
+fn the_pinned_recognizer_with_its_pick_has_the_listed_structure() {
     let skip = std::env::var("TENTA_SKIP_PINNED_MODEL_TESTS").is_ok_and(|value| value == "1");
-    let path = std::env::var_os("HOME").map(|home| {
-        std::path::Path::new(&home)
-            .join(".cache/tentaforge/models/ppocr-v5-recognition/ppocrv5_rec.onnx")
-    });
-    let Some(file) = path.as_ref().and_then(|path| std::fs::read(path).ok()) else {
+    let path = tenta_test_models::cached("ppocr-v5-recognition/ppocrv5_rec.onnx");
+    let Ok(file) = std::fs::read(path) else {
         assert!(
             skip,
             "the pinned recognition file is not at {path:?}; fetch it into the model cache (`tenta models list`) or set TENTA_SKIP_PINNED_MODEL_TESTS=1"
@@ -182,20 +182,26 @@ fn the_pinned_recognizer_with_its_pick_has_the_pinned_digest() {
         eprintln!("skipped by TENTA_SKIP_PINNED_MODEL_TESTS: the pinned file is not here");
         return;
     };
-    let digest: [u8; 32] = Sha256::digest(&file).into();
-    if digest != PPOCR_REC_SOURCE {
+    let structure = GraphStructure::read(&file).expect("the structure");
+    if recognise(&structure, GRAPH_CLASSES) != Ok(PPOCR_REC_CLASS) {
         assert!(
             skip,
-            "{path:?} is not the pinned file; fetch it again or set TENTA_SKIP_PINNED_MODEL_TESTS=1"
+            "{path:?} is not of the recognition class; fetch it again or set TENTA_SKIP_PINNED_MODEL_TESTS=1"
         );
-        eprintln!("skipped by TENTA_SKIP_PINNED_MODEL_TESTS: the file is not the pinned one");
+        eprintln!(
+            "skipped by TENTA_SKIP_PINNED_MODEL_TESTS: the file is not of the recognition class"
+        );
         return;
     }
     let patched = with_device_pick(&file, "fetch_name_0").expect("the pinned file takes the pick");
-    let digest: [u8; 32] = Sha256::digest(&patched).into();
+    let digest = GraphStructure::read(&patched)
+        .expect("the picked structure")
+        .digest();
     assert_eq!(
         digest.map(|b| format!("{b:02x}")).concat(),
-        PPOCR_REC_PICK_SOURCE.map(|b| format!("{b:02x}")).concat()
+        PPOCR_REC_PICK_STRUCTURE
+            .map(|b| format!("{b:02x}"))
+            .concat()
     );
 }
 

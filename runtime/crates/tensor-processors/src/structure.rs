@@ -121,6 +121,9 @@ pub enum StructureRefusal {
     NotRead(String),
     /// A node reads a value no input, initializer or earlier node gives, or the nodes form a cycle; the text names the node.
     Unordered(String),
+    /// The read would hold more than its bound ([`GraphStructure::read_within`]): what the reader was funded for, not what the
+    /// graph is.
+    Bound,
 }
 
 impl std::fmt::Display for StructureRefusal {
@@ -129,6 +132,7 @@ impl std::fmt::Display for StructureRefusal {
             Self::Malformed(what) => write!(f, "the graph does not parse: {what}"),
             Self::NotRead(what) => write!(f, "the graph's structure is not read: {what}"),
             Self::Unordered(what) => write!(f, "the graph has no order: {what}"),
+            Self::Bound => write!(f, "the graph's structure passes the read's bound"),
         }
     }
 }
@@ -156,6 +160,80 @@ pub struct GraphStructure {
     pub operators: BTreeSet<String>,
     /// The canonical lines: the ports first, then one a node, then the outputs.
     pub lines: Vec<String>,
+}
+
+/// The bytes a read charges a value it writes as text: the decoded word, a `String`'s header and its at most 21 characters and
+/// separator, rounded up.
+const VALUE_TEXT_BYTES: u64 = 64;
+
+/// The bytes a read charges a name beyond its own length: it is held as a key of the read's maps, at most four copies.
+const NAME_BYTES: u64 = 4 * 32;
+
+/// **What a read may hold**, in bytes ([`GraphStructure::read_within`]): every name, value list and line is charged before it is
+/// materialised (a list from its count), so a document whose text would pass the bound is refused by name before it is held.
+struct Spend {
+    left: std::cell::Cell<u64>,
+}
+
+impl Spend {
+    fn new(bytes: u64) -> Self {
+        Self {
+            left: std::cell::Cell::new(bytes),
+        }
+    }
+
+    /// Charges `bytes`, or refuses the read where they pass what is left.
+    fn take(&self, bytes: u64) -> Result<(), StructureRefusal> {
+        let left = self
+            .left
+            .get()
+            .checked_sub(bytes)
+            .ok_or(StructureRefusal::Bound)?;
+        self.left.set(left);
+        Ok(())
+    }
+
+    /// Charges `count` values written as text.
+    fn values(&self, count: u64) -> Result<(), StructureRefusal> {
+        self.take(count.saturating_mul(VALUE_TEXT_BYTES))
+    }
+}
+
+/// How many values a varint field's parts hold (a packed part's count is its bytes that end a varint), counted without
+/// materialising them.
+fn varint_count(parts: &[ModelField<'_>], number: u64) -> u64 {
+    parts
+        .iter()
+        .filter(|p| p.number == number)
+        .map(|p| match p.wire {
+            2 => p.bytes.iter().filter(|byte| **byte < 0x80).count() as u64,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// How many values a 32-bit fixed field's parts hold, counted without materialising them.
+fn fixed32_count(parts: &[ModelField<'_>], number: u64) -> u64 {
+    parts
+        .iter()
+        .filter(|p| p.number == number)
+        .map(|p| match p.wire {
+            2 => p.bytes.len() as u64 / 4,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// How many values a 64-bit fixed field's parts hold, counted without materialising them.
+fn fixed64_count(parts: &[ModelField<'_>], number: u64) -> u64 {
+    parts
+        .iter()
+        .filter(|p| p.number == number)
+        .map(|p| match p.wire {
+            2 => p.bytes.len() as u64 / 8,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// A value as a node reads it.
@@ -189,14 +267,22 @@ enum Values<'a> {
 }
 
 impl Tensor<'_> {
-    /// The values as text: `None` where they are external, or of an element type the text does not write.
-    fn values_text(&self) -> Option<String> {
+    /// The values as text, charged to `spend` before they are read: `None` where they are external, or of an element type the
+    /// text does not write.
+    fn values_text(&self, spend: &Spend) -> Result<Option<String>, StructureRefusal> {
         match &self.values {
-            Values::Text(text) => Some(text.clone()),
-            Values::Proto(bytes) => {
-                tensor_values(&fields(bytes)?, self.element, elements(&self.dims)?)
+            Values::Text(text) => {
+                spend.take(text.len() as u64)?;
+                Ok(Some(text.clone()))
             }
-            Values::External => None,
+            Values::Proto(bytes) => {
+                let Some(count) = elements(&self.dims) else {
+                    return Ok(None);
+                };
+                spend.values(count)?;
+                Ok(fields(bytes).and_then(|parts| tensor_values(&parts, self.element, count)))
+            }
+            Values::External => Ok(None),
         }
     }
 }
@@ -210,12 +296,25 @@ struct Node {
 }
 
 impl GraphStructure {
-    /// **Reads an ONNX model's structure.**
+    /// **Reads an ONNX model's structure**, with no bound on what the read holds: a tool's read of a file it trusts. A host that
+    /// reads a document it has not admitted reads it [`Self::read_within`] what it funded.
     ///
     /// # Errors
     /// [`StructureRefusal`] naming what was not read.
-    #[allow(clippy::indexing_slicing)] // every index is a node's, below the node count the vectors are made with
     pub fn read(onnx: &[u8]) -> Result<Self, StructureRefusal> {
+        Self::read_within(onnx, u64::MAX)
+    }
+
+    /// **Reads an ONNX model's structure holding at most `bytes` of text**: its names, the values it writes and its lines, each
+    /// charged before it is materialised (a value list from its count). Beside them the read holds each message's field list
+    /// while it reads the message, and the maps of the nodes, a few dozen bytes a wire field.
+    ///
+    /// # Errors
+    /// [`StructureRefusal`] naming what was not read; [`StructureRefusal::Bound`] for a text past `bytes`.
+    #[allow(clippy::indexing_slicing)] // every index is a node's, below the node count the vectors are made with
+    pub fn read_within(onnx: &[u8], bytes: u64) -> Result<Self, StructureRefusal> {
+        let spend = Spend::new(bytes);
+        let spend = &spend;
         let malformed = |what: &str| StructureRefusal::Malformed(what.to_owned());
         let model = fields(onnx).ok_or_else(|| malformed("the model's fields"))?;
         let opset = crate::onnx_edit::default_opset(&model);
@@ -240,7 +339,7 @@ impl GraphStructure {
             .iter()
             .filter(|f| f.number == GRAPH_INITIALIZER && f.wire == 2)
         {
-            let (name, tensor) = read_tensor(field.bytes)?;
+            let (name, tensor) = read_tensor(field.bytes, spend)?;
             named.insert(name, Source::Tensor(tensors.len()));
             tensors.push(tensor);
         }
@@ -250,7 +349,7 @@ impl GraphStructure {
             .iter()
             .filter(|f| f.number == GRAPH_INPUT && f.wire == 2)
         {
-            let (name, port) = read_value_info(field.bytes)?;
+            let (name, port) = read_value_info(field.bytes, spend)?;
             if named.contains_key(&name) {
                 continue;
             }
@@ -260,7 +359,7 @@ impl GraphStructure {
         let output_names: Vec<String> = graph
             .iter()
             .filter(|f| f.number == GRAPH_OUTPUT && f.wire == 2)
-            .map(|field| read_value_info(field.bytes).map(|(name, _)| name))
+            .map(|field| read_value_info(field.bytes, spend).map(|(name, _)| name))
             .collect::<Result<_, _>>()?;
         // the nodes, a Constant read as an initializer and an Identity as an alias of its operand
         let mut nodes: Vec<Node> = Vec::new();
@@ -269,12 +368,12 @@ impl GraphStructure {
             .iter()
             .filter(|f| f.number == GRAPH_NODE && f.wire == 2)
         {
-            let node = read_node(field.bytes)?;
+            let node = read_node(field.bytes, spend)?;
             if node.op == "Constant" {
                 let [result] = node.results.as_slice() else {
                     return Err(malformed("a Constant of other than one result"));
                 };
-                let tensor = constant_tensor(field.bytes)?;
+                let tensor = constant_tensor(field.bytes, spend)?;
                 given_once(result, &named, &aliases)?;
                 named.insert(result.clone(), Source::Tensor(tensors.len()));
                 tensors.push(tensor);
@@ -325,11 +424,12 @@ impl GraphStructure {
             |name: &str| -> String { flat.get(name).cloned().unwrap_or_else(|| name.to_owned()) };
         let operators: BTreeSet<String> = nodes.iter().map(|node| node.op.clone()).collect();
         // Kahn's order, ties broken by the line
-        let mut lines: Vec<String> = inputs
-            .iter()
-            .enumerate()
-            .map(|(k, port)| format!("input i{k} {}", port_text(port)))
-            .collect();
+        let mut lines: Vec<String> = Vec::with_capacity(inputs.len());
+        for (k, port) in inputs.iter().enumerate() {
+            // a port's text is a value a dimension, charged before it is written
+            spend.values(port.dims.len() as u64 + 1)?;
+            lines.push(format!("input i{k} {}", port_text(port)));
+        }
         // each node's operands still to be written, and the nodes that read each pending value (once an operand slot)
         let mut waiting = vec![0_usize; nodes.len()];
         let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -342,11 +442,12 @@ impl GraphStructure {
                 }
             }
         }
-        let signature = downstream_signatures(&nodes, &output_names, &named, &tensors, &resolve)?;
+        let signature =
+            downstream_signatures(&nodes, &output_names, &named, &tensors, &resolve, spend)?;
         let mut ready: BTreeSet<(String, [u8; 32], usize)> = BTreeSet::new();
         for (index, node) in nodes.iter().enumerate() {
             if waiting[index] == 0
-                && let Some(line) = node_line(node, index, &named, &tensors, &resolve, None)?
+                && let Some(line) = node_line(node, index, &named, &tensors, &resolve, None, spend)?
             {
                 ready.insert((line, signature[index], index));
             }
@@ -365,6 +466,7 @@ impl GraphStructure {
                 &tensors,
                 &resolve,
                 Some(&mut weights),
+                spend,
             )?
             .ok_or_else(|| malformed("a ready node's operand"))?;
             let results = &nodes[index].results;
@@ -378,13 +480,24 @@ impl GraphStructure {
                 numbered.push(format!("%{results_written}"));
                 results_written += 1;
             }
-            lines.push(format!("{line} -> {}", numbered.join(" ")));
+            // the line is charged from its parts before it is made: the line itself and the numbered results' join
+            let length = line.len() + 4 + numbered.iter().map(|n| n.len() + 1).sum::<usize>();
+            spend.take(2 * length as u64)?;
+            let line = format!("{line} -> {}", numbered.join(" "));
+            lines.push(line);
             for result in results.iter().filter(|result| !result.is_empty()) {
                 for &reader in readers.get(result).map_or(&[][..], Vec::as_slice) {
                     waiting[reader] -= 1;
                     if waiting[reader] == 0
-                        && let Some(line) =
-                            node_line(&nodes[reader], reader, &named, &tensors, &resolve, None)?
+                        && let Some(line) = node_line(
+                            &nodes[reader],
+                            reader,
+                            &named,
+                            &tensors,
+                            &resolve,
+                            None,
+                            spend,
+                        )?
                     {
                         ready.insert((line, signature[reader], reader));
                     }
@@ -398,10 +511,11 @@ impl GraphStructure {
             )));
         }
         for (k, name) in output_names.iter().enumerate() {
-            let operand =
-                source_text(&resolve(name), &named, &tensors, None, None).ok_or_else(|| {
+            let operand = source_text(&resolve(name), &named, &tensors, None, None, spend)?
+                .ok_or_else(|| {
                     StructureRefusal::Unordered(format!("output {k} is given by nothing"))
                 })?;
+            spend.take(operand.len() as u64 + 16)?;
             lines.push(format!("output o{k} {operand}"));
         }
         Ok(Self {
@@ -457,6 +571,34 @@ impl GraphStructure {
     }
 }
 
+/// **A structure digest written as 64 hexadecimal digits**, read at compile time: a profile lists the forms the host makes of
+/// its export by these ([`crate::profile::Profile::byte_structure`]). A text that is not 64 hexadecimal digits does not compile.
+#[must_use]
+#[allow(clippy::indexing_slicing)] // every index is below 64, the length checked first, or below 32
+pub const fn listed_digest(hex: &str) -> [u8; 32] {
+    const fn nibble(digit: u8) -> u8 {
+        let value = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            _ => 16,
+        };
+        assert!(value < 16, "a structure digest is lower-case hexadecimal");
+        value
+    }
+    let text = hex.as_bytes();
+    assert!(
+        text.len() == 64,
+        "a structure digest is 64 hexadecimal digits"
+    );
+    let mut digest = [0_u8; 32];
+    let mut k = 0;
+    while k < 32 {
+        digest[k] = nibble(text[2 * k]) << 4 | nibble(text[2 * k + 1]);
+        k += 1;
+    }
+    digest
+}
+
 /// An export listing read back: its digest and its line fingerprints; `None` for a listing that does not parse.
 fn read_listing(listing: &str) -> Option<([u8; 32], Vec<u64>)> {
     let mut lines = listing.lines();
@@ -495,6 +637,7 @@ fn downstream_signatures(
     named: &BTreeMap<String, Source>,
     tensors: &[Tensor<'_>],
     resolve: &dyn Fn(&str) -> String,
+    spend: &Spend,
 ) -> Result<Vec<[u8; 32]>, StructureRefusal> {
     let mut producer: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (index, node) in nodes.iter().enumerate() {
@@ -549,10 +692,15 @@ fn downstream_signatures(
         for (slot, operand) in node.operands.iter().enumerate() {
             let operand = resolve(operand);
             let kind = match named.get(&operand) {
-                Some(Source::Tensor(_)) => {
-                    source_text(&operand, named, tensors, Some((&node.op, slot)), None)
-                        .unwrap_or_default()
-                }
+                Some(Source::Tensor(_)) => source_text(
+                    &operand,
+                    named,
+                    tensors,
+                    Some((&node.op, slot)),
+                    None,
+                    spend,
+                )?
+                .unwrap_or_default(),
                 _ if operand.is_empty() => "_".to_owned(),
                 _ => "v".to_owned(),
             };
@@ -643,16 +791,25 @@ fn source_text(
     tensors: &[Tensor<'_>],
     slot: Option<(&str, usize)>,
     weights: Option<&mut BTreeMap<usize, usize>>,
-) -> Option<String> {
+    spend: &Spend,
+) -> Result<Option<String>, StructureRefusal> {
     if name.is_empty() {
-        return Some("_".to_owned());
+        return Ok(Some("_".to_owned()));
     }
-    match named.get(name)? {
-        Source::Input(k) => Some(format!("i{k}")),
-        Source::Result(k) => Some(format!("%{k}")),
-        Source::Pending => None,
+    let Some(source) = named.get(name) else {
+        return Ok(None);
+    };
+    match source {
+        Source::Input(k) => Ok(Some(format!("i{k}"))),
+        Source::Result(k) => Ok(Some(format!("%{k}"))),
+        Source::Pending => Ok(None),
         Source::Tensor(index) => {
-            let tensor = tensors.get(*index)?;
+            let Some(tensor) = tensors.get(*index) else {
+                return Ok(None);
+            };
+            // the operand's text is made for every reference to the tensor: charged here, before it is made, at a value a
+            // dimension (each a word, its text and the join's copy)
+            spend.values(tensor.dims.len() as u64 + 1)?;
             let dims: Vec<String> = tensor.dims.iter().map(u64::to_string).collect();
             let mut text = format!("w{}[{}]", tensor.element, dims.join(","));
             let count = elements(&tensor.dims);
@@ -665,16 +822,16 @@ fn source_text(
             if bearing && count.is_none_or(|count| count > VALUE_BEARING_LIMIT) {
                 text.push_str("{unread}");
             } else if bearing || small_integer || constant {
-                match tensor.values_text() {
-                    Some(values) => write!(text, "{{{values}}}").ok()?,
+                match tensor.values_text(spend)? {
+                    Some(values) => write!(text, "{{{values}}}").ok().unwrap_or_default(),
                     None => text.push_str("{unread}"),
                 }
             } else if let Some(weights) = weights {
                 let next = weights.len();
                 let number = *weights.entry(*index).or_insert(next);
-                write!(text, "#{number}").ok()?;
+                write!(text, "#{number}").ok().unwrap_or_default();
             }
-            Some(text)
+            Ok(Some(text))
         }
     }
 }
@@ -688,6 +845,7 @@ fn node_line(
     tensors: &[Tensor<'_>],
     resolve: &dyn Fn(&str) -> String,
     mut weights: Option<&mut BTreeMap<usize, usize>>,
+    spend: &Spend,
 ) -> Result<Option<String>, StructureRefusal> {
     let mut operands = Vec::with_capacity(node.operands.len());
     for (slot, operand) in node.operands.iter().enumerate() {
@@ -704,7 +862,8 @@ fn node_line(
             tensors,
             Some((&node.op, slot)),
             weights.as_deref_mut(),
-        ) {
+            spend,
+        )? {
             Some(text) => {
                 if text.ends_with("{unread}") {
                     return Err(StructureRefusal::NotRead(format!(
@@ -718,21 +877,32 @@ fn node_line(
             None => return Ok(None),
         }
     }
-    Ok(Some(format!(
-        "{}({}) {}",
-        node.op,
-        node.attributes,
-        operands.join(" ")
-    )))
+    // the line is charged from its parts before it is made: the operands' join and the line itself
+    let length = node.op.len()
+        + node.attributes.len()
+        + 3
+        + operands
+            .iter()
+            .map(|operand| operand.len() + 1)
+            .sum::<usize>();
+    spend.take(2 * length as u64)?;
+    let line = format!("{}({}) {}", node.op, node.attributes, operands.join(" "));
+    Ok(Some(line))
 }
 
-fn text_of(bytes: &[u8]) -> Result<String, StructureRefusal> {
+/// A name, charged to `spend` with its copies in the read's maps.
+fn text_of(bytes: &[u8], spend: &Spend) -> Result<String, StructureRefusal> {
+    spend.take(
+        (bytes.len() as u64)
+            .saturating_mul(4)
+            .saturating_add(NAME_BYTES),
+    )?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| StructureRefusal::Malformed("a name that is not UTF-8".to_owned()))
 }
 
 /// Reads a `NodeProto`: its operator (with its domain), its attributes' text, and its operand and result names.
-fn read_node(bytes: &[u8]) -> Result<Node, StructureRefusal> {
+fn read_node(bytes: &[u8], spend: &Spend) -> Result<Node, StructureRefusal> {
     let parts =
         fields(bytes).ok_or_else(|| StructureRefusal::Malformed("a node's fields".to_owned()))?;
     let mut op = String::new();
@@ -742,11 +912,11 @@ fn read_node(bytes: &[u8]) -> Result<Node, StructureRefusal> {
     let mut attributes: Vec<(String, String)> = Vec::new();
     for part in &parts {
         match (part.number, part.wire) {
-            (NODE_INPUT, 2) => operands.push(text_of(part.bytes)?),
-            (NODE_OUTPUT, 2) => results.push(text_of(part.bytes)?),
-            (NODE_OP_TYPE, 2) => op = text_of(part.bytes)?,
-            (NODE_DOMAIN, 2) => domain = text_of(part.bytes)?,
-            (NODE_ATTRIBUTE, 2) => attributes.push(read_attribute(part.bytes)?),
+            (NODE_INPUT, 2) => operands.push(text_of(part.bytes, spend)?),
+            (NODE_OUTPUT, 2) => results.push(text_of(part.bytes, spend)?),
+            (NODE_OP_TYPE, 2) => op = text_of(part.bytes, spend)?,
+            (NODE_DOMAIN, 2) => domain = text_of(part.bytes, spend)?,
+            (NODE_ATTRIBUTE, 2) => attributes.push(read_attribute(part.bytes, spend)?),
             _ => {}
         }
     }
@@ -768,6 +938,13 @@ fn read_node(bytes: &[u8]) -> Result<Node, StructureRefusal> {
         format!("{domain}::{op}")
     };
     attributes.sort();
+    // the joined text is a second copy of the attributes' text
+    spend.take(
+        attributes
+            .iter()
+            .map(|(name, value)| (name.len() + value.len() + 2) as u64)
+            .sum(),
+    )?;
     let attributes = attributes
         .into_iter()
         .map(|(name, value)| format!("{name}={value}"))
@@ -840,15 +1017,23 @@ fn fixed64s(parts: &[ModelField<'_>], number: u64) -> Option<Vec<u64>> {
 }
 
 /// Reads an `AttributeProto` to its name and its value's text.
-fn read_attribute(bytes: &[u8]) -> Result<(String, String), StructureRefusal> {
+fn read_attribute(bytes: &[u8], spend: &Spend) -> Result<(String, String), StructureRefusal> {
     let malformed = || StructureRefusal::Malformed("an attribute's fields".to_owned());
     let parts = fields(bytes).ok_or_else(malformed)?;
     let name = parts
         .iter()
         .find(|p| p.number == ATTRIBUTE_NAME && p.wire == 2)
-        .map(|p| text_of(p.bytes))
+        .map(|p| text_of(p.bytes, spend))
         .transpose()?
         .ok_or_else(malformed)?;
+    // every list and byte string the value writes, charged before any of it is read
+    let strings: u64 = parts
+        .iter()
+        .filter(|p| matches!(p.number, ATTRIBUTE_S | ATTRIBUTE_STRINGS) && p.wire == 2)
+        .map(|p| 2 * p.bytes.len() as u64 + 2)
+        .sum();
+    spend.take(strings)?;
+    spend.values(fixed32_count(&parts, ATTRIBUTE_FLOATS) + varint_count(&parts, ATTRIBUTE_INTS))?;
     if parts
         .iter()
         .any(|p| matches!(p.number, ATTRIBUTE_G | ATTRIBUTE_GRAPHS))
@@ -884,8 +1069,8 @@ fn read_attribute(bytes: &[u8]) -> Result<(String, String), StructureRefusal> {
         .iter()
         .find(|p| p.number == ATTRIBUTE_T && p.wire == 2)
     {
-        let (_, tensor) = read_tensor(part.bytes)?;
-        value.push_str(&tensor_with_values(&tensor));
+        let (_, tensor) = read_tensor(part.bytes, spend)?;
+        value.push_str(&tensor_with_values(&tensor, spend)?);
     }
     let floats = fixed32s(&parts, ATTRIBUTE_FLOATS).ok_or_else(malformed)?;
     if !floats.is_empty() {
@@ -910,34 +1095,38 @@ fn read_attribute(bytes: &[u8]) -> Result<(String, String), StructureRefusal> {
         .iter()
         .filter(|p| p.number == ATTRIBUTE_TENSORS && p.wire == 2)
     {
-        let (_, tensor) = read_tensor(part.bytes)?;
-        value.push_str(&tensor_with_values(&tensor));
+        let (_, tensor) = read_tensor(part.bytes, spend)?;
+        value.push_str(&tensor_with_values(&tensor, spend)?);
     }
     Ok((name, value))
 }
 
 /// A tensor's text with its values (an attribute's tensor).
-fn tensor_with_values(tensor: &Tensor<'_>) -> String {
+fn tensor_with_values(tensor: &Tensor<'_>, spend: &Spend) -> Result<String, StructureRefusal> {
     let dims: Vec<String> = tensor.dims.iter().map(u64::to_string).collect();
-    format!(
+    Ok(format!(
         "T{}[{}]{{{}}}",
         tensor.element,
         dims.join(","),
-        tensor.values_text().as_deref().unwrap_or("external")
-    )
+        tensor.values_text(spend)?.as_deref().unwrap_or("external")
+    ))
 }
 
 /// Reads a `TensorProto` to its name and its element type, dimensions and values' text. Raw bytes and the typed fields read to
 /// the same text: an integer as its decimal value, a float as its bits in hexadecimal at its own width.
-fn read_tensor(bytes: &[u8]) -> Result<(String, Tensor<'_>), StructureRefusal> {
+fn read_tensor<'a>(
+    bytes: &'a [u8],
+    spend: &Spend,
+) -> Result<(String, Tensor<'a>), StructureRefusal> {
     let malformed = |what: &str| StructureRefusal::Malformed(format!("a tensor's {what}"));
     let parts = fields(bytes).ok_or_else(|| malformed("fields"))?;
     let name = parts
         .iter()
         .find(|p| p.number == TENSOR_NAME && p.wire == 2)
-        .map(|p| text_of(p.bytes))
+        .map(|p| text_of(p.bytes, spend))
         .transpose()?
         .unwrap_or_default();
+    spend.values(varint_count(&parts, TENSOR_DIMS))?;
     let dims = varints(&parts, TENSOR_DIMS).ok_or_else(|| malformed("dimensions"))?;
     let element = parts
         .iter()
@@ -979,6 +1168,22 @@ fn tensor_values(parts: &[ModelField<'_>], element: u64, count: u64) -> Option<S
     };
     if raw.is_some_and(|raw| Some(raw.len() as u64) != count.checked_mul(width)) {
         return None;
+    }
+    // a typed field's values are counted before they are read, as the raw bytes' length is: a packed field of any length is
+    // one wire field, so a count it does not hold is refused before a value of it is made (its text is charged at `count`)
+    if raw.is_none() {
+        let held = match element {
+            INT64 => varint_count(parts, TENSOR_INT64_DATA),
+            UINT64 | UINT32 => varint_count(parts, TENSOR_UINT64_DATA),
+            INT32 | INT16 | INT8 | UINT16 | UINT8 | BOOL | FLOAT16 | BFLOAT16 => {
+                varint_count(parts, TENSOR_INT32_DATA)
+            }
+            FLOAT => fixed32_count(parts, TENSOR_FLOAT_DATA),
+            _ => fixed64_count(parts, TENSOR_DOUBLE_DATA),
+        };
+        if held != count {
+            return None;
+        }
     }
     let list: Vec<String> = match element {
         INT64 => match raw {
@@ -1091,7 +1296,7 @@ fn tensor_values(parts: &[ModelField<'_>], element: u64, count: u64) -> Option<S
 }
 
 /// Reads a `Constant` node's value to a tensor: `value` (a tensor), or `value_int(s)` and `value_float(s)`.
-fn constant_tensor(node: &[u8]) -> Result<Tensor<'_>, StructureRefusal> {
+fn constant_tensor<'a>(node: &'a [u8], spend: &Spend) -> Result<Tensor<'a>, StructureRefusal> {
     let malformed = |what: &str| StructureRefusal::Malformed(format!("a Constant's {what}"));
     let parts = fields(node).ok_or_else(|| malformed("fields"))?;
     let attribute = parts
@@ -1110,7 +1315,7 @@ fn constant_tensor(node: &[u8]) -> Result<Tensor<'_>, StructureRefusal> {
                 .iter()
                 .find(|p| p.number == ATTRIBUTE_T && p.wire == 2)
                 .ok_or_else(|| malformed("tensor"))?;
-            read_tensor(tensor.bytes).map(|(_, tensor)| tensor)
+            read_tensor(tensor.bytes, spend).map(|(_, tensor)| tensor)
         }
         b"value_int" => {
             let value = attribute
@@ -1125,6 +1330,7 @@ fn constant_tensor(node: &[u8]) -> Result<Tensor<'_>, StructureRefusal> {
             })
         }
         b"value_ints" => {
+            spend.values(varint_count(&attribute, ATTRIBUTE_INTS))?;
             let values =
                 varints(&attribute, ATTRIBUTE_INTS).ok_or_else(|| malformed("integers"))?;
             Ok(Tensor {
@@ -1140,6 +1346,10 @@ fn constant_tensor(node: &[u8]) -> Result<Tensor<'_>, StructureRefusal> {
             })
         }
         b"value_float" | b"value_floats" => {
+            spend.values(
+                fixed32_count(&attribute, ATTRIBUTE_F)
+                    + fixed32_count(&attribute, ATTRIBUTE_FLOATS),
+            )?;
             let values = fixed32s(
                 &attribute,
                 if name == b"value_float" {
@@ -1173,13 +1383,13 @@ fn constant_tensor(node: &[u8]) -> Result<Tensor<'_>, StructureRefusal> {
 }
 
 /// Reads a `ValueInfoProto` to its name and its tensor type (element and dimensions, a named one `None`).
-fn read_value_info(bytes: &[u8]) -> Result<(String, PortShape), StructureRefusal> {
+fn read_value_info(bytes: &[u8], spend: &Spend) -> Result<(String, PortShape), StructureRefusal> {
     let malformed = |what: &str| StructureRefusal::Malformed(format!("a port's {what}"));
     let parts = fields(bytes).ok_or_else(|| malformed("fields"))?;
     let name = parts
         .iter()
         .find(|p| p.number == VALUE_NAME && p.wire == 2)
-        .map(|p| text_of(p.bytes))
+        .map(|p| text_of(p.bytes, spend))
         .transpose()?
         .ok_or_else(|| malformed("name"))?;
     let mut port = PortShape {

@@ -145,8 +145,8 @@ pub enum GraphSessionRefusal {
     Request(&'static str),
     /// A host step after B1–B3 panicked; the payload is kept in [`GraphLoadFailure::panic`].
     Panicked { after: Option<GraphStep> },
-    /// The file is one a processor profile is bound to by its SHA-256, and its output ports are
-    /// not the profile's (decision S4-17, processors.md §5).
+    /// The file is one a processor profile is bound to by its structure (ADR-0070 extended to `onnx-graph`), and its output
+    /// ports are not the profile's (decision S4-17, processors.md §5).
     Profile(TensorProcessorRefusal),
     /// The shared admission refused the head on the host before `begin_graph_load`: a two-tier
     /// load is admitted against the GPU realization table to compute its pinned staging
@@ -441,7 +441,7 @@ pub struct LoadedGraph {
     graph_load: Option<(ConstructionCharge, Option<ConstructionChargeSite>)>,
     /// Set once the workspace is released, so a release that stopped halfway resumes at the model.
     workspace_released: bool,
-    /// The processor profile bound to the file by its SHA-256 and checked against the head's
+    /// The processor profile bound to the file by its structure and checked against the head's
     /// output ports at load (decision S4-17; S4d step 4). `None` serves raw tensors only.
     profile: Option<&'static Profile>,
     /// The load's own `onnx_graph_identity` of the head it sent (S4c2c D2).
@@ -990,8 +990,9 @@ pub fn largest_route_body(inputs: &[GraphPortRepr], profile: Option<&Profile>) -
     })
 }
 
-/// **The detector profiles a load binds by file SHA-256** (decision S4-17; S4d step 4). A file
-/// listed by none of them serves raw tensors only. YuNet runs on every graph backend; YOLOX-tiny joins with
+/// **The detector profiles a load binds by the graph's class** (decision S4-17; S4d step 4; ADR-0070 extended to `onnx-graph`):
+/// a graph of a profile's class, or one of the forms the host makes of it, is served by that profile, whatever its weights. A
+/// graph of none of them serves raw tensors only. YuNet runs on every graph backend; YOLOX-tiny joins with
 /// `onnx-graph` version 2 (Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01); the other detector profiles join
 /// when their graphs do.
 pub const DETECTION_PROFILES: &[&Profile] = &[
@@ -1072,49 +1073,212 @@ pub fn pick_recognizer_symbols() -> Vec<(String, u64)> {
     ]
 }
 
-/// **The bytes a graph file is loaded as** on the backend `realization`: an export a profile cuts, cut on every backend
-/// ([`tenta_tensor_processors::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the graph cut), and from there as the cut file; the pinned
-/// recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended
-/// to its graph ([`tenta_tensor_processors::pick_graph::with_device_pick`]); a detector a profile lists, on a backend whose row of
-/// [`BYTE_INPUT_DETECTORS`] names it, with its input handed as the canvas's bytes ([`tenta_tensor_processors::byte_graph::with_byte_input`] with the
-/// profile's normalisation: the same model, the same profile, its input stage writing bytes); any other file as it was read. The second answer says whether the pick was appended,
-/// which the deployment declaration pins ([`GraphDeclaration::pick_recognizer`]) and the OCR routes read back ([`GraphModel::ctc_pick_recognizer`]): a
-/// file that is not the pinned recognizer is never one, so a different recognition export is refused by the route that would use it as one, before its request
-/// runs the detector. A backend that cannot run `ArgMax` and `ReduceMax` refuses the load by name.
+/// **What a graph file is**, read from its structure (ADR-0070 extended to `onnx-graph`; never from its bytes' checksum): a detector
+/// profile's export or a form the host made of it, the recognizer's export or that export with its pick, or a graph of none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Recognised {
+    /// A detector profile serves it, as this form.
+    Detector(tenta_tensor_processors::Profiled),
+    /// A PP-OCRv5 recognition export (`PPOCR_REC_CLASS`), with the device pick appended or not.
+    Recognizer { picked: bool },
+    /// A graph no profile serves: it runs raw.
+    Raw,
+}
+
+/// **What a structure read of a document may hold**: half of the construction reservation the document is funded with
+/// ([`construction_bytes`]), which the read runs inside and gives back before the construction is built. The other half is the
+/// read's field lists and maps, a few dozen bytes a wire field where the reservation funds 1 KiB.
+#[must_use]
+const fn recognition_bytes(fields: u64, materialized: u64) -> u64 {
+    construction_bytes(fields, materialized) / 2
+}
+
+/// The refusal of a graph whose structure read passes what its load is funded for ([`recognition_bytes`]): its text, its
+/// names or its values are past what any graph of its fields holds. Refused, never served raw unrecognised.
+pub const STRUCTURE_PAST_ITS_FUNDING: &str =
+    "the graph's structure passes what its load is funded for";
+
+/// A document's pre-scan: its funding for a read of its structure ([`recognition_bytes`]), `None` past the field cap (its
+/// load is refused there).
+fn recognition_funding(bytes: &[u8]) -> Option<u64> {
+    let scan = construction_scan(bytes);
+    (scan.fields <= CONSTRUCTION_FIELD_ALLOWANCE)
+        .then(|| recognition_bytes(scan.fields, onnx_materialization_bound(&scan)))
+}
+
+/// [`Recognised`] of `bytes`, its structure read holding at most `budget` bytes of text; a file whose structure is not read
+/// is [`Recognised::Raw`]. A read past `budget` is the `Err`: the graph is not judged.
+fn recognised_within(bytes: &[u8], budget: u64) -> Result<Recognised, &'static str> {
+    use tenta_tensor_processors::structure::{GraphStructure, StructureRefusal, recognise};
+    let structure = match GraphStructure::read_within(bytes, budget) {
+        Ok(structure) => structure,
+        Err(StructureRefusal::Bound) => return Err(STRUCTURE_PAST_ITS_FUNDING),
+        Err(_) => return Ok(Recognised::Raw),
+    };
+    if let Some(served) = tenta_tensor_processors::served_by(&structure, DETECTION_PROFILES) {
+        return Ok(Recognised::Detector(served));
+    }
+    if structure.digest() == tenta_tensor_processors::PPOCR_REC_PICK_STRUCTURE {
+        return Ok(Recognised::Recognizer { picked: true });
+    }
+    if recognise(
+        &structure,
+        tenta_tensor_processors::graph_classes::GRAPH_CLASSES,
+    ) == Ok(tenta_tensor_processors::PPOCR_REC_CLASS)
+    {
+        return Ok(Recognised::Recognizer { picked: false });
+    }
+    Ok(Recognised::Raw)
+}
+
+/// [`Recognised`] of `bytes` within its own funding; a file past the field cap is [`Recognised::Raw`] unread. Only the crate's
+/// tests read a file this way, unreserved: a host reads it inside [`graph_file`]'s reservation or a load's.
+#[cfg(test)]
+fn recognised(bytes: &[u8]) -> Result<Recognised, &'static str> {
+    recognition_funding(bytes).map_or(Ok(Recognised::Raw), |budget| {
+        recognised_within(bytes, budget)
+    })
+}
+
+/// The refusal of a host edit whose file is not the form its profile lists: the edit and the listing disagree.
+const UNLISTED_FORM: ServingRefusal = ServingRefusal::Processor {
+    rule: "the edited graph is not a form its profile lists",
+};
+
+/// `file` where its structure digest is `listed`, refused as [`UNLISTED_FORM`] otherwise; read within `budget`.
+fn listed_form(file: Vec<u8>, listed: Option<[u8; 32]>, budget: u64) -> ServingResult<Vec<u8>> {
+    let digest =
+        match tenta_tensor_processors::structure::GraphStructure::read_within(&file, budget) {
+            Ok(structure) => Some(structure.digest()),
+            Err(tenta_tensor_processors::structure::StructureRefusal::Bound) => {
+                return Err(ServingRefusal::Processor {
+                    rule: STRUCTURE_PAST_ITS_FUNDING,
+                });
+            }
+            Err(_) => None,
+        };
+    if digest.is_some() && digest == listed {
+        Ok(file)
+    } else {
+        Err(UNLISTED_FORM)
+    }
+}
+
+/// **A graph file as every load of it reads it** ([`graph_file`]): the bytes the backend is given, whether the recognizer's
+/// pick was appended, the family's seats and call width ([`family_of`]) and the detector profile that serves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedFile {
+    pub bytes: Vec<u8>,
+    pub picked: bool,
+    /// `(seats, max_requests)`.
+    pub family: (u32, u32),
+    /// The detection profile that serves the file by its structure, or none: what a file is, whatever name an operator serves
+    /// it under. A caller that chooses by the graph (the host's precision plan of a graph load) reads this, never the served
+    /// name.
+    pub profile: Option<&'static str>,
+}
+
+/// **The bytes a graph file is loaded as** on the backend `realization`, by what the file is ([`Recognised`]): an export of a
+/// profile that cuts, cut on every backend ([`tenta_tensor_processors::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the
+/// graph cut), and from there as the cut file; a recognition export with the CTC pick appended to its graph
+/// ([`tenta_tensor_processors::pick_graph::with_device_pick`]); a detector's export or cut, on a backend whose row of
+/// [`BYTE_INPUT_DETECTORS`] names its profile and where the profile lists the byte form, with its input handed as the canvas's
+/// bytes ([`tenta_tensor_processors::byte_graph::with_byte_input`] with the profile's normalisation: the same model, the same
+/// profile, its input stage writing bytes); any other file as it was read. Each edit is held to the form its profile lists, so
+/// every later reading of the file finds the same profile. The second answer says whether the pick was appended, which the
+/// deployment declaration pins ([`GraphDeclaration::pick_recognizer`]) and the OCR routes read back
+/// ([`GraphModel::ctc_pick_recognizer`]): a file that is not of the recognition class is never one, so a different recognition
+/// export is refused by the route that would use it as one, before its request runs the detector. A backend that cannot run
+/// `ArgMax` and `ReduceMax` refuses the load by name.
+///
+/// The file is read once, within a reservation of `account` as large as a load of it is funded with ([`recognition_bytes`])
+/// plus the file's bytes for its edited copy, given back before the answer; a file past the field cap is answered as it was read (its load refuses it).
+///
+/// A file is recognised by its structure, whatever its names; the edits still find their places by the export's names (the
+/// cut's tensor, the input port the byte input replaces, the recognizer's output the pick reads), so a re-export that renames
+/// them is recognised as its class and then refused by the edit, by name, never served unedited.
 ///
 /// # Errors
-/// The pinned file is not a model the pick can be appended to (its operator set is outside [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included);
-/// a listed detector is not a model the byte input can be written into; a listed export is not a model its cut can be made in.
-pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, bool)> {
-    use sha2::Digest as _;
-    let mut file = file;
-    let digest: [u8; 32] = sha2::Sha256::digest(&file).into();
-    // an export a profile cuts is loaded cut, on every backend; its digest finds the profile its cut file is pinned by
-    if let Some(cut) = DETECTION_PROFILES
-        .iter()
-        .find_map(|profile| profile.cut_of(&digest))
-    {
-        file = tenta_tensor_processors::cut_graph::with_cut(&file, cut).map_err(|refusal| {
-            ServingRefusal::Processor {
-                rule: refusal.rule(),
+/// The account's refusal of the read's reservation; a structure past what its load is funded for
+/// ([`STRUCTURE_PAST_ITS_FUNDING`]); a recognition export the pick cannot be appended to (its operator set is outside
+/// [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included); an export the byte input cannot be written into or its cut
+/// made in; an edit whose file is not the form its profile lists.
+pub fn graph_file(
+    file: Vec<u8>,
+    realization: &str,
+    account: &std::sync::Arc<GraphCharges>,
+) -> ServingResult<ServedFile> {
+    let Some(budget) = recognition_funding(&file) else {
+        return Ok(ServedFile {
+            bytes: file,
+            picked: false,
+            family: (1, 1),
+            profile: None,
+        });
+    };
+    // the read, and the edited copy beside the file (an edit writes a new file of about the file's bytes)
+    let funding = account
+        .reserve_transient(budget.saturating_mul(2).saturating_add(file.len() as u64))
+        .map_err(crate::server::body_refusal)?;
+    let what =
+        recognised_within(&file, budget).map_err(|rule| ServingRefusal::Processor { rule })?;
+    let (bytes, picked) = edited(file, what, realization, budget)?;
+    drop(funding);
+    Ok(ServedFile {
+        bytes,
+        picked,
+        family: family_of(what, realization),
+        profile: match what {
+            Recognised::Detector(served) => Some(served.profile.name),
+            Recognised::Recognizer { .. } | Recognised::Raw => None,
+        },
+    })
+}
+
+/// [`graph_file`]'s bytes for a file that is `what`: each edit's form read within `budget`.
+fn edited(
+    file: Vec<u8>,
+    what: Recognised,
+    realization: &str,
+    budget: u64,
+) -> ServingResult<(Vec<u8>, bool)> {
+    use tenta_tensor_processors::Form;
+    let processor = |rule: &'static str| ServingRefusal::Processor { rule };
+    match what {
+        Recognised::Recognizer { picked: false } => {
+            let picked =
+                tenta_tensor_processors::pick_graph::with_device_pick(&file, "fetch_name_0")
+                    .map_err(|refusal| processor(refusal.rule()))?;
+            let picked = listed_form(
+                picked,
+                Some(tenta_tensor_processors::PPOCR_REC_PICK_STRUCTURE),
+                budget,
+            )?;
+            Ok((picked, true))
+        }
+        Recognised::Detector(served) if served.form != Form::Bytes => {
+            let profile = served.profile;
+            let file = match (served.form, profile.cut) {
+                (Form::Export, Some(cut)) => listed_form(
+                    tenta_tensor_processors::cut_graph::with_cut(&file, cut)
+                        .map_err(|refusal| processor(refusal.rule()))?,
+                    profile.cut_structure,
+                    budget,
+                )?,
+                _ => file,
+            };
+            if profile.byte_structure.is_none() || !takes_byte_input(profile, realization) {
+                return Ok((file, false));
             }
-        })?;
+            let bytes =
+                tenta_tensor_processors::byte_graph::with_byte_input(&file, &profile.normalise)
+                    .map_err(|refusal| processor(refusal.rule()))?;
+            Ok((listed_form(bytes, profile.byte_structure, budget)?, false))
+        }
+        Recognised::Detector(_) | Recognised::Recognizer { picked: true } | Recognised::Raw => {
+            Ok((file, false))
+        }
     }
-    if digest != tenta_tensor_processors::PPOCR_REC_SOURCE {
-        let Some(profile) = byte_input_profile(&digest, realization) else {
-            return Ok((file, false));
-        };
-        let bytes = tenta_tensor_processors::byte_graph::with_byte_input(&file, &profile.normalise)
-            .map_err(|refusal| ServingRefusal::Processor {
-                rule: refusal.rule(),
-            })?;
-        return Ok((bytes, false));
-    }
-    let picked = tenta_tensor_processors::pick_graph::with_device_pick(&file, "fetch_name_0")
-        .map_err(|refusal| ServingRefusal::Processor {
-            rule: refusal.rule(),
-        })?;
-    Ok((picked, true))
 }
 
 /// **The detectors a backend is served with a byte input**, by the backend's own measurement through the production path:
@@ -1171,16 +1335,11 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// The profile that lists the source file with SHA-256 `digest`, where `realization`'s row serves it with a byte input.
-fn byte_input_profile(digest: &[u8; 32], realization: &str) -> Option<&'static Profile> {
-    let profile = DETECTION_PROFILES
-        .iter()
-        .copied()
-        .find(|profile| profile.applies_to(digest) && !profile.takes_bytes(digest))?;
+/// Whether `realization`'s row of [`BYTE_INPUT_DETECTORS`] names `profile`.
+fn takes_byte_input(profile: &Profile, realization: &str) -> bool {
     BYTE_INPUT_DETECTORS
         .iter()
         .any(|(backend, names)| *backend == realization && names.contains(&profile.name))
-        .then_some(profile)
 }
 
 /// The most seats, and requests in one `run_graph` call, a graph load may name (the plugin ABI's bound).
@@ -1222,7 +1381,7 @@ fn admitted_width(
 /// **The seats a graph family is loaded with, and the width of its `run_graph` call** (ADR-0047,
 /// G1): `(seats, max_requests)`. A caller may submit up to `max_requests` requests of one graph in
 /// a single call; the seats are the workspace slots that call may be spread over. The family is
-/// told by the file's SHA-256 as the profile bindings are; a file no family lists keeps `(1, 1)`.
+/// told by what the file is ([`Recognised`]) as the profile bindings are; a file no family lists keeps `(1, 1)`.
 ///
 /// A backend that runs a call's requests at once on the load's seats loads the detectors it measured
 /// faster that way with several seats and a call as wide (four, eight where its row says so), memory linear in the seats
@@ -1246,32 +1405,18 @@ fn admitted_width(
 /// family, whose lines are many small requests where the per-call host overhead dominates, is given a
 /// call of eight everywhere and eight seats on NVIDIA. What a seat or a wider call costs is whatever
 /// the backend's load charges the graph account (`tenta graph ... charged=`); no figure is kept here.
-#[must_use]
-pub fn family_seats(bytes: &[u8], realization: &str) -> (u32, u32) {
-    use sha2::Digest as _;
-    family_of_digest(&sha2::Sha256::digest(bytes).into(), realization)
-}
-
-/// [`family_seats`] for a file whose SHA-256 is `digest`.
-fn family_of_digest(digest: &[u8; 32], realization: &str) -> (u32, u32) {
-    let recognition = *digest == tenta_tensor_processors::PPOCR_REC_PICK_SOURCE
-        || *digest == tenta_tensor_processors::PPOCR_REC_SOURCE;
-    if recognition {
-        return if realization == NVIDIA_REALIZATION_ID {
-            (8, 8)
-        } else {
-            (1, 8)
-        };
-    }
-    DETECTION_PROFILES
-        .iter()
-        .find(|profile| profile.applies_to(digest))
-        .and_then(|profile| {
-            OVERLAPPED_DETECTORS.iter().find(|(backend, _, names)| {
-                *backend == realization && names.contains(&profile.name)
+fn family_of(what: Recognised, realization: &str) -> (u32, u32) {
+    match what {
+        Recognised::Recognizer { .. } if realization == NVIDIA_REALIZATION_ID => (8, 8),
+        Recognised::Recognizer { .. } => (1, 8),
+        Recognised::Detector(served) => OVERLAPPED_DETECTORS
+            .iter()
+            .find(|(backend, _, names)| {
+                *backend == realization && names.contains(&served.profile.name)
             })
-        })
-        .map_or((1, 1), |(_, width, _)| (*width, *width))
+            .map_or((1, 1), |(_, width, _)| (*width, *width)),
+        Recognised::Raw => (1, 1),
+    }
 }
 
 /// **The detectors a backend loads with several seats and a call as wide**, by the backend's own
@@ -1323,49 +1468,21 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 4] = [
     ),
 ];
 
-/// **The name of the detection profile that lists the graph file `bytes`** by its SHA-256 ([`DETECTION_PROFILES`]), or none: what a
-/// file is, whatever name an operator serves it under. A caller that chooses by the graph (the host's precision plan of a graph
-/// load) asks this, never the served name.
-#[must_use]
-pub fn detection_profile_name(bytes: &[u8]) -> Option<&'static str> {
-    use sha2::Digest as _;
-    detection_profile_of_digest(&sha2::Sha256::digest(bytes).into())
-}
-
-/// [`detection_profile_name`] for a file whose SHA-256 is `digest`.
-fn detection_profile_of_digest(digest: &[u8; 32]) -> Option<&'static str> {
-    DETECTION_PROFILES
+/// The bindings of a load of a file `profile` serves: its row of [`PROFILE_SYMBOLS`], none where it has no row.
+fn profile_bindings(profile: &Profile) -> Vec<(String, u64)> {
+    PROFILE_SYMBOLS
         .iter()
-        .find(|profile| profile.applies_to(digest))
-        .map(|profile| profile.name)
-}
-
-/// The bindings a load of `bytes` gets from the detector profile that lists its file, if any.
-fn profile_bindings(bytes: &[u8]) -> Vec<(String, u64)> {
-    use sha2::Digest as _;
-    bindings_of_digest(&sha2::Sha256::digest(bytes).into())
-}
-
-/// The bindings of the file of `digest`: its profile's row of [`PROFILE_SYMBOLS`], none where no profile lists it.
-fn bindings_of_digest(digest: &[u8; 32]) -> Vec<(String, u64)> {
-    DETECTION_PROFILES
-        .iter()
-        .find(|profile| profile.applies_to(digest))
-        .and_then(|profile| {
-            let (_, symbols) = PROFILE_SYMBOLS
+        .find(|(name, _)| *name == profile.name)
+        .map(|(_, symbols)| {
+            symbols
                 .iter()
-                .find(|(name, _)| *name == profile.name)?;
-            Some(
-                symbols
-                    .iter()
-                    .map(|(symbol, extent)| {
-                        (
-                            (*symbol).to_owned(),
-                            extent.unwrap_or(u64::from(profile.fit.side)),
-                        )
-                    })
-                    .collect(),
-            )
+                .map(|(symbol, extent)| {
+                    (
+                        (*symbol).to_owned(),
+                        extent.unwrap_or(u64::from(profile.fit.side)),
+                    )
+                })
+                .collect()
         })
         .unwrap_or_default()
 }
@@ -1430,20 +1547,14 @@ pub fn processor_declaration(profile: Option<&Profile>) -> String {
     }
 }
 
-/// The profile bound to `bytes` by its SHA-256, checked against the head's output ports with the
-/// document's own output names; `None` for a file no profile lists.
+/// The profile `profile` (the one that serves the loaded file, read once at the load's start), checked against the head's
+/// output ports with the document's own output names; `None` for a file no profile serves.
 fn bound_profile(
-    bytes: &[u8],
+    profile: Option<&'static Profile>,
     document: &tenta_model_formats::onnx::ModelDocument<'_>,
     head: &OnnxGraphHead,
 ) -> Result<Option<&'static Profile>, GraphSessionRefusal> {
-    use sha2::Digest as _;
-    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-    let Some(profile) = DETECTION_PROFILES
-        .iter()
-        .copied()
-        .find(|profile| profile.applies_to(&digest))
-    else {
+    let Some(profile) = profile else {
         return Ok(None);
     };
     let names = document.graph().outputs();
@@ -1740,11 +1851,6 @@ impl<'t> GraphSession<'t> {
         max_requests: u32,
         beside: &[&LoadedGraph],
     ) -> Result<LoadedGraph, Box<GraphLoadFailure<'b, 't>>> {
-        let bindings = if bindings.is_empty() {
-            profile_bindings(bytes)
-        } else {
-            bindings
-        };
         // The construction's fields and materializable values, scanned without allocating; past the
         // field cap the load is refused as the reader would refuse it, before anything is reserved
         // (S4d construction review).
@@ -1786,6 +1892,18 @@ impl<'t> GraphSession<'t> {
                     funding: None,
                 }));
             }
+        };
+        // What the file is, read once from its structure within the construction's reservation (the read is dropped before
+        // the construction is built): the profile its bindings and its answer come from.
+        // A read past its bound is a graph no profile serves here, judged by the construction under its own funding: every file a
+        // host serves was read by `graph_file` first, which refuses it by name.
+        let served = match recognised_within(bytes, recognition_bytes(fields, materialized)) {
+            Ok(Recognised::Detector(served)) => Some(served.profile),
+            Ok(Recognised::Recognizer { .. } | Recognised::Raw) | Err(_) => None,
+        };
+        let bindings = match served {
+            Some(profile) if bindings.is_empty() => profile_bindings(profile),
+            _ => bindings,
         };
         let mut steps = Vec::new();
         let allowance = construction_allowance(fields, materialized);
@@ -1844,9 +1962,9 @@ impl<'t> GraphSession<'t> {
                     self.decode(artifact.head())?
                 };
                 self.check_realizations(&head)?;
-                // The file's processor profile, by its SHA-256, checked against the head's output
+                // The file's processor profile, by its structure, checked against the head's output
                 // ports before any plugin word (decision S4-17, S4d step 4).
-                let profile = bound_profile(bytes, construction.source().document(), &head)?;
+                let profile = bound_profile(served, construction.source().document(), &head)?;
                 // Charge table §2: `ResolveRealization` per head operation, `PlanLoad` once.
                 let before = tenta_graph::ConstructionCharges::usage(construction.body().charges());
                 let backend_len = self.backend.as_str().len() as u64;
@@ -4167,31 +4285,33 @@ mod tests {
         assert_eq!(account.transient(), 0);
     }
 
-    /// **A graph file is known by its SHA-256**: every fingerprint a detection profile lists names that profile, and a digest none
-    /// lists, like a file's bytes none lists, names no profile.
+    /// **A graph file is known by its class**: every detection profile serves a class of [`GRAPH_CLASSES`], no two the same
+    /// class, and a file that is no graph, or a graph of no class, names no profile (ADR-0070 extended to `onnx-graph`).
     ///
-    /// **Mutation.** Answer the first profile for any digest, compare a prefix of the digest, or hash anything but the file's
-    /// bytes: an assertion below fails.
+    /// **Mutation.** Give a profile a class no rule lists, two profiles one class, or answer the first profile for any file: an
+    /// assertion below fails.
+    ///
+    /// [`GRAPH_CLASSES`]: tenta_tensor_processors::graph_classes::GRAPH_CLASSES
     #[test]
-    fn a_graph_file_names_its_detection_profile_by_its_digest() {
-        let mut listed = 0;
-        for profile in super::DETECTION_PROFILES {
-            for digest in profile.fingerprints {
-                assert_eq!(
-                    super::detection_profile_of_digest(digest),
-                    Some(profile.name)
-                );
-                let mut other = *digest;
-                other[31] ^= 1;
-                assert_eq!(super::detection_profile_of_digest(&other), None);
-                listed += 1;
-            }
+    fn a_graph_file_names_its_detection_profile_by_its_class() {
+        use tenta_tensor_processors::graph_classes::GRAPH_CLASSES;
+        for (index, profile) in super::DETECTION_PROFILES.iter().enumerate() {
+            assert!(
+                GRAPH_CLASSES.iter().any(|rule| rule.class == profile.class),
+                "{}",
+                profile.name
+            );
+            assert!(
+                super::DETECTION_PROFILES[..index]
+                    .iter()
+                    .all(|earlier| earlier.class != profile.class),
+                "{}",
+                profile.name
+            );
         }
-        assert!(listed >= super::DETECTION_PROFILES.len());
-        assert_eq!(super::detection_profile_of_digest(&[7; 32]), None);
         assert_eq!(
-            super::detection_profile_name(b"a graph file no profile lists"),
-            None
+            super::recognised(b"a graph file no profile lists"),
+            Ok(super::Recognised::Raw)
         );
     }
 
@@ -4226,21 +4346,24 @@ mod tests {
     /// figure below changes.
     #[test]
     fn a_family_loads_with_its_table_cut_to_what_the_admission_allows() {
-        use tenta_tensor_processors::{PPOCR_REC_PICK_SOURCE, YUNET};
+        use super::Recognised;
+        use tenta_tensor_processors::{Form, Profiled, YUNET};
+        let export = |profile: &'static super::Profile| {
+            Recognised::Detector(Profiled {
+                profile,
+                form: Form::Export,
+            })
+        };
+        let picked = Recognised::Recognizer { picked: true };
         let nvidia = super::NVIDIA_REALIZATION_ID;
         let amd = super::AMD_REALIZATION_ID;
-        assert_eq!(
-            super::family_of_digest(&PPOCR_REC_PICK_SOURCE, nvidia),
-            (8, 8)
-        );
-        assert_eq!(super::family_of_digest(&PPOCR_REC_PICK_SOURCE, amd), (1, 8));
+        assert_eq!(super::family_of(picked, nvidia), (8, 8));
+        assert_eq!(super::family_of(picked, amd), (1, 8));
         // each backend's own detectors, and every row's names are profiles
         let wide = |realization: &str| -> Vec<&str> {
             super::DETECTION_PROFILES
                 .iter()
-                .filter(|profile| {
-                    super::family_of_digest(&profile.fingerprints[0], realization) == (4, 4)
-                })
+                .filter(|profile| super::family_of(export(profile), realization) == (4, 4))
                 .map(|profile| profile.name)
                 .collect()
         };
@@ -4273,7 +4396,7 @@ mod tests {
         assert_eq!(wide(apple), ["yunet-v1", "scrfd-v1", "yolo-pose-v1"]);
         let eight: Vec<&str> = super::DETECTION_PROFILES
             .iter()
-            .filter(|profile| super::family_of_digest(&profile.fingerprints[0], apple) == (8, 8))
+            .filter(|profile| super::family_of(export(profile), apple) == (8, 8))
             .map(|profile| profile.name)
             .collect();
         assert_eq!(
@@ -4286,10 +4409,7 @@ mod tests {
                 "mediapipe-hand-v1"
             ]
         );
-        assert_eq!(
-            super::family_of_digest(&PPOCR_REC_PICK_SOURCE, apple),
-            (1, 8)
-        );
+        assert_eq!(super::family_of(picked, apple), (1, 8));
         for (index, (realization, width, names)) in super::OVERLAPPED_DETECTORS.iter().enumerate() {
             assert!((2..=8).contains(width), "{realization}");
             for name in *names {
@@ -4311,21 +4431,18 @@ mod tests {
         let cpu = super::CPU_REALIZATION_ID;
         for profile in super::DETECTION_PROFILES {
             assert_eq!(
-                super::family_of_digest(&profile.fingerprints[0], cpu),
+                super::family_of(export(profile), cpu),
                 (1, 1),
                 "{}",
                 profile.name
             );
         }
-        assert_eq!(
-            super::family_of_digest(&super::PPOCR_DET.fingerprints[0], apple),
-            (1, 1)
-        );
+        assert_eq!(super::family_of(export(&super::PPOCR_DET), apple), (1, 1));
         for realization in [nvidia, amd, apple] {
-            assert_eq!(super::family_of_digest(&[7; 32], realization), (1, 1));
+            assert_eq!(super::family_of(Recognised::Raw, realization), (1, 1));
         }
-        assert_eq!(super::family_of_digest(&PPOCR_REC_PICK_SOURCE, cpu), (1, 8));
-        assert_eq!(super::family_of_digest(&YUNET.fingerprints[0], cpu), (1, 1));
+        assert_eq!(super::family_of(picked, cpu), (1, 8));
+        assert_eq!(super::family_of(export(&YUNET), cpu), (1, 1));
         // the cut, on the YuNet head
         let bytes = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4662,67 +4779,70 @@ mod tests {
     }
 
     /// **A listed detector is loaded with a byte input where its backend's row names it, once, and stays its profile's**
-    /// (ADR-0045 amendment of 2026-11-30, decision 8): YuNet's file comes back edited for AMD (a port of bytes, the digest its
-    /// profile pins) and as it was read for a backend with no row; the edited file is not edited again; its family's seats,
-    /// its profile's name and its profile's bindings are the source file's. Every row names a backend whose admission table
+    /// (ADR-0045 amendment of 2026-11-30, decision 8): YuNet's file comes back edited for AMD (a port of bytes, the structure its
+    /// profile lists) and as it was read for a backend with no row; the edited file is not edited again; its family's seats
+    /// and its profile are the source file's. Every row names a backend whose admission table
     /// takes a port of bytes and profiles that exist.
     ///
     /// **Mutation.** Give every backend the row, edit an edited file again, or name a backend whose table refuses the port:
     /// an assertion fails.
     #[test]
     fn a_listed_detector_takes_a_byte_input_by_its_backends_row() {
-        use sha2::Digest as _;
+        use super::Recognised;
+        use tenta_tensor_processors::{Form, Profiled, YUNET};
         let yunet = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../model-runtime/tests/fixtures/models/face_detection_yunet_2023mar.onnx"
         ))
         .expect("the YuNet file");
-        let source: [u8; 32] = sha2::Sha256::digest(&yunet).into();
         let (amd, nvidia, apple) = (
             "amd-gfx1201",
             super::NVIDIA_REALIZATION_ID,
             super::APPLE_GPU_REALIZATION_ID,
         );
-        let (edited, picked) = super::graph_file(yunet.clone(), amd).expect("edited");
-        assert!(!picked);
-        let digest: [u8; 32] = sha2::Sha256::digest(&edited).into();
-        assert_ne!(digest, source);
-        assert!(tenta_tensor_processors::YUNET.takes_bytes(&digest));
-        assert!(!tenta_tensor_processors::YUNET.takes_bytes(&source));
+        let account = std::sync::Arc::new(super::GraphCharges::new(1 << 40));
+        let file = |bytes: &Vec<u8>, realization: &str| {
+            super::graph_file(bytes.clone(), realization, &account).expect("read")
+        };
+        let read = file(&yunet, amd);
+        let edited = read.bytes.clone();
+        assert!(!read.picked);
+        assert_eq!(read.profile, Some("yunet-v1"));
+        let served = |form| {
+            Recognised::Detector(Profiled {
+                profile: &YUNET,
+                form,
+            })
+        };
+        assert_eq!(super::recognised(&edited), Ok(served(Form::Bytes)));
+        assert_eq!(super::recognised(&yunet), Ok(served(Form::Export)));
         assert_eq!(
-            super::graph_file(edited.clone(), amd).expect("as it was read"),
-            (edited.clone(), false),
-            "an edited file is not edited again"
+            file(&edited, amd),
+            read,
+            "an edited file is not edited again, and is the source's family and profile"
         );
         assert_eq!(
-            super::graph_file(yunet.clone(), nvidia).expect("edited"),
-            (edited.clone(), false),
+            file(&yunet, nvidia).bytes,
+            edited,
             "a second backend's row writes the same file"
         );
         assert_eq!(
-            super::graph_file(yunet.clone(), apple).expect("edited"),
-            (edited.clone(), false),
+            file(&yunet, apple).bytes,
+            edited,
             "a third backend's row writes the same file"
         );
-        assert_eq!(
-            super::graph_file(yunet.clone(), "cpu").expect("as it was read"),
-            (yunet.clone(), false),
-            "a backend with no row"
-        );
+        assert_eq!(file(&yunet, "cpu").bytes, yunet, "a backend with no row");
         for realization in [amd, nvidia, apple, "cpu"] {
             assert_eq!(
-                super::family_of_digest(&digest, realization),
-                super::family_of_digest(&source, realization),
+                file(&edited, realization).family,
+                file(&yunet, realization).family,
                 "{realization}"
             );
         }
         assert_eq!(
-            super::detection_profile_of_digest(&digest),
-            Some("yunet-v1")
-        );
-        assert_eq!(
-            super::profile_bindings(&edited),
-            super::profile_bindings(&yunet)
+            (account.transient(), account.charged()),
+            (0, 0),
+            "each read's reservation is given back"
         );
         let nvidias = super::BYTE_INPUT_DETECTORS
             .iter()
@@ -4747,9 +4867,7 @@ mod tests {
         let by_bytes = |realization: &str| -> Vec<&str> {
             super::DETECTION_PROFILES
                 .iter()
-                .filter(|profile| {
-                    super::byte_input_profile(&profile.fingerprints[0], realization).is_some()
-                })
+                .filter(|profile| super::takes_byte_input(profile, realization))
                 .map(|profile| profile.name)
                 .collect()
         };
@@ -4791,18 +4909,19 @@ mod tests {
                 "{backend}: its table takes a port of bytes"
             );
             for name in names {
+                // a row's profile lists the byte form, so the row is what the backend is given
                 assert!(
                     super::DETECTION_PROFILES
                         .iter()
-                        .any(|profile| profile.name == *name),
+                        .any(|profile| profile.name == *name && profile.byte_structure.is_some()),
                     "{backend} {name}"
                 );
             }
         }
     }
 
-    /// **A classifier is a detection profile with its own rows** (ADR-0045 amendment of 2026-11-30, a classifier's answer): HSEmotion's file and
-    /// that file with the byte input are both `hsemotion-v1`; a load of either binds the free batch symbol to 1, one image a run; AMD and the Apple GPU load it
+    /// **A classifier is a detection profile with its own rows** (ADR-0045 amendment of 2026-11-30, a classifier's answer): HSEmotion's export and
+    /// its byte form are both `hsemotion-v1`; a load of either binds the free batch symbol to 1, one image a run; AMD and the Apple GPU load it
     /// with four seats and a call as wide, a backend with no row with one; and every name a row of the three tables lists is a listed profile.
     ///
     /// **Mutations.** Take `hsemotion-v1` out of `DETECTION_PROFILES`, out of `PROFILE_SYMBOLS`, or out of AMD's row of
@@ -4811,24 +4930,21 @@ mod tests {
     fn a_classifier_is_a_detection_profile_with_its_own_rows() {
         let profile = &tenta_tensor_processors::HSEMOTION;
         let amd = super::AMD_REALIZATION_ID;
-        let (&[source], &[bytes]) = (profile.fingerprints, profile.byte_fingerprints) else {
-            panic!("one file and its byte input");
-        };
-        assert!(!profile.takes_bytes(&source) && profile.takes_bytes(&bytes));
-        for digest in [source, bytes] {
-            assert_eq!(
-                super::detection_profile_of_digest(&digest),
-                Some("hsemotion-v1")
-            );
-            assert_eq!(
-                super::bindings_of_digest(&digest),
-                [("batch_size".to_owned(), 1)]
-            );
-            assert_eq!(super::family_of_digest(&digest, amd), (4, 4));
-            assert_eq!(super::family_of_digest(&digest, "cpu"), (1, 1));
+        for form in [
+            tenta_tensor_processors::Form::Export,
+            tenta_tensor_processors::Form::Bytes,
+        ] {
+            let what =
+                super::Recognised::Detector(tenta_tensor_processors::Profiled { profile, form });
+            assert_eq!(super::family_of(what, amd), (4, 4));
+            assert_eq!(super::family_of(what, "cpu"), (1, 1));
         }
-        assert_eq!(super::byte_input_profile(&source, amd), Some(profile));
-        assert_eq!(super::byte_input_profile(&source, "cpu"), None);
+        assert_eq!(
+            super::profile_bindings(profile),
+            [("batch_size".to_owned(), 1)]
+        );
+        assert!(super::takes_byte_input(profile, amd));
+        assert!(!super::takes_byte_input(profile, "cpu"));
         let listed = |name: &str| {
             super::DETECTION_PROFILES
                 .iter()
@@ -4852,13 +4968,17 @@ mod tests {
     /// **A file that is not the pinned recognizer is loaded as it was read, and is not the pick recognizer**: a different recognition export (here a
     /// tiny model) comes back byte for byte with `picked` false, so its deployment is the raw one and `/v1/vision/ocr` refuses it by name.
     ///
-    /// **Mutation.** Take the digest comparison out of `graph_file`: the stub is handed to `with_device_pick`, which refuses it, and the `expect` fails.
+    /// **Mutation.** Take the class recognition out of `graph_file`: the stub is handed to `with_device_pick`, which refuses it, and the `expect` fails.
     #[test]
     fn a_file_that_is_not_the_pinned_recognizer_is_loaded_as_it_was_read() {
         let export = vec![0x08, 0x06, 0x3a, 0x02, 0x0a, 0x00];
-        let (bytes, picked) =
-            super::graph_file(export.clone(), "amd-gfx1201").expect("any other file");
-        assert_eq!((bytes, picked), (export, false));
+        let account = std::sync::Arc::new(super::GraphCharges::new(1 << 40));
+        let read =
+            super::graph_file(export.clone(), "amd-gfx1201", &account).expect("any other file");
+        assert_eq!(
+            (read.bytes, read.picked, read.profile),
+            (export, false, None)
+        );
         assert_eq!(
             super::pick_recognizer_symbols(),
             [

@@ -31,9 +31,13 @@ impl Rng {
 fn load(path: &str, bindings: &[(&str, u64)], pick: bool, seats: usize) -> Option<Loaded> {
     let file = cached(path)?;
     let file = if pick {
-        tenta_serving::graph::graph_file(file, tenta_serving::graph::NVIDIA_REALIZATION_ID)
-            .ok()?
-            .0
+        tenta_serving::graph::graph_file(
+            file,
+            tenta_serving::graph::NVIDIA_REALIZATION_ID,
+            &std::sync::Arc::new(tenta_serving::graph_charges::GraphCharges::new(1 << 40)),
+        )
+        .ok()?
+        .bytes
     } else {
         file
     };

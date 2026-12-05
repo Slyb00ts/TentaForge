@@ -322,16 +322,19 @@ fn detect(
     Ok(vec![json.into_bytes()])
 }
 
-/// `C`: the graph a profile serves of a model file (its cut, where the profile cuts that file).
+/// `C`: the graph a profile serves of a model file (its cut, where the profile cuts an export of its class).
 fn cut(parts: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
-    use sha2::Digest as _;
     let [name, file] = parts else {
         return Err("C wants a profile and a model file".into());
     };
     let name = std::str::from_utf8(name).map_err(|_| "a profile name that is not UTF-8")?;
     let profile = profile_named(name).ok_or("unknown profile")?;
-    let digest: [u8; 32] = sha2::Sha256::digest(file).into();
-    match profile.cut_of(&digest) {
+    let structure = tenta_tensor_processors::structure::GraphStructure::read(file)
+        .map_err(|refusal| format!("structure: {refusal}"))?;
+    let served = tenta_tensor_processors::served_by(&structure, &[profile]);
+    match served.and_then(|served| {
+        (served.form == tenta_tensor_processors::Form::Export).then_some(profile.cut)?
+    }) {
         Some(cut) => tenta_tensor_processors::cut_graph::with_cut(file, cut)
             .map(|bytes| vec![bytes])
             .map_err(|refusal| format!("cut: {refusal:?}")),

@@ -1879,80 +1879,14 @@ fn a_kept_load_failure_never_starves_a_held_graphs_worst_run() {
     assert!(loan.settle().is_ok(), "the original loan settles");
 }
 
-/// **Each listed detector with the byte input is the file its profile pins** (ADR-0045 amendment of 2026-11-30, decision
-/// 8; ignored: the models are read in place under `<test models>/onnx`). A profile lists a detector's file by its SHA-256
-/// and, beside it, the SHA-256 of that file as it is loaded with a byte input (`with_byte_input` with the profile's own
-/// normalisation): the edit is the same bytes for the same file, so the profile the float graph is bound to is the one
-/// the byte graph is bound to. Prints the digest a profile.
+/// **An export a profile cuts is loaded cut, on every backend, and the cut file is its profile's** (ADR-0045 amendment of
+/// 2026-12-01, the graph cut; ignored: the exports are read in place under `<test models>/onnx`). MoveNet's export, the palm
+/// detector's and the hand landmark model's are each their profile's by their class; `graph_file` writes the cut file for a
+/// backend with no byte row, never cuts a cut file again, and both files name the profile. That each form is the one its profile
+/// lists is `tenta-tensor-processors`' `every_form_the_host_makes_is_its_profiles`.
 #[test]
 #[ignore = "reads the real inventory models in place (<test models>/onnx)"]
-fn the_listed_detectors_with_a_byte_input_are_the_files_their_profiles_pin() {
-    use tenta_tensor_processors::byte_graph::with_byte_input;
-    let root = PathBuf::from(tenta_test_models::path("onnx"));
-    let mut checked = 0;
-    let mut unpinned = Vec::new();
-    for (name, path) in [
-        ("yunet-v1", "yunet/face_detection_yunet_2023mar.onnx"),
-        ("scrfd-v1", "buffalo_s/det_500m.onnx"),
-        ("ppocr-det-v1", "ppocrv5/ppocrv5_det.onnx"),
-        ("yolo-face-v1", "yolov11n-face/model.onnx"),
-        ("yolo-pose-v1", "yolov8n-pose/model.onnx"),
-        ("yolox-v1", "yolox-tiny/yolox_tiny.onnx"),
-        ("hsemotion-v1", "hsemotion/enet_b0_8_best_afew.onnx"),
-    ] {
-        let profile = tenta_serving::graph::DETECTION_PROFILES
-            .iter()
-            .copied()
-            .find(|profile| profile.name == name)
-            .expect("a listed profile");
-        let Ok(file) = std::fs::read(root.join(path)) else {
-            println!("MISSING {path}");
-            continue;
-        };
-        let source: [u8; 32] = Sha256::digest(&file).into();
-        assert!(
-            profile.applies_to(&source) && !profile.takes_bytes(&source),
-            "{path} is {name}'s listed file"
-        );
-        let edited = with_byte_input(&file, &profile.normalise).expect("the byte input");
-        let digest: [u8; 32] = Sha256::digest(&edited).into();
-        println!("{name} {}", hex(&digest));
-        if !(profile.takes_bytes(&digest) && profile.applies_to(&digest)) {
-            unpinned.push(format!("{name} {}", hex(&digest)));
-            continue;
-        }
-        // no other profile takes it
-        assert_eq!(
-            tenta_serving::graph::DETECTION_PROFILES
-                .iter()
-                .filter(|other| other.applies_to(&digest))
-                .count(),
-            1,
-            "{name}"
-        );
-        checked += 1;
-    }
-    assert!(
-        checked > 0,
-        "no listed detector is under {}",
-        root.display()
-    );
-    assert_eq!(
-        unpinned,
-        Vec::<String>::new(),
-        "the files with the byte input"
-    );
-}
-
-/// **An export a profile cuts is loaded as the files that profile pins, on every backend** (ADR-0045 amendment of 2026-12-01,
-/// the graph cut; ignored: the exports are read in place under `<test models>/onnx`). MoveNet's export, the palm detector's and
-/// the hand landmark model's are each their profile's by the cut's source; cut, each is the listed file, with the profile's
-/// outputs; with the byte input after the cut, the listed byte file. `graph_file` writes the cut file for a backend with no byte
-/// row and never cuts a cut file again. Prints the two digests of each.
-#[test]
-#[ignore = "reads the real inventory models in place (<test models>/onnx)"]
-fn the_cut_export_is_the_files_its_profile_pins() {
-    use tenta_tensor_processors::byte_graph::with_byte_input;
+fn the_cut_export_is_its_profiles() {
     use tenta_tensor_processors::cut_graph::with_cut;
     let exports = [
         (
@@ -1971,55 +1905,195 @@ fn the_cut_export_is_the_files_its_profile_pins() {
     for (profile, name) in exports {
         let path = PathBuf::from(tenta_test_models::path("onnx")).join(name);
         let export = std::fs::read(&path).expect("the export");
-        let source: [u8; 32] = Sha256::digest(&export).into();
-        let cut = profile
-            .cut_of(&source)
-            .expect("the export is the cut's source");
-        assert!(profile.applies_to(&source) && !profile.takes_bytes(&source));
-        let file = with_cut(&export, cut).expect("the cut");
-        let digest: [u8; 32] = Sha256::digest(&file).into();
-        println!("{} cut {}", profile.name, hex(&digest));
-        let bytes = with_byte_input(&file, &profile.normalise).expect("the byte input");
-        let byte_digest: [u8; 32] = Sha256::digest(&bytes).into();
-        println!("{} cut bytes {}", profile.name, hex(&byte_digest));
-        assert_eq!(profile.fingerprints, [digest], "the cut file");
+        let file = with_cut(&export, profile.cut.expect("the profile's cut")).expect("the cut");
+        let account = Arc::new(GraphCharges::new(AMPLE));
+        let loaded = tenta_serving::graph::graph_file(export.clone(), "cpu", &account)
+            .expect("the export, cut");
+        assert!(!loaded.picked);
         assert_eq!(
-            profile.byte_fingerprints,
-            [byte_digest],
-            "the cut file with the byte input"
-        );
-        assert!(profile.cut_of(&digest).is_none() && profile.cut_of(&byte_digest).is_none());
-        for listed in [source, digest, byte_digest] {
-            assert_eq!(
-                tenta_serving::graph::DETECTION_PROFILES
-                    .iter()
-                    .filter(|other| other.applies_to(&listed))
-                    .count(),
-                1,
-                "no other profile takes it"
-            );
-        }
-        let (loaded, picked) =
-            tenta_serving::graph::graph_file(export.clone(), "cpu").expect("the export, cut");
-        assert!(!picked);
-        assert_eq!(
-            loaded, file,
+            loaded.bytes, file,
             "a backend with no byte row loads the cut file"
         );
+        assert_eq!(loaded.profile, Some(profile.name));
+        let again = tenta_serving::graph::graph_file(file.clone(), "cpu", &account)
+            .expect("as it was read");
         assert_eq!(
-            tenta_serving::graph::graph_file(file.clone(), "cpu").expect("as it was read"),
-            (file.clone(), false),
+            (again.bytes, again.profile),
+            (file.clone(), Some(profile.name)),
             "a cut file is not cut again"
         );
-        assert_eq!(
-            tenta_serving::graph::detection_profile_name(&export),
-            Some(profile.name)
-        );
-        assert_eq!(
-            tenta_serving::graph::detection_profile_name(&file),
-            Some(profile.name)
-        );
     }
+}
+
+/// A protobuf length-delimited field `number` holding `payload`.
+fn field(number: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 12);
+    let mut varint = |mut value: u64| {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    };
+    varint(number << 3 | 2);
+    varint(payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// **A structure whose text would pass what its load is funded for is refused before it is held** (ADR-0070 extended to
+/// `onnx-graph`; the review of the series' second commit): a 20,001-dimension float weight (one packed field, no values: a zero
+/// dimension) read as each of 100,000 operands of one node is a document of a third of a megabyte whose canonical text would be
+/// gigabytes. `graph_file` refuses it by name within its reservation; the load, which reads it within its construction's
+/// reservation, finds no profile and leaves it to the construction, which refuses it, its host peak within that reservation.
+///
+/// **Mutation.** Charge an operand's text after it is made, or a line after it is formatted: the peak passes the reservation
+/// (and the process holds gigabytes); map a read past its bound to a raw graph: the refusal is another.
+#[test]
+fn a_structure_past_its_funding_is_refused_before_it_is_held() {
+    let mut dims = vec![1_u8; 20_000];
+    dims.push(0);
+    // TensorProto: dims (1, packed), data_type (2) = FLOAT, name (8) = "w"
+    let mut tensor = field(1, &dims);
+    tensor.extend_from_slice(&[0x10, 0x01]);
+    tensor.extend(field(8, b"w"));
+    let mut node = Vec::new();
+    for _ in 0..100_000 {
+        node.extend(field(1, b"w"));
+    }
+    node.extend(field(2, b"y"));
+    node.extend(field(4, b"Sum"));
+    let mut graph = field(1, &node);
+    graph.extend(field(5, &tensor));
+    graph.extend(field(12, &field(1, b"y")));
+    let mut model = vec![0x08, 0x07];
+    model.extend(field(7, &graph));
+    // opset_import (8): version (2) 13
+    model.extend(field(8, &[0x10, 0x0d]));
+    let reserved = tenta_serving::graph::construction_transient_bytes(&model);
+    let account = Arc::new(GraphCharges::new(AMPLE));
+    let (read, peak, _) = graph_host::allocation_peak(|| {
+        tenta_serving::graph::graph_file(model.clone(), "cpu", &account).map(|read| read.profile)
+    });
+    println!(
+        "PAST size={} peak={peak} reserved={reserved} {read:?}",
+        model.len()
+    );
+    assert_eq!(
+        read,
+        Err(ServingRefusal::Processor {
+            rule: tenta_serving::graph::STRUCTURE_PAST_ITS_FUNDING
+        })
+    );
+    assert!(
+        peak as u64 <= reserved + model.len() as u64,
+        "the read's host peak {peak} B passes its reservation {reserved} B beside the file's copy"
+    );
+    assert_eq!((account.transient(), account.charged()), (0, 0));
+    let (refusal, peak, reserved) = load_in_process(&model);
+    println!("PAST load peak={peak} reserved={reserved} {refusal:?}");
+    assert!(refusal.is_some(), "the construction refuses it");
+    assert!(
+        peak <= reserved,
+        "the load's host peak {peak} B passes its reservation {reserved} B"
+    );
+}
+
+/// **A typed value field is counted before its values are read** (the fix check of the series' second commit): a Constant of
+/// one float whose packed `float_data` holds a million is one wire field, so its funding is small; its values are refused by
+/// their count before any of them is made into text, and `graph_file`'s host peak stays within its reservation beside the file.
+///
+/// **Mutation.** Check the count after the values are read (as the raw bytes' length is checked first): the peak is tens of
+/// megabytes, past the reservation.
+#[test]
+fn a_typed_value_field_is_counted_before_it_is_read() {
+    // TensorProto: dims (1) = [1], data_type (2) = FLOAT, float_data (4) packed, a million floats
+    let mut tensor = field(1, &[1]);
+    tensor.extend_from_slice(&[0x10, 0x01]);
+    tensor.extend(field(4, &vec![0_u8; 4_000_000]));
+    // AttributeProto: name (1) "value", t (5), type (20) = TENSOR
+    let mut attribute = field(1, b"value");
+    attribute.extend(field(5, &tensor));
+    attribute.extend_from_slice(&[0xa0, 0x01, 0x04]);
+    let mut constant = field(2, b"c");
+    constant.extend(field(4, b"Constant"));
+    constant.extend(field(5, &attribute));
+    let mut sum = field(1, b"c");
+    sum.extend(field(2, b"y"));
+    sum.extend(field(4, b"Sum"));
+    let mut graph = field(1, &constant);
+    graph.extend(field(1, &sum));
+    graph.extend(field(12, &field(1, b"y")));
+    let mut model = vec![0x08, 0x07];
+    model.extend(field(7, &graph));
+    model.extend(field(8, &[0x10, 0x0d]));
+    let reserved = tenta_serving::graph::construction_transient_bytes(&model);
+    let account = Arc::new(GraphCharges::new(AMPLE));
+    let (read, peak, _) = graph_host::allocation_peak(|| {
+        tenta_serving::graph::graph_file(model.clone(), "cpu", &account).map(|read| read.profile)
+    });
+    println!(
+        "TYPED size={} peak={peak} reserved={reserved} {read:?}",
+        model.len()
+    );
+    assert!(
+        peak as u64 <= reserved + 2 * model.len() as u64,
+        "the read's host peak {peak} B passes its reservation {reserved} B beside the file and its copy"
+    );
+    assert_eq!((account.transient(), account.charged()), (0, 0));
+}
+
+/// **A pinned export is recognised as its profile within the reservation its load is funded with** (ADR-0070 extended to
+/// `onnx-graph`; ignored: the exports are read in place under `<test models>/onnx`). `graph_file` reads a file's structure
+/// inside a reservation as large as its construction's; for each export the host peak of `graph_file` is within that reservation
+/// beside the file's own copy and its cut, and the read finds the export's profile (a read past its bound is refused).
+#[test]
+#[ignore = "reads the real inventory models in place (<test models>/onnx)"]
+fn a_pinned_export_is_recognised_within_its_funding() {
+    let mut read = 0;
+    for (profile, name) in [
+        ("yunet-v1", "yunet/face_detection_yunet_2023mar.onnx"),
+        ("scrfd-v1", "buffalo_s/det_500m.onnx"),
+        ("ppocr-det-v1", "ppocrv5/ppocrv5_det.onnx"),
+        ("yolo-face-v1", "yolo11n-face/model.onnx"),
+        ("yolo-pose-v1", "yolov8n-pose/model.onnx"),
+        ("yolox-v1", "yolox-tiny/yolox_tiny.onnx"),
+        ("hsemotion-v1", "hsemotion/enet_b0_8_best_afew.onnx"),
+        ("movenet-v1", "movenet-lightning/model.onnx"),
+        (
+            "mediapipe-palm-v1",
+            "mediapipe-palm/palm_detection_mediapipe_2023feb.onnx",
+        ),
+        (
+            "mediapipe-hand-v1",
+            "mediapipe-hand/handpose_estimation_mediapipe_2023feb.onnx",
+        ),
+    ] {
+        let Ok(bytes) = std::fs::read(PathBuf::from(tenta_test_models::path("onnx")).join(name))
+        else {
+            println!("MISSING {name}");
+            continue;
+        };
+        let account = Arc::new(GraphCharges::new(AMPLE));
+        // the CPU's row edits no file but a cut export, whose cut is a new file of at most the export's bytes
+        let (found, peak, _) = graph_host::allocation_peak(|| {
+            tenta_serving::graph::graph_file(bytes.clone(), "cpu", &account)
+                .map(|read| read.profile)
+        });
+        let reserved = tenta_serving::graph::construction_transient_bytes(&bytes);
+        println!("RECOGNISED {name} peak={peak} reserved={reserved}");
+        assert_eq!(found, Ok(Some(profile)), "{name}");
+        assert!(
+            peak as u64 <= reserved + 2 * bytes.len() as u64,
+            "{name}: the read's host peak {peak} B passes the load's reservation {reserved} B beside the file and its cut"
+        );
+        read += 1;
+    }
+    assert!(read > 0, "no pinned export is under the test models");
 }
 
 /// **Real inventory models construct within their reservation** (S4d construction review,

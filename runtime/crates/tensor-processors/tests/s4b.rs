@@ -598,10 +598,15 @@ fn c14_exact_profile_ports_and_file_identity_are_checked_before_runs() {
             })
             .collect();
         assert_eq!(profile.check_ports(&ports), Ok(()));
-        assert!(profile.applies_to(&profile.fingerprints[0]));
-        let mut wrong = profile.fingerprints[0];
-        wrong[0] ^= 1;
-        assert!(!profile.applies_to(&wrong));
+        assert_eq!(
+            profile.form_of(Some(profile.class), &[0; 32]),
+            Some(tenta_tensor_processors::Form::Export)
+        );
+        let wrong = tenta_tensor_processors::structure::GraphClass {
+            revision: profile.class.revision + 1,
+            ..profile.class
+        };
+        assert_eq!(profile.form_of(Some(wrong), &[0; 32]), None);
         for (mismatch, name, element, dims) in [
             (
                 PortMismatch::Name,

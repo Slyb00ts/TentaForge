@@ -19,6 +19,8 @@ use tenta_cpu_simd::pool::MAX_PARTICIPANTS;
 use tenta_cpu_simd::{Isa, Lease, WorkerPool};
 
 use crate::frame::frame_length;
+use crate::graph_classes::GRAPH_CLASSES;
+use crate::structure::{GraphClass, GraphStructure, listed_digest, recognise};
 
 /// The element type of a graph port, as a profile sees it: every decoder reads binary32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,31 +146,20 @@ pub struct Profile {
     pub iou_threshold: f64,
     /// The output ports the decoder reads, in port order.
     pub ports: &'static [PortSpec],
-    /// The SHA-256 of every model file this profile is checked for (decision S4-17): only a
-    /// listed file gets this profile; any other ONNX file runs raw.
-    pub fingerprints: &'static [[u8; 32]],
-    /// The SHA-256 of each listed file as it is loaded with a byte input
-    /// ([`crate::byte_graph::with_byte_input`] with [`Self::normalise`]; ADR-0045 amendment of
-    /// 2026-11-30): the same model fed the canvas's bytes, so the same profile.
-    pub byte_fingerprints: &'static [[u8; 32]],
-    /// The cut a listed export is loaded with ([`crate::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the
-    /// graph cut): the export's own input stage and decode are this profile's stages, so [`Self::fingerprints`] are the
-    /// cut files and the cut's sources the exports. `None` for a file loaded as it is.
+    /// **The class of the export this profile serves** (ADR-0070 extended to `onnx-graph`): a graph of the class, whatever its
+    /// weights, names and node order, is this profile's export ([`crate::graph_classes::GRAPH_CLASSES`]); any other ONNX file
+    /// runs raw.
+    pub class: GraphClass,
+    /// The cut the export is loaded with ([`crate::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the graph cut): the
+    /// export's own input stage and decode are this profile's stages. `None` for an export loaded as it is.
     pub cut: Option<&'static crate::cut_graph::GraphCut>,
+    /// The structure digest of the export as [`Self::cut`] leaves it, the file the profile is loaded as; `None` with no cut.
+    pub cut_structure: Option<[u8; 32]>,
+    /// The structure digest of that file loaded with a byte input ([`crate::byte_graph::with_byte_input`] with
+    /// [`Self::normalise`]; ADR-0045 amendment of 2026-11-30): the same model fed the canvas's bytes, so the same profile.
+    /// `None` where no export of the class was listed with it: the profile is then loaded with a tensor input.
+    pub byte_structure: Option<[u8; 32]>,
 }
-
-/// `face_detection_yunet_2023mar.onnx`, the YuNet file of S3 and of TentaFlow
-/// (`8f2383e4…2fa4`, `vision/camera_cv_models.rs:95-121`).
-const YUNET_2023MAR: [u8; 32] = [
-    0x8f, 0x23, 0x83, 0xe4, 0xdd, 0x3c, 0xfb, 0xb4, 0x55, 0x3e, 0xa8, 0x71, 0x81, 0x07, 0xfc, 0x04,
-    0x23, 0x21, 0x0d, 0xc9, 0x64, 0xf9, 0xf4, 0x28, 0x06, 0x04, 0x80, 0x4e, 0xd2, 0x55, 0x2f, 0xa4,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const YUNET_2023MAR_BYTES: [u8; 32] = [
-    0x27, 0x1a, 0x93, 0x05, 0x85, 0x88, 0x8c, 0xd5, 0x4c, 0xc1, 0x6a, 0x17, 0x42, 0x80, 0x19, 0x6d,
-    0xa6, 0x17, 0x3e, 0x1f, 0x36, 0x29, 0xf3, 0x79, 0x44, 0xf6, 0xfd, 0x95, 0xd9, 0x11, 0x01, 0x98,
-];
 
 /// YuNet's output ports at side 640, in port order: `[1, (640 / s)², values]` (see
 /// [`crate::decode::YUNET_PORTS`]).
@@ -252,8 +243,14 @@ pub const YUNET: Profile = Profile {
     score_threshold: 0.5,
     iou_threshold: 0.3,
     ports: &YUNET_PORT_SPECS,
-    fingerprints: &[YUNET_2023MAR],
-    byte_fingerprints: &[YUNET_2023MAR_BYTES],
+    class: GraphClass {
+        family: "yunet",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "49e2218227792b61ac4f40a1c7ef7185e398cfc365df0fd544691d337cc0a433",
+    )),
     cut: None,
 };
 
@@ -273,6 +270,39 @@ fn candidates_and_keypoints(decoder: DecoderKind, side: u32) -> (u64, u64) {
         DecoderKind::Palm(spec) => (spec.anchors(side).unwrap_or(0), u64::from(spec.keypoints)),
         DecoderKind::Hand(spec) => (1, u64::from(spec.keypoints)),
     }
+}
+
+/// **What a graph file is to a detector profile** (ADR-0070 extended to `onnx-graph`): a file is recognised by its structure,
+/// never by its bytes' checksum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// A graph of the profile's class: loaded cut where the profile has a cut, with a byte input where a backend's row says so.
+    Export,
+    /// The export as the profile's cut leaves it ([`Profile::cut_structure`]).
+    Cut,
+    /// The file loaded with a byte input ([`Profile::byte_structure`]): its input is the canvas's bytes
+    /// ([`InputElement::Byte`]), which its own first nodes normalise.
+    Bytes,
+}
+
+/// **A detector profile and what a graph is to it.**
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Profiled {
+    pub profile: &'static Profile,
+    pub form: Form,
+}
+
+/// **The profile of `profiles` a graph of `structure` is served by, and what the graph is to it**: the first that lists the
+/// graph's class or one of its forms. `None` for a graph none lists: it runs raw.
+#[must_use]
+pub fn served_by(structure: &GraphStructure, profiles: &[&'static Profile]) -> Option<Profiled> {
+    let class = recognise(structure, GRAPH_CLASSES).ok();
+    let digest = structure.digest();
+    profiles.iter().find_map(|profile| {
+        profile
+            .form_of(class, &digest)
+            .map(|form| Profiled { profile, form })
+    })
 }
 
 impl Profile {
@@ -322,27 +352,19 @@ impl Profile {
             + anchors * (detection + detection_points)
     }
 
-    /// Whether this profile is checked for the model file with this SHA-256 (decision S4-17): a listed file, a listed
-    /// file with the byte input, or an export this profile's cut is made in.
+    /// **What the graph of `class` (where it is of one) and structure digest `digest` is to this profile**: its export, the
+    /// export cut, or the file loaded with a byte input; `None` for a graph that is none of them.
     #[must_use]
-    pub fn applies_to(&self, sha256: &[u8; 32]) -> bool {
-        self.fingerprints.iter().any(|f| f == sha256)
-            || self.takes_bytes(sha256)
-            || self.cut_of(sha256).is_some()
-    }
-
-    /// The cut the model file with this SHA-256 is loaded with: this profile's, where the file is one of its sources.
-    #[must_use]
-    pub fn cut_of(&self, sha256: &[u8; 32]) -> Option<&'static crate::cut_graph::GraphCut> {
-        self.cut
-            .filter(|cut| cut.sources.iter().any(|source| source == sha256))
-    }
-
-    /// Whether the model file with this SHA-256 is a listed file with the byte input: its input
-    /// is the canvas's bytes ([`InputElement::Byte`]), which its own first nodes normalise.
-    #[must_use]
-    pub fn takes_bytes(&self, sha256: &[u8; 32]) -> bool {
-        self.byte_fingerprints.iter().any(|f| f == sha256)
+    pub fn form_of(&self, class: Option<GraphClass>, digest: &[u8; 32]) -> Option<Form> {
+        if class == Some(self.class) {
+            Some(Form::Export)
+        } else if self.cut_structure.as_ref() == Some(digest) {
+            Some(Form::Cut)
+        } else if self.byte_structure.as_ref() == Some(digest) {
+            Some(Form::Bytes)
+        } else {
+            None
+        }
     }
 
     /// `ProfilePorts` at load (§5): the graph's declared output ports must equal the profile's in
@@ -619,66 +641,6 @@ impl Profile {
     }
 }
 
-/// The retained census file SHA-256 for the PP-OCRv5 mobile detector (`ilaylow/PP_OCRv5_mobile_onnx@f97b337b`).
-const PPOCR_DET_SOURCE: [u8; 32] = [
-    0x1e, 0xb7, 0xb4, 0xf7, 0xab, 0x65, 0x7e, 0xbd, 0x1c, 0x66, 0xd5, 0xf7, 0x9b, 0xca, 0x74, 0x97,
-    0xf2, 0x97, 0x68, 0xa2, 0xe3, 0xc1, 0x5e, 0x52, 0xda, 0xec, 0xbb, 0xa1, 0xa8, 0xe4, 0xa0, 0x39,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const PPOCR_DET_BYTES: [u8; 32] = [
-    0x3c, 0x36, 0x9c, 0xa8, 0x7e, 0x72, 0x06, 0x14, 0x13, 0xe1, 0xb1, 0x71, 0x97, 0xfd, 0x45, 0xd2,
-    0xfc, 0x54, 0xec, 0x55, 0xea, 0xd0, 0x97, 0x56, 0x70, 0x40, 0xde, 0x88, 0x87, 0x24, 0x1b, 0x98,
-];
-
-/// The retained census file SHA-256 for scrfd.
-const SCRFD_SOURCE: [u8; 32] = [
-    0x5e, 0x44, 0x47, 0xf5, 0x02, 0x45, 0xbb, 0xd7, 0x96, 0x6b, 0xd6, 0xc0, 0xfa, 0x52, 0x93, 0x8c,
-    0x61, 0x47, 0x4a, 0x04, 0xec, 0x7d, 0xef, 0x48, 0x75, 0x36, 0x68, 0xa9, 0xd8, 0xb4, 0xea, 0x3a,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const SCRFD_BYTES: [u8; 32] = [
-    0x79, 0x6a, 0x50, 0x11, 0x94, 0xeb, 0xa0, 0x9a, 0x93, 0x28, 0x80, 0xdd, 0x72, 0x6f, 0x18, 0x07,
-    0xda, 0x33, 0x70, 0xdc, 0x4c, 0x14, 0xe2, 0x0c, 0xd1, 0x66, 0xe1, 0x80, 0xae, 0x0d, 0x7f, 0x2f,
-];
-
-/// The retained census file SHA-256 for yolo-face.
-const YOLO_FACE_SOURCE: [u8; 32] = [
-    0x2d, 0xfe, 0x14, 0x17, 0x1f, 0x5b, 0x76, 0xa0, 0x5f, 0x9b, 0xcf, 0x0d, 0xac, 0x7f, 0x94, 0xb7,
-    0xbf, 0xf4, 0x41, 0x6b, 0x1f, 0x29, 0xef, 0xf7, 0xc9, 0xef, 0x58, 0x30, 0xf5, 0x1c, 0x57, 0x19,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const YOLO_FACE_BYTES: [u8; 32] = [
-    0x81, 0x1d, 0x1d, 0x85, 0x68, 0x55, 0xf9, 0xa1, 0x16, 0x5a, 0x3d, 0x87, 0x80, 0x22, 0x51, 0xb3,
-    0xcd, 0x38, 0x84, 0x91, 0x74, 0xa5, 0x28, 0x4f, 0xdf, 0x6e, 0xd1, 0xee, 0x18, 0x84, 0xbe, 0x94,
-];
-
-/// The retained census file SHA-256 for yolo-pose.
-const YOLO_POSE_SOURCE: [u8; 32] = [
-    0x04, 0xf6, 0xd2, 0x41, 0x62, 0x66, 0xf2, 0xab, 0xa6, 0xc5, 0xba, 0x8b, 0x26, 0xde, 0x33, 0xed,
-    0x9e, 0xba, 0x32, 0x79, 0xf9, 0x72, 0xac, 0x02, 0xe3, 0x3f, 0x9f, 0x13, 0x66, 0x54, 0x75, 0x86,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const YOLO_POSE_BYTES: [u8; 32] = [
-    0xc4, 0x73, 0x68, 0xe1, 0xc3, 0xb0, 0x78, 0xb0, 0x1d, 0xb5, 0x53, 0xae, 0xdf, 0xcc, 0x47, 0x7a,
-    0x46, 0xe9, 0xc8, 0x0e, 0x13, 0xed, 0x30, 0x61, 0x2e, 0x81, 0xcd, 0x3c, 0x41, 0xab, 0x67, 0xad,
-];
-
-/// The retained census file SHA-256 for yolox.
-const YOLOX_SOURCE: [u8; 32] = [
-    0x42, 0x7c, 0xc3, 0x66, 0xd3, 0x4e, 0x27, 0xff, 0x7a, 0x03, 0xe2, 0x89, 0x9b, 0x5e, 0x36, 0x71,
-    0x42, 0x5c, 0x26, 0x2e, 0xa2, 0x29, 0x1f, 0x88, 0xbb, 0x94, 0x2b, 0xc1, 0xcc, 0x70, 0xb0, 0xf7,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const YOLOX_BYTES: [u8; 32] = [
-    0xea, 0xb2, 0x13, 0xe9, 0x82, 0xb4, 0x37, 0xb0, 0x01, 0x07, 0x73, 0x7c, 0xe3, 0xa8, 0x25, 0x1b,
-    0x54, 0x05, 0x8f, 0x5a, 0x6f, 0x85, 0x55, 0x55, 0x2c, 0x34, 0x9d, 0xf4, 0x8a, 0xc9, 0xbb, 0xe0,
-];
-
 /// SCRFD's static rank-two ports from the original buffalo_s ONNX capture.
 const SCRFD_PORT_SPECS: [PortSpec; 9] = [
     PortSpec {
@@ -746,8 +708,14 @@ pub const SCRFD: Profile = Profile {
     score_threshold: 0.5,
     iou_threshold: 0.4,
     ports: &SCRFD_PORT_SPECS,
-    fingerprints: &[SCRFD_SOURCE],
-    byte_fingerprints: &[SCRFD_BYTES],
+    class: GraphClass {
+        family: "scrfd",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "f1938df2d538be359fa64ef35cc1d495aa1f3a4147f8b821af656ec3960f8c43",
+    )),
     cut: None,
 };
 
@@ -783,8 +751,14 @@ pub const PPOCR_DET: Profile = Profile {
         name: "fetch_name_0",
         dims: &[1, 1, 960, 960],
     }],
-    fingerprints: &[PPOCR_DET_SOURCE],
-    byte_fingerprints: &[PPOCR_DET_BYTES],
+    class: GraphClass {
+        family: "ppocr-det",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "c29dfd989281ff5a41e03ff0ac4f4f9373f826d60548b66ba76c674bf6376bcb",
+    )),
     cut: None,
 };
 
@@ -822,8 +796,14 @@ pub const YOLO_FACE: Profile = Profile {
         name: "output0",
         dims: &[1, 5, 8400],
     }],
-    fingerprints: &[YOLO_FACE_SOURCE],
-    byte_fingerprints: &[YOLO_FACE_BYTES],
+    class: GraphClass {
+        family: "yolo-face",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "d262b2b56a68bf23be82136e1e575e8ad4ed4f0e5f727cb7e36f2bebf051a239",
+    )),
     cut: None,
 };
 
@@ -861,8 +841,14 @@ pub const YOLO_POSE: Profile = Profile {
         name: "output0",
         dims: &[1, 56, 8400],
     }],
-    fingerprints: &[YOLO_POSE_SOURCE],
-    byte_fingerprints: &[YOLO_POSE_BYTES],
+    class: GraphClass {
+        family: "yolo-pose",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "4b67a62e4cb03ab7be093632fcb8221dbad102b2431e720cad0b74c3e95fec37",
+    )),
     cut: None,
 };
 
@@ -897,8 +883,14 @@ pub const YOLOX: Profile = Profile {
         name: "output",
         dims: &[1, 3549, 85],
     }],
-    fingerprints: &[YOLOX_SOURCE],
-    byte_fingerprints: &[YOLOX_BYTES],
+    class: GraphClass {
+        family: "yolox",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "f1665f63735ebfe6cac337336537952488efee841be0250d8aa28c11c3eda16b",
+    )),
     cut: None,
 };
 
@@ -922,19 +914,6 @@ pub const YOLOX_PERSONS_PROFILE: Profile = Profile {
     score_threshold: 0.3,
     ..YOLOX
 };
-
-/// `enet_b0_8_best_afew.onnx`, the HSEmotion file of TentaFlow (`HSE-asavchenko/face-emotion-recognition`,
-/// `models/affectnet_emotions/onnx`).
-const HSEMOTION_SOURCE: [u8; 32] = [
-    0x7a, 0xa2, 0xea, 0x31, 0xc1, 0x31, 0x1f, 0x4f, 0x8a, 0xa9, 0xd3, 0xfd, 0xb0, 0x85, 0xd4, 0x18,
-    0xdd, 0x4e, 0x7a, 0x48, 0xc4, 0xb9, 0xed, 0x41, 0xdf, 0x8c, 0x04, 0x4f, 0x91, 0xd0, 0x21, 0x3f,
-];
-
-/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const HSEMOTION_BYTES: [u8; 32] = [
-    0x76, 0x03, 0x8a, 0x03, 0x6b, 0xfb, 0x14, 0xf6, 0x2e, 0x99, 0x16, 0xc0, 0x8e, 0xc1, 0xd0, 0xe2,
-    0x39, 0xcc, 0x07, 0x7c, 0x48, 0x90, 0x55, 0xb7, 0xb5, 0xb7, 0x06, 0x35, 0x61, 0xb6, 0xcc, 0xca,
-];
 
 /// HSEmotion's one output: the scores of the eight AffectNet classes.
 const HSEMOTION_PORT_SPECS: [PortSpec; 1] = [PortSpec {
@@ -984,29 +963,16 @@ pub const HSEMOTION: Profile = Profile {
     score_threshold: 0.0,
     iou_threshold: 1.0,
     ports: &HSEMOTION_PORT_SPECS,
-    fingerprints: &[HSEMOTION_SOURCE],
-    byte_fingerprints: &[HSEMOTION_BYTES],
+    class: GraphClass {
+        family: "hsemotion",
+        revision: 1,
+    },
+    cut_structure: None,
+    byte_structure: Some(listed_digest(
+        "0b5ff9787504c74adcfdc52d43379094f4c5b8f0c2cd273f2741f92d5a69830c",
+    )),
     cut: None,
 };
-
-/// MoveNet lightning's export (`movenet_singlepose_lightning`, opset 11, `int32` `[1, 192, 192, 3]` in, `[1, 1, 17, 3]` out), the
-/// file of TentaFlow's gesture pipeline.
-const MOVENET_EXPORT: [u8; 32] = [
-    0x1a, 0xd4, 0xf8, 0xd6, 0xc2, 0xf7, 0x76, 0xa9, 0x96, 0x7d, 0xb3, 0x99, 0x3c, 0x9c, 0xa7, 0x40,
-    0xbc, 0x35, 0x01, 0x04, 0xf9, 0xd3, 0x7c, 0x15, 0x1d, 0xc1, 0x83, 0xfc, 0x29, 0xa4, 0x64, 0xad,
-];
-
-/// The SHA-256 of that export cut by [`MOVENET_CUT`].
-const MOVENET_SOURCE: [u8; 32] = [
-    0x50, 0x4f, 0xd8, 0x97, 0xea, 0x25, 0x93, 0x17, 0x04, 0x5d, 0x9a, 0x40, 0xbb, 0x2b, 0xe9, 0x1e,
-    0xa9, 0xca, 0x74, 0xcf, 0xe0, 0x6d, 0xfd, 0xad, 0xcd, 0x40, 0x6a, 0x24, 0x3a, 0xc2, 0x98, 0x57,
-];
-
-/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const MOVENET_BYTES: [u8; 32] = [
-    0xa2, 0x6e, 0x3e, 0x9a, 0xda, 0xae, 0x51, 0xf0, 0xf3, 0x41, 0x8b, 0xac, 0xff, 0x80, 0x4a, 0x14,
-    0x75, 0x87, 0x02, 0xce, 0xe4, 0x69, 0xbb, 0x73, 0x8a, 0xd3, 0x18, 0xc8, 0x5d, 0x13, 0x94, 0x46,
-];
 
 const MOVENET_PORT_SPECS: [PortSpec; 4] = [
     PortSpec {
@@ -1031,7 +997,6 @@ const MOVENET_PORT_SPECS: [PortSpec; 4] = [
 /// and the four maps of [`crate::centre_pose`]. Before it the export casts and normalises an `int32` image and moves its channels;
 /// after it the export decodes (an `ArgMax` over a flattened map, `GatherND` by computed cells). Both are this profile's stages.
 pub const MOVENET_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
-    sources: &[MOVENET_EXPORT],
     input: PortSpec {
         name: "StatefulPartitionedCall/center_net_mobile_net_v2fpn_feature_extractor/model_1/model/Conv1/Conv2D__7:0",
         dims: &[1, 3, 192, 192],
@@ -1073,29 +1038,18 @@ pub const MOVENET: Profile = Profile {
     score_threshold: 0.2,
     iou_threshold: 1.0,
     ports: &MOVENET_PORT_SPECS,
-    fingerprints: &[MOVENET_SOURCE],
-    byte_fingerprints: &[MOVENET_BYTES],
+    class: GraphClass {
+        family: "movenet",
+        revision: 1,
+    },
+    cut_structure: Some(listed_digest(
+        "0a04acedc800adfaf67e1e0feb302b32f6c4fab453f87f0d69508b7721a13f9e",
+    )),
+    byte_structure: Some(listed_digest(
+        "5fd0fa546157efedeb799d8ebd71a71d15fa7b9260da065a47a44410df887ff7",
+    )),
     cut: Some(&MOVENET_CUT),
 };
-
-/// MediaPipe's palm detector as the OpenCV zoo exports it (`palm_detection_mediapipe_2023feb.onnx`, float `[1, 192, 192, 3]` in), the
-/// file of TentaFlow's gesture pipeline.
-const PALM_EXPORT: [u8; 32] = [
-    0x78, 0xff, 0x51, 0xc3, 0x84, 0x96, 0xb7, 0xfc, 0x8b, 0x8e, 0xbd, 0xb6, 0xcc, 0x8c, 0x1a, 0xbb,
-    0x02, 0xfa, 0x6c, 0x38, 0x42, 0x7c, 0x68, 0x48, 0x25, 0x4c, 0xda, 0xba, 0x57, 0xfc, 0xce, 0x7c,
-];
-
-/// The SHA-256 of that export cut by [`PALM_CUT`].
-const PALM_SOURCE: [u8; 32] = [
-    0x73, 0x47, 0x3a, 0x77, 0xcd, 0x56, 0x1e, 0xb1, 0x52, 0xba, 0x9b, 0x00, 0xed, 0x7e, 0xa8, 0x0d,
-    0x17, 0xd5, 0xb8, 0x8e, 0x59, 0x47, 0x5b, 0xbd, 0x7f, 0xc8, 0xc9, 0xd1, 0x8b, 0xc7, 0x82, 0x07,
-];
-
-/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const PALM_BYTES: [u8; 32] = [
-    0xc4, 0x2a, 0x91, 0xab, 0x9d, 0xbf, 0x84, 0x2b, 0xa0, 0xa6, 0xe7, 0x85, 0x96, 0xc4, 0x68, 0xb1,
-    0xa5, 0x68, 0x1c, 0xe3, 0x86, 0x64, 0xf3, 0x80, 0xc8, 0xb6, 0xd1, 0xf5, 0x7c, 0xc7, 0xb9, 0x71,
-];
 
 const PALM_PORT_SPECS: [PortSpec; 2] = [
     PortSpec {
@@ -1111,7 +1065,6 @@ const PALM_PORT_SPECS: [PortSpec; 2] = [
 /// **The palm detector's cut**: the device is handed the network from the first convolution's input (the image normalised, planes
 /// first) to the export's two outputs; the export's own first node, the transpose of an NHWC image, is the profile's stage.
 pub const PALM_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
-    sources: &[PALM_EXPORT],
     input: PortSpec {
         name: "model_1/model/batch_normalization/FusedBatchNormV3;model_1/model/depthwise_conv2d_3/depthwise;model_1/model/conv2d/Conv2D1__60:0",
         dims: &[1, 3, 192, 192],
@@ -1161,29 +1114,18 @@ pub const MEDIAPIPE_PALM: Profile = Profile {
     score_threshold: 0.5,
     iou_threshold: 0.3,
     ports: &PALM_PORT_SPECS,
-    fingerprints: &[PALM_SOURCE],
-    byte_fingerprints: &[PALM_BYTES],
+    class: GraphClass {
+        family: "palm",
+        revision: 1,
+    },
+    cut_structure: Some(listed_digest(
+        "8586d068d337465e4d1db476503a290bd635e4f3b28f283f34c09e01d67d9123",
+    )),
+    byte_structure: Some(listed_digest(
+        "cadf46ae655a3040b4e747d3910b3e58c9de918a05fb62436de4c9f6c2971933",
+    )),
     cut: Some(&PALM_CUT),
 };
-
-/// MediaPipe's hand landmark model as the OpenCV zoo exports it (`handpose_estimation_mediapipe_2023feb.onnx`, float
-/// `[1, 224, 224, 3]` in), the file of TentaFlow's gesture pipeline.
-const HAND_EXPORT: [u8; 32] = [
-    0xdb, 0x08, 0x98, 0xae, 0x71, 0x7b, 0x76, 0xb0, 0x75, 0xd9, 0xbf, 0x56, 0x3a, 0xf3, 0x15, 0xb2,
-    0x95, 0x62, 0xe1, 0x1f, 0x8d, 0xf5, 0x02, 0x7a, 0x1e, 0xf0, 0x7b, 0x02, 0xbe, 0xf6, 0xd8, 0x1c,
-];
-
-/// The SHA-256 of that export cut by [`HAND_CUT`].
-const HAND_SOURCE: [u8; 32] = [
-    0xba, 0x77, 0x3a, 0xc5, 0xb7, 0x74, 0x4b, 0xb2, 0x89, 0x86, 0x8a, 0xde, 0xf6, 0x99, 0x34, 0xfb,
-    0x55, 0x94, 0xd8, 0x12, 0xa2, 0x83, 0xdc, 0x53, 0x3d, 0x31, 0x7d, 0x2e, 0xc4, 0x00, 0xb7, 0x15,
-];
-
-/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
-const HAND_BYTES: [u8; 32] = [
-    0xb7, 0x1c, 0x24, 0x8e, 0x48, 0x15, 0x6c, 0x8d, 0xc9, 0x7b, 0x9d, 0x00, 0xb1, 0x06, 0x9b, 0xd5,
-    0x91, 0x71, 0x55, 0x40, 0xa1, 0x36, 0x47, 0x7d, 0x60, 0x2f, 0x96, 0x25, 0x2f, 0xf3, 0xa0, 0xbf,
-];
 
 const HAND_PORT_SPECS: [PortSpec; 2] = [
     PortSpec {
@@ -1200,7 +1142,6 @@ const HAND_PORT_SPECS: [PortSpec; 2] = [
 /// first) to the keypoints and the presence; the export's transpose of an NHWC image is the profile's stage, and its handedness and
 /// world keypoints, which TentaFlow does not read, are left out.
 pub const HAND_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
-    sources: &[HAND_EXPORT],
     input: PortSpec {
         name: "model_1/model/re_lu/Relu6;model_1/model/batch_normalization/FusedBatchNormV3;model_1/model/batch_normalization_1/FusedBatchNormV3;model_1/model/depthwise_conv2d/depthwise;model_1/model/conv2d_9/Conv2D;model_1/model/conv2d/Conv2D__102:0",
         dims: &[1, 3, 224, 224],
@@ -1240,8 +1181,16 @@ pub const MEDIAPIPE_HAND: Profile = Profile {
     score_threshold: 0.5,
     iou_threshold: 1.0,
     ports: &HAND_PORT_SPECS,
-    fingerprints: &[HAND_SOURCE],
-    byte_fingerprints: &[HAND_BYTES],
+    class: GraphClass {
+        family: "hand",
+        revision: 1,
+    },
+    cut_structure: Some(listed_digest(
+        "0413759911769cac5a39b3fbbe1bfba7238853b37e2641267625eb7fcc9d3f4c",
+    )),
+    byte_structure: Some(listed_digest(
+        "6b2b1516546431857d2e7c096651f8ab7506a8a694ca6bda038618e5166e24ae",
+    )),
     cut: Some(&HAND_CUT),
 };
 
@@ -1335,10 +1284,25 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_is_fixed_to_its_file() {
-        assert!(YUNET.applies_to(&YUNET_2023MAR));
-        let mut other = YUNET_2023MAR;
-        other[31] ^= 1;
-        assert!(!YUNET.applies_to(&other));
+    fn a_profile_names_its_class_and_its_forms() {
+        let digest = [7; 32];
+        assert_eq!(
+            YUNET.form_of(Some(YUNET.class), &digest),
+            Some(Form::Export)
+        );
+        assert_eq!(YUNET.form_of(None, &digest), None);
+        let other = GraphClass {
+            family: "yunet",
+            revision: 2,
+        };
+        assert_eq!(YUNET.form_of(Some(other), &digest), None);
+        let listed = Profile {
+            cut_structure: Some([1; 32]),
+            byte_structure: Some([2; 32]),
+            ..YUNET
+        };
+        assert_eq!(listed.form_of(None, &[1; 32]), Some(Form::Cut));
+        assert_eq!(listed.form_of(None, &[2; 32]), Some(Form::Bytes));
+        assert_eq!(listed.form_of(None, &[3; 32]), None);
     }
 }
