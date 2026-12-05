@@ -561,6 +561,24 @@ impl SeatLanes {
             .sum()
     }
 
+    /// **What a restore of an image of `[0, end)` into the empty seat `seat` maps**, lane by lane: each lane's region and
+    /// the positions from the head the image begins it at ([`Self::image_heads`]) through the range's last block, the
+    /// blocks [`Self::image_runs`] claims; together [`Self::image_blocks`]. One lane: the seat's `end` on its block grid.
+    #[must_use]
+    pub fn image_room(&self, seat: usize, end: usize) -> Vec<(usize, usize)> {
+        let blocks = end.div_ceil(self.block);
+        self.image_heads(end)
+            .into_iter()
+            .enumerate()
+            .map(|(lane, head)| {
+                (
+                    self.region(seat, lane),
+                    blocks.saturating_sub(head) * self.block,
+                )
+            })
+            .collect()
+    }
+
     /// **The runs of seat `seat`'s blocks an image of `[0, end)` holds** (ADR-0013 amendment of 2026-12-05, ring images):
     /// lane by lane in lane order, each lane's blocks from its head ([`Self::image_heads`]) to the range's last block,
     /// as `(first physical block, count)` runs; the image's bytes walk them in this order.

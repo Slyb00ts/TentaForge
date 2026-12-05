@@ -1287,7 +1287,9 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// host memory, then gives the seat's blocks and promise back. On a seat that cannot rewind the
     /// park is the backend's whole seat — its key/value blocks and its recurrent state at exactly
     /// `positions` (group 16 on such a seat, ADR-0055 decision 2); on one that rewinds it is the
-    /// key/value prefix rounded up to [`Self::swap_block_positions`].
+    /// key/value prefix rounded up to [`Self::swap_block_positions`], but on one whose handles attach
+    /// only at their own end ([`Self::attaches_at_own_end`]: a ring keeps only the window behind its
+    /// end), where it is exactly `positions`, the window of `P` and not of the rounded end.
     ///
     /// `Ok(false)` — no store, no room in it, a backend that keeps no copy of such a seat — changed
     /// nothing. A release refused after a park that landed gives the parked copy back and is the
@@ -1307,7 +1309,11 @@ pub trait ModelStepExecutor: fmt::Debug {
             if block == 0 {
                 return Ok(false);
             }
-            positions.div_ceil(block).saturating_mul(block)
+            if self.attaches_at_own_end() {
+                positions
+            } else {
+                positions.div_ceil(block).saturating_mul(block)
+            }
         } else {
             positions
         };

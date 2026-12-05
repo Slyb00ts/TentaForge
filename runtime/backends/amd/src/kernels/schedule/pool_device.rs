@@ -1403,6 +1403,20 @@ pub(crate) fn room_for_pass<E: AmdPoolEngine>(
     SeatPool::card_room_for(&mut AmdPoolHost(engine), seat, position, reach, writes)
 }
 
+/// **Makes the card's room for an image restored into the empty `seat`**, each lane from the head the image begins it
+/// at (`SeatPool::card_room_for_image`, the room `SeatLanes::image_runs` then maps): a restore or an import of a seat of
+/// ring lanes, which an empty seat's origins would otherwise ask over every lane from position zero.
+///
+/// # Errors
+/// The room short, or a backing, drain, copy or row the card refuses.
+pub(crate) fn room_for_image<E: AmdPoolEngine>(
+    engine: &mut E,
+    seat: usize,
+    end: usize,
+) -> io::Result<()> {
+    SeatPool::card_room_for_image(&mut AmdPoolHost(engine), seat, end)
+}
+
 /// **Makes the blocks a pass writes the card's, for every seat of it that rewinds**
 /// (`SeatPool::write_ready_before_step`, ADR-0069's amendment of 2026-11-25, decision 2):
 /// `seat` at `position` and every other member of the pass at its own base (`writes`), asked

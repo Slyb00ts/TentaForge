@@ -8848,7 +8848,7 @@ impl NativePrefillEngine {
     ) -> io::Result<ClaimedCopy> {
         // **a seat of ring lanes moves by its lanes' image** (ADR-0013 amendment of 2026-12-05, ring images): each lane's
         // blocks from its head, lane by lane, a whole seat from position zero (a graft onto a seat that holds blocks
-        // carries no ring); a pool of ring lanes cuts no store or tier, so nothing below the card is asked
+        // carries no ring), below the card asked as a seat of one lane is, over every lane
         let runs = if self.pool.lanes.lanes() > 1 {
             self.claim_lane_runs(now_at, positions, direction)?
         } else {
@@ -8928,6 +8928,38 @@ impl NativePrefillEngine {
             ));
         }
         let seat = self.active_sequence.index();
+        // (the guards of a seat of one lane, `claim_region_runs`, over the seat's lanes: the shared roads read a seat as
+        // its lane regions, `SeatLanes::lane_regions`)
+        if self.pool.staged_seat() == Some(seat) {
+            return Err(io::Error::other(format!(
+                "seat {seat} is staged from the disk tier: a copy by the card reads none of its \
+                 blocks there"
+            )));
+        }
+        // (a restore claims the empty seat's lanes each from the image's head, so its room is asked the same way: an
+        // empty seat's origins are zero until `image_runs` sets them)
+        if claims(direction) && self.pool.table.has_store() {
+            crate::kernels::schedule::room_for_image(self, seat, positions)?;
+        }
+        if self.holds_disk_tier() {
+            if !claims(direction) {
+                crate::kernels::schedule::rise_for_pass(self, &[seat])?;
+            }
+            let mut deep = 0;
+            for (region, _) in self.pool.lanes.lane_regions(seat) {
+                deep += self
+                    .pool
+                    .table
+                    .deep_held(region)
+                    .map_err(io::Error::other)?;
+            }
+            if deep > 0 {
+                return Err(io::Error::other(format!(
+                    "seat {seat} holds {deep} blocks on the disk tier: a copy by the card reads \
+                     none of them"
+                )));
+            }
+        }
         let (rows, runs): tenta_pool_runtime::ImageRuns = {
             let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
             let tenta_cache::kv_table::KvTable::Whole(table) = table else {
@@ -15638,6 +15670,50 @@ mod dense_room_tests {
             .unwrap_or_else(|| panic!("`{signature}` is in this file"));
         let rest = &source[from..];
         rest[..rest.find("\n    }\n").expect("its end")].to_owned()
+    }
+
+    /// **A ring seat's image copy asks below the card as a seat of one lane does, over every lane** (road 4 of
+    /// ADR-0069's amendment of 2026-12-05, the review of 52a604af0): `claim_lane_runs` refuses the staged seat, asks a
+    /// restore's room by the image's lanes from their heads (`room_for_image`, never the seat from position zero), and
+    /// raises a capture's deep blocks and refuses a lane still on the tier, all before the lanes' runs are asked; and
+    /// `claim_region_runs` keeps its own guards. A text pin: the guards' effects need a card and a tier.
+    ///
+    /// **Mutation caught:** a guard left out, the room asked by `room_for_pass`, or the deep count of the seat's first
+    /// region alone.
+    #[test]
+    fn a_ring_seats_image_copy_asks_below_the_card_over_every_lane() {
+        let source = production();
+        let lane = body(&source, "fn claim_lane_runs(");
+        let flat = lane
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(" .", ".");
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in claim_lane_runs: {flat}"))
+        };
+        let staged = at("if self.pool.staged_seat() == Some(seat) {");
+        let room = at("if claims(direction) && self.pool.table.has_store() { \
+             crate::kernels::schedule::room_for_image(self, seat, positions)?; }");
+        let rise = at("if self.holds_disk_tier() { if !claims(direction) { \
+             crate::kernels::schedule::rise_for_pass(self, &[seat])?; }");
+        let deep = at(
+            "for (region, _) in self.pool.lanes.lane_regions(seat) { deep += self.pool.table.deep_held(region)",
+        );
+        let refused = at("if deep > 0 { return Err(");
+        let runs = at(".image_runs(table, seat, positions, claims(direction))");
+        assert!(staged < room && room < rise && rise < deep && deep < refused && refused < runs);
+        assert!(!flat.contains("room_for_pass"));
+        let region = body(&source, "fn claim_region_runs(");
+        let flat = region.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "if self.pool.staged_seat() == Some(seat) {",
+            "crate::kernels::schedule::room_for_pass(self, seat, now_at, now_at + positions, &[])?;",
+            "crate::kernels::schedule::rise_for_pass(self, &[seat])?;",
+        ] {
+            assert!(flat.contains(needle), "`{needle}` in claim_region_runs");
+        }
     }
 
     /// **A dense prompt's reach is every chunk it is cut into** ([`dense_prompt_reach`]), as

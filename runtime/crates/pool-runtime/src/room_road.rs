@@ -295,7 +295,6 @@ impl SeatPool {
         if !host.pool_mut().table.has_store() {
             return Ok(());
         }
-        let (started, spilling) = (Instant::now(), host.pool_mut().kv_use.spilling);
         // **the seat's regions, each from its own first position** (`SeatLanes::lane_regions`; one lane: the seat, as
         // it was), and every member of the batch's the same way
         let (asking, writes) = {
@@ -322,7 +321,45 @@ impl SeatPool {
                 .collect();
             (asking, writes)
         };
-        let answer = Self::card_room_for_timed(host, seat, &asking, &writes);
+        Self::card_room_asked(host, seat, reach, &asking, &writes)
+    }
+
+    /// **Makes the card's room for an image of seat `seat`'s `[0, end)` restored into it** (a restore or an import of a
+    /// seat of ring lanes, ADR-0069 amendment of 2026-12-05, road 4): [`Self::card_room_for`] over each lane's blocks
+    /// from the head the image begins it at ([`SeatLanes::image_room`], one definition with the image's own runs), not
+    /// over every lane from position zero, which an empty seat's origins would ask: the rings at their window, the room
+    /// asked [`SeatLanes::image_blocks`]. One lane: the seat from zero, as [`Self::card_room_for`] asks it.
+    ///
+    /// # Errors
+    /// As [`Self::card_room_for`].
+    pub fn card_room_for_image<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        end: usize,
+    ) -> Result<(), H::Error> {
+        if !host.pool_mut().table.has_store() {
+            return Ok(());
+        }
+        let asking: Vec<(usize, usize, usize)> = host
+            .pool_mut()
+            .lanes
+            .image_room(seat, end)
+            .into_iter()
+            .map(|(region, positions)| (region, 0, positions))
+            .collect();
+        Self::card_room_asked(host, seat, end, &asking, &[])
+    }
+
+    /// [`Self::card_room_for`] over the regions it asks, timed: a room that took past 20 ms is said.
+    fn card_room_asked<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        reach: usize,
+        asking: &[(usize, usize, usize)],
+        writes: &[(usize, usize)],
+    ) -> Result<(), H::Error> {
+        let (started, spilling) = (Instant::now(), host.pool_mut().kv_use.spilling);
+        let answer = Self::card_room_for_timed(host, seat, asking, writes);
         let took = started.elapsed();
         if took > Duration::from_millis(20) {
             let (prefix, _) = device_facts(host);

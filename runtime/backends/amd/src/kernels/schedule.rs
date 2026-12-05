@@ -5484,7 +5484,8 @@ mod pool_device;
 pub(crate) use pool_device::{
     AmdArenas, AmdPoolDevice, AmdPoolEngine, AmdPoolFields, AmdPoolHost, AmdResolve, DRAFTER_RINGS,
     KfdSlots, RecordArena, SNAPSHOT_PAGES, STATE_RECORDS, amd_pool_constants, arena_geometry,
-    io_ordinary_busy, pool_refusal_error, rise_for_pass, room_for_pass, trim_shared_tail,
+    io_ordinary_busy, pool_refusal_error, rise_for_pass, room_for_image, room_for_pass,
+    trim_shared_tail,
 };
 
 /// **Retires the card's parked pieces and credits every retired one to its own account**

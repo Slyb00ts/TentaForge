@@ -33074,3 +33074,36 @@ fn a_ring_pools_host_store_is_its_full_lanes_window() {
         }
     }
 }
+
+/// **A seat whose handles attach only at their own end is parked at exactly `P`** (road 4 of ADR-0069's amendment of
+/// 2026-12-05): a ring keeps only the window behind its end, so its swap keeps the window of `P` and comes back standing
+/// there; a seat that rewinds otherwise is parked through `P` rounded up to the store's block, as before.
+///
+/// **Mutation caught:** the rounding kept for a ring seat, or dropped for every seat that rewinds.
+#[test]
+fn a_ring_seat_is_parked_at_its_own_end_and_any_other_seat_on_the_block_grid() {
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    for (at_own_end, parked) in [(false, 32), (true, 20)] {
+        let steps = ScriptedSteps::new(vec![0; 48]).parking();
+        let mut steps = if at_own_end {
+            steps.sharing_at_own_end()
+        } else {
+            steps
+        };
+        assert!(
+            crate::execute::ModelStepExecutor::swap_out_seat(&mut steps, slot, 20, 7)
+                .expect("swapped out"),
+            "at_own_end {at_own_end}"
+        );
+        assert_eq!(
+            steps.seat_log.first(),
+            Some(&("park", 0, parked)),
+            "at_own_end {at_own_end}"
+        );
+        assert_eq!(
+            crate::execute::ModelStepExecutor::swap_in_seat(&mut steps, slot, 7, 20)
+                .expect("swapped in"),
+            Some(20)
+        );
+    }
+}

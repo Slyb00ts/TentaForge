@@ -318,3 +318,36 @@ fn lane_roads_a_move_holds_every_lane_of_its_seat() {
         "filled under the move"
     );
 }
+
+/// **A restore's room is the image's blocks, each lane from its head** (road 4 of ADR-0069's amendment of 2026-12-05,
+/// the review of 52a604af0): the empty seat 0, a full lane and a ring of a 48-position window, is to take back an image
+/// of 128 positions on a full card. Its full lane takes 8 blocks and its ring the 3 from the image's head
+/// (`SeatLanes::image_room`, together `SeatLanes::image_blocks`): the idle seat 1 gives exactly those 11, not the 16 two
+/// lanes from position zero would ask.
+///
+/// **Mutation caught:** the room asked over every lane from position zero (`card_room_for` of the seat at 0 to 128), or
+/// a ring's room counted from block zero in `image_room`.
+#[test]
+fn lane_roads_a_restores_room_is_the_images_blocks_from_each_lanes_head() {
+    let mut host = two_lanes(
+        fresh([0, 0, 8, 8], Some(SpillRoad::Compute)),
+        [None, Some(48)],
+        &[],
+    );
+    host.pool.granted[0] = 128;
+    host.pool.granted[1] = 48;
+    assert_eq!(host.pool.table.free_blocks(), 0);
+    let lanes = &host.pool.lanes;
+    assert_eq!(lanes.image_room(0, 128), [(0, 128), (1, 48)]);
+    assert_eq!(lanes.image_blocks(128), 11);
+    SeatPool::card_room_for_image(&mut host, 0, 128).expect("room");
+    assert_eq!(
+        stored(&host, 2) + stored(&host, 3),
+        11,
+        "the idle seat gives the image's blocks"
+    );
+    assert_eq!(host.pool.table.free_blocks(), 11);
+    // one lane: the seat from zero, its end on the block grid
+    let one = SeatLanes::one(4, 16);
+    assert_eq!(one.image_room(2, 100), [(2, 112)]);
+}
