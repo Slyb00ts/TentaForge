@@ -101,6 +101,13 @@ fn refused(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason.into())
 }
 
+/// **A run the caller named wrong** (a run past what its seat holds, its served window, its promise or the
+/// vocabulary): refused before any effect, the request's `INVALID` (`kernels::schedule::StepRefused`); a pool or a
+/// table the engine itself laid out wrong stays [`refused`], a lost device (the review of the ring switch's fixes).
+fn caller_refused(reason: &str) -> io::Error {
+    crate::kernels::schedule::step_refused(refused(reason))
+}
+
 fn argument(error: crate::emitter::gemma4_program::Gemma4ArgumentError) -> io::Error {
     refused(error.0)
 }
@@ -131,7 +138,7 @@ impl Plane {
 /// **Whether a served Gemma 4 pool's sliding layers are rings of their window** (ADR-0069 amendment of 2026-12-05):
 /// off, the pool is one lane of every row ([`KvRows::one_lane`]), its arenas, table and pricing what they were before
 /// the lanes; on, the model's lanes ([`KvRows::lanes`]). The one switch of the series' engine side.
-pub(crate) const GEMMA4_RINGS: bool = false;
+pub(crate) const GEMMA4_RINGS: bool = true;
 
 /// **The lanes a served Gemma 4 pool is laid out by** ([`GEMMA4_RINGS`]): the one definition the pool's cut, the
 /// program, the table and the pricing read.
@@ -1191,6 +1198,11 @@ impl Gemma4Engine {
         &self.rows
     }
 
+    /// **The lanes the caller lays the pool out by** ([`gemma4_lanes`]): an arena a lane's slot, a table a lane.
+    pub(crate) const fn lanes(&self) -> &KvLanes {
+        &self.lanes
+    }
+
     /// **The position promise** (the module's doc), before any effect: the pool laid out by [`Self::rows`], and every
     /// run's tokens inside the vocabulary, its first position at most what its seat holds and its last inside what the
     /// caller mapped.
@@ -1222,17 +1234,17 @@ impl Gemma4Engine {
                 ));
             }
             if run.tokens.is_empty() || run.first > run.held {
-                return Err(refused(
+                return Err(caller_refused(
                     "a Gemma 4 run of no token, or starting past what its seat holds",
                 ));
             }
             if run.first + run.tokens.len() > self.positions {
-                return Err(refused(
+                return Err(caller_refused(
                     "a Gemma 4 run past the served window its angle tables hold",
                 ));
             }
             if run.first + run.tokens.len() > run.mapped {
-                return Err(refused(
+                return Err(caller_refused(
                     "a Gemma 4 run past its seat's mapped blocks: the position promise is not held",
                 ));
             }
@@ -1241,7 +1253,7 @@ impl Gemma4Engine {
                 .iter()
                 .any(|token| *token as usize >= self.figures.vocabulary)
             {
-                return Err(refused("a Gemma 4 token past the vocabulary"));
+                return Err(caller_refused("a Gemma 4 token past the vocabulary"));
             }
         }
         Ok(())
@@ -2421,6 +2433,31 @@ impl Gemma4Engine {
 }
 
 #[cfg(test)]
+mod refusal_tests {
+    /// **Only a run the caller named wrong is the request's `INVALID`** (the review of the ring switch's fixes, Low): a
+    /// run past what its seat holds crosses as a refused step, a table the engine laid out wrong (two runs' rows
+    /// overlapping) as a lost device.
+    ///
+    /// **Mutation caught:** both through one helper.
+    #[test]
+    fn only_the_callers_run_is_invalid() {
+        use crate::plugin::error::{AmdPluginRefusal, device_refusal};
+        assert!(matches!(
+            device_refusal(&super::caller_refused(
+                "a Gemma 4 run of no token, or starting past what its seat holds"
+            )),
+            AmdPluginRefusal::StepRefused(_)
+        ));
+        assert!(matches!(
+            device_refusal(&super::refused(
+                "a Gemma 4 step names one seat twice: two runs' table rows overlap"
+            )),
+            AmdPluginRefusal::Device(_)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod wave_tests {
     use super::{
         GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, Gemma4Run, block_table_bytes,
@@ -2452,27 +2489,32 @@ mod wave_tests {
         }
     }
 
-    /// **With the rings off a Gemma 4 pool is the pool before the lanes** (ADR-0069 amendment of 2026-12-05, the
-    /// engine commit's condition): on every closed shape one lane of every row, a row's slot the row itself (the arena it
-    /// read before), the wave's row table one table, and the priced block table the bytes the cut's table writes for
-    /// the seats' regions.
+    /// **With the rings on a served Gemma 4 pool is laid out by its lanes** (ADR-0069 amendment of 2026-12-05, the
+    /// switch): on every closed shape the model's lanes, a full lane and a ring lane at least, every row read from a
+    /// slot of its lane within the lanes' width (an arena a slot, fewer arenas than rows), and the priced block table
+    /// the bytes the cut's table writes for the seats' lane regions.
     ///
-    /// **Mutation caught:** rings left on, a layer reading another arena than its row's, a row table priced for more
-    /// lanes than the pool holds, or a block table priced off what the cut writes.
+    /// **Mutation caught:** rings off, a row past the lanes' width, or a block table priced for the seats alone.
     #[test]
-    fn with_the_rings_off_a_gemma4_pool_is_the_pool_before_the_lanes() {
-        const { assert!(!GEMMA4_RINGS) };
+    fn with_the_rings_on_a_gemma4_pool_is_laid_out_by_its_lanes() {
+        const { assert!(GEMMA4_RINGS) };
         for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {
             let rows = KvRows::of(&shape).expect("rows");
             let lanes = gemma4_lanes(&rows);
-            assert_eq!((lanes.lanes().len(), lanes.width()), (1, rows.rows()));
+            assert_eq!(lanes, rows.lanes());
+            assert!(lanes.lanes().len() > 1);
+            assert!(lanes.lanes().iter().any(|lane| lane.window.is_none()));
+            assert!(lanes.lanes().iter().any(|lane| lane.window.is_some()));
+            assert!(lanes.width() < rows.rows());
             for row in 0..rows.rows() {
-                assert_eq!(lanes.of_row(row), Some((0, row)));
+                let (lane, slot) = lanes.of_row(row).expect("a lane");
+                assert!(lane < lanes.lanes().len() && slot < lanes.width());
             }
             for (seats, window) in [(1, 4_096), (8, 32_768), (32, 131_072)] {
+                let regions = seats * lanes.lanes().len();
                 let geometry =
-                    dense_geometry_of(seats, window, rows.row_elements()).expect("a geometry");
+                    dense_geometry_of(regions, window, rows.row_elements()).expect("a geometry");
                 let table = tenta_cache::BlockTable::pooled(geometry, 64).expect("a table");
                 assert_eq!(
                     block_table_bytes(seats, lanes.lanes().len(), window).expect("priced"),

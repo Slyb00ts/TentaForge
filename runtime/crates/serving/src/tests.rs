@@ -3227,6 +3227,9 @@ struct ScriptedSteps {
     /// **Its handles attach only at their own end with no store** (ABI 73, a ring's handles): what the plugin executor
     /// answers for a device declaring `prefix-at-own-end` and a model whose layers name a window.
     at_own_end: bool,
+    /// **Its seats stand only at their own end** (a ring seat's): what the plugin executor answers where the device
+    /// lays the model's windowed lanes out as rings.
+    ends_only: bool,
     /// How many drops the backend refuses before it takes them again (critic L5).
     refuse_drops: usize,
     /// **Whether it writes several seats' prompt chunks in one call** (ABI 30, ADR-0058), and every
@@ -3569,6 +3572,7 @@ impl ScriptedSteps {
             snapshot_in_pass: false,
             snapshot_cut_exact: false,
             at_own_end: false,
+            ends_only: false,
             refuse_drops: 0,
             packs_prefill: false,
             prefill_calls: Vec::new(),
@@ -4038,6 +4042,12 @@ impl ScriptedSteps {
     /// Stands for a model whose seats cannot be rewound — one that declares a recurrence.
     fn not_rewinding(mut self) -> Self {
         self.rewinds = false;
+        self
+    }
+
+    /// Its seats stand only at their own end: they rewind, but a cut behind the end gives the seat back.
+    fn standing_only_at_their_end(mut self) -> Self {
+        self.ends_only = true;
         self
     }
 
@@ -4616,6 +4626,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn seats_rewind(&self) -> bool {
         self.rewinds
+    }
+
+    fn seats_stand_only_at_their_end(&self) -> bool {
+        self.ends_only
     }
 
     fn import_missed_for_room(&self) -> bool {
@@ -10683,6 +10697,162 @@ fn a_seat_that_cannot_rewind_is_reused_whole_or_not_at_all() {
         ),
         PREFILL_CHUNK,
         "a model that can rewind stopped reusing the prefix it shares"
+    );
+}
+
+/// **A seat that stands only at its own end is reused whole or not at all** (the review of AMD's ring switch, High): a
+/// Gemma 4 seat laid out by its lanes keeps of each sliding lane only the window behind its end, so a cut behind it
+/// gives the whole seat back. Opening a regenerated turn after an answer longer than the window, the host cut the seat
+/// to the shared prefix, the device released it and answered the truncation, and the next prompt pass started past what
+/// the seat held: a lost device. Such a seat goes cold instead: emptied, and its answer the cold run's; a prompt that
+/// continues all of it still reuses all of it.
+///
+/// **Mutation caught:** `seats_cut_anywhere` answering `seats_rewind` alone: the diverging prompt reuses a chunk and
+/// the second request cuts the seat to it.
+#[test]
+fn a_seat_that_stands_only_at_its_end_is_reused_whole_or_not_at_all() {
+    use crate::ports::FlowRuntime;
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    let context = tenta_core_types::SecurityContextId::new(SECOND_CONTEXT).expect("a context");
+    let mut world =
+        ConcurrentWorld::over(ScriptedSteps::new(vec![0; 24]).standing_only_at_their_end())
+            .expect("a one-seat world over a model whose seats stand only at their end");
+    let first = run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let second = run_one(&mut world, &long_generation()).expect("the second request is answered");
+    assert_eq!(
+        second.reused_prefix_tokens(),
+        0,
+        "a seat that stands only at its end was cut back to a shorter prefix"
+    );
+    assert_eq!(
+        world.steps.borrow().truncations.last().copied(),
+        Some((0, 0)),
+        "the seat was not emptied before its prompt was prefilled"
+    );
+    assert_eq!(
+        second.committed_tokens(),
+        first.committed_tokens(),
+        "the cold seat answers what the first cold seat answered"
+    );
+    let held: Vec<u32> = (0..2 * PREFILL_CHUNK as u32).map(|at| at % 5).collect();
+    world
+        .runtime
+        .note_seat_residency(slot, crate::fixture::tenant(), context, held.clone());
+    let mut diverging = held[..PREFILL_CHUNK + 7].to_vec();
+    diverging.extend([4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+    assert_eq!(
+        world.runtime.reusable_prefix(
+            slot,
+            crate::fixture::tenant(),
+            context,
+            &diverging,
+            PREFILL_CHUNK
+        ),
+        0,
+        "a prompt that shares one chunk of two reused it on a seat that stands only at its end"
+    );
+    let mut continuing = held.clone();
+    continuing.extend([1, 2, 3]);
+    assert_eq!(
+        world.runtime.reusable_prefix(
+            slot,
+            crate::fixture::tenant(),
+            context,
+            &continuing,
+            PREFILL_CHUNK
+        ),
+        held.len(),
+        "a prompt that continues everything the seat holds did not reuse all of it"
+    );
+    // **off the grid** (the review of the ring switch's fixes): a turn's answer seldom ends on the chunk grid, and a
+    // continuing prompt still reuses all the seat holds, from its end and with no cut
+    let held: Vec<u32> = (0..2 * PREFILL_CHUNK as u32 + 13)
+        .map(|at| at % 5)
+        .collect();
+    world
+        .runtime
+        .note_seat_residency(slot, crate::fixture::tenant(), context, held.clone());
+    let mut continuing = held.clone();
+    continuing.extend([1, 2, 3]);
+    assert_eq!(
+        world.runtime.reusable_prefix(
+            slot,
+            crate::fixture::tenant(),
+            context,
+            &continuing,
+            PREFILL_CHUNK
+        ),
+        held.len(),
+        "a continuing prompt reused the seat only to the grid"
+    );
+}
+
+/// **A conversation's next turn on a seat that stands only at its end reuses all the seat holds** (the review of the
+/// ring switch's fixes, Medium 1): the first turn's prompt and answer end off the chunk grid, the grid's rounding left
+/// the seat short of its end and every turn went cold. Now the next turn steps from the seat's end with no cut.
+///
+/// **Mutation caught:** the end rule removed from `reusable_of` (the grid's rounding): the turn reuses nothing.
+#[test]
+fn a_ring_seats_next_turn_reuses_all_it_holds() {
+    let first = "Witaj ".repeat(80);
+    let mut world =
+        ConcurrentWorld::over(ScriptedSteps::new(vec![0; 24]).standing_only_at_their_end())
+            .expect("a one-seat world over a model whose seats stand only at their end");
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    // (the seat holds the prompt and every answered token but the last, which was decided and never written)
+    let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
+    assert_ne!(
+        held % PREFILL_CHUNK,
+        0,
+        "the fixture's turn ends off the grid"
+    );
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(
+        next.reused_prefix_tokens(),
+        held,
+        "the next turn did not reuse all the seat held"
+    );
+    assert!(
+        world
+            .steps
+            .borrow()
+            .truncations
+            .iter()
+            .all(|&(_, to)| to == 0 || to == held),
+        "a seat that stands only at its end was cut behind it: {:?}",
+        world.steps.borrow().truncations
+    );
+}
+
+/// **A seat that stands only at its end is never parked as a prefix** (the review of the ring switch's fixes, Medium
+/// 2): with the prefix cache off a seat taken for another request parked its prefix on the chunk grid, behind its
+/// rings' end, which the device refuses, and the refusal failed the incoming request. Such a seat leaves by the
+/// ladder's whole moves; no park word is asked and the incoming request is answered.
+///
+/// **Mutation caught:** the end rule removed from `park_the_seat`: a park word is asked.
+#[test]
+fn a_ring_seat_is_never_parked_as_a_prefix() {
+    let mut world = ConcurrentWorld::tiered(
+        ScriptedSteps::new(vec![0; 48])
+            .standing_only_at_their_end()
+            .parking(),
+        crate::execute::PrefixTierBudgets::none().with_host(FIXTURE_PREFIX_BYTES * 2),
+    )
+    .expect("a one-seat world whose host tier holds two prefixes");
+    run_one(&mut world, &long_generation()).expect("the first request");
+    run_one(&mut world, &another_long_generation())
+        .expect("the request that takes the seat is answered");
+    let again = run_one(&mut world, &long_generation()).expect("the first prompt comes back");
+    assert_eq!(
+        again.reused_prefix_tokens(),
+        0,
+        "nothing parked, nothing reused"
+    );
+    assert!(
+        world.steps.borrow().park_calls.is_empty(),
+        "a ring seat was parked as a prefix: {:?}",
+        world.steps.borrow().park_calls
     );
 }
 

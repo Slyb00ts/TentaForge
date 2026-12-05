@@ -155,8 +155,12 @@ impl Image {
 }
 
 /// **The test's pool**: what the dense machinery's `SeatPool` gives the program in serving (a fixture, not an engine):
-/// one key and one value arena a `KvRows` row, a block table, seats of whole table rows and a free list.
+/// one key and one value arena a lane's slot (`Gemma4Engine::lanes`), a block table of a row a seat's lane, seats of
+/// whole table rows and a free list. A lane holds its blocks from position zero and never drops one (a ring lane read
+/// as a full one: the program reads a ring's window, so its bits are the ring's).
 struct TestPool {
+    /// The lanes a seat holds, a table row each.
+    lanes: usize,
     /// What holds the arenas: the test's own buffers, or the dense engine's pool cut.
     _buffers: Vec<MemoryBuffer>,
     _cut: Vec<CacheArena>,
@@ -166,10 +170,11 @@ struct TestPool {
     row_bytes: u64,
     entries: usize,
     free: Vec<u32>,
-    seats: Vec<Option<(Vec<u32>, usize)>>,
+    /// Each open seat's blocks, lane by lane, and the positions it holds.
+    seats: Vec<Option<(Vec<Vec<u32>>, usize)>>,
 }
 
-/// The test pool's blocks, seats and positions a seat reaches.
+/// The test pool's blocks (a lane's), seats and positions a seat reaches.
 #[derive(Clone, Copy)]
 struct PoolSize {
     blocks: usize,
@@ -180,11 +185,14 @@ struct PoolSize {
 impl TestPool {
     fn new(context: &NativeContext, engine: &Gemma4Engine, size: PoolSize) -> Self {
         let rows = engine.rows();
+        let lanes = engine.lanes();
+        let lane_count = lanes.lanes().len();
+        let blocks = size.blocks * lane_count;
         let row_bytes = (rows.row_elements() * 2) as u64;
         let arena = || {
             let mut buffer = MemoryBuffer::allocate(
                 context,
-                (size.blocks as u64 * 16 * row_bytes).next_multiple_of(4096),
+                (blocks as u64 * 16 * row_bytes).next_multiple_of(4096),
                 MemoryKind::DeviceData,
             )
             .expect("an arena");
@@ -194,14 +202,15 @@ impl TestPool {
         let entries = size.positions.div_ceil(16);
         let mut table = MemoryBuffer::allocate(
             context,
-            ((size.seats * entries * 4) as u64).next_multiple_of(4096),
+            ((size.seats * lane_count * entries * 4) as u64).next_multiple_of(4096),
             MemoryKind::DeviceData,
         )
         .expect("the table");
         table.zero().expect("zeroed");
-        let keys: Vec<MemoryBuffer> = (0..rows.rows()).map(|_| arena()).collect();
-        let values: Vec<MemoryBuffer> = (0..rows.rows()).map(|_| arena()).collect();
+        let keys: Vec<MemoryBuffer> = (0..lanes.width()).map(|_| arena()).collect();
+        let values: Vec<MemoryBuffer> = (0..lanes.width()).map(|_| arena()).collect();
         Self {
+            lanes: lane_count,
             keys: keys.iter().map(MemoryBuffer::va).collect(),
             values: values.iter().map(MemoryBuffer::va).collect(),
             _buffers: keys.into_iter().chain(values).collect(),
@@ -209,9 +218,45 @@ impl TestPool {
             table,
             row_bytes,
             entries,
-            free: (0..size.blocks as u32).rev().collect(),
+            free: (0..blocks as u32).rev().collect(),
             seats: vec![None; size.seats],
         }
+    }
+
+    /// The table rows of `seat`'s lanes, as a run names them.
+    fn tables(&self, seat: usize) -> Vec<u64> {
+        (0..self.lanes)
+            .map(|lane| self.table.va() + ((seat * self.lanes + lane) * self.entries * 4) as u64)
+            .collect()
+    }
+
+    /// `seat`'s every lane mapped through `end` positions (at most a row's entries), from the free list.
+    fn map_through(&mut self, seat: usize, end: usize) -> std::io::Result<()> {
+        let (entries, lanes) = (self.entries, self.lanes);
+        let Some(Some((blocks, _))) = self.seats.get_mut(seat) else {
+            return Err(std::io::Error::other("a seat that is not open"));
+        };
+        for (lane, held) in blocks.iter_mut().enumerate() {
+            while held.len() < end.div_ceil(16).min(entries) {
+                let Some(block) = self.free.pop() else {
+                    return Err(std::io::Error::other("the test pool is short of blocks"));
+                };
+                let entry = (seat * lanes + lane) * entries + held.len();
+                self.table
+                    .write(entry * 4, &block.to_le_bytes())
+                    .expect("the table");
+                held.push(block);
+            }
+        }
+        Ok(())
+    }
+
+    /// The positions `seat`'s lanes are mapped through.
+    fn mapped(&self, seat: usize) -> usize {
+        self.seats[seat]
+            .as_ref()
+            .and_then(|(blocks, _)| blocks.first())
+            .map_or(0, |blocks| blocks.len() * 16)
     }
 
     /// **The pool the dense engine cuts for Gemma 4's rows** (`chunk::cut_dense_pool`, the one cut the Bielik program's
@@ -227,45 +272,49 @@ impl TestPool {
             DensePoolAsk, budget_baseline, cut_dense_pool, dense_geometry_of,
         };
         let rows = engine.rows();
-        let geometry = dense_geometry_of(size.seats, size.positions, rows.row_elements())
-            .expect("the geometry");
-        let pool = crate::kernels::chunk::KvPoolSize::Positions(size.blocks * 16);
+        let lanes = engine.lanes();
+        let lane_count = lanes.lanes().len();
+        let blocks = size.blocks * lane_count;
+        let geometry =
+            dense_geometry_of(size.seats * lane_count, size.positions, rows.row_elements())
+                .expect("the geometry");
+        let pool = crate::kernels::chunk::KvPoolSize::Positions(blocks * 16);
         let cut = cut_dense_pool(DensePoolAsk {
             context,
             geometry,
             pool,
             started_with: budget_baseline(context, pool).expect("the baseline"),
-            cache_layers: rows.rows(),
+            cache_layers: lanes.width(),
             kv_in_host: 0,
             streams: crate::kernels::catalogue::CacheStreams::HALF,
             budget: None,
             whole_on_one_card: true,
             rank_of_a_group: false,
             weights_stream: false,
-            sequences: size.seats,
-            stage_sets: rows.stage_sets(&rows.one_lane()),
+            sequences: size.seats * lane_count,
+            stage_sets: rows.stage_sets(lanes),
         })
         .expect("the dense engine's pool cut");
-        assert_eq!(cut.key_cache.len(), rows.rows());
-        assert_eq!(cut.map.pool_blocks(), size.blocks);
+        assert_eq!(cut.key_cache.len(), lanes.width());
+        assert_eq!(cut.map.pool_blocks(), blocks);
         // every arena spans the pool's blocks at the model's own row: a block is 16 positions of `row_elements` halves
         let block_bytes = (16 * rows.row_elements() * 2) as u64;
         for arena in cut.key_cache.iter().chain(&cut.value_cache) {
             assert!(
-                arena.size() >= size.blocks as u64 * block_bytes,
-                "an arena of {} bytes under {} blocks of {block_bytes}",
+                arena.size() >= blocks as u64 * block_bytes,
+                "an arena of {} bytes under {blocks} blocks of {block_bytes}",
                 arena.size(),
-                size.blocks
             );
         }
         Self {
+            lanes: lane_count,
             keys: cut.key_cache.iter().map(CacheArena::va).collect(),
             values: cut.value_cache.iter().map(CacheArena::va).collect(),
             table: cut.block_table,
             row_bytes: (rows.row_elements() * 2) as u64,
             entries: cut.map.blocks_per_region(),
             // (the highest blocks first: the steps reach the arenas' far ends)
-            free: (0..size.blocks as u32).collect(),
+            free: (0..blocks as u32).collect(),
             seats: vec![None; size.seats],
             _buffers: Vec::new(),
             _cut: cut.key_cache.into_iter().chain(cut.value_cache).collect(),
@@ -300,13 +349,13 @@ struct Rig {
 impl Rig {
     fn open_seat(&mut self) -> Option<usize> {
         let free = self.pool.seats.iter().position(Option::is_none)?;
-        self.pool.seats[free] = Some((Vec::new(), 0));
+        self.pool.seats[free] = Some((vec![Vec::new(); self.pool.lanes], 0));
         Some(free)
     }
 
     fn close_seat(&mut self, seat: usize) {
         if let Some((blocks, _)) = self.pool.seats[seat].take() {
-            self.pool.free.extend(blocks.into_iter().rev());
+            self.pool.free.extend(blocks.into_iter().flatten().rev());
         }
     }
 
@@ -322,32 +371,18 @@ impl Rig {
 
     /// [`Self::step`] with each row read answered as `draws` says.
     fn step_drawn(&mut self, asks: &[Ask<'_>], draws: &[RowDraw]) -> std::io::Result<StepAnswers> {
-        let entries = self.pool.entries;
         for ask in asks {
-            let end = ask.first + ask.tokens.len();
-            let Some(Some((blocks, _))) = self.pool.seats.get_mut(ask.seat) else {
-                return Err(std::io::Error::other("a seat that is not open"));
-            };
-            while blocks.len() < end.div_ceil(16).min(entries) {
-                let Some(block) = self.pool.free.pop() else {
-                    return Err(std::io::Error::other("the test pool is short of blocks"));
-                };
-                let entry = ask.seat * entries + blocks.len();
-                self.pool
-                    .table
-                    .write(entry * 4, &block.to_le_bytes())
-                    .expect("the table");
-                blocks.push(block);
-            }
+            self.pool
+                .map_through(ask.seat, ask.first + ask.tokens.len())?;
         }
         let runs: Vec<Gemma4Run<'_>> = asks
             .iter()
             .map(|ask| {
-                let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
+                let (_, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
                 Gemma4Run {
-                    tables: vec![self.pool.table.va() + (ask.seat * entries * 4) as u64],
+                    tables: self.pool.tables(ask.seat),
                     held: *held,
-                    mapped: blocks.len() * 16,
+                    mapped: self.pool.mapped(ask.seat),
                     tokens: ask.tokens,
                     first: ask.first,
                     logits: if ask.logits {
@@ -378,32 +413,18 @@ impl Rig {
         sources: &[u32],
         draws: &[RowDraw],
     ) -> std::io::Result<()> {
-        let entries = self.pool.entries;
         for ask in asks {
-            let end = ask.first + ask.tokens.len();
-            let Some(Some((blocks, _))) = self.pool.seats.get_mut(ask.seat) else {
-                return Err(std::io::Error::other("a seat that is not open"));
-            };
-            while blocks.len() < end.div_ceil(16).min(entries) {
-                let Some(block) = self.pool.free.pop() else {
-                    return Err(std::io::Error::other("the test pool is short of blocks"));
-                };
-                let entry = ask.seat * entries + blocks.len();
-                self.pool
-                    .table
-                    .write(entry * 4, &block.to_le_bytes())
-                    .expect("the table");
-                blocks.push(block);
-            }
+            self.pool
+                .map_through(ask.seat, ask.first + ask.tokens.len())?;
         }
         let runs: Vec<Gemma4Run<'_>> = asks
             .iter()
             .map(|ask| {
-                let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
+                let (_, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
                 Gemma4Run {
-                    tables: vec![self.pool.table.va() + (ask.seat * entries * 4) as u64],
+                    tables: self.pool.tables(ask.seat),
                     held: *held,
-                    mapped: blocks.len() * 16,
+                    mapped: self.pool.mapped(ask.seat),
                     tokens: ask.tokens,
                     first: ask.first,
                     logits: RowsRead::Last,
@@ -921,9 +942,9 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
         .clone()
         .expect("logits");
     let view = rig.pool.view();
-    let table = rig.pool.table.va() + (seat * rig.pool.entries * 4) as u64;
+    let tables = rig.pool.tables(seat);
     let run = |tokens: &'static [u32], first: usize, held: usize, mapped: usize| Gemma4Run {
-        tables: vec![table],
+        tables: tables.clone(),
         held,
         mapped,
         tokens,
@@ -947,7 +968,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
             &[
                 run(&[100], 40, 40, 48),
                 Gemma4Run {
-                    tables: vec![table + 4],
+                    tables: tables.iter().map(|table| table + 4).collect(),
                     ..run(&[101], 0, 0, 16)
                 },
             ],

@@ -174,23 +174,53 @@ enum Staged<'a> {
 const TWELVE: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 
 impl Staged<'_> {
-    /// **`bytes` of Bielik's card budget as this model's**: Gemma 4 E2B's block is 27/256 of Bielik 7B's budget a
-    /// block, the 12B's (42 rows of 2,048, 344,064 bytes a position) 503/256, so the card holds the same blocks.
+    /// **`bytes` of Bielik's card budget as this model's, beside both seats' rings**: a Gemma 4 pool's block is one
+    /// lane's slots (E2B's three rows of 512, 9/256 of Bielik 7B's budget a block), so the card holds the same blocks of
+    /// the full lanes, and on top of them the two seats' rings, which live on the card and never stage (E2B's two rings
+    /// a seat, each `seat_lanes::ring_blocks` of its window and the 256-row prompt word: 49 blocks).
+    ///
+    /// **The 12B's are its own** (two rows of 2,048, 262,144 bytes a block): its twenty rings of 81 blocks a seat keep
+    /// a request of [`LONG`] on the card, so its script is longer ([`Self::long`]) and its card holds both seats' rings
+    /// (3,240 blocks), the short seat's full lane, a few hundred of the long one's and the stage window's slots
+    /// ([`Self::stored`]): the long context then passes the card and the store and its blocks below the store fit the
+    /// window. The reference holds every block.
     const fn scaled(self, bytes: u64) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
-            Self::Gemma4 => bytes / 256 * 27,
-            Self::Gemma4Twelve => bytes / 256 * 503,
+            Self::Gemma4 => {
+                bytes / 256 * 9
+                    + 2 * 2
+                        * tenta_pool_runtime::ring_blocks(
+                            512,
+                            crate::kernels::gemma4::GEMMA4_WAVE_ROWS,
+                            crate::kernels::chunk::KV_BLOCK_POSITIONS,
+                        ) as u64
+                        * 98_304
+            }
+            Self::Gemma4Twelve if bytes == STAGED_BUDGET => 4_400 * 262_144,
+            Self::Gemma4Twelve => 7_400 * 262_144,
         }
     }
 
-    /// **`bytes` of Bielik's host store as this model's**: the store's slots are cut in the store's own chunks, so the
-    /// same slots take 9/64 of the bytes on E2B (`dense_store_card_tests`'s rule) and 21/8 on the 12B.
+    /// **The long context and a seat's window**: [`LONG`] in [`WINDOW`], the 12B's 44,000 tokens in 49,152 (2,750
+    /// blocks of its full lane, past its card and its store beside the short seat's rings).
+    const fn long(self) -> (usize, u64) {
+        match self {
+            Self::Gemma4Twelve => (44_000, 49_152),
+            Self::Bielik(_) | Self::Gemma4 => (LONG, WINDOW),
+        }
+    }
+
+    /// **`bytes` of Bielik's host store as this model's**: the role's bytes hold the store's chunks and the stage
+    /// window's sets beside them (`kv_budget::store_beside_stage_sets`), so they are kept at one-lane E2B's 9/64, where
+    /// the window's slots hold the long context's blocks below the store (at 3/64 the window is 512 slots, short of
+    /// them, and the promise is refused, not staged); the 12B's are 768 MiB, a window of slots past the short seat's
+    /// blocks (a staged request's blocks below the store pass what its card leaves it by more than those).
     const fn stored(self, bytes: u64) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
             Self::Gemma4 => bytes / 64 * 9,
-            Self::Gemma4Twelve => bytes / 8 * 21,
+            Self::Gemma4Twelve => bytes / 4 * 3,
         }
     }
 
@@ -226,6 +256,7 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
         PrecisionRoleRepr::NATIVE,
         [1, 0, 0, 0],
     )]);
+    let (long_tokens, window) = model.long();
     host.pool = Some((
         WorkspacePolicyRepr::POOL_ONE_BUDGET,
         model.scaled(if staged {
@@ -240,13 +271,13 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
             Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
     }
     let loaded = match model {
-        Staged::Bielik(file) => try_load_qwen_spanning(&mut host, file, 2, WINDOW, false, PASS)
+        Staged::Bielik(file) => try_load_qwen_spanning(&mut host, file, 2, window, false, PASS)
             .map(|(text, vocabulary, _)| (text, vocabulary)),
         Staged::Gemma4 => {
-            super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, 2, WINDOW)
+            super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, 2, window)
         }
         Staged::Gemma4Twelve => super::host_tier_card_tests::gemma4_roads::load_gemma4_file(
-            &mut host, TWELVE, 2, WINDOW,
+            &mut host, TWELVE, 2, window,
         ),
     };
     super::resident::kv_host_store_for_tests::set(0);
@@ -288,7 +319,7 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
             tier(slot as usize)
         );
     };
-    let (short, long) = (tokens_of(7, SHORT), tokens_of(29, LONG));
+    let (short, long) = (tokens_of(7, SHORT), tokens_of(29, long_tokens));
     let mut counted = Waits::default();
     let mut rows = Vec::new();
     let mut next = [0_u32; 2];
@@ -303,12 +334,12 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
     // the table counts a staged seat's unmapped promise against the card and the store, so a
     // seat beside it maps nothing new until that promise is mapped (a server swaps such a
     // request out until the staged one ends; no host does that here)
-    let reach = LONG + 20 + crate::kernels::chunk::HEAD_TOKENS;
+    let reach = long_tokens + 20 + crate::kernels::chunk::HEAD_TOKENS;
     promise(&mut host, 0, reach as u64);
     let row = write(&mut host, &text, 0, 0, &long, vocabulary, &mut counted);
     let prompts = started.elapsed();
     next[0] = argmax(&row);
-    at[0] = LONG as u64;
+    at[0] = long_tokens as u64;
     rows.push(row);
     if staged {
         assert!(
@@ -319,7 +350,7 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
             tier(1).2
         );
         eprintln!(
-            "{name} staged seat: {} of its blocks on the tier after a prompt of {LONG} tokens",
+            "{name} staged seat: {} of its blocks on the tier after a prompt of {long_tokens} tokens",
             tier(0).2
         );
     }
@@ -487,6 +518,7 @@ fn a_gemma4_12b_seat_past_the_card_and_the_store_steps_staged_with_the_resident_
 /// The script resident, then staged, every row equal bit for bit.
 fn compare(model: Staged<'_>) {
     let name = model.name();
+    let (long_tokens, _) = model.long();
     let resident = script(false, model);
     let staged = script(true, model);
     assert_eq!(resident.rows.len(), staged.rows.len());
@@ -501,7 +533,7 @@ fn compare(model: Staged<'_>) {
         );
     }
     eprintln!(
-        "{name} staged seat: {} rows equal; prompts {SHORT} + {LONG} tokens [diagnostic]: resident \
+        "{name} staged seat: {} rows equal; prompts {SHORT} + {long_tokens} tokens [diagnostic]: resident \
          prompts {:?} steps {:?}; staged prompts {:?} steps {:?} ({} blocks sunk, {:?})",
         resident.rows.len(),
         resident.prompts,

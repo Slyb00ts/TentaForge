@@ -245,6 +245,10 @@ pub enum AmdPluginRefusal {
     /// magic, a zero token count or a length that is not `16 + 4n` is a well-formed call carrying
     /// bytes this backend cannot read as a step, which is `INVALID`.
     MalformedStepPayload(&'static str),
+    /// **A step's run the caller named wrong, refused before any effect** (`kernels::schedule::StepRefused`): one
+    /// starting past what its seat holds, or reading a window its rings dropped. `INVALID`: nothing ran and no block
+    /// moved, so one bad request never fences the card.
+    StepRefused(String),
     /// A step names positions the seat's window does not hold.
     PositionOutsideWindow {
         first: u64,
@@ -577,6 +581,7 @@ impl AmdPluginRefusal {
             | Self::LifecycleOutOfOrder
             | Self::MalformedStepPayload(_)
             | Self::PositionOutsideWindow { .. }
+            | Self::StepRefused(_)
             | Self::NoResidentModel(_)
             | Self::RecurrentSeatCannotRewind { .. }
             | Self::ModelOnAnotherCard { .. }
@@ -662,6 +667,7 @@ impl AmdPluginRefusal {
             | Self::OpenedIdentityInconsistent(_)
             | Self::MalformedStepPayload(_)
             | Self::PositionOutsideWindow { .. }
+            | Self::StepRefused(_)
             | Self::NoResidentModel(_)
             | Self::RecurrentSeatCannotRewind { .. }
             | Self::PrefixesParked { .. }
@@ -831,6 +837,7 @@ impl std::fmt::Display for AmdPluginRefusal {
                 formatter,
                 "the step payload's {subject} is not the framing this ABI names"
             ),
+            Self::StepRefused(detail) => write!(formatter, "the step was refused: {detail}"),
             Self::PositionOutsideWindow {
                 first,
                 count,
@@ -1038,6 +1045,10 @@ pub fn device_refusal(error: &std::io::Error) -> AmdPluginRefusal {
         if let Some(short) = inner.downcast_ref::<crate::kernels::schedule::PoolRoomShort>() {
             return AmdPluginRefusal::PoolRoomShort(short.detail.clone());
         }
+        // **a step's run the caller named wrong is refused before any effect**: the request's error, never the card's
+        if let Some(refused) = inner.downcast_ref::<crate::kernels::schedule::StepRefused>() {
+            return AmdPluginRefusal::StepRefused(refused.detail.clone());
+        }
         // **a claim the pool can never hold is the caller's**, worded, never a wait
         if let Some(never) = inner.downcast_ref::<crate::kernels::schedule::PoolNeverHolds>() {
             return AmdPluginRefusal::CacheRefused(never.detail.clone());
@@ -1173,6 +1184,29 @@ mod cache_refusal_tests {
         }
         let device = device_refusal(&std::io::Error::other("a queue fault"));
         assert_eq!(device.status(), Status::DEVICE_LOST);
+    }
+
+    /// **A step's run the caller named wrong crosses as `INVALID`, never as a lost device** (the review of AMD's ring
+    /// switch): a Gemma 4 run starting past what its seat holds, refused before any effect, crossed as `DEVICE_LOST` and
+    /// fenced the card for one bad request. Wrapped as a prompt pass's cause, it answers as refused: nothing moved.
+    ///
+    /// **Mutation.** Drop the `StepRefused` downcast from `device_refusal`: the run answers `DEVICE_LOST`.
+    #[test]
+    fn a_step_refused_before_any_effect_is_not_a_lost_device() {
+        let refused = device_refusal(&crate::kernels::schedule::step_refused(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a Gemma 4 run starting past what its seat holds",
+            ),
+        ));
+        assert_eq!(refused.status(), Status::INVALID);
+        assert!(
+            refused
+                .to_string()
+                .contains("a Gemma 4 run starting past what its seat holds"),
+            "{refused}"
+        );
+        assert!(matches!(refused.reason_rule(), super::ReasonRule::NoRecord));
     }
 
     /// **A batched prefill that failed after it began to run crosses as `PARTIAL`, and the refusal

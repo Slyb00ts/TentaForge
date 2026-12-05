@@ -56,6 +56,7 @@ fn label(refusal: &AmdPluginRefusal) -> &'static str {
         R::OpenedIdentityInconsistent(_) => "OpenedIdentityInconsistent",
         R::MalformedStepPayload(_) => "MalformedStepPayload",
         R::PositionOutsideWindow { .. } => "PositionOutsideWindow",
+        R::StepRefused(_) => "StepRefused",
         R::NoResidentModel(_) => "NoResidentModel",
         R::RecurrentSeatCannotRewind { .. } => "RecurrentSeatCannotRewind",
         R::ModelOnAnotherCard { .. } => "ModelOnAnotherCard",
@@ -176,6 +177,7 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
             count: 4,
             window: 12,
         },
+        R::StepRefused("a Gemma 4 run starting past what its seat holds".to_owned()),
         R::NoResidentModel("two models"),
         R::RecurrentSeatCannotRewind {
             seat: 2,
@@ -948,6 +950,7 @@ variant:OpenedIdentityInconsistent	device-lost	-	-	"the retained context is inco
 variant:OpenedIdentityInconsistent	device-lost	-	-	"the retained context is inconsistent: the topology reports domain 1 and location 2, which is not the retained BDF"
 variant:MalformedStepPayload	invalid	-	-	"the step payload's magic is not the framing this ABI names"
 variant:PositionOutsideWindow	invalid	-	-	"a step of 4 tokens at position 10 reaches past the 12-position window this model was cut for"
+variant:StepRefused	invalid	-	-	"the step was refused: a Gemma 4 run starting past what its seat holds"
 variant:NoResidentModel	invalid	-	-	"no model to run this step on: two models"
 variant:RecurrentSeatCannotRewind	invalid	-	-	"seat 2 of a recurrent model holds 9 positions and cannot be truncated                  to 3: its recurrent state folds the positions above it; truncate to zero or                  to 9"
 variant:ModelOnAnotherCard	invalid	other	"the load names card 1 and the retained context opened card 2 (0000:03:00.0)"	"the load names card 1 and the retained context opened card 2 (0000:03:00.0)"
@@ -1285,6 +1288,8 @@ prefill_rows_failure:MalformedStepPayload:false	partial	other	"a batched prefill
 prefill_rows_failure:MalformedStepPayload:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the step payload's magic is not the framing this ABI names"	"a batched prefill failed after it began to run and its seats are abandoned: the step payload's magic is not the framing this ABI names"
 prefill_rows_failure:PositionOutsideWindow:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a step of 4 tokens at position 10 reaches past the 12-position window this model was cut for"	"a batched prefill failed after it began to run and its seats are abandoned: a step of 4 tokens at position 10 reaches past the 12-position window this model was cut for"
 prefill_rows_failure:PositionOutsideWindow:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: a step of 4 tokens at position 10 reaches past the 12-position window this model was cut for"	"a batched prefill failed after it began to run and its seats are abandoned: a step of 4 tokens at position 10 reaches past the 12-position window this model was cut for"
+prefill_rows_failure:StepRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the step was refused: a Gemma 4 run starting past what its seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the step was refused: a Gemma 4 run starting past what its seat holds"
+prefill_rows_failure:StepRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the step was refused: a Gemma 4 run starting past what its seat holds"	"a batched prefill failed after it began to run and its seats are abandoned: the step was refused: a Gemma 4 run starting past what its seat holds"
 prefill_rows_failure:NoResidentModel:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: no model to run this step on: two models"	"a batched prefill failed after it began to run and its seats are abandoned: no model to run this step on: two models"
 prefill_rows_failure:NoResidentModel:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: no model to run this step on: two models"	"a batched prefill failed after it began to run and its seats are abandoned: no model to run this step on: two models"
 prefill_rows_failure:RecurrentSeatCannotRewind:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: seat 2 of a recurrent model holds 9 positions and cannot be truncated                  to 3: its recurrent state folds the positions above it; truncate to zero or                  "	"a batched prefill failed after it began to run and its seats are abandoned: seat 2 of a recurrent model holds 9 positions and cannot be truncated                  to 3: its recurrent state folds the positions above it; truncate to zero or                  to 9"

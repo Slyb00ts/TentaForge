@@ -413,7 +413,27 @@ fn lay_out(
     let mut host_blocks = 0;
     let mut pool = pool;
     if host_store > 0 {
-        let mut card = extents;
+        // **a card past the table's reach leaves the store its ids** (only a card past it: a card inside it is laid
+        // out as before, and the store takes the ids left) (the review of AMD's ring switch's fixes): the
+        // store's ids follow the card's, so a card pool cut at the table's reach left the store none and the planned
+        // store was given back whole; the card keeps at least half the reach and gives the store what it asks within
+        // the rest
+        let (_, store_wants) = host_tier(
+            host_store,
+            layers,
+            block.map(|block| per_extent as u64 * block),
+            per_extent,
+            slack_blocks,
+            BlockTable::MOST_ADDRESSABLE_BLOCKS,
+        );
+        let card_reach = BlockTable::MOST_ADDRESSABLE_BLOCKS
+            .saturating_sub(store_wants)
+            .max(BlockTable::MOST_ADDRESSABLE_BLOCKS / 2);
+        let mut card = if extents * per_extent > BlockTable::MOST_ADDRESSABLE_BLOCKS {
+            extents.min((card_reach / per_extent).max(1))
+        } else {
+            extents
+        };
         let table = loop {
             match BlockTable::pooled(geometry, card * per_extent) {
                 Ok(table) => break Some(table),
@@ -661,6 +681,53 @@ mod tests {
         assert!(stored.host_extents > 0);
         assert!(stored.pieces <= AMD.most_pieces, "{} pieces", stored.pieces);
         assert!(stored.per_extent > small.per_extent);
+    }
+
+    /// **A card pool past the table's reach leaves the store its ids** (the review of AMD's ring switch's fixes): a
+    /// lane's small blocks over a 26 GB card are more than the 2^17 the table addresses, and a store's ids follow the
+    /// card's, so the card cut at the reach left a planned store none and it was given back. The card now keeps the
+    /// reach less what the store asks, at least half of it; a pool inside the reach is laid out as before.
+    ///
+    /// **Mutation caught:** the card cut at the whole reach: the store gets no extent; the cut taken by every card
+    /// beside a store: a card inside the reach loses extents.
+    #[test]
+    fn a_card_past_the_tables_reach_leaves_the_store_its_ids() {
+        let geometry = CacheGeometry::new(262_144, 128, 2 * 256 * 4, 16).expect("a geometry");
+        let block = [4_096, 4_096];
+        let at = |fit: usize, store: u64| {
+            layout_under(&AMD, None, geometry, 16, block, (fit, 2), store, 1_024)
+        };
+        let per_extent = extent_blocks_of(&AMD, &block, AMD.extent_bytes);
+        assert_eq!(per_extent, 8_192);
+        let one_extent_of_every_arena = 16 * 2 * per_extent as u64 * 4_096;
+        let past = at(200_000, 2 * one_extent_of_every_arena);
+        assert_eq!(past.host_extents, 2, "the store's two extents");
+        assert_eq!(past.host_blocks, 2 * per_extent - 2);
+        assert!(
+            past.extents * per_extent + past.host_blocks <= BlockTable::MOST_ADDRESSABLE_BLOCKS
+        );
+        assert_eq!(past.extents, 14, "the card keeps the rest of the reach");
+        // a store past half the reach is cut to the rest; the card keeps half
+        let wide = at(200_000, 64 * one_extent_of_every_arena);
+        assert_eq!(wide.extents, 8);
+        assert_eq!(
+            (wide.host_extents, wide.host_blocks),
+            (9, BlockTable::MOST_ADDRESSABLE_BLOCKS / 2),
+            "the rest of the reach, an extent more for the slack"
+        );
+        // a pool and a store inside the reach are as before
+        let inside = at(50_000, 2 * one_extent_of_every_arena);
+        assert_eq!(inside.extents, 50_002_usize.div_ceil(per_extent));
+        assert_eq!(inside.host_extents, 2);
+        // a pool inside the reach keeps its extents though the store it is given would pass it (the review): the
+        // store takes the ids the card leaves
+        let near = at(100_000, 8 * one_extent_of_every_arena);
+        assert_eq!(near.extents, 100_002_usize.div_ceil(per_extent));
+        assert_eq!(
+            (near.host_extents, near.host_blocks),
+            (4, BlockTable::MOST_ADDRESSABLE_BLOCKS - 13 * per_extent),
+            "the ids the card leaves, an extent more for the slack"
+        );
     }
 
     /// **An extent is whole pages in every arena and about 32 MiB in the widest**: the 27B's FP8

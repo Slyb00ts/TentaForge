@@ -2,7 +2,7 @@
 // File: gemma4_roads.rs
 // Description: Gemma 4's text program on the dense engine's shared roads, on card 1 (ADR-0016 amendment of 2026-12-02,
 //              row 5): a seat's prefix image (group 30) out in windows and back into the same seat steps the row of a
-//              twin seat that never moved, its image the twin's over all nine cache rows, and group 43 answers the
+//              twin seat that never moved, its image the twin's over every ring lane, and group 43 answers the
 //              dense engine's named miss; a published prefix moved by group 30's windows and by group 44 imports into
 //              other seats with the cold run's rows; a prefix-cache hit on the chunk grid
 //              answers its prompt and its steps as the cold run bit for bit; and two Gemma 4 pools on one card under
@@ -28,8 +28,7 @@ const PROMPT: usize = 1_024;
 /// The steps each seat takes after its prompt, its import or its attach.
 const STEPS: usize = 8;
 
-/// The cache rows Gemma 4 E2B keeps (its layers' keys and values are read from nine rows of 512 elements).
-const ROWS: usize = 9;
+/// The elements of a cache row of Gemma 4 E2B.
 const ROW_ELEMENTS: usize = 512;
 
 /// **Gemma 4 E2B loaded through the words on the host's card**: the manifest Gemma 4's producer writes and the snapshot
@@ -176,21 +175,28 @@ fn import_windows(
     answered
 }
 
-/// The bytes of a prefix image of `positions`: its blocks in all nine rows, keys and values in half precision, behind
-/// the image's header.
-fn nine_rows_bytes(positions: usize) -> usize {
+/// The bytes of a prefix image of `positions` on E2B's ring lanes: every lane's blocks from its head
+/// (`SeatLanes::image_blocks`), each block a lane's slots, keys and values in half precision, behind the image's header.
+fn ring_image_bytes(positions: usize) -> usize {
     let block = crate::kernels::chunk::KV_BLOCK_POSITIONS;
-    ROWS * positions.div_ceil(block) * block * ROW_ELEMENTS * 2 * 2
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(0);
+    let lanes = tenta_pool_runtime::KvRows::of(&shape)
+        .expect("rows")
+        .lanes();
+    let seat_lanes = tenta_pool_runtime::SeatLanes::of(&lanes, block, 1, PASS).expect("lanes");
+    seat_lanes.image_blocks(positions) * lanes.width() * block * ROW_ELEMENTS * 2 * 2
 }
 
 /// **A Gemma 4 seat out and back as a prefix image** (the dense engine's image road, group 30): seats 0 and 1 write
-/// one prompt; seat 0's prefix, published and read in windows, is its twin's image byte for byte and carries all nine
-/// cache rows of every block; seat 0 is cut to nothing and imports its image back window by window, and its steps (in
+/// one prompt; seat 0's prefix, published and read in windows, is its twin's image byte for byte and carries every
+/// lane's blocks from its head, each block every slot of the lane; seat 0 is cut to nothing and imports its image back window by window, and its steps (in
 /// a batch beside the twin and alone) are the twin's rows bit for bit. A seat image (group 43) is the dense engine's
 /// named miss for Gemma 4 as for every dense model (`seat-image-none: no-state-page`): a dense seat moves as its
 /// prefix.
 ///
-/// **Mutation.** Leave one of the nine rows out of the dense engine's image (`transfer_block_bytes` answering one
+/// **Mutation.** Leave one slot out of the dense engine's image (`transfer_block_bytes` answering one
 /// layer fewer): the image's size and the imported seat's rows differ.
 #[test]
 #[ignore = "opens /dev/kfd on card 1 and needs gemma-4-E2B_q4_0-it.gguf"]
@@ -249,10 +255,10 @@ fn a_gemma4_seat_moves_out_and_back_as_its_prefix_image_with_the_never_moved_row
         image == export_windows(&mut host, &text, (1, 2)),
         "the twins' images"
     );
-    let cache = nine_rows_bytes(PROMPT);
+    let cache = ring_image_bytes(PROMPT);
     assert!(
         image.len() >= cache && image.len() - cache <= 4_096,
-        "an image of {} bytes for {cache} bytes of nine rows",
+        "an image of {} bytes for {cache} bytes of the ring lanes",
         image.len()
     );
     for handle in [1, 2] {
@@ -338,10 +344,10 @@ fn a_gemma4_prefix_moves_by_windows_and_asynchronously_and_attaches_with_the_col
     // group 30's windows
     let windows = export_windows(&mut host, &text, (2, 1));
     let size = windows.len();
-    let cache = nine_rows_bytes(PROMPT);
+    let cache = ring_image_bytes(PROMPT);
     assert!(
         size >= cache && size - cache <= 4_096,
-        "an image of {size} bytes for {cache} bytes of nine rows"
+        "an image of {size} bytes for {cache} bytes of the ring lanes"
     );
     // group 44
     let image = async_export_and_check(&mut host, &text, (2, 1), PROMPT as u64);
@@ -420,9 +426,9 @@ fn a_gemma4_prefix_moves_by_windows_and_asynchronously_and_attaches_with_the_col
     executor::reset();
 }
 
-/// The one byte budget's `P` of the two-pools test: past one whole window of [`SHARED_WINDOW`] (its blocks in nine
-/// rows), short of two.
-const SHARED_BUDGET: u64 = 448 << 20;
+/// The one byte budget's `P` of the two-pools test: past one whole window of [`SHARED_WINDOW`] (its blocks over the
+/// ring lanes, 120 MiB), short of two.
+const SHARED_BUDGET: u64 = 200 << 20;
 const SHARED_WINDOW: u64 = 16_384;
 
 /// **Two Gemma 4 pools on one card share its one byte budget** (`trim_shared_tail`): two loads under one `P` on card 1
@@ -537,4 +543,317 @@ fn two_gemma4_pools_on_one_card_share_its_one_budget_and_trim_at_a_release() {
     );
     drop(host);
     executor::reset();
+}
+
+/// The prompt a ring handle is published at: past every closed shape's sliding window (512 on E2B and E4B, 1,024 on
+/// the 12B and the 31B), on the block grid (a handle is published at a block's end, as the host's chunks land) and off
+/// the prompt pass's grid, since a ring's handle attaches at its own end and nowhere else.
+const RING_PROMPT: usize = 2_288;
+
+/// The position a ring seat is parked at: past every sliding window and inside a block (a swap parks a seat exactly
+/// where it stands).
+const RING_PARK: usize = 2_300;
+
+/// The tail written past the attached handle: several prompt passes, the last a part one.
+const RING_TAIL: usize = 700;
+
+/// The four closed Gemma 4 files and the card each ring test runs on (one GPU process a card).
+const RING_MODELS: [(&str, crate::discovery::Device); 4] = [
+    (MODEL, crate::discovery::Device::Second),
+    (
+        "bench/gemma-4-E4B_q4_0-it.gguf",
+        crate::discovery::Device::First,
+    ),
+    (
+        "bench/gemma-4-12b-it-qat-q4_0.gguf",
+        crate::discovery::Device::Second,
+    ),
+    (
+        "bench/gemma-4-31B_q4_0-it.gguf",
+        crate::discovery::Device::First,
+    ),
+];
+
+/// `model` loaded on `device` with four seats of `context` positions, every seat acquired; the rings on.
+fn ring_opened(
+    model: &str,
+    device: crate::discovery::Device,
+    context: u64,
+) -> (Host, Resident, usize) {
+    const {
+        assert!(
+            crate::kernels::gemma4::GEMMA4_RINGS,
+            "the card set of the rings runs with them on"
+        );
+    }
+    let mut host = Host::open_card(device);
+    let (text, vocabulary) = load_gemma4_file(&mut host, model, 4, context)
+        .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let workspace = host.seat(&text, 0);
+    for slot in 0..4 {
+        assert_eq!(
+            host.adapter
+                .acquire_seat(&workspace)
+                .expect("an answer")
+                .seat,
+            slot
+        );
+    }
+    (host, text, vocabulary)
+}
+
+/// `count` steps of the seats of `slots` in one batch each, all from `next`: each seat's rows.
+fn walk_batched(
+    host: &mut Host,
+    text: &Resident,
+    slots: &[u32],
+    (token, mut position): (u32, u64),
+    vocabulary: usize,
+    count: usize,
+) -> Vec<Vec<Vec<f32>>> {
+    let mut rows = vec![Vec::new(); slots.len()];
+    let mut next = vec![token; slots.len()];
+    for _ in 0..count {
+        let asks: Vec<(u32, u32, u64)> = slots
+            .iter()
+            .zip(&next)
+            .map(|(slot, token)| (*slot, *token, position))
+            .collect();
+        for (index, row) in steps(host, text, &asks, vocabulary).into_iter().enumerate() {
+            next[index] = argmax(&row);
+            rows[index].push(row);
+        }
+        position += 1;
+    }
+    rows
+}
+
+/// **A seat attached from a ring handle steps the bits of a cold run** (the switch's card set, ADR-0069 amendment of
+/// 2026-12-05): seat 0 writes a prompt past the sliding window, off the block grid, and publishes it at its own end
+/// (its handle keeps of each sliding lane only the window behind that end, `prefix-at-own-end`); seat 1 writes the
+/// prompt and a tail cold. An attach one position short of the end attaches nothing. Seat 2 attaches the handle, writes
+/// the tail in prompt passes and steps alone; seats 0 and 3 attach it again, write the tail and step in one batch.
+/// Every tail row and every step's row is the cold run's bit for bit, past the window and past the handle's end.
+///
+/// **Mutation.** Read a sliding lane of the attached seat from its row's first block instead of its head, or attach
+/// the handle short of its end: the rows differ or the attach is refused.
+fn ring_handle_attaches_as_a_cold_run(model: &str, device: crate::discovery::Device) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    if !std::path::Path::new(tenta_test_models::path(model)).exists() {
+        eprintln!("SKIPPED: {model} is absent");
+        return;
+    }
+    let context = (RING_PROMPT + RING_TAIL + 256) as u64;
+    let (mut host, text, vocabulary) = ring_opened(model, device, context);
+    let prompt = tokens(RING_PROMPT, 41);
+    let tail = tokens(RING_TAIL, 43);
+    let whole: Vec<u32> = prompt.iter().chain(&tail).copied().collect();
+    // the handle, at the prompt's own end
+    host.fresh_seat(&text, 0, context);
+    host.prompt(&text, 0, &prompt, PASS, vocabulary)
+        .expect("the handle's prompt");
+    assert_eq!(
+        host.adapter
+            .publish_prefix(&share(&host, &text, 0, 1, RING_PROMPT as u64))
+            .expect("publish_prefix"),
+        1,
+        "the prompt publishes at its own end: {:?}",
+        last_record(&mut host)
+    );
+    host.adapter
+        .release_seat(&host.seat(&text, 0))
+        .expect("the request ends");
+    // the cold run
+    host.fresh_seat(&text, 1, context);
+    let cold_row = host
+        .prompt(&text, 1, &whole, PASS, vocabulary)
+        .expect("the cold prompt");
+    let next = (argmax(&cold_row), whole.len() as u64);
+    let cold = walk(&mut host, &text, 1, next, vocabulary, STEPS);
+    // an attach one position short of the handle's end attaches nothing
+    host.fresh_seat(&text, 2, context);
+    let short = host
+        .adapter
+        .attach_prefix(&share(&host, &text, 2, 1, RING_PROMPT as u64 - 1));
+    assert!(
+        short.as_ref().map_or(true, |at| *at == 0),
+        "a ring handle attaches only at its end: {short:?}"
+    );
+    // attached, the tail written over prompt passes
+    let attached = |host: &mut Host, slot: u32| {
+        host.fresh_seat(&text, slot, context);
+        assert_eq!(
+            host.adapter
+                .attach_prefix(&share(host, &text, slot, 1, RING_PROMPT as u64))
+                .expect("the attach"),
+            RING_PROMPT as u64,
+            "seat {slot} attaches the handle at its end: {:?}",
+            last_record(host)
+        );
+        let mut row = None;
+        let mut first = RING_PROMPT;
+        for piece in tail.chunks(PASS) {
+            let decides = first + piece.len() == whole.len();
+            row = host
+                .prefill(&text, slot, first as u64, piece, decides, vocabulary)
+                .expect("a tail pass");
+            first += piece.len();
+        }
+        assert_eq!(
+            bits(&row.expect("the tail's row")),
+            bits(&cold_row),
+            "seat {slot}'s tail row is the cold run's"
+        );
+    };
+    attached(&mut host, 2);
+    let alone = walk(&mut host, &text, 2, next, vocabulary, STEPS);
+    assert!(rows_equal(&alone, &cold), "alone: the cold run's rows");
+    attached(&mut host, 0);
+    attached(&mut host, 3);
+    for (slot, rows) in [0, 3].iter().zip(walk_batched(
+        &mut host,
+        &text,
+        &[0, 3],
+        next,
+        vocabulary,
+        STEPS,
+    )) {
+        assert!(
+            rows_equal(&rows, &cold),
+            "seat {slot} in a batch: the cold run's rows"
+        );
+    }
+    eprintln!(
+        "{model}: a ring handle at {RING_PROMPT} attached alone and in a batch, a tail of {RING_TAIL} over prompt \
+         passes and {STEPS} steps, every row the cold run's"
+    );
+    drop(host);
+    executor::reset();
+}
+
+/// **A ring seat parked at `P` off the block grid comes back with the rows of its twin** (road 4 of ADR-0069's
+/// amendment of 2026-12-05, the swap's road): seats 0 and 1 write one prompt past the sliding window to a `P` inside a
+/// block; seat 0 is parked at exactly `P` (group 16, its image over every lane from its head), given back whole and
+/// brought back into its empty seat, standing at `P` again; then seat 0 steps beside its never-parked twin in a batch
+/// and alone, every row the twin's bit for bit.
+///
+/// **Mutation.** Park at `P` rounded up to the block (the host's rounding kept for a ring seat): the seat comes back
+/// past `P` and its rows differ, or the park is refused.
+fn ring_seat_parks_at_its_own_end(model: &str, device: crate::discovery::Device) {
+    use tenta_device::plugin::repr::PrefixContextRepr;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    if !std::path::Path::new(tenta_test_models::path(model)).exists() {
+        eprintln!("SKIPPED: {model} is absent");
+        return;
+    }
+    let context = (RING_PARK + 256) as u64;
+    let (mut host, text, vocabulary) = ring_opened(model, device, context);
+    let prompt = tokens(RING_PARK, 47);
+    let mut next = None;
+    for slot in [0, 1] {
+        host.fresh_seat(&text, slot, context);
+        let row = host
+            .prompt(&text, slot, &prompt, PASS, vocabulary)
+            .expect("the prompt");
+        next = Some((argmax(&row), RING_PARK as u64));
+    }
+    let next = next.expect("a row");
+    let context_of = |host: &Host, slot: u32| {
+        let seat = host.seat(&text, slot);
+        PrefixContextRepr {
+            struct_size: std::mem::size_of::<PrefixContextRepr>(),
+            security: seat.security,
+            device_incarnation: seat.device_incarnation,
+            model: seat.model,
+            workspace: seat.workspace,
+            slot,
+            reserved: 0,
+            handle: 9,
+            positions: RING_PARK as u64,
+            was_at: 0,
+            at: 0,
+        }
+    };
+    // (the workspace's parked store, the swap's, as the serving core opens it at composition)
+    host.adapter
+        .set_prefix_store_budget(&host.seat(&text, 0), 4 << 30)
+        .expect("the parked store");
+    let parked = host.adapter.park_prefix(&context_of(&host, 0));
+    let parked = parked
+        .unwrap_or_else(|refusal| panic!("the park: {refusal:?}: {:?}", last_record(&mut host)));
+    assert_eq!(
+        parked,
+        1,
+        "the seat parks at {RING_PARK}: {:?}",
+        last_record(&mut host)
+    );
+    host.adapter
+        .release_seat(&host.seat(&text, 0))
+        .expect("given back");
+    host.fresh_seat(&text, 0, context);
+    assert_eq!(
+        host.adapter
+            .unpark_prefix(&context_of(&host, 0))
+            .expect("the unpark"),
+        RING_PARK as u64,
+        "the seat comes back standing at {RING_PARK}"
+    );
+    let rows = walk_batched(&mut host, &text, &[0, 1], next, vocabulary, STEPS);
+    assert!(
+        rows_equal(&rows[0], &rows[1]),
+        "the parked seat steps its twin's rows in a batch"
+    );
+    eprintln!("{model}: a ring seat parked at {RING_PARK} and back steps its twin's rows");
+    drop(host);
+    executor::reset();
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs gemma-4-E2B_q4_0-it.gguf"]
+fn a_gemma4_e2b_seat_attached_from_a_ring_handle_steps_the_cold_runs_bits() {
+    ring_handle_attaches_as_a_cold_run(RING_MODELS[0].0, RING_MODELS[0].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and needs gemma-4-E4B_q4_0-it.gguf"]
+fn a_gemma4_e4b_seat_attached_from_a_ring_handle_steps_the_cold_runs_bits() {
+    ring_handle_attaches_as_a_cold_run(RING_MODELS[1].0, RING_MODELS[1].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs gemma-4-12b-it-qat-q4_0.gguf"]
+fn a_gemma4_12b_seat_attached_from_a_ring_handle_steps_the_cold_runs_bits() {
+    ring_handle_attaches_as_a_cold_run(RING_MODELS[2].0, RING_MODELS[2].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and needs gemma-4-31B_q4_0-it.gguf"]
+fn a_gemma4_31b_seat_attached_from_a_ring_handle_steps_the_cold_runs_bits() {
+    ring_handle_attaches_as_a_cold_run(RING_MODELS[3].0, RING_MODELS[3].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs gemma-4-E2B_q4_0-it.gguf"]
+fn a_gemma4_e2b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
+    ring_seat_parks_at_its_own_end(RING_MODELS[0].0, RING_MODELS[0].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and needs gemma-4-E4B_q4_0-it.gguf"]
+fn a_gemma4_e4b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
+    ring_seat_parks_at_its_own_end(RING_MODELS[1].0, RING_MODELS[1].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs gemma-4-12b-it-qat-q4_0.gguf"]
+fn a_gemma4_12b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
+    ring_seat_parks_at_its_own_end(RING_MODELS[2].0, RING_MODELS[2].1);
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and needs gemma-4-31B_q4_0-it.gguf"]
+fn a_gemma4_31b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
+    ring_seat_parks_at_its_own_end(RING_MODELS[3].0, RING_MODELS[3].1);
 }

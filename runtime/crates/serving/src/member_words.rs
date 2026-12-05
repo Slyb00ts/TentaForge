@@ -754,6 +754,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.seats_rewind()
     }
 
+    fn seats_stand_only_at_their_end(&self) -> bool {
+        self.inner.seats_stand_only_at_their_end()
+    }
+
     fn set_pass_rules(&mut self, rules: &crate::concurrent::BackendRules) {
         self.inner.set_pass_rules(rules);
     }

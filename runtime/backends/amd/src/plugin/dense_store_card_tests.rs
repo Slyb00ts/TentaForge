@@ -75,6 +75,9 @@ const WINDOW: u64 = 8_192;
 /// The dense engine's prompt pass.
 const PASS: u64 = 256;
 
+/// **The bytes a block of one of Gemma 4 E2B's lanes costs `P`**: 9/256 of Bielik 7B's.
+const GEMMA4_LANE_BLOCK_BYTES: u64 = 98_304;
+
 /// The positions of each seat's first prompt: 313 blocks.
 const PROMPT: usize = 5_000;
 
@@ -108,11 +111,32 @@ impl Model<'_> {
     /// **A budget or a store of the script at this model's block** (the Bielik figures, which the script's block counts
     /// were written for, scaled by the bytes a block costs `P`): Bielik 7B's `P` of 2 GiB holds 767 blocks and Gemma 4
     /// E2B's (nine rows of 512 elements a position) holds 1,023 at 288 MiB, so its block costs 27/256 of Bielik's and
-    /// the same `P` scaled by that holds the same blocks.
-    const fn scaled(self, bytes: u64) -> u64 {
+    /// the same `P` scaled by that holds the same blocks. Laid out by its lanes (the ring switch), a block of each lane
+    /// costs 9/256 of Bielik's: `P` holds Bielik's blocks of the full lane and, beside them, the rings of `rings` seats
+    /// (a reference run's every seat; a streamed run's every seat but one, so its prompts press the card as Bielik's
+    /// do).
+    const fn scaled(self, bytes: u64, rings: u32) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
+            Self::Gemma4 if crate::kernels::gemma4::GEMMA4_RINGS => {
+                bytes / 256 * 9 + rings as u64 * self.ring_blocks() as u64 * GEMMA4_LANE_BLOCK_BYTES
+            }
             Self::Gemma4 => bytes / 256 * 27,
+        }
+    }
+
+    /// **The blocks a seat's rings hold**: none on a pool of one lane; on Gemma 4 E2B's lanes its two rings'
+    /// (`ring_blocks` of the 512-position sliding window at the 256-row word).
+    const fn ring_blocks(self) -> usize {
+        match self {
+            Self::Gemma4 if crate::kernels::gemma4::GEMMA4_RINGS => {
+                2 * tenta_pool_runtime::ring_blocks(
+                    512,
+                    crate::kernels::gemma4::GEMMA4_WAVE_ROWS,
+                    BLOCK,
+                )
+            }
+            Self::Bielik(_) | Self::Gemma4 => 0,
         }
     }
 
@@ -124,7 +148,7 @@ impl Model<'_> {
     const fn kept_below(self) -> usize {
         match self {
             Self::Bielik(_) => CHUNK_BASE / BLOCK,
-            Self::Gemma4 => (CHUNK_BASE + crate::kernels::working::CHUNK_TOKENS) / BLOCK,
+            Self::Gemma4 => (self.reuses().1 + crate::kernels::working::CHUNK_TOKENS) / BLOCK,
         }
     }
 
@@ -132,10 +156,32 @@ impl Model<'_> {
     /// holds): a store slot holds a block's rows alone, 9/64 of Bielik's for Gemma 4 E2B, so the store holds the same
     /// slots. (Scaled by the card's 27/256 instead, the shallow store holds 256 slots, fewer than one idle seat's 313
     /// blocks, and that seat's rise before its step never finds its slots.)
+    /// Laid out by its lanes, a slot holds one lane's block, 3/80 of Bielik's, and the disk tier's stage window takes
+    /// 384 slots of the shallow store (three extents of its lanes), so the store is 2.5 times that: the shallow store
+    /// keeps about 640 slots past the window, more than one idle seat's 411 blocks, whose rise before its step finds
+    /// its slots.
     const fn stored(self, bytes: u64) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
+            Self::Gemma4 if crate::kernels::gemma4::GEMMA4_RINGS => bytes / 32 * 3,
             Self::Gemma4 => bytes / 64 * 9,
+        }
+    }
+
+    /// **Where seat 1's three reuses begin** (`HOST_CUT`, `CHUNK_BASE`, `STEP_BASE` for a pool of one lane): a ring
+    /// lane's head drops to the tile its seat's next row reads from (ADR-0069 amendment of 2026-12-05, decisions 3 and
+    /// 6), so a seat of Gemma 4's ring lanes stands only at its end and a cut behind it releases the seat whole. Its
+    /// reuses go on from its end: the host's cut at 5,008 where it stands, the chunk at 5,032 after the steps, the
+    /// steps at 5,456 after the chunk.
+    const fn reuses(self) -> (usize, usize, usize) {
+        match self {
+            Self::Bielik(_) => (HOST_CUT, CHUNK_BASE, STEP_BASE),
+            Self::Gemma4 if crate::kernels::gemma4::GEMMA4_RINGS => (
+                PROMPT + 8,
+                PROMPT + 8 + STEPS,
+                PROMPT + 8 + STEPS + TAIL + STEPS,
+            ),
+            Self::Gemma4 => (HOST_CUT, CHUNK_BASE, STEP_BASE),
         }
     }
 
@@ -203,9 +249,15 @@ const fn sized(bytes: u64, fp8: bool) -> u64 {
 /// reference's (six seats, two of them writing a prompt and going idle beside seat 1); `fp8`
 /// requires the FP8 key and value cache of the plan.
 fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
-    let sized = |bytes: u64, fp8: bool| model.scaled(sized(bytes, fp8));
-    let streamed = below != Below::Nothing;
     let seats: u32 = if wide { 6 } else { 4 };
+    let streamed = below != Below::Nothing;
+    let rings = if streamed { seats - 1 } else { seats };
+    let sized = |bytes: u64, fp8: bool| model.scaled(sized(bytes, fp8), rings);
+    let (host_cut, chunk_base, step_base) = model.reuses();
+    // **a seat of ring lanes reuses only at its end** (`Model::reuses`): an idle seat's full lane spills all but its
+    // keep tail (the prompt pass's blocks and one), so the block its end lies in stays on the card
+    let rings = model.ring_blocks() > 0;
+    let kept = PASS as usize / BLOCK + 1;
     let _lock = executor::plugin_lock();
     executor::reset();
     super::resident::kv_host_store_for_tests::set(match below {
@@ -295,7 +347,7 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
     );
     if streamed {
         assert!(
-            card_blocks < 3 * PROMPT.div_ceil(BLOCK),
+            card_blocks < 3 * PROMPT.div_ceil(BLOCK) + seats as usize * model.ring_blocks(),
             "the card holds fewer blocks than the three prompts: {card_blocks}"
         );
     }
@@ -367,20 +419,29 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
     );
     if below == Below::Disk {
         assert!(
-            sunk.0 > HOST_CUT / BLOCK,
+            if rings {
+                sunk.0 > 0 && sunk.0 <= PROMPT.div_ceil(BLOCK) - kept
+            } else {
+                sunk.0 > host_cut / BLOCK
+            },
             "the idle seat's oldest blocks sank to the tier, past the block the host cuts \
              inside: {sunk:?}, block {}",
-            HOST_CUT / BLOCK
+            host_cut / BLOCK
         );
     } else {
         assert_eq!(sunk, (0, 0), "no tier, nothing sunk");
     }
     if streamed {
         assert!(
-            leading > HOST_CUT / BLOCK && leading == in_store,
+            leading == in_store
+                && if rings {
+                    leading == PROMPT.div_ceil(BLOCK) - kept
+                } else {
+                    leading > host_cut / BLOCK
+                },
             "the idle seat's oldest blocks left for the store, past the block the host cuts \
              inside: {leading} leading of {in_store} below the card, block {}",
-            HOST_CUT / BLOCK
+            host_cut / BLOCK
         );
         assert_eq!(counted.fills, 0, "nothing fills before a seat is reused");
     } else {
@@ -389,21 +450,21 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
     // 1. the host cuts seat 1 inside block 62 and steps from there
     let mut reuse = [Waits::default(); 3];
     host.adapter
-        .truncate_seat(&host.seat(&text, 1), HOST_CUT as u64)
+        .truncate_seat(&host.seat(&text, 1), host_cut as u64)
         .expect("the host's cut");
-    promise(&mut host, 1, HOST_CUT + STEPS + 64);
+    promise(&mut host, 1, host_cut + STEPS + 64);
     rows.extend(decode(
         &mut host,
         &text,
         1,
-        (911, HOST_CUT),
+        (911, host_cut),
         STEPS,
         vocabulary,
         &mut reuse[0],
     ));
     let (leading, in_store, blocks) = tier(&text, 1);
     eprintln!(
-        "dense store ({below:?}): after the host's cut at {HOST_CUT} seat 1 holds {blocks} \
+        "dense store ({below:?}): after the host's cut at {host_cut} seat 1 holds {blocks} \
          blocks, {in_store} below the card ({leading} leading), {:?} in the disk tier; waits {:?}",
         deep(&text, 1),
         reuse[0]
@@ -413,20 +474,25 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
         0,
         "no block of a seat that stepped stays in the disk tier"
     );
-    assert_eq!(blocks, (HOST_CUT + STEPS).div_ceil(BLOCK));
+    assert_eq!(blocks, (host_cut + STEPS).div_ceil(BLOCK));
     if streamed {
+        // (a ring seat's end lies in its keep tail on the card: only the disk tier's rise of its sunk blocks fills)
         assert!(
-            reuse[0].fills > 0,
+            if rings && below == Below::Store {
+                reuse[0].fills == 0
+            } else {
+                reuse[0].fills > 0
+            },
             "the block the host's cut ends inside filled back before the pass: {:?}",
             reuse[0]
         );
         // (the seat is promised again, so the fill ahead brings its blocks below the cut back
         // as the card has room: at most they all stay in the store)
         assert!(
-            leading == in_store && in_store <= HOST_CUT / BLOCK,
+            leading == in_store && in_store <= host_cut / BLOCK,
             "every block from the one the steps began inside is the card's: {leading} leading \
              of {in_store} below the card, block {}",
-            HOST_CUT / BLOCK
+            host_cut / BLOCK
         );
     }
     // seat 1 goes idle again and seat 0 writes a prompt: the card has no room for it beside the
@@ -452,20 +518,25 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
     );
     if streamed {
         assert!(
-            leading > CHUNK_BASE / BLOCK && leading == in_store,
+            leading == in_store
+                && if rings {
+                    leading == (host_cut + STEPS).div_ceil(BLOCK) - kept
+                } else {
+                    leading > chunk_base / BLOCK
+                },
             "the idle seat's blocks left for the store again, past the block the chunk begins \
              at: {leading} leading of {in_store} below the card, block {}",
-            CHUNK_BASE / BLOCK
+            chunk_base / BLOCK
         );
     }
     // 2. a prompt chunk at the start of block 31, with no truncation: the device cuts
-    promise(&mut host, 1, CHUNK_BASE + TAIL + STEPS + 64);
+    promise(&mut host, 1, chunk_base + TAIL + STEPS + 64);
     let tail = tokens_of(11, TAIL);
     let row = write(
         &mut host,
         &text,
         1,
-        CHUNK_BASE,
+        chunk_base,
         &tail,
         vocabulary,
         &mut reuse[1],
@@ -476,7 +547,7 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
         // claims 512 positions from its base: 63 blocks, where the seat held 64 before the cut)
         assert_eq!(
             cut_to,
-            model.claimed(CHUNK_BASE, TAIL),
+            model.claimed(chunk_base, TAIL),
             "the device cut the seat to the chunk's base before the pass (its blocks from there \
              lay in the store): it holds the blocks below the base and the pass's"
         );
@@ -487,14 +558,14 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
         &mut host,
         &text,
         1,
-        (next, CHUNK_BASE + TAIL),
+        (next, chunk_base + TAIL),
         STEPS,
         vocabulary,
         &mut reuse[1],
     ));
     let (leading, in_store, blocks) = tier(&text, 1);
     eprintln!(
-        "dense store ({below:?}): after the chunk at {CHUNK_BASE} seat 1 holds \
+        "dense store ({below:?}): after the chunk at {chunk_base} seat 1 holds \
          {blocks} blocks, {in_store} below the card ({leading} leading); waits {:?}",
         reuse[1]
     );
@@ -506,7 +577,7 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
             leading == in_store && (below == Below::Disk || in_store <= model.kept_below()),
             "the blocks from the chunk's base were cut and written on the card: {leading} \
              leading of {in_store} below the card, block {}",
-            CHUNK_BASE / BLOCK
+            chunk_base / BLOCK
         );
     }
     // 3. a step inside block 15, with no truncation: the device cuts and the block fills back
@@ -516,20 +587,20 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
         &mut host,
         &text,
         1,
-        (922, STEP_BASE),
+        (922, step_base),
         STEPS,
         vocabulary,
         &mut reuse[2],
     ));
     let (leading, in_store, blocks) = tier(&text, 1);
     eprintln!(
-        "dense store ({below:?}): after the step at {STEP_BASE} seat 1 holds {blocks} \
+        "dense store ({below:?}): after the step at {step_base} seat 1 holds {blocks} \
          blocks, {in_store} below the card ({leading} leading); waits {:?}",
         reuse[2]
     );
     if streamed {
         assert!(
-            reuse[2].fills > 0 || below_before <= STEP_BASE / BLOCK,
+            reuse[2].fills > 0 || below_before <= step_base / BLOCK,
             "the block the step began inside lay in the store ({below_before} leading) and \
              filled back before the pass: {:?}",
             reuse[2]
@@ -537,7 +608,7 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
         // (a seat whose blocks all filled back is cut by no word: it keeps the blocks past its
         // steps, as on a pool that spilled nothing)
         assert!(
-            leading == in_store && in_store <= STEP_BASE / BLOCK,
+            leading == in_store && in_store <= step_base / BLOCK,
             "every block from the one the steps began inside is the card's: {leading} leading \
              of {in_store} below the card, {blocks} blocks"
         );
@@ -563,6 +634,42 @@ fn script(model: Model<'_>, below: Below, wide: bool, fp8: bool) -> Run {
             &text,
             slot,
             (700 + slot, PROMPT),
+            4,
+            vocabulary,
+            &mut counted,
+        ));
+    }
+    // 4. **a cut behind a ring seat's end gives the seat back, and a step from the cut is the request's error**: the
+    // device answers it `INVALID` before any effect and serves on, and the seat goes cold, its prompt from zero
+    if rings {
+        host.adapter
+            .truncate_seat(&host.seat(&text, 1), HOST_CUT as u64)
+            .expect("a cut behind the rings");
+        let refused = host
+            .step(&text, 1, 911, HOST_CUT as u64, vocabulary)
+            .expect_err("a step past what the seat holds");
+        assert_eq!(
+            refused,
+            Status::INVALID,
+            "a step past what a ring seat holds is the request's error, never a lost device"
+        );
+        host.fresh_seat(&text, 1, (TAIL + STEPS + 64) as u64);
+        let row = write(
+            &mut host,
+            &text,
+            1,
+            0,
+            &tokens_of(13, TAIL),
+            vocabulary,
+            &mut counted,
+        );
+        let next = argmax(&row);
+        rows.push(row);
+        rows.extend(decode(
+            &mut host,
+            &text,
+            1,
+            (next, TAIL),
             4,
             vocabulary,
             &mut counted,

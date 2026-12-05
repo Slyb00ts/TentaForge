@@ -144,11 +144,28 @@ impl NativePrefillEngine {
         let regions = sequences
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
-        let pool = lane_pool(pool, lanes.lanes().len())?;
         // (a pool of ring lanes cuts its host store and its disk tier as one lane does: the shared roads read a seat by
         // its lanes, `SeatLanes::lane_regions`, the table stages a seat's full lanes together and a staged pass reads
         // them through one window, `kv_stage::staged_rows_of`)
         let geometry = dense_geometry_of(regions, positions, rows.row_elements())?;
+        let most = geometry
+            .whole_blocks()
+            .map_err(io::Error::other)?
+            .min(tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS)
+            .saturating_mul(KV_BLOCK_POSITIONS);
+        let asked = pool;
+        let pool = lane_pool(pool, lanes.lanes().len(), most)?;
+        // **a cap is said** (the review of the ring switch's fixes): the bytes past the table's reach serve no claim
+        if let (KvPoolSize::Positions(asked), KvPoolSize::Positions(cut)) = (asked, pool)
+            && asked.saturating_mul(lanes.lanes().len()) > cut
+        {
+            eprintln!(
+                "tenta-backend-amd gemma4_lane_pool asked_positions={asked} lanes={} lane_positions={cut} \
+                 capped_at_table_blocks={}",
+                lanes.lanes().len(),
+                cut / KV_BLOCK_POSITIONS
+            );
+        }
         let streams = crate::kernels::catalogue::CacheStreams::HALF;
         let place = |on_card: WeightsOnCard| {
             place_dense_weights(DenseWeightsAsk {
@@ -624,23 +641,23 @@ impl NativePrefillEngine {
         if self.pool.lanes.lanes() > 1 {
             for &(seat, tokens, first, _) in runs {
                 if !self.pool.lanes.stands_at(seat.index(), first) {
-                    return Err(io::Error::new(
+                    return Err(crate::kernels::schedule::step_refused(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
                             "a Gemma 4 step of seat {} at {first} reads a window its rings dropped",
                             seat.index()
                         ),
-                    ));
+                    )));
                 }
                 if tokens.len() > self.pool.lanes.word_rows() {
-                    return Err(io::Error::new(
+                    return Err(crate::kernels::schedule::step_refused(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
                             "a Gemma 4 run of {} rows past the {} its rings are bound for",
                             tokens.len(),
                             self.pool.lanes.word_rows()
                         ),
-                    ));
+                    )));
                 }
             }
         }
@@ -650,10 +667,10 @@ impl NativePrefillEngine {
             .zip(&held)
             .any(|(&(_, _, first, _), &held)| first > held)
         {
-            return Err(io::Error::new(
+            return Err(crate::kernels::schedule::step_refused(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a Gemma 4 run starting past what its seat holds",
-            ));
+            )));
         }
         let ready: Vec<(Seat, usize, usize)> = runs
             .iter()
@@ -1127,16 +1144,19 @@ pub(super) fn image_lanes_of(
 /// position at every row, and a block of a pool of `lanes` lanes holds one lane's rows (a lane is `g` rows, every lane
 /// as wide, so a whole position is `lanes` lane positions); the same bytes are `lanes` times the positions. A fit reads
 /// its blocks from the card at the lane's own size, and a whole pool is every region's blocks: both as asked. One lane
-/// is the pool as asked.
+/// is the pool as asked. **At most `most` lane positions** (the blocks the table can address, the start review of the
+/// ring switch): a lane's block holds a third of E2B's rows, so the bytes the host priced a pool of one lane by are
+/// three times its blocks, and a default start's 26 GB was 270,333 blocks against the table's 131,072 and refused the
+/// load; the bytes past them are memory no claim can reach, as a declared pool's are.
 ///
 /// # Errors
 ///
 /// A figure past the address space.
-pub(super) fn lane_pool(pool: KvPoolSize, lanes: usize) -> io::Result<KvPoolSize> {
+pub(super) fn lane_pool(pool: KvPoolSize, lanes: usize, most: usize) -> io::Result<KvPoolSize> {
     match pool {
         KvPoolSize::Positions(positions) => positions
             .checked_mul(lanes.max(1))
-            .map(KvPoolSize::Positions)
+            .map(|positions| KvPoolSize::Positions(positions.min(most)))
             .ok_or_else(|| {
                 io::Error::other("a Gemma 4 pool's lane positions past the address space")
             }),
@@ -1394,25 +1414,33 @@ mod tests {
     /// `lanes` times the positions, a fit and a whole pool as asked, one lane unchanged; and the lanes of every closed
     /// Gemma 4 shape are equally wide, so a whole position is that many lane positions.
     ///
-    /// **Mutation caught:** the positions passed through (the probe's pool), or scaled for one lane.
+    /// **Mutation caught:** the positions passed through (the probe's pool), scaled for one lane, or past the blocks the
+    /// table addresses.
     #[test]
     fn a_pool_asked_in_positions_is_the_same_bytes_in_lane_positions() {
         use super::KvPoolSize;
         assert_eq!(
-            super::lane_pool(KvPoolSize::Positions(67_568), 21).expect("scaled"),
+            super::lane_pool(KvPoolSize::Positions(67_568), 21, usize::MAX).expect("scaled"),
             KvPoolSize::Positions(67_568 * 21)
         );
         assert_eq!(
-            super::lane_pool(KvPoolSize::Positions(67_568), 1).expect("one lane"),
+            super::lane_pool(KvPoolSize::Positions(67_568), 1, usize::MAX).expect("one lane"),
             KvPoolSize::Positions(67_568)
         );
         assert_eq!(
-            super::lane_pool(KvPoolSize::FitDevice, 21).expect("a fit"),
+            super::lane_pool(KvPoolSize::FitDevice, 21, usize::MAX).expect("a fit"),
             KvPoolSize::FitDevice
         );
         assert_eq!(
-            super::lane_pool(KvPoolSize::Whole, 21).expect("whole"),
+            super::lane_pool(KvPoolSize::Whole, 21, usize::MAX).expect("whole"),
             KvPoolSize::Whole
+        );
+        // at most the blocks the table addresses: a default E2B start's 26 GB priced at one lane's position was 270,333
+        // lane blocks against 131,072, and the load was refused
+        let most = tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS * 16;
+        assert_eq!(
+            super::lane_pool(KvPoolSize::Positions(1_441_776), 3, most).expect("capped"),
+            KvPoolSize::Positions(most)
         );
         for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {

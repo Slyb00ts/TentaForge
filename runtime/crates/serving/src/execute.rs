@@ -1386,6 +1386,12 @@ pub trait ModelStepExecutor: fmt::Debug {
             return Ok(None);
         }
         if restored > positions && self.seats_rewind() {
+            if self.seats_stand_only_at_their_end() {
+                // a cut behind the copy's end would give the whole seat back: a miss, as a shorter copy is
+                let _released = self.release_seat(slot);
+                self.drop_parked_prefix(handle);
+                return Ok(None);
+            }
             self.truncate_seat(slot, positions)?;
         }
         self.drop_parked_prefix(handle);
@@ -1404,6 +1410,15 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// The default is `false`, the answer that cannot produce a wrong one: an executor that does
     /// not know its model's shape reuses nothing it would have to rewind.
     fn seats_rewind(&self) -> bool {
+        false
+    }
+
+    /// **Whether a seat stands only at its own end** (ADR-0069 amendment of 2026-12-05, decisions 3 and 6; the review of
+    /// the ring switch): its windowed lanes are rings whose heads drop to the tile the seat's next row reads from, so
+    /// a cut behind that tile gives back the whole seat and a step from the cut reads a window the rings dropped. Such
+    /// a seat is reused whole or not at all, as a seat that cannot rewind is, though its blocks rewind for a step's own
+    /// cut back. `false` by default: a pool of one lane stands anywhere it holds.
+    fn seats_stand_only_at_their_end(&self) -> bool {
         false
     }
 
@@ -8815,6 +8830,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn seats_rewind(&self) -> bool {
         self.rewinds
+    }
+
+    fn seats_stand_only_at_their_end(&self) -> bool {
+        // (a device that lays the model's windowed lanes out as rings, `prefix-at-own-end`, whatever group 28's offer)
+        self.ring_lanes.is_some()
     }
 
     fn set_pass_rules(&mut self, rules: &crate::concurrent::BackendRules) {
@@ -22391,7 +22411,7 @@ impl ExecutorFlowRuntime {
         tokens: &[u32],
         positions: usize,
     ) -> bool {
-        let rewinds = self.seats_rewind();
+        let rewinds = self.seats_cut_anywhere();
         self.residency.try_borrow().is_ok_and(|residency| {
             residency
                 .get(slot.get() as usize)
@@ -22425,6 +22445,21 @@ impl ExecutorFlowRuntime {
         if chunk == 0 || tokens.len() < 2 {
             return 0;
         }
+        // **A seat that stands only at its own end is reused where it stands** (the review of the ring switch's fixes):
+        // a turn's prompt that continues everything the seat holds steps from its end, off the chunk grid as a decode
+        // left it, with no cut; any other prompt reuses none of it (a turn's answer seldom ends on the grid, so the
+        // grid's rounding below reused nothing on nearly every turn)
+        if self.seats_stand_only_at_their_end() {
+            return if !held.is_empty()
+                && held.len() < tokens.len()
+                && tokens.starts_with(held)
+                && self.sharing.admits(wrote, asking)
+            {
+                held.len()
+            } else {
+                0
+            };
+        }
         let reusable = self.admissible_prefix(wrote, held, asking, tokens, chunk);
         // **A seat that rewinds is cut on a whole cache block** (ADR-0052, review M1): a live grid
         // that is not a whole number of blocks (`--prefix-grid 100`) would otherwise cut the seat
@@ -22439,8 +22474,11 @@ impl ExecutorFlowRuntime {
         // truncates it, and a recurrent state truncated to `0 < reusable < held` still folds the
         // positions it gave back: the suffix would run over the old one and answer wrongly, with
         // nothing to say so. The same rule the engines' own truncations refuse by.
+        // **A seat that stands only at its own end is reused the same way** (the review of the ring switch): its rings
+        // keep only the window behind its end, and a cut behind it gave the whole seat back while the request stepped
+        // from the cut, past what the seat held.
         if tenta_core_types::truncation_is_exact(
-            self.seats_rewind(),
+            self.seats_cut_anywhere(),
             reusable as u64,
             held.len() as u64,
         ) {
@@ -22459,6 +22497,24 @@ impl ExecutorFlowRuntime {
         self.executor
             .try_borrow()
             .is_ok_and(|executor| executor.seats_rewind())
+    }
+
+    /// **Whether a seat can be cut back to any shorter prefix and resumed from there**: its model's seats rewind and
+    /// stand anywhere they hold ([`ModelStepExecutor::seats_stand_only_at_their_end`]), and `false` when it cannot be
+    /// asked. The rule a warm seat's reuse is cut by.
+    fn seats_cut_anywhere(&self) -> bool {
+        self.executor.try_borrow().is_ok_and(|executor| {
+            executor.seats_rewind() && !executor.seats_stand_only_at_their_end()
+        })
+    }
+
+    /// **Whether the executor's seats rewind but stand only at their own end** (a ring's,
+    /// [`ModelStepExecutor::seats_stand_only_at_their_end`]), and `false` when it cannot be asked: such a seat is
+    /// reused where it stands or not at all, and is never parked as a prefix (its rings hold no prefix behind its end).
+    fn seats_stand_only_at_their_end(&self) -> bool {
+        self.executor.try_borrow().is_ok_and(|executor| {
+            executor.seats_rewind() && executor.seats_stand_only_at_their_end()
+        })
     }
 
     /// How many of `tokens` a prefix holds, under the sharing policy and the chunk grid.
@@ -22507,7 +22563,8 @@ impl ExecutorFlowRuntime {
         // The live seat is rounded to whichever grid this composition declared; a parked prefix is
         // bytes and stays on the chunk grid, because that is the grid its blocks were written on.
         let live = self.reusable_tokens(slot, asking, tokens, self.seat_grid(chunk));
-        if !self.seats_rewind() {
+        // (a seat that stands only at its end parks no prefix: its rings hold none behind its end)
+        if !self.seats_rewind() || self.seats_stand_only_at_their_end() {
             return (live, None);
         }
         let Ok(parked) = self.parked.try_borrow() else {
@@ -22547,6 +22604,7 @@ impl ExecutorFlowRuntime {
     ) -> Option<(u64, usize, usize)> {
         if !self.blending
             || !self.seats_rewind()
+            || self.seats_stand_only_at_their_end()
             || chunk == 0
             || from == 0
             || !from.is_multiple_of(chunk)
@@ -22644,8 +22702,12 @@ impl ExecutorFlowRuntime {
             self.spill_seat_image(slot, keeping, incoming);
             return Ok(());
         }
+        // **a seat that stands only at its end parks no prefix** (the review of the ring switch's fixes): a prefix on
+        // the chunk grid lies behind its rings' end, which the device refuses (its window dropped), and the refusal
+        // failed the request the seat was taken for; such a seat leaves by the ladder's whole moves instead
         if !self.reusing
             || !self.seats_rewind()
+            || self.seats_stand_only_at_their_end()
             || chunk == 0
             || PrefixTier::ALL
                 .iter()

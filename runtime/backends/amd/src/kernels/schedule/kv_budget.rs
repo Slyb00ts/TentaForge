@@ -2548,6 +2548,33 @@ impl std::fmt::Display for PoolNeverHolds {
 
 impl std::error::Error for PoolNeverHolds {}
 
+/// **A step's run the caller named wrong, refused before any effect** (`AmdPluginRefusal::StepRefused`, `INVALID`): a
+/// run starting past what its seat holds, one that reads a window its rings dropped, one past its mapped blocks or the
+/// served window. Nothing ran and no block moved, so it is the request's error and never a lost device: crossed as
+/// `DEVICE_LOST`, one bad request fenced the card and every model on it.
+#[derive(Debug)]
+pub(crate) struct StepRefused {
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for StepRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for StepRefused {}
+
+/// **`error`, a refusal of a step before any effect, as the typed [`StepRefused`]** it crosses the plugin as.
+pub(crate) fn step_refused(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        StepRefused {
+            detail: error.to_string(),
+        },
+    )
+}
+
 /// **An import refused for the card's room** (`AmdPluginRefusal::ImportRoomShort`, `BUSY`): nothing
 /// taken, `bytes_short` named.
 #[derive(Debug)]

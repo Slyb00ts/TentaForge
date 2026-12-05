@@ -56,8 +56,9 @@ use crate::memory::{CacheArena, MemoryBuffer, MemoryKind, SplitArena};
 use kv_budget::hold_promise_and_ring;
 pub(crate) use kv_budget::{
     AMD_EXTENTS, ClaimRoom, ImportFit, ImportRoom, ImportRoomShort, KvStoreAt, LedgerShare,
-    PoolNeverHolds, PoolRoomShort, RegionsKept, budget_cache, group_store_share, hold_group_map,
-    kv_store_at_line, kv_store_line, mapping_refusal_of, rewinding_store_bytes, settle_group_map,
+    PoolNeverHolds, PoolRoomShort, RegionsKept, StepRefused, budget_cache, group_store_share,
+    hold_group_map, kv_store_at_line, kv_store_line, mapping_refusal_of, rewinding_store_bytes,
+    settle_group_map, step_refused,
 };
 use record_layout::RecordLayout;
 use state_records::StateRecords;

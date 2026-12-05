@@ -3207,14 +3207,16 @@ impl NativePrefillEngine {
     }
 
     /// **Where `seat`'s blocks live** (a card test's reading of the host tier): `(its leading
-    /// blocks in the host tier, its blocks in the host tier, its blocks)`.
+    /// blocks in the host tier, its blocks in the host tier, its blocks)`, of its full lane (a seat of one lane is its
+    /// region).
     #[cfg(test)]
     pub(crate) fn host_tier_seat(&self, seat: usize) -> io::Result<(usize, usize, usize)> {
-        let held = self.pool.table.held(seat).map_err(io::Error::other)?;
+        let region = self.full_lane_region(seat);
+        let held = self.pool.table.held(region).map_err(io::Error::other)?;
         let blocks = self
             .pool
             .table
-            .region_blocks(seat, held)
+            .region_blocks(region, held)
             .map_err(io::Error::other)?;
         let from = self.pool.table.store_base();
         let host = |block: &&u32| (**block as usize) >= from;
@@ -6929,7 +6931,17 @@ impl NativePrefillEngine {
     /// [`crate::kernels::deep_store::deep_leading_seat_of`] over this engine's pool.
     #[cfg(test)]
     pub(crate) fn deep_leading_seat(&self, seat: usize) -> io::Result<usize> {
-        crate::kernels::deep_store::deep_leading_seat_of(&self.pool, seat)
+        crate::kernels::deep_store::deep_leading_seat_of(&self.pool, self.full_lane_region(seat))
+    }
+
+    /// **The region of `seat`'s first full lane** (a card test's reading): the lane whose blocks run from position
+    /// zero, so its leading blocks are the seat's oldest; a seat of one lane is its own region.
+    #[cfg(test)]
+    fn full_lane_region(&self, seat: usize) -> usize {
+        let lanes = &self.pool.lanes;
+        (0..lanes.lanes())
+            .find(|&lane| lanes.window(lane).is_none())
+            .map_or(seat, |lane| lanes.region(seat, lane))
     }
 
     /// **Moves this card's jobs on without waiting** ([`crate::kernels::transfer::CardTransfer::advance`]
