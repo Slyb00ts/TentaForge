@@ -505,6 +505,10 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // mixed engine, spanned models and tensor groups answer every publish as a miss. Offered
     // together with `cache_sharing_table` in `plugin::tables::tables`.
     capabilities.cache_sharing = true;
+    // ABI 73 (ADR-0013 amendment of 2026-12-05 on handles at their own end): a Gemma 4 seat of ring lanes shares each
+    // lane from its head, so its handle attaches only at its end; declared exactly while the rings are on. The host takes
+    // the end rule only for a model whose layers name a window, so every other model of the card keeps the tree of blocks.
+    capabilities.prefix_at_own_end = crate::kernels::gemma4::GEMMA4_RINGS;
     // ABI 27 group 29 (ADR-0053): the mixed engine snapshots a seat's recurrent state and window
     // into a host page with each prefix handle it publishes. Offered together with
     // `recurrent_snapshots_table` in `plugin::tables::tables`.

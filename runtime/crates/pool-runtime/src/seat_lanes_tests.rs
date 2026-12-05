@@ -908,3 +908,221 @@ fn an_image_holds_each_lane_from_its_head_and_restores_standing_at_its_end() {
     let (_, direct) = plain.claim_runs(0, 0..63, false).expect("runs");
     assert_eq!(read, direct);
 }
+
+/// **A handle over a ring seat holds each lane from its head, and a seat attached from it stands at its end with every
+/// block frozen** (ADR-0069 amendment of 2026-12-05, decision 7; ABI 73): the 12B's seat at 2,048 positions (its last
+/// pass not committed, so a ring's origin 48 lies below its head 64) shares the blocks an image of the range holds, in
+/// lane order, each held twice; the seat may write nothing below 2,048. Adopted into an empty seat, every ring's origin
+/// is its head, the seat stands at 2,048, its lanes name the handle's blocks and its frozen end is 2,048. A seat holding
+/// a block and a list of the wrong count refuse it, and a ring that dropped past the handle's head refuses a share, each
+/// with nothing changed.
+///
+/// **Mutation caught:** a ring shared from its origin (blocks below the window held), or an adopted ring left at origin
+/// zero (its row names the window at the wrong entries).
+#[test]
+fn a_handle_holds_each_lane_from_its_head_and_an_attached_seat_stands_at_its_end() {
+    let mut lanes = gemma(2, 2, 256);
+    let mut pool = table(&lanes, 131_072, 6_000);
+    lanes.reserve(&mut pool, 0, 4_096).expect("promised");
+    lanes.reserve(&mut pool, 1, 4_096).expect("promised");
+    for chunk in 0..8 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        if chunk < 7 {
+            let mark = lanes.mark(0, end, end);
+            lanes.commit(&mut pool, mark).expect("committed");
+        }
+    }
+    let heads = lanes.image_heads(2_048);
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    assert_eq!((heads[ring], lanes.origin(0, ring)), (64, 48));
+    let (_, runs) = lanes.image_runs(&mut pool, 0, 2_048, false).expect("read");
+    let image: Vec<u32> = runs
+        .iter()
+        .flat_map(|(first, count)| (*first..*first + *count as u32).collect::<Vec<_>>())
+        .collect();
+    let handle = lanes.share_lanes(&mut pool, 0, 2_048).expect("shared");
+    assert_eq!(
+        handle, image,
+        "the handle holds what an image of its range holds"
+    );
+    assert_eq!(handle.len(), lanes.image_blocks(2_048));
+    assert!(handle.iter().all(|block| pool.holders(*block) == 2));
+    assert_eq!(lanes.frozen_end(&pool, 0).expect("frozen"), 2_048);
+    // attached: every ring's origin is its head, the seat stands at the handle's end, frozen through it
+    let rows = lanes
+        .adopt_lanes(&mut pool, 1, 2_048, &handle)
+        .expect("adopted");
+    assert_eq!(rows.len(), lanes.lanes());
+    for (lane, head) in heads.iter().enumerate() {
+        assert_eq!(lanes.origin(1, lane), *head);
+    }
+    assert!(lanes.stands_at(1, 2_048));
+    assert_eq!(lanes.held_end(&pool, 1).expect("end"), 128);
+    assert_eq!(lanes.frozen_end(&pool, 1).expect("frozen"), 2_048);
+    let mut attached = Vec::new();
+    for (lane, head) in heads.iter().enumerate() {
+        for block in 0..128 - head {
+            attached.push(
+                pool.mapped(lanes.region(1, lane), block)
+                    .expect("in the row")
+                    .expect("mapped"),
+            );
+        }
+    }
+    assert_eq!(attached, handle);
+    assert!(handle.iter().all(|block| pool.holders(*block) == 3));
+    // a seat holding a block, and a list of another count, refuse it with nothing changed
+    let before = pool.to_le_bytes();
+    assert!(matches!(
+        lanes.adopt_lanes(&mut pool, 1, 2_048, &handle),
+        Err(CapacityRefusal::RegionHoldsBlocks { .. })
+    ));
+    assert_eq!(pool.to_le_bytes(), before);
+    let mut fresh = gemma(2, 2, 256);
+    let mut other = table(&fresh, 131_072, 6_000);
+    let before = other.to_le_bytes();
+    assert!(matches!(
+        fresh.adopt_lanes(&mut other, 0, 2_048, &handle[1..]),
+        Err(CapacityRefusal::PositionOutsideCache { .. })
+    ));
+    assert_eq!(other.to_le_bytes(), before);
+    assert!((0..fresh.lanes()).all(|lane| fresh.origin(0, lane) == 0));
+    // a ring that dropped past the handle's head refuses a share of that range, holding no reference
+    for chunk in 8..12 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut pool, mark).expect("committed");
+    }
+    let before = pool.to_le_bytes();
+    assert!(matches!(
+        lanes.share_lanes(&mut pool, 0, 2_048),
+        Err(CapacityRefusal::WindowDropped { head: 64, .. })
+    ));
+    assert_eq!(pool.to_le_bytes(), before);
+}
+
+/// **A later lane's refused share gives the earlier lanes' references back** (ABI 73): a seat whose last lane was cut
+/// short of the handle's end refuses a share of that range, and every block of its earlier lanes is held by the seat
+/// alone again.
+///
+/// **Mutation caught:** the earlier lanes' references kept on the refusal (`unshare` dropped).
+#[test]
+fn a_later_lanes_refused_share_gives_the_earlier_references_back() {
+    let mut lanes = gemma(2, 1, 256);
+    let mut pool = table(&lanes, 131_072, 6_000);
+    lanes.reserve(&mut pool, 0, 4_096).expect("promised");
+    for chunk in 0..4 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut pool, mark).expect("committed");
+    }
+    let last = lanes.lanes() - 1;
+    assert!(last > 0, "a pool of several lanes");
+    let region = lanes.region(0, last);
+    let origin = lanes.origin(0, last);
+    let blocks = 1_024 / LANE_BLOCK;
+    let _gone = pool
+        .truncate(region, (blocks - origin - 1) * LANE_BLOCK)
+        .expect("the last lane cut one block short");
+    let mut earlier = Vec::new();
+    for lane in 0..last {
+        let held = pool.held(lanes.region(0, lane)).expect("held");
+        for block in 0..held {
+            earlier.push(
+                pool.mapped(lanes.region(0, lane), block)
+                    .expect("in the row")
+                    .expect("mapped"),
+            );
+        }
+    }
+    assert!(earlier.iter().all(|block| pool.holders(*block) == 1));
+    assert!(matches!(
+        lanes.share_lanes(&mut pool, 0, 1_024),
+        Err(CapacityRefusal::FrozenBlock { .. })
+    ));
+    assert!(
+        earlier.iter().all(|block| pool.holders(*block) == 1),
+        "a refused share kept a reference"
+    );
+}
+
+/// **A seat's last-held blocks are every lane's, its own** (the review of e6e935721): seat 1 of the 12B pool holds its
+/// lanes' blocks alone and answers their sum, not seat 0's lane 1 or one lane; a handle over its window leaves the seat
+/// the last holder of the rings' blocks below the heads alone.
+///
+/// **Mutation caught:** a seat read as its index's region (seat 1 answers seat 0's lane 1), or one lane counted.
+#[test]
+fn a_seats_last_held_blocks_are_every_lanes_own() {
+    let lanes = gemma(2, 2, 256);
+    let mut pool = table(&lanes, 131_072, 6_000);
+    lanes.reserve(&mut pool, 0, 512).expect("promised");
+    lanes.reserve(&mut pool, 1, 2_048).expect("promised");
+    lanes.map_and_rows(&mut pool, 0, 512).expect("mapped");
+    lanes.map_and_rows(&mut pool, 1, 2_048).expect("mapped");
+    let expected: usize = (0..lanes.lanes())
+        .map(|lane| pool.held(lanes.region(1, lane)).expect("held"))
+        .sum();
+    assert!(expected > 128, "several lanes");
+    assert_eq!(lanes.last_held(&pool, 1).expect("held"), expected);
+    assert_eq!(
+        lanes.last_held(&pool, 0).expect("held"),
+        lanes.lanes() * 32,
+        "seat 0: 32 blocks a lane"
+    );
+    // a handle holds each lane from its head: the seat stays the last holder of the rings' blocks below the heads
+    let handle = lanes.share_lanes(&mut pool, 1, 2_048).expect("shared");
+    assert!(handle.len() < expected);
+    assert_eq!(
+        lanes.last_held(&pool, 1).expect("held"),
+        expected - handle.len()
+    );
+}
+
+/// **A later lane's refused adopt releases the earlier lanes and puts every origin back** (the review's Low): a handle
+/// whose last lane's part names a free block is refused after the earlier lanes adopted theirs, and the seat ends empty
+/// at origin zero with the handle's blocks held as before.
+///
+/// **Mutation caught:** the earlier lanes kept mapped, or their origins left at the heads.
+#[test]
+fn a_later_lanes_refused_adopt_releases_the_earlier_lanes() {
+    let mut lanes = gemma(2, 2, 256);
+    let mut pool = table(&lanes, 131_072, 6_000);
+    lanes.reserve(&mut pool, 0, 4_096).expect("promised");
+    for chunk in 0..8 {
+        let end = (chunk + 1) * 256;
+        lanes.map_and_rows(&mut pool, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut pool, mark).expect("committed");
+    }
+    let mut handle = lanes.share_lanes(&mut pool, 0, 2_048).expect("shared");
+    let holders: Vec<u32> = handle.iter().map(|block| pool.holders(*block)).collect();
+    // the last block names a block nobody holds: the last lane's adopt is refused
+    let free = (0..6_000_u32)
+        .find(|block| pool.holders(*block) == 0)
+        .expect("a free block");
+    if let Some(last) = handle.last_mut() {
+        *last = free;
+    }
+    assert!(matches!(
+        lanes.adopt_lanes(&mut pool, 1, 2_048, &handle),
+        Err(CapacityRefusal::FrozenBlock { .. })
+    ));
+    for lane in 0..lanes.lanes() {
+        assert_eq!(
+            pool.held(lanes.region(1, lane)).expect("held"),
+            0,
+            "lane {lane}"
+        );
+        assert_eq!(lanes.origin(1, lane), 0, "lane {lane}");
+    }
+    let after: Vec<u32> = handle[..handle.len() - 1]
+        .iter()
+        .map(|block| pool.holders(*block))
+        .collect();
+    assert_eq!(after, holders[..holders.len() - 1]);
+}

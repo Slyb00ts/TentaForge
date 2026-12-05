@@ -4,10 +4,10 @@
 //              build and is refused). E2B and, where its file is present, E4B: logits against the CPU Gemma 4 oracle
 //              within twice the oracle's own drift on the same rows and greedy tokens the oracle's outside that drift,
 //              under the architecture's default and the single-precision attention accumulators; a row's bits alone and
-//              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off. E2B alone: every row
-//              of prompts of 2,560 and 8,450 tokens the same however its passes of up to 1,536 rows are cut; the
-//              architecture's golden digests; the word gather's share of a decode step; and a sampled pick on the card
-//              (the soft-cap of ABI 71 included) the definition's draw of the step's row.
+//              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; each model's golden
+//              digests on the architecture, a file a model. E2B alone: every row of prompts of 2,560 and 8,450 tokens the
+//              same however its passes of up to 1,536 rows are cut; the word gather's share of a decode step; and a
+//              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -846,49 +846,63 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     }
 }
 
-/// **The golden digests of E2B on the card's architecture** (ignored: a card and the E2B file): a prompt of 32 tokens and
-/// 24 greedy decode steps alone, every row finite, each row's FNV-1a digest of its bits against
-/// `evidence/TF-P02-104/gemma4-e2b-digests-<architecture>.txt` (`sm86`, `sm121a`; `TENTA_WRITE_DIGESTS=1` writes it).
-/// The decode steps run past the
-/// recorded graph's first replays, so a replayed row is held to the eager one's digest.
+/// **The golden digests of each model on the card's architecture** (ignored: a card and the E2B file; E4B's too where
+/// present, [`MODELS`]): a prompt of 32 tokens and 24 greedy decode steps alone, every row finite, each row's FNV-1a
+/// digest of its bits against the model's own file, `evidence/TF-P02-104/gemma4-e2b-digests-<architecture>.txt` and
+/// `evidence/TF-P02-104/gemma4-e4b-digests-<architecture>.txt` (`sm86`, `sm121a`; `TENTA_WRITE_DIGESTS=1` writes them).
+/// The decode steps run past the recorded graph's first replays, so a replayed row is held to the eager one's digest.
 #[test]
-#[ignore = "a card and the E2B file"]
+#[ignore = "a card and the E2B file; E4B's where present, with its own golden file"]
 fn the_decode_digests_match_the_architectures_golden() {
-    let image = Image::of(MODEL);
     let card = card();
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../../evidence/TF-P02-104/gemma4-e2b-digests-{}.txt",
-        target(&card).key()
-    ));
     let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
-    let mut engine = image.engine(&card, None);
-    let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
-    let mut lines = Vec::new();
-    for (step, row) in rows.iter().enumerate() {
-        assert!(
-            row.iter().all(|v| v.is_finite()),
-            "row {step} is not finite"
-        );
-        let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
-        lines.push(if step == 0 {
-            format!("gemma4-e2b prompt 32 pick {token} {:016x}", digest(row))
+    for model in present(&MODELS) {
+        let name = if model == MODEL {
+            "gemma4-e2b"
         } else {
-            format!(
-                "gemma4-e2b decode {} pick {token} {:016x}",
-                step - 1,
-                digest(row)
-            )
-        });
-    }
-    let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
-    assert_eq!(distinct.len(), rows.len(), "two rows give the same digest");
-    let text = lines.join("\n") + "\n";
-    if writing {
-        std::fs::write(&file, text).expect("the golden file");
-    } else {
-        let golden = std::fs::read_to_string(&file)
-            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-        assert_eq!(text, golden, "the digests differ from {}", file.display());
+            "gemma4-e4b"
+        };
+        let image = Image::of(model);
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/{name}-digests-{}.txt",
+            target(&card).key()
+        ));
+        let mut engine = image.engine(&card, None);
+        let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
+        drop(engine);
+        let mut lines = Vec::new();
+        for (step, row) in rows.iter().enumerate() {
+            assert!(
+                row.iter().all(|v| v.is_finite()),
+                "{name}: row {step} is not finite"
+            );
+            let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
+            lines.push(if step == 0 {
+                format!("{name} prompt 32 pick {token} {:016x}", digest(row))
+            } else {
+                format!(
+                    "{name} decode {} pick {token} {:016x}",
+                    step - 1,
+                    digest(row)
+                )
+            });
+        }
+        let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
+        assert_eq!(
+            distinct.len(),
+            rows.len(),
+            "{name}: two rows give the same digest"
+        );
+        let text = lines.join("\n") + "\n";
+        if writing {
+            std::fs::write(&file, text).expect("the golden file");
+            println!("{name}: wrote {}", file.display());
+        } else {
+            let golden = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            assert_eq!(text, golden, "the digests differ from {}", file.display());
+            println!("{name}: {} rows match {}", rows.len(), file.display());
+        }
     }
 }
 

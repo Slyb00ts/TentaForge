@@ -2447,19 +2447,32 @@ impl BlockTable {
     /// that names a deep slot** ([`Self::add_deep_store`]): a handle is published over blocks
     /// that have risen, so a deep slot keeps its one holder and its row can always raise it.
     pub fn share(&mut self, region: usize, blocks: usize) -> CapacityResult<Vec<u32>> {
+        self.share_run(region, 0..blocks)
+    }
+
+    /// **[`Self::share`] over the row's entries `run`** (ADR-0069 amendment of 2026-12-05, decision 7): a ring's
+    /// sliding lane is shared from its head, the first entry the handle's end reads, never from the row's start. The
+    /// region freezes through the run's end, as it does through a prefix: nothing writes below it again. Refused, with
+    /// nothing changed, as [`Self::share`] is, and for an empty run.
+    pub fn share_run(
+        &mut self,
+        region: usize,
+        run: std::ops::Range<usize>,
+    ) -> CapacityResult<Vec<u32>> {
         if self.refs.is_empty() {
             return Err(CapacityRefusal::SharingUnsupported);
         }
         let index = self.geometry.region(region)?.index();
         let held = self.filled.get(index).copied().unwrap_or(0);
-        if blocks == 0 || blocks > held {
+        let blocks = run.end;
+        if run.is_empty() || blocks > held {
             return Err(CapacityRefusal::FrozenBlock {
                 region: index,
                 block: blocks,
             });
         }
-        let mut shared = Vec::with_capacity(blocks);
-        for block in 0..blocks {
+        let mut shared = Vec::with_capacity(run.len());
+        for block in run {
             let physical = self
                 .entries
                 .get(self.entry_index(region, block)?)

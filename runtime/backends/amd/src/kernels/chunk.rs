@@ -6511,7 +6511,6 @@ impl NativePrefillEngine {
     /// whole number of blocks the seat holds, and answers the physical blocks in order. They are
     /// frozen in the seat from here on: no step of this engine writes below them again.
     pub fn share_prefix(&mut self, seat: Seat, positions: usize) -> io::Result<Vec<u32>> {
-        self.one_lane("a published prefix")?;
         seat_rules::admit_region(
             seat.index(),
             self.sequences,
@@ -6524,21 +6523,55 @@ impl NativePrefillEngine {
                 "a published prefix is a positive whole number of cache blocks",
             ));
         }
+        // **a seat of ring lanes shares each lane from its head** (ADR-0069 amendment of 2026-12-05, decision 7; ABI 73):
+        // the handle holds the window its end reads, in lane order, and attaches only at that end
+        if self.pool.lanes.lanes() > 1 {
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(Self::not_one_table());
+            };
+            return lanes
+                .share_lanes(table, seat.index(), positions)
+                .map_err(io::Error::other);
+        }
         self.pool
             .table
             .share(seat.index(), positions / block)
             .map_err(io::Error::other)
     }
 
-    /// **Maps a prefix handle's `blocks` as the beginning of the empty `seat`**, and puts the row
-    /// on the card. The seat stands at `blocks.len()` blocks, every one frozen; nothing is copied.
-    pub fn adopt_prefix(&mut self, seat: Seat, blocks: &[u32]) -> io::Result<()> {
-        self.one_lane("an attached prefix")?;
+    /// **Whether this engine's seats hold ring lanes** (ADR-0069 amendment of 2026-12-05): a prefix handle of one holds
+    /// each lane from its head and attaches only at its own end (ABI 73).
+    #[must_use]
+    pub fn ring_lanes(&self) -> bool {
+        self.pool.lanes.lanes() > 1
+    }
+
+    /// **Maps a prefix handle's `blocks`, the handle of `[0, positions)`, as the beginning of the empty `seat`**, and
+    /// puts the rows on the card. The seat stands at `positions`, every block frozen; nothing is copied. A seat of ring
+    /// lanes takes each lane's part from its head ([`tenta_pool_runtime::SeatLanes::adopt_lanes`]), so it stands only at
+    /// the handle's own end.
+    pub fn adopt_prefix(&mut self, seat: Seat, positions: usize, blocks: &[u32]) -> io::Result<()> {
         seat_rules::admit_region(
             seat.index(),
             self.sequences,
             "an attached prefix names a cache region this engine does not hold",
         )?;
+        if self.pool.lanes.lanes() > 1 {
+            let rows = {
+                let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+                let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                    return Err(Self::not_one_table());
+                };
+                lanes
+                    .adopt_lanes(table, seat.index(), positions, blocks)
+                    .map_err(io::Error::other)?
+            };
+            for row in rows {
+                let _row = self.send_row(row.region(), row)?;
+            }
+            return Ok(());
+        }
         let mapped = self
             .pool
             .table
@@ -6558,17 +6591,40 @@ impl NativePrefillEngine {
     /// prefix holds. Zero for a seat this engine does not hold.
     #[must_use]
     pub fn frozen_positions(&self, seat: Seat) -> usize {
-        self.pool.table.frozen_positions(seat.index()).unwrap_or(0)
+        self.frozen_end(seat.index())
+    }
+
+    /// **The positions of seat `seat` no step may write**, from position zero: one lane's region's frozen blocks, or on
+    /// a pool of lanes every lane's from its own origin (`SeatLanes::frozen_end`: a ring's frozen count is of the
+    /// blocks it still holds).
+    fn frozen_end(&self, seat: usize) -> usize {
+        if self.pool.lanes.lanes() == 1 {
+            return self
+                .pool
+                .table
+                .frozen_positions(self.pool.lanes.region(seat, 0))
+                .unwrap_or(0);
+        }
+        self.table()
+            .ok()
+            .and_then(|table| self.pool.lanes.frozen_end(table, seat).ok())
+            .unwrap_or(0)
     }
 
     /// **How many of `blocks` a handle is the last holder of**, and how many of `seat`'s blocks the
     /// seat is: what a drop and a cut to nothing would free (ABI 26 `get_prefix_holding`).
     #[must_use]
     pub fn prefix_holding(&self, blocks: &[u32], seat: Seat) -> (usize, usize) {
-        (
-            self.pool.table.last_held_of(blocks),
-            self.pool.table.region_last_held(seat.index()).unwrap_or(0),
-        )
+        // a seat of ring lanes is its lanes' regions, every one of them (`SeatLanes::last_held`); one lane its region
+        let seat_held = if self.pool.lanes.lanes() > 1 {
+            self.table()
+                .ok()
+                .and_then(|table| self.pool.lanes.last_held(table, seat.index()).ok())
+                .unwrap_or(0)
+        } else {
+            self.pool.table.region_last_held(seat.index()).unwrap_or(0)
+        };
+        (self.pool.table.last_held_of(blocks), seat_held)
     }
 
     /// **The blocks only prefix handles hold**, for the pool's report.
@@ -6938,14 +6994,10 @@ impl NativePrefillEngine {
     }
 
     /// **Refuses a write that would land in a frozen block** (ADR-0052): a step of `seat` whose
-    /// first written position lies below what a published or attached prefix holds (its first lane's region: a seat's
-    /// lanes are frozen together).
+    /// first written position lies below what a published or attached prefix holds (every lane's frozen blocks from its
+    /// own origin, `SeatLanes::frozen_end`: a ring's frozen count is of the blocks it still holds).
     fn admit_unfrozen(&self, seat: usize, first: usize) -> io::Result<()> {
-        let frozen = self
-            .pool
-            .table
-            .frozen_positions(self.pool.lanes.region(seat, 0))
-            .unwrap_or(0);
+        let frozen = self.frozen_end(seat);
         if first < frozen {
             // The table's own refusal, so it crosses the plugin boundary as a cache refusal and not
             // as a lost device (`plugin::error::device_refusal`).
@@ -13755,10 +13807,11 @@ pub(crate) mod tests {
             ),
             (
                 "send_row",
-                6,
+                7,
                 "a mapping becomes an address in `row_for`, in the copy path (a seat of one lane's \
                  region, a seat of ring lanes' image), in a truncation and in an attached prefix \
-                 (ADR-0052) — five calls and the one definition, and nowhere else",
+                 (ADR-0052; one region, or a ring seat's lanes, ABI 73) — six calls and the one \
+                 definition, and nowhere else",
             ),
             (
                 "truncate_and_row",

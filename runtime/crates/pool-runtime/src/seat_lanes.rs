@@ -477,6 +477,127 @@ impl SeatLanes {
         Ok((rows, runs))
     }
 
+    /// **A prefix handle over seat `seat`'s `[0, end)`** (ADR-0069 amendment of 2026-12-05, decision 7; ABI 73's handle at
+    /// its own end): every lane's blocks from its head ([`Self::image_heads`]) through the end, lane by lane in lane
+    /// order, each taken by [`BlockTable::share_run`] and frozen in its lane. The handle holds exactly the window its
+    /// end reads, the blocks an image of the same range holds ([`Self::image_blocks`]). A lane that dropped past its head
+    /// is refused ([`CapacityRefusal::WindowDropped`]) before any reference is taken; a later lane's refusal gives the
+    /// earlier lanes' references back, so a refusal leaves no reference held.
+    pub fn share_lanes(
+        &self,
+        table: &mut BlockTable,
+        seat: usize,
+        end: usize,
+    ) -> CapacityResult<Vec<u32>> {
+        self.check(seat)?;
+        let blocks = end.div_ceil(self.block);
+        let heads = self.image_heads(end);
+        for (lane, head) in heads.iter().copied().enumerate() {
+            if head < self.origin(seat, lane) {
+                let region = self.region(seat, lane);
+                return Err(CapacityRefusal::WindowDropped { region, head });
+            }
+        }
+        let mut shared = Vec::new();
+        for (lane, head) in heads.iter().copied().enumerate() {
+            let origin = self.origin(seat, lane);
+            match table.share_run(self.region(seat, lane), head - origin..blocks - origin) {
+                Ok(lane_blocks) => shared.extend(lane_blocks),
+                Err(refusal) => {
+                    if !shared.is_empty() {
+                        table.unshare(&shared)?;
+                    }
+                    return Err(refusal);
+                }
+            }
+        }
+        Ok(shared)
+    }
+
+    /// **Maps a handle of [`Self::share_lanes`] over `[0, end)` into the empty seat `seat`**: each lane's head becomes its
+    /// origin and the lane adopts its part of `physical` ([`BlockTable::adopt`]), so the seat stands at `end` with every
+    /// block frozen, its rings holding exactly the window there. Answers the rows to send, in lane order. Refused, with
+    /// nothing changed, for a seat holding a block ([`CapacityRefusal::RegionHoldsBlocks`]) and for a list that is not
+    /// the handle's count ([`CapacityRefusal::PositionOutsideCache`]); a later lane's refusal releases the earlier lanes
+    /// and puts the origins back.
+    pub fn adopt_lanes(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        end: usize,
+        physical: &[u32],
+    ) -> CapacityResult<Vec<MappedRow>> {
+        self.check(seat)?;
+        for lane in 0..self.lanes() {
+            let region = self.region(seat, lane);
+            let held = table.held(region)?;
+            if held != 0 {
+                return Err(CapacityRefusal::RegionHoldsBlocks { region, held });
+            }
+        }
+        let blocks = end.div_ceil(self.block);
+        let heads = self.image_heads(end);
+        if physical.len() != self.image_blocks(end) {
+            return Err(CapacityRefusal::PositionOutsideCache {
+                position: physical.len(),
+                positions: self.image_blocks(end),
+            });
+        }
+        let mut rows = Vec::with_capacity(self.lanes());
+        let mut at = 0;
+        for (lane, head) in heads.iter().copied().enumerate() {
+            let region = self.region(seat, lane);
+            let count = blocks - head;
+            let part = physical.get(at..at + count).unwrap_or_default();
+            at += count;
+            if let Some(origin) = self.origins.get_mut(region) {
+                *origin = head;
+            }
+            match table.adopt(region, part) {
+                Ok(row) => rows.push(row),
+                Err(refusal) => {
+                    for earlier in 0..=lane {
+                        let region = self.region(seat, earlier);
+                        if earlier < lane {
+                            let _gone = table.release(region)?;
+                        }
+                        if let Some(origin) = self.origins.get_mut(region) {
+                            *origin = 0;
+                        }
+                    }
+                    return Err(refusal);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// **How many of seat `seat`'s blocks the seat is the last holder of**, over every lane: what a cut of the seat to
+    /// nothing would free (ABI 26 `get_prefix_holding`'s seat half). A ring's blocks below its origin are gone already.
+    pub fn last_held(&self, table: &BlockTable, seat: usize) -> CapacityResult<usize> {
+        self.check(seat)?;
+        let mut held = 0;
+        for lane in 0..self.lanes() {
+            held += table.region_last_held(self.region(seat, lane))?;
+        }
+        Ok(held)
+    }
+
+    /// **The positions of seat `seat` no step may write**, from position zero: past every lane's frozen blocks, a lane's
+    /// counted from its origin (a ring's frozen count is of the blocks it still holds). Zero for a seat with nothing
+    /// frozen.
+    pub fn frozen_end(&self, table: &BlockTable, seat: usize) -> CapacityResult<usize> {
+        self.check(seat)?;
+        let mut end = 0;
+        for lane in 0..self.lanes() {
+            let frozen = table.frozen_positions(self.region(seat, lane))?;
+            if frozen > 0 {
+                end = end.max(frozen + self.origin(seat, lane) * self.block);
+            }
+        }
+        Ok(end)
+    }
+
     /// **How far a seat's request is promised**, in positions from zero: its full lanes' promise, each counted from
     /// position zero (a full lane never drops); on a seat of rings alone, the farthest promise past a ring's head.
     /// Zero for a seat with no promise.

@@ -807,6 +807,9 @@ pub struct SharedPrefix {
     pub(super) owner: (u64, u64),
     /// Whether the handle holds a snapshot page on every card of the model (ADR-0053).
     pub(super) snapshot: bool,
+    /// **Whether it holds a ring seat's lanes from their heads** (ABI 73, ADR-0069 amendment of 2026-12-05 decision 7):
+    /// its sliding lanes keep only the window behind its end, so it attaches only there.
+    pub(super) at_own_end: bool,
 }
 
 /// **The block words of an engine whose seats share prefix blocks** (ABI 26 group 28): the dense
@@ -818,10 +821,17 @@ trait PrefixBlocks {
         seat: crate::kernels::chunk::Seat,
         positions: usize,
     ) -> io::Result<Vec<u32>>;
-    fn adopt_prefix(&mut self, seat: crate::kernels::chunk::Seat, blocks: &[u32])
-    -> io::Result<()>;
+    /// `blocks` are a handle of `[0, positions)` (a ring seat's from each lane's head, ABI 73).
+    fn adopt_prefix(
+        &mut self,
+        seat: crate::kernels::chunk::Seat,
+        positions: usize,
+        blocks: &[u32],
+    ) -> io::Result<()>;
     fn unshare_prefix(&mut self, blocks: &[u32]) -> io::Result<usize>;
     fn prefix_holding(&self, blocks: &[u32], seat: crate::kernels::chunk::Seat) -> (usize, usize);
+    /// Whether its seats hold ring lanes, so a handle attaches only at its own end (ABI 73).
+    fn rings(&self) -> bool;
 }
 
 impl PrefixBlocks for NativePrefillEngine {
@@ -838,15 +848,19 @@ impl PrefixBlocks for NativePrefillEngine {
     fn adopt_prefix(
         &mut self,
         seat: crate::kernels::chunk::Seat,
+        positions: usize,
         blocks: &[u32],
     ) -> io::Result<()> {
-        Self::adopt_prefix(self, seat, blocks)
+        Self::adopt_prefix(self, seat, positions, blocks)
     }
     fn unshare_prefix(&mut self, blocks: &[u32]) -> io::Result<usize> {
         Self::unshare_prefix(self, blocks)
     }
     fn prefix_holding(&self, blocks: &[u32], seat: crate::kernels::chunk::Seat) -> (usize, usize) {
         Self::prefix_holding(self, blocks, seat)
+    }
+    fn rings(&self) -> bool {
+        self.ring_lanes()
     }
 }
 
@@ -864,8 +878,10 @@ impl PrefixBlocks for ScheduleEngine {
     fn adopt_prefix(
         &mut self,
         seat: crate::kernels::chunk::Seat,
+        _positions: usize,
         blocks: &[u32],
     ) -> io::Result<()> {
+        // one lane: the blocks are the handle's first `positions / block`
         Self::adopt_prefix(self, seat, blocks)
     }
     fn unshare_prefix(&mut self, blocks: &[u32]) -> io::Result<usize> {
@@ -873,6 +889,9 @@ impl PrefixBlocks for ScheduleEngine {
     }
     fn prefix_holding(&self, blocks: &[u32], seat: crate::kernels::chunk::Seat) -> (usize, usize) {
         Self::prefix_holding(self, blocks, seat)
+    }
+    fn rings(&self) -> bool {
+        false
     }
 }
 
@@ -926,13 +945,14 @@ const fn sharing_of(facts: SharingFacts) -> Option<Sharing> {
 
 /// **Whether a published handle admits an attach of `positions` by `asking`**: its scope admits
 /// the request, the positions are whole blocks within the handle, and — for a handle with a
-/// snapshot — exactly the handle's own positions, where its state stands (ADR-0053 decision 3).
+/// snapshot or of a ring's lanes — exactly the handle's own positions, where its state or its window stands
+/// (ADR-0053 decision 3; ABI 73).
 fn attach_admits(held: &SharedPrefix, positions: u64, asking: (u64, u64)) -> bool {
     let block = crate::kernels::chunk::KV_BLOCK_POSITIONS as u64;
     tenta_device::plugin::repr::PrefixShareRepr::scope_admits(held.scope, held.owner, asking)
         && positions <= held.positions
         && positions.is_multiple_of(block)
-        && (!held.snapshot || positions == held.positions)
+        && (!(held.snapshot || held.at_own_end) || positions == held.positions)
 }
 
 /// **`spill_prefix`'s admission of a held handle** (ABI 59): the asking scope may reach it, as an
@@ -3849,6 +3869,7 @@ impl LoadedModel {
                 true
             }
         };
+        let mut at_own_end = false;
         let blocks = if snapshot {
             self.admit_unfenced()?;
             let handle = share.handle;
@@ -3876,6 +3897,7 @@ impl LoadedModel {
             if engine.held_blocks(seat) < positions / block {
                 return Ok(false);
             }
+            at_own_end = engine.rings();
             engine
                 .share_prefix(seat, positions)
                 .map_err(|error| device_refusal(&error))?
@@ -3888,6 +3910,7 @@ impl LoadedModel {
                 scope: share.scope,
                 owner: (share.owner_tenant, share.owner_context),
                 snapshot,
+                at_own_end,
             },
         );
         Ok(true)
@@ -3924,7 +3947,12 @@ impl LoadedModel {
         };
         let count = usize::try_from(share.positions / block)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position count"))?;
-        let blocks: Vec<u32> = held.blocks.iter().take(count).copied().collect();
+        // a ring's handle is attached at its end only (`attach_admits`), whole: its lanes from their heads
+        let blocks: Vec<u32> = if held.at_own_end {
+            held.blocks.clone()
+        } else {
+            held.blocks.iter().take(count).copied().collect()
+        };
         let snapshot = held.snapshot;
         let positions = usize::try_from(share.positions)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position count"))?;
@@ -3964,7 +3992,7 @@ impl LoadedModel {
                 ));
             }
             engine
-                .adopt_prefix(seat, &blocks)
+                .adopt_prefix(seat, positions, &blocks)
                 .map_err(|error| device_refusal(&error))?;
         }
         self.mark_written(share.slot as usize, Some(share.positions));
@@ -14445,6 +14473,7 @@ mod snapshot_rule_tests {
             scope: PrefixShareRepr::SCOPE_CONTEXT,
             owner: (1, 1),
             snapshot: true,
+            at_own_end: false,
         };
         assert!(
             spill_admits(&held, (1, 1)),
@@ -14459,8 +14488,8 @@ mod snapshot_rule_tests {
         assert!(spill_admits(&held, (2, 2)), "anyone");
     }
 
-    /// **A handle with a snapshot attaches only at exactly its positions; a block handle at any
-    /// whole-block count within it** (ADR-0053 decision 3).
+    /// **A handle with a snapshot or of a ring's lanes attaches only at exactly its positions; a block handle at any
+    /// whole-block count within it** (ADR-0053 decision 3; ABI 73).
     ///
     /// **Mutation.** Drop `(!held.snapshot || positions == held.positions)`: the snapshot handle
     /// attaches at 1,024.
@@ -14472,6 +14501,7 @@ mod snapshot_rule_tests {
             scope: tenta_device::plugin::repr::PrefixShareRepr::SCOPE_CONTEXT,
             owner: (1, 1),
             snapshot: true,
+            at_own_end: false,
         };
         assert!(attach_admits(&held, 2048, (1, 1)));
         assert!(!attach_admits(&held, 1024, (1, 1)));
@@ -14480,6 +14510,13 @@ mod snapshot_rule_tests {
         assert!(attach_admits(&held, 1024, (1, 1)));
         assert!(!attach_admits(&held, 1000, (1, 1)), "not whole blocks");
         assert!(!attach_admits(&held, 4096, (1, 1)), "past the handle");
+        // a ring's handle (ABI 73): its window stands at its end alone
+        held.at_own_end = true;
+        assert!(attach_admits(&held, 2048, (1, 1)));
+        assert!(
+            !attach_admits(&held, 1024, (1, 1)),
+            "a ring's handle short of its end"
+        );
     }
 
     /// **The budget changes only while no snapshot is held**, `BUSY` otherwise.
