@@ -116,11 +116,14 @@ pub fn spill_answer(moved: usize, room_bytes: u64, block_charge: u64) -> usize {
 }
 
 impl SeatPool {
-    /// **Pins `seat`, or lifts its pin** (ABI 53 `pin_seat`): its blocks spill to the host store
-    /// only after every unpinned seat's (the spill order's fourth class), unless it asks itself.
+    /// **Pins `seat`, or lifts its pin** (ABI 53 `pin_seat`), every lane of it
+    /// ([`crate::SeatLanes::lane_regions`]): its blocks spill to the host store only after every unpinned seat's (the
+    /// spill order's fourth class), unless it asks itself.
     /// Advisory: no block moves and no bit changes.
     pub fn pin_seat(&mut self, seat: usize, pinned: bool) {
-        self.kv_use.pin(seat, pinned);
+        for (region, _) in self.lanes.lane_regions(seat) {
+            self.kv_use.pin(region, pinned);
+        }
     }
 
     /// **Whether `seat` is promised from the card alone on a table whose store is the tier**
@@ -144,11 +147,16 @@ impl SeatPool {
     /// the card's free blocks hold it already. **Beside a host move's copies and beside a chained
     /// pass too**, where every other asker spills its own at once: here a block of its own in the
     /// tier costs the seat its room, so it waits for the job behind the move.
+    ///
+    /// `regions` are the asking seat's ([`crate::SeatLanes::lane_regions`]): it waits where every one of them is promised
+    /// from the card alone.
     #[must_use]
-    pub fn waits_its_landing(&self, seat: usize, wanted: usize) -> bool {
+    pub fn waits_its_landing(&self, regions: &[usize], wanted: usize) -> bool {
         let free = self.table.free_blocks();
         wanted > free
-            && self.card_alone_under_the_tier(seat)
+            && regions
+                .iter()
+                .all(|&region| self.card_alone_under_the_tier(region))
             && wanted <= free.saturating_add(self.landing_blocks())
     }
 
@@ -188,19 +196,20 @@ impl SeatPool {
         Ok(holds)
     }
 
-    /// **Every seat of `host`'s pool as the spill order reads it** ([`Self::seat_holds`]), the
-    /// seats a move holds read off the host (the asker's own hold is its own: never read).
+    /// **Every region of `host`'s pool as the spill order reads it** ([`Self::seat_holds`]), the
+    /// regions a move holds read off the host by their seat ([`crate::SeatLanes::seat_of`]: a move holds a seat, every
+    /// lane of it), the asker's own regions (`asker`) never read: their holds are their own.
     ///
     /// # Errors
     /// The table's refusal of a seat's blocks.
     pub fn holds_of<H: RoomHost>(
         host: &mut H,
         keep: usize,
-        asker: Option<usize>,
+        asker: &[usize],
     ) -> Result<Vec<SeatHold>, H::Error> {
-        let seats = host.pool_mut().kv_use.last_mapped.len();
-        let moving: Vec<bool> = (0..seats)
-            .map(|other| Some(other) != asker && host.holds_seat(other))
+        let regions = host.pool_mut().kv_use.last_mapped.len();
+        let moving: Vec<bool> = (0..regions)
+            .map(|other| !asker.contains(&other) && crate::spill_roads::holds_region(host, other))
             .collect();
         host.pool_mut()
             .seat_holds(keep, |other| moving.get(other).copied().unwrap_or(false))
@@ -287,7 +296,33 @@ impl SeatPool {
             return Ok(());
         }
         let (started, spilling) = (Instant::now(), host.pool_mut().kv_use.spilling);
-        let answer = Self::card_room_for_timed(host, seat, position, reach, writes);
+        // **the seat's regions, each from its own first position** (`SeatLanes::lane_regions`; one lane: the seat, as
+        // it was), and every member of the batch's the same way
+        let (asking, writes) = {
+            let lanes = &host.pool_mut().lanes;
+            let asking: Vec<(usize, usize, usize)> = lanes
+                .lane_regions(seat)
+                .into_iter()
+                .map(|(region, first)| {
+                    (
+                        region,
+                        position.saturating_sub(first),
+                        reach.saturating_sub(first),
+                    )
+                })
+                .collect();
+            let writes: Vec<(usize, usize)> = writes
+                .iter()
+                .flat_map(|&(member, from)| {
+                    lanes
+                        .lane_regions(member)
+                        .into_iter()
+                        .map(move |(region, first)| (region, from.saturating_sub(first)))
+                })
+                .collect();
+            (asking, writes)
+        };
+        let answer = Self::card_room_for_timed(host, seat, &asking, &writes);
         let took = started.elapsed();
         if took > Duration::from_millis(20) {
             let (prefix, _) = device_facts(host);
@@ -303,26 +338,37 @@ impl SeatPool {
         answer
     }
 
-    /// [`Self::card_room_for`]'s work.
+    /// [`Self::card_room_for`]'s work, over the asking seat's regions (`asking`: each `(region, position, reach)` in
+    /// the region's own positions) and the batch's (`writes`, each `(region, from)`); `seat` names the seat in what it
+    /// answers.
     fn card_room_for_timed<H: RoomHost>(
         host: &mut H,
         seat: usize,
-        position: usize,
-        reach: usize,
+        asking: &[(usize, usize, usize)],
         writes: &[(usize, usize)],
     ) -> Result<(), H::Error> {
-        host.pool_mut().kv_use.stamp(seat);
+        let regions: Vec<usize> = asking.iter().map(|&(region, _, _)| region).collect();
+        for &region in &regions {
+            host.pool_mut().kv_use.stamp(region);
+        }
         Self::advance_spill_jobs(host)?;
         // **no pass maps a row that names a deep slot** (ADR-0069 amendment of 2026-11-23, decision
         // 3): the device raises a seat's blocks before its step ([`Self::rise_before_step`]); one
         // that did not is named here and maps nothing. The staged seat alone keeps its deep
         // blocks (decision 8)
-        let staged = host.pool_mut().table.staged_region() == Some(seat);
-        if host.pool_mut().table.deep_slots() > 0 && !staged {
+        let staged: Vec<usize> = regions
+            .iter()
+            .copied()
+            .filter(|&region| host.pool_mut().table.staged_region() == Some(region))
+            .collect();
+        for &region in &regions {
+            if host.pool_mut().table.deep_slots() == 0 || staged.contains(&region) {
+                continue;
+            }
             let deep = host
                 .pool_mut()
                 .table
-                .deep_held(seat)
+                .deep_held(region)
                 .map_err(table_error::<H>)?;
             if deep > 0 {
                 return Err(H::pool_refusal(PoolRefusal::Fault {
@@ -338,7 +384,9 @@ impl SeatPool {
             let constants = device.constants();
             // (a seat the tier's table promises from the card alone gives of its own exactly the
             // shortfall: the table takes each block it holds in the store off its room)
-            let card_alone = pool.card_alone_under_the_tier(seat);
+            let card_alone = regions
+                .iter()
+                .all(|&region| pool.card_alone_under_the_tier(region));
             (
                 constants.extents.block_positions.max(1),
                 constants.keep_tail_blocks(),
@@ -350,9 +398,13 @@ impl SeatPool {
                 pool.spills_as_jobs(&device),
             )
         };
+        // (every region's blocks short of its reach: the seat maps its lanes together)
         let pool = host.pool_mut();
-        let held = pool.table.held(seat).map_err(table_error::<H>)?;
-        let wanted = reach.div_ceil(block_positions).saturating_sub(held);
+        let mut wanted = 0;
+        for &(region, _, reach) in asking {
+            let held = pool.table.held(region).map_err(table_error::<H>)?;
+            wanted += reach.div_ceil(block_positions).saturating_sub(held);
+        }
         if wanted <= pool.table.free_blocks() {
             return Ok(());
         }
@@ -366,23 +418,27 @@ impl SeatPool {
         }
         // **the one spill order** (ADR-0069 section 3, slice 2b-5): idle unpinned, the asker's own
         // below the block its step writes, live unpinned, pinned, each keeping its own tail
-        let mut holds = Self::holds_of(host, keep, Some(seat))?;
+        let mut holds = Self::holds_of(host, keep, &regions)?;
         // **no member of the step's batch gives a block its own step writes** (ADR-0069 section 3's keep tail, from the
         // asker's next block to every member's write range): a member's blocks spill only below the block it writes from
         for hold in &mut holds {
             if let Some(&(_, from)) = writes
                 .iter()
-                .find(|&&(member, _)| member == hold.seat && member != seat)
+                .find(|&&(member, _)| member == hold.seat && !regions.contains(&member))
             {
                 hold.before = hold.before.min(from / block_positions);
             }
         }
-        let order = spill_order(Some((seat, position / block_positions)), &holds);
+        let own: Vec<(usize, usize)> = asking
+            .iter()
+            .map(|&(region, position, _)| (region, position / block_positions))
+            .collect();
+        let order = spill_order(&own, &holds);
         if jobs {
-            Self::room_by_spill_jobs(host, seat, wanted, &order, spill_blocks)?;
+            Self::room_by_spill_jobs(host, &regions, wanted, &order, spill_blocks)?;
         } else {
             for step in order.classes() {
-                if !Self::spill_step(host, seat, wanted, step, spill_blocks)? {
+                if !Self::spill_step(host, &regions, wanted, step, spill_blocks)? {
                     return Ok(());
                 }
             }
@@ -394,7 +450,7 @@ impl SeatPool {
         // blocks landing hold the step of a seat that waits for them**
         // ([`Self::waits_its_landing`]): no record gives its bytes for a room already on its way
         let free = host.pool_mut().table.free_blocks();
-        if wanted > free && !host.pool_mut().waits_its_landing(seat, wanted) {
+        if wanted > free && !host.pool_mut().waits_its_landing(&regions, wanted) {
             let _ = back_kv_past_records(host, wanted - free, false)?;
         }
         // **a spill that found no store slot sinks the slots of seats outside the step** (the
@@ -409,17 +465,24 @@ impl SeatPool {
                     .saturating_sub(pool.landing_blocks())
                     .saturating_sub(pool.store_room() + pool.sinking_slots());
                 if slots > 0 {
-                    let step: Vec<usize> = std::iter::once(seat)
+                    let step: Vec<usize> = regions
+                        .iter()
+                        .copied()
                         .chain(writes.iter().map(|&(member, _)| member))
                         .collect();
                     let asked = slots.max(spill_blocks);
-                    let sunk = Self::sink_for_room(host, &step, asked)?;
+                    let mut sunk = Self::sink_for_room(host, &step, asked)?;
                     // **the staged seat's own slots sink for its own room** (decision 8), oldest
-                    // first, below its keep tail and the block its step writes, within its window
-                    if staged && sunk < asked {
+                    // first, below its keep tail and the block its step writes, within its window:
+                    // each staged region of it in lane order
+                    for &(region, position, _) in asking {
+                        if sunk >= asked || !staged.contains(&region) {
+                            continue;
+                        }
                         let before = (position / block_positions).saturating_sub(keep);
                         let (pool, mut device) = host.spill_parts();
-                        pool.start_sink_job(&mut device, &[(seat, before)], asked - sunk)?;
+                        sunk +=
+                            pool.start_sink_job(&mut device, &[(region, before)], asked - sunk)?;
                     }
                 }
             }
@@ -466,7 +529,7 @@ impl SeatPool {
     /// needs. `Ok(true)` to go on to the next class.
     fn spill_step<H: RoomHost>(
         host: &mut H,
-        seat: usize,
+        regions: &[usize],
         wanted: usize,
         step: &[(usize, usize)],
         spill_blocks: usize,
@@ -478,7 +541,7 @@ impl SeatPool {
         let Some(&(first, _)) = step.first() else {
             return Ok(true);
         };
-        let count = if first == seat {
+        let count = if regions.contains(&first) {
             (wanted - free).max(spill_blocks)
         } else {
             wanted - free
@@ -499,7 +562,7 @@ impl SeatPool {
     /// and the step is answered the room short with `landing` named.
     fn room_by_spill_jobs<H: RoomHost>(
         host: &mut H,
-        seat: usize,
+        regions: &[usize],
         wanted: usize,
         order: &SpillOrder,
         spill_blocks: usize,
@@ -532,11 +595,11 @@ impl SeatPool {
         }
         // **a seat promised from the card alone under the tier waits for the blocks landing**: no
         // block of its own or of another live seat goes to the tier for a room on its way
-        if host.pool_mut().waits_its_landing(seat, wanted) {
+        if host.pool_mut().waits_its_landing(regions, wanted) {
             return Ok(());
         }
         for step in [gives, own, live, pinned] {
-            if !Self::spill_step(host, seat, wanted, step, spill_blocks)? {
+            if !Self::spill_step(host, regions, wanted, step, spill_blocks)? {
                 break;
             }
         }
@@ -690,7 +753,8 @@ impl SeatPool {
                 .flatten()
         };
         if let Some(region) = stored_first {
-            host.first_blocks_stored(region);
+            let seat = host.pool_mut().lanes.seat_of(region);
+            host.first_blocks_stored(seat);
         }
         Ok(())
     }
@@ -719,12 +783,21 @@ impl SeatPool {
         seat: usize,
         blocks: usize,
     ) -> Result<usize, H::Error> {
+        // **every lane of the seat** (`SeatLanes::lane_regions`; one lane: the seat's region), a live ring skipped by
+        // the table where several regions are visited
+        let regions: Vec<usize> = host
+            .pool_mut()
+            .lanes
+            .lane_regions(seat)
+            .into_iter()
+            .map(|(region, _)| region)
+            .collect();
         {
             let pool = host.pool_mut();
             if pool.extents.is_none()
                 || !pool.table.has_store()
                 || blocks == 0
-                || pool.kv_use.is_pinned(seat)
+                || regions.iter().any(|&region| pool.kv_use.is_pinned(region))
             {
                 return Ok(0);
             }
@@ -752,22 +825,29 @@ impl SeatPool {
         let whole = host.whole_on_one_card();
         let (shares, live, spillable) = {
             let (pool, device) = host.spill_parts();
-            let held = pool.table.held(seat).map_err(table_error::<H>)?;
-            if held <= keep {
+            // each region below its own keep tail
+            let mut below = Vec::with_capacity(regions.len());
+            for &region in &regions {
+                let held = pool.table.held(region).map_err(table_error::<H>)?;
+                if held > keep {
+                    below.push((region, held - keep));
+                }
+            }
+            if below.is_empty() {
                 return Ok(0);
             }
             let shares = pool.shares_one_card(device.arena().account(), whole);
-            let live = pool.granted.get(seat).is_some_and(|granted| *granted > 0);
+            let live = regions
+                .iter()
+                .any(|&region| pool.granted.get(region).is_some_and(|granted| *granted > 0));
             // the blocks a spill below the keep tail could move: the seat's own card blocks, never
             // its store blocks or a block another row maps
             let spillable = if shares && live {
-                pool.table
-                    .spillable(&[(seat, held - keep)])
-                    .map_err(table_error::<H>)?
+                pool.table.spillable(&below).map_err(table_error::<H>)?
             } else {
                 0
             };
-            (shares, live, (held - keep, spillable))
+            (shares, live, (below, spillable))
         };
         if shares
             && live
@@ -792,7 +872,7 @@ impl SeatPool {
         let before = host.pool_mut().kv_use.spilled;
         let count = host.pool_mut().room_spill_blocks(blocks, rule);
         // (a refusal after the table moved is torn by [`Self::spill_seats`] itself)
-        Self::spill_seats(host, &[(seat, spillable.0)], count)?;
+        Self::spill_seats(host, &spillable.0, count)?;
         let moved = usize::try_from(host.pool_mut().kv_use.spilled - before).unwrap_or(usize::MAX);
         if moved == 0 || !shares {
             return Ok(moved);

@@ -4061,6 +4061,8 @@ pub(crate) trait PlanReadings {
     fn declares_prefix_transfer_async(&self) -> io::Result<bool>;
     /// [`PluginHost::declares_seat_lifecycle`].
     fn declares_seat_lifecycle(&self) -> io::Result<bool>;
+    /// [`PluginHost::declares_prefix_at_own_end`].
+    fn declares_prefix_at_own_end(&self) -> io::Result<bool>;
     /// [`PluginHost::device_probe`].
     fn device_probe(
         &self,
@@ -4140,6 +4142,9 @@ impl PlanReadings for PluginHost {
     }
     fn declares_seat_lifecycle(&self) -> io::Result<bool> {
         Self::declares_seat_lifecycle(self)
+    }
+    fn declares_prefix_at_own_end(&self) -> io::Result<bool> {
+        Self::declares_prefix_at_own_end(self)
     }
     fn device_probe(
         &self,
@@ -4234,6 +4239,9 @@ pub(crate) trait PlanModel {
     fn weight_arena_bytes(&self) -> u64;
     /// [`PreparedModel::gemma4_text`].
     fn gemma4_text(&self) -> bool;
+    /// **The model's key/value lanes** (`AdmittedModel::kv_lanes`): its rows grouped by window; `None` for a model
+    /// whose shape states none.
+    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes>;
 }
 
 impl PlanModel for PreparedModel {
@@ -4254,6 +4262,9 @@ impl PlanModel for PreparedModel {
     }
     fn gemma4_text(&self) -> bool {
         Self::gemma4_text(self)
+    }
+    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
+        self.source.model().and_then(|model| model.kv_lanes())
     }
 }
 
@@ -4276,6 +4287,9 @@ impl<M: PlanModel> PlanModel for std::rc::Rc<M> {
     }
     fn gemma4_text(&self) -> bool {
         M::gemma4_text(self)
+    }
+    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
+        M::kv_lanes(self)
     }
 }
 
@@ -4861,6 +4875,15 @@ impl PluginHost {
         self.declares_on_card(
             self.ordinal.get(),
             tenta_serving::plugin::CapabilityPredicate::PrefixTransferAsync,
+        )
+    }
+
+    /// **Whether the backend lays a windowed model's pool out by lanes, its sliding lanes rings** (ABI 73 predicate
+    /// `prefix-at-own-end`, ADR-0069 amendment of 2026-12-05), read on the card this host's loads begin on.
+    pub(crate) fn declares_prefix_at_own_end(&self) -> io::Result<bool> {
+        self.declares_on_card(
+            self.ordinal.get(),
+            tenta_serving::plugin::CapabilityPredicate::PrefixAtOwnEnd,
         )
     }
 

@@ -100,7 +100,51 @@ impl SeatPool {
     /// move at all (a slot another row maps, a copy queue lost uncertainly, a store only behind
     /// its queue); on a pool whose spills are not jobs, a copy or a row the device refuses
     /// (`Self::fill_for_write_in_the_word`).
+    ///
+    /// **Every lane of the seat** ([`crate::SeatLanes::lane_regions`], `base` in each region's own positions): where any
+    /// lane holds blocks below the card past its base, the seat is cut whole ([`StepWrite::Cut`]) before any lane plans
+    /// a fill (a cut voids the fill of the block it ends inside); otherwise each lane fills the block its base lies
+    /// inside, all of them together, and the seat waits while any fill is in flight. One lane is the seat's own region,
+    /// as it was.
     pub fn write_ready_before_step<H: SpillHost>(
+        host: &mut H,
+        seat: usize,
+        base: usize,
+    ) -> Result<StepWrite, H::Error> {
+        let regions = host.pool_mut().lanes.lane_regions(seat);
+        if let [(region, first)] = regions[..] {
+            return Self::write_region_ready(host, region, base.saturating_sub(first));
+        }
+        if !host.pool_mut().table.has_store() {
+            return Ok(StepWrite::Ready);
+        }
+        Self::advance_spill_jobs(host)?;
+        let mut past = 0;
+        for &(region, first) in &regions {
+            let below = host
+                .pool_mut()
+                .table
+                .writes_below_the_card(region, base.saturating_sub(first))
+                .map_err(table_error::<H>)?;
+            past += below.past + below.leaving;
+        }
+        if past > 0 {
+            return Ok(StepWrite::Cut { to: base, past });
+        }
+        let mut answer = StepWrite::Ready;
+        for (region, first) in regions {
+            match Self::write_region_ready(host, region, base.saturating_sub(first))? {
+                StepWrite::Ready => {}
+                StepWrite::InFlight => answer = StepWrite::InFlight,
+                // (no lane holds a block below the card past its base: read above, and nothing ran between)
+                StepWrite::Cut { past, .. } => return Ok(StepWrite::Cut { to: base, past }),
+            }
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::write_ready_before_step`] for one region at `base`, its own position.
+    fn write_region_ready<H: SpillHost>(
         host: &mut H,
         seat: usize,
         base: usize,
@@ -248,7 +292,7 @@ impl SeatPool {
             }
         }
         // (a seat a transfer holds keeps its blocks where the transfer's windows read them)
-        if host.holds_seat(seat) {
+        if crate::spill_roads::holds_region(host, seat) {
             return Ok(StepWrite::InFlight);
         }
         {

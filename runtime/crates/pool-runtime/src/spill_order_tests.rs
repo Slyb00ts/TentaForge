@@ -35,7 +35,7 @@ fn spill_order_the_four_classes_in_their_order() {
         hold(5, 1, true, true, 1),    // pinned live, the least recent of all
         hold(6, 7, true, false, 10),  // live, ties seat 2 by recency
     ];
-    let order = spill_order(Some((0, 9)), &holds);
+    let order = spill_order(&[(0, 9)], &holds);
     assert_eq!(order.idle, [(4, 6), (1, 3)]);
     assert_eq!(order.own, [(0, 9)]);
     assert_eq!(order.live, [(2, 4), (6, 7)]);
@@ -76,7 +76,7 @@ fn spill_order_the_tiered_request_gives_before_the_askers_own() {
     for pinned in [false, true] {
         let mut holds = others.to_vec();
         holds.push(tiered(3, 9, true, pinned, 1));
-        let order = spill_order(Some((0, 2)), &holds);
+        let order = spill_order(&[(0, 2)], &holds);
         assert_eq!(order.idle, [(1, 3)]);
         assert_eq!(order.gives, [(3, 9)], "pinned={pinned}");
         assert_eq!(order.unpinned(), [(3, 9), (2, 4), (1, 3)]);
@@ -86,11 +86,11 @@ fn spill_order_the_tiered_request_gives_before_the_askers_own() {
     // idle, it is an idle seat; asking, it is the asker
     let mut holds = others.to_vec();
     holds.push(tiered(3, 9, false, false, 1));
-    let order = spill_order(Some((0, 2)), &holds);
+    let order = spill_order(&[(0, 2)], &holds);
     assert_eq!((order.idle, order.gives), (vec![(3, 9), (1, 3)], vec![]));
     let mut holds = others.to_vec();
     holds.push(tiered(3, 9, true, false, 1));
-    let order = spill_order(Some((3, 7)), &holds);
+    let order = spill_order(&[(3, 7)], &holds);
     assert_eq!((order.gives, order.own), (vec![], vec![(3, 7)]));
     assert_eq!(order.live, [(2, 4), (0, 5)]);
 }
@@ -107,7 +107,7 @@ fn spill_order_leaves_the_keep_tails_and_a_moving_seat_out() {
         hold(3, 0, true, true, 3),
         hold(4, 2, true, false, 4),
     ];
-    let order = spill_order(None, &holds);
+    let order = spill_order(&[], &holds);
     assert!(order.idle.is_empty());
     assert!(order.own.is_empty(), "no asker, no own class");
     assert_eq!(order.live, [(4, 2)]);
@@ -125,7 +125,7 @@ fn spill_order_a_pinned_asker_spills_its_own_second() {
         hold(1, 3, false, false, 2),
         hold(2, 4, true, false, 3),
     ];
-    let order = spill_order(Some((0, 4)), &holds);
+    let order = spill_order(&[(0, 4)], &holds);
     assert_eq!(order.idle, [(1, 3)]);
     assert_eq!(order.own, [(0, 4)]);
     assert_eq!(order.live, [(2, 4)]);
@@ -147,7 +147,7 @@ fn spill_order_the_imports_road_reads_every_unpinned_seat_by_recency() {
         hold(2, 3, true, true, 1),
         hold(3, 4, false, false, 2),
     ];
-    let order = spill_order(None, &holds);
+    let order = spill_order(&[], &holds);
     assert_eq!(order.idle, [(3, 4), (1, 2)]);
     assert_eq!(order.live, [(0, 1)]);
     assert_eq!(order.unpinned(), [(3, 4), (0, 1), (1, 2)]);

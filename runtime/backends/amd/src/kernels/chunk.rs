@@ -3034,7 +3034,13 @@ impl NativePrefillEngine {
                 .collect();
             for &(seat, base, reach) in rows {
                 crate::kernels::schedule::room_for_pass(self, seat.index(), base, reach, &writes)?;
-                let _row = self.row_for(seat, Claim::stage(base, reach.saturating_sub(base)))?;
+                // (a seat of ring lanes maps every lane, each from its own head: `lane_tables`)
+                if self.pool.lanes.lanes() > 1 {
+                    let _tables = self.lane_tables(seat, base, reach)?;
+                } else {
+                    let _row =
+                        self.row_for(seat, Claim::stage(base, reach.saturating_sub(base)))?;
+                }
             }
         }
         if rehearsal {

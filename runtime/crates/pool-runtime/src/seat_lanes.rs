@@ -139,6 +139,14 @@ impl KvLanes {
     /// decision 4: the rows of **one seat** written and not committed at once, the composition's prompt word; a mixed
     /// pass's riders are other seats' rows and never enter it. One lane answers [`RequestBlocks::one_lane`]. The host
     /// reads its card gap, its promise and its staged gap from this, and [`SeatLanes::reserve`] promises the same blocks.
+    ///
+    /// **A `word_rows` of zero** (a composition that set no `W`) counts each windowed lane at its whole reach on the card:
+    /// never below what any `W` promises, so the host over-counts and never under-counts the device.
+    ///
+    /// **A ring is counted from position zero**, as a fresh seat is promised; the device counts a seat's ring from its head
+    /// (`SeatLanes::reserve`), at most the bound either way, so the host's figure for a seat that already stepped past its
+    /// window may pass the device's by the head's part of a block and ask a spill the step did not need. The host reads no
+    /// seat's head (no ABI word carries it), and the bound caps the over-count at one ring's blocks.
     #[must_use]
     pub fn request_blocks(
         &self,
@@ -151,11 +159,12 @@ impl KvLanes {
         }
         let mut blocks = RequestBlocks::default();
         for lane in self.lanes() {
-            let ring = lane
-                .window
-                .map_or(0, |window| ring_blocks(window, word_rows, block));
+            let ring = match (lane.window, word_rows) {
+                (Some(window), 1..) => ring_blocks(window, word_rows, block),
+                _ => 0,
+            };
             let lane_blocks = lane_reach(ring, positions, block).div_ceil(block);
-            if ring == 0 {
+            if lane.window.is_none() {
                 blocks.may_go_below += lane_blocks;
             } else {
                 blocks.card_only += lane_blocks;
@@ -207,6 +216,35 @@ impl SeatLanes {
         })
     }
 
+    /// **Lanes of `windows` for `seats` seats, each region's origin `origins[region]` blocks** (the roads' tests: a pool of
+    /// lanes with no model shape behind it).
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        windows: &[Option<usize>],
+        block: usize,
+        seats: usize,
+        rows: usize,
+        origins: &[usize],
+    ) -> Self {
+        let regions = seats * windows.len();
+        let mut lanes = Self {
+            windows: windows.to_vec(),
+            rings: windows
+                .iter()
+                .map(|window| window.map_or(0, |window| ring_blocks(window, rows, block)))
+                .collect(),
+            block,
+            word_rows: rows,
+            origins: vec![0; regions],
+            generations: vec![0; seats],
+            marked: vec![0; regions],
+        };
+        for (region, &origin) in origins.iter().enumerate() {
+            lanes.origins[region] = origin;
+        }
+        lanes
+    }
+
     /// **Makes every windowed lane of every seat a ring of `table`** (`BlockTable::hold_ring_on_card`): a promised
     /// ring is never spilled or sunk. Called once, on the table the lanes were cut for.
     pub fn hold_rings(&self, table: &mut BlockTable) -> CapacityResult<()> {
@@ -243,6 +281,28 @@ impl SeatLanes {
     #[must_use]
     pub fn seats(&self) -> usize {
         self.origins.len() / self.lanes().max(1)
+    }
+
+    /// **Seat `seat`'s regions, each with the first position its row holds** (its lane's origin in positions), in lane
+    /// order: what every shared road a device names a seat to reads the table by (ADR-0069 amendment of 2026-12-05,
+    /// decision 9: a lane's block is a block). A position `p` of the seat is `p − first` in the region's row. One lane
+    /// answers `[(seat, 0)]`, the seat its region, so every road is what it was.
+    #[must_use]
+    pub fn lane_regions(&self, seat: usize) -> Vec<(usize, usize)> {
+        (0..self.lanes())
+            .map(|lane| {
+                (
+                    self.region(seat, lane),
+                    self.origin(seat, lane) * self.block,
+                )
+            })
+            .collect()
+    }
+
+    /// **The seat region `region` is a lane of**: `region / L`; one lane's region is its seat.
+    #[must_use]
+    pub fn seat_of(&self, region: usize) -> usize {
+        region / self.lanes().max(1)
     }
 
     /// **Lane `lane` of seat `seat`'s region**: `seat * L + lane`.

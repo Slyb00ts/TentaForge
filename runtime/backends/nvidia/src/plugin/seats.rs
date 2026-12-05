@@ -470,11 +470,9 @@ impl NvidiaSeatPool {
             .pool
             .seat_holds(self.spill_keep(), |_| false)
             .map_err(refused)?;
-        Ok(
-            tenta_pool_runtime::spill_order(Some((asking, before)), &holds)
-                .classes()
-                .map(<[(usize, usize)]>::to_vec),
-        )
+        Ok(tenta_pool_runtime::spill_order(&[(asking, before)], &holds)
+            .classes()
+            .map(<[(usize, usize)]>::to_vec))
     }
 
     /// **Pins `seat` (or lifts its pin)** (ABI 53 `pin_seat`): a pinned seat's blocks are spilled only when no unpinned

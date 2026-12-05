@@ -1195,3 +1195,59 @@ fn the_hosts_request_figure_is_the_devices_promise() {
         "every Gemma 4 shape at every length: {checked}"
     );
 }
+
+/// **The host's figure is the device's promise at a ring's bound exactly, and at `W` = 16 and 64** (the review of
+/// a97083981): on every Gemma 4 shape, for `P` one position below a ring's bound, at it and one past it, the figure of
+/// `KvLanes::request_blocks` is what `SeatLanes::reserve` promises a fresh seat, and with no `W` it never falls below it.
+///
+/// **Mutation caught:** a ring's bound off by a block at its edge, a ring counted by another `W` than the seat's, or no
+/// `W` counted by a ring's bound over no rows.
+#[test]
+fn the_hosts_request_figure_is_the_devices_promise_at_a_rings_bound() {
+    let mut checked = 0;
+    for (index, (shape, _)) in tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .into_iter()
+        .enumerate()
+    {
+        let kv_lanes = KvRows::of(&shape).expect("rows").lanes();
+        for word_rows in [16, 64] {
+            let lanes = SeatLanes::of(&kv_lanes, LANE_BLOCK, 1, word_rows).expect("lanes");
+            let bounds: Vec<usize> = kv_lanes
+                .lanes()
+                .iter()
+                .filter_map(|lane| lane.window)
+                .map(|window| ring_blocks(window, word_rows, LANE_BLOCK) * LANE_BLOCK)
+                .collect();
+            assert!(!bounds.is_empty(), "shape {index}: a ring");
+            for bound in bounds {
+                for positions in [bound - 1, bound, bound + 1] {
+                    let mut pool = table(&lanes, 131_072, (8_192 * lanes.lanes()).min(1 << 17));
+                    lanes.reserve(&mut pool, 0, positions).expect("promised");
+                    let mut promised = RequestBlocks::default();
+                    for lane in 0..lanes.lanes() {
+                        let blocks = pool.promised(lanes.region(0, lane)).expect("promised");
+                        if lanes.window(lane).is_some() {
+                            promised.card_only += blocks;
+                        } else {
+                            promised.may_go_below += blocks;
+                        }
+                    }
+                    assert_eq!(
+                        kv_lanes.request_blocks(positions, word_rows, LANE_BLOCK),
+                        promised,
+                        "shape {index} W={word_rows} at {positions}"
+                    );
+                    let unset = kv_lanes.request_blocks(positions, 0, LANE_BLOCK);
+                    assert!(
+                        unset.card_only >= promised.card_only
+                            && unset.may_go_below == promised.may_go_below,
+                        "shape {index} W={word_rows} at {positions}: no W below the promise"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked >= 24, "every shape, both W, each edge: {checked}");
+}

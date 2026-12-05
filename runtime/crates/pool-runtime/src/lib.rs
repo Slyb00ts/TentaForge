@@ -177,6 +177,8 @@ mod group_map_tests;
 #[cfg(test)]
 mod jobs_tests;
 #[cfg(test)]
+mod lane_roads_tests;
+#[cfg(test)]
 mod pricing_tests;
 #[cfg(test)]
 mod records_tests;

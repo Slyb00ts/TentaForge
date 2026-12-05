@@ -21595,14 +21595,15 @@ fn the_end_rule_is_offered_beside_sharing_on_the_predicate_for_a_windowed_model(
 /// **A pool of rings is counted by its lanes, one lane as before** (road (3) of the ring's roads, the coordinator's
 /// conditions 1 to 3): the executor counts lanes only on a device declaring `prefix-at-own-end` for a windowed model; over
 /// a registered Gemma 4 shape's lanes `request_blocks_of` answers the device's figure (`KvLanes::request_blocks`, the
-/// promise `SeatLanes::reserve` makes, held by pool-runtime's own test), and the one-lane figure with no `W`; with no
+/// promise `SeatLanes::reserve` makes, held by pool-runtime's own test), and with no `W` every lane at its whole reach
+/// (never below any `W`'s figure: the review of a97083981); with no
 /// lanes it is `ceil(P / 16)` whatever `W`, so the promise, the card gap, the staged gap and the store's room keep their
 /// figures (`a_store_backed_card_full_is_not_dry_and_its_gap_is_the_cards` reads the gaps through it). A request of the
 /// Gemma 4 shape at 128K is staged by what its full lanes and its rings' bound pass the card and the store, far below a count of
 /// every lane at its whole reach.
 ///
-/// **Mutation.** Drop either condition of `rings_laid_out`, count a ring past its bound, or answer lanes with no `W`:
-/// a row flips.
+/// **Mutation.** Drop either condition of `rings_laid_out`, count a ring past its bound, or answer lanes with no `W` by
+/// one lane's `ceil(P / 16)` or by a ring's bound over no rows: a row flips.
 #[test]
 fn a_ring_pool_is_counted_by_its_lanes_and_one_lane_as_before() {
     use tenta_device::plugin::groups::CapabilityPredicate;
@@ -21622,11 +21623,28 @@ fn a_ring_pool_is_counted_by_its_lanes_and_one_lane_as_before() {
                 (one.card_only, one.may_go_below),
                 (0, positions.div_ceil(16))
             );
+            // no W: every lane at its whole reach, the rings on the card, never below any W's figure
+            let unset = crate::execute::request_blocks_of(Some(&lanes), 0, positions, 16);
+            let windowed = lanes
+                .lanes()
+                .iter()
+                .filter(|lane| lane.window.is_some())
+                .count();
             assert_eq!(
-                crate::execute::request_blocks_of(Some(&lanes), 0, positions, 16),
-                one,
-                "{name}: no W, one lane"
+                (unset.card_only, unset.total()),
+                (
+                    windowed * positions.div_ceil(16),
+                    lanes.lanes().len() * positions.div_ceil(16)
+                ),
+                "{name}: no W"
             );
+            for word_rows in [16, 64, 256] {
+                let set = crate::execute::request_blocks_of(Some(&lanes), word_rows, positions, 16);
+                assert!(
+                    set.card_only <= unset.card_only && set.may_go_below == unset.may_go_below,
+                    "{name}: no W counts below W={word_rows}"
+                );
+            }
             let laned = crate::execute::request_blocks_of(Some(&lanes), 256, positions, 16);
             assert_eq!(laned, lanes.request_blocks(positions, 256, 16), "{name}");
             if lanes.lanes().len() == 1 {
@@ -32996,4 +33014,63 @@ fn a_prompt_past_its_window_names_the_window_to_the_client() {
         },
     );
     assert_eq!(empty.context_length_message(), None);
+}
+
+/// **A pool of rings sizes its host store by its full lanes' window alone** (the review of 99fcb9fe8, its second
+/// Medium): on every Gemma 4 shape, a store's window over the lanes (`execute::window_store_bytes`, one definition with
+/// the request's figure, `request_blocks_of`'s `may_go_below`) is the full lanes' share of the bytes every cached row
+/// takes, the rings staying on the card; the 12B's is its one full lane of its lanes. With no lanes it is every cached
+/// layer's whole window, as before the lanes.
+///
+/// **Mutation.** Count the rings into the store, or a block over every row and not one lane's: a row flips.
+#[test]
+fn a_ring_pools_host_store_is_its_full_lanes_window() {
+    use tenta_device::plugin::repr::KvBlockBytesRepr;
+    let blocks = |rows: u64| KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding: KvBlockBytesRepr::ENCODING_FP16,
+        value_encoding: KvBlockBytesRepr::ENCODING_FP16,
+        block_positions: 16,
+        cache_layers: rows,
+        key_bytes_per_block: 16 * 1_024,
+        value_bytes_per_block: 16 * 1_024,
+        key_slack_bytes: 0,
+        value_slack_bytes: 0,
+    };
+    let reach = 131_072 + 512 + 256;
+    // one lane: the whole window over every cached layer
+    assert_eq!(
+        crate::execute::window_store_bytes(None, reach, &blocks(42)),
+        reach.div_ceil(16) as u64 * 42 * 32 * 1_024
+    );
+    for (index, (shape, _)) in tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .into_iter()
+        .enumerate()
+    {
+        let rows = tenta_pool_runtime::KvRows::of(&shape).expect("rows");
+        let lanes = rows.lanes();
+        let full = lanes
+            .lanes()
+            .iter()
+            .filter(|lane| lane.window.is_none())
+            .count() as u64;
+        let all = lanes.lanes().len() as u64;
+        assert!(full < all, "shape {index}: a ring");
+        let report = blocks(rows.rows() as u64);
+        let whole = crate::execute::window_store_bytes(None, reach, &report);
+        assert_eq!(
+            crate::execute::window_store_bytes(Some(&lanes), reach, &report),
+            whole * full / all,
+            "shape {index}: the full lanes' share"
+        );
+        if index == 2 {
+            // the 12B: one full lane of its lanes, a lane's block its rows' share
+            assert_eq!(full, 1, "the 12B's full lane");
+            assert_eq!(
+                crate::execute::window_store_bytes(Some(&lanes), reach, &report),
+                reach.div_ceil(16) as u64 * (rows.rows() as u64 / all) * 32 * 1_024
+            );
+        }
+    }
 }

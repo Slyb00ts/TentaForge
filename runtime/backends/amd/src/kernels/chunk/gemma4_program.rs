@@ -145,12 +145,11 @@ impl NativePrefillEngine {
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
         let pool = lane_pool(pool, lanes.lanes().len())?;
-        // **a pool of ring lanes holds no store below the card before the staged pass reads its full lanes** (the host
-        // counts its gap by lane, `KvLanes::request_blocks`; the staged table is still one region's): its host store and
-        // disk tier are not cut
+        // **a pool of ring lanes cuts its host store** (the shared roads read a seat by its lanes,
+        // `SeatLanes::lane_regions`) **and no disk tier before a staged pass reads a seat's full lanes** (the staged table
+        // is still one region's)
         let budget = if lanes.lanes().len() > 1 {
             budget.map(|budget| DenseBudget {
-                host_store: 0,
                 disk_store: None,
                 ..budget
             })
@@ -491,7 +490,12 @@ impl NativePrefillEngine {
     /// positions from its head (`SeatLanes::map_and_rows`) and its row sent, answered as the address the program reads
     /// position `p` at entry `p / 16` from: the lane's row based its origin's entries before it. A pool of one lane
     /// maps its seat's row as every other program does ([`Self::row_for`]).
-    fn lane_tables(&mut self, seat: Seat, first: usize, positions: usize) -> io::Result<Vec<u64>> {
+    pub(super) fn lane_tables(
+        &mut self,
+        seat: Seat,
+        first: usize,
+        positions: usize,
+    ) -> io::Result<Vec<u64>> {
         if self.pool.lanes.lanes() == 1 {
             return Ok(vec![
                 self.row_for(seat, Claim::stage(first, positions - first))?

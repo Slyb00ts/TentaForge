@@ -168,6 +168,14 @@ pub trait SpillDevice: DeviceErrors {
 /// **The engine as the host of a pool's spill roads**: the pool and its device views lent
 /// together, the seats a move holds, the records' bytes beside the free room, and the line the
 /// store's first blocks print. The backing past the records is [`PoolHost`]'s.
+/// **Whether a transfer holds the seat `region` is a lane of** ([`MoveHolds::holds_seat`] over
+/// [`crate::SeatLanes::seat_of`]): the one way a road that reads a table region asks it, since a
+/// move holds a seat, every lane of it (one lane: the region is the seat).
+pub(crate) fn holds_region<H: SpillHost + ?Sized>(host: &mut H, region: usize) -> bool {
+    let seat = host.pool_mut().lanes.seat_of(region);
+    host.holds_seat(seat)
+}
+
 pub trait SpillHost: PoolHost + MoveHolds {
     /// The device views, borrowed from the engine's own fields.
     type Device<'a>: SpillDevice<Error = Self::Error>
@@ -812,17 +820,17 @@ impl SeatPool {
         let held_plans: Vec<bool> = job
             .plans()
             .iter()
-            .map(|plan| host.holds_seat(plan.region()))
+            .map(|plan| holds_region(host, plan.region()))
             .collect();
         let held_fills: Vec<bool> = job
             .fills()
             .iter()
-            .map(|fill| host.holds_seat(fill.region()))
+            .map(|fill| holds_region(host, fill.region()))
             .collect();
         let held_shifts: Vec<bool> = job
             .shifts()
             .iter()
-            .map(|shift| host.holds_seat(shift.region()))
+            .map(|shift| holds_region(host, shift.region()))
             .collect();
         let (committed, region, failure) = {
             let (pool, mut device) = host.spill_parts();
@@ -948,7 +956,8 @@ impl SeatPool {
             && committed > 0
             && let Some(region) = region
         {
-            host.first_blocks_stored(region);
+            let seat = host.pool_mut().lanes.seat_of(region);
+            host.first_blocks_stored(seat);
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1004,7 +1013,7 @@ impl SeatPool {
         }
         let candidates: Vec<usize> = candidates
             .into_iter()
-            .filter(|&seat| !host.holds_seat(seat))
+            .filter(|&region| !holds_region(host, region))
             .collect();
         let (pool, mut device) = host.spill_parts();
         let mut idle = Vec::new();
@@ -1107,7 +1116,7 @@ impl SeatPool {
         };
         let seats: Vec<usize> = promised
             .into_iter()
-            .filter(|&seat| !host.holds_seat(seat))
+            .filter(|&region| !holds_region(host, region))
             .collect();
         // **the fill backs the extents its promised seats' store blocks need, from the budget's free
         // bytes past every record the promised seats still want, their rings too** (whole extents

@@ -681,7 +681,8 @@ impl SeatPool {
         let mut wanted = 0;
         // every seat's blocks below its keep tail, counted in one pass over the table
         let below: Vec<(usize, usize)> = (0..seats)
-            .filter(|&seat| !holds.holds_seat(seat))
+            // (a move holds a seat, every lane of it)
+            .filter(|&seat| !holds.holds_seat(self.lanes.seat_of(seat)))
             .filter_map(|seat| {
                 let held = self.table.held(seat).unwrap_or(0);
                 (held > keep).then(|| (seat, held - keep))

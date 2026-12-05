@@ -386,11 +386,11 @@ impl SeatPool {
         seat: usize,
         keep: usize,
     ) -> Result<crate::spill_order::SpillOrder, H::Error> {
-        let holds: Vec<_> = Self::holds_of(host, keep, None)?
+        let holds: Vec<_> = Self::holds_of(host, keep, &[])?
             .into_iter()
             .filter(|hold| hold.seat != seat)
             .collect();
-        Ok(spill_order(None, &holds))
+        Ok(spill_order(&[], &holds))
     }
 
     /// An import's spill of `count` blocks of `seats`: a job on a card whose spills are jobs, the

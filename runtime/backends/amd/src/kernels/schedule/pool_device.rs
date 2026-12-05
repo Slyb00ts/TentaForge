@@ -1476,15 +1476,52 @@ fn cut_for_write<E: AmdPoolEngine>(
     seat: usize,
     positions: usize,
 ) -> io::Result<()> {
+    // **a seat of ring lanes is cut by its lanes** (`SeatLanes::rewind`, ADR-0069 amendment of 2026-12-05): every
+    // lane to the base from its own head, each lane's row sent; the step that asked stands where its rings hold the
+    // window (its admission), so a cut that would release the seat whole is the engine's fault, named
+    if engine.pool_mut().lanes.lanes() > 1 {
+        let names_store = {
+            let pool = engine.pool_mut();
+            pool.extents.is_some()
+                && pool
+                    .lanes
+                    .lane_regions(seat)
+                    .into_iter()
+                    .any(|(region, first)| {
+                        pool.table
+                            .release_leaves_store(region, positions.saturating_sub(first))
+                    })
+        };
+        {
+            let (pool, mut device) = engine.pool_parts();
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = pool;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return Err(io::Error::other(format!(
+                    "seat {seat} of a pool of ring lanes over a table that is not one card's"
+                )));
+            };
+            let (rewound, rows, _returned) = lanes
+                .rewind(table, seat, positions)
+                .map_err(io::Error::other)?;
+            for row in &rows {
+                if let Some(sent) = row.to_send() {
+                    device.compute.send_row(RowTable::Pool, row.at(), sent)?;
+                }
+            }
+            if rewound != tenta_pool_runtime::Rewound::Kept {
+                return Err(io::Error::other(format!(
+                    "seat {seat} cut to {positions} for its write released its rings: its step reads a window they \
+                     dropped"
+                )));
+            }
+        }
+        if names_store {
+            engine.store_released(seat);
+        }
+        return Ok(());
+    }
     let names_store = {
         let pool = engine.pool_mut();
-        // **a seat of ring lanes is cut only by its lanes** (`SeatLanes::rewind`, ADR-0069 amendment of 2026-12-05):
-        // a pool of them holds no store below the card before the roads commit, so no write's word cuts one here
-        if pool.lanes.lanes() > 1 {
-            return Err(io::Error::other(format!(
-                "seat {seat} of a pool of ring lanes cut for its write below the card: not carried yet"
-            )));
-        }
         pool.extents.is_some() && pool.table.release_leaves_store(seat, positions)
     };
     {

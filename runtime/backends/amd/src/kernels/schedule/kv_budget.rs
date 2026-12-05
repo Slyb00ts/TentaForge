@@ -2056,8 +2056,8 @@ impl ScheduleEngine {
             // card)
             let keep = self.keep_tail_blocks();
             let order = tenta_pool_runtime::spill_order(
-                None,
-                &SeatPool::holds_of(&mut super::pool_device::AmdPoolHost(self), keep, None)?,
+                &[],
+                &SeatPool::holds_of(&mut super::pool_device::AmdPoolHost(self), keep, &[])?,
             );
             let classes = [&order.idle, &order.gives, &order.live, &order.pinned];
             if self.spills_as_jobs() {
@@ -2943,7 +2943,7 @@ mod tests {
             .join("\n");
         let body = &road[road.find("fn card_room_for_timed<").expect("the room")..];
         let body = &body[..body.find("\n    }\n").expect("its end")];
-        assert!(body.contains("spill_order(Some((seat, position / block_positions)), &holds)"));
+        assert!(body.contains("spill_order(&own, &holds)"));
         assert!(body.contains("for step in order.classes() {"));
         assert!(!body.contains("is_pinned(seat)"));
         let jobs = &road[road.find("fn room_by_spill_jobs<").expect("the jobs road")..];

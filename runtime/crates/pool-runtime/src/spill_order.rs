@@ -1,7 +1,7 @@
 // =============================================================================
 // File: spill_order.rs
 // Description: The one spill order of ADR-0069 section 3 (slice 2b-5, decided change a): idle unpinned seats, the tiered request's gives, then the asking seat's own blocks below the block its step writes, then the other live unpinned seats, then the pinned seats idle or live, each class least recently mapped first, a seat a move holds or with nothing below its keep tail never in it.
-// Example: let order = spill_order(Some((seat, write_block)), &holds); for class in order.classes() { /* spill */ }
+// Example: let order = spill_order(&[(seat, write_block)], &holds); for class in order.classes() { /* spill */ }
 // =============================================================================
 
 //! **One order on every road** (ADR-0069 section 3, amended 2026-11-18; the step 2b plan's slice
@@ -92,20 +92,21 @@ impl SpillOrder {
     }
 }
 
-/// **The one spill order** for `asker` (`(seat, the block its step writes)`, `None` for a road with
-/// no asker: room for another account, a record or an import) over `holds` (every seat, the asker
-/// among them or not; the asker's own hold is never a class but its own).
+/// **The one spill order** for `asker` (each of the asking seat's regions with the block its step writes there, one
+/// region a lane ([`crate::SeatLanes::lane_regions`]); empty for a road with no asker: room for another account, a
+/// record or an import) over `holds` (every region, the asker's among them or not; the asker's own holds are never a
+/// class but its own).
 #[must_use]
-pub fn spill_order(asker: Option<(usize, usize)>, holds: &[SeatHold]) -> SpillOrder {
+pub fn spill_order(asker: &[(usize, usize)], holds: &[SeatHold]) -> SpillOrder {
     let mut sorted: Vec<&SeatHold> = holds
         .iter()
         .filter(|hold| {
-            asker.is_none_or(|(seat, _)| seat != hold.seat) && !hold.moving && hold.before > 0
+            asker.iter().all(|&(seat, _)| seat != hold.seat) && !hold.moving && hold.before > 0
         })
         .collect();
     sorted.sort_by_key(|hold| (hold.last_mapped, hold.seat));
     let mut order = SpillOrder {
-        own: asker.into_iter().collect(),
+        own: asker.to_vec(),
         ..SpillOrder::default()
     };
     for hold in sorted {

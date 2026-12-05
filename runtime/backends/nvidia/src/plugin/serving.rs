@@ -2798,15 +2798,14 @@ impl<E: StepEngine> ServedModel<E> {
         if landing >= count {
             return Ok(Some("a-transfer-in-flight"));
         }
-        let mut holds =
-            tenta_pool_runtime::SeatPool::holds_of(self, self.seats.spill_keep(), None)?;
+        let mut holds = tenta_pool_runtime::SeatPool::holds_of(self, self.seats.spill_keep(), &[])?;
         let block_positions = crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
         for hold in &mut holds {
             if let Some(&(_, from)) = writes.iter().find(|&&(member, _)| member == hold.seat) {
                 hold.before = hold.before.min(from / block_positions);
             }
         }
-        let order = tenta_pool_runtime::spill_order(None, &holds);
+        let order = tenta_pool_runtime::spill_order(&[], &holds);
         let seats: Vec<(usize, usize)> = [&order.idle, &order.gives, &order.live, &order.pinned]
             .into_iter()
             .flatten()

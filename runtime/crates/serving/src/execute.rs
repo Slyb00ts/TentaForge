@@ -12396,7 +12396,9 @@ pub(crate) fn card_gap_of(
 /// **The blocks a request reaching `positions` holds, in blocks of `block` positions** (ADR-0069 amendment of
 /// 2026-12-05, `KvLanes::request_blocks`): over the lanes of a pool of rings (`lanes`, with `word_rows` its `W`, the rows
 /// of one seat's prompt word, never a mixed pass's riders) each full lane's `ceil(P / block)` and each ring's bound,
-/// exactly the device's promise; one lane's `ceil(P / block)` otherwise, and with no `W` set. Nothing for a zero block.
+/// exactly the device's promise; with no `W` set (zero) every lane at its whole reach, the rings on the card (never below
+/// the device's promise: the coordinator's review of a97083981); one lane's `ceil(P / block)` with no lanes. Nothing for
+/// a zero block.
 #[must_use]
 pub fn request_blocks_of(
     lanes: Option<&tenta_pool_runtime::KvLanes>,
@@ -12405,9 +12407,34 @@ pub fn request_blocks_of(
     block: usize,
 ) -> tenta_pool_runtime::RequestBlocks {
     match lanes {
-        Some(lanes) if word_rows > 0 => lanes.request_blocks(positions, word_rows, block),
-        _ => tenta_pool_runtime::RequestBlocks::one_lane(positions, block),
+        Some(lanes) => lanes.request_blocks(positions, word_rows, block),
+        None => tenta_pool_runtime::RequestBlocks::one_lane(positions, block),
     }
+}
+
+/// **A model's key/value lanes** (`tenta_pool_runtime::KvLanes`), named here for the plan that sizes a store by them
+/// ([`window_store_bytes`]): the serving layer is the measured path's one entry to the pool's definitions.
+pub use tenta_pool_runtime::KvLanes;
+
+/// **The bytes one whole served window takes in a host key/value store** (role 19's need, the owner's decision of
+/// 2026-12-04): the blocks of `reach` positions that may go below the card ([`request_blocks_of`]'s `may_go_below`: over
+/// a pool of rings its full lanes alone, the rings staying on the card; one lane's every block otherwise) at one block's
+/// key and value bytes, a pool's block over every cached row (`blocks`, the placement report's) shared by its lanes. A
+/// pool of one lane answers its whole window over every cached layer, as before the lanes.
+#[must_use]
+pub fn window_store_bytes(
+    lanes: Option<&tenta_pool_runtime::KvLanes>,
+    reach: usize,
+    blocks: &tenta_device::plugin::repr::KvBlockBytesRepr,
+) -> u64 {
+    let block = usize::try_from(blocks.block_positions.max(1)).unwrap_or(usize::MAX);
+    let below = request_blocks_of(lanes, 0, reach, block).may_go_below as u64;
+    let rows = blocks
+        .key_bytes_per_block
+        .saturating_add(blocks.value_bytes_per_block)
+        .saturating_mul(blocks.cache_layers);
+    let lanes = lanes.map_or(1, |lanes| lanes.lanes().len().max(1)) as u64;
+    below.saturating_mul(rows) / lanes
 }
 
 /// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's

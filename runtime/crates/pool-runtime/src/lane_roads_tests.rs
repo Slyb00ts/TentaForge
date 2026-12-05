@@ -1,0 +1,320 @@
+// =============================================================================
+// File: lane_roads_tests.rs
+// Description: Host tests of the shared roads over a seat of several lanes (ADR-0069 amendment of 2026-12-05, road 3b): each road reads a seat as its lane regions through `SeatLanes::lane_regions`, each region from its own first position: the room before a step, the rise, the write's cut and fill, the host's spill word, the pin and the pass's note. One lane is each road's own tests, unchanged.
+// Example: cargo test -p tenta-pool-runtime lane_roads
+// =============================================================================
+
+use crate::spill_roads_tests::{Host, host as fresh, land};
+use crate::*;
+use tenta_cache::kv_extents::KvExtents;
+use tenta_cache::kv_table::KvTable;
+
+/// The host's whole table.
+fn table(host: &mut Host) -> &mut tenta_cache::BlockTable {
+    match &mut host.pool.table {
+        KvTable::Whole(table) => table,
+        KvTable::Sliced { .. } => unreachable!("a whole pool"),
+    }
+}
+
+/// `host`'s four regions read as two seats of two lanes (`windows`), region `r`'s origin `origins[r]` blocks: seat 0
+/// is regions 0 and 1, seat 1 regions 2 and 3.
+fn two_lanes(mut host: Host, windows: [Option<usize>; 2], origins: &[usize]) -> Host {
+    host.pool.lanes = SeatLanes::for_tests(&windows, 16, 2, 64, origins);
+    host
+}
+
+/// The blocks of `region` in the store now.
+fn stored(host: &Host, region: usize) -> usize {
+    let table = &host.pool.table;
+    let held = table.held(region).expect("held");
+    let base = table.store_base();
+    table
+        .region_blocks(region, held)
+        .expect("blocks")
+        .iter()
+        .filter(|block| **block as usize >= base)
+        .count()
+}
+
+/// Up to `count` blocks of `region` below block `before` spilled into the store and committed.
+fn spill(host: &mut Host, region: usize, before: usize, count: usize) {
+    {
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(
+            pool.start_spill_job(&mut device, &[(region, before)], count, SpillCause::Step),
+            Ok(count)
+        );
+    }
+    land(host);
+    SeatPool::advance_spill_jobs(host).expect("committed");
+}
+
+/// Up to `count` store slots of `region` sunk and committed by a settle.
+fn sink(host: &mut Host, region: usize, count: usize) {
+    {
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(
+            pool.start_sink_job(&mut device, &[(region, usize::MAX)], count),
+            Ok(count)
+        );
+    }
+    land(host);
+    SeatPool::settle(host, false).expect("committed");
+}
+
+/// **A step's room is every lane's shortfall, each lane from its own first position, and the seat's lanes are its
+/// own**: a full card of two seats of two lanes, seat 0 asking a fifth block in each lane: the idle seat 1 gives the two
+/// blocks the two lanes miss and seat 0's lanes give nothing. With lane 1 two blocks past its origin, its reach is two
+/// blocks shorter and it misses none: the idle seat gives one. The spill order's asker is both of seat 0's regions, and a
+/// move that holds seat 1 holds both of its regions.
+///
+/// **Mutation caught:** the asker read as its seat's first region alone (one block asked, lane 1 spilled as another
+/// seat's), a lane's reach not taken from its origin, or a move read by region instead of seat.
+#[test]
+fn lane_roads_a_steps_room_is_every_lanes_shortfall_from_its_own_head() {
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::Compute)),
+        [None, None],
+        &[],
+    );
+    host.pool.granted[0] = 64;
+    host.pool.granted[1] = 64;
+    assert_eq!(host.pool.table.free_blocks(), 0);
+    SeatPool::card_room_for(&mut host, 0, 64, 80, &[]).expect("room");
+    assert_eq!(
+        (
+            stored(&host, 0) + stored(&host, 1),
+            stored(&host, 2) + stored(&host, 3)
+        ),
+        (0, 2),
+        "the idle seat gives both lanes' blocks"
+    );
+    assert_eq!(host.pool.table.free_blocks(), 2);
+
+    // lane 1 of seat 0 begins two blocks in: positions 32 to 96 are its four blocks, a reach of 80 asks none more
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::Compute)),
+        [None, Some(48)],
+        &[0, 2],
+    );
+    host.pool.granted[0] = 64;
+    host.pool.granted[1] = 64;
+    SeatPool::card_room_for(&mut host, 0, 64, 80, &[]).expect("room");
+    assert_eq!(
+        (
+            stored(&host, 0) + stored(&host, 1),
+            stored(&host, 2) + stored(&host, 3)
+        ),
+        (0, 1)
+    );
+
+    // the order's asker is seat 0's two regions; a move holding seat 1 holds regions 2 and 3
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::Compute)),
+        [None, None],
+        &[],
+    );
+    host.holds.insert(1);
+    let keep = host.constants.keep_tail_blocks();
+    let holds = SeatPool::holds_of(&mut host, keep, &[0, 1]).expect("holds");
+    assert_eq!(
+        holds.iter().map(|hold| hold.moving).collect::<Vec<_>>(),
+        [false, false, true, true]
+    );
+}
+
+/// **Every lane of a seat rises before its step, and a pass's note names every lane**: seat 0's two lanes each hold two
+/// deep blocks; the rise plans both (four rising), the pass's note of seat 0 marks both regions stepped, and once landed
+/// the seat is whole.
+///
+/// **Mutation caught:** the rise asked of the seat's first region alone (`Whole` answered with lane 1 deep), or the note
+/// marking region 0 alone.
+#[test]
+fn lane_roads_every_lane_rises_before_the_step() {
+    let mut host = two_lanes(
+        fresh([4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    spill(&mut host, 0, 2, 2);
+    spill(&mut host, 1, 2, 2);
+    table(&mut host).add_deep_store(8).expect("deep slots");
+    sink(&mut host, 0, 2);
+    sink(&mut host, 1, 2);
+    assert_eq!(
+        SeatPool::rise_before_step(&mut host, 0, &[0]),
+        Ok(StepRise::InFlight {
+            rising: 4,
+            waiting: 0
+        })
+    );
+    host.pool.note_stepped(&[0]);
+    assert_eq!(host.pool.stepped_seats, [0, 1]);
+    land(&mut host);
+    assert_eq!(
+        SeatPool::rise_before_step(&mut host, 0, &[0]),
+        Ok(StepRise::Whole)
+    );
+    assert_eq!(
+        (
+            host.pool.table.deep_held(0).expect("a region"),
+            host.pool.table.deep_held(1).expect("a region")
+        ),
+        (0, 0)
+    );
+}
+
+/// **A write below what a seat holds cuts the seat where any lane holds a block below the card past its base, then fills
+/// every lane's block**: lane 1 of seat 0 spilled its four oldest blocks; a step at 40 is cut (lane 1's block 3 lies past
+/// it) though lane 0 holds nothing below the card, then, both lanes cut by the device, it waits for lane 1's block 2 and
+/// is ready once it landed.
+///
+/// **Mutation caught:** the seat read as lane 0 alone (`Ready` with lane 1's block in the store), or a lane filled before
+/// the seat was cut.
+#[test]
+fn lane_roads_a_write_below_the_seat_cuts_and_fills_every_lane() {
+    let mut host = two_lanes(
+        fresh([6, 6, 0, 0], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    spill(&mut host, 1, 4, 4);
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 0, 40),
+        Ok(StepWrite::Cut { to: 40, past: 1 })
+    );
+    assert!(host.pool.spill_jobs.is_empty(), "a fill before the cut");
+    table(&mut host).truncate(0, 40).expect("the device's cut");
+    table(&mut host).truncate(1, 40).expect("the device's cut");
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 0, 40),
+        Ok(StepWrite::InFlight)
+    );
+    land(&mut host);
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 0, 40),
+        Ok(StepWrite::Ready)
+    );
+    assert!(
+        table(&mut host)
+            .mapped(1, 2)
+            .expect("a row")
+            .is_some_and(|entry| entry < 16),
+        "lane 1's block the step writes"
+    );
+}
+
+/// **The host's spill word and the pin read a seat as all its lanes**: a pin of seat 0 pins both its regions and the
+/// word moves nothing; a pin on lane 1 alone keeps the word off the seat; unpinned, the word moves blocks of both of
+/// seat 0's lanes below their keep tails (lane 0 has two to give), and seat 1, holding none, gives none.
+///
+/// **Mutation caught:** the pin or the word reading region 0 alone.
+#[test]
+fn lane_roads_the_spill_word_and_the_pin_take_every_lane() {
+    // lane 0 holds two blocks past its keep tail: four moved are both lanes'
+    let keep = fresh([0, 0, 0, 0], None).constants.keep_tail_blocks();
+    let mut host = two_lanes(
+        fresh([keep + 2, 8, 0, 0], Some(SpillRoad::Compute)),
+        [None, None],
+        &[],
+    );
+    host.pool.extents = Some(KvExtents {
+        extent_blocks: 4,
+        slack_blocks: 0,
+        extents: 4,
+        pool_blocks: 16,
+        backed: 4,
+        host_extents: 4,
+    });
+    host.pool.pin_seat(0, true);
+    assert!(host.pool.kv_use.is_pinned(0) && host.pool.kv_use.is_pinned(1));
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 4), Ok(0));
+    host.pool.pin_seat(0, false);
+    host.pool.kv_use.pin(1, true);
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 4), Ok(0));
+    host.pool.kv_use.pin(1, false);
+    let moved = SeatPool::spill_seat_on_word(&mut host, 0, 4).expect("the word");
+    assert_eq!(moved, 4);
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (2, 2));
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 1, 4), Ok(0));
+}
+
+/// **A move holds a seat, every lane of it, on every road that reads a table region** (the review of 99fcb9fe8): with
+/// seat 1 (regions 2 and 3) held by a move, the watermark spills only seat 0's lanes, a spill of seat 1's lane planned
+/// before the move commits nothing, and a write into that lane waits for the move.
+///
+/// **Mutation caught:** a road asking `holds_seat` with a region (region 1 kept and regions 2 and 3 moved), on the
+/// watermark, the job's commit or the write.
+#[test]
+fn lane_roads_a_move_holds_every_lane_of_its_seat() {
+    // the watermark: four idle regions, 15 of 16 card blocks held
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 3], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    host.holds.insert(1);
+    // seat 0's lanes mapped last: the held seat's lanes are the least recently used
+    host.pool.kv_use.stamp(0);
+    host.pool.kv_use.stamp(1);
+    SeatPool::spill_ahead(&mut host).expect("spilled");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        stored(&host, 2) + stored(&host, 3),
+        0,
+        "a lane of the held seat"
+    );
+    assert!(stored(&host, 0) + stored(&host, 1) > 0, "seat 0's lanes");
+
+    // a spill of lane 1 of seat 1 planned, then a move holds seat 1: the commit moves nothing
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    {
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(
+            pool.start_spill_job(&mut device, &[(3, 2)], 2, SpillCause::Step),
+            Ok(2)
+        );
+    }
+    host.holds.insert(1);
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("settled");
+    assert_eq!(stored(&host, 3), 0, "committed under the move");
+
+    // a write into lane 1 of seat 1 while a move holds the seat: the job's fill commits nothing under the move
+    host.holds.clear();
+    spill(&mut host, 3, 2, 2);
+    host.holds.insert(1);
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 1, 24),
+        Ok(StepWrite::InFlight)
+    );
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("settled");
+    assert_eq!(stored(&host, 3), 2, "filled under the move");
+
+    // and on a pool whose spills are not jobs the fill inside the word waits for the move, nothing copied
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    spill(&mut host, 3, 2, 2);
+    host.arenas.road = None;
+    host.holds.insert(1);
+    let copies = host.compute.copies.len();
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 1, 24),
+        Ok(StepWrite::InFlight)
+    );
+    assert_eq!(
+        (host.compute.copies.len(), stored(&host, 3)),
+        (copies, 2),
+        "filled under the move"
+    );
+}

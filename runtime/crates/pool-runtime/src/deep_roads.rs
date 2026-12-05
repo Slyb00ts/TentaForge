@@ -107,13 +107,17 @@ impl SeatPool {
     /// [`Self::settle`] takes them off the seats a rise is owed (the sink ahead may take their
     /// slots from then). A device that never says it leaves such a seat out of the sink ahead
     /// until it holds no block: the sink for room still takes it, so nothing waits on it.
+    ///
+    /// Every lane of each seat ([`crate::SeatLanes::lane_regions`]) is the pass's.
     pub fn note_stepped(&mut self, seats: &[usize]) {
         if self.rising_seats.is_empty() {
             return;
         }
         for &seat in seats {
-            if self.rising_seats.contains(&seat) && !self.stepped_seats.contains(&seat) {
-                self.stepped_seats.push(seat);
+            for (region, _) in self.lanes.lane_regions(seat) {
+                if self.rising_seats.contains(&region) && !self.stepped_seats.contains(&region) {
+                    self.stepped_seats.push(region);
+                }
             }
         }
     }
@@ -188,8 +192,8 @@ impl SeatPool {
             let (_, device) = host.spill_parts();
             device.constants().keep_tail_blocks()
         };
-        let holds = Self::holds_of(host, keep, None)?;
-        let order = spill_order(None, &holds);
+        let holds = Self::holds_of(host, keep, &[])?;
+        let order = spill_order(&[], &holds);
         let [idle, gives, _, live, pinned] = order.classes();
         let stepping = &host.pool_mut().step_seats;
         Ok(idle
@@ -343,6 +347,11 @@ impl SeatPool {
     /// that leaves. [`StepRise::Whole`] once no block of the seat is deep, and at once on a table
     /// without deep slots.
     ///
+    /// **Every lane of the seat rises** ([`crate::SeatLanes::lane_regions`], and every member of `step` the same way):
+    /// each region is asked in lane order, and the seat answers the waits of all of them together (in flight where any
+    /// rises; staged where any is the staged region and none rises; whole where every one is). One lane is the seat's
+    /// own region, as it was.
+    ///
     /// # Errors
     /// The roads' refusals; and the pool's room refusal (`pool_room_short`, retryable) where
     /// nothing moves for the seat and nothing can be started (the module's known limit).
@@ -354,6 +363,55 @@ impl SeatPool {
         if host.pool_mut().table.deep_slots() == 0 {
             return Ok(StepRise::Whole);
         }
+        let (regions, step) = {
+            let lanes = &host.pool_mut().lanes;
+            let regions: Vec<usize> = lanes
+                .lane_regions(seat)
+                .into_iter()
+                .map(|(region, _)| region)
+                .collect();
+            let step: Vec<usize> = step
+                .iter()
+                .flat_map(|&member| {
+                    lanes
+                        .lane_regions(member)
+                        .into_iter()
+                        .map(|(region, _)| region)
+                })
+                .collect();
+            (regions, step)
+        };
+        let mut answer = StepRise::Whole;
+        for region in regions {
+            answer = match (answer, Self::rise_region_before_step(host, region, &step)?) {
+                (
+                    StepRise::InFlight { rising, waiting },
+                    StepRise::InFlight {
+                        rising: more,
+                        waiting: still,
+                    },
+                ) => StepRise::InFlight {
+                    rising: rising + more,
+                    waiting: waiting + still,
+                },
+                (StepRise::InFlight { .. }, _) => answer,
+                (_, rises @ StepRise::InFlight { .. }) => rises,
+                (StepRise::Staged { deep }, StepRise::Staged { deep: more }) => {
+                    StepRise::Staged { deep: deep + more }
+                }
+                (StepRise::Staged { .. }, StepRise::Whole) => answer,
+                (StepRise::Whole, other) => other,
+            };
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::rise_before_step`] for one region, `step` the regions of the step's seats.
+    fn rise_region_before_step<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        step: &[usize],
+    ) -> Result<StepRise, H::Error> {
         // the seat is in use from now: the least recently used seats give first; it and its batch
         // are this word's step until the next settle, and no road sinks them
         {
@@ -492,7 +550,7 @@ impl SeatPool {
         }
         let candidates: Vec<usize> = candidates
             .into_iter()
-            .filter(|&seat| !host.holds_seat(seat))
+            .filter(|&region| !crate::spill_roads::holds_region(host, region))
             .collect();
         let (pool, mut device) = host.spill_parts();
         let mut idle = Vec::new();
