@@ -40,6 +40,9 @@ grow without somebody saying so.
   NVIDIA and the Apple GPU, slices 5 to 7) name them, and the count falls then. `tenta-core-types` stays at 2: its new
   `KvLayout` and `AttentionWidths` are named by the Gemma 4 block, `LayerKv` by the pool's `KvRows`.
 
+- **2026-12-05, ONNX graphs recognised by structure, commit 3 (TF-P02-104, ADR-0070 extended to `onnx-graph`).**
+  `tenta-tensor-processors` 35 → **34**: serving re-exports `structure::GraphClass` (`tenta_serving::graph::GraphClass`), by
+  which the host's precision rows are keyed.
 - **2026-12-05, ONNX graphs recognised by structure, commit 2 (TF-P02-104, ADR-0070 extended to `onnx-graph`).**
   `tenta-tensor-processors` 37 → **35**: serving reads a graph file's `structure::GraphStructure` within the load's funding
   and refuses a read past it by its `StructureRefusal::Bound`; the new `profile::Form` and `profile::Profiled` (what a file is to a detector profile) are named by
@@ -1235,7 +1238,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
 - `tenta-tensor-parallel` — 20
-- `tenta-tensor-processors` — 35
+- `tenta-tensor-processors` — 34
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
 - `tenta-tts` — 3

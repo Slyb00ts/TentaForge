@@ -51,6 +51,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(3), Some(640), Some(640)],
         }],
         outputs: 12,
+        convs: 53,
         exports: &[include_str!("../assets/graph-classes/yunet-1.listing")],
     },
     // PP-OCRv5 detection
@@ -91,6 +92,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[None, Some(3), None, None],
         }],
         outputs: 1,
+        convs: 62,
         exports: &[include_str!("../assets/graph-classes/ppocr-det-1.listing")],
     },
     // PP-OCRv5 recognition
@@ -155,6 +157,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[None, Some(3), Some(48), None],
         }],
         outputs: 1,
+        convs: 38,
         exports: &[include_str!("../assets/graph-classes/ppocr-rec-1.listing")],
     },
     // YOLO11n face
@@ -203,6 +206,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(3), Some(640), Some(640)],
         }],
         outputs: 1,
+        convs: 88,
         exports: &[include_str!("../assets/graph-classes/yolo-face-1.listing")],
     },
     // YOLOv8n pose
@@ -253,6 +257,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(3), Some(640), Some(640)],
         }],
         outputs: 1,
+        convs: 73,
         exports: &[include_str!("../assets/graph-classes/yolo-pose-1.listing")],
     },
     // YOLOX tiny
@@ -291,6 +296,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(3), Some(416), Some(416)],
         }],
         outputs: 1,
+        convs: 83,
         exports: &[include_str!("../assets/graph-classes/yolox-1.listing")],
     },
     // MoveNet Lightning
@@ -351,6 +357,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(192), Some(192), Some(3)],
         }],
         outputs: 1,
+        convs: 74,
         exports: &[include_str!("../assets/graph-classes/movenet-1.listing")],
     },
     // MediaPipe palm detection (2023feb)
@@ -387,6 +394,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(192), Some(192), Some(3)],
         }],
         outputs: 2,
+        convs: 53,
         exports: &[include_str!("../assets/graph-classes/palm-1.listing")],
     },
     // MediaPipe hand landmarks (2023feb)
@@ -423,6 +431,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(224), Some(224), Some(3)],
         }],
         outputs: 4,
+        convs: 47,
         exports: &[include_str!("../assets/graph-classes/hand-1.listing")],
     },
     // SCRFD 500M (InsightFace `buffalo_s`, `det_500m`)
@@ -439,6 +448,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[Some(1), Some(3), None, None],
         }],
         outputs: 9,
+        convs: 60,
         exports: &[include_str!("../assets/graph-classes/scrfd-1.listing")],
     },
     // HSEmotion (`enet_b0_8_best_afew`)
@@ -455,6 +465,7 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
             dims: &[None, Some(3), Some(224), Some(224)],
         }],
         outputs: 1,
+        convs: 81,
         exports: &[include_str!("../assets/graph-classes/hsemotion-1.listing")],
     },
 ];

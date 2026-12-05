@@ -20265,7 +20265,7 @@ fn graph_symbols() -> Vec<(String, u64)> {
 }
 
 /// **A graph file as every load of it reads it**: the file as the backend is given it (`tenta_serving::graph::graph_file`: a profile's cut,
-/// a byte input or the recognizer's pick), its family's seats and call width and the detection profile that serves it, all of one read of
+/// a byte input or the recognizer's pick), its family's seats and call width and the graph's class, all of one read of
 /// its structure within the graph account. Each is a function of the file's bytes and the backend, read once for every shape a voice loads
 /// of one file (two SHA-256 passes and a read of the
 /// estimator's 257 MB were 0.33 s of each of its 36 loads on the GB10, `evidence/TF-P02-104/gb10-supertonic-four-rows-20261204.md`).
@@ -20273,7 +20273,7 @@ pub(crate) struct GraphFile {
     bytes: Vec<u8>,
     picked: bool,
     family: (u32, u32),
-    profile: Option<&'static str>,
+    class: Option<tenta_serving::graph::GraphClass>,
 }
 
 impl GraphFile {
@@ -20299,7 +20299,7 @@ impl GraphFile {
             bytes: served.bytes,
             picked: served.picked,
             family: served.family,
-            profile: served.profile,
+            class: served.class,
         })
     }
 }
@@ -20357,7 +20357,7 @@ fn load_graph_at<'d, 'l>(
         bytes,
         picked,
         family,
-        profile,
+        class,
     } = file;
     let (bytes, picked) = (bytes.as_slice(), *picked);
     // **The seats and the call width of this graph's family** (G1), or what the operator wrote.
@@ -20401,7 +20401,7 @@ fn load_graph_at<'d, 'l>(
     } else {
         crate::backend::graph_target(realization, device.card())
     };
-    let plan = precision::graph_plan_sent(*profile, speech, realization, target, precision)
+    let plan = precision::graph_plan_sent(*class, speech, realization, target, precision)
         .map_err(|why| io::Error::other(format!("graph model `{}`: {why}", declared.name)))?;
     if let Some(plan) = plan {
         session.set_precision_plan(plan);

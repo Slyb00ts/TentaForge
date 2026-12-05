@@ -1606,7 +1606,7 @@ pub(crate) fn nvidia_compute_capability() -> Option<(u32, u32)> {
 }
 
 /// **The target a graph load under `realization` runs on `card`, as the host's per-target graph tables key it**
-/// (`precision::HALF_ACTIVATION_PROFILES`): on the NVIDIA backend the profile its kernels are built for, the driver's compute
+/// (`precision::HALF_ACTIVATION_CLASSES`): on the NVIDIA backend the profile its kernels are built for, the driver's compute
 /// capability of the card the graph device opened on (`card`, its physical id, CUDA ordinal `card - 1`,
 /// [`nvidia_driver_ordinal`]) mapped by the backend's own [`tenta_backend_nvidia::kernel::Target::of_capability`] (the one
 /// function the plugin's graph load keys every kernel table by, `plugin::graph::card_target`), named by `Target::key` as the

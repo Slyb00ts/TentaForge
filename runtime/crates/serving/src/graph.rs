@@ -1165,7 +1165,7 @@ fn listed_form(file: Vec<u8>, listed: Option<[u8; 32]>, budget: u64) -> ServingR
 }
 
 /// **A graph file as every load of it reads it** ([`graph_file`]): the bytes the backend is given, whether the recognizer's
-/// pick was appended, the family's seats and call width ([`family_of`]) and the detector profile that serves it.
+/// pick was appended, the family's seats and call width ([`family_of`]), the detector profile that serves it and the graph's class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServedFile {
     pub bytes: Vec<u8>,
@@ -1176,6 +1176,22 @@ pub struct ServedFile {
     /// it under. A caller that chooses by the graph (the host's precision plan of a graph load) reads this, never the served
     /// name.
     pub profile: Option<&'static str>,
+    /// The class of the graph (ADR-0070 extended to `onnx-graph`): a detector profile's, the recognizer's, or none for a graph
+    /// no profile serves. The host's precision rows are keyed by it.
+    pub class: Option<GraphClass>,
+}
+
+/// **A graph's class** (ADR-0070 extended to `onnx-graph`), as the host keys what it decides by the graph.
+pub use tenta_tensor_processors::structure::GraphClass;
+
+/// **The number of `Conv` nodes every graph of `class` runs** (its rule's `convs`), `None` for a class no rule names: a row that
+/// names a Conv of the class is held to `1..=` it.
+#[must_use]
+pub fn class_convs(class: GraphClass) -> Option<usize> {
+    tenta_tensor_processors::graph_classes::GRAPH_CLASSES
+        .iter()
+        .find(|rule| rule.class == class)
+        .map(|rule| rule.convs)
 }
 
 /// **The bytes a graph file is loaded as** on the backend `realization`, by what the file is ([`Recognised`]): an export of a
@@ -1214,6 +1230,7 @@ pub fn graph_file(
             picked: false,
             family: (1, 1),
             profile: None,
+            class: None,
         });
     };
     // the read, and the edited copy beside the file (an edit writes a new file of about the file's bytes)
@@ -1231,6 +1248,11 @@ pub fn graph_file(
         profile: match what {
             Recognised::Detector(served) => Some(served.profile.name),
             Recognised::Recognizer { .. } | Recognised::Raw => None,
+        },
+        class: match what {
+            Recognised::Detector(served) => Some(served.profile.class),
+            Recognised::Recognizer { .. } => Some(tenta_tensor_processors::PPOCR_REC_CLASS),
+            Recognised::Raw => None,
         },
     })
 }

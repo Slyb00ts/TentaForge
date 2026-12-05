@@ -11,7 +11,9 @@ use tenta_tensor_processors::byte_graph::with_byte_input;
 use tenta_tensor_processors::cut_graph::with_cut;
 use tenta_tensor_processors::graph_classes::GRAPH_CLASSES;
 use tenta_tensor_processors::pick_graph::with_device_pick;
-use tenta_tensor_processors::structure::{GraphClass, GraphStructure, StructureRefusal, recognise};
+use tenta_tensor_processors::structure::{
+    ClassRule, GraphClass, GraphStructure, StructureRefusal, recognise,
+};
 use tenta_tensor_processors::{
     Form, PPOCR_REC_CLASS, PPOCR_REC_PICK_STRUCTURE, Profile, served_by,
 };
@@ -180,7 +182,8 @@ fn a_read_holds_at_most_its_bound() {
 /// names, and the listing the `structure-listing` example writes for it is the one its rule lists, byte for byte.
 ///
 /// **Mutation.** Drop a line from a listing, list one export under another family, or change the canonical text (any rule of
-/// it): an export reads to another digest and is refused, or its listing differs.
+/// it): an export reads to another digest and is refused, or its listing differs. Each class's `convs` is its export's, and a
+/// rule one Conv off refuses the export naming both counts (mutation: drop the Conv check from the rule).
 #[test]
 fn every_pinned_export_is_its_class() {
     for (name, family) in EXPORTS {
@@ -200,6 +203,22 @@ fn every_pinned_export_is_its_class() {
         assert!(
             rule.exports.contains(&structure.export_listing().as_str()),
             "{name}: the listing is the asset's"
+        );
+        // the class's Conv count is the export's, and a rule that says otherwise refuses it at that check, by its count
+        assert_eq!(structure.convs(), rule.convs, "{name}");
+        let miscounted = ClassRule {
+            convs: rule.convs + 1,
+            ..rule.clone()
+        };
+        let refused = recognise(&structure, std::slice::from_ref(&miscounted)).expect_err(name);
+        assert_eq!(
+            refused.difference,
+            format!(
+                "{} Conv nodes where the class has {}",
+                rule.convs,
+                rule.convs + 1
+            ),
+            "{name}"
         );
     }
 }

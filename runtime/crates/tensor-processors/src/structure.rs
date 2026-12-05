@@ -555,6 +555,15 @@ impl GraphStructure {
             .collect()
     }
 
+    /// **How many `Conv` nodes the graph runs**: its canonical lines that are a default-domain `Conv` (each node is one line).
+    #[must_use]
+    pub fn convs(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|line| line.starts_with("Conv("))
+            .count()
+    }
+
     /// **The listing of this graph as a class's export**: `digest <hex>`, then one line a canonical line, its fingerprint in
     /// sixteen hexadecimal digits. A [`ClassRule`] lists exports in this text (an asset of the crate).
     #[must_use]
@@ -1461,6 +1470,9 @@ pub struct ClassRule {
     pub allowed: &'static [&'static str],
     pub inputs: &'static [PortRule],
     pub outputs: usize,
+    /// The number of `Conv` nodes every graph of the class runs ([`GraphStructure::convs`]): structure, so every re-training of
+    /// an export holds it. A plan that names a Conv of the class (half storage from a Conv) is held to `1..=convs` by it.
+    pub convs: usize,
     /// The listed exports, each an [`GraphStructure::export_listing`].
     pub exports: &'static [&'static str],
 }
@@ -1583,6 +1595,13 @@ impl ClassRule {
                     structure.outputs, self.outputs
                 )
             }))
+        })
+        .or_else(|| {
+            let convs = structure.convs();
+            check(
+                (convs != self.convs)
+                    .then(|| format!("{convs} Conv nodes where the class has {}", self.convs)),
+            )
         })
         .or_else(|| {
             (!listed.iter().any(|(listed, _)| listed == digest)).then(|| {

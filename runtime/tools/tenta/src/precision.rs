@@ -20,6 +20,7 @@
 //! will compute, and after the load what it computed (`get_precision_plan`) — is what the run prints
 //! and checks, never the backend's own state.
 
+use tenta_serving::graph::GraphClass;
 use tenta_serving::plugin::{PrecisionRoleRepr as Role, precision_role as role};
 use tenta_serving::{ActivationFormat, ModelClass, PrecisionLineage};
 
@@ -110,8 +111,8 @@ pub(crate) enum DecodeActivationFormat {
 
 /// **What a graph's activations rest in between two of its steps** (`--activation-storage`, the owner's decision of
 /// 2026-12-02, ADR-0050 amendment of 2026-12-02): `half` writes the storage word `1` beside every `FP16` activation role a graph
-/// model is planned, required, even for a profile whose accuracy guard missed (lossy, the operator's word, never a default);
-/// `f32` writes `0` everywhere, a row of [`HALF_ACTIVATION_PROFILES`] included. Nothing written is that table's: a profile its
+/// model is planned, required, even for a class whose accuracy guard missed (lossy, the operator's word, never a default);
+/// `f32` writes `0` everywhere, a row of [`HALF_ACTIVATION_CLASSES`] included. Nothing written is that table's: a graph class its
 /// row lists on the load's target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivationStorage {
@@ -839,32 +840,47 @@ pub(crate) fn plan_fields(answer: &[Role]) -> String {
         .join(" ")
 }
 
-/// The detection profiles whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
+/// The graph classes whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
 /// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`; YOLOv8n-pose and YOLOv11n-face since 2026-12-01, the guard of
 /// `9d0a645ff` and served cells on sm_86 and the GB10 that do not lose with the matrix unit's split,
 /// `evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`): a file one of them lists runs its convolutions on the matrix
-/// unit where nothing is written. Every other detection graph (a file no profile lists or not measured) keeps the exact kernels; a
-/// speech graph takes [`SPEECH_OPERANDS`] instead.
-const SIXTEEN_BIT_CONV_PROFILES: &[&str] =
-    &["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"];
+/// unit where nothing is written. Every other detection graph (a graph of no class or not measured) keeps the exact kernels; a
+/// speech graph takes [`SPEECH_OPERANDS`] instead. Keyed by the graph's class (ADR-0070 extended to `onnx-graph`), so every
+/// re-training of a measured export is planned as it.
+const SIXTEEN_BIT_CONV_CLASSES: &[GraphClass] = &[
+    class("yolox"),
+    class("ppocr-det"),
+    class("yolo-pose"),
+    class("yolo-face"),
+];
 
-/// **Where a detection profile's activations rest in half by default, a table keyed by profile and target** (ADR-0050
-/// amendment of 2026-12-02, its item 3; the coordinator's decision of 2026-12-02): a file a row's profile lists, loaded on the
+/// The first revision of the graph class `family` (every class of the vision roads is at its first).
+const fn class(family: &'static str) -> GraphClass {
+    GraphClass {
+        family,
+        revision: 1,
+    }
+}
+
+/// **Where a graph class's activations rest in half by default, a table keyed by class and target** (ADR-0050
+/// amendment of 2026-12-02, its item 3; the coordinator's decision of 2026-12-02; keyed by class since ADR-0070 was extended to
+/// `onnx-graph`): a graph of a row's class, loaded on the
 /// row's target ([`crate::backend::graph_target`]: an NVIDIA card's kernel profile, its `Target::key`, as the golden files
 /// spell it), is planned `FP16` with the storage word [`HALF_ACTIVATION_STORAGE`] (`parameters[1]`), every float value
-/// between two of its steps stored as binary16, where nothing is written. A row is a measurement: the profile's accuracy guard on that target
+/// between two of its steps stored as binary16, where nothing is written. A row is a measurement: the class's accuracy guard on that target
 /// (item 5, `evidence/TF-P02-104/graph-conv-accuracy-thresholds.json`) and a served A/B there that the half-stored road does
-/// not lose. The same profile on a target with no row keeps its `f32`-stored default (the pairs of
-/// [`SIXTEEN_BIT_CONV_PROFILES`] where that list names it).
+/// not lose. The same class on a target with no row keeps its `f32`-stored default (the pairs of
+/// [`SIXTEEN_BIT_CONV_CLASSES`] where that list names it).
 ///
 /// A row's third column is the Conv its half storage starts at (`parameters[2]`, the ADR-0050 amendment of 2026-12-04, half
-/// storage from a Conv: counted from one in the program's order, zero the whole graph): the values before it keep `f32`.
+/// storage from a Conv: counted from one in the program's order, zero the whole graph): the values before it keep `f32`. It is
+/// held to the class's Conv count (`tenta_serving::graph::class_convs`) where the plan is sent ([`graph_plan_sent`]).
 ///
-/// - `yolo-face-v1` on NVIDIA's sm_121a (the GB10), the whole graph: the guard held, the worst box 0.733 px against a 2 px bar
+/// - YOLO11n face (`yolo-face-1`) on NVIDIA's sm_121a (the GB10), the whole graph: the guard held, the worst box 0.733 px against a 2 px bar
 ///   (`evidence/TF-P02-104/gb10-half-storage-yolox-pose-face-20261202.md`); served at 22e30c2a0, half against the pairs,
 ///   +2.5 % on the means at one client with the graph run 8 % shorter, +19 % at 8 clients and +27 % at 32
 ///   (`evidence/TF-P02-104/gb10-half-storage-face-listed-20261202.md`).
-/// - `ppocr-det-v1` on sm_121a from its 34th Conv, the neck's first (the owner's decision of 2026-12-04): the neck and the head
+/// - PP-OCRv5 detection (`ppocr-det-1`) on sm_121a from its 34th Conv, the neck's first (the owner's decision of 2026-12-04): the neck and the head
 ///   half-stored, the backbone `f32`, whose first sixteen Convs drive the OCR route's CER. The guard held: CER 0.0013 % against
 ///   0.01 %, no count differs on either route, the worst box 3.06 px. Served at eight and thirty-two clients 1.13 to 1.19 times
 ///   the `f32`-stored road, 1.00 to 1.01 times TensorRT FP16 at eight and 1.05 to 1.09 at thirty-two
@@ -873,9 +889,9 @@ const SIXTEEN_BIT_CONV_PROFILES: &[&str] =
 /// sm_86, sm_89, AMD and the Apple GPU take a row only after their own guard and served A/B; the YOLOX and pose profiles missed
 /// their guards on the GB10 and take none. Only the backends sent a graph plan ([`sends_graph_plan`]) see the word, and one that
 /// does not read it answers storage `0`.
-const HALF_ACTIVATION_PROFILES: &[(&str, &str, u64)] = &[
-    ("yolo-face-v1", "sm121a", 0),
-    ("ppocr-det-v1", "sm121a", PPOCR_DET_NECK_CONV),
+const HALF_ACTIVATION_CLASSES: &[(GraphClass, &str, u64)] = &[
+    (class("yolo-face"), "sm121a", 0),
+    (class("ppocr-det"), "sm121a", PPOCR_DET_NECK_CONV),
 ];
 
 /// PP-OCRv5 detection's neck begins at its 34th Conv (the first lateral Conv on the backbone's outputs, ONNX node 364 of 526).
@@ -887,13 +903,13 @@ const HALF_ACTIVATION_STORAGE: u64 = 1;
 
 /// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, and the width
 /// its activations rest in, as the two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's
-/// own default is preferred: half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] lists or a row of
-/// [`HALF_ACTIVATION_PROFILES`] lists on the load's `target` (the second with the storage word), `f32` for any other. `profile`
-/// is the detection profile that serves the file by its structure (`tenta_serving::graph::ServedFile::profile`): the plan
-/// follows what the graph is, never the name an operator serves it under. `target` is [`crate::backend::graph_target`]'s, `None` where no target is read. A written
+/// own default is preferred: half precision for a graph of a class [`SIXTEEN_BIT_CONV_CLASSES`] lists or a row of
+/// [`HALF_ACTIVATION_CLASSES`] lists on the load's `target` (the second with the storage word), `f32` for any other. `class`
+/// is the graph's class as its structure reads (`tenta_serving::graph::ServedFile::class`): the plan follows what the graph is,
+/// never the name an operator serves it under, and every re-training of a measured export is planned as it. `target` is [`crate::backend::graph_target`]'s, `None` where no target is read. A written
 /// `--activation-storage` replaces the table's storage word ([`stored_roles`]). The backend's answer names what ran.
 pub(crate) fn graph_plan(
-    profile: Option<&str>,
+    class: Option<GraphClass>,
     speech: bool,
     target: Option<&str>,
     options: &Options,
@@ -901,33 +917,28 @@ pub(crate) fn graph_plan(
     if speech {
         speech_plan_of(SPEECH_OPERANDS, options)
     } else {
-        graph_plan_of(profile, target, options)
+        graph_plan_of(class, target, options)
     }
 }
 
-/// [`graph_plan`] for a file the detection profile `profile` lists, or none does, on `target`.
-fn graph_plan_of(profile: Option<&str>, target: Option<&str>, options: &Options) -> Vec<Role> {
-    graph_plan_listing(profile, target, options, HALF_ACTIVATION_PROFILES)
+/// [`graph_plan`] for a graph of `class`, or of none, on `target`.
+fn graph_plan_of(class: Option<GraphClass>, target: Option<&str>, options: &Options) -> Vec<Role> {
+    graph_plan_listing(class, target, options, HALF_ACTIVATION_CLASSES)
 }
 
-/// [`graph_plan_of`] with `half_stored` as the table of [`HALF_ACTIVATION_PROFILES`]: a profile it lists on `target` is planned
-/// `FP16` with the storage word (the word stands only beside `FP16`, so a listed profile computes its products in half too); a
-/// row is its target's alone, so the profile on another target, or on none read, is not listed.
+/// [`graph_plan_of`] with `half_stored` as the table of [`HALF_ACTIVATION_CLASSES`]: a class it lists on `target` is planned
+/// `FP16` with the storage word (the word stands only beside `FP16`, so a listed class computes its products in half too); a
+/// row is its target's alone, so the class on another target, or on none read, is not listed.
 fn graph_plan_listing(
-    profile: Option<&str>,
+    class: Option<GraphClass>,
     target: Option<&str>,
     options: &Options,
-    half_stored: &[(&str, &str, u64)],
+    half_stored: &[(GraphClass, &str, u64)],
 ) -> Vec<Role> {
-    let listed = profile.zip(target).and_then(|(name, on)| {
-        half_stored
-            .iter()
-            .find(|(listed, row, _)| *listed == name && *row == on)
-            .map(|(_, _, from)| *from)
-    });
+    let listed = half_row(class, target, half_stored).map(|(_, _, from)| *from);
     let stored_half = listed.is_some();
     let sixteen =
-        stored_half || profile.is_some_and(|name| SIXTEEN_BIT_CONV_PROFILES.contains(&name));
+        stored_half || class.is_some_and(|class| SIXTEEN_BIT_CONV_CLASSES.contains(&class));
     let (requirement, encoding) = if options.umbrella == Some(Umbrella::Exact) {
         (Role::REQUIRED, F32_ACTIVATION)
     } else if sixteen {
@@ -938,9 +949,40 @@ fn graph_plan_listing(
     stored_roles(requirement, encoding, 0, listed, options)
 }
 
+/// The row of `half_stored` that lists `class` on `target`, if one does.
+fn half_row<'t>(
+    class: Option<GraphClass>,
+    target: Option<&str>,
+    half_stored: &'t [(GraphClass, &'t str, u64)],
+) -> Option<&'t (GraphClass, &'t str, u64)> {
+    let (class, on) = class.zip(target)?;
+    half_stored
+        .iter()
+        .find(|(listed, row, _)| *listed == class && *row == on)
+}
+
+/// **A half-stored row's Conv lies in its class** (ADR-0050 amendment of 2026-12-04): `0` (the whole graph) or a Conv counted
+/// from one up to the class's Conv count ([`tenta_serving::graph::class_convs`]); the `Err` names the row and the class.
+fn row_conv_holds(row: &(GraphClass, &str, u64)) -> Result<(), String> {
+    let (class, on, from) = row;
+    let convs = tenta_serving::graph::class_convs(*class);
+    match convs {
+        Some(convs) if *from <= convs as u64 => Ok(()),
+        _ => Err(format!(
+            "the half-stored row of {}-{} on {on} starts at Conv {from}, which the class does not run ({})",
+            class.family,
+            class.revision,
+            convs.map_or_else(
+                || "no class rule names it".to_owned(),
+                |convs| format!("its {convs} Convs")
+            )
+        )),
+    }
+}
+
 /// **A graph's two activation roles with their storage word**: `encoding` and its operand `terms` as the graph's plan chose
 /// them, the storage word `1` beside `FP16` where the operator wrote `--activation-storage half` or, nothing written, where a
-/// row lists the profile on the load's target (`listed`, the Conv its storage starts at, written as `parameters[2]`: the ADR-0050
+/// row lists the class on the load's target (`listed`, the Conv its storage starts at, written as `parameters[2]`: the ADR-0050
 /// amendment of 2026-12-04; a written `half` is the whole graph, `0`); `--activation-storage f32` writes `0` everywhere. The word stands
 /// only beside `FP16`: an `f32` plan is left as it is, so `half` never moves a graph's products to half precision too. A
 /// written `half` that reaches the plan makes the whole entry required, its format with it, so a backend that does not
@@ -974,23 +1016,29 @@ fn stored_roles(
 /// backend the host sends no graph plan (it computes its one `f32`-stored path) is the `Err`, naming the backend: refused,
 /// never ignored.
 ///
+/// A row of [`HALF_ACTIVATION_CLASSES`] that lists the graph's class on `target` is held to its class's Conv count first
+/// ([`row_conv_holds`]): a row past it is refused by name, never sent.
+///
 /// # Errors
-/// A half storage the backend is never asked for.
+/// A half storage the backend is never asked for; a half-stored row whose Conv the class does not run.
 pub(crate) fn graph_plan_sent(
-    profile: Option<&str>,
+    class: Option<GraphClass>,
     speech: bool,
     realization: &str,
     target: Option<&str>,
     options: &Options,
 ) -> Result<Option<Vec<Role>>, String> {
-    if sends_graph_plan(realization, speech) {
-        return Ok(Some(graph_plan(profile, speech, target, options)));
+    if !speech && let Some(row) = half_row(class, target, HALF_ACTIVATION_CLASSES) {
+        row_conv_holds(row)?;
     }
-    // a backend sent no plan: the plan (and the profile's hash of the file) is built only to judge a written `half`
+    if sends_graph_plan(realization, speech) {
+        return Ok(Some(graph_plan(class, speech, target, options)));
+    }
+    // a backend sent no plan: the plan is built only to judge a written `half`
     if options.activation_storage != Some(ActivationStorage::Half) {
         return Ok(None);
     }
-    if half_stored(&graph_plan(profile, speech, target, options)) {
+    if half_stored(&graph_plan(class, speech, target, options)) {
         return Err(format!(
             "--activation-storage half: the {realization} backend computes this graph with its activations in f32 \
              and stores none in binary16"
@@ -1010,7 +1058,7 @@ fn half_stored(plan: &[Role]) -> bool {
 
 /// **The load line of a graph's activation storage**, from the plan the backend answered: under a written `--activation-storage`,
 /// which graphs it reached (`stored=half`) and which it left as they are (`stored=f32`; under `half`, a graph whose plan is `f32`,
-/// `reason=f32-products`); with nothing written, a graph the backend answered half-stored by a row of [`HALF_ACTIVATION_PROFILES`]
+/// `reason=f32-products`); with nothing written, a graph the backend answered half-stored by a row of [`HALF_ACTIVATION_CLASSES`]
 /// (`written=none stored=half`). `None` where nothing was written and the answer is `f32`-stored.
 pub(crate) fn activation_storage_line(
     name: &str,
@@ -2665,12 +2713,12 @@ mod tests {
         }
     }
 
-    /// **A graph's plan is its file's, whatever name it is served under**: the plan is a function of the detection profile that
-    /// lists the file, the card's target and the operator's precision alone (it is given no served name), half precision for the
-    /// YOLOX, PP-OCR detection, pose and face profiles on every target and `f32` for every other detector and for a file no
-    /// profile lists; `--precision exact` requires `f32` for all of them.
+    /// **A graph's plan is its class's, whatever name it is served under**: the plan is a function of the graph's class, the
+    /// card's target and the operator's precision alone (it is given no served name), half precision for the YOLOX, PP-OCR
+    /// detection, pose and face classes on every target and `f32` for every other detector's class and for a graph of no class;
+    /// `--precision exact` requires `f32` for all of them.
     ///
-    /// **Mutation.** Key the plan by a served name again, list a profile no accuracy guard measured, or prefer half precision under
+    /// **Mutation.** Key the plan by a served name again, list a class no accuracy guard measured, or prefer half precision under
     /// `--precision exact`: an assertion below fails.
     #[test]
     fn a_graph_plan_is_keyed_by_the_file_not_by_its_served_name() {
@@ -2689,29 +2737,29 @@ mod tests {
             let mut half = 0;
             for profile in tenta_serving::graph::DETECTION_PROFILES {
                 let sixteen = matches!(
-                    profile.name,
-                    "yolox-v1" | "ppocr-det-v1" | "yolo-pose-v1" | "yolo-face-v1"
+                    profile.class.family,
+                    "yolox" | "ppocr-det" | "yolo-pose" | "yolo-face"
                 );
                 assert_eq!(
-                    encodings(&super::graph_plan_of(Some(profile.name), target, &default)),
+                    encodings(&super::graph_plan_of(Some(profile.class), target, &default)),
                     preferred(if sixteen { FP16 } else { F32_ACTIVATION }),
                     "{} on {target:?}",
                     profile.name
                 );
                 assert_eq!(
-                    encodings(&super::graph_plan_of(Some(profile.name), target, &exact)),
+                    encodings(&super::graph_plan_of(Some(profile.class), target, &exact)),
                     vec![(Role::REQUIRED, F32_ACTIVATION); 2],
                     "{} on {target:?}",
                     profile.name
                 );
                 half += usize::from(sixteen);
             }
-            assert_eq!(half, 4, "every measured profile is a detection profile");
+            assert_eq!(half, 4, "every measured class is a detection profile's");
             assert_eq!(
                 encodings(&super::graph_plan_of(None, target, &default)),
                 preferred(F32_ACTIVATION)
             );
-            // the file's bytes decide: a file no profile lists is `f32`, and a served name is no argument of the plan
+            // the graph's class decides: a graph of no class is `f32`, and a served name is no argument of the plan
             let unlisted = None;
             assert_eq!(
                 encodings(&super::graph_plan(unlisted, false, target, &default)),
@@ -2720,16 +2768,16 @@ mod tests {
         }
     }
 
-    /// **A profile a half-stored row lists on the load's target is planned with the storage word** (ADR-0050 amendment of
-    /// 2026-12-02, item 3): `FP16` preferred with `parameters[1] = 1` beside the pairs' zero term count, where the same profile on
-    /// another target or on none read, an unlisted profile and a file no profile lists keep storage `0`; `--precision exact`
+    /// **A class a half-stored row lists on the load's target is planned with the storage word** (ADR-0050 amendment of
+    /// 2026-12-02, item 3): `FP16` preferred with `parameters[1] = 1` beside the pairs' zero term count, where the same class on
+    /// another target or on none read, an unlisted class and a graph of no class keep storage `0`; `--precision exact`
     /// requires `f32` with no storage word, listed or not; a plan of a row passes the device's admission.
     ///
-    /// **Mutation.** Leave the storage word out of a listed row's plan, write it for an unlisted profile, for the row's profile on
-    /// another target or beside `f32` under `--precision exact`, or plan the table [`HALF_ACTIVATION_PROFILES`] rather than the one
+    /// **Mutation.** Leave the storage word out of a listed row's plan, write it for an unlisted class, for the row's class on
+    /// another target or beside `f32` under `--precision exact`, or plan the table [`HALF_ACTIVATION_CLASSES`] rather than the one
     /// given: a row below fails.
     #[test]
-    fn a_listed_half_stored_profile_plans_the_storage_word() {
+    fn a_listed_half_stored_class_plans_the_storage_word() {
         let words = |plan: &[Role]| -> Vec<(u32, u32, [u64; 4])> {
             plan.iter()
                 .map(|entry| (entry.requirement, entry.encoding, entry.parameters))
@@ -2740,14 +2788,17 @@ mod tests {
             umbrella: Some(Umbrella::Exact),
             ..Options::default()
         };
-        let listed = [("ppocr-det-v1", "sm86", 34), ("yunet-v1", "sm89", 0)];
+        let listed = [
+            (super::class("ppocr-det"), "sm86", 34),
+            (super::class("yunet"), "sm89", 0),
+        ];
         // a listed row: half products with the storage word and the row's Conv, whether or not its products were half before
         for (name, on, from) in listed {
             let plan = super::graph_plan_listing(Some(name), Some(on), &default, &listed);
             assert_eq!(
                 words(&plan),
                 vec![(Role::PREFERRED, FP16, [0, HALF_ACTIVATION_STORAGE, from, 0]); 2],
-                "{name} on {on}"
+                "{name:?} on {on}"
             );
             // a written `half` is the whole graph, the row's Conv or not
             let written = Options {
@@ -2762,7 +2813,7 @@ mod tests {
                     &listed
                 )),
                 vec![(Role::REQUIRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
-                "{name} on {on}: a written half"
+                "{name:?} on {on}: a written half"
             );
             assert!(
                 tenta_serving::plugin::admit_precision_plan(
@@ -2770,7 +2821,7 @@ mod tests {
                     tenta_serving::plugin::GroupFunction::SetPrecisionPlan
                 )
                 .is_ok(),
-                "{name}: the device admits the plan"
+                "{name:?}: the device admits the plan"
             );
             assert_eq!(
                 words(&super::graph_plan_listing(
@@ -2780,14 +2831,14 @@ mod tests {
                     &listed
                 )),
                 vec![(Role::REQUIRED, F32_ACTIVATION, [0; 4]); 2],
-                "{name}: exact"
+                "{name:?}: exact"
             );
         }
-        // a row is its target's alone: the profile on another target, or on none read, is its own default
+        // a row is its target's alone: the class on another target, or on none read, is its own default
         for target in [Some("sm121a"), Some("sm89"), None] {
             assert_eq!(
                 words(&super::graph_plan_listing(
-                    Some("ppocr-det-v1"),
+                    Some(super::class("ppocr-det")),
                     target,
                     &default,
                     &listed
@@ -2798,7 +2849,7 @@ mod tests {
         }
         assert_eq!(
             words(&super::graph_plan_listing(
-                Some("yunet-v1"),
+                Some(super::class("yunet")),
                 Some("sm86"),
                 &default,
                 &listed
@@ -2806,10 +2857,10 @@ mod tests {
             vec![(Role::PREFERRED, F32_ACTIVATION, [0; 4]); 2],
             "yunet off its row keeps its f32 products"
         );
-        // an unlisted half-product profile and a file no profile lists keep storage 0
+        // an unlisted half-product class and a graph of no class keep storage 0
         assert_eq!(
             words(&super::graph_plan_listing(
-                Some("yolox-v1"),
+                Some(super::class("yolox")),
                 Some("sm86"),
                 &default,
                 &listed
@@ -2833,10 +2884,10 @@ mod tests {
     /// it plans the pairs with storage `0`; a written `--activation-storage f32` on sm_121a writes storage `0`, a written `half`
     /// is required; `--precision exact` requires `f32` with no storage word; the YOLOX, PP-OCR detection and pose profiles, whose
     /// guards missed, and an `f32` detector are not half-stored on sm_121a. Every row names a detection profile that
-    /// [`SIXTEEN_BIT_CONV_PROFILES`] lists too (a half-stored default is a measured step past the pairs), on a target's key
+    /// [`SIXTEEN_BIT_CONV_CLASSES`] lists too (a half-stored default is a measured step past the pairs), on a target's key
     /// (`Target::key`, checked in an NVIDIA build), and is planned through the one road; no row repeats a pair.
     ///
-    /// **Mutation.** Key the table by profile alone: face on sm_86 or with no target is stored in half and a row below fails.
+    /// **Mutation.** Key the table by class alone: face on sm_86 or with no target is stored in half and a row below fails.
     /// Drop the row or key it `sm_121a`: face on `sm121a` keeps storage `0`. List YOLOX or pose there, or keep the row's word under
     /// `--activation-storage f32` or `--precision exact`: its row fails. List a profile the pairs list does not name, or key a row
     /// `sm_121a` in an NVIDIA build: the invariant fails.
@@ -2851,7 +2902,7 @@ mod tests {
         let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
         let half = options(&[("--activation-storage", "half")]).expect("half");
         let exact = options(&[("--precision", "exact")]).expect("exact");
-        let face = Some("yolo-face-v1");
+        let face = Some(super::class("yolo-face"));
         let gb10 = Some("sm121a");
         assert_eq!(
             words(&super::graph_plan_of(face, gb10, &default)),
@@ -2882,40 +2933,99 @@ mod tests {
             vec![(Role::REQUIRED, F32_ACTIVATION, [0; 4]); 2],
             "exact"
         );
-        for unlisted in ["yolox-v1", "yolo-pose-v1", "yunet-v1"] {
+        for unlisted in ["yolox", "yolo-pose", "yunet"] {
             assert_eq!(
-                super::graph_plan_of(Some(unlisted), gb10, &default)[0].parameters[1],
+                super::graph_plan_of(Some(super::class(unlisted)), gb10, &default)[0].parameters[1],
                 0,
                 "{unlisted} on sm121a"
             );
         }
-        // the invariant of every row: a detection profile the pairs list names, a target the host keys, planned through the road
-        for (index, (name, on, from)) in HALF_ACTIVATION_PROFILES.iter().enumerate() {
+        // the invariant of every row: a detection profile's class the pairs list names, a Conv the class runs, a target the host
+        // keys, planned through the road
+        for (index, row) in HALF_ACTIVATION_CLASSES.iter().enumerate() {
+            let (class, on, from) = row;
+            let name = format!("{}-{}", class.family, class.revision);
             assert!(
                 tenta_serving::graph::DETECTION_PROFILES
                     .iter()
-                    .any(|profile| profile.name == *name),
-                "{name} is a detection profile"
+                    .any(|profile| profile.class == *class),
+                "{name} is a detection profile's class"
             );
             assert!(
-                super::SIXTEEN_BIT_CONV_PROFILES.contains(name),
+                super::SIXTEEN_BIT_CONV_CLASSES.contains(class),
                 "{name}: the pairs list names it"
             );
+            assert_eq!(super::row_conv_holds(row), Ok(()), "{name}: its Conv");
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             assert!(
                 crate::backend::nvidia_target_keys().contains(on),
                 "{name}: {on} is a target's key"
             );
             assert!(
-                !HALF_ACTIVATION_PROFILES[..index]
+                !HALF_ACTIVATION_CLASSES[..index]
                     .iter()
-                    .any(|(other, row, _)| other == name && row == on),
+                    .any(|(other, listed, _)| other == class && listed == on),
                 "{name} on {on} is one row"
             );
-            let planned = super::graph_plan_of(Some(name), Some(on), &default)[0].parameters;
+            let planned = super::graph_plan_of(Some(*class), Some(on), &default)[0].parameters;
             assert_eq!(planned[1], HALF_ACTIVATION_STORAGE);
             assert_eq!(planned[2], *from, "{name} on {on}: the row's Conv");
         }
+    }
+
+    /// **Every half-stored row has its guard row** (ADR-0050 amendment of 2026-12-02, item 5; keyed by class since ADR-0070 was
+    /// extended to `onnx-graph`): a row of [`HALF_ACTIVATION_CLASSES`] is a measurement, so the frozen accuracy counts
+    /// (`evidence/TF-P02-104/graph-conv-accuracy-thresholds.json`) hold a row keyed `<family>-<revision>@<target>` for it. The
+    /// file is the working repository's: a tree without it (the public one, which holds the code alone) has nothing to check.
+    ///
+    /// **Mutation.** List a class on a target its guard was not frozen for: the assertion names the row.
+    #[test]
+    fn every_half_stored_row_has_its_guard_row() {
+        let thresholds = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../evidence/TF-P02-104/graph-conv-accuracy-thresholds.json");
+        let frozen = match std::fs::read_to_string(&thresholds) {
+            Ok(frozen) => frozen,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: the frozen accuracy counts are not in this tree");
+                return;
+            }
+            Err(error) => panic!("{}: {error}", thresholds.display()),
+        };
+        for (class, on, _) in HALF_ACTIVATION_CLASSES {
+            let key = format!("\"{}-{}@{on}\": {{", class.family, class.revision);
+            assert!(
+                frozen.contains(&key),
+                "no guard row {key} for the half-stored row"
+            );
+        }
+    }
+
+    /// **A half-stored row's Conv is held to its class** (ADR-0070 extended to `onnx-graph`): PP-OCR detection runs 62 Convs, so
+    /// a row from its 62nd and one of the whole graph hold, one from its 63rd is refused naming the row and the class, and so is a
+    /// row of a class no rule names.
+    ///
+    /// **Mutation.** Compare the Conv with `<` the count, or drop the check: a row below fails.
+    #[test]
+    fn a_half_stored_row_names_a_conv_of_its_class() {
+        let ppocr = super::class("ppocr-det");
+        assert_eq!(tenta_serving::graph::class_convs(ppocr), Some(62));
+        assert_eq!(super::row_conv_holds(&(ppocr, "sm121a", 0)), Ok(()));
+        assert_eq!(super::row_conv_holds(&(ppocr, "sm121a", 62)), Ok(()));
+        assert_eq!(
+            super::row_conv_holds(&(ppocr, "sm121a", 63)),
+            Err("the half-stored row of ppocr-det-1 on sm121a starts at Conv 63, which the class does not run (its 62 Convs)"
+                .to_owned())
+        );
+        let unknown = GraphClass {
+            family: "no-such-graph",
+            revision: 1,
+        };
+        assert_eq!(
+            super::row_conv_holds(&(unknown, "sm121a", 0)),
+            Err("the half-stored row of no-such-graph-1 on sm121a starts at Conv 0, which the class does not run (no class rule \
+                 names it)"
+                .to_owned())
+        );
     }
 
     /// **A speech graph's plan** (ADR-0050 amendments of 2026-12-01 and 2026-12-04): each word's plan as [`SpeechOperands`] names
@@ -2989,7 +3099,7 @@ mod tests {
     /// latter's term count kept) and leaves an `f32` plan as it is; `f32` writes storage `0` everywhere, a listed profile included;
     /// nothing written is the listing's; `--precision exact` beside `half` is refused by name in either order.
     ///
-    /// **Mutation.** Prefer the written `half`, write the word beside an `f32` plan, keep a listed profile's word under `f32`, or
+    /// **Mutation.** Prefer the written `half`, write the word beside an `f32` plan, keep a listed class's word under `f32`, or
     /// drop either order's refusal: a row below fails.
     #[test]
     fn the_activation_storage_option_writes_the_storage_word() {
@@ -3012,13 +3122,18 @@ mod tests {
             .is_err()
         );
         let default = Options::default();
-        let listed = [("ppocr-det-v1", "sm121a", 34)];
+        let listed = [(super::class("ppocr-det"), "sm121a", 34)];
         let gb10 = Some("sm121a");
-        for name in ["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"] {
+        for name in [
+            super::class("yolox"),
+            super::class("ppocr-det"),
+            super::class("yolo-pose"),
+            super::class("yolo-face"),
+        ] {
             assert_eq!(
                 words(&super::graph_plan_listing(Some(name), gb10, &half, &listed)),
                 vec![(Role::REQUIRED, FP16, [0, HALF_ACTIVATION_STORAGE, 0, 0]); 2],
-                "{name}: half"
+                "{name:?}: half"
             );
             assert_eq!(
                 words(&super::graph_plan_listing(
@@ -3028,13 +3143,13 @@ mod tests {
                     &listed
                 )),
                 vec![(Role::PREFERRED, FP16, [0; 4]); 2],
-                "{name}: f32, listed or not"
+                "{name:?}: f32, listed or not"
             );
         }
         // nothing written: the listing's
         assert_eq!(
             words(&super::graph_plan_listing(
-                Some("ppocr-det-v1"),
+                Some(super::class("ppocr-det")),
                 gb10,
                 &default,
                 &listed
@@ -3044,7 +3159,7 @@ mod tests {
         );
         assert_eq!(
             words(&super::graph_plan_listing(
-                Some("yolox-v1"),
+                Some(super::class("yolox")),
                 gb10,
                 &default,
                 &listed
@@ -3053,7 +3168,7 @@ mod tests {
             0
         );
         // an `f32` plan is left as it is: `half` does not move its products to half precision
-        for profile in [Some("yunet-v1"), None] {
+        for profile in [Some(super::class("yunet")), None] {
             assert_eq!(
                 words(&super::graph_plan_listing(profile, gb10, &half, &listed)),
                 vec![(Role::PREFERRED, F32_ACTIVATION, [0; 4]); 2],
@@ -3165,7 +3280,7 @@ mod tests {
     fn a_half_stored_default_prints_its_load_line() {
         let default = Options::default();
         let f32_stored = options(&[("--activation-storage", "f32")]).expect("f32");
-        let face = Some("yolo-face-v1");
+        let face = Some(super::class("yolo-face"));
         assert_eq!(
             super::activation_storage_line(
                 "face",
@@ -3217,7 +3332,7 @@ mod tests {
             let options = options(words).expect("parsed");
             graph_conv_configuration(
                 &configuration,
-                &super::graph_plan_of(Some("yolox-v1"), None, &options),
+                &super::graph_plan_of(Some(super::class("yolox")), None, &options),
             )
             .expect("pin")
         };
