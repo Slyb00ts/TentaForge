@@ -14,6 +14,7 @@ use crate::contract::TokenizerKind;
 use crate::decode::DecodeOptions;
 use crate::error::TokenizerError;
 use crate::tokenizer::{AddedTokens, EncodeOptions, MAX_ENCODE_BYTES, SpecialTokenParsing};
+use crate::vocabulary::{Merge, pair_key};
 
 #[test]
 fn an_algorithm_the_metadata_names_but_this_crate_does_not_implement_is_refused() {
@@ -501,7 +502,7 @@ fn duplicate_token_refusal_retains_original_map_key_and_raw_input() {
             .as_ptr(),
         tokens
     );
-    assert!(original.vocabulary.merge_ranks.is_none());
+    assert!(original.vocabulary.merges.is_none());
     assert!(original.tokenizer().is_none());
 }
 
@@ -533,17 +534,27 @@ fn later_malformed_merge_retains_prior_maps_and_raw_input_through_reentry() {
         .expect("original token key")
         .0
         .as_ptr();
+    // The rule `a b` by the pair of its sides' spellings; `ab` is no token, so it is numbered
+    // first past the tokens.
+    let a_b = pair_key(token_map[&b"a"[..]], token_map[&b"b"[..]]);
+    let ab = raw.tokens.len() as u32;
     let merge_map = original
         .vocabulary
-        .merge_ranks
+        .merges
         .as_ref()
         .expect("original merge map");
     assert_eq!(merge_map.len(), 1);
-    let (merge_key, rank) = merge_map
-        .get_key_value(&b"a b"[..])
+    let (merge_key, merge) = merge_map
+        .get_key_value(&a_b)
         .expect("preceding valid merge");
-    let merge_key = merge_key.as_ptr();
-    assert_eq!(*rank, 0);
+    let merge_key: *const u64 = merge_key;
+    assert_eq!(
+        *merge,
+        Merge {
+            rank: 0,
+            merged: ab
+        }
+    );
     assert!(original.vocabulary.pending_key.is_none());
     assert!(original.vocabulary.byte_fallback.is_none());
     assert!(original.tokenizer().is_none());
@@ -577,15 +588,21 @@ fn later_malformed_merge_retains_prior_maps_and_raw_input_through_reentry() {
             .as_ptr(),
         token_key
     );
-    let (retained_key, retained_rank) = original
+    let (retained_key, retained_merge) = original
         .vocabulary
-        .merge_ranks
+        .merges
         .as_ref()
         .expect("retained merge map")
-        .get_key_value(&b"a b"[..])
+        .get_key_value(&a_b)
         .expect("retained prior rank");
-    assert_eq!(retained_key.as_ptr(), merge_key);
-    assert_eq!(*retained_rank, 0);
+    assert_eq!(retained_key as *const u64, merge_key);
+    assert_eq!(
+        *retained_merge,
+        Merge {
+            rank: 0,
+            merged: ab
+        }
+    );
     assert!(original.vocabulary.pending_key.is_none());
     assert!(original.vocabulary.byte_fallback.is_none());
     assert!(original.tokenizer().is_none());

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4.rs
-// Description: The gemma4 tokenizer (TF-P02-089): hand-built vocabularies, the differential corpus and Gemma 4 E2B's chat corpus.
+// Description: The gemma4 tokenizer (TF-P02-089): hand-built vocabularies, the differential corpus and Gemma 4 E2B's chat and newline corpora.
 // Example: cargo test -p tenta-tokenizer gemma4
 // =============================================================================
 
@@ -11,6 +11,8 @@
 //! the same GGUF — and are skipped, with a note, on a machine that does not hold the file. The last
 //! two read Gemma 4 E2B's chat GGUF through its frozen profile and hold the same corpus and a chat
 //! corpus rendered by the file's own template to llama.cpp's ids on that file, skipped the same way.
+//! The newline corpus holds the same file to both oracles' ids around runs of newlines and over a
+//! long document of repository files.
 
 use super::{Builder, CONTROL, USER_DEFINED};
 use crate::contract::{ContractConstruction, ContractRule, TokenizerContract};
@@ -115,6 +117,50 @@ fn gemma4_writes_spaces_as_u2581_and_adds_no_prefix_space() {
     assert_eq!(ids(tokenizer, b"  a"), vec![SPACE, SPACE_A]);
     // Trailing spaces are kept, and merge like any other pair.
     assert_eq!(ids(tokenizer, b"a  "), vec![A, TWO_SPACES]);
+}
+
+/// **llama.cpp's cut at newline runs** (`gemma4.rs` step 2), on a vocabulary where the cut changes
+/// the ids, as Gemma 4's own does not: `a\n` is a token and `a \n` a rule, but `a` and `\n` stand in
+/// two runs; `\n\n\n` is a token no rule reaches, and a run the vocabulary holds whole is that token.
+///
+/// **Mutations caught (`gemma4.rs`): the cut removed**, the fragment merged as one word: `a\nb`
+/// became `[a\n, b]` and the first assertion failed. **The whole-run token check deleted**: `\n\n\n`
+/// became `[\n\n, \n]` and the second assertion failed. Neither changes an id of the E2B corpora.
+#[test]
+fn gemma4_cuts_at_newline_runs_and_takes_a_whole_run_token_as_llama_cpp_does() {
+    const A: u32 = 259;
+    const B: u32 = 260;
+    const NEWLINE: u32 = 261;
+    const TWO_NEWLINES: u32 = 262;
+    const THREE_NEWLINES: u32 = 263;
+    let original = Builder::gemma4()
+        .token(b"<pad>", CONTROL, -1000.0)
+        .token(b"<eos>", CONTROL, -1000.0)
+        .token(b"<bos>", CONTROL, -1000.0)
+        .byte_fallback()
+        .text("a", -1000.0)
+        .text("b", -1000.0)
+        .text("\n", -1000.0)
+        .text("\n\n", -1000.0)
+        .text("\n\n\n", -1000.0)
+        .text("a\n", -1000.0)
+        .merge("\n", "\n")
+        .merge("a", "\n")
+        .special_ids(2, 1)
+        .build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(ids(tokenizer, b"a\nb"), vec![A, NEWLINE, B]);
+    assert_eq!(ids(tokenizer, b"\n\n\n"), vec![THREE_NEWLINES]);
+    assert_eq!(ids(tokenizer, b"a\n\n\nb"), vec![A, THREE_NEWLINES, B]);
+    // A run no token holds whole is merged on its own: equal ranks go to the leftmost pair.
+    assert_eq!(
+        ids(tokenizer, b"\n\n\n\n"),
+        vec![TWO_NEWLINES, TWO_NEWLINES]
+    );
+    assert_eq!(
+        ids(tokenizer, b"\n\n\n\n\n"),
+        vec![TWO_NEWLINES, TWO_NEWLINES, NEWLINE]
+    );
 }
 
 /// **Mutation caught (`gemma4.rs`): the byte-fallback loop deleted**, so a piece with no token
@@ -893,4 +939,328 @@ fn gemma4_e2b_reproduces_llama_cpp_on_the_differential_corpus() {
         recorded,
         "llama.cpp's recorded ids"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gemma 4 E2B's newline corpus: llama.cpp's cut at newline runs
+// ---------------------------------------------------------------------------------------------
+
+const NEWLINE_CORPUS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/gemma4-e2b-newline-corpus-v1.tsv"
+);
+
+/// A count of ids and the SHA-256 of their decimal spellings joined by commas, as the fixture records them.
+#[derive(Debug, PartialEq, Eq)]
+struct IdsDigest {
+    count: usize,
+    sha256: String,
+}
+
+impl IdsDigest {
+    fn of(ids: &[u32]) -> Self {
+        let joined: Vec<String> = ids.iter().map(u32::to_string).collect();
+        Self {
+            count: ids.len(),
+            sha256: hex(&Sha256::digest(joined.join(",").as_bytes())),
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        let (count, sha256) = value.split_once(' ').expect("a count and a digest");
+        Self {
+            count: count.parse().expect("an id count"),
+            sha256: sha256.to_owned(),
+        }
+    }
+}
+
+/// The long document of the newline corpus: repository files at a commit, joined in order.
+struct LongDocument {
+    commit: String,
+    files: Vec<String>,
+    /// The joined text's length and SHA-256.
+    text: (usize, String),
+    llama_cpp: IdsDigest,
+    tokenizers: IdsDigest,
+}
+
+impl LongDocument {
+    /// The joined text, read from the repository's history at the recorded commit, or `None` with a note where
+    /// this checkout does not hold that commit (the public tree holds no history). Where it holds the commit,
+    /// every listed file must be read.
+    fn read(&self) -> Option<Vec<u8>> {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+        let git = |arguments: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(arguments)
+                .output()
+        };
+        let held = git(&["cat-file", "-e", &format!("{}^{{commit}}", self.commit)]);
+        if !held.is_ok_and(|reply| reply.status.success()) {
+            eprintln!(
+                "skipped: the long document's commit {} is not in this checkout",
+                self.commit
+            );
+            return None;
+        }
+        let mut text = Vec::new();
+        for file in &self.files {
+            let reply = git(&["show", &format!("{}:{file}", self.commit)])
+                .unwrap_or_else(|cause| panic!("git show {file}: {cause}"));
+            assert!(
+                reply.status.success(),
+                "git show {}:{file}: {}",
+                self.commit,
+                String::from_utf8_lossy(&reply.stderr)
+            );
+            text.extend_from_slice(&reply.stdout);
+        }
+        assert_eq!(
+            (text.len(), hex(&Sha256::digest(&text))),
+            self.text,
+            "the recorded document"
+        );
+        Some(text)
+    }
+}
+
+/// The newline corpus's rows (columns: name, text, llama.cpp ids, `tokenizers` ids or `=`) and its long document.
+fn newline_corpus() -> (Vec<Case>, LongDocument) {
+    let body = std::fs::read_to_string(NEWLINE_CORPUS).expect("the committed newline corpus");
+    let mut commit = None;
+    let mut files = Vec::new();
+    let mut text = None;
+    let mut llama_cpp = None;
+    let mut tokenizers = None;
+    let mut cases = Vec::new();
+    for line in body.split('\n').filter(|line| !line.is_empty()) {
+        if let Some(record) = line.strip_prefix("#! ") {
+            let (key, value) = record.split_once(' ').expect("a keyed record");
+            match key {
+                "document-commit" => commit = Some(value.to_owned()),
+                "document-file" => files.push(value.to_owned()),
+                "document-text" => {
+                    let digest = IdsDigest::parse(value);
+                    text = Some((digest.count, digest.sha256));
+                }
+                "document-llama-cpp" => llama_cpp = Some(IdsDigest::parse(value)),
+                "document-tokenizers" => tokenizers = Some(IdsDigest::parse(value)),
+                other => panic!("an unknown record {other}"),
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(columns.len(), 4, "four columns: {line}");
+        let llama_cpp = id_list(columns[2]);
+        let tokenizers = if columns[3] == "=" {
+            llama_cpp.clone()
+        } else {
+            id_list(columns[3])
+        };
+        cases.push(Case {
+            name: columns[0].to_owned(),
+            text: unescape(columns[1]),
+            tokenizers,
+            llama_cpp,
+        });
+    }
+    let document = LongDocument {
+        commit: commit.expect("the document's commit"),
+        files,
+        text: text.expect("the document's text digest"),
+        llama_cpp: llama_cpp.expect("llama.cpp's document ids"),
+        tokenizers: tokenizers.expect("tokenizers' document ids"),
+    };
+    assert!(!document.files.is_empty(), "the document's files");
+    (cases, document)
+}
+
+/// **The newline corpus on Gemma 4 E2B's file**: text around runs of newlines (`\n` runs of every length past the
+/// longest newline token, `\r\n` and `\r` runs, spaces and tabs on either side, letters, punctuation, `▁` and other
+/// scripts beside them, indented code with spaces and tabs, empty lines at the start and the end) and a long
+/// document of about 131K tokens, each encoded as text alone with no framing, against llama.cpp's ids (which cut
+/// the text at newline runs) and the release's `tokenizers` (which merges it as one word). Zero tolerance.
+#[test]
+fn gemma4_e2b_reproduces_both_oracles_on_the_newline_corpus() {
+    let Some(tokenizer) = gemma4_e2b() else {
+        return;
+    };
+    let (cases, document) = newline_corpus();
+    assert!(cases.len() >= 1_800, "{} cases", cases.len());
+    let mut failures = Vec::new();
+    for case in &cases {
+        let encoded = tokenizer
+            .encode(&case.text, EncodeOptions::without_framing())
+            .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        if encoded != case.llama_cpp || encoded != case.tokenizers {
+            failures.push(case.name.as_str());
+        }
+    }
+    println!(
+        "gemma4 E2B newline corpus: {} strings; equal to both oracles {}",
+        cases.len(),
+        cases.len() - failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} strings differ, first {:?}",
+        failures.len(),
+        &failures[..failures.len().min(10)]
+    );
+
+    let Some(text) = document.read() else {
+        return;
+    };
+    let encoded = tokenizer
+        .encode(&text, EncodeOptions::without_framing())
+        .expect("the long document");
+    let digest = IdsDigest::of(&encoded);
+    println!(
+        "gemma4 E2B long document: {} bytes, {} ids",
+        text.len(),
+        digest.count
+    );
+    assert_eq!(digest, document.llama_cpp, "llama.cpp's document ids");
+    assert_eq!(digest, document.tokenizers, "tokenizers' document ids");
+}
+
+/// Gemma 4 E2B's merge rules as its file lists them, read beside the tokenizer the profile admits.
+fn gemma4_e2b_merge_rules() -> Option<Vec<Box<[u8]>>> {
+    let [(profile, path), _] = gemma4_files();
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipped: {profile:?}'s GGUF is not present at {path}");
+        return None;
+    }
+    let mut source = GgufReadConstruction::<std::io::Empty>::holding(
+        GgufReadInput::Path { path: path.into() },
+        GgufLimits::default(),
+    );
+    GgufDocument::read(&mut source, None).expect("the Gemma 4 E2B document");
+    let GgufReadOutcome::Ready(document) = source.into_ready() else {
+        panic!("the Gemma 4 E2B document must be complete");
+    };
+    let document = document.document();
+    assert_eq!(document.sha256(), profile.sha256(), "the pinned SHA-256");
+    let mut raw = RawVocabularyConstruction::prepare();
+    assert!(
+        read_vocabulary(&mut raw, document, VocabularyLimits::default()),
+        "the gemma4 arrays: {:?}",
+        raw.refusal
+    );
+    Some(raw.raw.take().expect("the raw vocabulary").merges)
+}
+
+/// **The proof that llama.cpp's cut at newline runs gives the one-word reading's ids on every input**
+/// (`gemma4.rs`, step 2), over Gemma 4 E2B's whole vocabulary rather than a sample of texts:
+///
+/// 1. no token, and no merge rule's side or result, mixes `\n` with another character. A merge joins two
+///    symbols into its result, so none can join a symbol of a newline run with one beside it: merging the
+///    whole text as one word never crosses a run's edge, and each run merges as it would alone (the order of
+///    merges inside a run is the same, rank first and the leftmost pair on a tie);
+/// 2. every token that is all newlines is what the rank merge makes of that run alone, so taking such a run
+///    whole as its token, as llama.cpp does, answers what merging it answers.
+#[test]
+fn gemma4_e2b_merges_never_cross_a_newline_run_and_make_every_newline_token() {
+    let Some(tokenizer) = gemma4_e2b() else {
+        return;
+    };
+    let Some(rules) = gemma4_e2b_merge_rules() else {
+        return;
+    };
+    let mixes = |text: &[u8]| text.contains(&b'\n') && text.iter().any(|byte| *byte != b'\n');
+    let vocabulary = tokenizer.vocabulary();
+
+    let mut newline_tokens = Vec::new();
+    for id in 0..vocabulary.token_count() {
+        let spelling = vocabulary.token_spelling(id).expect("a token");
+        assert!(!mixes(spelling), "token {id} mixes a newline: {spelling:?}");
+        if spelling.iter().all(|byte| *byte == b'\n') {
+            newline_tokens.push((id, spelling.len()));
+        }
+    }
+    let mut newline_rules = 0usize;
+    for (rank, rule) in rules.iter().enumerate() {
+        // The file's split: the first space after the first byte.
+        let separator = 1 + rule[1..]
+            .iter()
+            .position(|byte| *byte == b' ')
+            .expect("a two-sided rule");
+        let (left, right) = (&rule[..separator], &rule[separator + 1..]);
+        let result = [left, right].concat();
+        assert!(
+            !mixes(left) && !mixes(right) && !mixes(&result),
+            "rule {rank} mixes a newline: {rule:?}"
+        );
+        newline_rules += usize::from(result.contains(&b'\n'));
+    }
+
+    let mut merge = crate::bpe::RankMerge::new();
+    for (id, length) in &newline_tokens {
+        let run = "\n".repeat(*length);
+        merge.merge(vocabulary, &run);
+        assert_eq!(
+            merge.pieces().collect::<Vec<_>>(),
+            vec![(0..*length, Some(*id))],
+            "the run of {length} newlines merges to its token {id}"
+        );
+    }
+    println!(
+        "gemma4 E2B: {} tokens and {} rules, none mixing a newline; {} newline tokens (runs of {:?}), each \
+         the merge of its run; {newline_rules} rules join newlines",
+        vocabulary.token_count(),
+        rules.len(),
+        newline_tokens.len(),
+        newline_tokens
+            .iter()
+            .map(|(_, length)| *length)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rules.len(), 514_906, "every rule of the file");
+    assert!(!newline_tokens.is_empty(), "the file's newline tokens");
+}
+
+/// **Diagnostic, not a gate**: the host time of encoding the newline corpus's long document whole (about 131K
+/// tokens) and its first 120,000 bytes cut at a newline (about 32K tokens), the best and the median of seven runs.
+/// Run it in a release build: `cargo test --release -p tenta-tokenizer -- --ignored --nocapture
+/// gemma4_e2b_long_document_encode_time`.
+#[test]
+#[ignore]
+fn gemma4_e2b_long_document_encode_time() {
+    let Some(tokenizer) = gemma4_e2b() else {
+        return;
+    };
+    let (_, document) = newline_corpus();
+    let Some(text) = document.read() else {
+        return;
+    };
+    let cut = text[..120_000]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .expect("a newline in the first 120,000 bytes")
+        + 1;
+    for (label, prompt) in [("prefix", &text[..cut]), ("whole", &text[..])] {
+        let mut times = Vec::new();
+        let mut count = 0;
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let encoded = tokenizer
+                .encode(prompt, EncodeOptions::without_framing())
+                .expect("the long document");
+            times.push(start.elapsed());
+            count = encoded.len();
+        }
+        times.sort();
+        println!(
+            "gemma4 E2B encode {label}: {} bytes, {count} ids, best {:.2} ms, median {:.2} ms",
+            prompt.len(),
+            times[0].as_secs_f64() * 1e3,
+            times[3].as_secs_f64() * 1e3
+        );
+    }
 }

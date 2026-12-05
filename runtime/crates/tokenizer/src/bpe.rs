@@ -19,6 +19,7 @@ use crate::unicode_class::{UnicodeClass, class_of, is_pre_tokenizer_whitespace};
 use crate::vocabulary::Vocabulary;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::ops::Range;
 
 /// The byte-level alphabet: the printable character one raw byte is written as.
 ///
@@ -103,48 +104,46 @@ pub(crate) fn encode(
     } else {
         pre_tokenize_qwen(&codepoints, pre_tokenizer)
     };
+    let mut merge = RankMerge::new();
+    let mut spelled = String::new();
     for length in lengths {
         let word = &codepoints[start..start + length];
         start += length;
-        encode_word(vocabulary, word, output)?;
+        encode_word(vocabulary, word, &mut merge, &mut spelled, output)?;
     }
     Ok(())
 }
 
+/// Encodes one pre-tokenized word; `merge` and `spelled` are scratch kept between words.
 fn encode_word(
     vocabulary: &Vocabulary,
     word: &[char],
+    merge: &mut RankMerge,
+    spelled: &mut String,
     output: &mut Vec<u32>,
 ) -> Result<(), TokenizerError> {
-    let mut spelled = String::new();
+    spelled.clear();
     let mut utf8 = [0u8; 4];
     for character in word {
         for byte in character.encode_utf8(&mut utf8).as_bytes() {
             spelled.push(byte_to_alphabet(*byte));
         }
     }
-    let bytes = spelled.as_bytes();
-    let mut symbols = Symbols::over_characters(&spelled);
-    merge_by_rank(vocabulary, &mut symbols, bytes);
+    merge.merge(vocabulary, spelled);
 
-    for index in symbols.chain() {
-        let piece = symbols.slice(bytes, index);
-        if let Some(token) = vocabulary.token_for(piece) {
+    for (range, spelling) in merge.pieces() {
+        if let Some(token) = spelling.filter(|spelling| vocabulary.is_token(*spelling)) {
             output.push(token);
             continue;
         }
         // A piece with no token is spelled out one alphabet character at a time. Every one of the
         // 256 alphabet characters is a token in a byte-level vocabulary; one that is not is a hole
         // in the model's own vocabulary, and a hole is refused rather than dropped.
-        let piece = std::str::from_utf8(piece)
-            .map_err(|error| TokenizerError::InvalidUtf8 {
-                offset: error.valid_up_to(),
-            })?
-            .to_owned();
-        for character in piece.chars() {
-            let mut buffer = [0u8; 4];
-            let spelling = character.encode_utf8(&mut buffer);
-            match vocabulary.token_for(spelling.as_bytes()) {
+        for character in spelled[range].chars() {
+            match vocabulary
+                .char_spelling(character)
+                .filter(|spelling| vocabulary.is_token(*spelling))
+            {
                 Some(token) => output.push(token),
                 None => {
                     let byte =
@@ -159,64 +158,91 @@ fn encode_word(
     Ok(())
 }
 
-/// Merges adjacent symbols in the order the model's merge list ranks them, until no ranked pair is
-/// left.
+/// Merges adjacent symbols of one word in the order the model's merge list ranks them, until no
+/// ranked pair is left.
 ///
 /// The one merge loop for every rank-merging algorithm: the byte-level models run it over their
 /// alphabet spelling, `gemma4` over its own escaped text. What the surviving symbols turn into —
 /// alphabet characters or `<0xNN>` byte tokens — is the caller's, because that is where the two
-/// differ.
-pub(crate) fn merge_by_rank(vocabulary: &Vocabulary, symbols: &mut Symbols, bytes: &[u8]) {
-    let mut queue = BinaryHeap::new();
-    for index in 1..symbols.len() {
-        push_bigram(vocabulary, symbols, bytes, index - 1, index, &mut queue);
-    }
-
-    while let Some(bigram) = queue.pop() {
-        if symbols.length(bigram.left) == 0 || symbols.length(bigram.right) == 0 {
-            continue;
-        }
-        if symbols.slice(bytes, bigram.left).len() + symbols.slice(bytes, bigram.right).len()
-            != bigram.size
-        {
-            continue;
-        }
-        symbols.merge(bigram.left, bigram.right);
-        if let Some(previous) = symbols.previous(bigram.left) {
-            push_bigram(
-                vocabulary,
-                symbols,
-                bytes,
-                previous,
-                bigram.left,
-                &mut queue,
-            );
-        }
-        if let Some(next) = symbols.next(bigram.left) {
-            push_bigram(vocabulary, symbols, bytes, bigram.left, next, &mut queue);
-        }
-    }
+/// differ. Each symbol carries its spelling id ([`Vocabulary::char_spelling`] for a character, a
+/// rule's [`crate::vocabulary::Merge::merged`] for a merge), so a pair is looked up by two
+/// integers and no text is built or hashed. The symbols, their spellings and the queue are kept
+/// between words, so a fragment's words share one allocation.
+pub(crate) struct RankMerge {
+    symbols: Symbols,
+    /// Each symbol's spelling, `None` for a character neither a token nor a merge rule spells: no
+    /// rule can join it.
+    spellings: Vec<Option<u32>>,
+    queue: BinaryHeap<Bigram>,
 }
 
-fn push_bigram(
-    vocabulary: &Vocabulary,
-    symbols: &Symbols,
-    bytes: &[u8],
-    left: usize,
-    right: usize,
-    queue: &mut BinaryHeap<Bigram>,
-) {
-    let left_piece = symbols.slice(bytes, left);
-    let right_piece = symbols.slice(bytes, right);
-    let Some(rank) = vocabulary.merge_rank(left_piece, right_piece) else {
-        return;
-    };
-    queue.push(Bigram {
-        rank,
-        left,
-        right,
-        size: left_piece.len() + right_piece.len(),
-    });
+impl RankMerge {
+    pub(crate) fn new() -> Self {
+        Self {
+            symbols: Symbols::new(),
+            spellings: Vec::new(),
+            queue: BinaryHeap::new(),
+        }
+    }
+
+    /// Merges `word`, one symbol per character to begin with.
+    pub(crate) fn merge(&mut self, vocabulary: &Vocabulary, word: &str) {
+        self.symbols.refill_over_characters(word);
+        self.spellings.clear();
+        self.spellings.extend(
+            word.chars()
+                .map(|character| vocabulary.char_spelling(character)),
+        );
+        self.queue.clear();
+        for index in 1..self.symbols.len() {
+            self.push_bigram(vocabulary, index - 1, index);
+        }
+
+        while let Some(bigram) = self.queue.pop() {
+            let left = self.symbols.length(bigram.left);
+            let right = self.symbols.length(bigram.right);
+            // A pair one of whose symbols has since merged with another neighbour is stale: a
+            // symbol only grows, so its length no longer adds up to the pair's.
+            if left == 0 || right == 0 || left + right != bigram.size {
+                continue;
+            }
+            self.symbols.merge(bigram.left, bigram.right);
+            self.spellings[bigram.left] = Some(bigram.merged);
+            if let Some(previous) = self.symbols.previous(bigram.left) {
+                self.push_bigram(vocabulary, previous, bigram.left);
+            }
+            if let Some(next) = self.symbols.next(bigram.left) {
+                self.push_bigram(vocabulary, bigram.left, next);
+            }
+        }
+    }
+
+    /// The surviving symbols in text order: each one's byte range in the word and its spelling.
+    ///
+    /// Index order is text order: a merge folds a symbol into the one on its left and moves none.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = (Range<usize>, Option<u32>)> + '_ {
+        (0..self.symbols.len())
+            .filter(|index| self.symbols.length(*index) > 0)
+            .map(|index| (self.symbols.span(index), self.spellings[index]))
+    }
+
+    fn push_bigram(&mut self, vocabulary: &Vocabulary, left: usize, right: usize) {
+        let (Some(left_spelling), Some(right_spelling)) =
+            (self.spellings[left], self.spellings[right])
+        else {
+            return;
+        };
+        let Some(merge) = vocabulary.merge(left_spelling, right_spelling) else {
+            return;
+        };
+        self.queue.push(Bigram {
+            rank: merge.rank,
+            left,
+            right,
+            size: self.symbols.length(left) + self.symbols.length(right),
+            merged: merge.merged,
+        });
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -225,6 +251,9 @@ struct Bigram {
     left: usize,
     right: usize,
     size: usize,
+    /// The spelling the merge makes, the rule's own and so the same for every equal `rank`, `left`,
+    /// `right` and `size`.
+    merged: u32,
 }
 
 impl Ord for Bigram {
@@ -238,6 +267,7 @@ impl Ord for Bigram {
             .then_with(|| other.left.cmp(&self.left))
             .then_with(|| other.right.cmp(&self.right))
             .then_with(|| other.size.cmp(&self.size))
+            .then_with(|| other.merged.cmp(&self.merged))
     }
 }
 
@@ -247,7 +277,8 @@ impl PartialOrd for Bigram {
     }
 }
 
-/// A doubly linked run of byte spans over one word, merged in place.
+/// A doubly linked run of byte spans over one word, merged in place: SentencePiece's score merge
+/// and [`RankMerge`] both run on it.
 pub(crate) struct Symbols {
     starts: Vec<usize>,
     lengths: Vec<usize>,
@@ -256,31 +287,12 @@ pub(crate) struct Symbols {
 }
 
 impl Symbols {
-    /// One symbol per UTF-8 character of `text`.
-    pub(crate) fn over_characters(text: &str) -> Self {
-        let mut symbols = Self {
-            starts: Vec::new(),
-            lengths: Vec::new(),
-            previous: Vec::new(),
-            next: Vec::new(),
-        };
-        for (offset, character) in text.char_indices() {
-            symbols.push(offset, character.len_utf8());
-        }
-        symbols
-    }
-
     /// One symbol per lead byte, taking each lead byte's declared length without validating it.
     ///
     /// SentencePiece never inspects a codepoint, so a truncated or invalid sequence must survive to
     /// the byte fallback rather than be rejected here.
     pub(crate) fn over_lead_bytes(bytes: &[u8]) -> Self {
-        let mut symbols = Self {
-            starts: Vec::new(),
-            lengths: Vec::new(),
-            previous: Vec::new(),
-            next: Vec::new(),
-        };
+        let mut symbols = Self::new();
         let mut offset = 0usize;
         while offset < bytes.len() {
             let length = lead_byte_length(bytes[offset]).min(bytes.len() - offset);
@@ -288,6 +300,26 @@ impl Symbols {
             offset += length;
         }
         symbols
+    }
+
+    fn new() -> Self {
+        Self {
+            starts: Vec::new(),
+            lengths: Vec::new(),
+            previous: Vec::new(),
+            next: Vec::new(),
+        }
+    }
+
+    /// One symbol per character of `text`, in place of whatever the run held, its buffers kept.
+    fn refill_over_characters(&mut self, text: &str) {
+        self.starts.clear();
+        self.lengths.clear();
+        self.previous.clear();
+        self.next.clear();
+        for (start, character) in text.char_indices() {
+            self.push(start, character.len_utf8());
+        }
     }
 
     fn push(&mut self, start: usize, length: usize) {
@@ -315,6 +347,11 @@ impl Symbols {
 
     pub(crate) fn next(&self, index: usize) -> Option<usize> {
         self.next[index]
+    }
+
+    /// The byte range a symbol spans in its word.
+    fn span(&self, index: usize) -> Range<usize> {
+        self.starts[index]..self.starts[index] + self.lengths[index]
     }
 
     pub(crate) fn slice<'a>(&self, bytes: &'a [u8], index: usize) -> &'a [u8] {

@@ -482,3 +482,56 @@ fn a_byte_level_round_trip_carries_every_byte_a_utf8_text_is_made_of() {
         assert_eq!(back, text.as_bytes(), "{text:?} lost a byte");
     }
 }
+
+/// **A merge rule whose result is no token still merges on**, as the rule's text reads: `a b` makes
+/// `ab`, which no token spells, and `ab c` joins it with `c` into the token `abc`. A piece left
+/// holding `ab` is spelled out one alphabet character at a time.
+///
+/// **Mutation caught (`vocabulary.rs`): a rule whose side or result is no token dropped** at the
+/// build of the merge table, so `abc` stayed three characters and the first assertion failed.
+#[test]
+fn a_merge_whose_result_is_no_token_is_merged_on_by_a_later_rule() {
+    let original = Builder::byte_level()
+        .byte_alphabet()
+        .text("abc", 0.0)
+        .merge("a", "b")
+        .merge("ab", "c")
+        .build();
+    let tokenizer = original.tokenizer().expect("a byte-level vocabulary");
+    let ids = |text: &[u8]| {
+        tokenizer
+            .encode(text, EncodeOptions::without_framing())
+            .expect("an encode")
+    };
+    assert_eq!(ids(b"abc"), vec![256]);
+    assert_eq!(ids(b"ab"), vec![u32::from(b'a'), u32::from(b'b')]);
+    assert_eq!(
+        ids(b"abd"),
+        vec![u32::from(b'a'), u32::from(b'b'), u32::from(b'd')]
+    );
+}
+
+/// **The earliest of two rules naming one pair wins**, as llama.cpp's rank table keeps the first
+/// it is given (`bpe_ranks.emplace`): `a b` at rank 0 and again at rank 2 ranks before `b c` at
+/// rank 1, so `abc` is `ab` + `c`.
+///
+/// **Mutation caught (`vocabulary.rs`): the later rule written over the earlier** (`insert` for
+/// `entry().or_insert`), which moves `a b` behind `b c`: `abc` became `a` + `bc`.
+#[test]
+fn the_earliest_of_two_rules_for_one_pair_wins() {
+    let original = Builder::byte_level()
+        .byte_alphabet()
+        .text("ab", 0.0)
+        .text("bc", 0.0)
+        .merge("a", "b")
+        .merge("b", "c")
+        .merge("a", "b")
+        .build();
+    let tokenizer = original.tokenizer().expect("a byte-level vocabulary");
+    assert_eq!(
+        tokenizer
+            .encode(b"abc", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![256, u32::from(b'c')]
+    );
+}

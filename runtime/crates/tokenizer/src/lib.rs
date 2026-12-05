@@ -29,6 +29,7 @@ mod bpe;
 mod contract;
 mod decode;
 mod error;
+mod fx_hash;
 mod gemma4;
 mod source;
 mod spm;

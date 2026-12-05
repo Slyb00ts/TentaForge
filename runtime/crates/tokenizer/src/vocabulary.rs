@@ -13,6 +13,7 @@
 
 use crate::contract::{TokenizerContract, TokenizerKind};
 use crate::error::TokenizerError;
+use crate::fx_hash::FxBuildHasher;
 use crate::source::RawVocabulary;
 use std::collections::HashMap;
 
@@ -64,14 +65,29 @@ impl TokenKind {
     }
 }
 
+/// A merge rule as the rank merge reads it: how early it merges, and the spelling it makes.
+///
+/// Spellings are numbered: a token's spelling by its token id, and a spelling a merge rule names
+/// that no token spells by an id from [`Vocabulary::token_count`] up, so the rank merge compares
+/// and looks up integers and never text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Merge {
+    pub(crate) rank: u32,
+    pub(crate) merged: u32,
+}
+
 /// A model's vocabulary: the pieces, their kinds, and whatever the algorithm ranks them by.
 #[derive(Clone, Debug)]
 pub struct Vocabulary {
     tokens: Vec<Box<[u8]>>,
     kinds: Vec<TokenKind>,
     scores: Vec<f32>,
-    by_text: HashMap<Box<[u8]>, u32>,
-    merge_ranks: HashMap<Box<[u8]>, u32>,
+    by_text: HashMap<Box<[u8]>, u32, FxBuildHasher>,
+    /// The merge rules by the pair of spellings they join, `left << 32 | right`; the earliest rule
+    /// of a pair.
+    merges: HashMap<u64, Merge, FxBuildHasher>,
+    /// The spelling of every one-character piece, a token's or a merge rule's.
+    char_spellings: HashMap<char, u32, FxBuildHasher>,
     byte_fallback: Box<[Option<u32>; 256]>,
     specials_longest_first: Vec<u32>,
     bos: Option<u32>,
@@ -83,8 +99,8 @@ pub(crate) struct VocabularyConstruction {
     pub(crate) returned: bool,
     pub(crate) raw: Option<RawVocabulary>,
     pub(crate) kinds: Vec<TokenKind>,
-    pub(crate) by_text: Option<HashMap<Box<[u8]>, u32>>,
-    pub(crate) merge_ranks: Option<HashMap<Box<[u8]>, u32>>,
+    pub(crate) by_text: Option<HashMap<Box<[u8]>, u32, FxBuildHasher>>,
+    pub(crate) merges: Option<HashMap<u64, Merge, FxBuildHasher>>,
     pub(crate) byte_fallback: Option<Box<[Option<u32>; 256]>>,
     pub(crate) specials_longest_first: Vec<u32>,
     pub(crate) pending_key: Option<Box<[u8]>>,
@@ -101,7 +117,7 @@ impl VocabularyConstruction {
             raw: None,
             kinds: Vec::new(),
             by_text: None,
-            merge_ranks: None,
+            merges: None,
             byte_fallback: None,
             specials_longest_first: Vec::new(),
             pending_key: None,
@@ -154,7 +170,10 @@ impl Vocabulary {
                 original.kinds.push(TokenKind::from_gguf(*declared)?);
             }
 
-            original.by_text = Some(HashMap::with_capacity(raw.tokens.len()));
+            original.by_text = Some(HashMap::with_capacity_and_hasher(
+                raw.tokens.len(),
+                FxBuildHasher,
+            ));
             let by_text = original
                 .by_text
                 .as_mut()
@@ -184,36 +203,35 @@ impl Vocabulary {
                 by_text.insert(key, id);
             }
 
-            original.merge_ranks = Some(HashMap::with_capacity(raw.merges.len()));
-            let merge_ranks =
-                original
-                    .merge_ranks
-                    .as_mut()
-                    .ok_or(TokenizerError::MalformedSource(
-                        "the original merge map reply is absent",
-                    ))?;
+            original.merges = Some(HashMap::with_capacity_and_hasher(
+                raw.merges.len(),
+                FxBuildHasher,
+            ));
+            let merges = original
+                .merges
+                .as_mut()
+                .ok_or(TokenizerError::MalformedSource(
+                    "the original merge map reply is absent",
+                ))?;
+            let mut rule_spellings = RuleSpellings::past(by_text.len())?;
+            let mut joined = Vec::new();
             for (index, merge) in raw.merges.iter().enumerate() {
                 let rank = u32::try_from(index)
                     .map_err(|_| TokenizerError::MalformedSource("merge rank does not fit"))?;
-                let Some(separator) = merge.iter().skip(1).position(|byte| *byte == b' ') else {
+                let Some((left, right)) = split_rule(merge) else {
                     return Err(TokenizerError::MalformedMerge(index as u64));
                 };
-                let separator = separator + 1;
-                let left = &merge[..separator];
-                let right = &merge[separator + 1..];
-                if left.is_empty() || right.is_empty() || right.contains(&b' ') {
-                    return Err(TokenizerError::MalformedMerge(index as u64));
-                }
+                joined.clear();
+                joined.extend_from_slice(left);
+                joined.extend_from_slice(right);
+                let merged = rule_spellings.of(by_text, &joined)?;
+                let pair = pair_key(
+                    rule_spellings.of(by_text, left)?,
+                    rule_spellings.of(by_text, right)?,
+                );
                 // The earliest rule wins, as the file's order intends: a later duplicate would move
-                // the merge later and change the split.
-                original.pending_key = Some(merge.clone());
-                let key = original
-                    .pending_key
-                    .take()
-                    .ok_or(TokenizerError::MalformedSource(
-                        "the original merge key reply is absent",
-                    ))?;
-                merge_ranks.entry(key).or_insert(rank);
+                // the merge later and change the split. A pair of spellings is one rule's text.
+                merges.entry(pair).or_insert(Merge { rank, merged });
             }
 
             original.byte_fallback = Some(Box::new([None; 256]));
@@ -250,6 +268,8 @@ impl Vocabulary {
                 }
             }
 
+            let char_spellings = char_spellings(by_text, &rule_spellings);
+
             original.specials_longest_first = Vec::with_capacity(original.kinds.len());
             for (index, kind) in original.kinds.iter().enumerate() {
                 if kind.is_split_from_text() {
@@ -267,16 +287,16 @@ impl Vocabulary {
 
             let parts = (
                 original.by_text.take(),
-                original.merge_ranks.take(),
+                original.merges.take(),
                 original.byte_fallback.take(),
             );
-            let (by_text, merge_ranks, byte_fallback) = match parts {
-                (Some(by_text), Some(merge_ranks), Some(byte_fallback)) => {
-                    (by_text, merge_ranks, byte_fallback)
+            let (by_text, merges, byte_fallback) = match parts {
+                (Some(by_text), Some(merges), Some(byte_fallback)) => {
+                    (by_text, merges, byte_fallback)
                 }
-                (by_text, merge_ranks, byte_fallback) => {
+                (by_text, merges, byte_fallback) => {
                     original.by_text = by_text;
-                    original.merge_ranks = merge_ranks;
+                    original.merges = merges;
                     original.byte_fallback = byte_fallback;
                     return Err(TokenizerError::MalformedSource(
                         "original vocabulary backing is absent",
@@ -285,7 +305,7 @@ impl Vocabulary {
             };
             let Some(raw) = original.raw.as_mut() else {
                 original.by_text = Some(by_text);
-                original.merge_ranks = Some(merge_ranks);
+                original.merges = Some(merges);
                 original.byte_fallback = Some(byte_fallback);
                 return Err(TokenizerError::MalformedSource(
                     "the original vocabulary input moved before completion",
@@ -296,7 +316,8 @@ impl Vocabulary {
                 kinds: std::mem::take(&mut original.kinds),
                 scores: std::mem::take(&mut raw.scores),
                 by_text,
-                merge_ranks,
+                merges,
+                char_spellings,
                 byte_fallback,
                 specials_longest_first: std::mem::take(&mut original.specials_longest_first),
                 bos: contract.special_tokens.bos,
@@ -355,14 +376,24 @@ impl Vocabulary {
         self.scores.get(token as usize).copied()
     }
 
-    /// The merge rank of a `left`/`right` pair, or `None` when the model merges no such pair.
-    #[must_use]
-    pub fn merge_rank(&self, left: &[u8], right: &[u8]) -> Option<u32> {
-        let mut key = Vec::with_capacity(left.len() + right.len() + 1);
-        key.extend_from_slice(left);
-        key.push(b' ');
-        key.extend_from_slice(right);
-        self.merge_ranks.get(key.as_slice()).copied()
+    /// The earliest merge rule joining the spellings `left` and `right`, or `None` when the model
+    /// merges no such pair.
+    #[inline]
+    pub(crate) fn merge(&self, left: u32, right: u32) -> Option<Merge> {
+        self.merges.get(&pair_key(left, right)).copied()
+    }
+
+    /// The spelling of one character, or `None` when no token and no merge rule spells it alone.
+    #[inline]
+    pub(crate) fn char_spelling(&self, character: char) -> Option<u32> {
+        self.char_spellings.get(&character).copied()
+    }
+
+    /// Whether a spelling is a token's (an id below [`Self::token_count`]), not a merge rule's
+    /// alone.
+    #[inline]
+    pub(crate) fn is_token(&self, spelling: u32) -> bool {
+        (spelling as usize) < self.tokens.len()
     }
 
     /// The token that catches one raw byte, or `None` when the model declares no fallback for it.
@@ -393,4 +424,81 @@ impl Vocabulary {
     pub const fn end_of_sequence(&self) -> u32 {
         self.eos
     }
+}
+
+/// A merge rule's two sides, split at its first space after the first byte, or `None` when the
+/// rule is not two non-empty sides of which the right holds no space.
+fn split_rule(rule: &[u8]) -> Option<(&[u8], &[u8])> {
+    let separator = rule.iter().skip(1).position(|byte| *byte == b' ')? + 1;
+    let left = &rule[..separator];
+    let right = &rule[separator + 1..];
+    if left.is_empty() || right.is_empty() || right.contains(&b' ') {
+        return None;
+    }
+    Some((left, right))
+}
+
+/// The key of the merge table: the left spelling in the high half, the right in the low.
+#[inline]
+pub(crate) fn pair_key(left: u32, right: u32) -> u64 {
+    u64::from(left) << 32 | u64::from(right)
+}
+
+/// The spellings a merge rule names that no token spells, numbered past the tokens.
+///
+/// A rule's sides and its result are numbered as spellings: a token's text by its id, and a text no
+/// token spells by an id past the tokens, the same id wherever it recurs. Merging such ids is
+/// merging texts, rule for rule, so a rule whose side or result is no token keeps the reading it has
+/// by text: its result can be merged on by a later rule, and a piece left holding it is spelled out
+/// by its caller. No vocabulary read so far has such a rule (Gemma 4's, EmbeddingGemma 2's, Qwen
+/// 2's, Qwen 3.5's and Llama 3's files), so this stays empty there.
+struct RuleSpellings {
+    by_text: HashMap<Box<[u8]>, u32, FxBuildHasher>,
+    next: u32,
+}
+
+impl RuleSpellings {
+    /// No spelling yet, the first to be numbered `token_count`.
+    fn past(token_count: usize) -> Result<Self, TokenizerError> {
+        Ok(Self {
+            by_text: HashMap::default(),
+            next: u32::try_from(token_count)
+                .map_err(|_| TokenizerError::MalformedSource("token id does not fit"))?,
+        })
+    }
+
+    /// The spelling of `text`: its token's id, or the id it is numbered by here.
+    fn of(
+        &mut self,
+        tokens: &HashMap<Box<[u8]>, u32, FxBuildHasher>,
+        text: &[u8],
+    ) -> Result<u32, TokenizerError> {
+        if let Some(id) = tokens.get(text).or_else(|| self.by_text.get(text)) {
+            return Ok(*id);
+        }
+        let id = self.next;
+        self.next = id
+            .checked_add(1)
+            .ok_or(TokenizerError::MalformedSource("spelling id does not fit"))?;
+        self.by_text.insert(text.into(), id);
+        Ok(id)
+    }
+}
+
+/// Every one-character spelling, a token's or a merge rule's.
+fn char_spellings(
+    tokens: &HashMap<Box<[u8]>, u32, FxBuildHasher>,
+    rule_spellings: &RuleSpellings,
+) -> HashMap<char, u32, FxBuildHasher> {
+    let mut char_spellings = HashMap::with_capacity_and_hasher(tokens.len(), FxBuildHasher);
+    for (text, id) in tokens.iter().chain(rule_spellings.by_text.iter()) {
+        let Ok(text) = std::str::from_utf8(text) else {
+            continue;
+        };
+        let mut characters = text.chars();
+        if let (Some(character), None) = (characters.next(), characters.next()) {
+            char_spellings.insert(character, *id);
+        }
+    }
+    char_spellings
 }

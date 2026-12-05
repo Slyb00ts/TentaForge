@@ -56,9 +56,11 @@ pub enum TokenizerAlgorithm {
     /// `gpt2` + `olmo`: byte-level byte-pair encoding behind GPT-2's pre-tokenizer, which OLMoE
     /// declares (ADR-0066).
     Gpt2ByteLevel,
-    /// `gemma4` with no `tokenizer.ggml.pre` (EmbeddingGemma 2, TF-P02-089): spaces written as
-    /// U+2581 with no prefix space, the whole text between two markers merged by rank, and a
-    /// character no piece covers spelled by its `<0xNN>` byte tokens. See `gemma4.rs`.
+    /// `gemma4` with no `tokenizer.ggml.pre` (EmbeddingGemma 2, TF-P02-089; Gemma 4): spaces
+    /// written as U+2581 with no prefix space, the text between two markers cut into runs of
+    /// newlines and runs of anything else as llama.cpp cuts it, each run merged by rank on its own
+    /// (a newline run that is one token taken whole), and a piece no token covers spelled by its
+    /// `<0xNN>` byte tokens. See `gemma4.rs`.
     Gemma4,
     /// `unigram` + `nfkc-metaspace` (the Polish reranker, `sdadas/polish-reranker-roberta-v3`; ADR-0043
     /// amendment of 2026-12-01): NFKC, spaces written as U+2581 with no prefix, each word segmented by
