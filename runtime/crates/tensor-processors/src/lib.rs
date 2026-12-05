@@ -84,7 +84,7 @@ pub use colour::{ColourMatrix, ColourRange, Nv12Colour, nv12_pixel, nv12_to_rgb}
 pub use ctc::{
     CtcDecodeFailure, CtcDecoder, CtcLine, CtcMemoryDemand, Dictionary, MAX_CTC_CLASSES,
     MAX_CTC_STEPS, MAX_DICTIONARY_BYTES, PICK_IDS_PORT, PICK_VALUES_PORT, PPOCR_REC_CLASS,
-    PPOCR_REC_PICK_STRUCTURE, RecognizerProfile, recognition_width,
+    PPOCR_REC_CLASS_COUNT, PPOCR_REC_PICK_STRUCTURE, RecognizerProfile, recognition_width,
 };
 pub use db::{DbSpec, decode_db};
 pub use decode::{

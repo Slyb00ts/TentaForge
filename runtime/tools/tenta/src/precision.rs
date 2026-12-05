@@ -963,6 +963,11 @@ fn half_row<'t>(
 
 /// **A half-stored row's Conv lies in its class** (ADR-0050 amendment of 2026-12-04): `0` (the whole graph) or a Conv counted
 /// from one up to the class's Conv count ([`tenta_serving::graph::class_convs`]); the `Err` names the row and the class.
+///
+/// The count is the export's, which is the program the backend serves wherever the host serves the export whole (every class a
+/// row names today). A class whose profile cuts its export (MoveNet, the palm detector, the hand landmarks; `Profile::cut`) is
+/// served as the cut program, whose Convs a backend counts: `class_convs` answers no count for it, so a row of such a class is
+/// refused here until the cut program's count is listed beside its rule.
 fn row_conv_holds(row: &(GraphClass, &str, u64)) -> Result<(), String> {
     let (class, on, from) = row;
     let convs = tenta_serving::graph::class_convs(*class);
@@ -973,7 +978,7 @@ fn row_conv_holds(row: &(GraphClass, &str, u64)) -> Result<(), String> {
             class.family,
             class.revision,
             convs.map_or_else(
-                || "no class rule names it".to_owned(),
+                || "no count of the program it is served as is listed".to_owned(),
                 |convs| format!("its {convs} Convs")
             )
         )),
@@ -3002,7 +3007,7 @@ mod tests {
 
     /// **A half-stored row's Conv is held to its class** (ADR-0070 extended to `onnx-graph`): PP-OCR detection runs 62 Convs, so
     /// a row from its 62nd and one of the whole graph hold, one from its 63rd is refused naming the row and the class, and so is a
-    /// row of a class no rule names.
+    /// row of a class no rule names and one of a class served cut (MoveNet).
     ///
     /// **Mutation.** Compare the Conv with `<` the count, or drop the check: a row below fails.
     #[test]
@@ -3022,10 +3027,14 @@ mod tests {
         };
         assert_eq!(
             super::row_conv_holds(&(unknown, "sm121a", 0)),
-            Err("the half-stored row of no-such-graph-1 on sm121a starts at Conv 0, which the class does not run (no class rule \
-                 names it)"
+            Err("the half-stored row of no-such-graph-1 on sm121a starts at Conv 0, which the class does not run (no count of \
+                 the program it is served as is listed)"
                 .to_owned())
         );
+        // a class served cut counts its Convs on the cut program, which no rule lists: its row is refused too
+        let movenet = super::class("movenet");
+        assert_eq!(tenta_serving::graph::class_convs(movenet), None);
+        assert!(super::row_conv_holds(&(movenet, "sm121a", 1)).is_err());
     }
 
     /// **A speech graph's plan** (ADR-0050 amendments of 2026-12-01 and 2026-12-04): each word's plan as [`SpeechOperands`] names

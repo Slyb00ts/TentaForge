@@ -15,7 +15,8 @@ use tenta_tensor_processors::structure::{
     ClassRule, GraphClass, GraphStructure, StructureRefusal, recognise,
 };
 use tenta_tensor_processors::{
-    Form, PPOCR_REC_CLASS, PPOCR_REC_PICK_STRUCTURE, Profile, served_by,
+    Dictionary, Form, PPOCR_REC_CLASS, PPOCR_REC_CLASS_COUNT, PPOCR_REC_PICK_STRUCTURE, Profile,
+    RecognizerProfile, TensorProcessorRefusal, served_by,
 };
 
 /// The exports the vision roads pin, under the one test-models directory, with their class's family.
@@ -843,4 +844,46 @@ mod pb {
         }
         panic!("the operand `{shape}` is neither an initializer nor a Constant");
     }
+}
+
+/// **A recognizer's dictionary is its class's length** (ADR-0070 extended to `onnx-graph`): the recognition export's head is a
+/// MatMul by a weight of [`PPOCR_REC_CLASS_COUNT`] columns, which its structure digest fixes for every graph of the class; the
+/// pinned dictionary's entries and the CTC blank are that many, and a dictionary one entry short or long is refused.
+///
+/// **Mutation.** Drop the length check of `RecognizerProfile::with_dictionary`: the short and long dictionaries are admitted.
+#[test]
+fn a_recognizer_dictionary_is_its_class_length() {
+    assert_eq!(
+        Dictionary::ppocrv5()
+            .expect("the pinned dictionary")
+            .entries()
+            .len()
+            + 1,
+        PPOCR_REC_CLASS_COUNT
+    );
+    assert!(RecognizerProfile::ppocrv5().is_ok());
+    let pinned = std::str::from_utf8(include_bytes!("../assets/ppocrv5_dict.txt")).expect("utf-8");
+    let short = pinned.lines().skip(1).collect::<Vec<_>>().join("\n");
+    let long = format!("{pinned}one more\n");
+    for (what, text) in [("short", short), ("long", long)] {
+        let dictionary = Dictionary::from_bytes(text.as_bytes()).expect(what);
+        assert_eq!(
+            RecognizerProfile::with_dictionary(dictionary).err(),
+            Some(TensorProcessorRefusal::CtcClasses),
+            "{what}"
+        );
+    }
+    let Some(bytes) = export("onnx/ppocrv5/ppocrv5_rec.onnx") else {
+        return;
+    };
+    let structure = GraphStructure::read(&bytes).expect("the structure");
+    assert_eq!(recognise(&structure, GRAPH_CLASSES), Ok(PPOCR_REC_CLASS));
+    let head = format!(",{PPOCR_REC_CLASS_COUNT}]");
+    assert!(
+        structure
+            .lines
+            .iter()
+            .any(|line| line.starts_with("MatMul(") && line.contains(&head)),
+        "the export's head scores {PPOCR_REC_CLASS_COUNT} classes"
+    );
 }

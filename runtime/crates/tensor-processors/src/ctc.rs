@@ -414,29 +414,46 @@ pub const PPOCR_REC_CLASS: crate::structure::GraphClass = crate::structure::Grap
     revision: 1,
 };
 
+/// **The classes every graph of [`PPOCR_REC_CLASS`] scores**: its head is a MatMul by a `[120, 18385]` weight, which the class's
+/// structure digest fixes, so every re-training of the export scores these and a dictionary serves the class only where its
+/// entries and the CTC blank are this many ([`RecognizerProfile::with_dictionary`]). The served graph ends in the device pick, whose
+/// ports no longer name the count, so this is where it is held.
+pub const PPOCR_REC_CLASS_COUNT: usize = 18_385;
+
 /// The structure digest of a recognition export of [`PPOCR_REC_CLASS`] with the device pick appended
 /// ([`crate::pick_graph::with_device_pick`]): the file the recognizer profile is loaded as.
 pub const PPOCR_REC_PICK_STRUCTURE: [u8; 32] = crate::structure::listed_digest(
     "fe8bdf1db8e22f06fad34c5f0572755b0cc021cab604597ae6c2740151423b77",
 );
 
-/// The pinned PP-OCRv5 recognition output profile. Its input preparation and crop run in S8;
-/// S4b admits the exact output name, class count and bounded resolved time extent (§6–7).
+/// The PP-OCRv5 recognition output profile, the decoder of a graph of [`PPOCR_REC_CLASS`]. Its input preparation and crop run in
+/// S8; its dictionary is held to the class's [`PPOCR_REC_CLASS_COUNT`] when it is made, and S4b admits the exact output names
+/// and the bounded resolved time extent (§6–7).
 #[derive(Clone, Debug)]
 pub struct RecognizerProfile {
     dictionary: Dictionary,
 }
 
 impl RecognizerProfile {
-    /// Loads only the embedded, pinned PP-OCRv5 dictionary. A general dictionary is not a
-    /// replacement for this model's dictionary.
+    /// The recognizer of the embedded PP-OCRv5 dictionary, the one the export was trained with. Another dictionary serves the
+    /// class only at the class's length ([`Self::with_dictionary`]).
     ///
     /// # Errors
     /// The pinned dictionary's admission rules.
     pub fn ppocrv5() -> Result<Self, TensorProcessorRefusal> {
-        Ok(Self {
-            dictionary: Dictionary::ppocrv5()?,
-        })
+        Self::with_dictionary(Dictionary::ppocrv5()?)
+    }
+
+    /// **A recognizer of [`PPOCR_REC_CLASS`] decoding by `dictionary`**: the dictionary's entries and the CTC blank must be the
+    /// class's [`PPOCR_REC_CLASS_COUNT`], so an id the graph picks always names an entry or the blank.
+    ///
+    /// # Errors
+    /// `CtcClasses` where the dictionary's length is not the class's.
+    pub fn with_dictionary(dictionary: Dictionary) -> Result<Self, TensorProcessorRefusal> {
+        if dictionary.entries.len().checked_add(1) != Some(PPOCR_REC_CLASS_COUNT) {
+            return Err(TensorProcessorRefusal::CtcClasses);
+        }
+        Ok(Self { dictionary })
     }
 
     /// `ppocr-rec-v1`, whose decoder stage is `ctc-greedy/v1` (§7).
