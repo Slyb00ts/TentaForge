@@ -2507,10 +2507,12 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
 
 // One chunk of decode row `group.z` (row `r` at position `history + r`): a SIMD group's sixteen fragment rows are the
 // query heads of a KV head (the rest repeat the last head and are not written). A threadgroup takes the KV heads of one
-// chunk, one a SIMD group; under SPREAD it takes KV head `group.y` alone: SIMD group 0 scores the chunk and hands its
-// weights to the others through threadgroup memory, and every SIMD group answers its own pairs of 32 value columns, so a
-// one-row pass, whose lone KV head left three of four groups idle, spreads a chunk's columns over the threadgroup. Each column's sum is the
-// same either way. A chunk wholly below the row's window, or past its position, writes no record. Record: [m, l,
+// chunk, one a SIMD group; under SPREAD it takes KV head `group.y` alone: SIMD groups 0 and 1 score one 32-position
+// sub-block each (`chunk_score_block`, each score the ops of its own row and position alone) and hand the scores to every
+// group through threadgroup memory, every group takes the chunk's probabilities from them (`chunk_probabilities`, the
+// order `chunk_scores_within` keeps), and every SIMD group answers its own pairs of 32 value columns, so a one-row pass,
+// whose lone KV head left three of four groups idle, spreads a chunk's scores and columns over the threadgroup. Each
+// score and each column's sum is the same either way. A chunk wholly below the row's window, or past its position, writes no record. Record: [m, l,
 // values[D]].
 template <uint D, bool SPREAD>
 kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
@@ -2555,28 +2557,37 @@ kernel void gemma4_attention_partials(device const float *query [[buffer(0)]],
     half p[2][16];
     float m[2];
     float l[2];
-    // under SPREAD: SIMD group 0's weights, a lane's 32 halves at `lane * 32`, read by the others alike
-    threadgroup half shared_weights[SPREAD ? 32 * 32 : 1];
-    if (!SPREAD || simd_group == 0) {
+    // under SPREAD: SIMD groups 0 and 1 score a 32-position sub-block each, a lane's sixteen scores at
+    // `(sub-block * 32 + lane) * 16`, and every SIMD group takes the chunk's probabilities from both alike
+    threadgroup float shared_scores[SPREAD ? 2 * 32 * 16 : 1];
+    if (!SPREAD) {
         half q_frag[D / 16][8];
         chunk_query<D>(row_pointer, fn, q_frag);
         chunk_scores_within<D, decltype(rows), true, true, NoStage, true>(
             q_frag, rows, kv_head, chunk_first, positions, low, visible, scale2, fm, fn, exchange, p, m, l);
-    }
-    if (SPREAD) {
-        if (simd_group == 0) {
+    } else {
+        if (simd_group < 2) {
+            half q_frag[D / 16][8];
+            chunk_query<D>(row_pointer, fn, q_frag);
+            float own[16];
+            chunk_score_block<D, decltype(rows), true, true, NoStage, true>(
+                q_frag, rows, kv_head, chunk_first + 32 * simd_group, positions, low, visible, scale2, fm, fn,
+                exchange, own);
             #pragma unroll
-            for (uint i = 0; i < 32; ++i) {
-                shared_weights[lane * 32 + i] = p[i / 16][i % 16];
+            for (uint i = 0; i < 16; ++i) {
+                shared_scores[(simd_group * 32 + lane) * 16 + i] = own[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd_group != 0) {
+        float scores[2][16];
+        #pragma unroll
+        for (uint sb = 0; sb < 2; ++sb) {
             #pragma unroll
-            for (uint i = 0; i < 32; ++i) {
-                p[i / 16][i % 16] = shared_weights[lane * 32 + i];
+            for (uint i = 0; i < 16; ++i) {
+                scores[sb][i] = shared_scores[(sb * 32 + lane) * 16 + i];
             }
         }
+        chunk_probabilities(scores, p, m, l);
     }
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
