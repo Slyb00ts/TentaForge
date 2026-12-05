@@ -9624,8 +9624,11 @@ impl PendingLoad {
         let arena_bytes = tenta_execution_artifact::gemma4_weight_parts(&metadata)
             .map(|[_, table]| table.offset + table.length)
             .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+        // the host's prompt word (the policy's chunk, ADR-0050 decision 8): a ring pool is cut for it
+        let word_rows = usize::try_from(self.policy.prefill_chunk_tokens).unwrap_or(usize::MAX);
         let engine = NativePrefillEngine::with_gemma4(
             metadata,
+            word_rows,
             extent,
             self.weights_on_card()?,
             self.policy.kv_in_host,

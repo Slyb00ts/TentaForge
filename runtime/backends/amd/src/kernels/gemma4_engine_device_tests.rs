@@ -1240,6 +1240,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
     let dense = |on_card: WeightsOnCard| {
         NativePrefillEngine::with_gemma4(
             image.metadata.clone(),
+            crate::kernels::working::CHUNK_TOKENS,
             extent,
             on_card,
             0,

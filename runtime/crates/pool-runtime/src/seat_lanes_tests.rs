@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime seat_lanes
 // =============================================================================
 
-use super::{Rewound, SeatLanes, promise_backed, ring_blocks};
+use super::{RequestBlocks, Rewound, SeatLanes, promise_backed, ring_blocks};
 use crate::KvRows;
 use tenta_cache::capacity::UNMAPPED;
 use tenta_cache::{BlockTable, CacheGeometry, CapacityRefusal};
@@ -1125,4 +1125,73 @@ fn a_later_lanes_refused_adopt_releases_the_earlier_lanes() {
         .map(|block| pool.holders(*block))
         .collect();
     assert_eq!(after, holders[..holders.len() - 1]);
+}
+
+/// **The host's figure of a request is what the device promises** (road (3) of the ring's roads, the coordinator's
+/// conditions 1 and 3): on every registered Gemma 4 shape and a request below the window, at it, at 32K and at 131K,
+/// `KvLanes::request_blocks` over `W` = 256 answers the blocks `SeatLanes::reserve` promises a fresh seat, the rings'
+/// apart from the full lanes'; one lane of every row answers `ceil(P / 16)` that may go below and none on the card alone,
+/// on every registered shape.
+///
+/// **Mutation caught:** a ring's bound left out of the figure (a ring counted at its whole reach), a ring counted as a
+/// block that may go below, or a one-lane figure that is not `ceil(P / 16)`.
+#[test]
+fn the_hosts_request_figure_is_the_devices_promise() {
+    const W: usize = 256;
+    let mut checked = 0;
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        let rows = KvRows::of(&shape).expect(name);
+        for positions in [300, 1_024, 32_768, 131_072] {
+            assert_eq!(
+                rows.one_lane().request_blocks(positions, W, LANE_BLOCK),
+                RequestBlocks::one_lane(positions, LANE_BLOCK),
+                "{name} at {positions}: one lane"
+            );
+            assert_eq!(
+                RequestBlocks::one_lane(positions, LANE_BLOCK),
+                RequestBlocks {
+                    card_only: 0,
+                    may_go_below: positions.div_ceil(LANE_BLOCK)
+                }
+            );
+        }
+        if !name.starts_with("gemma4") {
+            continue;
+        }
+        let kv_lanes = rows.lanes();
+        let lanes = SeatLanes::of(&kv_lanes, LANE_BLOCK, 1, W).expect("lanes");
+        for positions in [300, 1_024, 32_768, 131_072] {
+            let mut pool = table(&lanes, 131_072, (8_192 * lanes.lanes()).min(1 << 17));
+            lanes.reserve(&mut pool, 0, positions).expect("promised");
+            let mut promised = RequestBlocks::default();
+            for lane in 0..lanes.lanes() {
+                let blocks = pool.promised(lanes.region(0, lane)).expect("promised");
+                if lanes.window(lane).is_some() {
+                    promised.card_only += blocks;
+                } else {
+                    promised.may_go_below += blocks;
+                }
+            }
+            assert_eq!(
+                kv_lanes.request_blocks(positions, W, LANE_BLOCK),
+                promised,
+                "{name} at {positions}"
+            );
+            // the rings' figure by hand: each ring its bound past it, its reach below
+            let rings: usize = kv_lanes
+                .lanes()
+                .iter()
+                .filter_map(|lane| lane.window)
+                .map(|window| {
+                    ring_blocks(window, W, LANE_BLOCK).min(positions.div_ceil(LANE_BLOCK))
+                })
+                .sum();
+            assert_eq!(promised.card_only, rings, "{name} at {positions}");
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 16,
+        "every Gemma 4 shape at every length: {checked}"
+    );
 }

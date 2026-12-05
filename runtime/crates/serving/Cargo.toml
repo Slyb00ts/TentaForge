@@ -47,6 +47,9 @@ fs2.workspace = true
 # killed process leaves a manifest that recovers. The UI's crate and version, SQLite bundled.
 rusqlite.workspace = true
 tenta-execution-artifact = { path = "../execution-artifact" }
+# **A request's blocks over a pool's lanes** (ADR-0069 amendment of 2026-12-05, `KvLanes::request_blocks`): the one
+# definition the device's promise by lane reads, so the host's promise, card gap and staged gap are the device's figures.
+tenta-pool-runtime = { path = "../pool-runtime" }
 # **The `mxfp4-unit-r16` tile** (ADR-0068 §4.1): the one definition of the resident layout the W4A8
 # product reads, which the routed-stream producer re-lays the converted file's expert units and dense
 # MXFP4 matrices into at load (ADR-0016 amendment of 2026-11-12). A leaf crate of `tenta-cpu-simd`.

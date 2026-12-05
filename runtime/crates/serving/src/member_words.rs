@@ -758,6 +758,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.set_pass_rules(rules);
     }
 
+    fn set_prompt_word_rows(&mut self, rows: usize) {
+        self.inner.set_prompt_word_rows(rows);
+    }
+
     fn truncate_seat(&mut self, slot: RequestSlotId, positions: usize) -> ServingResult<()> {
         self.run(
             &MirroredWord::TruncateSeat {

@@ -249,6 +249,13 @@ reach is argued and not the crate.
     `tenta-sin` v1) the host's rotary angle tables are computed with; `tenta-serving`
     reaches it through `tenta-schedule::rotary`, the one definition of a rotary's angles every engine
     reads (ADR-0016 amendment of 2026-12-02, slice 5). Pure functions, no step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-amd -> tenta-pool-runtime = the shared device runtime (ADR-0069) the backend's pools, moves and lanes are; `tenta-serving`
+    reaches the crate for one definition, a request's blocks over a pool's lanes (`KvLanes::request_blocks`, ADR-0069
+    amendment of 2026-12-05, decision 5), so the host's promise, card gap and staged gap are the figures the device
+    promises by and not a second formula. The host calls that arithmetic alone: nothing it reaches there admits,
+    tokenizes, samples or executes.
+    conduit tenta-backend-amd -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
+    on the same road as that line and calls none of it.
     conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at a `ReleasePin` for the length and SHA-256 of every
     served file and does not copy them. Every crate reaches it and it holds no step of the request flow (TF-P02-137).
     conduit tenta-fetch -> tenta-core-types = the same vocabulary, reached through `tenta-catalog` (TF-P02-137); the downloader names none of it.
@@ -310,6 +317,13 @@ reach is argued and not the crate.
     durations to frames, clamped to the voice's bound) and the Philox noise every backend draws
     (ABI 35 group 34); the same edge as `tenta-backend-amd`'s, `tenta-backend-nvidia`'s and
     `tenta-backend-apple-gpu`'s. Pure functions over bytes; no step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-cpu -> tenta-pool-runtime = the shared device runtime (ADR-0069) the backend's pools, moves and lanes are; `tenta-serving`
+    reaches the crate for one definition, a request's blocks over a pool's lanes (`KvLanes::request_blocks`, ADR-0069
+    amendment of 2026-12-05, decision 5), so the host's promise, card gap and staged gap are the figures the device
+    promises by and not a second formula. The host calls that arithmetic alone: nothing it reaches there admits,
+    tokenizes, samples or executes.
+    conduit tenta-backend-cpu -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
+    on the same road as that line and calls none of it.
     conduit tenta-backend-nvidia -> tenta-core-types = the workspace's identity vocabulary, on the
     `tenta-backend-amd` line's argument (TF-P02-105).
     conduit tenta-backend-nvidia -> tenta-device = the plugin ABI this backend implements and the
@@ -360,6 +374,13 @@ reach is argued and not the crate.
     arena (`PiperWeights::assemble`), the host step between its two runs (log durations to frames, clamped to the voice's
     bound) and the Philox noise every backend draws (TF-P02-082, ABI 35 group 34); the same edge as
     `tenta-backend-apple-gpu`'s. Pure functions over bytes; no step of `ARCH-REQUEST-FLOW`.
+    conduit tenta-backend-nvidia -> tenta-pool-runtime = the shared device runtime (ADR-0069) the backend's pools, moves and lanes are; `tenta-serving`
+    reaches the crate for one definition, a request's blocks over a pool's lanes (`KvLanes::request_blocks`, ADR-0069
+    amendment of 2026-12-05, decision 5), so the host's promise, card gap and staged gap are the figures the device
+    promises by and not a second formula. The host calls that arithmetic alone: nothing it reaches there admits,
+    tokenizes, samples or executes.
+    conduit tenta-backend-nvidia -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
+    on the same road as that line and calls none of it.
     conduit tenta-backend-apple-gpu -> tenta-core-types = the workspace's identity vocabulary, on
     the `tenta-backend-amd` line's argument (TF-P02-077).
     conduit tenta-backend-apple-gpu -> tenta-rng = reached only through `tenta-device`, as the
@@ -418,6 +439,13 @@ reach is argued and not the crate.
     44's words, on the `tenta-backend-cpu` line's argument: host memcpys over the device's shared
     storage, no step of `ARCH-REQUEST-FLOW`; `tenta-serving` reaches the same crate, so neither
     side keeps a copy of the other's pool.
+    conduit tenta-backend-apple-gpu -> tenta-pool-runtime = the shared device runtime (ADR-0069) the backend's pools, moves and lanes are; `tenta-serving`
+    reaches the crate for one definition, a request's blocks over a pool's lanes (`KvLanes::request_blocks`, ADR-0069
+    amendment of 2026-12-05, decision 5), so the host's promise, card gap and staged gap are the figures the device
+    promises by and not a second formula. The host calls that arithmetic alone: nothing it reaches there admits,
+    tokenizes, samples or executes.
+    conduit tenta-backend-apple-gpu -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
+    on the same road as that line and calls none of it.
     conduit tenta-placement -> tenta-placement-host = the same two asks, which the device-side
     half re-exports and decides against; the binary's edge to `tenta-placement` is a development
     one, for its tests' reports (the allow line above), and a development edge ships nothing. The

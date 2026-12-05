@@ -36,6 +36,9 @@ pub struct SeatLanes {
     rings: Vec<usize>,
     /// Positions a block.
     block: usize,
+    /// **`W`, the rows of one seat written and not committed at once** (decision 4), the rings' bound is cut for; zero
+    /// for one lane.
+    word_rows: usize,
     /// One a region (`seat * L + lane`): the blocks its ring dropped.
     origins: Vec<usize>,
     /// One a seat: its request's generation, raised at every release (and at a cut below a pending mark's head), so a
@@ -84,6 +87,84 @@ pub const fn ring_blocks(window: usize, rows: usize, block: usize) -> usize {
     (window.saturating_sub(1) + rows).div_ceil(block) + 1
 }
 
+/// **The positions a lane is promised for a seat that reaches `positions` from its head** (decision 5): a full lane
+/// (`ring` zero) its whole reach, a ring at most its bound of `ring` blocks. The one rule the device's promise
+/// ([`SeatLanes::reserve`]) and the host's figures ([`KvLanes::request_blocks`]) read.
+#[must_use]
+pub const fn lane_reach(ring: usize, positions: usize, block: usize) -> usize {
+    match ring {
+        0 => positions,
+        ring => {
+            let bound = ring.saturating_mul(block);
+            if positions < bound { positions } else { bound }
+        }
+    }
+}
+
+/// **The blocks a request is promised over a pool's lanes** ([`KvLanes::request_blocks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestBlocks {
+    /// The rings' blocks: a live request's sliding lanes never leave the card (decision 3).
+    pub card_only: usize,
+    /// The full lanes' blocks: on the card, or in the host store and the disk tier below it.
+    pub may_go_below: usize,
+}
+
+impl RequestBlocks {
+    /// **One lane's request, as before the lanes**: `ceil(positions / block)` blocks that may go below, none on the
+    /// card alone; nothing for a zero block.
+    #[must_use]
+    pub const fn one_lane(positions: usize, block: usize) -> Self {
+        Self {
+            card_only: 0,
+            may_go_below: if block == 0 {
+                0
+            } else {
+                positions.div_ceil(block)
+            },
+        }
+    }
+
+    /// Every block of the request.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        self.card_only.saturating_add(self.may_go_below)
+    }
+}
+
+impl KvLanes {
+    /// **The blocks a seat of these lanes is promised to reach `positions` from position zero**, in blocks of `block`
+    /// positions (decision 5): each full lane `ceil(positions / block)`, which may go below the card; each windowed lane
+    /// at most its ring's bound ([`ring_blocks`] over `word_rows`), which stays on the card. `word_rows` is `W` of
+    /// decision 4: the rows of **one seat** written and not committed at once, the composition's prompt word; a mixed
+    /// pass's riders are other seats' rows and never enter it. One lane answers [`RequestBlocks::one_lane`]. The host
+    /// reads its card gap, its promise and its staged gap from this, and [`SeatLanes::reserve`] promises the same blocks.
+    #[must_use]
+    pub fn request_blocks(
+        &self,
+        positions: usize,
+        word_rows: usize,
+        block: usize,
+    ) -> RequestBlocks {
+        if block == 0 {
+            return RequestBlocks::default();
+        }
+        let mut blocks = RequestBlocks::default();
+        for lane in self.lanes() {
+            let ring = lane
+                .window
+                .map_or(0, |window| ring_blocks(window, word_rows, block));
+            let lane_blocks = lane_reach(ring, positions, block).div_ceil(block);
+            if ring == 0 {
+                blocks.may_go_below += lane_blocks;
+            } else {
+                blocks.card_only += lane_blocks;
+            }
+        }
+        blocks
+    }
+}
+
 impl SeatLanes {
     /// **One unwindowed lane for `seats` seats**: a pool of one kind, its seat its region.
     #[must_use]
@@ -92,6 +173,7 @@ impl SeatLanes {
             windows: vec![None],
             rings: vec![0],
             block,
+            word_rows: 0,
             origins: vec![0; seats],
             generations: vec![0; seats],
             marked: vec![0; seats],
@@ -107,6 +189,7 @@ impl SeatLanes {
         if windows.is_empty() || block == 0 {
             return None;
         }
+        let ringed = windows.iter().any(Option::is_some);
         let rings = windows
             .iter()
             .map(|window| window.map_or(0, |window| ring_blocks(window, rows, block)))
@@ -116,6 +199,8 @@ impl SeatLanes {
             windows,
             rings,
             block,
+            // (a pool with no ring is cut for no word: one lane of every row is `Self::one`)
+            word_rows: if ringed { rows } else { 0 },
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
@@ -133,6 +218,13 @@ impl SeatLanes {
             }
         }
         Ok(())
+    }
+
+    /// **`W`, the most rows one seat writes and has not committed at once**, the rings were cut for (decision 4): a run
+    /// of one seat wider than it is the composition's error. Zero for one lane, which holds no ring.
+    #[must_use]
+    pub const fn word_rows(&self) -> usize {
+        self.word_rows
     }
 
     /// The lanes a seat holds (`L`).
@@ -202,11 +294,11 @@ impl SeatLanes {
     /// **The positions lane `lane` of `seat` is promised for a seat that reaches `positions`**: a full lane's whole
     /// reach, a ring's blocks from its head and at most its bound (decision 5).
     fn lane_promise(&self, seat: usize, lane: usize, positions: usize) -> usize {
-        let from_head = self.lane_positions(seat, lane, positions);
-        match self.rings.get(lane).copied().unwrap_or(0) {
-            0 => from_head,
-            ring => from_head.min(ring * self.block),
-        }
+        lane_reach(
+            self.rings.get(lane).copied().unwrap_or(0),
+            self.lane_positions(seat, lane, positions),
+            self.block,
+        )
     }
 
     /// **Promises a seat enough blocks to reach `positions`, every lane at once** (ADR-0055 by lane): a full lane its

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: gemma4_program.rs
 // Description: Gemma 4's text program as a program of AMD's dense engine (the owner's order of 2026-12-02: kind 16 is a dense model like the others, not a side engine): its constructor cuts the engine's one pool over the model's KvRows, places its weights arena with the per-layer token table first to leave the card (place_gather_part), and steps the program over the engine's seats, rows and roads.
-// Example: let engine = NativePrefillEngine::with_gemma4(metadata, extent, WeightsOnCard::Fit, 0, Some(card), budget)?;
+// Example: let engine = NativePrefillEngine::with_gemma4(metadata, 256, extent, WeightsOnCard::Fit, 0, Some(card), budget)?;
 // =============================================================================
 
 use super::*;
@@ -41,10 +41,11 @@ pub(crate) struct Gemma4Part {
     pub(super) image_lanes: Vec<(u32, u32, u32)>,
 }
 
-/// **The most rows one seat of a ring writes and has not committed at once** (ADR-0069 amendment of 2026-12-05,
-/// decision 4): a prompt word is one piece of a wave at most ([`NativePrefillEngine::gemma4_prefill_span`] refuses a
-/// wider one by name), so `W` is a wave's rows.
-pub(crate) const GEMMA4_RING_ROWS: usize = GEMMA4_WAVE_ROWS;
+/// **The refusal of a ring pool whose prompt word is not one piece of a wave** (ADR-0069 amendment of 2026-12-05,
+/// decision 4): `W` is the policy's prompt chunk, the rows of one seat's word the host cuts (a mixed pass's riders are
+/// other seats); a ring is cut for it, so it lies between a chain's rows and one wave's.
+pub(crate) const GEMMA4_RING_WORD_REFUSED: &str = "a Gemma 4 pool of ring lanes is cut for a prompt word of one seat \
+     from a chain's rows to one wave's (ADR-0069 amendment of 2026-12-05, decision 4)";
 
 /// **The chained steps a seat with a ring runs before its chain is drained** (`C` of the amendment's decision 4: one
 /// block): a head drops only at a commit with no chained pass in flight, so a ring grows by at most `C` rows between
@@ -75,6 +76,19 @@ pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
 
+/// **`W` of a pool of `lanes` lanes cut for the host's prompt word of `word_rows` rows** (decision 4): the word itself
+/// where it lies from a chain's rows to one wave's ([`GEMMA4_RING_WORD_REFUSED`] otherwise); one lane holds no ring and
+/// takes any word.
+fn ring_word_rows(lanes: usize, word_rows: usize) -> io::Result<usize> {
+    if lanes > 1 && !(GEMMA4_RING_CHAIN..=GEMMA4_WAVE_ROWS).contains(&word_rows) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{GEMMA4_RING_WORD_REFUSED}: {word_rows} rows"),
+        ));
+    }
+    Ok(word_rows)
+}
+
 impl NativePrefillEngine {
     /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, never a stage of a span or a rank
     /// of a group; the engine's one pool cut over the model's `KvRows` (a key and a value arena a row, half precision,
@@ -88,6 +102,7 @@ impl NativePrefillEngine {
     /// past the table, or the pool's refusal.
     pub(crate) fn with_gemma4(
         metadata: ResidentMetadata,
+        word_rows: usize,
         extent: CacheExtent,
         weights_on_card: WeightsOnCard,
         kv_in_host: u64,
@@ -122,13 +137,17 @@ impl NativePrefillEngine {
         // **the pool's lanes** (ADR-0069 amendment of 2026-12-05): a seat of `L` lanes is `L` regions of the table, an
         // arena a lane's slot; one lane of every row while the rings are off, the pool before the lanes
         let lanes = gemma4_lanes(&rows);
+        // **`W` is the host's prompt word** (decision 4, the policy's chunk, the one composition the host's figures read):
+        // a ring cut for it holds a word of one seat whole
+        let word_rows = ring_word_rows(lanes.lanes().len(), word_rows)?;
         let image_lanes = image_lanes_of(&lanes)?;
         let regions = sequences
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
         let pool = lane_pool(pool, lanes.lanes().len())?;
-        // **a pool of ring lanes holds no store below the card before the roads carry its lanes** (the series' roads
-        // commit: the seat and prefix images, the staged gap by lane): its host store and disk tier are not cut
+        // **a pool of ring lanes holds no store below the card before the staged pass reads its full lanes** (the host
+        // counts its gap by lane, `KvLanes::request_blocks`; the staged table is still one region's): its host store and
+        // disk tier are not cut
         let budget = if lanes.lanes().len() > 1 {
             budget.map(|budget| DenseBudget {
                 host_store: 0,
@@ -229,13 +248,9 @@ impl NativePrefillEngine {
             account_cap,
             &crate::kernels::schedule::arena_geometry(&key_cache, &value_cache, kv_extents),
         );
-        let seat_lanes = tenta_pool_runtime::SeatLanes::of(
-            &lanes,
-            KV_BLOCK_POSITIONS,
-            sequences,
-            GEMMA4_RING_ROWS.max(GEMMA4_RING_CHAIN),
-        )
-        .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
+        let seat_lanes =
+            tenta_pool_runtime::SeatLanes::of(&lanes, KV_BLOCK_POSITIONS, sequences, word_rows)
+                .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
         }
@@ -581,12 +596,13 @@ impl NativePrefillEngine {
                         ),
                     ));
                 }
-                if tokens.len() > GEMMA4_RING_ROWS {
+                if tokens.len() > self.pool.lanes.word_rows() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "a Gemma 4 run of {} rows past the {GEMMA4_RING_ROWS} its rings are bound for",
-                            tokens.len()
+                            "a Gemma 4 run of {} rows past the {} its rings are bound for",
+                            tokens.len(),
+                            self.pool.lanes.word_rows()
                         ),
                     ));
                 }
@@ -824,7 +840,7 @@ impl NativePrefillEngine {
         // **a ring's prompt word is one piece** (decision 4): a word wider than a ring's `W` is the host's composition
         // error, refused by name before any effect (`INVALID`, never the room's `BUSY`): pieces committed one by one
         // would drop the rings below the word's base, where the host's retry of a later piece's wait cannot stand
-        if self.pool.lanes.lanes() > 1 && tokens.len() > GEMMA4_RING_ROWS {
+        if self.pool.lanes.lanes() > 1 && tokens.len() > self.pool.lanes.word_rows() {
             return Err(io::Error::other(
                 crate::plugin::AmdPluginRefusal::MalformedStepPayload(
                     "a Gemma 4 prompt word wider than its rings' piece",
@@ -1103,6 +1119,31 @@ mod tests {
     /// **Mutation caught:** a mark taken at collection (it carries the generation of whatever request the seat holds
     /// then), the drop's failure propagated after the effect (`?`), a fault no step refuses, or a failed pass's marks
     /// committed.
+    /// **A ring pool's `W` is the host's prompt word, from a chain's rows to a wave's** (decision 4; road (3) of the ring's
+    /// roads): the policy's chunk is taken as it is, one past either bound is refused by name, and one lane takes any.
+    ///
+    /// **Mutation caught:** a `W` of the engine's own (not the word's), or a bound dropped.
+    #[test]
+    fn a_ring_pools_w_is_the_hosts_prompt_word() {
+        use super::{
+            GEMMA4_RING_CHAIN, GEMMA4_RING_WORD_REFUSED, GEMMA4_WAVE_ROWS, ring_word_rows,
+        };
+        assert_eq!(ring_word_rows(21, 256).expect("a wave"), 256);
+        assert_eq!(ring_word_rows(21, 64).expect("a word"), 64);
+        assert_eq!(
+            ring_word_rows(21, GEMMA4_RING_CHAIN).expect("a chain"),
+            GEMMA4_RING_CHAIN
+        );
+        for refused in [GEMMA4_RING_CHAIN - 1, GEMMA4_WAVE_ROWS + 1, 2_048, 0] {
+            let error = ring_word_rows(21, refused).expect_err("past a bound");
+            assert!(
+                error.to_string().contains(GEMMA4_RING_WORD_REFUSED),
+                "{refused}"
+            );
+        }
+        assert_eq!(ring_word_rows(1, 2_048).expect("one lane"), 2_048);
+    }
+
     #[test]
     fn a_rings_marks_are_their_passes_and_their_drop_takes_no_answer() {
         let source = include_str!("gemma4_program.rs");
@@ -1138,7 +1179,7 @@ mod tests {
         // **a ring's prompt word is one piece**: a wider word is refused by name before its step
         let span = body("fn gemma4_prefill_span(");
         let refused = span
-            .find("tokens.len() > GEMMA4_RING_ROWS")
+            .find("tokens.len() > self.pool.lanes.word_rows()")
             .expect("a wide word refused");
         let stepped = span.find("self.gemma4_step(").expect("the step");
         assert!(refused < stepped);

@@ -150,7 +150,9 @@ pub use relocate::{
 };
 pub use renumber::{CutMoves, RelocationRule};
 pub use room_road::{RoomHost, spill_answer, spill_room_bytes};
-pub use seat_lanes::{ImageRuns, LaneMark, Rewound, SeatLanes, promise_backed, ring_blocks};
+pub use seat_lanes::{
+    ImageRuns, LaneMark, RequestBlocks, Rewound, SeatLanes, lane_reach, promise_backed, ring_blocks,
+};
 pub use seat_pool::{
     Backing, ClaimRoom, PoolHost, SeatPool, back_kv, back_kv_past_records, budget_free, recut_wait,
 };

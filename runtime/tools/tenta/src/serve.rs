@@ -2789,6 +2789,11 @@ impl ResidentServing {
         );
         if let Ok(mut executor) = executor.try_borrow_mut() {
             executor.set_pass_rules(&rules);
+            // `W` of a pool of rings: the rows of one seat's prompt word, the chunk the configuration cuts and the
+            // policy declared to the device (ADR-0069 amendment of 2026-12-05, decision 4)
+            executor.set_prompt_word_rows(
+                usize::try_from(chunk_tokens_per_prefill_chunk()).unwrap_or(usize::MAX),
+            );
         }
         let tower = match tower {
             Some(tower) => {

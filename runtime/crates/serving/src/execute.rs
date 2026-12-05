@@ -1170,8 +1170,18 @@ impl PreparedRows {
     }
 }
 
-/// **Whether a capability blob's predicate bits declare `predicate`**: its mask, `1 << bit()`.
+/// **Whether a device lays a model's pool out by lanes, its sliding lanes rings** (ADR-0069 amendment of 2026-12-05): it
+/// declares `prefix-at-own-end` (ABI 73) and the model's layers name a window (`windowed`), whatever group 28's offer.
+/// The host then counts a request's blocks over the lanes ([`request_blocks_of`]).
 #[must_use]
+pub(crate) const fn rings_laid_out(predicates: u64, windowed: bool) -> bool {
+    windowed
+        && declares_predicate(
+            predicates,
+            tenta_device::plugin::groups::CapabilityPredicate::PrefixAtOwnEnd,
+        )
+}
+
 /// **Whether a plugin executor's handles attach only at their own end by ABI 73** (ADR-0013 amendment of 2026-12-05 on
 /// handles at their own end, decision 2): group 28 is offered (`sharing`), the device declares `prefix-at-own-end` and
 /// the model's layers name a window (`windowed`, [`crate::model::AdmittedModel::has_windowed_layers`]). A model with no
@@ -1185,6 +1195,8 @@ pub(crate) const fn own_end_offered(sharing: bool, predicates: u64, windowed: bo
         )
 }
 
+/// **Whether a capability blob's predicate bits declare `predicate`**: its mask, `1 << bit()`.
+#[must_use]
 pub(crate) const fn declares_predicate(
     predicates: u64,
     predicate: tenta_device::plugin::groups::CapabilityPredicate,
@@ -2407,6 +2419,12 @@ pub trait ModelStepExecutor: fmt::Debug {
         0
     }
 
+    /// **The rows of one seat's prompt word the host cuts** (the served prefill chunk, the policy's): `W` of a pool of
+    /// rings, which [`Self::promise_blocks`], [`Self::card_gap`] and [`Self::staged_gap`] count a ring's bound by
+    /// (ADR-0069 amendment of 2026-12-05, decision 4). A mixed pass's riders are other seats' rows and never enter it.
+    /// Nothing by default.
+    fn set_prompt_word_rows(&mut self, _rows: usize) {}
+
     /// **The blocks of the model's host key/value store nothing occupies now** (ABI 61, the placement report's
     /// `store_free`, as the backend answers it): what a cached prefix spilled into the store, and an import's lead the card
     /// cannot hold, can still take there. Zero where there is no store or no report.
@@ -3192,6 +3210,12 @@ pub struct AdapterModelStepExecutor {
     /// **The device declares `prefix-at-own-end` (ABI 73) and the model's layers name a window**, beside group 28: its
     /// handles attach only at their own end ([`ModelStepExecutor::attaches_at_own_end`]).
     own_end_offered: bool,
+    /// **The model's lanes where the device holds its sliding lanes as rings** (ABI 73's `prefix-at-own-end` declared
+    /// and the model's layers name a window, ADR-0013 amendment of 2026-12-05 decision 3): the promise, the card gap and
+    /// the staged gap count a request's blocks over them ([`request_blocks_of`]); `None` for one lane.
+    ring_lanes: Option<tenta_pool_runtime::KvLanes>,
+    /// **`W`, the rows of one seat's prompt word** ([`ModelStepExecutor::set_prompt_word_rows`]); zero before it is set.
+    prompt_word_rows: usize,
     /// **Whether the backend declares ABI 41 group 38 `SeatLifecycle`** (ADR-0067), read once at
     /// construction: seats are then taken with `acquire_seat` and given back with `retire_seat`.
     lifecycle_offered: bool,
@@ -3524,6 +3548,8 @@ impl AdapterModelStepExecutor {
             drafter_seat_ask: None,
             sharing_offered: false,
             own_end_offered: false,
+            ring_lanes: None,
+            prompt_word_rows: 0,
             lifecycle_offered: false,
             pin_offered: false,
             spill_offered: false,
@@ -3705,6 +3731,16 @@ impl AdapterModelStepExecutor {
                 .as_deref()
                 .is_some_and(crate::model::AdmittedModel::has_windowed_layers),
         );
+        // **a device that declares `prefix-at-own-end` lays a windowed model's pool out by lanes** (its rings), whatever
+        // group 28's offer: the host counts a request's blocks as the device promises them
+        built.ring_lanes = built
+            .model
+            .as_deref()
+            .filter(|model| {
+                built.model_binding.is_some()
+                    && rings_laid_out(predicates, model.has_windowed_layers())
+            })
+            .and_then(crate::model::AdmittedModel::kv_lanes);
         // **ABI 59's prefix spill rides group 28** (its handles are the ones it spills).
         built.prefix_spill_offered = built.model_binding.is_some()
             && declares_predicate(
@@ -3781,6 +3817,21 @@ impl AdapterModelStepExecutor {
     /// used to drop the pair itself while the prefill and decode arms read whatever was kept, so
     /// one stale `free == 0` turned an unrelated refusal on those two arms into a `429`. One place
     /// drops it, so the three arms cannot read differently again.
+    /// **The blocks a request reaching `positions` holds** ([`request_blocks_of`]), in the store's block where the pool
+    /// has a store and the card's otherwise: the one count the promise, the card gap and the staged gap read.
+    fn request_blocks(&self, positions: usize) -> tenta_pool_runtime::RequestBlocks {
+        let block = match self.swap_block_positions() {
+            0 => self.pool_block_positions(),
+            block => block,
+        };
+        request_blocks_of(
+            self.ring_lanes.as_ref(),
+            self.prompt_word_rows,
+            positions,
+            block,
+        )
+    }
+
     /// The positions one block of the backend's pool holds, read once off its placement capabilities; zero where the
     /// capabilities cannot be read or name no pool.
     fn pool_block_positions(&self) -> usize {
@@ -9134,41 +9185,28 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn promise_blocks(&self, positions: usize) -> usize {
-        let block = match self.swap_block_positions() {
-            0 => self.pool_block_positions(),
-            block => block,
-        };
-        if block == 0 {
-            0
-        } else {
-            positions.div_ceil(block)
-        }
+        self.request_blocks(positions).total()
     }
 
     fn card_gap(&self, slot: RequestSlotId, positions: usize) -> usize {
-        let block = match self.swap_block_positions() {
-            0 => self.pool_block_positions(),
-            block => block,
-        };
         let Some((capacity, placement)) = self.workspace_figures() else {
             return 0;
         };
         card_gap_of(
             (&capacity, &placement),
-            block,
-            positions,
+            self.request_blocks(positions),
             self.held_blocks(slot),
         )
     }
 
     fn staged_gap(&self, positions: usize) -> usize {
-        let block = match self.swap_block_positions() {
-            0 => self.pool_block_positions(),
-            store => store,
-        };
         self.workspace_figures().map_or(0, |(capacity, placement)| {
-            staged_gap_of((&capacity, &placement), block, positions)
+            staged_gap_of((&capacity, &placement), self.request_blocks(positions))
         })
+    }
+
+    fn set_prompt_word_rows(&mut self, rows: usize) {
+        self.prompt_word_rows = rows;
     }
 
     fn store_free_blocks(&self) -> usize {
@@ -10049,16 +10087,21 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn prefix_store_room(&self, reach: usize) -> usize {
         let card = self.pool_block_positions();
+        let store = match self.swap_block_positions() {
+            0 => card,
+            store => store,
+        };
+        // a live request's blocks in the store are its full lanes' alone: its rings stay on the card
         prefix_store_room_of(
             self.workspace_figures().map(|(_, placement)| placement),
-            (
-                match self.swap_block_positions() {
-                    0 => card,
-                    store => store,
-                },
-                card,
-            ),
-            reach,
+            (store, card),
+            request_blocks_of(
+                self.ring_lanes.as_ref(),
+                self.prompt_word_rows,
+                reach,
+                store,
+            )
+            .may_go_below,
         )
     }
 
@@ -12334,21 +12377,37 @@ pub(crate) fn store_backed(capacity: &SeatCapacityRepr, placement: &PlacementRep
     capacity.pool_blocks != SeatCapacityRepr::NO_POOL && capacity.pool_blocks > placement.blocks
 }
 
-/// **The blocks the card lacks to promise `positions` to a seat holding `held` blocks**, in blocks of `block` positions:
-/// zero for a pool of the card alone, an unknown block, or a card that holds the promise.
+/// **The blocks the card lacks to promise a request of `need` blocks ([`request_blocks_of`]) to a seat holding `held`**:
+/// zero for a pool of the card alone, an unknown block (no blocks), or a card that holds the promise. A ring's blocks
+/// stay on the card and a full lane's may go below, so every block of the request asks the card's room first.
 pub(crate) fn card_gap_of(
     (capacity, placement): (&SeatCapacityRepr, &PlacementReportRepr),
-    block: usize,
-    positions: usize,
+    need: tenta_pool_runtime::RequestBlocks,
     held: usize,
 ) -> usize {
-    if block == 0 || !store_backed(capacity, placement) {
+    if !store_backed(capacity, placement) {
         return 0;
     }
-    positions
-        .div_ceil(block)
+    need.total()
         .saturating_sub(held)
         .saturating_sub(usize::try_from(placement.free).unwrap_or(usize::MAX))
+}
+
+/// **The blocks a request reaching `positions` holds, in blocks of `block` positions** (ADR-0069 amendment of
+/// 2026-12-05, `KvLanes::request_blocks`): over the lanes of a pool of rings (`lanes`, with `word_rows` its `W`, the rows
+/// of one seat's prompt word, never a mixed pass's riders) each full lane's `ceil(P / block)` and each ring's bound,
+/// exactly the device's promise; one lane's `ceil(P / block)` otherwise, and with no `W` set. Nothing for a zero block.
+#[must_use]
+pub fn request_blocks_of(
+    lanes: Option<&tenta_pool_runtime::KvLanes>,
+    word_rows: usize,
+    positions: usize,
+    block: usize,
+) -> tenta_pool_runtime::RequestBlocks {
+    match lanes {
+        Some(lanes) if word_rows > 0 => lanes.request_blocks(positions, word_rows, block),
+        _ => tenta_pool_runtime::RequestBlocks::one_lane(positions, block),
+    }
 }
 
 /// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's
@@ -12363,8 +12422,8 @@ pub const fn window_reach(window: usize, padding: usize) -> usize {
 }
 
 /// **The card blocks a cached prefix may be spilled into the store** (the review of 6ea2bfba6): the store's free blocks
-/// past the blocks one whole served window reaches (`reach` positions over the store's block, rounded up), which stay a
-/// live request's, in the card's blocks (`blocks` is the store's block and the card's, in positions; a spill is asked
+/// past the blocks one whole served window reaches (`reach`, in the store's blocks, a request's blocks that may go below
+/// the card: [`request_blocks_of`]), which stay a live request's, in the card's blocks (`blocks` is the store's block and the card's, in positions; a spill is asked
 /// in card blocks), rounded down. Zero with no report or no block. A store of one window by default (the owner's decision of 2026-12-04) keeps every
 /// slot for live requests, so a prefix short of card room leaves for the prefix cache's own tier as where the backend
 /// spills none; a store a written `--ram` enlarged gives prefixes what lies past one window. Counted against the free
@@ -12379,7 +12438,7 @@ pub(crate) fn prefix_store_room_of(
         Some(placement) if store > 0 && card > 0 => {
             let past = usize::try_from(placement.store_free)
                 .unwrap_or(usize::MAX)
-                .saturating_sub(reach.div_ceil(store));
+                .saturating_sub(reach);
             if store == card {
                 past
             } else {
@@ -12390,25 +12449,22 @@ pub(crate) fn prefix_store_room_of(
     }
 }
 
-/// **The blocks of `positions` that lie past the card and the host store together, on a pool whose one staged seat
+/// **The blocks of a request of `need` blocks that lie past the card and the host store together, on a pool whose one staged seat
 /// reaches a disk tier below them** (decision 8 of ADR-0069's amendment of 2026-11-23): the capacity's `pool_blocks`
 /// counts the deep slots one seat reaches, the placement's `blocks` and `store_blocks` are the card's and the store's,
 /// and a request whose own need passes those two is staged from the tier by its backend. Zero for an unknown block, a
 /// pool that reaches no tier (its capacity is the card and the store), and a request the card and the store hold.
 pub(crate) fn staged_gap_of(
     (capacity, placement): (&SeatCapacityRepr, &PlacementReportRepr),
-    block: usize,
-    positions: usize,
+    need: tenta_pool_runtime::RequestBlocks,
 ) -> usize {
     let shallow = placement.blocks.saturating_add(placement.store_blocks);
-    if block == 0
-        || capacity.pool_blocks == SeatCapacityRepr::NO_POOL
-        || capacity.pool_blocks <= shallow
-    {
+    if capacity.pool_blocks == SeatCapacityRepr::NO_POOL || capacity.pool_blocks <= shallow {
         return 0;
     }
-    positions
-        .div_ceil(block)
+    // a ring's blocks take the card's first and a full lane's the rest of the card, the store and the tier: what passes
+    // the card and the store is the request's whole count past them
+    need.total()
         .saturating_sub(usize::try_from(shallow).unwrap_or(usize::MAX))
 }
 

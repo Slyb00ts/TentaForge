@@ -21592,6 +21592,106 @@ fn the_end_rule_is_offered_beside_sharing_on_the_predicate_for_a_windowed_model(
     }
 }
 
+/// **A pool of rings is counted by its lanes, one lane as before** (road (3) of the ring's roads, the coordinator's
+/// conditions 1 to 3): the executor counts lanes only on a device declaring `prefix-at-own-end` for a windowed model; over
+/// a registered Gemma 4 shape's lanes `request_blocks_of` answers the device's figure (`KvLanes::request_blocks`, the
+/// promise `SeatLanes::reserve` makes, held by pool-runtime's own test), and the one-lane figure with no `W`; with no
+/// lanes it is `ceil(P / 16)` whatever `W`, so the promise, the card gap, the staged gap and the store's room keep their
+/// figures (`a_store_backed_card_full_is_not_dry_and_its_gap_is_the_cards` reads the gaps through it). A request of the
+/// Gemma 4 shape at 128K is staged by what its full lanes and its rings' bound pass the card and the store, far below a count of
+/// every lane at its whole reach.
+///
+/// **Mutation.** Drop either condition of `rings_laid_out`, count a ring past its bound, or answer lanes with no `W`:
+/// a row flips.
+#[test]
+fn a_ring_pool_is_counted_by_its_lanes_and_one_lane_as_before() {
+    use tenta_device::plugin::groups::CapabilityPredicate;
+    use tenta_device::plugin::repr::{PlacementReportRepr, SeatCapacityRepr};
+    let declared = 1_u64 << CapabilityPredicate::PrefixAtOwnEnd.bit();
+    let sharing = 1_u64 << CapabilityPredicate::CacheSharing.bit();
+    assert!(crate::execute::rings_laid_out(declared, true));
+    assert!(crate::execute::rings_laid_out(declared | sharing, true));
+    assert!(!crate::execute::rings_laid_out(sharing, true));
+    assert!(!crate::execute::rings_laid_out(declared, false));
+    let mut gemma = 0;
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        let lanes = tenta_pool_runtime::KvRows::of(&shape).expect(name).lanes();
+        for positions in [300, 1_024, 32_768, 131_072] {
+            let one = crate::execute::request_blocks_of(None, 256, positions, 16);
+            assert_eq!(
+                (one.card_only, one.may_go_below),
+                (0, positions.div_ceil(16))
+            );
+            assert_eq!(
+                crate::execute::request_blocks_of(Some(&lanes), 0, positions, 16),
+                one,
+                "{name}: no W, one lane"
+            );
+            let laned = crate::execute::request_blocks_of(Some(&lanes), 256, positions, 16);
+            assert_eq!(laned, lanes.request_blocks(positions, 256, 16), "{name}");
+            if lanes.lanes().len() == 1 {
+                assert_eq!(laned, one, "{name}: one lane is today's figure");
+            }
+        }
+        if !name.starts_with("gemma4") {
+            continue;
+        }
+        gemma += 1;
+        let at_128k = crate::execute::request_blocks_of(Some(&lanes), 256, 131_072, 16);
+        let full = lanes
+            .lanes()
+            .iter()
+            .filter(|lane| lane.window.is_none())
+            .count();
+        assert_eq!(at_128k.may_go_below, full * 8_192, "{name}");
+        assert!(
+            at_128k.card_only < (lanes.lanes().len() - full) * 8_192,
+            "{name}: rings bounded"
+        );
+        // a card of 1,000 blocks and a store of 2,000, a pool that reaches 100,000 deep slots below them
+        let capacity = SeatCapacityRepr {
+            struct_size: std::mem::size_of::<SeatCapacityRepr>(),
+            held_blocks: 0,
+            pool_blocks: 103_000,
+            minimum_prefill_chunk: 0,
+            prefix_bytes_per_block: 0,
+            prefix_block_positions: 16,
+            parked_prefix_capacity: 0,
+            widest_parked_prefix_bytes: 0,
+        };
+        let placement = PlacementReportRepr {
+            struct_size: std::mem::size_of::<PlacementReportRepr>(),
+            blocks: 1_000,
+            free: 400,
+            cache_bytes: 0,
+            asked_kind: tenta_device::plugin::repr::WorkspacePolicyRepr::POOL_FIT_DEVICE,
+            asked_reserved: 0,
+            asked_value: 0,
+            fitted_present: 1,
+            card_free_present: 0,
+            kfd_available: 0,
+            card_free: 0,
+            fitted_to_present: 0,
+            reserved: 0,
+            fitted_to: 0,
+            store_blocks: 2_000,
+            store_free: 0,
+            leaving: 0,
+        };
+        assert_eq!(
+            crate::execute::staged_gap_of((&capacity, &placement), at_128k),
+            at_128k.total() - 3_000,
+            "{name}"
+        );
+        assert_eq!(
+            crate::execute::card_gap_of((&capacity, &placement), at_128k, 100),
+            at_128k.total() - 500,
+            "{name}"
+        );
+    }
+    assert_eq!(gemma, 4, "E2B, E4B, the 12B and the 31B");
+}
+
 /// **A ring's handles attach only at their own end, by the snapshot rule with no store** (ABI 73, ADR-0013 amendment of
 /// 2026-12-05 on handles at their own end): a prompt published at its last chunk point is attached there by its repeat,
 /// and a prompt that shares only a beginning shorter than that handle (a chunk of it) attaches nothing, where a tree of blocks attaches
@@ -26106,7 +26206,14 @@ fn a_prefix_takes_only_the_store_free_past_one_windows_reach() {
     let reach: usize = 32_768 + 256 + 256;
     assert_eq!(reach.div_ceil(16), 2_080);
     assert_eq!(crate::execute::window_reach(32_768, 256), reach);
-    let room = crate::execute::prefix_store_room_of;
+    // the reach in the store's blocks a live request keeps there: one lane's every block (`request_blocks_of`)
+    let room = |placement, (store_block, card): (usize, usize), reach: usize| {
+        crate::execute::prefix_store_room_of(
+            placement,
+            (store_block, card),
+            crate::execute::request_blocks_of(None, 256, reach, store_block).may_go_below,
+        )
+    };
     assert_eq!(room(Some(store(2_047)), (16, 16), reach), 0);
     assert_eq!(room(Some(store(4_000)), (16, 16), reach), 1_920);
     // a store block of 32 positions over a card block of 16: 2,000 store blocks less the reach's 1,040, in card blocks
@@ -32275,19 +32382,23 @@ fn a_store_backed_card_full_is_not_dry_and_its_gap_is_the_cards() {
         &capacity(SeatCapacityRepr::NO_POOL),
         &full
     ));
+    // one lane's request, as the executor counts it for a model with no ring (`request_blocks_of`)
+    let one = |block: usize, positions: usize| {
+        crate::execute::request_blocks_of(None, 256, positions, block)
+    };
     // a promise of 2,078 blocks of 16 positions on an empty seat, 1,000 of them free on the card
     let some = card(14_109, 1_000);
     assert_eq!(
-        crate::execute::card_gap_of((&capacity(27_024), &some), 16, 2_078 * 16, 0),
+        crate::execute::card_gap_of((&capacity(27_024), &some), one(16, 2_078 * 16), 0),
         1_078
     );
     assert_eq!(
-        crate::execute::card_gap_of((&capacity(14_109), &some), 16, 2_078 * 16, 0),
+        crate::execute::card_gap_of((&capacity(14_109), &some), one(16, 2_078 * 16), 0),
         0,
         "a pool of the card alone has no gap to give back for"
     );
     assert_eq!(
-        crate::execute::card_gap_of((&capacity(27_024), &some), 0, 2_078 * 16, 0),
+        crate::execute::card_gap_of((&capacity(27_024), &some), one(0, 2_078 * 16), 0),
         0,
         "an unknown block measures nothing"
     );
@@ -32297,7 +32408,7 @@ fn a_store_backed_card_full_is_not_dry_and_its_gap_is_the_cards() {
     stored.store_blocks = 12_915;
     let reach = capacity(27_024 + 2_048);
     let gap = |capacity: &SeatCapacityRepr, positions: usize| {
-        crate::execute::staged_gap_of((capacity, &stored), 16, positions)
+        crate::execute::staged_gap_of((capacity, &stored), one(16, positions))
     };
     assert_eq!(
         gap(&reach, 27_024 * 16),
@@ -32313,7 +32424,7 @@ fn a_store_backed_card_full_is_not_dry_and_its_gap_is_the_cards() {
     );
     assert_eq!(gap(&capacity(SeatCapacityRepr::NO_POOL), 28_000 * 16), 0);
     assert_eq!(
-        crate::execute::staged_gap_of((&reach, &stored), 0, 28_000 * 16),
+        crate::execute::staged_gap_of((&reach, &stored), one(0, 28_000 * 16)),
         0,
         "an unknown block measures nothing"
     );

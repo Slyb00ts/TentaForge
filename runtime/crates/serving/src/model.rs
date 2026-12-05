@@ -815,6 +815,14 @@ impl AdmittedModel {
             .is_ok_and(|shape| shape_has_windowed_layers(&shape))
     }
 
+    /// **The lanes a device that holds rings lays this model's pool out by** (ADR-0069 amendment of 2026-12-05): its
+    /// key/value rows grouped by window ([`tenta_pool_runtime::KvRows::lanes`]); `None` for a shape that states no rows.
+    #[must_use]
+    pub fn kv_lanes(&self) -> Option<tenta_pool_runtime::KvLanes> {
+        let shape = self.declared_shape().ok()?;
+        tenta_pool_runtime::KvRows::of(&shape).map(|rows| rows.lanes())
+    }
+
     /// One tensor of the admitted file, by the name the file spells it with.
     pub fn tensor(&self, name: &str) -> ServingResult<AdmittedTensor<'_>> {
         AdmittedTensor::of(self.source().payload_source(), name)

@@ -1062,6 +1062,7 @@ dependencies = [
  "tenta-numerics",
  "tenta-placement-host",
  "tenta-plan",
+ "tenta-pool-runtime",
  "tenta-processors",
  "tenta-quant",
  "tenta-reference",
