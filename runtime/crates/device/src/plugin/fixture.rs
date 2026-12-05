@@ -12692,6 +12692,7 @@ extern "C" fn get_kv_block_bytes(
             // One position of slack a half, which the fixture's reader reads into.
             key_slack_bytes: key_row,
             value_slack_bytes: value_row,
+            most_pool_bytes: 0,
         };
         match ffi::write_out_within_call(function, out, report) {
             Ok(()) => Status::OK,

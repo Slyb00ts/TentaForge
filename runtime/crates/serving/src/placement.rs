@@ -1367,6 +1367,7 @@ mod tests {
             value_bytes_per_block: 16 * 2048,
             key_slack_bytes: 16 * 2048,
             value_slack_bytes: 16 * 2048,
+            most_pool_bytes: 0,
         }
     }
 
@@ -1402,6 +1403,7 @@ mod tests {
             value_bytes_per_block: 40_960,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         };
         let granule = std::num::NonZeroU64::new(16 << 10).expect("a granule");
         // the 64 blocks a server answers in, charged as the split reserves them, then one layer's share of it
@@ -1419,6 +1421,7 @@ mod tests {
         let odd = super::KvBlockBytesRepr {
             key_slack_bytes: 1,
             value_slack_bytes: 1,
+            most_pool_bytes: 0,
             ..blocks
         };
         assert_eq!(

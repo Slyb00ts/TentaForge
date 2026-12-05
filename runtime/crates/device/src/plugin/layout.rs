@@ -410,7 +410,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
     pinned("ModelStepRowsApi", 16, 8),
     pinned("PlacementCapabilitiesRepr", 88, 8),
     pinned("CacheEncodingRowRepr", 24, 8),
-    pinned("KvBlockBytesRepr", 64, 8),
+    pinned("KvBlockBytesRepr", 72, 8),
     pinned("WorkingSetRepr", 96, 8),
     pinned("OptionalApiTable<PlacementCapabilitiesApi>", 48, 8),
     pinned("PlacementCapabilitiesApi", 40, 8),
@@ -2043,7 +2043,8 @@ mod tests {
         assert_eq!(std::mem::align_of::<CacheEncodingRowRepr>(), 8);
         assert_eq!(std::mem::offset_of!(CacheEncodingRowRepr, pairs), 8);
         assert_eq!(std::mem::offset_of!(CacheEncodingRowRepr, reserved), 16);
-        assert_eq!(std::mem::size_of::<KvBlockBytesRepr>(), 64);
+        // ABI 74 appends a pool's reach: 64 -> 72 bytes.
+        assert_eq!(std::mem::size_of::<KvBlockBytesRepr>(), 72);
         assert_eq!(std::mem::align_of::<KvBlockBytesRepr>(), 8);
         for (offset, expected) in [
             (std::mem::offset_of!(KvBlockBytesRepr, key_encoding), 8),
@@ -2063,6 +2064,7 @@ mod tests {
                 std::mem::offset_of!(KvBlockBytesRepr, value_slack_bytes),
                 56,
             ),
+            (std::mem::offset_of!(KvBlockBytesRepr, most_pool_bytes), 64),
         ] {
             assert_eq!(offset, expected);
         }

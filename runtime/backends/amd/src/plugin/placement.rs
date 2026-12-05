@@ -349,16 +349,24 @@ fn gemma4_block_bytes(
     let rows = tenta_pool_runtime::KvRows::of(shape)
         .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
     let row = CacheRow::Half.bytes(rows.row_elements()) as u64;
+    let block = KV_BLOCK_POSITIONS as u64 * row;
+    // (a table block is one lane's: a lane holds `rows / lanes` of the rows, so the table's blocks reach `lanes` times
+    // fewer bytes than a block of every row)
+    let lanes = crate::kernels::gemma4::gemma4_lanes(&rows)
+        .lanes()
+        .len()
+        .max(1) as u64;
     Ok(KvBlockBytesRepr {
         struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
         key_encoding,
         value_encoding,
         block_positions: KV_BLOCK_POSITIONS as u64,
         cache_layers: rows.rows() as u64,
-        key_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row,
-        value_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row,
+        key_bytes_per_block: block,
+        value_bytes_per_block: block,
         key_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
         value_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
+        most_pool_bytes: table_reach(2 * block * rows.rows() as u64 / lanes),
     })
 }
 
@@ -532,6 +540,7 @@ pub(crate) fn kv_block_bytes(
                 value_bytes_per_block: block,
                 key_slack_bytes: 0,
                 value_slack_bytes: 0,
+                most_pool_bytes: 0,
             });
         }
         Err(refusal) => return Err(refusal),
@@ -599,7 +608,18 @@ pub(crate) fn kv_block_bytes(
         value_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row(value_row),
         key_slack_bytes: slack_rows as u64 * row(key_row),
         value_slack_bytes: slack_rows as u64 * row(value_row),
+        most_pool_bytes: table_reach(
+            KV_BLOCK_POSITIONS as u64 * (row(key_row) + row(value_row)) * cache_layers as u64,
+        ),
     })
+}
+
+/// **The most bytes a pool reaches** (ABI 74): the blocks the table addresses (`BlockTable::MOST_ADDRESSABLE_BLOCKS`,
+/// the kernels' 32-bit byte offsets of an entry) at `table_block` bytes, a table block's over every cache layer, both
+/// halves. A host prices a pool no larger: a pool cut at the table's reach holds no claim past it, and the bytes past it
+/// were the ledger's alone, kept from the card's other accounts.
+pub(crate) const fn table_reach(table_block: u64) -> u64 {
+    (tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64).saturating_mul(table_block)
 }
 
 /// **What every rank of a tensor group of `query.ranks` cards holds of a model of `repr` whose
@@ -2717,8 +2737,8 @@ mod tests {
     /// refuses a narrow pair by name; every other placement word (`shape_of`, their one door) refuses the shape by the
     /// sentence that names the roads it has, and Bielik's shape still answers.
     ///
-    /// **Mutation caught:** the block word reading the wire shape's figures, a narrow pair answered, or `shape_of`
-    /// answering the widest figures.
+    /// **Mutation caught:** the block word reading the wire shape's figures, a narrow pair answered, `shape_of`
+    /// answering the widest figures, or the reach priced at a block of every row (ABI 74).
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
         use KvBlockBytesRepr as Kv;
@@ -2739,6 +2759,16 @@ mod tests {
                 block.key_slack_bytes,
                 crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * width as u64 * 2
             );
+            // **the reach is the table's blocks at one lane's block** (ABI 74): a lane holds `rows / lanes` of the rows
+            let lanes = crate::kernels::gemma4::gemma4_lanes(&rows).lanes().len() as u64;
+            assert_eq!(
+                block.most_pool_bytes,
+                tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64
+                    * (block.key_bytes_per_block + block.value_bytes_per_block)
+                    * count as u64
+                    / lanes
+            );
+            assert!(lanes > 1, "the rings lay a Gemma 4 pool out by its lanes");
             assert!(matches!(
                 kv_block_bytes(&repr(&shape), Kv::ENCODING_INT4, Kv::ENCODING_FP16),
                 Err(AmdPluginRefusal::PlacementUnanswered(_))

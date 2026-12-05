@@ -421,6 +421,7 @@ fn gemma4_block_bytes(
         value_bytes_per_block: per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     })
 }
 
@@ -501,6 +502,7 @@ pub fn kv_block_bytes(
         value_bytes_per_block: value_per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     })
 }
 

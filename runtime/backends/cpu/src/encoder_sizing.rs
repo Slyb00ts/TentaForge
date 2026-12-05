@@ -88,6 +88,7 @@ pub(crate) fn kv(
         value_bytes_per_block: bytes,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     })
 }
 

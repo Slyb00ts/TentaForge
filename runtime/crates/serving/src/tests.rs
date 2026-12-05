@@ -33232,6 +33232,7 @@ fn a_ring_pools_host_store_is_its_full_lanes_window() {
         value_bytes_per_block: 16 * 1_024,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     };
     let reach = 131_072 + 512 + 256;
     // one lane: the whole window over every cached layer

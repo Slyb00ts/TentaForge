@@ -13974,6 +13974,8 @@ fn execute_serve(
     // **each model's host key/value store under several models of one card** (AMD's card check of 2026-11-17: the 27B beside
     // Nemotron had none, so a 120K request it could have streamed into host memory was refused `429`), zero for none
     let mut kv_stores: Vec<u64> = vec![0; admitted.len()];
+    // **each model's pool reach** (ABI 74), zero for none: a several-model server caps each model's account at it
+    let mut reaches: Vec<u64> = vec![0; admitted.len()];
     let (pools, allowances, tiers): (
         Vec<KvPoolSize>,
         Vec<u64>,
@@ -14280,6 +14282,31 @@ fn execute_serve(
                 .saturating_sub(reports.capabilities.driver_headroom)
                 .saturating_sub(placed)
                 .saturating_sub(stores);
+            // **`P` within the models' reaches** (ABI 74): where every model names one, the card's `P` holds no more than
+            // their sum, and each model's account is capped at its own below
+            // (a model whose `P` holds records beside its blocks names no reach of its `P`: the reach counts blocks alone)
+            reaches = reports
+                .models
+                .iter()
+                .zip(&admitted)
+                .map(|((blocks, _), (declared, _, artifact))| {
+                    let ring = if arguments.speculation {
+                        host.planned_drafter_seat_ring(&declared.name)
+                    } else {
+                        0
+                    };
+                    if holds_records(artifact.shape().recurrence_present != 0, ring) {
+                        0
+                    } else {
+                        blocks.most_pool_bytes
+                    }
+                })
+                .collect();
+            let (within, line) = p_within_reaches(p, &reaches, host.loading_card());
+            if let Some(line) = line {
+                println!("{line}");
+            }
+            p = within;
             // **the prepared tiles before `P`**, where the backend's seats are host memory (the CPU): each model's wanted
             // tiles come off the remainder first, while `P` keeps every model's smallest pool
             let mut owns = owns;
@@ -14493,7 +14520,10 @@ fn execute_serve(
         // **a model's `@budget` caps its own account of the device's budget** (ABI 52): written on the accounting role before
         // its load, zero for a model with none
         if precision::names_pool_accounting() {
-            precision::set_account_cap(declared.budget.unwrap_or(0));
+            precision::set_account_cap(account_cap(
+                declared.budget.unwrap_or(0),
+                reaches.get(index).copied().unwrap_or(0),
+            ));
             // **and its room on the device outside `P`** (ABI 64), for the backend that reads it: the CPU holds its prepared
             // Q8 tiles to it (the interim seal check that set them apart is gone)
             if seats_are_host_memory(arguments.backend) {
@@ -14543,6 +14573,45 @@ fn execute_serve(
     }
     hold_every_card_to_its_ceiling(arguments, &host)?;
     run_serve(residents, arguments)
+}
+
+/// **Whether a model's `P` holds records beside its key/value blocks** (ADR-0067: a recurrent state a seat, a drafter's
+/// rings): such a `P` is not cut to a pool's reach, which counts blocks alone (ABI 74; the review of c65fa8c29: a hybrid's
+/// records would have been squeezed into the blocks' reach).
+fn holds_records(recurrent: bool, drafter_ring: u64) -> bool {
+    recurrent || drafter_ring > 0
+}
+
+/// **`P` within the served models' pool reaches** (ABI 74): where every model names a reach (zero names none, and a
+/// model whose `P` holds records names none), `P` is cut to their sum and the cut said in the `one_budget` line's words;
+/// otherwise `P` as it was.
+fn p_within_reaches(p: u64, reaches: &[u64], card: u64) -> (u64, Option<String>) {
+    if reaches.is_empty() || reaches.contains(&0) {
+        return (p, None);
+    }
+    let reach = reaches
+        .iter()
+        .fold(0_u64, |sum, reach| sum.saturating_add(*reach));
+    if reach < p {
+        (
+            reach,
+            Some(format!(
+                "tenta serve one_budget card={card} p_cap=pool-reach reach={reach} p_was={p}"
+            )),
+        )
+    } else {
+        (p, None)
+    }
+}
+
+/// **A model's account cap on its card's budget** (`pool-accounting`'s `parameters[1]`): its written `@budget` and its pool's
+/// reach (ABI 74), the smaller where both are named, either where one is, zero for none.
+fn account_cap(budget: u64, reach: u64) -> u64 {
+    match (budget, reach) {
+        (0, reach) => reach,
+        (budget, 0) => budget,
+        (budget, reach) => budget.min(reach),
+    }
 }
 
 /// **Each model's host key/value store under several models of one discrete card's one byte budget** (AMD's card check of
@@ -17062,6 +17131,21 @@ fn one_model_plan(
                 "tenta serve one_budget card={card} p_cap=kv-positions positions={positions} blocks={declared_blocks} cap={cap}"
             );
             bytes = bytes.min(cap);
+        }
+        // **`P` within the pool's reach** (ABI 74): the bytes past the blocks the device's table addresses hold no claim,
+        // so they stay the card's other accounts' and the stores'
+        // (a `P` that holds records beside its blocks is not cut: the reach counts blocks alone)
+        let ring = if arguments.speculation {
+            host.planned_drafter_seat_ring(&declared.name)
+        } else {
+            0
+        };
+        if !holds_records(artifact.shape().recurrence_present != 0, ring) {
+            let (within, line) = p_within_reaches(bytes, &[blocks.most_pool_bytes], card);
+            if let Some(line) = line {
+                println!("{line}");
+            }
+            bytes = within;
         }
         // **the room the device ceiling leaves the load outside `P`** (ABI 64's `pool-accounting` `parameters[2]`): the ceiling
         // less what the server holds there, the stores beside `P` and `P`
@@ -22631,6 +22715,7 @@ mod tests {
             value_bytes_per_block: value,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         };
         // the window, the prefill padding and the quantum every request is promised (ADR-0055), in whole blocks
         let past = admission_padding(0, crate::backend::chunk_shape())
@@ -24108,6 +24193,7 @@ mod tests {
                     value_bytes_per_block: 32_768,
                     key_slack_bytes: 32_768,
                     value_slack_bytes: 32_768,
+                    most_pool_bytes: 0,
                 },
                 WorkingSetRepr {
                     struct_size: std::mem::size_of::<WorkingSetRepr>(),
@@ -27533,6 +27619,7 @@ mod ",
             value_bytes_per_block: 32_768,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         };
         // 64 MiB of slack, the margin these figures were first measured with: 16 layers x 2 arenas x 2 MiB
         let slack = pool_arena_slack(&blocks, 2 << 20);
@@ -27841,6 +27928,7 @@ mod ",
                     value_bytes_per_block: 32_768,
                     key_slack_bytes: 32_768,
                     value_slack_bytes: 32_768,
+                    most_pool_bytes: 0,
                 },
                 WorkingSetRepr {
                     struct_size: std::mem::size_of::<WorkingSetRepr>(),
@@ -31336,6 +31424,7 @@ mod ",
                     value_bytes_per_block: 40_960,
                     key_slack_bytes: 0,
                     value_slack_bytes: 0,
+                    most_pool_bytes: 0,
                 },
                 WorkingSetRepr {
                     struct_size: std::mem::size_of::<WorkingSetRepr>(),
@@ -32268,6 +32357,7 @@ mod ",
                     value_bytes_per_block: 32_768,
                     key_slack_bytes: 32_768,
                     value_slack_bytes: 32_768,
+                    most_pool_bytes: 0,
                 },
                 WorkingSetRepr {
                     struct_size: std::mem::size_of::<WorkingSetRepr>(),
@@ -32746,7 +32836,45 @@ mod ",
         assert!(pool_fits_one_budget(&budgeted("amd")).expect("amd"));
         assert!(pool_fits_one_budget(&budgeted("cpu")).expect("cpu"));
         let source = include_str!("main.rs");
-        assert!(source.contains("precision::set_account_cap(declared.budget.unwrap_or(0));"));
+        assert!(source.contains(
+            "precision::set_account_cap(account_cap(\n                declared.budget.unwrap_or(0),"
+        ));
+    }
+
+    /// **`P` is cut to the models' reaches only where every one names a reach** (ABI 74; the review of c65fa8c29): one
+    /// model's reach past `P` leaves it, one short of it cuts it and says so in the `one_budget` line's words; several
+    /// models' reaches cut `P` to their sum; a model naming none (zero, as a model whose `P` holds records answers) leaves
+    /// `P` whole. And a `P` holds records where its shape folds a recurrence or a drafter's ring is planned.
+    ///
+    /// **Mutation caught:** the sum taken over the models that name a reach alone, the line unsaid, or a recurrent shape
+    /// read as holding none.
+    #[test]
+    fn p_is_cut_to_the_reaches_only_where_every_model_names_one() {
+        assert_eq!(super::p_within_reaches(10, &[20], 1), (10, None));
+        assert_eq!(
+            super::p_within_reaches(30, &[20], 1),
+            (
+                20,
+                Some("tenta serve one_budget card=1 p_cap=pool-reach reach=20 p_was=30".to_owned())
+            )
+        );
+        assert_eq!(super::p_within_reaches(50, &[20, 15], 0).0, 35);
+        assert_eq!(super::p_within_reaches(50, &[20, 0], 0), (50, None));
+        assert_eq!(super::p_within_reaches(50, &[], 0), (50, None));
+        assert!(!super::holds_records(false, 0));
+        assert!(super::holds_records(false, 4_096));
+        assert!(super::holds_records(true, 0));
+    }
+
+    /// **A model's account cap is its `@budget` and its pool's reach, the smaller** (ABI 74): either alone where the other
+    /// is unnamed, nothing where neither is. **Mutation caught:** the reach ignored, or the larger taken.
+    #[test]
+    fn an_account_is_capped_at_its_budget_and_its_reach() {
+        assert_eq!(super::account_cap(0, 0), 0);
+        assert_eq!(super::account_cap(5, 0), 5);
+        assert_eq!(super::account_cap(0, 7), 7);
+        assert_eq!(super::account_cap(5, 7), 5);
+        assert_eq!(super::account_cap(9, 7), 7);
     }
 
     /// **A byte budget takes an undeclared pool, a declared `--kv-positions` and a model's `@budget`** (AMD's decisions (c)
@@ -36457,6 +36585,7 @@ fn one_budget_applies(",
             value_bytes_per_block: 16 * 1024 * 2,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         };
         let floor = encoder_pool_floor(&blocks, 8_192);
         // 512 blocks of 2,359,296 B, two requests: 2,415,919,104 B

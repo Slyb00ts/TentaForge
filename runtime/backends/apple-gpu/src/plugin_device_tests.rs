@@ -667,6 +667,7 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                     value_bytes_per_block: 0,
                     key_slack_bytes: 0,
                     value_slack_bytes: 0,
+                    most_pool_bytes: 0,
                 };
                 (placement.get_kv_block_bytes.expect("f"))(
                     device,

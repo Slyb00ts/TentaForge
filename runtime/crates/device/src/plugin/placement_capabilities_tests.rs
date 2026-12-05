@@ -195,6 +195,48 @@ fn a_placement_report_is_refused_for_every_figure_it_cannot_have() {
     );
 }
 
+/// **A pool's reach is a bound a pool of one block passes, or none** (ABI 74): zero admits, a reach of one block over
+/// the cache layers admits, a byte less is refused; `within_reach` cuts a pool to it and leaves one inside it whole.
+///
+/// **Mutation caught:** the reach left out of `admit`, or `within_reach` ignoring it.
+#[test]
+fn a_pool_reach_is_at_least_one_block_and_cuts_a_pool_past_it() {
+    use KvBlockBytesRepr as Kv;
+    let base = KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding: Kv::ENCODING_FP16,
+        value_encoding: Kv::ENCODING_FP16,
+        block_positions: 16,
+        cache_layers: 9,
+        key_bytes_per_block: 16_384,
+        value_bytes_per_block: 16_384,
+        key_slack_bytes: 0,
+        value_slack_bytes: 0,
+        most_pool_bytes: 0,
+    };
+    let one_block = 9 * 2 * 16_384;
+    assert_eq!(base.one_block_bytes(), one_block);
+    let fp16 = Kv::ENCODING_FP16;
+    assert_eq!(base.admit(fp16, fp16, 9), Ok(()));
+    let at = |reach| Kv {
+        most_pool_bytes: reach,
+        ..base
+    };
+    assert_eq!(at(one_block).admit(fp16, fp16, 9), Ok(()));
+    assert_eq!(
+        at(one_block - 1).admit(fp16, fp16, 9),
+        Err(PluginRefusal::MalformedBuffer {
+            function: GroupFunction::GetKvBlockBytes,
+        })
+    );
+    assert_eq!(base.within_reach(u64::MAX), u64::MAX, "no reach, no cut");
+    assert_eq!(
+        at(10 * one_block).within_reach(26_000_000_000),
+        10 * one_block
+    );
+    assert_eq!(at(10 * one_block).within_reach(one_block), one_block);
+}
+
 /// **A block-cost report answers what was asked, and costs something.**
 ///
 /// **Mutation.** Drop the echo of either encoding, the layer bound, or any zero test: its row
@@ -212,6 +254,7 @@ fn a_block_cost_report_answers_the_pair_it_was_asked_for() {
         value_bytes_per_block: 16384,
         key_slack_bytes: 9216,
         value_slack_bytes: 16384,
+        most_pool_bytes: 0,
     };
     assert_eq!(
         base.admit(Kv::ENCODING_INT4, Kv::ENCODING_FP8_E4M3, 64),

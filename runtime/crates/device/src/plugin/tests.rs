@@ -3275,7 +3275,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(73),
+        supported: AbiVersion(74),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3426,10 +3426,11 @@ fn abi33_refuses_other_versions() {
         // test's frame holds every case's tables.) ABI 71 (the soft-cap word) changes no table size. ABI 72 appends group
         // 48's wrapper (`PluginTables` 2368 -> 2392 bytes): an ABI 71 table of 2368 bytes is refused by its version, an ABI
         // 72 table of 2368 by its size. ABI 73 (the handle at its own end) changes no table size: an ABI 72 table of 2392
-        // bytes is refused by its version, an ABI 73 table of 2368 by its size.
+        // bytes is refused by its version, an ABI 73 table of 2368 by its size. ABI 74 (a pool's reach) changes no table
+        // size: an ABI 73 table of 2392 bytes is refused by its version, an ABI 74 table of 2368 by its size.
         ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
-        ("v72, 2392 bytes", with(72, 2392), mismatch(72)),
-        ("v73, 2368 bytes", with(73, 2368), size_mismatch(2368)),
+        ("v73, 2392 bytes", with(73, 2392), mismatch(73)),
+        ("v74, 2368 bytes", with(74, 2368), size_mismatch(2368)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3465,7 +3466,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(73, 2392).admit(), Ok(()));
+    assert_eq!(with(74, 2392).admit(), Ok(()));
 }
 
 #[test]
@@ -4841,8 +4842,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 73);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(73));
+    assert_eq!(PLUGIN_ABI_VERSION, 74);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(74));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4934,7 +4935,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("ModelStepRowsApi", 16, 8),
         ("PlacementCapabilitiesRepr", 88, 8),
         ("CacheEncodingRowRepr", 24, 8),
-        ("KvBlockBytesRepr", 64, 8),
+        ("KvBlockBytesRepr", 72, 8),
         ("WorkingSetRepr", 96, 8),
         ("OptionalApiTable<PlacementCapabilitiesApi>", 48, 8),
         ("PlacementCapabilitiesApi", 40, 8),
@@ -5114,7 +5115,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         // ADR-0039: five rows appended after the ABI 13 chain, each naming its predecessor.
         ("PlacementCapabilitiesRepr", 88, "ModelStepRowsApi"),
         ("CacheEncodingRowRepr", 24, "PlacementCapabilitiesRepr"),
-        ("KvBlockBytesRepr", 64, "CacheEncodingRowRepr"),
+        ("KvBlockBytesRepr", 72, "CacheEncodingRowRepr"),
         ("WorkingSetRepr", 96, "KvBlockBytesRepr"),
         (
             "OptionalApiTable<PlacementCapabilitiesApi>",

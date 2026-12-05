@@ -8387,6 +8387,11 @@ pub struct KvBlockBytesRepr {
     pub key_slack_bytes: u64,
     /// Bytes each layer's value half carries past its last block.
     pub value_slack_bytes: u64,
+    /// **The most bytes a pool of this shape can reach** (ABI 74, ADR-0013 amendment of 2026-12-05 on a pool's reach),
+    /// over every cache layer at this encoding pair, zero for no bound: the blocks the device's table addresses at
+    /// their bytes. A host prices a pool no larger (as a declared position count caps it), so the room past it stays
+    /// free for the card's other accounts.
+    pub most_pool_bytes: u64,
 }
 
 impl KvBlockBytesRepr {
@@ -8408,6 +8413,7 @@ impl KvBlockBytesRepr {
         value_bytes_per_block: 0,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     };
 
     /// **Whether `encoding` is a tag this ABI defines.** Zero and every other value are refused by
@@ -8422,7 +8428,7 @@ impl KvBlockBytesRepr {
 
     /// **Refuses a report that is not an answer to what was asked**: a wrong size, an encoding pair
     /// other than the one asked for, a block of no positions, no cache layer or more than the shape
-    /// has, or a block that costs nothing.
+    /// has, a block that costs nothing, or a reach short of one block over the cache layers.
     pub fn admit(&self, key_encoding: u32, value_encoding: u32, layers: u64) -> PluginResult<()> {
         let malformed = || PluginRefusal::MalformedBuffer {
             function: GroupFunction::GetKvBlockBytes,
@@ -8440,10 +8446,29 @@ impl KvBlockBytesRepr {
             || self.cache_layers > layers
             || self.key_bytes_per_block == 0
             || self.value_bytes_per_block == 0
+            || (self.most_pool_bytes != 0 && self.most_pool_bytes < self.one_block_bytes())
         {
             return Err(malformed());
         }
         Ok(())
+    }
+
+    /// **One block's bytes over every cache layer**, both halves (saturating).
+    #[must_use]
+    pub const fn one_block_bytes(&self) -> u64 {
+        self.key_bytes_per_block
+            .saturating_add(self.value_bytes_per_block)
+            .saturating_mul(self.cache_layers)
+    }
+
+    /// **The bytes a pool of this shape is priced at most**: `bytes`, cut to the reach where the device names one.
+    #[must_use]
+    pub const fn within_reach(&self, bytes: u64) -> u64 {
+        if self.most_pool_bytes != 0 && self.most_pool_bytes < bytes {
+            self.most_pool_bytes
+        } else {
+            bytes
+        }
     }
 }
 

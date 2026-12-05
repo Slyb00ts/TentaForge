@@ -557,6 +557,7 @@ pub(crate) fn kv_block_bytes(
             value_bytes_per_block: side,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         });
     }
     if is_vision(shape) {
@@ -579,6 +580,7 @@ pub(crate) fn kv_block_bytes(
             value_bytes_per_block: half,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
+            most_pool_bytes: 0,
         });
     }
     let engine = engine_shape(shape)?;
@@ -619,6 +621,7 @@ pub(crate) fn kv_block_bytes(
         value_bytes_per_block: per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
+        most_pool_bytes: 0,
     })
 }
 

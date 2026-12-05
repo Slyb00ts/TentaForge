@@ -620,7 +620,15 @@ use std::fmt;
 /// group 29, one rule with two sources; the snapshot store's page budget stays group 29's alone. No table size, group,
 /// opcode or check changes (`PluginTables` 2392 bytes, 61 checks, 136 opcodes); the worker bridge carries the bit in the
 /// capability word it carries; ABI 72 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 73;
+///
+/// Version 74 (ADR-0013 amendment of 2026-12-05 on a pool's reach) appends `KvBlockBytesRepr::most_pool_bytes` (64 -> 72
+/// bytes): the most bytes a pool of the shape can reach at the encoding pair, zero for no bound. A host prices a pool no
+/// larger, as a declared position count caps it, so the room past the reach stays the card's other accounts'; the report
+/// is refused where a reach is short of one block over the cache layers. AMD answers its table's 2^17 blocks at a table
+/// block's bytes (a Gemma 4 pool's block is one lane's); every other backend answers zero. The worker bridge carries the
+/// word. No table size, group, opcode or check changes (`PluginTables` 2392 bytes, 61 checks, 136 opcodes); ABI 73 is
+/// refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 74;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

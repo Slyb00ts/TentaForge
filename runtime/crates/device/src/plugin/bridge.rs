@@ -1763,6 +1763,7 @@ wire_struct!(KvBlockBytesRepr {
     value_bytes_per_block: u64,
     key_slack_bytes: u64,
     value_slack_bytes: u64,
+    most_pool_bytes: u64,
 });
 
 wire_struct!(WorkingSetRepr {
