@@ -58,6 +58,10 @@ pub(crate) enum Quant {
     /// 256 elements re-laid as their eight little-endian half-precision scales, then the 256 codes,
     /// each XOR `0x80` (`tenta_execution_artifact::write_resident_tensor`). 272 bytes.
     Q8,
+    /// **`Q4_0` as a GGUF stores it** (Gemma 4's matrices, registry code `Q4_0_SOURCE`): a 256-column step is eight
+    /// 18-byte blocks, each a half-precision `d` and sixteen bytes whose low nibbles are values 0..16 and high nibbles
+    /// 16..32, each `(nibble − 8) · d`. 144 bytes.
+    Q40,
     F16,
 }
 
@@ -69,6 +73,7 @@ impl Quant {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q8 => 272,
+            Self::Q40 => 144,
             Self::F16 => 2,
         }
     }
@@ -77,7 +82,7 @@ impl Quant {
     pub(crate) const fn row_bytes(self, columns: usize) -> usize {
         match self {
             Self::F16 => columns * 2,
-            Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8 => {
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8 | Self::Q40 => {
                 columns / BLOCK_ELEMENTS * self.block_bytes()
             }
         }
@@ -231,6 +236,22 @@ pub(crate) fn dequantize_q8(block: &[u8; 272], out: &mut [f32; BLOCK_ELEMENTS]) 
     }
 }
 
+/// One `Q4_0` step (eight GGUF blocks of 32) as `f32`: each block's codes `(nibble − 8)` times its half-precision `d`,
+/// the low nibbles first.
+#[inline(always)]
+pub(crate) fn dequantize_q40(block: &[u8; 144], out: &mut [f32; BLOCK_ELEMENTS]) {
+    for sub in 0..8 {
+        let at = sub * 18;
+        let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[at], block[at + 1]]));
+        let codes = &block[at + 2..at + 18];
+        let (low, high) = out[sub * 32..sub * 32 + 32].split_at_mut(16);
+        for lane in 0..16 {
+            low[lane] = f32::from((codes[lane] & 0x0f) as i8 - 8) * d;
+            high[lane] = f32::from((codes[lane] >> 4) as i8 - 8) * d;
+        }
+    }
+}
+
 /// One block of a block encoding as `f32`; half precision is not a block encoding and leaves `out`
 /// as it is.
 #[inline(always)]
@@ -254,6 +275,11 @@ pub(crate) fn dequantize_block(quant: Quant, block: &[u8], out: &mut [f32; BLOCK
         Quant::Q8 => {
             if let Ok(block) = block.try_into() {
                 dequantize_q8(block, out);
+            }
+        }
+        Quant::Q40 => {
+            if let Ok(block) = block.try_into() {
+                dequantize_q40(block, out);
             }
         }
         Quant::F16 => {}
@@ -926,6 +952,8 @@ impl Band<'_> {
             (Quant::Q6K, _) => self.run_decoded::<L, Q6KBlock, R, 2>(lane),
             (Quant::Q8, 1) => self.run_decoded::<L, Q8Block, R, 1>(lane),
             (Quant::Q8, _) => self.run_decoded::<L, Q8Block, R, 2>(lane),
+            (Quant::Q40, 1) => self.run_decoded::<L, Q40Block, R, 1>(lane),
+            (Quant::Q40, _) => self.run_decoded::<L, Q40Block, R, 2>(lane),
             (Quant::F16, _) => {}
         }
     }
@@ -1470,6 +1498,47 @@ impl BlockDecoder for Q6KBlock {
             .shift_left::<4>();
         let codes = nibble.or(top).as_i8().wrapping_sub(lane.i8x16_splat(32));
         codes.widen_to_i32().map(|code| scale * code.to_f32())
+    }
+}
+
+/// A GGUF `Q4_0` step: eight blocks of 32, each `(nibble − 8) · d`, the low nibbles first.
+struct Q40Block {
+    scales: [f32; 8],
+    codes: [u8; 128],
+}
+
+impl BlockDecoder for Q40Block {
+    const BYTES: usize = 144;
+    #[inline(always)]
+    fn prepare(block: &[u8]) -> Self {
+        let block: &[u8; 144] = block.try_into().unwrap_or(&[0; 144]);
+        let scales = std::array::from_fn(|sub| {
+            tenta_quant::fp16_to_f32(u16::from_le_bytes([block[sub * 18], block[sub * 18 + 1]]))
+        });
+        let mut codes = [0_u8; 128];
+        for sub in 0..8 {
+            codes[sub * 16..sub * 16 + 16].copy_from_slice(&block[sub * 18 + 2..sub * 18 + 18]);
+        }
+        Self { scales, codes }
+    }
+    #[inline(always)]
+    fn chunk(&self, c: usize) -> [f32; LANES] {
+        // chunk `c` is block `c / 2`'s low nibbles (even) or high nibbles (odd)
+        let sub = c / 2;
+        let codes: &[u8; LANES] = self.codes[sub * 16..sub * 16 + LANES]
+            .try_into()
+            .unwrap_or(&[0; LANES]);
+        let scale = self.scales[sub];
+        let mut out = [0.0_f32; LANES];
+        for l in 0..LANES {
+            let nibble = if c.is_multiple_of(2) {
+                codes[l] & 0x0f
+            } else {
+                codes[l] >> 4
+            };
+            out[l] = f32::from(nibble as i8 - 8) * scale;
+        }
+        out
     }
 }
 
@@ -2277,10 +2346,16 @@ mod tests {
     fn a_decode_row_is_the_same_bits_in_a_call_of_one_two_three_or_seven_tokens() {
         let (rows, columns, tokens) = (21_usize, 768_usize, 7_usize);
         let mut seed = 0x5eed_1234_9abc_def1_u64;
-        for quant in [Quant::Q4K, Quant::Q5K, Quant::Q6K, Quant::Q8] {
+        for quant in [Quant::Q4K, Quant::Q5K, Quant::Q6K, Quant::Q8, Quant::Q40] {
             let mut plane = bytes(&mut seed, rows * quant.row_bytes(columns));
             for block in plane.chunks_exact_mut(quant.block_bytes()) {
                 match quant {
+                    Quant::Q40 => {
+                        for sub in 0..8 {
+                            block[sub * 18..sub * 18 + 2]
+                                .copy_from_slice(&0x2c00_u16.to_le_bytes());
+                        }
+                    }
                     Quant::Q8 => {
                         for quarter in 0..8 {
                             block[quarter * 2..quarter * 2 + 2]
@@ -2438,9 +2513,12 @@ mod tests {
         for (columns, quants) in [
             (
                 768_usize,
-                &[Quant::Q4K, Quant::Q5K, Quant::Q6K, Quant::Q8][..],
+                &[Quant::Q4K, Quant::Q5K, Quant::Q6K, Quant::Q8, Quant::Q40][..],
             ),
-            (18 * BLOCK_ELEMENTS, &[Quant::Q5K, Quant::Q8][..]),
+            (
+                18 * BLOCK_ELEMENTS,
+                &[Quant::Q5K, Quant::Q8, Quant::Q40][..],
+            ),
         ] {
             blocked_cases(columns, quants);
         }
@@ -2468,6 +2546,12 @@ mod tests {
                         for quarter in 0..8 {
                             block[quarter * 2..quarter * 2 + 2]
                                 .copy_from_slice(&HALVES[quarter].to_le_bytes());
+                        }
+                    }
+                    Quant::Q40 => {
+                        for sub in 0..8 {
+                            block[sub * 18..sub * 18 + 2]
+                                .copy_from_slice(&HALVES[sub].to_le_bytes());
                         }
                     }
                     _ => {
@@ -2798,6 +2882,11 @@ mod tests {
                             block[quarter * 2 + 1] &= 0x3b;
                         }
                     }
+                    Quant::Q40 => {
+                        for sub in 0..8 {
+                            block[sub * 18 + 1] &= 0x3b;
+                        }
+                    }
                     Quant::F16 => {}
                 }
                 let mut whole = [0.0_f32; BLOCK_ELEMENTS];
@@ -2820,6 +2909,43 @@ mod tests {
         check::<Q5KBlock>(Quant::Q5K, &mut seed);
         check::<Q6KBlock>(Quant::Q6K, &mut seed);
         check::<Q8Block>(Quant::Q8, &mut seed);
+        check::<Q40Block>(Quant::Q40, &mut seed);
+    }
+
+    /// **A `Q4_0` step is eight GGUF blocks as llama.cpp reads them**: block `b`'s value `j` is `(q_j − 8) · d_b`, the
+    /// low nibble of byte `j` for `j < 16`, the high nibble of byte `j − 16` above.
+    ///
+    /// **Mutation caught:** the nibbles' halves swapped, the bias of eight left out or a block read at another block's
+    /// scale.
+    #[test]
+    fn a_q4_0_step_is_eight_gguf_blocks() {
+        let mut step = [0_u8; 144];
+        for sub in 0..8 {
+            // d = 2^(sub - 3): 0x3000 is 0.125 in half precision, each exponent step one more
+            step[sub * 18..sub * 18 + 2]
+                .copy_from_slice(&(0x3000_u16 + 0x0400 * sub as u16).to_le_bytes());
+            for byte in 0..16 {
+                step[sub * 18 + 2 + byte] =
+                    ((byte as u8 + sub as u8) & 0x0f) | (((15 - byte) as u8) << 4);
+            }
+        }
+        let mut values = [0.0_f32; BLOCK_ELEMENTS];
+        dequantize_q40(&step, &mut values);
+        for sub in 0..8 {
+            let d = 0.125_f32 * 2.0_f32.powi(sub as i32);
+            for j in 0..32 {
+                let q = if j < 16 {
+                    (j + sub) & 0x0f
+                } else {
+                    15 - (j - 16)
+                };
+                assert_eq!(
+                    values[sub * 32 + j],
+                    (q as f32 - 8.0) * d,
+                    "block {sub} value {j}"
+                );
+            }
+        }
     }
 
     /// The bits of sixteen NEON lanes, in lane order.

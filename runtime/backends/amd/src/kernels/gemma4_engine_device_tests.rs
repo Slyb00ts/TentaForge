@@ -558,12 +558,11 @@ fn top_two(row: &[f32]) -> (usize, usize) {
 
 /// **The engine answers each row of the CPU oracle's logits within twice the oracle's own drift on that row, and its
 /// greedy token wherever the oracle's top two are no near-tie** (the 3090's ruling of 2026-12-03 for slices 5 and 6,
-/// the near-tie tightened the same day): the oracle's drift on a row is its largest distance from the oracle runs with
-/// the last bit of every third norm value flipped, at each of the three phases of that fault
-/// (`gemma4_oracle::model_logits_with_norms_flipped`, the phases the coordinator's ruling of 2026-12-04: one phase alone
-/// under-stated E4B's drift by up to half), the definition's own sensitivity to a reduction's last bit, measured on the
-/// same rows. A row is a near-tie, reported and not failed, only where the gap between the oracle's top two logits is
-/// smaller than twice that gap's largest change under the flipped bit (the same two tokens' logits in the flipped runs);
+/// the near-tie tightened the same day): the oracle (the exact `f32` product since 2026-12-05) and its drift on a row,
+/// the largest distance from its twelve draws (`gemma4_oracle::model_logits_drawn`: the norms' last-bit fault at three
+/// phases in the exact arithmetic, then at nine patterns in AMD's declared one, `gemma4_oracle::DECLARED_ARITHMETIC`;
+/// ADR-0016 amendment of 2026-12-05, one definition for every device), measured on the same rows. A row is a near-tie, reported and not failed, only where the
+/// gap between the oracle's top two logits is smaller than twice that gap's largest change over the draws;
 /// everywhere else the greedy token is equal. Prompts of 1, 2, 8 and 64 tokens, one of 530 (past the sliding window of
 /// 512 and two tiles of 256) with four decode tokens, and the real question of [`CAPITAL_OF_FRANCE`] in the chat
 /// template with the oracle's own four greedy tokens after it, on E2B's image, on E4B's, on the 12B's and on the 31B's. The products are the dense engine's over half-precision activations (the amendment's slice 5 row as
@@ -581,15 +580,22 @@ fn the_engine_answers_the_cpu_oracle_within_its_tolerance() {
 fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
     let image = Image::read(model);
     let mut engine = image.engine(context, POOL);
-    // the oracle, or (`Some(phase)`) the oracle with its norms' fault at that phase
+    // the oracle, or (`Some(draw)`) one draw of its drift (`gemma4_oracle::model_logits_drawn`)
     let oracle = |prompt: &[u32], decodes: &[u32], flipped: Option<usize>| {
         let (metadata, constants, weights) = (&image.metadata, &image.constants, &image.weights);
         match flipped {
             None => {
                 gemma4_oracle::model_logits(metadata, constants, weights, 2048, prompt, decodes)
             }
-            Some(phase) => gemma4_oracle::model_logits_with_norms_flipped(
-                metadata, constants, weights, 2048, prompt, decodes, phase,
+            Some(draw) => gemma4_oracle::model_logits_drawn(
+                metadata,
+                constants,
+                weights,
+                2048,
+                prompt,
+                decodes,
+                draw,
+                gemma4_oracle::declared_arithmetic_of("amd").expect("amd's declared arithmetic"),
             ),
         }
         .expect("the oracle")
@@ -614,8 +620,8 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
     for (name, prompt, decodes) in &cases {
         let got = seat_rows(&mut engine, prompt, prompt.len(), decodes);
         let want = oracle(prompt, decodes, None);
-        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
-            .map(|phase| oracle(prompt, decodes, Some(phase)))
+        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+            .map(|draw| oracle(prompt, decodes, Some(draw)))
             .collect();
         for (row, (got, want)) in got.iter().zip(&want).enumerate() {
             assert!(
@@ -624,7 +630,7 @@ fn engine_answers_the_oracle(context: &NativeContext, model: &str) {
             );
             let (first, second) = top_two(want);
             let gap = f64::from(want[first]) - f64::from(want[second]);
-            // the oracle's drift and its gap's change: the largest of the fault's three phases
+            // the oracle's drift and its gap's change: the largest of the twelve draws
             let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
                 (0.0_f64, 0.0_f64),
                 |(drift, change), drifted| {

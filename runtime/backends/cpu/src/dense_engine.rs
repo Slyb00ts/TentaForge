@@ -1196,6 +1196,7 @@ impl DenseProgram {
                 context,
                 scale,
                 infinite_score_is_nan: false,
+                weights_in_half: false,
                 scores: &mut scores,
                 accumulator: &mut result,
             });

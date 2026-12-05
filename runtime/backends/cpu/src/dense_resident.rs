@@ -467,15 +467,7 @@ pub(crate) fn seal(
 ) -> Result<SealedDense, CpuResidentError> {
     let widths = declared_shape(&snapshot.shape)?;
     let mut program = DenseProgram::new(metadata, constants).map_err(|e| invalid(e.to_string()))?;
-    // the Gemma 4 oracle computes the dense decoder's one product, the integer one: its `Q4_0` planes have no exact
-    // `f32` product here
-    if program.gemma4.is_some() && compute == crate::encoder_int::Compute::Exact {
-        return Err(CpuResidentError::unsupported(
-            "the CPU Gemma 4 decoder computes the integer product alone (activations in Q8 blocks against the \
-             file's Q4_0 and Q6_K codes); a plan that asks the exact f32 product (`--prompt-precision exact`) is \
-             refused for it",
-        ));
-    }
+    // the plan's one product for the whole program: a Gemma 4 program's `Q4_0` planes read the exact one as `Quant::Q40`
     program.compute = compute;
     if program.layers() as u64 != widths.layers
         || program.hidden as u64 != widths.hidden

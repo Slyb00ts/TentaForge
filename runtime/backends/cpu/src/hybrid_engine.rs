@@ -351,6 +351,7 @@ impl HybridPlane {
             Quant::Q6K => 8,
             Quant::Q5K => tenta_core_types::encoding_code::Q5_K_RESIDENT,
             Quant::Q8 | Quant::F16 => 6,
+            Quant::Q40 => tenta_core_types::encoding_code::Q4_0_SOURCE,
         };
         (
             crate::encoder_int::PlaneGeometry {
@@ -373,7 +374,7 @@ impl HybridPlane {
             Quant::Q4K => Some(IntFormat::Q4),
             Quant::Q5K => Some(IntFormat::Q5),
             Quant::Q6K => Some(IntFormat::Q6),
-            Quant::Q8 => Some(IntFormat::Q8),
+            Quant::Q8 | Quant::Q40 => Some(IntFormat::Q8),
             Quant::F16 => None,
         }
     }

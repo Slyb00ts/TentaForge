@@ -494,6 +494,7 @@ fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest
             context: CONTEXT,
             scale: 1.0,
             infinite_score_is_nan: rule,
+            weights_in_half: false,
             scores: &mut scores,
             accumulator: &mut result,
         });
@@ -519,8 +520,10 @@ fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest
     }
 }
 
-/// **The oracle's own last-bit spread**: each Gemma 4 file's logits (E2B, then E4B, slice 9, then the 12B) with the last bit of every
-/// third norm value flipped, at each of the fault's three phases (the largest is a row's drift, 2026-12-04), against
+/// **The oracle's own drift**: each Gemma 4 file's logits (E2B, then E4B, slice 9, then the 12B) at each of the drift's
+/// twelve draws in each declared arithmetic (`gemma4_oracle::model_logits_drawn`: the norms' last-bit fault at three
+/// phases in the exact arithmetic, then at nine patterns in the declared one; the largest is a row's drift, ADR-0016
+/// amendment of 2026-12-05), against
 /// the oracle's own, as a relative error to a row's largest magnitude, and whether any
 /// greedy token moves; prompts of 1 and 8 tokens, and one of 530 with four decode tokens (the same tokens as AMD's card
 /// check). A GPU's logits are held within twice the widest figure (`evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`,
@@ -618,30 +621,35 @@ fn oracle_drift_of(name: &str, path: &str) {
             &metadata, &constants, &weights, 2048, &prompt, &decodes,
         )
         .expect("the oracle");
-        // a row's drift is the largest of the fault's three phases
-        let (mut worst, mut greedy_differing) = (0.0_f64, 0);
-        for phase in 0..crate::gemma4_oracle::NORM_FLIP_PHASES {
-            let got = crate::gemma4_oracle::model_logits_with_norms_flipped(
-                &metadata, &constants, &weights, 2048, &prompt, &decodes, phase,
-            )
-            .expect("the oracle");
-            for (got, want) in got.iter().zip(&want) {
-                let largest = want
-                    .iter()
-                    .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
-                let error = got
-                    .iter()
-                    .zip(want)
-                    .map(|(got, want)| f64::from(*got - *want).abs())
-                    .fold(0.0_f64, f64::max)
-                    / largest;
-                worst = worst.max(error);
-                greedy_differing += usize::from(argmax(got) != argmax(want));
+        // a row's drift is the largest of its draws
+        for arithmetic in [
+            crate::gemma4_oracle::DeclaredArithmetic::Halves,
+            crate::gemma4_oracle::DeclaredArithmetic::IntegerProducts,
+        ] {
+            let (mut worst, mut greedy_differing) = (0.0_f64, 0);
+            for draw in 0..crate::gemma4_oracle::DRIFT_DRAWS {
+                let got = crate::gemma4_oracle::model_logits_drawn(
+                    &metadata, &constants, &weights, 2048, &prompt, &decodes, draw, arithmetic,
+                )
+                .expect("the oracle");
+                for (got, want) in got.iter().zip(&want) {
+                    let largest = want
+                        .iter()
+                        .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
+                    let error = got
+                        .iter()
+                        .zip(want)
+                        .map(|(got, want)| f64::from(*got - *want).abs())
+                        .fold(0.0_f64, f64::max)
+                        / largest;
+                    worst = worst.max(error);
+                    greedy_differing += usize::from(argmax(got) != argmax(want));
+                }
             }
+            println!(
+                "gemma4_oracle_drift file={name} arithmetic={arithmetic:?} prompt={length} decodes={} worst_relative={worst:.3e} greedy_differing={greedy_differing}",
+                decodes.len()
+            );
         }
-        println!(
-            "gemma4_oracle_drift file={name} prompt={length} decodes={} worst_relative={worst:.3e} greedy_differing={greedy_differing}",
-            decodes.len()
-        );
     }
 }

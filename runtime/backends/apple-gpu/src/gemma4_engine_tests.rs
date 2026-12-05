@@ -52,9 +52,10 @@ const CUT_PROMPTS: [usize; 2] = [2_560, 8_450];
 
 /// **The bound of a row against the oracle's, as a factor of the oracle's own drift on that row** (the coordinator's
 /// ruling of 2026-12-03, NVIDIA's `DRIFT_FACTOR`): a row's largest absolute difference over that row's largest oracle
-/// magnitude, within twice the same measure of the oracle against itself with the last bit of every third value its
-/// norms answer flipped (`gemma4_oracle::model_logits_with_norms_flipped`), the largest of the fault's three phases
-/// (2026-12-04).
+/// magnitude, within twice the same measure of the oracle (the exact `f32` product) against its twelve drift draws
+/// (`gemma4_oracle::model_logits_drawn`: the norms' last-bit fault at three phases in the exact arithmetic, then at nine
+/// patterns in the Apple GPU's declared one, `gemma4_oracle::DECLARED_ARITHMETIC`), the largest of them (ADR-0016
+/// amendment of 2026-12-05).
 const DRIFT_FACTOR: f32 = 2.0;
 
 /// The real-text prompt of the ruling (E2B's tokens of a short English sentence, the beginning of text first).
@@ -330,7 +331,7 @@ fn run(
 
 /// **E2B's logits against the CPU oracle within twice its own drift**: three random prompts (7, 40 and 544 tokens, the
 /// last past the window and cut at the engine's pass of 512) and [`TEXT_PROMPT`], twelve greedy decode steps each. The
-/// oracle's drift is measured on every row (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest
+/// oracle's drift is measured on every row (`gemma4_oracle::model_logits_drawn`, the largest of twelve draws: relative, its largest
 /// absolute difference over the row's largest magnitude; and the change of its top-two gap) and printed beside the
 /// prompt. Every row's relative difference is within [`DRIFT_FACTOR`] times the oracle's drift on that row; a row is a
 /// near-tie, reported and not failed, only where the oracle's top-two gap is less than [`DRIFT_FACTOR`] times the
@@ -361,6 +362,15 @@ fn gemma4_e4b_answers_the_oracle_within_twice_its_drift() {
 #[ignore = "opens the Metal device"]
 fn gemma4_12b_answers_the_oracle_within_twice_its_drift() {
     let Some(image) = Image::g12b() else { return };
+    answers_the_oracle_within_twice_its_drift(image);
+}
+
+/// [`gemma4_e2b_answers_the_oracle_within_twice_its_drift`] on the 31B (60 layers of 5,376, 32 query heads over
+/// sixteen sliding key heads and four full, a full layer's values its keys' projection, no per-layer input).
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_answers_the_oracle_within_twice_its_drift() {
+    let Some(image) = Image::g31b() else { return };
     answers_the_oracle_within_twice_its_drift(image);
 }
 
@@ -407,19 +417,21 @@ fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
             &fed,
         )
         .expect("the oracle");
-        // a row's drift is the largest of the norms' fault's three phases (2026-12-04)
-        let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
-            .map(|phase| {
-                gemma4_oracle::model_logits_with_norms_flipped(
+        // a row's drift is the largest of the oracle's twelve draws (ADR-0016 amendment of 2026-12-05)
+        let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+            .map(|draw| {
+                gemma4_oracle::model_logits_drawn(
                     &image.metadata,
                     &image.constants,
                     &image.weights,
                     window,
                     prompt,
                     &fed,
-                    phase,
+                    draw,
+                    gemma4_oracle::declared_arithmetic_of("apple-gpu")
+                        .expect("apple-gpu's declared arithmetic"),
                 )
-                .expect("the oracle with a norm's last bit flipped")
+                .expect("a draw of the oracle's drift")
             })
             .collect();
         assert_eq!(rows.len(), oracle.len(), "prompt {index}: the rows");

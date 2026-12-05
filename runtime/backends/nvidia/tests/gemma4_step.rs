@@ -68,8 +68,9 @@ const CUT_PASS: usize = 1_536;
 /// coordinator's ruling of 2026-12-03, `evidence/TF-P02-104/nvidia-gemma4-oracle-drift-bound-20261203.md`; until then a
 /// fixed 1.08e-1, twice the widest drift on random tokens, `evidence/TF-P02-104/gemma4-amd-oracle-drift-20261202.md`): a
 /// row's largest absolute difference over that row's largest oracle magnitude, within twice the same measure of the
-/// oracle against itself with the last bit of every third value its norms answer flipped
-/// (`gemma4_oracle::model_logits_with_norms_flipped`). Every product, norm, gather and the head are the oracle's
+/// oracle (the exact `f32` product since 2026-12-05) against its twelve drift draws (`gemma4_oracle::model_logits_drawn`:
+/// the norms' last-bit fault at three phases in the exact arithmetic, then at nine patterns in NVIDIA's declared one,
+/// its integer products, `gemma4_oracle::DECLARED_ARITHMETIC`; ADR-0016 amendment of 2026-12-05). Every product, norm, gather and the head are the oracle's
 /// bits on their own inputs; the split attention sums in a tree of tiles where the oracle sums in lanes, and a
 /// difference in its output moves the next product's `Q8` activation codes across a rounding edge, as a norm's last bit
 /// does in the oracle, so a row the oracle itself moves far may move the card as far.
@@ -410,8 +411,9 @@ fn run(
 /// three random prompts (7, 40 and 544
 /// tokens, the last past the window) and [`TEXT_PROMPT`], twelve decode steps each, under the architecture's default
 /// accumulators (half on sm_86, single on sm_121a) and the single ones. The oracle's own drift is measured on
-/// every row of every prompt (`gemma4_oracle::model_logits_with_norms_flipped`: relative, its largest absolute difference over the row's
-/// largest magnitude; and the change of its top-two gap, the same two tokens' gap in the flipped run) and printed
+/// every row of every prompt (`gemma4_oracle::model_logits_drawn`, the largest of its twelve draws: relative, its largest
+/// absolute difference over the row's largest magnitude; and the change of its top-two gap, the same two tokens' gap in
+/// the draw) and printed
 /// beside the prompt. By the coordinator's
 /// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within
 /// [`DRIFT_FACTOR`] times the oracle's relative drift on that row; a row is a near-tie, reported and not failed, only
@@ -473,19 +475,21 @@ fn logits_answer_the_oracle(card: &Arc<Card>, model: &'static str) {
                     &fed,
                 )
                 .expect("the oracle");
-                // a row's drift is the largest of the norms' fault's three phases (2026-12-04)
-                let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::NORM_FLIP_PHASES)
-                    .map(|phase| {
-                        gemma4_oracle::model_logits_with_norms_flipped(
+                // a row's drift is the largest of the oracle's twelve draws (ADR-0016 amendment of 2026-12-05)
+                let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+                    .map(|draw| {
+                        gemma4_oracle::model_logits_drawn(
                             &image.metadata,
                             &image.constants,
                             &image.weights,
                             MAX_BLOCKS * 16,
                             prompt,
                             &fed,
-                            phase,
+                            draw,
+                            gemma4_oracle::declared_arithmetic_of("nvidia")
+                                .expect("nvidia's declared arithmetic"),
                         )
-                        .expect("the oracle with a norm's last bit flipped")
+                        .expect("a draw of the oracle's drift")
                     })
                     .collect();
                 let drift: Vec<(f32, f32)> = oracle

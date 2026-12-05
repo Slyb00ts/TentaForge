@@ -31,8 +31,10 @@
 //!
 //! **Products.** Every matrix is read in its file encoding: `Q4_0` and `Q6_K` by the integer product (each row's
 //! activations quantised to `Q8` blocks, 32 values for `Q4_0`, 256 for `Q6_K`; [`crate::encoder_int`]), the `F16`
-//! projection by the exact `f32` product. The dense decoder's rule is one product for a whole program, the integer one;
-//! a plan that asks the exact `f32` product for the `Q4_0` planes is refused by name at the seal.
+//! projection by the exact `f32` product. The dense decoder's rule is one product for a whole program: the integer one
+//! by default, the exact `f32` one for every plane under `--prompt-precision exact` (`Compute::Exact`, `Quant::Q40` for
+//! the `Q4_0` planes); the oracle a GPU is held to steps the exact one (the coordinator's ruling of 2026-12-05: a
+//! reference no noisier than the device under test).
 //!
 //! **The prefill skip (decision 7).** The layers past the last owning one write no state, so a wave carries through them
 //! only the rows whose output is read: the last row of a run that asks for its logits. A wave that reads none stops at
@@ -634,7 +636,7 @@ impl DenseProgram {
             epsilon,
             frequencies: Vec::new(),
             isa: Isa::detect(),
-            // the dense decoder's one product: the integer one (the seal refuses a plan that asks the exact one)
+            // the dense decoder's one product: the integer one unless the seal's plan asks the exact one
             compute: Compute::Int,
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
@@ -673,15 +675,62 @@ impl Gemma4Body {
         self.copied
     }
 
-    /// **Several integer products of one input as one pool step**: the input quantised once for each activation class
-    /// the planes read (`Q8` blocks of 32 for `Q4_0`, of 256 for `Q6_K`), the answers token-major into `outs`.
+    /// **Several products of one input**, the answers token-major into `outs`, by the program's one product: the
+    /// integer one as one pool step, the input quantised once for each activation class the planes read (`Q8` blocks of
+    /// 32 for `Q4_0`, of 256 for `Q6_K`); or, under `Compute::Exact` (`--prompt-precision exact`, the oracle's), the
+    /// exact `f32` product of `dense_kernels` over each plane's dequantised rows, its sixteen lanes and fixed tree.
     fn products(
+        program: &DenseProgram,
         weights: &[u8],
         planes: &[&Plane],
         input: &[f32],
         count: usize,
         outs: &mut [&mut Vec<f32>],
     ) -> io::Result<()> {
+        if program.compute == Compute::Exact {
+            #[cfg(feature = "drift-control")]
+            let halved: Vec<f32>;
+            #[cfg(feature = "drift-control")]
+            let input = if crate::gemma4_oracle::declared_halves() {
+                halved = input
+                    .iter()
+                    .map(|value| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value)))
+                    .collect();
+                halved.as_slice()
+            } else {
+                input
+            };
+            for (plane, out) in planes.iter().zip(outs.iter_mut()) {
+                let quant = match plane.geometry.encoding {
+                    Q4_0_SOURCE => Quant::Q40,
+                    GEMMA4_Q6_K => Quant::Q6K,
+                    GEMMA4_F16 => Quant::F16,
+                    _ => {
+                        return Err(invalid(
+                            "a Gemma 4 plane in an encoding the exact product does not read",
+                        ));
+                    }
+                };
+                let cells = count * plane.rows();
+                let scratch: Vec<std::sync::atomic::AtomicU32> = (0..cells)
+                    .map(|_| std::sync::atomic::AtomicU32::new(0))
+                    .collect();
+                product(
+                    program.isa,
+                    quant,
+                    plane.bytes(weights)?,
+                    plane.rows(),
+                    plane.columns(),
+                    input,
+                    count,
+                    &scratch,
+                );
+                out.clear();
+                out.resize(cells, 0.0);
+                read_out(&scratch, out);
+            }
+            return Ok(());
+        }
         let columns = planes.first().map_or(0, |plane| plane.columns());
         let mut quantised: Vec<(IntFormat, Activations)> = Vec::with_capacity(2);
         for plane in planes {
@@ -730,10 +779,8 @@ impl Gemma4Body {
             );
         });
         #[cfg(feature = "drift-control")]
-        if let Some(phase) = crate::gemma4_oracle::NORM_LAST_BIT_FLIPPED.get() {
-            for value in out.iter_mut().skip(phase).step_by(3) {
-                *value = f32::from_bits(value.to_bits() ^ 1);
-            }
+        if let Some(pattern) = crate::gemma4_oracle::NORM_LAST_BIT_FLIPPED.get() {
+            crate::gemma4_oracle::flip_last_bits(&mut out, pattern);
         }
         out
     }
@@ -820,6 +867,22 @@ impl Gemma4Body {
             .map(|row| visible_positions(row.1, window))
             .max()
             .unwrap_or(1);
+        // the declared precision (the oracle's drift draws, `gemma4_oracle::model_logits_drawn`): the query once in half before its scores,
+        // the weights once in half before they weigh the values
+        #[cfg(feature = "drift-control")]
+        let declared = crate::gemma4_oracle::declared_halves();
+        #[cfg(not(feature = "drift-control"))]
+        let declared = false;
+        let halved_query: Vec<f32>;
+        let query = if declared {
+            halved_query = query
+                .iter()
+                .map(|value| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value)))
+                .collect();
+            halved_query.as_slice()
+        } else {
+            query
+        };
         let mut lease = WorkerPool::global().lease_for_rows(
             rows.len()
                 .saturating_mul(heads)
@@ -856,6 +919,7 @@ impl Gemma4Body {
                 context,
                 scale: 1.0,
                 infinite_score_is_nan: true,
+                weights_in_half: declared,
                 scores: &mut scores,
                 accumulator: &mut result,
             });
@@ -994,6 +1058,7 @@ impl Gemma4Body {
             let normed = self.normed(&state, &layer.attention_norm);
             match &layer.key_value {
                 Some((key_plane, Some(value_plane), _)) => Self::products(
+                    program,
                     weights,
                     &[&layer.query, key_plane, value_plane],
                     &normed,
@@ -1002,6 +1067,7 @@ impl Gemma4Body {
                 )?,
                 Some((key_plane, None, _)) => {
                     Self::products(
+                        program,
                         weights,
                         &[&layer.query, key_plane],
                         &normed,
@@ -1011,7 +1077,14 @@ impl Gemma4Body {
                     // values read from the keys: the key projection before its norm and rotary
                     value.clone_from(&key);
                 }
-                None => Self::products(weights, &[&layer.query], &normed, n, &mut [&mut query])?,
+                None => Self::products(
+                    program,
+                    weights,
+                    &[&layer.query],
+                    &normed,
+                    n,
+                    &mut [&mut query],
+                )?,
             }
             each_row(&mut query, queries, &|row, to| {
                 let mut normed = vec![0.0_f32; head];
@@ -1078,6 +1151,7 @@ impl Gemma4Body {
                 layer.sliding.then_some(self.window),
             )?;
             Self::products(
+                program,
                 weights,
                 &[&layer.output],
                 &attended,
@@ -1088,6 +1162,7 @@ impl Gemma4Body {
             capture(&state, &current, &mut layer_rows);
             let normed = self.normed(&state, &layer.feed_forward_norm);
             Self::products(
+                program,
                 weights,
                 &[&layer.gate, &layer.up],
                 &normed,
@@ -1101,13 +1176,27 @@ impl Gemma4Body {
                     *value = gelu_tanh(*value) * *up;
                 }
             });
-            Self::products(weights, &[&layer.down], &gate, n, &mut [&mut projected])?;
+            Self::products(
+                program,
+                weights,
+                &[&layer.down],
+                &gate,
+                n,
+                &mut [&mut projected],
+            )?;
             capture(&projected, &current, &mut layer_rows);
             self.add_normed(&mut state, &projected, &layer.post_feed_forward_norm);
             // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added
             if let Some((input_gate, projection, post_norm)) = &layer.per_layer_input {
                 let mut gated = Vec::new();
-                Self::products(weights, &[input_gate], &state, n, &mut [&mut gated])?;
+                Self::products(
+                    program,
+                    weights,
+                    &[input_gate],
+                    &state,
+                    n,
+                    &mut [&mut gated],
+                )?;
                 let per_layer = self.per_layer;
                 each_row(&mut gated, per_layer, &|row, to| {
                     let input = &inputs[row * width + ordinal * per_layer..][..per_layer];
@@ -1115,7 +1204,14 @@ impl Gemma4Body {
                         *value = gelu_tanh(*value) * *input;
                     }
                 });
-                Self::products(weights, &[projection], &gated, n, &mut [&mut projected])?;
+                Self::products(
+                    program,
+                    weights,
+                    &[projection],
+                    &gated,
+                    n,
+                    &mut [&mut projected],
+                )?;
                 self.add_normed(&mut state, &projected, post_norm);
             }
             for value in &mut state {
@@ -1139,6 +1235,7 @@ impl Gemma4Body {
             let finals = self.normed(&gather(&state, hidden, &places), &self.output_norm);
             let mut all = Vec::new();
             Self::products(
+                program,
                 weights,
                 &[&self.embedding],
                 &finals,

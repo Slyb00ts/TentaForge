@@ -648,6 +648,9 @@ pub(crate) struct Attend<'a> {
     /// propagates to the row, never a weight of zero; every score here is a visible position's, a masked one is not
     /// scored). Finite scores keep their bits.
     pub(crate) infinite_score_is_nan: bool,
+    /// **The weights rounded once to half precision before they weigh the values** (the Gemma 4 oracle's declared step:
+    /// what a GPU's `P·V` over a half tile reads); the softmax's total stays the `f32` sum.
+    pub(crate) weights_in_half: bool,
     pub(crate) scores: &'a mut [f32],
     pub(crate) accumulator: &'a mut [f32],
 }
@@ -739,6 +742,11 @@ impl Attend<'_> {
             negative_infinity_to_nan(scores);
         }
         let total = softmax(scores);
+        if self.weights_in_half {
+            for score in scores.iter_mut() {
+                *score = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*score));
+            }
+        }
         let accumulator = &mut self.accumulator[..width];
         lane_values(
             lane,
@@ -2602,6 +2610,7 @@ impl Run<'_> {
                             context: position[token] + 1,
                             scale,
                             infinite_score_is_nan: false,
+                            weights_in_half: false,
                             scores: own_scores,
                             accumulator: &mut *accumulator,
                         });

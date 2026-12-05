@@ -303,7 +303,10 @@ pub fn per_layer_inputs(
 /// **The logits of one seat stepped by the CPU's Gemma 4 engine**: the program of `metadata` and `constants` over the
 /// weights arena `weights`, a seat of `capacity` positions, the prompt in one step and then every decode token alone;
 /// answers the logits row of the prompt's last token, then one a decode token. The same program, seat and words the
-/// CPU engine serves by: a GPU backend's whole step is held to it within a stated tolerance.
+/// CPU engine serves by under `--prompt-precision exact`: every plane by the exact `f32` product (the dequantised rows
+/// against `f32` activations, sixteen lanes and the fixed tree), never the integer one, whose `Q8` activation blocks
+/// put each product 1e-3 to 5e-3 off the exact one on the 31B (the coordinator's ruling of 2026-12-05; a GPU's
+/// half-precision activations put it 1e-4 off). A GPU backend's whole step is held to it within a stated tolerance.
 ///
 /// # Errors
 ///
@@ -321,7 +324,13 @@ pub fn model_logits(
             "the oracle's logits read a Gemma 4 image and a prompt of one token or more",
         ));
     }
-    let program = crate::dense_engine::DenseProgram::new(metadata, constants)?;
+    let mut program = crate::dense_engine::DenseProgram::new(metadata, constants)?;
+    // the exact `f32` product: a reference no noisier than the device it holds (the coordinator's ruling of 2026-12-05)
+    program.compute = crate::encoder_int::Compute::Exact;
+    #[cfg(feature = "drift-control")]
+    if INTEGER_PRODUCTS.get() {
+        program.compute = crate::encoder_int::Compute::Int;
+    }
     program.admit_arena(weights.len())?;
     let mut seat = program.seat(capacity)?;
     let mut rows = Vec::with_capacity(1 + decodes.len());
@@ -343,46 +352,146 @@ pub fn model_logits(
 
 #[cfg(feature = "drift-control")]
 thread_local! {
-    /// **The drift control's fault**: while set on the stepping thread to a phase `p`, the last bit of every third value
-    /// the engine's norms answer from the `p`-th (`Gemma4Body::normed`: the attention, feed-forward and final norms) is
-    /// flipped.
+    /// **The drift control's fault**: while set on the stepping thread to a pattern, the last bit of the values that
+    /// pattern picks among those the engine's norms answer (`Gemma4Body::normed`: the attention, feed-forward and final
+    /// norms) is flipped ([`flip_last_bits`]).
     pub(crate) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// **The phases of the drift control's fault**: every third value from the first, the second or the third. A row's
-/// drift is the largest of the three runs' (the ADR-0016 amendment's oracle line as amended on 2026-12-04): one phase
-/// alone under-states it, by up to half on E4B.
+#[cfg(feature = "drift-control")]
+thread_local! {
+    /// **The declared halves**: while set on the stepping thread, every exact product reads its activations rounded once
+    /// to half precision, every attention its query once in half before the scores and its weights once in half before
+    /// they weigh the values (what the half tiles of AMD and the Apple GPU compute).
+    static DECLARED_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "drift-control")]
+thread_local! {
+    /// **The declared integer products**: while set on the stepping thread, the oracle steps the integer product (`Q8`
+    /// activation blocks against the weights' own codes, NVIDIA's `Q4_0` products) in place of the exact one.
+    static INTEGER_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the stepping thread runs a draw of the declared halves ([`model_logits_drawn`]).
+#[cfg(feature = "drift-control")]
+pub(crate) fn declared_halves() -> bool {
+    DECLARED_HALVES.get()
+}
+
+/// **The arithmetic a device declares for Gemma 4** (ADR-0016 amendment of 2026-12-05): what its products and its
+/// attention round, which the oracle's drift draws repeat.
+#[cfg(feature = "drift-control")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclaredArithmetic {
+    /// Every product's activations once in half against weights the half holds (`half(q - 8) · d`), sums in `f32`; the
+    /// attention's query once in half before `Q·K`, its weights once in half before `P·V`.
+    Halves,
+    /// The integer product: activations in `Q8` blocks of 32 with an `f32` scale against the weights' own codes, the
+    /// scales applied in `f32`. The roundings of NVIDIA's attention are not yet part of it.
+    IntegerProducts,
+}
+
+/// **Each backend's declared arithmetic** (one rule, the drift's draws are the arithmetic the device declares; read from
+/// each backend's kernels: AMD's `asm/q4_0_gemm_f16*_gfx1201_v1.s`, the Apple GPU's `kernels_mpp.metal`, NVIDIA's
+/// `kquant_gemm.rs` and `q4_0_gemm.rs`).
+#[cfg(feature = "drift-control")]
+pub const DECLARED_ARITHMETIC: [(&str, DeclaredArithmetic); 3] = [
+    ("amd", DeclaredArithmetic::Halves),
+    ("apple-gpu", DeclaredArithmetic::Halves),
+    ("nvidia", DeclaredArithmetic::IntegerProducts),
+];
+
+/// The declared arithmetic of the backend `name` in [`DECLARED_ARITHMETIC`]; `None` for a backend the table does not
+/// list (a device is held to the oracle only once its arithmetic is written there).
+#[cfg(feature = "drift-control")]
+#[must_use]
+pub fn declared_arithmetic_of(name: &str) -> Option<DeclaredArithmetic> {
+    DECLARED_ARITHMETIC
+        .iter()
+        .find(|(backend, _)| *backend == name)
+        .map(|(_, arithmetic)| *arithmetic)
+}
+
+/// **The phases of the norms' fault**: the last bit of every third value from the first, the second or the third.
 #[cfg(feature = "drift-control")]
 pub const NORM_FLIP_PHASES: usize = 3;
 
-/// **The oracle's own drift at a phase**: [`model_logits`] with the last bit of every third value its norms answer
-/// flipped, from the `phase`-th (below [`NORM_FLIP_PHASES`]). A GPU's logits of a row are held within twice this row's
-/// largest distance from [`model_logits`]'s over the phases, and its greedy token to the oracle's wherever the oracle's
-/// top two lie farther apart than twice the largest change of that gap (ADR-0016 amendment of 2026-12-02, the 3090's
-/// ruling of 2026-12-03, the phases of 2026-12-04).
+/// **The patterns of the norms' fault the declared arithmetic is drawn under**: the three phases, then six patterns a
+/// hash picks (fixed seeds, so the draws are the same bits on every run).
+#[cfg(feature = "drift-control")]
+pub const DECLARED_PATTERNS: usize = 9;
+
+/// **The draws of the oracle's drift**: each phase of the norms' fault in the exact arithmetic, then each of
+/// [`DECLARED_PATTERNS`] in the device's declared arithmetic (the ADR-0016 amendment of 2026-12-05).
+#[cfg(feature = "drift-control")]
+pub const DRIFT_DRAWS: usize = NORM_FLIP_PHASES + DECLARED_PATTERNS;
+
+/// **The norms' fault under a pattern**: patterns 0 to 2 flip the last bit of every third value from that one; a later
+/// pattern flips each value a hash of the pattern and the value's place picks, one in three on average.
+#[cfg(feature = "drift-control")]
+pub(crate) fn flip_last_bits(values: &mut [f32], pattern: usize) {
+    for (at, value) in values.iter_mut().enumerate() {
+        let picked = if pattern < NORM_FLIP_PHASES {
+            at % NORM_FLIP_PHASES == pattern
+        } else {
+            let mut hash =
+                ((pattern as u64) << 32) ^ (at as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            hash ^= hash >> 31;
+            hash.is_multiple_of(3)
+        };
+        if picked {
+            *value = f32::from_bits(value.to_bits() ^ 1);
+        }
+    }
+}
+
+/// **One draw of the oracle's drift** (below [`DRIFT_DRAWS`]): [`model_logits`] with the norms' fault
+/// ([`flip_last_bits`]) at phase `draw` for the first [`NORM_FLIP_PHASES`] draws, in the exact arithmetic; from there
+/// on under pattern `draw - NORM_FLIP_PHASES` in the arithmetic the device declares ([`DeclaredArithmetic`]).
+///
+/// **The bound a device is held to** (ADR-0016 amendment of 2026-12-05, one definition for every device and model): a
+/// row within twice its largest distance from [`model_logits`]' over the draws, and its greedy token the oracle's
+/// wherever the oracle's top two lie farther apart than twice the largest change of that gap over the draws. One draw is
+/// one sample of how a rounding's errors fall, which a row that amplifies its input (Gemma 4 E2B's text prompt at
+/// layers 8 to 13) scatters over an order of magnitude; nine declared patterns hold that row's estimate where 57 draws
+/// put it, at a median growth of the other rows' drift of 1.10 over six draws.
 ///
 /// # Errors
 ///
-/// As [`model_logits`].
+/// As [`model_logits`]; a draw past [`DRIFT_DRAWS`].
 #[cfg(feature = "drift-control")]
-pub fn model_logits_with_norms_flipped(
+#[allow(clippy::too_many_arguments)]
+pub fn model_logits_drawn(
     metadata: &tenta_execution_artifact::ResidentMetadata,
     constants: &[u8],
     weights: &[u8],
     capacity: usize,
     prompt: &[u32],
     decodes: &[u32],
-    phase: usize,
+    draw: usize,
+    arithmetic: DeclaredArithmetic,
 ) -> io::Result<Vec<Vec<f32>>> {
-    if phase >= NORM_FLIP_PHASES {
+    if draw >= DRIFT_DRAWS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a drift phase past the three",
+            "a drift draw past the oracle's draws",
         ));
     }
-    NORM_LAST_BIT_FLIPPED.set(Some(phase));
+    let declared = draw >= NORM_FLIP_PHASES;
+    NORM_LAST_BIT_FLIPPED.set(Some(if declared {
+        draw - NORM_FLIP_PHASES
+    } else {
+        draw
+    }));
+    DECLARED_HALVES.set(declared && arithmetic == DeclaredArithmetic::Halves);
+    INTEGER_PRODUCTS.set(declared && arithmetic == DeclaredArithmetic::IntegerProducts);
     let rows = model_logits(metadata, constants, weights, capacity, prompt, decodes);
     NORM_LAST_BIT_FLIPPED.set(None);
+    DECLARED_HALVES.set(false);
+    INTEGER_PRODUCTS.set(false);
     rows
 }
 

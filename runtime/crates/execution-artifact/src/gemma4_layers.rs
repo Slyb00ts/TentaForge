@@ -27,7 +27,7 @@
 //! (`tenta run`, a prompt within one pass). The CPU writes the runs a wave answers and the Apple GPU every run of its
 //! pass, so a pass of several requests or a prompt cut into several passes numbers its files differently on each, and
 //! the comparison says it found no pass or holds two different passes against each other. The drift of the oracle itself is the
-//! engine test's (`model_logits_with_norms_flipped`), not printed here.
+//! engine test's (`gemma4_oracle::model_logits_drawn`), not printed here.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
