@@ -38,6 +38,27 @@ const EXPORTS: &[(&str, &str)] = &[
     ),
     ("onnx/buffalo_s/det_500m.onnx", "scrfd"),
     ("onnx/hsemotion/enet_b0_8_best_afew.onnx", "hsemotion"),
+    (
+        "supertonic-3/onnx/duration_predictor.onnx",
+        "supertonic-duration",
+    ),
+    (
+        "supertonic-3/onnx/text_encoder.onnx",
+        "supertonic-text-encoder",
+    ),
+    (
+        "supertonic-3/onnx/vector_estimator.onnx",
+        "supertonic-vector-estimator",
+    ),
+    ("supertonic-3/onnx/vocoder.onnx", "supertonic-vocoder"),
+];
+
+/// The classes of [`EXPORTS`] the host loads as they were exported (Supertonic-3's four graphs): no profile, no form.
+const SERVED_AS_EXPORTED: &[&str] = &[
+    "supertonic-duration",
+    "supertonic-text-encoder",
+    "supertonic-vector-estimator",
+    "supertonic-vocoder",
 ];
 
 /// The export a test rewrites: YOLO11n face (a Concat, strided Convs, Reshapes on initializer shapes, Sigmoids).
@@ -115,6 +136,12 @@ fn forms_of(name: &str, family: &str, bytes: &[u8], unlisted: &mut Vec<String>) 
         if found != PPOCR_REC_PICK_STRUCTURE {
             unlisted.push(format!("{family} pick {}", hex(&found)));
         }
+        return;
+    }
+    if SERVED_AS_EXPORTED.contains(&family) {
+        // a speech graph is loaded as it was exported: the host makes no form of it, and no detector profile claims it
+        let structure = GraphStructure::read(&bytes).expect("the structure");
+        assert_eq!(served_by(&structure, PROFILES), None, "{name}");
         return;
     }
     let profile = PROFILES

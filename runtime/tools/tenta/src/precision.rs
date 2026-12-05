@@ -1124,9 +1124,23 @@ pub(crate) enum SpeechOperands {
 /// pairs on the MatMuls too since 2026-12-04 (ADR-0050 amendment of 2026-12-04): on the GB10 their spectrogram p10 is 61.6 dB against
 /// the bar's 31.7, no clip's length moves, and Polish serves 3.4 % more at one client and 6.0 % more at eight than the pairs on the
 /// Convs alone (`evidence/TF-P02-104/gb10-speech-matmul-pairs-20261204.md`). The Apple GPU answers either with its exact kernels.
-/// Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`: the Supertonic estimator and vocoder; the
-/// duration predictor and the text encoder move a clip's length) are sent it. `--precision exact` requires `f32` either way.
+/// Only the graphs of a class [`SPEECH_OPERAND_CLASSES`] lists take it ([`load_graph_at`](crate::load_graph_at)'s `speech`).
+/// `--precision exact` requires `f32` either way.
 const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::PairsOnBoth;
+
+/// **The speech graphs that take [`SPEECH_OPERANDS`], by class** (ADR-0070 extended to `onnx-graph`): Supertonic-3's vector
+/// estimator and vocoder. Its duration predictor and text encoder move a clip's length (the GB10's served gate, ADR-0050
+/// amendment of 2026-12-01), so they are planned as any other graph of no row, and every re-training of the bundle is planned
+/// as it.
+const SPEECH_OPERAND_CLASSES: &[GraphClass] = &[
+    class("supertonic-vector-estimator"),
+    class("supertonic-vocoder"),
+];
+
+/// **Whether a graph of `class` takes the speech default** ([`SPEECH_OPERAND_CLASSES`]).
+pub(crate) fn takes_speech_operands(class: Option<GraphClass>) -> bool {
+    class.is_some_and(|class| SPEECH_OPERAND_CLASSES.contains(&class))
+}
 
 /// **The plan of a speech graph that takes the speech default**: `operands` as [`SpeechOperands`] names them, and `f32`
 /// required under `--precision exact`.
@@ -3003,6 +3017,36 @@ mod tests {
                 "no guard row {key} for the half-stored row"
             );
         }
+    }
+
+    /// **Only the speech classes that take the speech default are planned 16-bit** (ADR-0070 extended to `onnx-graph`): Supertonic's
+    /// vector estimator and vocoder take [`SPEECH_OPERANDS`]; its duration predictor and text encoder, which move a clip's length,
+    /// never do, on any target, and are planned `f32` as a graph of no row; no class is taken by its file's name.
+    ///
+    /// **Mutation.** List the duration predictor or the text encoder among the speech classes, or take every speech graph: an
+    /// assertion below fails.
+    #[test]
+    fn the_duration_predictor_and_the_text_encoder_are_never_sixteen_bit() {
+        let default = Options::default();
+        for family in ["supertonic-vector-estimator", "supertonic-vocoder"] {
+            assert!(
+                super::takes_speech_operands(Some(super::class(family))),
+                "{family}"
+            );
+        }
+        for family in ["supertonic-duration", "supertonic-text-encoder"] {
+            let class = Some(super::class(family));
+            assert!(!super::takes_speech_operands(class), "{family}");
+            for target in [None, Some("sm86"), Some("sm89"), Some("sm121a")] {
+                let plan =
+                    super::graph_plan(class, super::takes_speech_operands(class), target, &default);
+                assert!(
+                    plan.iter().all(|entry| entry.encoding == F32_ACTIVATION),
+                    "{family} on {target:?}"
+                );
+            }
+        }
+        assert!(!super::takes_speech_operands(None));
     }
 
     /// **A half-stored row's Conv is held to its class** (ADR-0070 extended to `onnx-graph`): PP-OCR detection runs 62 Convs, so

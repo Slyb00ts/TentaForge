@@ -10,7 +10,7 @@
 //! [`crate::structure::GraphStructure::export_listing`] of the export named beside it, written by the `structure-listing`
 //! example.
 
-use crate::structure::{ClassRule, FLOAT, GraphClass, INT32, PortRule};
+use crate::structure::{ClassRule, FLOAT, GraphClass, INT32, INT64, PortRule};
 
 /// The opset an export was read at: the digest holds the opset, so a rule admits another only beside an export listed at it.
 const fn one(opset: u64) -> std::ops::RangeInclusive<u64> {
@@ -468,6 +468,128 @@ pub const GRAPH_CLASSES: &[ClassRule] = &[
         convs: 81,
         exports: &[include_str!("../assets/graph-classes/hsemotion-1.listing")],
     },
+    // Supertonic-3, the duration predictor (`duration_predictor`)
+    ClassRule {
+        class: GraphClass {
+            family: "supertonic-duration",
+            revision: 1,
+        },
+        opsets: one(19),
+        required: SUPERTONIC_DURATION_OPERATORS,
+        allowed: SUPERTONIC_DURATION_OPERATORS,
+        inputs: &[
+            PortRule {
+                element: INT64,
+                dims: &[None, None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(8), Some(16)],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(1), None],
+            },
+        ],
+        outputs: 1,
+        convs: 31,
+        exports: &[include_str!(
+            "../assets/graph-classes/supertonic-duration-1.listing"
+        )],
+    },
+    // Supertonic-3, the text encoder (`text_encoder`)
+    ClassRule {
+        class: GraphClass {
+            family: "supertonic-text-encoder",
+            revision: 1,
+        },
+        opsets: one(19),
+        required: SUPERTONIC_TEXT_ENCODER_OPERATORS,
+        allowed: SUPERTONIC_TEXT_ENCODER_OPERATORS,
+        inputs: &[
+            PortRule {
+                element: INT64,
+                dims: &[None, None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(50), Some(256)],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(1), None],
+            },
+        ],
+        outputs: 1,
+        convs: 42,
+        exports: &[include_str!(
+            "../assets/graph-classes/supertonic-text-encoder-1.listing"
+        )],
+    },
+    // Supertonic-3, the vector estimator (`vector_estimator`)
+    ClassRule {
+        class: GraphClass {
+            family: "supertonic-vector-estimator",
+            revision: 1,
+        },
+        opsets: one(19),
+        required: SUPERTONIC_VECTOR_ESTIMATOR_OPERATORS,
+        allowed: SUPERTONIC_VECTOR_ESTIMATOR_OPERATORS,
+        inputs: &[
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(144), None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(256), None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(50), Some(256)],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(1), None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None, Some(1), None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None],
+            },
+            PortRule {
+                element: FLOAT,
+                dims: &[None],
+            },
+        ],
+        outputs: 1,
+        convs: 86,
+        exports: &[include_str!(
+            "../assets/graph-classes/supertonic-vector-estimator-1.listing"
+        )],
+    },
+    // Supertonic-3, the vocoder (`vocoder`)
+    ClassRule {
+        class: GraphClass {
+            family: "supertonic-vocoder",
+            revision: 1,
+        },
+        opsets: one(19),
+        required: SUPERTONIC_VOCODER_OPERATORS,
+        allowed: SUPERTONIC_VOCODER_OPERATORS,
+        inputs: &[PortRule {
+            element: FLOAT,
+            dims: &[None, Some(144), None],
+        }],
+        outputs: 1,
+        convs: 33,
+        exports: &[include_str!(
+            "../assets/graph-classes/supertonic-vocoder-1.listing"
+        )],
+    },
 ];
 
 /// SCRFD 500M's operators, every one its export runs.
@@ -506,6 +628,131 @@ const HSEMOTION_OPERATORS: &[&str] = &[
     "Sigmoid",
     "Slice",
     "Sub",
+    "Transpose",
+    "Unsqueeze",
+];
+
+/// The operators of Supertonic-3's duration graph (opset 19).
+const SUPERTONIC_DURATION_OPERATORS: &[&str] = &[
+    "Add",
+    "Cast",
+    "Clip",
+    "Concat",
+    "ConstantOfShape",
+    "Conv",
+    "Div",
+    "Equal",
+    "Erf",
+    "Exp",
+    "Expand",
+    "Gather",
+    "Gemm",
+    "LayerNormalization",
+    "MatMul",
+    "Mul",
+    "PRelu",
+    "Pad",
+    "Pow",
+    "Relu",
+    "Reshape",
+    "Shape",
+    "Slice",
+    "Softmax",
+    "Squeeze",
+    "Sub",
+    "Transpose",
+    "Unsqueeze",
+    "Where",
+];
+
+/// The operators of Supertonic-3's text encoder graph (opset 19).
+const SUPERTONIC_TEXT_ENCODER_OPERATORS: &[&str] = &[
+    "Add",
+    "Cast",
+    "Clip",
+    "Concat",
+    "ConstantOfShape",
+    "Conv",
+    "Div",
+    "Equal",
+    "Erf",
+    "Expand",
+    "Gather",
+    "LayerNormalization",
+    "MatMul",
+    "Mul",
+    "Pad",
+    "Pow",
+    "Relu",
+    "Reshape",
+    "Shape",
+    "Slice",
+    "Softmax",
+    "Split",
+    "Squeeze",
+    "Sub",
+    "Tanh",
+    "Tile",
+    "Transpose",
+    "Unsqueeze",
+    "Where",
+];
+
+/// The operators of Supertonic-3's vector estimator graph (opset 19).
+const SUPERTONIC_VECTOR_ESTIMATOR_OPERATORS: &[&str] = &[
+    "Add",
+    "Cast",
+    "Concat",
+    "ConstantOfShape",
+    "Conv",
+    "Cos",
+    "Div",
+    "Equal",
+    "Erf",
+    "Expand",
+    "Gather",
+    "Gemm",
+    "LayerNormalization",
+    "MatMul",
+    "Mul",
+    "Pad",
+    "Reciprocal",
+    "ReduceSum",
+    "Reshape",
+    "Shape",
+    "Sin",
+    "Slice",
+    "Softmax",
+    "Softplus",
+    "Split",
+    "Squeeze",
+    "Sub",
+    "Tanh",
+    "Tile",
+    "Transpose",
+    "Unsqueeze",
+    "Where",
+];
+
+/// The operators of Supertonic-3's vocoder graph (opset 19).
+const SUPERTONIC_VOCODER_OPERATORS: &[&str] = &[
+    "Add",
+    "BatchNormalization",
+    "Cast",
+    "Concat",
+    "ConstantOfShape",
+    "Conv",
+    "Div",
+    "Erf",
+    "Gather",
+    "LayerNormalization",
+    "Mul",
+    "PRelu",
+    "Pad",
+    "Reshape",
+    "Shape",
+    "Slice",
+    "Squeeze",
     "Transpose",
     "Unsqueeze",
 ];

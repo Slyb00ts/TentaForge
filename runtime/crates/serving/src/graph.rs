@@ -1081,8 +1081,8 @@ enum Recognised {
     Detector(tenta_tensor_processors::Profiled),
     /// A PP-OCRv5 recognition export (`PPOCR_REC_CLASS`), with the device pick appended or not.
     Recognizer { picked: bool },
-    /// A graph no profile serves: it runs raw.
-    Raw,
+    /// A graph no profile serves: it runs raw. Its class where it has one (a speech graph's), `None` for a graph of no class.
+    Raw(Option<GraphClass>),
 }
 
 /// **What a structure read of a document may hold**: half of the construction reservation the document is funded with
@@ -1113,7 +1113,7 @@ fn recognised_within(bytes: &[u8], budget: u64) -> Result<Recognised, &'static s
     let structure = match GraphStructure::read_within(bytes, budget) {
         Ok(structure) => structure,
         Err(StructureRefusal::Bound) => return Err(STRUCTURE_PAST_ITS_FUNDING),
-        Err(_) => return Ok(Recognised::Raw),
+        Err(_) => return Ok(Recognised::Raw(None)),
     };
     if let Some(served) = tenta_tensor_processors::served_by(&structure, DETECTION_PROFILES) {
         return Ok(Recognised::Detector(served));
@@ -1121,21 +1121,31 @@ fn recognised_within(bytes: &[u8], budget: u64) -> Result<Recognised, &'static s
     if structure.digest() == tenta_tensor_processors::PPOCR_REC_PICK_STRUCTURE {
         return Ok(Recognised::Recognizer { picked: true });
     }
-    if recognise(
+    match recognise(
         &structure,
         tenta_tensor_processors::graph_classes::GRAPH_CLASSES,
-    ) == Ok(tenta_tensor_processors::PPOCR_REC_CLASS)
-    {
-        return Ok(Recognised::Recognizer { picked: false });
+    ) {
+        Ok(class) if class == tenta_tensor_processors::PPOCR_REC_CLASS => {
+            Ok(Recognised::Recognizer { picked: false })
+        }
+        class => Ok(Recognised::Raw(class.ok())),
     }
-    Ok(Recognised::Raw)
+}
+
+/// The class of a graph that is `what`.
+fn class_of(what: Recognised) -> Option<GraphClass> {
+    match what {
+        Recognised::Detector(served) => Some(served.profile.class),
+        Recognised::Recognizer { .. } => Some(tenta_tensor_processors::PPOCR_REC_CLASS),
+        Recognised::Raw(class) => class,
+    }
 }
 
 /// [`Recognised`] of `bytes` within its own funding; a file past the field cap is [`Recognised::Raw`] unread. Only the crate's
 /// tests read a file this way, unreserved: a host reads it inside [`graph_file`]'s reservation or a load's.
 #[cfg(test)]
 fn recognised(bytes: &[u8]) -> Result<Recognised, &'static str> {
-    recognition_funding(bytes).map_or(Ok(Recognised::Raw), |budget| {
+    recognition_funding(bytes).map_or(Ok(Recognised::Raw(None)), |budget| {
         recognised_within(bytes, budget)
     })
 }
@@ -1165,7 +1175,8 @@ fn listed_form(file: Vec<u8>, listed: Option<[u8; 32]>, budget: u64) -> ServingR
 }
 
 /// **A graph file as every load of it reads it** ([`graph_file`]): the bytes the backend is given, whether the recognizer's
-/// pick was appended, the family's seats and call width ([`family_of`]), the detector profile that serves it and the graph's class.
+/// pick was appended, the family's seats and call width ([`family_of`]), the detector profile that serves it and the graph's class
+/// (any rule's: a speech graph's too).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServedFile {
     pub bytes: Vec<u8>,
@@ -1176,8 +1187,8 @@ pub struct ServedFile {
     /// it under. A caller that chooses by the graph (the host's precision plan of a graph load) reads this, never the served
     /// name.
     pub profile: Option<&'static str>,
-    /// The class of the graph (ADR-0070 extended to `onnx-graph`): a detector profile's, the recognizer's, or none for a graph
-    /// no profile serves. The host's precision rows are keyed by it.
+    /// The class of the graph (ADR-0070 extended to `onnx-graph`): a detector profile's, the recognizer's, another rule's (a
+    /// speech graph's), or none for a graph of no class. The host's precision rows and the speech roads choose by it.
     pub class: Option<GraphClass>,
 }
 
@@ -1255,13 +1266,9 @@ pub fn graph_file(
         family: family_of(what, realization),
         profile: match what {
             Recognised::Detector(served) => Some(served.profile.name),
-            Recognised::Recognizer { .. } | Recognised::Raw => None,
+            Recognised::Recognizer { .. } | Recognised::Raw(_) => None,
         },
-        class: match what {
-            Recognised::Detector(served) => Some(served.profile.class),
-            Recognised::Recognizer { .. } => Some(tenta_tensor_processors::PPOCR_REC_CLASS),
-            Recognised::Raw => None,
-        },
+        class: class_of(what),
     })
 }
 
@@ -1305,7 +1312,7 @@ fn edited(
                     .map_err(|refusal| processor(refusal.rule()))?;
             Ok((listed_form(bytes, profile.byte_structure, budget)?, false))
         }
-        Recognised::Detector(_) | Recognised::Recognizer { picked: true } | Recognised::Raw => {
+        Recognised::Detector(_) | Recognised::Recognizer { picked: true } | Recognised::Raw(_) => {
             Ok((file, false))
         }
     }
@@ -1445,7 +1452,7 @@ fn family_of(what: Recognised, realization: &str) -> (u32, u32) {
                 *backend == realization && names.contains(&served.profile.name)
             })
             .map_or((1, 1), |(_, width, _)| (*width, *width)),
-        Recognised::Raw => (1, 1),
+        Recognised::Raw(_) => (1, 1),
     }
 }
 
@@ -1929,7 +1936,7 @@ impl<'t> GraphSession<'t> {
         // host serves was read by `graph_file` first, which refuses it by name.
         let served = match recognised_within(bytes, recognition_bytes(fields, materialized)) {
             Ok(Recognised::Detector(served)) => Some(served.profile),
-            Ok(Recognised::Recognizer { .. } | Recognised::Raw) | Err(_) => None,
+            Ok(Recognised::Recognizer { .. } | Recognised::Raw(_)) | Err(_) => None,
         };
         let bindings = match served {
             Some(profile) if bindings.is_empty() => profile_bindings(profile),
@@ -4341,7 +4348,7 @@ mod tests {
         }
         assert_eq!(
             super::recognised(b"a graph file no profile lists"),
-            Ok(super::Recognised::Raw)
+            Ok(super::Recognised::Raw(None))
         );
     }
 
@@ -4469,7 +4476,7 @@ mod tests {
         }
         assert_eq!(super::family_of(export(&super::PPOCR_DET), apple), (1, 1));
         for realization in [nvidia, amd, apple] {
-            assert_eq!(super::family_of(Recognised::Raw, realization), (1, 1));
+            assert_eq!(super::family_of(Recognised::Raw(None), realization), (1, 1));
         }
         assert_eq!(super::family_of(picked, cpu), (1, 8));
         assert_eq!(super::family_of(export(&YUNET), cpu), (1, 1));

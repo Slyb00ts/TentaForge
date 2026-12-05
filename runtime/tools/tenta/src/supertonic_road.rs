@@ -5,7 +5,8 @@
 // =============================================================================
 
 //! **A Supertonic voice is a bundle of four ONNX graphs and a host pipeline** (TF-P02-082). The bundle is a directory in the public release's layout
-//! (`onnx/{duration_predictor,text_encoder,vector_estimator,vocoder}.onnx`, `onnx/unicode_indexer.json`, and the styles in `voice_styles/*.json`).
+//! (`onnx/{duration_predictor,text_encoder,vector_estimator,vocoder}.onnx`, `onnx/unicode_indexer.json`, and the styles in `voice_styles/*.json`);
+//! each graph is found by its class (ADR-0070 extended to `onnx-graph`), whatever its file's name.
 //! There is **no new ABI group**: the graphs run through `TensorGraph` (group 21), each as a `ServedGraph`
 //! specialised at its shape, and every graph call is one request through the one entry (`GraphFront::submit` and `GraphFront::finish`), funded from the
 //! graph account, exactly as `/v1/tensors` is; up to two calls are on their way at once where the device keeps calls in flight (ABI 67). The pipeline between them is [`tenta_tts::supertonic`], the same on every backend.
@@ -48,13 +49,52 @@ use tenta_serving::{
 
 use crate::{Arguments, Command, DEFAULT_BIND, DeclaredModel, plugin_session, serve};
 
-/// The graphs of a bundle, in the order they are loaded.
-const FILES: [(Graph, &str); 4] = [
-    (Graph::DurationPredictor, "duration_predictor"),
-    (Graph::TextEncoder, "text_encoder"),
-    (Graph::VectorEstimator, "vector_estimator"),
-    (Graph::Vocoder, "vocoder"),
+/// The graphs of a bundle, in the order they are loaded: each by its class (ADR-0070 extended to `onnx-graph`; whatever its
+/// file's name) and named in the loads' names as the export names it.
+const GRAPHS: [(Graph, &str, &str); 4] = [
+    (
+        Graph::DurationPredictor,
+        "supertonic-duration",
+        "duration_predictor",
+    ),
+    (
+        Graph::TextEncoder,
+        "supertonic-text-encoder",
+        "text_encoder",
+    ),
+    (
+        Graph::VectorEstimator,
+        "supertonic-vector-estimator",
+        "vector_estimator",
+    ),
+    (Graph::Vocoder, "supertonic-vocoder", "vocoder"),
 ];
+
+/// The graph of a bundle a graph of `class` is, if any.
+fn graph_of(class: tenta_serving::graph::GraphClass) -> Option<Graph> {
+    GRAPHS
+        .iter()
+        .find(|(_, family, _)| class.revision == 1 && class.family == *family)
+        .map(|(graph, _, _)| *graph)
+}
+
+/// A bundle's ONNX files (`onnx/*.onnx`), the smallest first, then by name.
+fn graph_files(path: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(path.join("onnx")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(u64, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
+        })
+        .filter_map(|file| Some((std::fs::metadata(&file).ok()?.len(), file)))
+        .collect();
+    files.sort();
+    files.into_iter().map(|(_, file)| file).collect()
+}
 
 /// The operator's bound on one request's characters, by default (the design note's value, a flag's default).
 const DEFAULT_MAX_CHARS: usize = 4_096;
@@ -64,13 +104,80 @@ const DEFAULT_MAX_CHUNKS: usize = 32;
 const CEILING_MAX_CHARS: usize = 65_536;
 const CEILING_MAX_CHUNKS: usize = 256;
 
-/// **Whether `path` is a Supertonic bundle**: a directory holding the four graphs and the unicode indexer.
+/// **Whether `path` takes the Supertonic road**: a directory holding the unicode indexer and an ONNX file (`onnx/*.onnx`). No
+/// file's name or content is judged here: the road finds the four graphs by their classes (ADR-0070 extended to `onnx-graph`,
+/// [`bundle_graphs`]) under the graph account and refuses by name a bundle that lacks one, so a bundle of an unknown revision
+/// is refused as a Supertonic bundle, never sent down another road.
 pub(crate) fn is_supertonic_bundle(path: &Path) -> bool {
     path.is_dir()
         && path.join("onnx/unicode_indexer.json").is_file()
-        && FILES
-            .iter()
-            .all(|(_, name)| path.join(format!("onnx/{name}.onnx")).is_file())
+        && !graph_files(path).is_empty()
+}
+
+/// **The file of each of a bundle's four graphs, found by its class** (in [`GRAPHS`]' order): every `onnx/*.onnx` file is read
+/// through [`crate::GraphFile::read`] (within the graph account) and placed by its class.
+///
+/// # Errors
+/// A file the read refuses; a bundle with no file of a class, naming the class and the files of no Supertonic class; two files
+/// of one class.
+fn bundle_graphs(
+    declared: &DeclaredModel,
+    realization: &str,
+    account: &std::sync::Arc<tenta_serving::graph_charges::GraphCharges>,
+) -> io::Result<[std::path::PathBuf; 4]> {
+    let mut found: [Option<(String, std::path::PathBuf)>; 4] = Default::default();
+    let mut others: Vec<String> = Vec::new();
+    for file in graph_files(&declared.path) {
+        let shown = file
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let read = crate::GraphFile::read(
+            &DeclaredModel {
+                name: format!("{}.{shown}", declared.name),
+                path: file.clone(),
+                budget: None,
+                host_budget: None,
+                positions: 0,
+                encoder_role: None,
+            },
+            realization,
+            account,
+        )?;
+        let Some(index) = read
+            .class
+            .and_then(graph_of)
+            .and_then(|graph| GRAPHS.iter().position(|(listed, _, _)| *listed == graph))
+        else {
+            others.push(shown);
+            continue;
+        };
+        if let (Some(slot), Some((_, family, _))) = (found.get_mut(index), GRAPHS.get(index)) {
+            if let Some((first, _)) = slot {
+                return Err(refusal(format!(
+                    "Supertonic bundle `{}`: `{first}` and `{shown}` are both of class {family}-1",
+                    declared.name
+                )));
+            }
+            *slot = Some((shown, file));
+        }
+    }
+    let mut files = Vec::with_capacity(4);
+    for ((_, family, _), file) in GRAPHS.iter().zip(found) {
+        files.push(file.map(|(_, file)| file).ok_or_else(|| {
+            refusal(format!(
+                "Supertonic bundle `{}` holds no graph of class {family}-1 (its files of no Supertonic class: {})",
+                declared.name,
+                if others.is_empty() {
+                    "none".to_owned()
+                } else {
+                    others.join(", ")
+                }
+            ))
+        })?);
+    }
+    files
+        .try_into()
+        .map_err(|_| refusal("a bundle's four graphs"))
 }
 
 fn refusal(message: impl std::fmt::Display) -> io::Error {
@@ -977,13 +1084,25 @@ pub(crate) fn execute_supertonic(
     // every shape of each graph (`CallShape::loads`), each later shape beside the first of its graph
     let mut slots: Vec<Slot<'_, '_>> = Vec::new();
     let mut loaded: io::Result<()> = Ok(());
-    // each file read once for all its shapes (`crate::GraphFile`); the estimator's is kept for its batched loads
+    // the four graphs by their classes, then each file read once for all its shapes (`crate::GraphFile`); the estimator's is
+    // kept for its batched loads
+    let paths = bundle_graphs(declared, arguments.backend.realization_id(), &account);
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(error) => {
+            loaded = Err(error);
+            Default::default()
+        }
+    };
     let mut estimator_file: Option<crate::GraphFile> = None;
-    'loads: for (graph, file) in FILES {
+    'loads: for ((graph, family, file), path) in GRAPHS.into_iter().zip(&paths) {
+        if loaded.is_err() {
+            break 'loads;
+        }
         let read = crate::GraphFile::read(
             &DeclaredModel {
                 name: format!("{}.{file}", declared.name),
-                path: bundle.join(format!("onnx/{file}.onnx")),
+                path: path.clone(),
                 budget: None,
                 host_budget: None,
                 positions: 0,
@@ -993,16 +1112,26 @@ pub(crate) fn execute_supertonic(
             &account,
         );
         let read = match read {
-            Ok(read) => read,
+            // the file is the class it was found as (it is read again here, and a file may change between the two reads)
+            Ok(read) if read.class.and_then(graph_of) == Some(graph) => read,
+            Ok(_) => {
+                loaded = Err(refusal(format!(
+                    "Supertonic bundle `{}`: `{}` is no longer of class {family}-1",
+                    declared.name,
+                    path.display()
+                )));
+                break 'loads;
+            }
             Err(error) => {
                 loaded = Err(error);
                 break 'loads;
             }
         };
+        let speech = crate::precision::takes_speech_operands(read.class);
         for shape in CallShape::loads(graph) {
             let part = DeclaredModel {
                 name: format!("{}.{file}{}", declared.name, shape_suffix(shape, 1)),
-                path: bundle.join(format!("onnx/{file}.onnx")),
+                path: path.clone(),
                 budget: None,
                 host_budget: None,
                 positions: 0,
@@ -1026,9 +1155,8 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
-                // the speech default's operands go to the estimator and the vocoder alone: the duration predictor and the
-                // text encoder move a clip's length (the GB10's served gate, ADR-0050 amendment of 2026-12-01)
-                matches!(graph, Graph::VectorEstimator | Graph::Vocoder),
+                // the speech default's operands go to the classes that take them (`precision::SPEECH_OPERAND_CLASSES`)
+                speech,
             ) {
                 Ok(served) => {
                     drop(donors);
@@ -1053,6 +1181,12 @@ pub(crate) fn execute_supertonic(
     // schedule's work cap lets it (a refusal is a shape that is served at fewer rows, never a failed start), each beside the estimator's weights
     // already loaded
     let mut batch_variants = 0_usize;
+    let estimator_path = GRAPHS
+        .iter()
+        .position(|(graph, _, _)| *graph == Graph::VectorEstimator)
+        .and_then(|index| paths.get(index))
+        .cloned()
+        .unwrap_or_default();
     if let (Ok(()), Some(file)) = (&loaded, &estimator_file) {
         for (rows, shape) in BATCH_ROWS.into_iter().rev().flat_map(|rows| {
             CallShape::loads(Graph::VectorEstimator)
@@ -1065,7 +1199,7 @@ pub(crate) fn execute_supertonic(
                     declared.name,
                     shape_suffix(shape, rows)
                 ),
-                path: bundle.join("onnx/vector_estimator.onnx"),
+                path: estimator_path.clone(),
                 budget: None,
                 host_budget: None,
                 positions: 0,
@@ -1089,7 +1223,7 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
-                true,
+                crate::precision::takes_speech_operands(file.class),
             );
             drop(donors);
             match attempt {
@@ -1287,6 +1421,118 @@ mod tests {
             plane(50, 256),
             plane(8, 16)
         )
+    }
+
+    /// **A bundle's graphs are found by their classes, whatever their files' names** (ADR-0070 extended to `onnx-graph`): the
+    /// release's four graphs under other names are a bundle and each is found as its graph; a file under a graph's name that is
+    /// another graph (YuNet in the vocoder's place) leaves the class without a file and is refused naming the class and the file;
+    /// a bundle of no Supertonic graph takes the road and is refused there; two files of one class are refused, both named. Skipped on a machine without the release under the test models (`supertonic-3`).
+    ///
+    /// **Mutation.** Find the graphs by their files' names again: the renamed bundle is no bundle and the YuNet one loads YuNet as
+    /// its vocoder.
+    #[test]
+    #[cfg(unix)]
+    fn a_bundles_graphs_are_found_by_their_classes() {
+        let release = std::path::PathBuf::from(tenta_test_models::path("supertonic-3"));
+        if !release.join("onnx/vocoder.onnx").is_file() {
+            eprintln!("skipped: supertonic-3 is not under the test models");
+            return;
+        }
+        let account = std::sync::Arc::new(tenta_serving::graph_charges::GraphCharges::new(1 << 40));
+        let realization = "cpu";
+        let bundle = |name: &str, files: &[(&str, std::path::PathBuf)]| {
+            let scratch = Scratch::new(name);
+            let onnx = scratch.0.join("onnx");
+            std::fs::create_dir_all(&onnx).expect("the onnx directory");
+            std::fs::write(onnx.join("unicode_indexer.json"), "[]").expect("an indexer");
+            for (file, from) in files {
+                std::os::unix::fs::symlink(from, onnx.join(file)).expect("a link");
+            }
+            scratch
+        };
+        let declared = |path: &std::path::Path| DeclaredModel {
+            name: "voice".to_owned(),
+            path: path.to_path_buf(),
+            budget: None,
+            host_budget: None,
+            positions: 0,
+            encoder_role: None,
+        };
+        let graph = |name: &str| release.join(format!("onnx/{name}.onnx"));
+        let renamed = bundle(
+            "renamed",
+            &[
+                ("a.onnx", graph("vocoder")),
+                ("b.onnx", graph("text_encoder")),
+                ("c.onnx", graph("vector_estimator")),
+                ("d.onnx", graph("duration_predictor")),
+            ],
+        );
+        assert!(super::is_supertonic_bundle(&renamed.0));
+        let found =
+            super::bundle_graphs(&declared(&renamed.0), realization, &account).expect("found");
+        let onnx = renamed.0.join("onnx");
+        assert_eq!(
+            found,
+            ["d.onnx", "b.onnx", "c.onnx", "a.onnx"].map(|file| onnx.join(file))
+        );
+        let yunet = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/model-runtime/tests/fixtures/models/face_detection_yunet_2023mar.onnx"
+        ));
+        let misplaced = bundle(
+            "misplaced",
+            &[
+                ("duration_predictor.onnx", graph("duration_predictor")),
+                ("text_encoder.onnx", graph("text_encoder")),
+                ("vector_estimator.onnx", graph("vector_estimator")),
+                ("vocoder.onnx", yunet),
+            ],
+        );
+        let refused = super::bundle_graphs(&declared(&misplaced.0), realization, &account)
+            .expect_err("no vocoder")
+            .to_string();
+        assert_eq!(
+            refused,
+            "Supertonic bundle `voice` holds no graph of class supertonic-vocoder-1 (its files of no Supertonic class: \
+             vocoder.onnx)"
+        );
+        // a bundle of no Supertonic graph (an unknown revision's) still takes the road, and is refused there by name
+        let unknown = bundle(
+            "unknown",
+            &[(
+                "vocoder.onnx",
+                std::path::PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../crates/model-runtime/tests/fixtures/models/face_detection_yunet_2023mar.onnx"
+                )),
+            )],
+        );
+        assert!(super::is_supertonic_bundle(&unknown.0));
+        let refused = super::bundle_graphs(&declared(&unknown.0), realization, &account)
+            .expect_err("no graph of a class")
+            .to_string();
+        assert!(
+            refused.contains("holds no graph of class supertonic-duration-1"),
+            "{refused}"
+        );
+        let twice = bundle(
+            "twice",
+            &[
+                ("duration_predictor.onnx", graph("duration_predictor")),
+                ("again.onnx", graph("duration_predictor")),
+            ],
+        );
+        let refused = super::bundle_graphs(&declared(&twice.0), realization, &account)
+            .expect_err("two of one class")
+            .to_string();
+        assert!(
+            refused.contains(
+                "`again.onnx` and `duration_predictor.onnx` are both of class supertonic-duration-1"
+            ),
+            "{refused}"
+        );
+        assert_eq!((account.transient(), account.charged()), (0, 0));
     }
 
     /// **A bundle speaks with the built-in voice and its own styles, and the built-in voice is the default one.**
