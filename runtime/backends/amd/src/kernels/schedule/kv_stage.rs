@@ -28,8 +28,12 @@
 //!
 //! **One rule** ([`stage_marks`]): the dense and the mixed engine's pass is read for the layer
 //! each dispatch names by its arenas' addresses ([`stage_cuts`]); a program whose dispatches each
-//! say which load (which row of arenas) they read, Gemma 4's on its own runner, names it itself
-//! ([`StagedPublish`], [`StagedReads::run`]). Over either list: every load is read, the
+//! say which row of arenas they read, Gemma 4's on its own runner, names it itself
+//! ([`StagedPublish`], [`StagedReads::run`]), and its loads are the shared
+//! [`loads_of_rows`] of those rows: a row read again apart (the 12B's full layers share a row,
+//! read six layers apart) is a load again, read from the tier again into the set its row's window
+//! names, the pool's rows naming their sets by the program's own order (`KvRows::stage_sets`,
+//! checked by [`staged_loads_fit`]). Over either list: every load is read, the
 //! first readers of the loads come in the loads' order, and the last reader of load `a` comes
 //! before the first reader of load `a + 2` (the one that takes its set). The gate of load `a`
 //! stands before its first reader and its handoff after its last, so a load read again later
@@ -55,7 +59,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tenta_pool_runtime::ArenaId;
-use tenta_pool_runtime::stage_reads::{STAGE_SETS, StageOrder, StageTook, read_ahead, wait_polled};
+use tenta_pool_runtime::stage_reads::{
+    STAGE_SETS, StageOrder, StageTook, loads_of_rows, read_ahead, wait_polled,
+};
 use tenta_pool_runtime::stream_plan::{StagedRun, WindowGeometry, WindowRow, window_plan};
 
 /// **How long a staged pass's last segment is waited for past its layers' reads**: a pass's
@@ -68,12 +74,15 @@ const STAGED_LAYER_WAIT: Duration = crate::kernels::transfer::TRANSFER_WAIT;
 
 /// **What a pool with a stage window keeps for its staged passes**: the staged table (one row,
 /// the staged seat's, in host memory the card reads), the ready and consumed signals of every
-/// attention layer, and the runs the pass being planned reads.
+/// load (an attention layer's row; up to [`LOADS_A_ROW`] loads a row where a pass reads a row
+/// again apart), the set each row's window names, and the runs the pass being planned reads.
 pub(crate) struct KvStage {
     row: MemoryBuffer,
     entries: usize,
     signals: RingSignals,
     layers: usize,
+    /// The set each row's arenas name in the window ([`crate::kernels::deep_store::StageWindow::row_sets`]).
+    row_sets: Vec<usize>,
     /// The runs of the tier the pass being planned reads: set where a row of the staged seat is
     /// mapped ([`ScheduleEngine::staged_row`]), taken at the pass's submission.
     pass: Option<Vec<StagedRun>>,
@@ -91,20 +100,32 @@ impl std::fmt::Debug for KvStage {
     }
 }
 
+/// **The loads a staged pass may take a row of the pool**, on average: a pass that reads its rows
+/// once takes one a row; Gemma 4's 12B reads two of its 42 rows four times (48 loads), the 31B
+/// five of its 55 twice (60).
+pub(crate) const LOADS_A_ROW: usize = 2;
+
 impl KvStage {
-    /// The staged table of `entries` blocks a seat and the signals of `layers` attention layers.
+    /// The staged table of `entries` blocks a seat and the signals of the loads of a pool whose
+    /// rows' arenas name the window's sets `row_sets` (one a row).
     ///
     /// # Errors
     /// An allocation the card refuses, or a model of no attention layer.
-    pub(crate) fn open(context: &NativeContext, entries: usize, layers: usize) -> io::Result<Self> {
+    pub(crate) fn open(
+        context: &NativeContext,
+        entries: usize,
+        row_sets: Vec<usize>,
+    ) -> io::Result<Self> {
+        let layers = row_sets.len();
         let mut row =
             MemoryBuffer::allocate(context, (entries.max(1) * 4) as u64, MemoryKind::HostData)?;
         row.zero()?;
         Ok(Self {
             row,
             entries,
-            signals: RingSignals::open(context, layers * 2)?,
+            signals: RingSignals::open(context, layers * LOADS_A_ROW * 2)?,
             layers,
+            row_sets,
             pass: None,
             took: StageTook::default(),
         })
@@ -487,6 +508,41 @@ pub(crate) fn submit_staged_pass(
     }
 }
 
+/// **Whether a staged pass's loads fall in the sets their rows' window names** (load `L` is read
+/// into set `L % STAGE_SETS`, and the card reads row `r`'s staged blocks in set `row_sets[r]`), and
+/// within the signals the stage holds.
+///
+/// # Errors
+/// A load of a row past the pool's, in another set than its row's, or loads past
+/// [`LOADS_A_ROW`] a row.
+pub(crate) fn staged_loads_fit(row_sets: &[usize], rows_of: &[usize]) -> io::Result<()> {
+    if rows_of.len() > row_sets.len() * LOADS_A_ROW {
+        return Err(io::Error::other(format!(
+            "a staged pass of {} loads over a pool of {} rows: past {LOADS_A_ROW} loads a row",
+            rows_of.len(),
+            row_sets.len()
+        )));
+    }
+    for (load, row) in rows_of.iter().enumerate() {
+        match row_sets.get(*row) {
+            Some(set) if *set == load % STAGE_SETS => {}
+            Some(set) => {
+                return Err(io::Error::other(format!(
+                    "load {load} of a staged pass reads row {row} into set {}, where the window                      names the row in set {set}",
+                    load % STAGE_SETS
+                )));
+            }
+            None => {
+                return Err(io::Error::other(format!(
+                    "load {load} of a staged pass reads row {row} of {}",
+                    row_sets.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// **Where a staged pass that names its loads is gated and handed off** ([`stage_marks`]): load
 /// by load, the index of its first reader (its gate stands before it) and of its last (its
 /// handoff follows it).
@@ -557,7 +613,8 @@ pub(crate) fn stage_marks(reads: &[Option<usize>], loads: usize) -> io::Result<S
 /// chain with a barrier-AND on `ready_at[a]` before load `a`'s first reader and one that lowers
 /// `consumed_at[a]` after its last (where the reading thread waits for it), waited for.
 pub(crate) trait StagedPublish {
-    /// The load each queued dispatch reads, in the queue's order.
+    /// The pool row each queued dispatch reads, in the queue's order ([`StagedReads::run`] takes
+    /// its loads from them, [`loads_of_rows`]).
     fn staged_loads(&self) -> Vec<Option<usize>>;
 
     /// Publishes the queued dispatches gated and handed off by `marks` and waits for them, up to
@@ -595,14 +652,19 @@ impl StagedReads<'_> {
     /// # Errors
     /// The rule's refusal, the signals', the queue's or the tier's.
     pub(crate) fn run<P: StagedPublish>(&mut self, publisher: &mut P) -> io::Result<()> {
-        let layers = self.stage.layers;
-        let marks = match stage_marks(&publisher.staged_loads(), layers) {
+        // (the dispatches name the rows they read; a row read again apart is a load again)
+        let (reads, rows_of) = loads_of_rows(&publisher.staged_loads());
+        let layers = rows_of.len();
+        let marks = match staged_loads_fit(&self.stage.row_sets, &rows_of)
+            .and_then(|()| stage_marks(&reads, layers))
+        {
             Ok(marks) => marks,
             Err(error) => {
                 publisher.discard_staged();
                 return Err(error);
             }
         };
+        let rows = self.stage.layers;
         let stage = &mut *self.stage;
         let armed = (|| {
             (0..layers * 2).try_for_each(|signal| stage.signals.arm(signal))?;
@@ -635,6 +697,12 @@ impl StagedReads<'_> {
                 .spawn_scoped(scope, || {
                     let arena =
                         |index: usize| u32::try_from(index).map(ArenaId).map_err(io::Error::other);
+                    let row = |load: usize| {
+                        rows_of
+                            .get(load)
+                            .copied()
+                            .ok_or_else(|| io::Error::other("a staged load of no row"))
+                    };
                     let signals = LayerSignals {
                         ready: &ready,
                         consumed: &consumed,
@@ -643,7 +711,10 @@ impl StagedReads<'_> {
                         reads,
                         |_| runs,
                         layers,
-                        |layer| Ok([arena(layer)?, arena(layers + layer)?]),
+                        |load| {
+                            let row = row(load)?;
+                            Ok([arena(row)?, arena(rows + row)?])
+                        },
                         &signals,
                         &abandon,
                     )
@@ -736,7 +807,9 @@ impl ScheduleEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{StageMarks, segment_handoffs, stage_cuts, stage_marks, staged_table};
+    use super::{
+        StageMarks, segment_handoffs, stage_cuts, stage_marks, staged_loads_fit, staged_table,
+    };
     use crate::kernels::program::{Dispatch, Program};
     use tenta_cache::capacity::UNMAPPED;
     use tenta_pool_runtime::stream_plan::StagedRun;
@@ -922,5 +995,57 @@ mod tests {
         );
         assert!(refused(&[Some(0), Some(2)], 3).contains("reads no row of load 1 of its 3"));
         assert!(refused(&[Some(0), Some(3)], 3).contains("reads load 3 of 3"));
+    }
+
+    /// **Every Gemma 4 shape's staged pass is admitted by the one rule** (the review of
+    /// 2026-12-05: with the rows packed by kind the 12B's full layers share row 5 and row 26, and
+    /// a pass that took a row for a load read row 5 after row 7 took its set, every staged pass of
+    /// the 12B refused). The rows a wave's dispatches name, as the program queues them (an owning
+    /// layer's key norm, its value norm beside it and its attention; a shared layer's attention;
+    /// the products and norms between naming none), taken as loads by the shared
+    /// `loads_of_rows`, fall in the sets the rows' window names (`KvRows::stage_sets`) and pass
+    /// `stage_marks`, for E2B, E4B, the 12B and the 31B; a pass that read each row as one load
+    /// is refused on the 12B and the 31B, as it was.
+    ///
+    /// **Mutation.** A row read again apart continuing its first load, or the window naming row
+    /// `r` in set `r % 2`: the 12B's pass is refused.
+    #[test]
+    fn every_gemma4_shapes_staged_pass_is_admitted_by_the_one_rule() {
+        let shapes = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for ((shape, _), name) in shapes.iter().zip(["e2b", "e4b", "12b", "31b"]) {
+            let rows = tenta_pool_runtime::KvRows::of(shape).expect("the rows");
+            let sets = rows.stage_sets().expect("the rows' sets");
+            let mut reads = vec![None, None];
+            for layer in 0..shape.layers {
+                let kv = shape.layer_kv(layer).expect("an attention layer");
+                let row = rows.place(layer).expect("a place").row;
+                reads.push(None);
+                if kv.owns(layer) {
+                    reads.extend([Some(row), Some(row)]);
+                }
+                reads.extend([None, Some(row), None, None]);
+            }
+            let (loads, rows_of) = tenta_pool_runtime::stage_reads::loads_of_rows(&reads);
+            staged_loads_fit(&sets, &rows_of).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let marks = stage_marks(&loads, rows_of.len())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(marks.first.len(), rows_of.len(), "{name}");
+            // the window's sets as the row's index would name them: refused where a row is read apart
+            let parity: Vec<usize> = (0..rows.rows()).map(|row| row % 2).collect();
+            let by_row = stage_marks(&reads, rows.rows());
+            match name {
+                "12b" | "31b" => {
+                    assert!(by_row.is_err(), "{name}: a row a load");
+                    assert!(
+                        staged_loads_fit(&parity, &rows_of).is_err(),
+                        "{name}: sets by parity"
+                    );
+                }
+                _ => {
+                    assert!(by_row.is_ok(), "{name}: a row a load");
+                    assert_eq!(sets, parity, "{name}");
+                }
+            }
+        }
     }
 }

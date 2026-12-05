@@ -166,6 +166,11 @@ impl NativePrefillEngine {
             rank_of_a_group: false,
             weights_stream: false,
             sequences,
+            // (a staged pass reads a row its layers share apart once a reading, each into the set the row's window
+            // names: `KvRows::stage_sets`)
+            stage_sets: Some(rows.stage_sets().ok_or_else(|| {
+                io::Error::other("a Gemma 4 pool whose rows no staged pass can read over two sets")
+            })?),
         })?;
         let engine = Self {
             program: ProgramPart::Gemma4(Box::new(Gemma4Part {

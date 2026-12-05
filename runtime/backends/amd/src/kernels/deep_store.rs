@@ -37,7 +37,8 @@ use tenta_pool_runtime::{DeviceAddr, DeviceErrors, JobError, PoolRefusal};
 
 /// **A pool's stage window** (ADR-0069 amendment of 2026-11-23, decision 8): `extents` extents of
 /// every key and value arena behind the store's, from the arenas' slot `first_slot`, that name
-/// two sets of host pages, a layer's arenas set `layer % 2`. The sets' pages lie in the pool's
+/// two sets of host pages, a row's arenas set `row_sets[row]` (`row % 2` but where a pass reads a
+/// row again apart, `KvRows::stage_sets`). The sets' pages lie in the pool's
 /// own reserved range past its arenas (placed and touched once at the load, released with the
 /// range, which outlives every piece of every arena), so the tier's copy thread writes a
 /// layer's slice of a staged seat's deep blocks into a set and that layer's kernels read it at
@@ -51,6 +52,8 @@ pub(crate) struct StageWindow {
     pub(crate) extents: usize,
     /// Blocks an extent.
     pub(crate) per_extent: usize,
+    /// The set each row's arenas name (`kv_stage::StagedReads::run` reads a row's loads into it).
+    pub(crate) row_sets: Vec<usize>,
 }
 
 impl std::fmt::Debug for StageWindow {
@@ -79,11 +82,12 @@ impl StageWindow {
     }
 
     /// **Where the host writes window slot `slot` of an attention layer's keys (`values` false)
-    /// or values**: the address in set `layer % 2` and one block's bytes there.
+    /// or values**: the address in the layer's set and one block's bytes there.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn host_address(&self, layer: usize, values: bool, slot: usize) -> (u64, u64) {
-        let set = &self.sets[usize::from(values) * 2 + layer % 2];
+        let set = &self.sets
+            [usize::from(values) * 2 + self.row_sets.get(layer).copied().unwrap_or(layer % 2)];
         let block = set.slot_bytes() / self.per_extent.max(1) as u64;
         (set.va() + slot as u64 * block, block)
     }

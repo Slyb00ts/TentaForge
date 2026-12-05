@@ -422,3 +422,66 @@ fn a_polled_wait_ends_at_its_word_or_at_an_abandoned_pass() {
     );
     assert_eq!(polls.get(), 5);
 }
+
+/// **A pass's loads over the rows it reads**: a row read again while it is the latest load's or the one's before
+/// continues that load, a row read again later is a load again, and every load's readers end before the first reader
+/// of the load two after it. The sets of a row's loads: one where every load of it falls in one set, refused where two.
+///
+/// **Mutation caught:** a row read again apart continuing its first load (its set taken meanwhile), only the latest
+/// load continued (the order of Gemma 4's shared layers, which read the last two rows, a load a reading), or a row's
+/// loads in two sets admitted.
+#[test]
+fn a_row_read_again_apart_is_a_load_again() {
+    // rows 0, 1, 0 (the load before: continued), 2, 3, 0 (apart: a new load), 3, 2 (continued)
+    let reads = [
+        Some(0),
+        None,
+        Some(1),
+        Some(0),
+        Some(2),
+        Some(3),
+        Some(0),
+        Some(3),
+        Some(2),
+    ];
+    let (loads, rows) = loads_of_rows(&reads);
+    assert_eq!(
+        loads,
+        [
+            Some(0),
+            None,
+            Some(1),
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(3),
+            Some(5)
+        ]
+    );
+    assert_eq!(rows, [0, 1, 2, 3, 0, 2]);
+    // every load's last reader before the first reader of the load two after it
+    let index = |load: usize, first: bool| {
+        let found = loads
+            .iter()
+            .enumerate()
+            .filter(|(_, at)| **at == Some(load))
+            .map(|(index, _)| index);
+        if first { found.min() } else { found.max() }.expect("read")
+    };
+    for load in 0..rows.len() - STAGE_SETS {
+        assert!(
+            index(load, false) < index(load + STAGE_SETS, true),
+            "load {load}"
+        );
+    }
+    // row 0 at loads 0 and 4 (set 0), row 2 at loads 2 and 5 (sets 0 and 1): refused
+    assert_eq!(
+        stage_sets_of_rows(&[0, 1, 0, 2, 3, 0, 3], 4),
+        Some(vec![0, 1, 0, 1])
+    );
+    assert_eq!(stage_sets_of_rows(&[0, 1, 0, 2, 3, 0, 3, 2], 4), None);
+    // a row no read names takes its own parity; a read past the rows is refused
+    assert_eq!(stage_sets_of_rows(&[0, 1], 4), Some(vec![0, 1, 0, 1]));
+    assert_eq!(stage_sets_of_rows(&[0, 4], 4), None);
+}

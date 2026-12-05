@@ -39,9 +39,19 @@ pub(in crate::plugin) fn load_gemma4(
     seats: u32,
     context: u64,
 ) -> Result<(Resident, usize), SealRefused> {
+    load_gemma4_file(host, MODEL, seats, context)
+}
+
+/// [`load_gemma4`] of the Gemma 4 file `model` names under the test-models directory.
+pub(in crate::plugin) fn load_gemma4_file(
+    host: &mut Host,
+    model: &str,
+    seats: u32,
+    context: u64,
+) -> Result<(Resident, usize), SealRefused> {
     use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
     use tenta_serving::producer::ManifestProducer;
-    let file = tenta_test_models::path(MODEL);
+    let file = tenta_test_models::path(model);
     let mut original = ModelAdmissionBody::prepare();
     assert!(
         AdmittedModel::admit(&mut original, std::path::Path::new(file)),

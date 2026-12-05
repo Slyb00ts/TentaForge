@@ -1611,10 +1611,11 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
 /// measured at 3.2·10^-3 at most on 2026-12-03, the bound about twice that), alone equal to batch, every layer read at the place
 /// `tenta_pool_runtime::KvRows` gives it on E2B's layout (35 layers, 15 owning, one key head: 9 rows of 512, two
 /// sliding layers a row at elements 0 and 256, a full layer a row) and on E4B's (42 layers, 24 owning, two key heads:
-/// 16 rows of 1,024, two sliding layers a row at elements 0 and 512, a full layer a row, query head `h` reading key
+/// 14 rows of 1,024, two sliding layers a row at elements 0 and 512, a full layer a row, query head `h` reading key
 /// head `h / 4`): owning layers of both kinds and shared layers at their producer's place, the sliding window of 512,
 /// eight query heads; and on the 12B's (48 layers, every one owning, sixteen query heads over eight key heads on a
-/// sliding layer and one on a full one: 48 rows of 2,048, the sliding window of 1,024). Rows of three seats whose
+/// sliding layer and one on a full one: 42 rows of 2,048, the full layers four a row at elements 0, 512, 1,024 and
+/// 1,536, the sliding window of 1,024). Rows of three seats whose
 /// blocks lie shuffled through the block table; consecutive rows of a seat are one record, as the engine cuts a wave.
 ///
 /// **Mutation caught.** A window one position longer (`p − window` its first position) moves the rows past the window.
@@ -1634,14 +1635,16 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
     };
     for ((name, shape, rows, heads), read, packed) in [
         (model(E2B), &[0_usize, 1, 4, 13, 14, 15, 19][..], (9, 512)),
-        // E4B: the third sliding layer of a run (a row's first half), the first full layer, the last owning sliding
-        // and full layers (22 and 23) and two layers that share them (34 and 41)
-        (model(E4B), &[0, 1, 2, 5, 22, 23, 34, 41][..], (16, 1024)),
-        // the 12B: the first sliding layers, the first full layer and the last layers of both kinds
+        // E4B: the third sliding layer of a run (a row's first half), the first full layer, the next run's first
+        // sliding layer in the half the run before left (6, row 2 at 512), the last owning sliding and full layers (22
+        // and 23) and two layers that share them (34 and 41)
+        (model(E4B), &[0, 1, 2, 5, 6, 22, 23, 34, 41][..], (14, 1024)),
+        // the 12B: the first sliding layers, the full layers that share row 5 at 0, 512, 1,024 and 1,536, and the last
+        // layers of both kinds
         (
             ("12b", twelve, twelve_rows, 16),
-            &[0, 1, 5, 6, 46, 47][..],
-            (48, 2048),
+            &[0, 1, 5, 6, 11, 17, 23, 46, 47][..],
+            (42, 2048),
         ),
     ] {
         assert_eq!((rows.rows(), rows.row_elements()), packed, "{name}");

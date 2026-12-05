@@ -10988,11 +10988,15 @@ impl ScheduleEngine {
                     move_pool_bytes,
                 ),
                 ledger_share,
-                // (a stage window only where the tier below is cut: one whole card's pool)
-                disk_store
-                    .as_ref()
-                    .filter(|_| !sharded && stage_port.is_none() && !budget_range)
-                    .map(|ask| ask.bytes),
+                // (a stage window only where the tier below is cut: one whole card's pool; row
+                // `r` names set `r % 2`)
+                (
+                    disk_store
+                        .as_ref()
+                        .filter(|_| !sharded && stage_port.is_none() && !budget_range)
+                        .map(|ask| ask.bytes),
+                    None,
+                ),
             )?;
             host_table = budget.host_table;
             let mut stage_window = budget.stage;
@@ -11063,7 +11067,7 @@ impl ScheduleEngine {
                         kv_stage = Some(kv_stage::KvStage::open(
                             runner.context(),
                             table.blocks_per_region(),
-                            working.keys.len(),
+                            stage.row_sets.clone(),
                         )?);
                         table.set_stage_window(slots).map_err(io::Error::other)?;
                     }

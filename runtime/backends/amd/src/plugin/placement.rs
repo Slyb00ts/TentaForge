@@ -2711,7 +2711,7 @@ mod tests {
     }
 
     /// **A Gemma 4 text shape's pool block is its rows'** (ADR-0016 amendment of 2026-12-02, slice 5): the block word
-    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`; E4B's 16 rows of 1,024), never the wire shape's
+    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`; E4B's 14 rows of 1,024), never the wire shape's
     /// 35 layers of 512, and
     /// refuses a narrow pair by name; every other placement word (`shape_of`, their one door) refuses the shape by the
     /// sentence that names the roads it has, and Bielik's shape still answers.
@@ -2721,8 +2721,8 @@ mod tests {
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
         use KvBlockBytesRepr as Kv;
-        // E2B: 9 rows of 512; E4B: 16 rows of 1,024; the 12B: 48 rows of 2,048
-        let expected = [(9, 512), (16, 1024), (48, 2048)];
+        // E2B: 9 rows of 512; E4B: 14 rows of 1,024; the 12B: 42 rows of 2,048 (each layer in the first row with room)
+        let expected = [(9, 512), (14, 1024), (42, 2048)];
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         // the 31B is refused by name until a program is written for its heads
         let (computed, refused): (Vec<_>, Vec<_>) = closed

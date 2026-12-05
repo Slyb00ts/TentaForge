@@ -191,6 +191,60 @@ pub fn read_ahead<'runs, O: StageOrder + ?Sized>(
     Ok((read, gated))
 }
 
+/// **The loads of a staged pass whose work names the pool row each step of it reads**
+/// (`reads[index]`, `None` for a step that reads no row): a step continues a load where its row is
+/// the latest load's or the one's before it (its set is still that load's: only the next load takes
+/// it), and begins a new load of its row elsewhere. So a row a pass reads again apart (Gemma 4's
+/// full layers, four to a row of the 12B, read six layers apart) is read from the tier again, a
+/// load each time, and every load's readers lie before the first reader of the load two after it.
+/// Answers each step's load and each load's row.
+#[must_use]
+pub fn loads_of_rows(reads: &[Option<usize>]) -> (Vec<Option<usize>>, Vec<usize>) {
+    let mut rows: Vec<usize> = Vec::new();
+    let loads = reads
+        .iter()
+        .map(|read| {
+            let row = (*read)?;
+            let held = rows.len().saturating_sub(STAGE_SETS)..rows.len();
+            Some(
+                match held.rev().find(|&load| rows.get(load) == Some(&row)) {
+                    Some(load) => load,
+                    None => {
+                        rows.push(row);
+                        rows.len() - 1
+                    }
+                },
+            )
+        })
+        .collect();
+    (loads, rows)
+}
+
+/// **The staging set each of `rows` pool rows takes, for a pass that reads them in the order
+/// `reads`** ([`loads_of_rows`]): load `L` is read into set `L % STAGE_SETS`, so a row's every load
+/// must fall in one set, the set the device names the row's staged blocks in. A row the order
+/// never reads takes set `row % STAGE_SETS`. `None` where a row's loads fall in two sets (the
+/// order cannot be staged) or a read names a row past `rows`.
+#[must_use]
+pub fn stage_sets_of_rows(reads: &[usize], rows: usize) -> Option<Vec<usize>> {
+    let mut sets: Vec<Option<usize>> = vec![None; rows];
+    let (loads, rows_of) = loads_of_rows(&reads.iter().copied().map(Some).collect::<Vec<_>>());
+    debug_assert_eq!(loads.len(), reads.len());
+    for (load, row) in rows_of.iter().enumerate() {
+        let set = load % STAGE_SETS;
+        match sets.get_mut(*row)? {
+            Some(taken) if *taken != set => return None,
+            slot => *slot = Some(set),
+        }
+    }
+    Some(
+        sets.into_iter()
+            .enumerate()
+            .map(|(row, set)| set.unwrap_or(row % STAGE_SETS))
+            .collect(),
+    )
+}
+
 /// How many staged passes one `kv_stage` line sums.
 pub const STAGE_LINE_EVERY: u64 = 16;
 

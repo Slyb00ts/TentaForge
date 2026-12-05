@@ -1,6 +1,6 @@
 // =============================================================================
 // File: kv_rows.rs
-// Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width.
+// Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width.
 // Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); closed_gemma4(&repr) finds a kind-16 shape's honest shape.
 // =============================================================================
 
@@ -9,11 +9,17 @@
 //! as every pool did before this module: its rows are its attention layers and its row width is its `kv_elements`, so
 //! its block bytes are byte for byte what they were. A model that states its layers one by one (a
 //! [`tenta_core_types::KvLayout`]: Gemma 4) has rows of its widest owning layer's width, its owning layers packed into
-//! them in layer order (a layer goes into the current row where it fits in what is left of it, else it opens the next
-//! row), and its shared layers hold no row: each maps to the place of the layer it reads.
+//! them in layer order, each into the first row with room left for it (else it opens the next row), and its shared
+//! layers hold no row: each maps to the place of the layer it reads.
 //!
 //! E2B: 12 sliding layers of 256 and 3 full layers of 512 pack into 9 rows of 512 (two sliding layers a row), 4,608
 //! elements a position, against the 15 rows of 512 a layer a row would hold and the 35 the widest shape states.
+//!
+//! **The first row with room, not only the last** (2026-12-04): a layer narrower than the row that opened a row leaves
+//! the rest of it to the next layer that fits there, of whichever kind. The 12B's full layers (one head of 512) share
+//! rows of 2,048 four a row, 42 rows where taking only the last row held 48; E4B's fifth sliding layer of a run (512)
+//! fills the half its run left beside the full layer's row, 14 rows where it held 16. A layer's place is only where its
+//! keys and values lie, so no product, attention or pick reads another bit.
 //!
 //! **One layout every device reads.** A backend writes and reads a layer's keys and values at [`KvRows::place`] and
 //! prices its pool by [`KvRows::rows`] and [`KvRows::block_bytes`]; it decides neither.
@@ -54,24 +60,26 @@ impl KvRows {
             .max()
             .filter(|width| *width > 0)?;
         let mut places: Vec<Option<RowPlace>> = vec![None; layers.len()];
-        // the row being filled and the elements of it already taken
-        let mut cursor: Option<(usize, usize)> = None;
-        let mut rows = 0;
+        // the elements of each open row already taken
+        let mut taken: Vec<usize> = Vec::new();
         for (layer, kv) in layers.iter().enumerate() {
             let Some(kv) = kv.filter(|kv| kv.owns(layer)) else {
                 continue;
             };
             let width = kv.widths.kv_elements;
-            let (row, offset) = match cursor {
-                Some((row, taken)) if taken + width <= row_elements => (row, taken),
-                _ => {
-                    rows += 1;
-                    (rows - 1, 0)
+            let row = match taken.iter().position(|used| used + width <= row_elements) {
+                Some(row) => row,
+                None => {
+                    taken.push(0);
+                    taken.len() - 1
                 }
             };
-            cursor = Some((row, offset + width));
+            let used = taken.get_mut(row)?;
+            let offset = *used;
+            *used += width;
             *places.get_mut(layer)? = Some(RowPlace { row, offset, width });
         }
+        let rows = taken.len();
         for (layer, kv) in layers.iter().enumerate() {
             if let Some(kv) = kv.filter(|kv| !kv.owns(layer)) {
                 let producer = (*places.get(kv.producer)?)?;
@@ -105,6 +113,21 @@ impl KvRows {
     #[must_use]
     pub fn place(&self, layer: usize) -> Option<RowPlace> {
         self.places.get(layer).copied().flatten()
+    }
+
+    /// **The staging set of each row** for a staged pass that reads the layers in order
+    /// ([`crate::stage_reads::stage_sets_of_rows`] over each layer's row): a row its layers read
+    /// apart is read from the tier again each time, into the set its first read took. `None` where
+    /// the order cannot be staged over the sets.
+    #[must_use]
+    pub fn stage_sets(&self) -> Option<Vec<usize>> {
+        let reads: Vec<usize> = self
+            .places
+            .iter()
+            .flatten()
+            .map(|place| place.row)
+            .collect();
+        crate::stage_reads::stage_sets_of_rows(&reads, self.rows)
     }
 
     /// The key/value elements one position holds in the pool, one side: every row at its width.

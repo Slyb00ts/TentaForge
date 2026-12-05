@@ -185,13 +185,14 @@ pub(crate) struct BudgetCache {
 /// unmapped piece is only parked until the card proves it quiescent (ADR-0032), and a parked
 /// registration still names the pages, so they are left to the range, which is released after
 /// every piece of it retired (at most one extent of the four sets stays resident for nothing).
-/// Answers the extents named whole.
+/// Answers the extents named whole. Row `r`'s arenas name set `row_sets[r]` (the keys' set, the
+/// values' `2 +` it).
 fn name_stage_window(
     context: &crate::submit::NativeContext,
     (keys, values): (&mut [CacheArena], &mut [CacheArena]),
     sets: &[SlotArena; 4],
-    first_slot: usize,
-    extents: usize,
+    (first_slot, extents): (usize, usize),
+    row_sets: &[usize],
 ) -> (usize, Option<String>) {
     for extent in 0..extents {
         let placed = sets.iter().try_for_each(|set| {
@@ -200,15 +201,16 @@ fn name_stage_window(
                 .fault_in()
         });
         let named = placed.and_then(|()| {
+            let set_of = |row: usize| row_sets.get(row).copied().unwrap_or(row % 2);
             let arenas = keys
                 .iter_mut()
                 .enumerate()
-                .map(|(layer, arena)| (layer % 2, arena))
+                .map(|(row, arena)| (set_of(row), arena))
                 .chain(
                     values
                         .iter_mut()
                         .enumerate()
-                        .map(|(layer, arena)| (2 + layer % 2, arena)),
+                        .map(|(row, arena)| (2 + set_of(row), arena)),
                 );
             for (set, arena) in arenas {
                 let pages = std::ptr::NonNull::new(sets[set].slot_va(extent) as *mut u8)
@@ -382,7 +384,7 @@ pub(crate) fn budget_cache(
     records: Option<&RecordLayout>,
     (budget, host_store, move_pool): (Option<u64>, u64, RegionsKept),
     share: LedgerShare,
-    stage_tier: Option<u64>,
+    (stage_tier, sets_of_rows): (Option<u64>, Option<&[usize]>),
 ) -> io::Result<BudgetCache> {
     // **the layout is cut for what this workspace may reach**: `P`, or its account's cap below it
     let reach = budget.map(|p| share.cap.map_or(p, |cap| p.min(cap)));
@@ -591,9 +593,28 @@ pub(crate) fn budget_cache(
     let reserved = reserve_store(context, (&mut keys, &mut values), extents, host_extents);
     let first_slot = extents + host_extents;
     let host_extents = reserved.chunks;
+    // (each row's set: the engine's own where its pass reads a row apart, `row % 2` elsewhere)
+    let row_sets: Vec<usize> = sets_of_rows.map_or_else(
+        || (0..layers).map(|row| row % 2).collect(),
+        <[usize]>::to_vec,
+    );
+    if row_sets.len() != layers
+        || row_sets
+            .iter()
+            .any(|set| *set >= STAGE_SETS_AN_ARENA as usize)
+    {
+        return Err(io::Error::other(
+            "a stage window whose rows' sets are not one a row of the pool's",
+        ));
+    }
     let stage = sets.and_then(|sets| {
-        let (named, cause) =
-            name_stage_window(context, (&mut keys, &mut values), &sets, first_slot, window);
+        let (named, cause) = name_stage_window(
+            context,
+            (&mut keys, &mut values),
+            &sets,
+            (first_slot, window),
+            &row_sets,
+        );
         eprintln!(
             "tenta-backend-amd kv_stage_window extents={named} asked={window} slots={} \
              first_block={} set_bytes={} kfd_bytes={}{}",
@@ -608,6 +629,7 @@ pub(crate) fn budget_cache(
             first_slot,
             extents: named,
             per_extent,
+            row_sets: row_sets.clone(),
         })
     });
     if host_extents > 0

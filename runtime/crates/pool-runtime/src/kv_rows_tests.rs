@@ -50,15 +50,16 @@ fn kv_rows_answer_the_old_rule_for_every_registered_shape_and_e2b_honestly() {
         ("qwen38-flash-next", 12, 512, 24_576, 16_384, 21_845),
         // 9 rows of 512: 4,608 elements a position, 18,432 bytes (the old rule: 71,680)
         ("gemma4-e2b", 9, 512, 18_432, 16_384, 29_127),
-        // 16 rows of 1,024: each run of five sliding layers (2 x 256) takes three rows, the third half empty, each full
-        // layer (2 x 512) one; 65,536 bytes a position where its 14,336 elements need 57,344
-        ("gemma4-e4b", 16, 1024, 65_536, 32_768, 8_192),
-        // 48 rows of 2,048: a sliding layer (8 x 256) fills a row, a full layer (1 x 512) takes a quarter of one; 393,216
-        // bytes a position where its 86,016 elements need 344,064
-        ("gemma4-12b", 48, 2048, 393_216, 65_536, 1_365),
-        // 60 rows of 4,096: a sliding layer (16 x 256) fills a row, a full layer (4 x 512) half of one; 983,040 bytes a
-        // position where its 225,280 elements need 901,120
-        ("gemma4-31b", 60, 4096, 983_040, 131_072, 546),
+        // 14 rows of 1,024: two sliding layers (2 x 256) a row, the fifth of a run filling the half the run before left,
+        // each full layer (2 x 512) a row; 57,344 bytes a position, what its 14,336 elements need (16 rows and 65,536
+        // bytes when a layer went only into the last row)
+        ("gemma4-e4b", 14, 1024, 57_344, 32_768, 9_362),
+        // 42 rows of 2,048: a sliding layer (8 x 256) fills a row, the full layers (1 x 512) four a row; 344,064 bytes a
+        // position, what its 86,016 elements need (48 rows and 393,216 bytes when a layer went only into the last row)
+        ("gemma4-12b", 42, 2048, 344_064, 65_536, 1_560),
+        // 55 rows of 4,096: a sliding layer (16 x 256) fills a row, the full layers (4 x 512) two a row; 901,120 bytes a
+        // position, what its 225,280 elements need (60 rows and 983,040 bytes when a layer went only into the last row)
+        ("gemma4-31b", 55, 4096, 901_120, 131_072, 595),
     ];
     let shapes = tenta_execution_artifact::registered_shapes().expect("the registered shapes");
     assert_eq!(shapes.len(), expected.len(), "a registered shape untested");
@@ -136,26 +137,31 @@ fn e2b_packs_its_owning_layers_and_maps_its_shared_layers_to_their_producers() {
     assert_eq!(rows.place(35), None);
 }
 
-/// **E4B's rows** (slice 9): each run of five sliding layers (two heads of 256, 512 elements) takes rows two a row, the
-/// fifth alone in a half-empty row, and each full layer (two heads of 512) a row of 1,024; the shared layers read layer
-/// 22's place (sliding, the fifth of its run, row 14 at 0) or layer 23's (full, row 15).
+/// **E4B's rows** (slice 9; the first row with room since 2026-12-04): its sliding layers (two heads of 256, 512
+/// elements) two a row and each full layer (two heads of 512) a row of 1,024. The fifth sliding layer of a run is left
+/// alone in a half row (layer 4, row 2 at 0); the next run's first sliding layer fills that half (layer 6, row 2 at 512)
+/// rather than opening a row. The shared layers read layer 22's place (sliding, row 12 at 512) or layer 23's (full,
+/// row 13).
 ///
-/// **Mutation caught:** a shared layer given a row of its own, or mapped to a layer other than its producer.
+/// **Mutation caught:** a shared layer given a row of its own or mapped to a layer other than its producer, or a layer
+/// placed only in the last row (16 rows).
 #[test]
 fn e4b_packs_its_owning_layers_and_maps_its_shared_layers_to_their_producers() {
     let (shape, block) = tenta_execution_artifact::gemma4_text_shapes()
         .expect("the closed shapes")
         .remove(1);
     let rows = KvRows::of(&shape).expect("E4B's rows");
-    assert_eq!((rows.rows(), rows.row_elements()), (16, 1024));
+    assert_eq!((rows.rows(), rows.row_elements()), (14, 1024));
     assert_eq!(shape.kv_layers(), 24);
     let place = |row, offset, width| Some(RowPlace { row, offset, width });
     assert_eq!(rows.place(0), place(0, 0, 512));
     assert_eq!(rows.place(1), place(0, 512, 512));
     assert_eq!(rows.place(4), place(2, 0, 512));
     assert_eq!(rows.place(5), place(3, 0, 1024));
-    assert_eq!(rows.place(22), place(14, 0, 512));
-    assert_eq!(rows.place(23), place(15, 0, 1024));
+    assert_eq!(rows.place(6), place(2, 512, 512));
+    assert_eq!(rows.place(7), place(4, 0, 512));
+    assert_eq!(rows.place(22), place(12, 512, 512));
+    assert_eq!(rows.place(23), place(13, 0, 1024));
     for (layer, row) in block.layers.iter().enumerate() {
         assert_eq!(
             rows.place(layer),
@@ -166,8 +172,48 @@ fn e4b_packs_its_owning_layers_and_maps_its_shared_layers_to_their_producers() {
     assert_eq!(rows.place(42), None);
 }
 
-/// **A layout that leaves a row's tail unfilled says so in its price**: three owning layers of 256, 512 and 256 take
-/// three rows (the 512 opens a row, the last 256 its own), never a place that crosses a row's end.
+/// **The 12B's rows** (2026-12-04): each sliding layer (eight heads of 256) fills a row of 2,048, and the full layers
+/// (one head of 512) share rows four a row in layer order. Layers 5, 11, 17 and 23 fill row 5; layers 29, 35, 41 and 47
+/// fill row 26. Every owning layer's place lies inside its row and overlaps no other.
+///
+/// **Mutation caught:** a full layer given a row of its own (48 rows), or two layers on one place.
+#[test]
+fn the_12b_packs_its_full_layers_four_a_row() {
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(2);
+    let rows = KvRows::of(&shape).expect("the 12B's rows");
+    assert_eq!((rows.rows(), rows.row_elements()), (42, 2048));
+    let place = |row, offset, width| Some(RowPlace { row, offset, width });
+    assert_eq!(rows.place(0), place(0, 0, 2048));
+    assert_eq!(rows.place(4), place(4, 0, 2048));
+    assert_eq!(rows.place(5), place(5, 0, 512));
+    assert_eq!(rows.place(6), place(6, 0, 2048));
+    assert_eq!(rows.place(11), place(5, 512, 512));
+    assert_eq!(rows.place(17), place(5, 1024, 512));
+    assert_eq!(rows.place(23), place(5, 1536, 512));
+    assert_eq!(rows.place(29), place(26, 0, 512));
+    assert_eq!(rows.place(47), place(26, 1536, 512));
+    assert_eq!(rows.place(46), place(41, 0, 2048));
+    let mut taken = vec![vec![false; 2048]; rows.rows()];
+    for layer in 0..shape.layers {
+        let it = rows.place(layer).expect("every 12B layer owns its place");
+        assert!(
+            it.offset + it.width <= 2048,
+            "layer {layer} crosses its row's end"
+        );
+        for element in &mut taken[it.row][it.offset..it.offset + it.width] {
+            assert!(!*element, "layer {layer} overlaps");
+            *element = true;
+        }
+    }
+}
+
+/// **A layer that does not fit opens the next row, and a later one fills the room an earlier row left**: three owning
+/// layers of 256, 512 and 256 take two rows. The 512 opens row 1 and the last 256 goes back beside the first, never to
+/// a place that crosses a row's end.
+///
+/// **Mutation caught:** a layer placed only in the last row (three rows), or one placed past a row's end.
 #[test]
 fn a_layer_that_does_not_fit_opens_the_next_row() {
     let narrow = AttentionWidths {
@@ -187,8 +233,9 @@ fn a_layer_that_does_not_fit_opens_the_next_row() {
     shape.layers = 4;
     shape.kv_layout = Some(layout);
     let rows = KvRows::of(&shape).expect("rows");
-    assert_eq!((rows.rows(), rows.row_elements()), (3, 512));
-    assert_eq!(rows.place(2).map(|it| (it.row, it.offset)), Some((2, 0)));
+    assert_eq!((rows.rows(), rows.row_elements()), (2, 512));
+    assert_eq!(rows.place(1).map(|it| (it.row, it.offset)), Some((1, 0)));
+    assert_eq!(rows.place(2).map(|it| (it.row, it.offset)), Some((0, 256)));
     assert_eq!(
         rows.place(3),
         rows.place(2),
@@ -253,4 +300,63 @@ fn a_closed_gemma4_shape_is_found_from_its_placement_words_alone() {
         others += 1;
     }
     assert!(others > 10, "{others} other shapes");
+}
+
+/// **Every Gemma 4 shape's rows can be staged** (the review of 2026-12-05): a staged pass reads a row its layers share
+/// apart once a reading, and each row's every reading falls in one of the two staging sets. E2B and E4B read every row
+/// in one run (a load a row, the sets the rows' parity); the 12B's rows 5 and 26 are read four times each (48 loads
+/// over 42 rows, each full row in set 1), the 31B's full rows twice each (60 loads over 55 rows).
+///
+/// **Mutation caught:** a row read again apart continuing its first load (the 12B's row 5 read after row 7 took its
+/// set), or a row's set taken from its index where its readings fall in the other set.
+#[test]
+fn every_gemma4_shapes_rows_take_one_staging_set_each() {
+    let shapes = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+    assert_eq!(shapes.len(), 4);
+    for ((shape, _), (name, loads)) in
+        shapes
+            .iter()
+            .zip([("e2b", 9), ("e4b", 14), ("12b", 48), ("31b", 60)])
+    {
+        let rows = KvRows::of(shape).expect("the rows");
+        let sets = rows
+            .stage_sets()
+            .unwrap_or_else(|| panic!("{name}: no staging sets"));
+        let reads: Vec<Option<usize>> = (0..shape.layers)
+            .filter_map(|layer| rows.place(layer))
+            .map(|place| Some(place.row))
+            .collect();
+        let (by_read, rows_of) = crate::stage_reads::loads_of_rows(&reads);
+        assert_eq!(rows_of.len(), loads, "{name}");
+        for (load, row) in rows_of.iter().enumerate() {
+            assert_eq!(
+                sets[*row],
+                load % crate::stage_reads::STAGE_SETS,
+                "{name} load {load} row {row}"
+            );
+        }
+        // each load's last reading before the first reading of the load two after it
+        for load in 0..loads - crate::stage_reads::STAGE_SETS {
+            let at = |wanted: usize| {
+                by_read
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, read)| **read == Some(wanted))
+            };
+            let last = at(load).map(|(index, _)| index).max().expect("read");
+            let first = at(load + 2).map(|(index, _)| index).min().expect("read");
+            assert!(last < first, "{name} load {load}");
+        }
+        if name == "12b" {
+            assert_eq!((sets[5], sets[26]), (1, 1));
+            assert_eq!(rows_of.iter().filter(|row| **row == 5).count(), 4);
+        }
+        if name == "e2b" || name == "e4b" {
+            assert_eq!(
+                sets,
+                (0..rows.rows()).map(|row| row % 2).collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+    }
 }

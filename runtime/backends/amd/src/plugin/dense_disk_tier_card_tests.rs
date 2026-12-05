@@ -162,29 +162,35 @@ struct Run {
     shifted: u64,
 }
 
-/// **The model a run of the script loads**: Bielik 7B from its file, or Gemma 4 E2B.
+/// **The model a run of the script loads**: Bielik 7B from its file, or Gemma 4 E2B or 12B.
 #[derive(Clone, Copy)]
 enum Staged<'a> {
     Bielik(&'a std::path::Path),
     Gemma4,
+    Gemma4Twelve,
 }
 
+/// The Gemma 4 12B file the staged script reads.
+const TWELVE: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
+
 impl Staged<'_> {
-    /// **`bytes` of Bielik's card budget as this model's**: Gemma 4 E2B's block is 27/256 of Bielik 7B's, so the card
-    /// holds the same blocks.
+    /// **`bytes` of Bielik's card budget as this model's**: Gemma 4 E2B's block is 27/256 of Bielik 7B's budget a
+    /// block, the 12B's (42 rows of 2,048, 344,064 bytes a position) 503/256, so the card holds the same blocks.
     const fn scaled(self, bytes: u64) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
             Self::Gemma4 => bytes / 256 * 27,
+            Self::Gemma4Twelve => bytes / 256 * 503,
         }
     }
 
     /// **`bytes` of Bielik's host store as this model's**: the store's slots are cut in the store's own chunks, so the
-    /// same slots take 9/64 of the bytes (`dense_store_card_tests`'s rule).
+    /// same slots take 9/64 of the bytes on E2B (`dense_store_card_tests`'s rule) and 21/8 on the 12B.
     const fn stored(self, bytes: u64) -> u64 {
         match self {
             Self::Bielik(_) => bytes,
             Self::Gemma4 => bytes / 64 * 9,
+            Self::Gemma4Twelve => bytes / 8 * 21,
         }
     }
 
@@ -193,6 +199,7 @@ impl Staged<'_> {
         match self {
             Self::Bielik(_) => "dense",
             Self::Gemma4 => "gemma4",
+            Self::Gemma4Twelve => "gemma4-12b",
         }
     }
 }
@@ -208,7 +215,11 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
         0
     });
     super::resident::kv_disk_store_for_tests::set(staged.then_some((DISK_STORE_BYTES, false)));
-    let mut host = Host::open();
+    // (the 12B on card 1, the Gemma 4 program's card; the others on card 0)
+    let mut host = match model {
+        Staged::Gemma4Twelve => Host::open_card(crate::discovery::Device::Second),
+        Staged::Bielik(_) | Staged::Gemma4 => Host::open(),
+    };
     host.plan = Some(vec![PrecisionRoleRepr::request(
         role::POOL_ACCOUNTING,
         PrecisionRoleRepr::REQUIRED,
@@ -234,6 +245,9 @@ fn script(staged: bool, model: Staged<'_>) -> Run {
         Staged::Gemma4 => {
             super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, 2, WINDOW)
         }
+        Staged::Gemma4Twelve => super::host_tier_card_tests::gemma4_roads::load_gemma4_file(
+            &mut host, TWELVE, 2, WINDOW,
+        ),
     };
     super::resident::kv_host_store_for_tests::set(0);
     super::resident::kv_disk_store_for_tests::set(None);
@@ -452,6 +466,22 @@ fn a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows
         return;
     }
     compare(Staged::Gemma4);
+}
+
+/// **Gemma 4 12B's request past the card and the store steps staged with the resident rows** (the review of
+/// 2026-12-05): its full layers share rows 5 and 26 four a row, so a wave reads those rows again six layers apart, a
+/// load each time into the set the rows' window names (`KvRows::stage_sets`); the same script, every row the resident
+/// run's.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-12b-it-qat-q4_0.gguf; card 1 under its lock"]
+fn a_gemma4_12b_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows() {
+    if !std::path::Path::new(tenta_test_models::path(TWELVE)).exists() {
+        eprintln!("SKIPPED: Gemma 4 12B's file is absent");
+        return;
+    }
+    compare(Staged::Gemma4Twelve);
 }
 
 /// The script resident, then staged, every row equal bit for bit.

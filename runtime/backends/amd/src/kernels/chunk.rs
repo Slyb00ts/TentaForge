@@ -3263,6 +3263,9 @@ pub(crate) struct DensePoolAsk<'a> {
     pub(crate) rank_of_a_group: bool,
     pub(crate) weights_stream: bool,
     pub(crate) sequences: usize,
+    /// **The staging set of each row** where the program's pass reads a row again apart (Gemma 4's
+    /// `KvRows::stage_sets`); `None`: row `r` takes set `r % 2`.
+    pub(crate) stage_sets: Option<Vec<usize>>,
 }
 
 /// **The dense engine's pool, cut** ([`cut_dense_pool`]): the reading it was fitted from and to, the block table's
@@ -3357,6 +3360,7 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
         rank_of_a_group,
         weights_stream,
         sequences,
+        stage_sets,
     } = ask;
     // **The whole product, counted rather than built.** This built a `BlockTable::identity`
     // only to read `blocks_per_region()` off it, which inherits that constructor's ceiling on
@@ -3484,8 +3488,11 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
                 // (a stage window only where the tier below is cut, and none where the
                 // weights stream from disk: such a pass is submitted in pieces, ADR-0040,
                 // and a staged pass is published whole; the tier then sinks and raises
-                // idle seats alone)
-                disk_store.filter(|_| !weights_stream).map(|ask| ask.bytes),
+                // idle seats alone), each row's set the program's where it reads a row apart
+                (
+                    disk_store.filter(|_| !weights_stream).map(|ask| ask.bytes),
+                    stage_sets.as_deref(),
+                ),
             )?;
             // (a pool with a host store is the table cut again over the card's extents and
             // the store; its frozen blocks stay on the card: a cached prefix is not spilled)
@@ -3519,7 +3526,7 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
                                 kv_stage = Some(crate::kernels::schedule::kv_stage::KvStage::open(
                                     context,
                                     table.blocks_per_region(),
-                                    keys.len(),
+                                    stage.row_sets.clone(),
                                 )?);
                                 table.set_stage_window(slots).map_err(io::Error::other)?;
                             }
@@ -3970,6 +3977,7 @@ impl NativePrefillEngine {
             rank_of_a_group: stage.as_ref().is_some_and(|cut| cut.tensor.is_some()),
             weights_stream: weights.tiers().first_streamed_layer().is_some(),
             sequences,
+            stage_sets: None,
         })?;
         let sharded = stage.as_ref().is_some_and(|cut| cut.tensor.is_some());
         // **The seam**: the residual of a whole chunk, the widest pass this engine runs.
@@ -12487,7 +12495,7 @@ pub(crate) mod tests {
             flat.matches(
                 "cut_dense_pool(DensePoolAsk { context, geometry, pool, started_with, cache_layers, kv_in_host, \
                  streams, budget, whole_on_one_card: stage.is_none(), rank_of_a_group: stage.as_ref().is_some_and(|cut| \
-                 cut.tensor.is_some()), weights_stream: weights.tiers().first_streamed_layer().is_some(), sequences, })?;"
+                 cut.tensor.is_some()), weights_stream: weights.tiers().first_streamed_layer().is_some(), sequences, stage_sets: None, })?;"
             )
             .count(),
             1,
