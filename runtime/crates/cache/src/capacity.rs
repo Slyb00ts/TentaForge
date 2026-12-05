@@ -83,6 +83,17 @@ pub enum CapacityRefusal {
     /// **A block that lives in the host store** ([`BlockTable::spill`]): it is streamed into the
     /// card's ring by the step that reads it, and never copied out as a pool block or shared.
     StreamedBlock { region: usize, block: usize },
+    /// **A head a ring cannot drop now** ([`BlockTable::drop_head`]): the region's row names a block a planned
+    /// spill, fill, sink or rise moves (its index would shift under the plan), or the drop asks past what the row
+    /// holds. Nothing moved; the ring drops at a later retirement.
+    HeadHeld { region: usize, blocks: usize },
+    /// **A promised ring asked to leave the card** ([`BlockTable::hold_ring_on_card`]): a live request's sliding
+    /// lane is bounded and promised on the card, so no spill or sink plans it; it moves only whole with its idle seat.
+    RingOnCard { region: usize },
+    /// **A ring's mark taken for an earlier request of its seat** (ADR-0069 amendment of 2026-12-05, decision 3): the
+    /// seat was released and seated again since the pass took it, so its heads name blocks of the new request. Nothing
+    /// dropped.
+    StaleMark { seat: usize },
 }
 
 impl fmt::Display for CapacityRefusal {
@@ -132,6 +143,19 @@ impl fmt::Display for CapacityRefusal {
                 formatter,
                 "block {block} of region {region} lives in the host store; it is streamed, never \
                  copied out as a pool block or shared"
+            ),
+            Self::RingOnCard { region } => write!(
+                formatter,
+                "region {region} is a promised ring: it stays on the card and is never spilled or sunk"
+            ),
+            Self::StaleMark { seat } => write!(
+                formatter,
+                "the mark of seat {seat} was taken for an earlier request of the seat; it drops nothing"
+            ),
+            Self::HeadHeld { region, blocks } => write!(
+                formatter,
+                "region {region} cannot drop its first {blocks} blocks now: a planned move names its \
+                 row, or it holds fewer"
             ),
         }
     }
@@ -675,6 +699,9 @@ pub struct BlockTable {
     /// first plan (boxed, as the spills): without it every count of this table is what it was before
     /// fills existed.
     fills: Option<Box<FillPlans>>,
+    /// **The regions that are rings** ([`Self::hold_ring_on_card`]; ADR-0069 amendment of 2026-12-05): a promised
+    /// ring is never spilled or sunk. Empty on every table without one.
+    rings: Vec<bool>,
 }
 
 /// **A table's planned spills**: each plan's record, the plan holding each card block, and the last
@@ -1049,6 +1076,7 @@ impl BlockTable {
             tier_floor_blocks: 0,
             tiered: None,
             tiered_writes: usize::MAX,
+            rings: Vec::new(),
         })
     }
 
@@ -1400,6 +1428,7 @@ impl BlockTable {
             tier_floor_blocks: 0,
             tiered: None,
             tiered_writes: usize::MAX,
+            rings: Vec::new(),
         })
     }
 
@@ -2071,6 +2100,13 @@ impl BlockTable {
         (own, rising, sinkable)
     }
 
+    /// **How many blocks a region is promised** ([`Self::reserve`]): what a caller that promises several regions as
+    /// one (a seat's lanes) puts back when a later region's promise is refused.
+    pub fn promised(&self, region: usize) -> CapacityResult<usize> {
+        let index = self.geometry.region(region)?.index();
+        Ok(self.reserved.get(index).copied().unwrap_or(0))
+    }
+
     /// How many blocks a region holds now: its mapped prefix.
     pub fn held(&self, region: usize) -> CapacityResult<usize> {
         let index = self.geometry.region(region)?.index();
@@ -2180,6 +2216,31 @@ impl BlockTable {
         // (a new promise of the tiered region, or another region tiered, is its own bound again)
         if self.tiered != was_tiered || self.tiered == Some(index) {
             self.tiered_writes = usize::MAX;
+        }
+        Ok(())
+    }
+
+    /// **Promises several regions as one** (a seat's lanes, ADR-0069 amendment of 2026-12-05, decision 5): each
+    /// `(region, positions)` as [`Self::reserve`], in order. A refusal puts back every promise and the table's stage
+    /// and tier (the staged region, the tiered region and its bound of writes) exactly as they stood, so a refusal
+    /// changes nothing; the refusal is the region's own.
+    pub fn reserve_together(&mut self, promises: &[(usize, usize)]) -> CapacityResult<()> {
+        let (staged, tiered, tiered_writes) = (self.staged, self.tiered, self.tiered_writes);
+        let mut before = Vec::with_capacity(promises.len());
+        for &(region, _) in promises {
+            let index = self.geometry.region(region)?.index();
+            before.push((index, self.reserved.get(index).copied().unwrap_or(0)));
+        }
+        for &(region, positions) in promises {
+            if let Err(refusal) = self.reserve(region, positions) {
+                for &(index, blocks) in &before {
+                    if let Some(promise) = self.reserved.get_mut(index) {
+                        *promise = blocks;
+                    }
+                }
+                (self.staged, self.tiered, self.tiered_writes) = (staged, tiered, tiered_writes);
+                return Err(refusal);
+            }
         }
         Ok(())
     }
@@ -2843,6 +2904,9 @@ impl BlockTable {
             return Err(CapacityRefusal::SharingUnsupported);
         }
         let index = self.geometry.region(region)?.index();
+        if down && self.live_ring(index) {
+            return Err(CapacityRefusal::RingOnCard { region: index });
+        }
         let held = self.filled.get(index).copied().unwrap_or(0);
         let rows = self.store_row_holders();
         if self.store_unordered {
@@ -3064,6 +3128,9 @@ impl BlockTable {
         rows: Option<&[u32]>,
     ) -> CapacityResult<Spilled> {
         let index = self.geometry.region(region)?.index();
+        if self.live_ring(index) {
+            return Err(CapacityRefusal::RingOnCard { region: index });
+        }
         let held = self.filled.get(index).copied().unwrap_or(0);
         let frozen = self.frozen.get(index).copied().unwrap_or(0);
         if self.store_unordered {
@@ -3154,6 +3221,9 @@ impl BlockTable {
         let mut count = 0;
         for &(region, before) in regions {
             let index = self.geometry.region(region)?.index();
+            if self.live_ring(index) {
+                continue;
+            }
             let held = self.filled.get(index).copied().unwrap_or(0);
             let frozen = self.frozen.get(index).copied().unwrap_or(0);
             let first = if self.spill_frozen { 0 } else { frozen };
@@ -3218,6 +3288,9 @@ impl BlockTable {
         for &(region, before) in regions {
             if planned == count || self.store_free.is_empty() {
                 break;
+            }
+            if self.live_ring(region) {
+                continue;
             }
             let plan = self.plan_with(region, count - planned, before, rows.as_deref())?;
             if plan.is_empty() {
@@ -3318,6 +3391,9 @@ impl BlockTable {
         rows: Option<&[u32]>,
     ) -> CapacityResult<PlannedSpill> {
         let index = self.geometry.region(region)?.index();
+        if self.live_ring(index) {
+            return Err(CapacityRefusal::RingOnCard { region: index });
+        }
         let held = self.filled.get(index).copied().unwrap_or(0);
         let frozen = self.frozen.get(index).copied().unwrap_or(0);
         if self.store_unordered {
@@ -4128,6 +4204,9 @@ impl BlockTable {
             if moved == count || self.store_free.is_empty() {
                 break;
             }
+            if self.live_ring(region) {
+                continue;
+            }
             // a region refused after others moved ends the visit with what moved, so no moved row
             // is lost unsent; before any move the refusal is the call's
             let (row, moves) = match self.spill_with(region, count - moved, before, rows.as_deref())
@@ -4337,6 +4416,37 @@ impl BlockTable {
             None
         };
         Ok(MappedRow { at, row, region })
+    }
+
+    /// **Maps several regions as one** (a seat's lanes, ADR-0069 amendment of 2026-12-05): each `(region, positions)`
+    /// as [`Self::map_and_row`], in order, answering each region's row. A refusal cuts every region mapped before it
+    /// back to the blocks it held ([`Self::truncate`]) and puts the high-water mark back, so its rows, tails, frozen
+    /// heads, holders, promises and free blocks are what they were. **The free list holds the same blocks in another
+    /// order** (the cut pushes them back and marks the list unordered): every take sorts an unordered list first
+    /// (`lowest_free`, `free_for_run`), so the next map takes the same blocks a table that never saw the refusal would
+    /// take. The refusal is the region's own; a cut that fails is answered instead (it never does: each cut ends on a
+    /// block boundary the region held).
+    pub fn map_and_rows(&mut self, maps: &[(usize, usize)]) -> CapacityResult<Vec<MappedRow>> {
+        let high_water = self.high_water;
+        let mut held = Vec::with_capacity(maps.len());
+        for &(region, _) in maps {
+            held.push(self.held(region)?);
+        }
+        let mut rows = Vec::with_capacity(maps.len());
+        for (at, &(region, positions)) in maps.iter().enumerate() {
+            match self.map_and_row(region, positions) {
+                Ok(row) => rows.push(row),
+                Err(refusal) => {
+                    let block = self.geometry.block_positions();
+                    for (&(back, _), &blocks) in maps.iter().zip(&held).take(at) {
+                        self.truncate_counted(back, blocks * block)?;
+                    }
+                    self.high_water = high_water;
+                    return Err(refusal);
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// **A window of a region's row, starting `first_block` blocks in and covering `blocks` that
@@ -4568,6 +4678,129 @@ impl BlockTable {
         Ok((MappedRow { at, row, region }, returned))
     }
 
+    /// **Makes `region` a ring** (ADR-0069 amendment of 2026-12-05, decisions 3 and 9): while it holds a promise (a
+    /// live request), no spill or sink plans it ([`CapacityRefusal::RingOnCard`] where one region is asked, skipped
+    /// where several are visited in order), so a planned move never holds its head and the ring never grows past its
+    /// bound. An idle ring (no promise) moves whole with its seat, as every region does, and a fill or a rise brings it
+    /// back before its next pass.
+    pub fn hold_ring_on_card(&mut self, region: usize) -> CapacityResult<()> {
+        let index = self.geometry.region(region)?.index();
+        if self.rings.len() < self.geometry.regions() {
+            self.rings.resize(self.geometry.regions(), false);
+        }
+        if let Some(ring) = self.rings.get_mut(index) {
+            *ring = true;
+        }
+        Ok(())
+    }
+
+    /// Whether region `index` is a ring holding a promise.
+    fn live_ring(&self, index: usize) -> bool {
+        self.rings.get(index).copied().unwrap_or(false)
+            && self.reserved.get(index).copied().unwrap_or(0) != 0
+    }
+
+    /// **Drops a ring's head** (ADR-0069 amendment of 2026-12-05, decision 3): gives back the first `blocks` blocks
+    /// of `region`'s row, as [`Self::truncate`] gives back its last, and moves the rest of the row down to its start.
+    /// A sliding lane's row then holds only the blocks its window still reads: the caller keeps the region's
+    /// **origin** (the blocks dropped so far) and addresses position `p` at entry `p / block − origin`, so the row's
+    /// every other rule (its prefix, its tail repeat, its promise, its frozen head, its spills) is what it was.
+    ///
+    /// - A block goes back with its last holder: a prefix handle that also holds it keeps it (ADR-0052), and a store
+    ///   or deep slot the row named goes back to its own free list.
+    /// - The frozen count falls by the blocks dropped. **The promise stays**: the blocks dropped are the room the
+    ///   ring grows into, so a promised ring never meets an empty pool in the middle of its window.
+    /// - **Refused, with nothing moved, while a planned spill, fill, sink or rise names a block of the row**: the
+    ///   plan's moves carry their index in the row, and the shift would move them. The caller drops at a later
+    ///   retirement. Refused past the blocks the row holds, and on an identity table (it holds every block).
+    ///
+    /// Answers **the row to send** and how many blocks reached the card's free list. The row moves whenever a block is
+    /// dropped, even where no block reaches the free list (a handle holds them all), so its bytes are `Some` exactly
+    /// when `blocks` is not zero: the count is no signal of a move. The device keeps reading the old row and the old
+    /// origin until it is sent; a pass already in flight holds them (the amendment's decision 3).
+    pub fn drop_head(
+        &mut self,
+        region: usize,
+        blocks: usize,
+    ) -> CapacityResult<(MappedRow, usize)> {
+        if self.refs.is_empty() {
+            return Err(CapacityRefusal::SharingUnsupported);
+        }
+        let index = self.geometry.region(region)?.index();
+        let held = self.filled.get(index).copied().unwrap_or(0);
+        let refused = CapacityRefusal::HeadHeld {
+            region: index,
+            blocks,
+        };
+        if blocks > held {
+            return Err(refused);
+        }
+        let at = self.row_offset_bytes(region)?;
+        if blocks == 0 {
+            return Ok((
+                MappedRow {
+                    at,
+                    row: None,
+                    region: index,
+                },
+                0,
+            ));
+        }
+        let start = self.entry_index(region, 0)?;
+        let row: Vec<u32> = self
+            .entries
+            .get(start..start + held)
+            .ok_or(CapacityRefusal::OffsetOverflow { at: start })?
+            .to_vec();
+        let planned = |entry: u32| {
+            if self.is_store(entry) {
+                self.is_fill_planned(entry) || self.is_shift_planned(entry)
+            } else {
+                self.is_planned(entry)
+            }
+        };
+        if row.iter().any(|entry| planned(*entry)) {
+            return Err(refused);
+        }
+        let mut returned = 0;
+        for physical in row.iter().take(blocks).copied() {
+            if physical == UNMAPPED {
+                continue;
+            }
+            let last = self.holder_count_mut(physical).is_none_or(|count| {
+                *count = count.saturating_sub(1);
+                *count == 0
+            });
+            if last {
+                if !self.is_store(physical) {
+                    returned += 1;
+                }
+                self.give_back_block(physical);
+            }
+        }
+        for (offset, physical) in row.iter().skip(blocks).copied().enumerate() {
+            if let Some(slot) = self.entries.get_mut(start + offset) {
+                *slot = physical;
+            }
+        }
+        let keep = held - blocks;
+        if let Some(slot) = self.filled.get_mut(index) {
+            *slot = keep;
+        }
+        if let Some(slot) = self.frozen.get_mut(index) {
+            *slot = slot.saturating_sub(blocks);
+        }
+        let _tail = self.fill_tail(region, keep)?;
+        Ok((
+            MappedRow {
+                at,
+                row: Some(self.row_le_bytes(region)?),
+                region: index,
+            },
+            returned,
+        ))
+    }
+
     /// Where one entry of the table sits, refusing a region or a block outside the geometry.
     fn entry_index(&self, region: usize, block: usize) -> CapacityResult<usize> {
         let region = self.geometry.region(region)?;
@@ -4745,6 +4978,250 @@ mod relocation_tests {
             table.renumber_below(3).expect("asked"),
             Some((Vec::new(), Vec::new()))
         );
+    }
+}
+
+#[cfg(test)]
+mod ring_head_tests {
+    use super::*;
+
+    fn row(table: &BlockTable, region: usize) -> Vec<u32> {
+        table
+            .row_le_bytes(region)
+            .expect("a row")
+            .chunks(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("a word")))
+            .collect()
+    }
+
+    /// **A ring drops its head and keeps the rest of its row in order** (ADR-0069 amendment of 2026-12-05): the first
+    /// blocks go back to the free list, the kept ones move to the row's start, the tail repeats the highest kept
+    /// block, the promise stays whole (the blocks dropped are the room the ring grows into), and the row grows again
+    /// from where it stands.
+    ///
+    /// **Mutation caught:** a drop that keeps the head's blocks off the free list, a row not moved down (the head's
+    /// entries still first), a tail left naming a dropped block, or a promise lowered by the drop (its room given to
+    /// other requests in the middle of a promised ring).
+    #[test]
+    fn a_ring_drops_its_head_and_keeps_its_row_in_order() {
+        let geometry = CacheGeometry::new(128, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 12).expect("a pool");
+        table.reserve(0, 96).expect("six blocks promised");
+        table.map_through(0, 64).expect("four blocks"); // 0, 1, 2, 3
+        table.map_through(1, 16).expect("one block"); // 4
+        let free = table.free_blocks();
+        let (sent, freed) = table.drop_head(0, 2).expect("dropped");
+        assert_eq!(freed, 2);
+        assert_eq!(table.free_blocks(), free + 2);
+        assert_eq!(table.held(0).expect("held"), 2);
+        let entries = row(&table, 0);
+        assert_eq!(&entries[..2], &[2, 3]);
+        assert!(entries[2..].iter().all(|entry| *entry == 3), "{entries:?}");
+        assert_eq!(
+            sent.to_send(),
+            Some(&table.row_le_bytes(0).expect("a row")[..]),
+            "the moved row is sent"
+        );
+        // the promise stays: the two blocks dropped are the room the ring grows into
+        assert_eq!(table.reserved.first().copied(), Some(6));
+        // the row grows from where it stands, the lowest free block first
+        table.map_through(0, 48).expect("a third block");
+        assert_eq!(table.mapped(0, 2).expect("asked"), Some(0));
+        assert_eq!(row(&table, 1)[0], 4, "the other row is untouched");
+        // nothing to drop is no change; past the row is refused with nothing moved
+        let (sent, freed) = table.drop_head(0, 0).expect("nothing");
+        assert_eq!((sent.to_send(), freed), (None, 0));
+        let before = row(&table, 0);
+        assert!(matches!(
+            table.drop_head(0, 4),
+            Err(CapacityRefusal::HeadHeld {
+                region: 0,
+                blocks: 4
+            })
+        ));
+        assert_eq!(row(&table, 0), before);
+    }
+
+    /// **A dropped block a prefix handle holds stays the handle's**: the drop takes the row's hold alone, the frozen
+    /// count falls with the head, and the block goes back only with the handle.
+    ///
+    /// **Mutation caught:** a drop that frees a block a handle still reads, or a frozen count left over the moved row.
+    #[test]
+    fn a_dropped_block_a_handle_holds_stays_the_handles() {
+        let geometry = CacheGeometry::new(128, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 12).expect("a pool");
+        table.map_through(0, 48).expect("three blocks"); // 0, 1, 2
+        let handle = table.share(0, 2).expect("a handle"); // 0, 1 frozen
+        let free = table.free_blocks();
+        let (sent, freed) = table.drop_head(0, 1).expect("dropped");
+        assert_eq!(freed, 0);
+        assert!(
+            sent.to_send().is_some(),
+            "the row moved though nothing was freed"
+        );
+        assert_eq!(table.free_blocks(), free);
+        assert_eq!(table.holders(0), 1, "the handle's");
+        assert_eq!(table.frozen.first().copied(), Some(1));
+        assert_eq!(table.unshare(&handle).expect("given back"), 1);
+        assert_eq!(table.holders(1), 1, "the row's");
+    }
+
+    /// **A planned move holds the head**: while a planned spill names a block of the row, the drop is refused and
+    /// nothing moves; once the plan is cancelled the drop goes through. A store slot the head named goes back to the
+    /// store.
+    ///
+    /// **Mutation caught:** a drop that shifts a row a plan indexes, or a store slot of the head kept off the store's
+    /// free list.
+    #[test]
+    fn a_planned_move_holds_the_head_and_a_stored_head_goes_back_to_the_store() {
+        let geometry = CacheGeometry::new(128, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 12).expect("a pool");
+        table.add_store(4).expect("a store");
+        table.map_through(0, 64).expect("four blocks"); // 0, 1, 2, 3
+        let plan = table.plan_spill(0, 1, 3).expect("a plan");
+        assert!(!plan.is_empty());
+        let before = row(&table, 0);
+        assert!(matches!(
+            table.drop_head(0, 1),
+            Err(CapacityRefusal::HeadHeld { .. })
+        ));
+        assert_eq!(row(&table, 0), before);
+        table.cancel_spill(plan);
+        let (_, moved) = table.spill(0, 1, 3).expect("a spill");
+        assert_eq!(moved.len(), 1);
+        let store_free = table.store_free();
+        // the head is the stored block 0 and the card block 1: the slot to the store, the block to the pool
+        assert_eq!(table.drop_head(0, 2).expect("dropped").1, 1);
+        assert_eq!(table.store_free(), store_free + 1);
+        assert_eq!(table.held(0).expect("held"), 2);
+        assert_eq!(row(&table, 0)[..2], [2, 3]);
+    }
+
+    /// **A promised ring stays on the card**: no spill or sink plans it while it holds a promise (refused by name where
+    /// it is asked alone, skipped where regions are visited in order); idle, it spills as every region does.
+    ///
+    /// **Mutation caught:** a live ring planned into the store (its head then held past its bound), or an idle ring
+    /// kept from the seat's whole move.
+    #[test]
+    fn a_promised_ring_stays_on_the_card() {
+        let geometry = CacheGeometry::new(128, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 12).expect("a pool");
+        table.add_store(8).expect("a store");
+        table.hold_ring_on_card(0).expect("a ring");
+        table.reserve(0, 64).expect("promised");
+        table.map_through(0, 64).expect("four blocks");
+        table.map_through(1, 64).expect("four blocks");
+        assert!(matches!(
+            table.plan_spill(0, 1, 4),
+            Err(CapacityRefusal::RingOnCard { region: 0 })
+        ));
+        assert!(matches!(
+            table.spill(0, 1, 4),
+            Err(CapacityRefusal::RingOnCard { region: 0 })
+        ));
+        assert_eq!(table.spillable(&[(0, 4), (1, 4)]).expect("counted"), 4);
+        let plans = table
+            .plan_spill_in_order(&[(0, 4), (1, 4)], 2)
+            .expect("planned");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].region(),
+            1,
+            "the ring skipped, the other region planned"
+        );
+        for plan in plans {
+            table.cancel_spill(plan);
+        }
+        let moved = table.spill_in_order(&[(0, 4), (1, 4)], 2).expect("spilled");
+        assert!(moved.iter().all(|(row, _)| row.region() == 1));
+        // idle, the ring moves with its seat
+        table.reserve(0, 0).expect("released");
+        let (_, moves) = table.spill(0, 1, 4).expect("an idle ring spills");
+        assert_eq!(moves.len(), 1);
+    }
+
+    /// **Several regions mapped as one put back every region on a refusal** (a seat's lanes): the second region's
+    /// refusal cuts the first back to its blocks, its frozen head and tail as they were, the high-water mark back, the
+    /// free list the same blocks; the next map of both tables takes the same blocks.
+    ///
+    /// **Mutation caught:** a refusal that leaves the first region's new blocks mapped, a high-water mark left raised,
+    /// or a free list whose next take differs from a table that never saw the refusal.
+    #[test]
+    fn regions_mapped_as_one_put_every_region_back_on_a_refusal() {
+        let geometry = CacheGeometry::new(128, 3, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 10).expect("a pool");
+        table.map_through(0, 32).expect("two blocks"); // 0, 1
+        let _handle = table.share(0, 1).expect("a frozen head");
+        table.map_through(2, 16).expect("one block"); // 2
+        let before = table.clone();
+        assert!(matches!(
+            table.map_and_rows(&[(0, 96), (1, 128)]),
+            Err(CapacityRefusal::PoolExhausted { .. })
+        ));
+        for region in 0..3 {
+            assert_eq!(
+                table.row_le_bytes(region),
+                before.row_le_bytes(region),
+                "region {region}"
+            );
+            assert_eq!(table.held(region), before.held(region));
+        }
+        assert_eq!(table.frozen, before.frozen);
+        assert_eq!(table.refs, before.refs);
+        assert_eq!(table.high_water, before.high_water);
+        assert_eq!(table.free_blocks(), before.free_blocks());
+        let (mut free, mut was) = (table.free.clone(), before.free.clone());
+        free.sort_unstable();
+        was.sort_unstable();
+        assert_eq!(free, was, "the same free blocks");
+        let mut never = before;
+        let rows = table.map_and_rows(&[(0, 64), (1, 32)]).expect("mapped");
+        let again = never.map_and_rows(&[(0, 64), (1, 32)]).expect("mapped");
+        assert_eq!(rows, again, "the next map takes the same blocks");
+        assert_eq!(table.high_water, never.high_water);
+    }
+
+    /// **Several regions promised as one put back every promise and the tier on a refusal** (a seat's lanes): a
+    /// tiered region's new promise resets its bound of writes and a region past the card takes the tier; the next
+    /// region's refusal puts the promises, the tiered region and its bound back as they stood.
+    ///
+    /// **Mutation caught:** a put-back that restores the promises alone (the tier left to a region whose promise fell,
+    /// or the bound of writes left reset).
+    #[test]
+    fn regions_promised_as_one_put_the_tier_back_on_a_refusal() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(12).expect("the tier");
+        table.hold_the_store_for_one_region(8, 2).expect("set");
+        // none tiered: region 0 past the card takes the tier, region 1 is refused
+        let before = table.clone();
+        assert!(table.reserve_together(&[(0, 192), (1, 256)]).is_err());
+        assert_eq!(table, before, "nothing changed");
+        // region 2 tiered with a bound of writes: its new promise resets the bound, region 1 is refused
+        table.reserve(2, 192).expect("tiered");
+        assert_eq!(table.tiered_region(), Some(2));
+        table.bound_the_tiered_writes(160);
+        let before = table.clone();
+        assert!(table.reserve_together(&[(2, 208), (1, 256)]).is_err());
+        assert_eq!(
+            table, before,
+            "the promise, the tier and its bound as they stood"
+        );
+        table
+            .reserve_together(&[(2, 208), (3, 16)])
+            .expect("promised");
+        assert_eq!((table.promised(2), table.promised(3)), (Ok(13), Ok(1)));
+    }
+
+    /// An identity table holds every block and drops none.
+    #[test]
+    fn an_identity_table_drops_no_head() {
+        let geometry = CacheGeometry::new(64, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::identity(geometry).expect("an identity");
+        assert!(matches!(
+            table.drop_head(0, 1),
+            Err(CapacityRefusal::SharingUnsupported)
+        ));
     }
 }
 

@@ -92,6 +92,7 @@ pub mod refusal;
 pub mod relocate;
 pub mod renumber;
 pub mod room_road;
+pub mod seat_lanes;
 pub mod seat_pool;
 pub mod spill_jobs;
 pub mod spill_order;
@@ -126,7 +127,7 @@ pub use import_fit::{ImportFit, blocks_paid};
 pub use import_room::ImportRoom;
 pub use jobs::{CardJob, JobError, JobKey, JobProgress, JobState, JobWay, Jobs, Ordered};
 pub use kv_disk::{KvDisk, KvDiskGeometry};
-pub use kv_rows::{KvRows, RowPlace, closed_gemma4};
+pub use kv_rows::{KvLane, KvLanes, KvRows, RowPlace, closed_gemma4};
 pub use paired::Paired;
 pub use place::{ArenaGeometry, ArenaId, ArenaKind, CopyOp, DeviceAddr, Fence, HostRegionId, Loc};
 pub use pricing::{
@@ -149,6 +150,7 @@ pub use relocate::{
 };
 pub use renumber::{CutMoves, RelocationRule};
 pub use room_road::{RoomHost, spill_answer, spill_room_bytes};
+pub use seat_lanes::{LaneMark, Rewound, SeatLanes, ring_blocks};
 pub use seat_pool::{
     Backing, ClaimRoom, PoolHost, SeatPool, back_kv, back_kv_past_records, budget_free, recut_wait,
 };

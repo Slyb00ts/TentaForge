@@ -1,0 +1,439 @@
+// =============================================================================
+// File: seat_lanes.rs
+// Description: A seat's lanes over the one block table (ADR-0069 amendment of 2026-12-05, decisions 2 to 6): lane l of seat s is region s * L + l; a seat is promised, mapped, rewound and released over all its lanes at once (a refusal leaves no lane changed); a windowed lane is a ring whose head drops at a pass's commit to the pass's mark, held against what the seat committed; no seat stands at a position whose window its ring dropped; a seat counts once.
+// Example: let lanes = SeatLanes::of(&rows.lanes(), 16, seats, pass_rows)?; lanes.reserve(&mut table, seat, reach)?;
+// =============================================================================
+
+//! **One seat, several regions.** A pool with windowed lanes ([`crate::KvRows::lanes`]) gives each lane of a seat its
+//! own region of the one [`BlockTable`]: region `seat * L + lane`. Every road below the card (spill, the stores, the
+//! disk tier, relocation, renumbering) already acts on regions, so it acts on a lane as it acts on a seat of one lane.
+//! What it must not do is act on half a seat, or count a seat `L` times: this type is the one place a seat's lanes
+//! are promised, mapped, cut and released together, and the one place a seat is counted.
+//!
+//! **A windowed lane is a ring.** Its row holds only the blocks its window still reads: a pass whose first row is
+//! `first` reads the lane from the tile of `first − (window − 1)`, and the blocks wholly below that tile, for the oldest
+//! pass still to read the seat, are the **mark** ([`SeatLanes::mark`]). A mark is a number: taking it moves nothing, and
+//! the marked blocks stay in the row. Only a commit ([`SeatLanes::commit`]) drops the head to it (`BlockTable::drop_head`), and the row keeps the
+//! blocks from the new head on, from its start: the lane's **origin** (the blocks dropped) says where its row begins, and
+//! a program reads position `p` at entry `p / block − origin`. A pass that commits nothing (a fence, an ordinary `BUSY`
+//! with no effect, a discarded chained pass) never reaches the commit, so its mark is gone with it and the head stays.
+//! A release gives back every block of every lane, the marked ones with the rest.
+//!
+//! **One lane is what a pool was.** A shape of one kind has one unwindowed lane: its seat is its region, its origin is
+//! zero, and every call is the table's own call, so its table is byte for byte what it was.
+
+use tenta_cache::capacity::MappedRow;
+use tenta_cache::{BlockTable, CapacityRefusal, CapacityResult};
+
+use crate::kv_rows::KvLanes;
+
+/// **A seat's lanes over one block table** (see the module).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatLanes {
+    /// One a lane: its window (`None`: full attention, never dropped).
+    windows: Vec<Option<usize>>,
+    /// One a lane: the blocks its ring is promised ([`ring_blocks`]); zero for a full lane.
+    rings: Vec<usize>,
+    /// Positions a block.
+    block: usize,
+    /// One a region (`seat * L + lane`): the blocks its ring dropped.
+    origins: Vec<usize>,
+    /// One a seat: its request's generation, raised at every release (and at a cut below a pending mark's head), so a
+    /// mark of an earlier request is refused.
+    generations: Vec<u64>,
+    /// One a region: the highest head a mark of the seat's generation names (zero for none).
+    marked: Vec<usize>,
+}
+
+/// **A pass's mark** ([`SeatLanes::mark`]): the seat and, one a lane, the block its head may drop to once the pass
+/// commits (zero for a full lane), and the seat's generation it was taken in: a seat released and seated again
+/// refuses it ([`CapacityRefusal::StaleMark`]). Neither `Clone` nor `Copy`: it is the pass's, and ends with it.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a mark drops nothing unless its pass commits"]
+pub struct LaneMark {
+    seat: usize,
+    generation: u64,
+    heads: Vec<usize>,
+}
+
+impl LaneMark {
+    /// The seat whose pass took it.
+    #[must_use]
+    pub const fn seat(&self) -> usize {
+        self.seat
+    }
+}
+
+/// **What a cut of a seat did** ([`SeatLanes::rewind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewound {
+    /// Every lane kept the seat's prefix: the seat stands at the position asked.
+    Kept,
+    /// A windowed lane had dropped the window the position needs: the seat was released whole, every lane empty.
+    Released,
+}
+
+/// **The ring's bound** (decision 4): `ceil((window − 1 + rows) / block) + 1` blocks, `rows` the most rows of one seat
+/// written and not yet committed at once.
+#[must_use]
+pub const fn ring_blocks(window: usize, rows: usize, block: usize) -> usize {
+    (window.saturating_sub(1) + rows).div_ceil(block) + 1
+}
+
+impl SeatLanes {
+    /// **One unwindowed lane for `seats` seats**: a pool of one kind, its seat its region.
+    #[must_use]
+    pub fn one(seats: usize, block: usize) -> Self {
+        Self {
+            windows: vec![None],
+            rings: vec![0],
+            block,
+            origins: vec![0; seats],
+            generations: vec![0; seats],
+            marked: vec![0; seats],
+        }
+    }
+
+    /// **The lanes of `lanes` for `seats` seats**, each windowed lane's ring bound from `rows`, the most rows one seat
+    /// writes and has not committed at once (decision 4). `None` for no lane, a zero block or a seat count whose
+    /// regions pass `usize`.
+    #[must_use]
+    pub fn of(lanes: &KvLanes, block: usize, seats: usize, rows: usize) -> Option<Self> {
+        let windows: Vec<Option<usize>> = lanes.lanes().iter().map(|lane| lane.window).collect();
+        if windows.is_empty() || block == 0 {
+            return None;
+        }
+        let rings = windows
+            .iter()
+            .map(|window| window.map_or(0, |window| ring_blocks(window, rows, block)))
+            .collect();
+        let regions = seats.checked_mul(windows.len())?;
+        Some(Self {
+            windows,
+            rings,
+            block,
+            origins: vec![0; regions],
+            generations: vec![0; seats],
+            marked: vec![0; regions],
+        })
+    }
+
+    /// **Makes every windowed lane of every seat a ring of `table`** (`BlockTable::hold_ring_on_card`): a promised
+    /// ring is never spilled or sunk. Called once, on the table the lanes were cut for.
+    pub fn hold_rings(&self, table: &mut BlockTable) -> CapacityResult<()> {
+        for seat in 0..self.seats() {
+            for lane in 0..self.lanes() {
+                if self.window(lane).is_some() {
+                    table.hold_ring_on_card(self.region(seat, lane))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The lanes a seat holds (`L`).
+    #[must_use]
+    pub fn lanes(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// **The regions the table is cut for**: every seat's lanes.
+    #[must_use]
+    pub fn regions(&self) -> usize {
+        self.origins.len()
+    }
+
+    /// The seats.
+    #[must_use]
+    pub fn seats(&self) -> usize {
+        self.origins.len() / self.lanes().max(1)
+    }
+
+    /// **Lane `lane` of seat `seat`'s region**: `seat * L + lane`.
+    #[must_use]
+    pub fn region(&self, seat: usize, lane: usize) -> usize {
+        seat * self.lanes() + lane
+    }
+
+    /// **The blocks lane `lane` of seat `seat` dropped**: where its row begins. A program reads position `p` at entry
+    /// `p / block − origin`.
+    #[must_use]
+    pub fn origin(&self, seat: usize, lane: usize) -> usize {
+        self.origins
+            .get(self.region(seat, lane))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// **The window of lane `lane`**: `None` for a full lane.
+    #[must_use]
+    pub fn window(&self, lane: usize) -> Option<usize> {
+        self.windows.get(lane).copied().flatten()
+    }
+
+    /// **The block a pass whose first row is `first` reads lane `lane` from**: the tile of `first − (window − 1)`, zero
+    /// for a full lane.
+    fn first_read(&self, lane: usize, first: usize) -> usize {
+        self.window(lane).map_or(0, |window| {
+            first.saturating_sub(window.saturating_sub(1)) / self.block
+        })
+    }
+
+    fn check(&self, seat: usize) -> CapacityResult<()> {
+        if seat < self.seats() {
+            Ok(())
+        } else {
+            Err(CapacityRefusal::RegionOutsideCache {
+                region: seat,
+                regions: self.seats(),
+            })
+        }
+    }
+
+    /// **The positions lane `lane` of `seat` maps for a seat that reaches `positions`**: the positions from its head.
+    fn lane_positions(&self, seat: usize, lane: usize, positions: usize) -> usize {
+        positions.saturating_sub(self.origin(seat, lane) * self.block)
+    }
+
+    /// **The positions lane `lane` of `seat` is promised for a seat that reaches `positions`**: a full lane's whole
+    /// reach, a ring's blocks from its head and at most its bound (decision 5).
+    fn lane_promise(&self, seat: usize, lane: usize, positions: usize) -> usize {
+        let from_head = self.lane_positions(seat, lane, positions);
+        match self.rings.get(lane).copied().unwrap_or(0) {
+            0 => from_head,
+            ring => from_head.min(ring * self.block),
+        }
+    }
+
+    /// **Promises a seat enough blocks to reach `positions`, every lane at once** (ADR-0055 by lane): a full lane its
+    /// whole reach, a windowed lane its ring (`BlockTable::reserve_together`: a refusal puts every lane's promise and
+    /// the table's stage and tier back exactly, so it changes nothing; the refusal is the lane's own). Zero releases the
+    /// seat's promise.
+    pub fn reserve(
+        &self,
+        table: &mut BlockTable,
+        seat: usize,
+        positions: usize,
+    ) -> CapacityResult<()> {
+        self.check(seat)?;
+        let promises: Vec<(usize, usize)> = (0..self.lanes())
+            .map(|lane| {
+                let promise = if positions == 0 {
+                    0
+                } else {
+                    self.lane_promise(seat, lane, positions)
+                };
+                (self.region(seat, lane), promise)
+            })
+            .collect();
+        table.reserve_together(&promises)
+    }
+
+    /// **Maps a seat's every lane through `positions`**, answering each lane's row (in lane order) to send
+    /// (`BlockTable::map_and_rows`: a lane refused cuts every lane before it back to what it held and the high-water
+    /// mark back, so a refusal maps nothing; the free list keeps the same blocks in another order, which no take sees).
+    pub fn map_and_rows(
+        &self,
+        table: &mut BlockTable,
+        seat: usize,
+        positions: usize,
+    ) -> CapacityResult<Vec<MappedRow>> {
+        self.check(seat)?;
+        let maps: Vec<(usize, usize)> = (0..self.lanes())
+            .map(|lane| {
+                (
+                    self.region(seat, lane),
+                    self.lane_positions(seat, lane, positions),
+                )
+            })
+            .collect();
+        table.map_and_rows(&maps)
+    }
+
+    /// **One past the last block a seat holds**, counted from position zero: its first lane's head and row. Every lane
+    /// of a seat is mapped through one reach, so every lane answers the same.
+    pub fn held_end(&self, table: &BlockTable, seat: usize) -> CapacityResult<usize> {
+        self.check(seat)?;
+        Ok(self.origin(seat, 0) + table.held(self.region(seat, 0))?)
+    }
+
+    /// **A mark** (decision 3): one a lane, the block a windowed lane's head may drop to, read for `first`, the first
+    /// row of the oldest pass that still reads the seat (the pass in flight, or the next one where none is), and never
+    /// past the seat's committed position `committed` (a mark is held against what the seat really committed). Zero for
+    /// a full lane. Moves nothing. A pass's commit takes the mark of the oldest pass still to read the seat, so a chained
+    /// pass's walk never loses a block it reads. The seat remembers the highest head its marks name, so a cut below it
+    /// makes them stale ([`Self::rewind`]).
+    pub fn mark(&mut self, seat: usize, first: usize, committed: usize) -> LaneMark {
+        let from = first.min(committed);
+        let heads: Vec<usize> = (0..self.lanes())
+            .map(|lane| self.first_read(lane, from))
+            .collect();
+        for (lane, head) in heads.iter().enumerate() {
+            let region = self.region(seat, lane);
+            if let Some(marked) = self.marked.get_mut(region) {
+                *marked = (*marked).max(*head);
+            }
+        }
+        LaneMark {
+            seat,
+            generation: self.generations.get(seat).copied().unwrap_or(0),
+            heads,
+        }
+    }
+
+    /// **Makes every mark the seat's request took stale**: its generation raised, its marked heads forgotten.
+    fn new_generation(&mut self, seat: usize) {
+        if let Some(generation) = self.generations.get_mut(seat) {
+            *generation = generation.wrapping_add(1);
+        }
+        for lane in 0..self.lanes() {
+            let region = self.region(seat, lane);
+            if let Some(marked) = self.marked.get_mut(region) {
+                *marked = 0;
+            }
+        }
+    }
+
+    /// **A pass committed: each windowed lane drops its head to the mark** (`BlockTable::drop_head`); its promise
+    /// stays, the blocks dropped being the room the ring grows into. A lane whose row a planned move names (a fill or
+    /// a rise that brings an idle seat's ring back; a live ring is never spilled or sunk) keeps its head now and drops
+    /// at a later commit. A mark below a lane's head drops nothing.
+    ///
+    /// **Answers the row of every lane whose head moved** and the blocks that reached the free list, in lane order:
+    /// a dropped head moves the row whether or not a block was freed, and the next [`Self::map_and_rows`] may map no new
+    /// block (it answers no row to send then), so these rows are the only word of the move. The device reads the lane
+    /// at its new origin only once its row is sent; a pass already in flight holds the old row and the old origin, so
+    /// the row is written after it (or into a row buffer it does not read).
+    ///
+    /// A mark taken before the seat was released ([`CapacityRefusal::StaleMark`]) is refused, with nothing dropped: its
+    /// heads name an earlier request's blocks.
+    pub fn commit(
+        &mut self,
+        table: &mut BlockTable,
+        mark: LaneMark,
+    ) -> CapacityResult<(Vec<MappedRow>, usize)> {
+        self.check(mark.seat)?;
+        if self.generations.get(mark.seat).copied() != Some(mark.generation) {
+            return Err(CapacityRefusal::StaleMark { seat: mark.seat });
+        }
+        let mut rows = Vec::new();
+        let mut returned = 0;
+        for (lane, head) in mark.heads.iter().copied().enumerate() {
+            if self.window(lane).is_none() {
+                continue;
+            }
+            let region = self.region(mark.seat, lane);
+            let origin = self.origin(mark.seat, lane);
+            let drop = head.saturating_sub(origin).min(table.held(region)?);
+            if drop == 0 {
+                continue;
+            }
+            match table.drop_head(region, drop) {
+                Ok((row, freed)) => {
+                    rows.push(row);
+                    returned += freed;
+                    if let Some(slot) = self.origins.get_mut(region) {
+                        *slot = origin + drop;
+                    }
+                }
+                Err(CapacityRefusal::HeadHeld { .. }) => {}
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Ok((rows, returned))
+    }
+
+    /// **Whether seat `seat` can stand at `position`** (decision 6): every windowed lane holds the tile of
+    /// `position − (window − 1)`, so a step that begins there reads no entry its ring dropped.
+    #[must_use]
+    pub fn stands_at(&self, seat: usize, position: usize) -> bool {
+        (0..self.lanes()).all(|lane| {
+            self.window(lane).is_none()
+                || self.first_read(lane, position) >= self.origin(seat, lane)
+        })
+    }
+
+    /// **Cuts a seat to `position`** (a rewind, a next turn's shared prefix, an idle seat cut to a kept prefix): every
+    /// lane keeps its blocks through `position` where the seat can stand there ([`Self::stands_at`]); otherwise the seat
+    /// is released whole ([`Self::release`]), every lane, and its next step begins at position zero or at a prefix that
+    /// holds its window. A frozen block a lane's cut would end inside is the table's refusal, with no lane cut. **A cut
+    /// below the head a pending mark names** (a step at `position` reads from a tile below it) makes the seat's marks
+    /// stale, so their commits drop nothing the cut seat still reads; a mark already committed lies at or below every
+    /// head, and a cut the seat stands at reads from past it, so it raises nothing.
+    pub fn rewind(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        position: usize,
+    ) -> CapacityResult<Rewound> {
+        self.check(seat)?;
+        if !self.stands_at(seat, position) {
+            self.release(table, seat)?;
+            return Ok(Rewound::Released);
+        }
+        // a frozen block a cut ends inside is refused before any lane is cut
+        if !position.is_multiple_of(self.block) {
+            for lane in 0..self.lanes() {
+                let region = self.region(seat, lane);
+                let inside = self.lane_positions(seat, lane, position) / self.block;
+                if inside < table.frozen_positions(region)?.div_ceil(self.block) {
+                    return Err(CapacityRefusal::FrozenBlock {
+                        region,
+                        block: inside,
+                    });
+                }
+            }
+        }
+        for lane in 0..self.lanes() {
+            let region = self.region(seat, lane);
+            table.truncate(region, self.lane_positions(seat, lane, position))?;
+        }
+        let below = (0..self.lanes()).any(|lane| {
+            self.window(lane).is_some()
+                && self.first_read(lane, position)
+                    < self
+                        .marked
+                        .get(self.region(seat, lane))
+                        .copied()
+                        .unwrap_or(0)
+        });
+        if below {
+            self.new_generation(seat);
+        }
+        Ok(Rewound::Kept)
+    }
+
+    /// **Releases a seat whole**: every lane's blocks back (a block another holder has stays that holder's), every
+    /// lane's promise and head cleared, and the seat's generation raised, so a mark its request took drops nothing of
+    /// the next one's. Answers whether any row moved.
+    pub fn release(&mut self, table: &mut BlockTable, seat: usize) -> CapacityResult<bool> {
+        self.check(seat)?;
+        self.new_generation(seat);
+        let mut moved = false;
+        for lane in 0..self.lanes() {
+            let region = self.region(seat, lane);
+            table.reserve(region, 0)?;
+            moved |= table.release(region)?;
+            if let Some(origin) = self.origins.get_mut(region) {
+                *origin = 0;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// **How many seats hold a promise**: a seat once, whatever its lanes (condition 2 of the series: nothing that
+    /// counts seats sees `L` of them).
+    #[must_use]
+    pub fn promised_seats(&self, table: &BlockTable) -> usize {
+        (0..self.seats())
+            .filter(|seat| {
+                (0..self.lanes())
+                    .any(|lane| table.promised(self.region(*seat, lane)).unwrap_or(0) != 0)
+            })
+            .count()
+    }
+}
+
+#[cfg(test)]
+#[path = "seat_lanes_tests.rs"]
+mod tests;

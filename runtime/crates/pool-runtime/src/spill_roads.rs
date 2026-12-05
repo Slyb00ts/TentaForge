@@ -463,7 +463,9 @@ impl SeatPool {
     /// deep slots free. The rows are unchanged until the job's commit, so every pass reads the store
     /// slots where they are meanwhile; the store slots are a spill's to take once it committed.
     /// Answers the slots planned: none on a table without deep slots, on a pool whose spills are not
-    /// jobs, or where nothing of the seats can sink (a slot a prefix handle holds stays).
+    /// jobs, or where nothing of the seats can sink (a slot a prefix handle holds stays). A promised
+    /// ring among `seats` is passed over, never refused: it stays on the card
+    /// ([`tenta_cache::CapacityRefusal::RingOnCard`] answers only a direct ask of its one region).
     ///
     /// # Errors
     /// A plan the table refuses, a drain refused, or a queue refused.
@@ -489,6 +491,9 @@ impl SeatPool {
             }
             let shift = match self.table.plan_sink(seat, count - planned, before) {
                 Ok(shift) => shift,
+                // a promised ring stays on the card (ADR-0069 amendment of 2026-12-05, decision 9): passed over
+                // here as every seat with nothing to sink, so one live ring never holds back the others' sinks
+                Err(tenta_cache::CapacityRefusal::RingOnCard { .. }) => continue,
                 Err(refusal) => {
                     release_shifts(&mut self.table, shifts, false);
                     return Err(table_error::<D>(refusal));

@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime kv_rows
 // =============================================================================
 
-use super::{KvRows, RowPlace, closed_gemma4};
+use super::{KvLane, KvRows, RowPlace, closed_gemma4};
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 
@@ -357,6 +357,71 @@ fn every_gemma4_shapes_rows_take_one_staging_set_each() {
                 (0..rows.rows()).map(|row| row % 2).collect::<Vec<_>>(),
                 "{name}"
             );
+        }
+    }
+}
+
+/// **Every registered shape's lanes** (ADR-0069 amendment of 2026-12-05, decision 2): a shape of one kind is one lane
+/// of every row, unwindowed, so its pool is what it was; a Gemma 4 shape's rows group by kind into lanes of the
+/// greatest common divisor of its kinds' row counts, each lane's rows of one window.
+///
+/// **Mutation caught:** a row's kind other than its layers' window,
+/// a lane of rows of two kinds, a width other than the divisor (the 12B's 21 lanes become 42 of
+/// one row or 1 of 42), a lane's slot that does not name its row, or a one-kind shape cut into several lanes.
+#[test]
+fn every_registered_shape_answers_its_lanes() {
+    // (name, rows a lane, sliding lanes, full lanes)
+    let gemma = [
+        ("gemma4-e2b", 3, 2, 1),
+        ("gemma4-e4b", 2, 5, 2),
+        ("gemma4-12b", 2, 20, 1),
+        ("gemma4-31b", 5, 10, 1),
+    ];
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        let rows = KvRows::of(&shape).expect(name);
+        // every owning layer lies in a row of its own window
+        for layer in 0..shape.layers {
+            if let (Some(kv), Some(place)) = (shape.layer_kv(layer), rows.place(layer)) {
+                assert_eq!(
+                    rows.row_window(place.row),
+                    kv.widths.window,
+                    "{name} layer {layer}"
+                );
+            }
+        }
+        let lanes = rows.lanes();
+        for (lane, KvLane { window, rows: held }) in lanes.lanes().iter().enumerate() {
+            assert_eq!(held.len(), lanes.width(), "{name}");
+            for (slot, row) in held.iter().enumerate() {
+                assert_eq!(rows.row_window(*row), *window, "{name} row {row}");
+                assert_eq!(lanes.of_row(*row), Some((lane, slot)), "{name} row {row}");
+            }
+        }
+        match gemma.iter().find(|(known, ..)| *known == name) {
+            Some((_, width, sliding, full)) => {
+                let count = |windowed: bool| {
+                    lanes
+                        .lanes()
+                        .iter()
+                        .filter(|lane| lane.window.is_some() == windowed)
+                        .count()
+                };
+                assert_eq!(
+                    (lanes.width(), count(true), count(false)),
+                    (*width, *sliding, *full),
+                    "{name}"
+                );
+            }
+            None => {
+                assert_eq!(lanes.lanes().len(), 1, "{name}");
+                assert_eq!(lanes.width(), rows.rows(), "{name}");
+                assert_eq!(lanes.lanes()[0].window, None, "{name}");
+                assert_eq!(
+                    lanes.lanes()[0].rows,
+                    (0..rows.rows()).collect::<Vec<_>>(),
+                    "{name}"
+                );
+            }
         }
     }
 }

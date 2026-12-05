@@ -1057,6 +1057,49 @@ fn spill_roads_a_sink_and_a_rise_are_jobs_committed_at_rest() {
     assert_eq!(host.compute.rows.len(), rows + 2);
 }
 
+/// **A promised ring among a sink's seats is passed over** (ADR-0069 amendment of 2026-12-05,
+/// decision 9): the room road visits every seat outside the step, live ones included, so a sink
+/// over several seats skips a ring holding a promise and plans the others' store slots, where a
+/// direct ask of the ring alone is still refused by name.
+///
+/// **Mutation caught:** a sink that gives back every plan and fails on the first promised ring it
+/// meets (one live ring then blocks every sink of the room road), or a ring planned below the card.
+#[test]
+fn spill_roads_a_sink_passes_over_a_promised_ring() {
+    let mut host = host([4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    two_in_the_store(&mut host);
+    deepen(&mut host, 8);
+    match &mut host.pool.table {
+        KvTable::Whole(table) => {
+            table.hold_ring_on_card(1).expect("a ring");
+            table.reserve(1, 96).expect("promised");
+            assert!(matches!(
+                table.plan_sink(1, 2, 4),
+                Err(tenta_cache::CapacityRefusal::RingOnCard { region: 1 })
+            ));
+        }
+        KvTable::Sliced { .. } => unreachable!("a whole pool"),
+    }
+    {
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(
+            pool.start_sink_job(&mut device, &[(1, 4), (0, 2)], 4),
+            Ok(2),
+            "the ring passed over, seat 0's two store slots planned"
+        );
+    }
+    land(&mut host);
+    SeatPool::settle(&mut host, false).expect("committed");
+    assert_eq!(
+        (
+            host.pool.table.deep_held(0),
+            host.pool.table.deep_held(1),
+            host.pool.table.store_held(),
+        ),
+        (Ok(2), Ok(0), 0)
+    );
+}
+
 /// **A sink that cannot commit gives its deep slots back**: a seat a move holds at the commit keeps
 /// its store slots; a queue that fails cancels the plans; a refused enqueue keeps no job.
 ///

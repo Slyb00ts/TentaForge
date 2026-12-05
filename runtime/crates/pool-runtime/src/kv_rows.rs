@@ -1,6 +1,6 @@
 // =============================================================================
 // File: kv_rows.rs
-// Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width.
+// Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width; each row of one kind, the rows grouped into lanes of one width (ADR-0069 amendment of 2026-12-05).
 // Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); closed_gemma4(&repr) finds a kind-16 shape's honest shape.
 // =============================================================================
 
@@ -21,6 +21,11 @@
 //! fills the half its run left beside the full layer's row, 14 rows where it held 16. A layer's place is only where its
 //! keys and values lie, so no product, attention or pick reads another bit.
 //!
+//! **A row holds one kind** (ADR-0069 amendment of 2026-12-05, decision 1): a layer goes into the first row with room
+//! among the rows of its own window, so a sliding layer's row and a full layer's row are never one. With rows of the
+//! widest layer's width and two kinds, room alone already kept them apart (a row one kind opened has less room left
+//! than a layer of the other needs); the kind in the rule makes that a promise the lanes ([`KvRows::lanes`]) rest on.
+//!
 //! **One layout every device reads.** A backend writes and reads a layer's keys and values at [`KvRows::place`] and
 //! prices its pool by [`KvRows::rows`] and [`KvRows::block_bytes`]; it decides neither.
 
@@ -39,6 +44,9 @@ pub struct RowPlace {
 pub struct KvRows {
     row_elements: usize,
     rows: usize,
+    /// **Each row's kind**: the window of the layers it holds (`None`: full attention). A row holds layers of one kind
+    /// (ADR-0069 amendment of 2026-12-05, decision 1).
+    windows: Vec<Option<usize>>,
     /// One a model layer: its producer's place; `None` for a layer that reads no cache (a recurrent layer).
     places: Vec<Option<RowPlace>>,
 }
@@ -60,17 +68,24 @@ impl KvRows {
             .max()
             .filter(|width| *width > 0)?;
         let mut places: Vec<Option<RowPlace>> = vec![None; layers.len()];
-        // the elements of each open row already taken
+        // the elements of each open row already taken, and the kind (window) of its layers
         let mut taken: Vec<usize> = Vec::new();
+        let mut windows: Vec<Option<usize>> = Vec::new();
         for (layer, kv) in layers.iter().enumerate() {
             let Some(kv) = kv.filter(|kv| kv.owns(layer)) else {
                 continue;
             };
             let width = kv.widths.kv_elements;
-            let row = match taken.iter().position(|used| used + width <= row_elements) {
+            let window = kv.widths.window;
+            let room = taken
+                .iter()
+                .zip(&windows)
+                .position(|(used, kind)| *kind == window && used + width <= row_elements);
+            let row = match room {
                 Some(row) => row,
                 None => {
                     taken.push(0);
+                    windows.push(window);
                     taken.len() - 1
                 }
             };
@@ -92,8 +107,53 @@ impl KvRows {
         Some(Self {
             row_elements,
             rows,
+            windows,
             places,
         })
+    }
+
+    /// **The pool's lanes** (ADR-0069 amendment of 2026-12-05, decision 2): the rows grouped by kind into lanes of
+    /// `g` rows each, `g` the greatest common divisor of the kinds' row counts, each kind's rows in row order. A pool
+    /// block is one lane's positions. A model of one kind has one lane of every row.
+    #[must_use]
+    pub fn lanes(&self) -> KvLanes {
+        let mut kinds: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+        for (row, window) in self.windows.iter().enumerate() {
+            match kinds.iter_mut().find(|(kind, _)| kind == window) {
+                Some((_, rows)) => rows.push(row),
+                None => kinds.push((*window, vec![row])),
+            }
+        }
+        let width = kinds
+            .iter()
+            .map(|(_, rows)| rows.len())
+            .fold(0, greatest_common_divisor);
+        let mut lanes = Vec::new();
+        let mut of_row = vec![(0, 0); self.rows];
+        for (window, rows) in &kinds {
+            for chunk in rows.chunks(width.max(1)) {
+                for (slot, row) in chunk.iter().enumerate() {
+                    if let Some(place) = of_row.get_mut(*row) {
+                        *place = (lanes.len(), slot);
+                    }
+                }
+                lanes.push(KvLane {
+                    window: *window,
+                    rows: chunk.to_vec(),
+                });
+            }
+        }
+        KvLanes {
+            width,
+            lanes,
+            of_row,
+        }
+    }
+
+    /// **The window of row `row`'s layers**: `None` for full attention or past the rows.
+    #[must_use]
+    pub fn row_window(&self, row: usize) -> Option<usize> {
+        self.windows.get(row).copied().flatten()
     }
 
     /// **The pool's rows**: the arenas a pool holds a side of (its `cache_layers`).
@@ -144,6 +204,54 @@ impl KvRows {
             .checked_mul(block_positions)?
             .checked_mul(element_bytes)
     }
+}
+
+/// **One lane of a pool** (ADR-0069 amendment of 2026-12-05): rows of one kind, a block's positions of each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvLane {
+    /// The window of the lane's layers; `None` for full attention.
+    pub window: Option<usize>,
+    /// The lane's rows, in row order; slot `j` of the lane is `rows[j]`.
+    pub rows: Vec<usize>,
+}
+
+/// **A pool's rows grouped into lanes of one width** ([`KvRows::lanes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvLanes {
+    width: usize,
+    lanes: Vec<KvLane>,
+    /// One a row: its lane and its slot in the lane.
+    of_row: Vec<(usize, usize)>,
+}
+
+impl KvLanes {
+    /// **The rows a lane holds**: every lane's `g`.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The lanes, each kind's in row order, the kinds in the order of their first rows.
+    #[must_use]
+    pub fn lanes(&self) -> &[KvLane] {
+        &self.lanes
+    }
+
+    /// **Row `row`'s lane and its slot in the lane**; `None` past the rows.
+    #[must_use]
+    pub fn of_row(&self, row: usize) -> Option<(usize, usize)> {
+        self.of_row.get(row).copied()
+    }
+}
+
+const fn greatest_common_divisor(a: usize, b: usize) -> usize {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a
 }
 
 /// **The closed Gemma 4 text shape a placement shape names, with its block** (ADR-0016 amendment of 2026-12-02): the

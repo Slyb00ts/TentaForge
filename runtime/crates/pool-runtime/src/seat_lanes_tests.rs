@@ -1,0 +1,487 @@
+// =============================================================================
+// File: seat_lanes_tests.rs
+// Description: Tests of a seat's lanes: one lane is the table's own calls byte for byte on every registered shape of one kind; a seat is promised, mapped and released over all its lanes at once and counted once, a refusal at any lane changing no lane; a commit hands back every moved row and a stale mark drops nothing; a ring drops its head only at a commit, never past what the seat committed, and a fence, a no-effect BUSY, a discarded chained pass and a release with a mark pending leak nothing; no seat stands at a position whose window its ring dropped; a ring of a long decode stays within its bound.
+// Example: cargo test -p tenta-pool-runtime seat_lanes
+// =============================================================================
+
+use super::{Rewound, SeatLanes, ring_blocks};
+use crate::KvRows;
+use tenta_cache::{BlockTable, CacheGeometry, CapacityRefusal};
+
+const LANE_BLOCK: usize = 16;
+
+/// The lanes of the closed Gemma 4 shape `index` (0 E2B, 1 E4B, 2 the 12B, 3 the 31B).
+fn gemma(index: usize, seats: usize, rows: usize) -> SeatLanes {
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(index);
+    let lanes = KvRows::of(&shape).expect("rows").lanes();
+    SeatLanes::of(&lanes, LANE_BLOCK, seats, rows).expect("lanes")
+}
+
+/// A pooled table of `blocks` blocks for `lanes`' regions, a region `positions` long.
+fn table(lanes: &SeatLanes, positions: usize, blocks: usize) -> BlockTable {
+    let geometry =
+        CacheGeometry::new(positions, lanes.regions(), 8, LANE_BLOCK).expect("a geometry");
+    BlockTable::pooled(geometry, blocks).expect("a pool")
+}
+
+/// **One lane is the table's own calls, byte for byte, on every registered shape of one kind** (condition of the
+/// series): the same promises, mappings, cuts and releases through the seat's lanes and straight on the table leave
+/// the same entries, the same free blocks and the same promises, and a seat is its region.
+///
+/// **Mutation caught:** a one-kind shape given a second lane or a ring, a seat mapped to another region, or a lane call
+/// that moves a position (an origin read where there is none).
+#[test]
+fn one_lane_is_the_tables_own_calls_on_every_registered_shape() {
+    let mut one_kind = 0;
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        let lanes = KvRows::of(&shape).expect(name).lanes();
+        if lanes.lanes().len() != 1 {
+            assert!(name.starts_with("gemma4-"), "{name}");
+            continue;
+        }
+        one_kind += 1;
+        let mut seat_lanes = SeatLanes::of(&lanes, LANE_BLOCK, 3, 256).expect(name);
+        assert_eq!((seat_lanes.lanes(), seat_lanes.regions()), (1, 3), "{name}");
+        assert_eq!(seat_lanes, SeatLanes::one(3, LANE_BLOCK), "{name}");
+        let mut through = table(&seat_lanes, 512, 40);
+        let mut direct = table(&seat_lanes, 512, 40);
+        for seat in 0..3 {
+            assert_eq!(seat_lanes.region(seat, 0), seat);
+        }
+        seat_lanes.reserve(&mut through, 1, 300).expect(name);
+        direct.reserve(1, 300).expect(name);
+        let rows = seat_lanes.map_and_rows(&mut through, 1, 200).expect(name);
+        let row = direct.map_and_row(1, 200).expect(name);
+        assert_eq!(rows, vec![row], "{name}");
+        seat_lanes.map_and_rows(&mut through, 2, 64).expect(name);
+        direct.map_and_row(2, 64).expect(name);
+        let mark = seat_lanes.mark(1, 190, 200);
+        assert_eq!(
+            seat_lanes.commit(&mut through, mark).expect(name),
+            (Vec::new(), 0),
+            "{name}"
+        );
+        assert_eq!(
+            seat_lanes.rewind(&mut through, 1, 100).expect(name),
+            Rewound::Kept
+        );
+        direct.truncate(1, 100).expect(name);
+        seat_lanes.release(&mut through, 2).expect(name);
+        direct.reserve(2, 0).expect(name);
+        direct.release(2).expect(name);
+        assert_eq!(through.to_le_bytes(), direct.to_le_bytes(), "{name}");
+        assert_eq!(through.free_blocks(), direct.free_blocks(), "{name}");
+        for region in 0..3 {
+            assert_eq!(
+                through.promised(region).expect(name),
+                direct.promised(region).expect(name),
+                "{name}"
+            );
+        }
+        assert_eq!(seat_lanes.held_end(&through, 1).expect(name), 7, "{name}");
+    }
+    assert!(one_kind > 10, "{one_kind} shapes of one kind");
+}
+
+/// **A seat is promised as one, and a refusal changes no lane**: on the 12B's 21 lanes a promise the pool cannot give
+/// is refused by the lane that runs out, and every lane before it keeps the promise it had; a seat that holds a
+/// promise counts once.
+///
+/// **Mutation caught:** a refused lane's earlier lanes left promised (half a seat), or a seat counted once a lane.
+#[test]
+fn a_seat_is_promised_as_one_and_a_refusal_changes_no_lane() {
+    let lanes = gemma(2, 2, 256);
+    assert_eq!(lanes.lanes(), 21);
+    let ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    assert_eq!(ring, 81);
+    // room for one seat's rings and its full lane at 4K, not for a second seat of 8K beside a first
+    let mut table = table(&lanes, 8_192, 20 * ring + 300);
+    let mut lanes = lanes;
+    lanes.reserve(&mut table, 0, 512).expect("a short seat");
+    let before: Vec<usize> = (0..lanes.regions())
+        .map(|region| table.promised(region).expect("promised"))
+        .collect();
+    assert!(matches!(
+        lanes.reserve(&mut table, 1, 8_192),
+        Err(CapacityRefusal::PoolExhausted { .. })
+    ));
+    let after: Vec<usize> = (0..lanes.regions())
+        .map(|region| table.promised(region).expect("promised"))
+        .collect();
+    assert_eq!(before, after, "no lane of either seat changed");
+    assert_eq!(lanes.promised_seats(&table), 1);
+    lanes
+        .reserve(&mut table, 1, 256)
+        .expect("a short second seat");
+    assert_eq!(lanes.promised_seats(&table), 2);
+    lanes.release(&mut table, 1).expect("released");
+    // a windowed lane is promised its ring at most, a full lane its whole reach
+    lanes
+        .reserve(&mut table, 0, 4_096)
+        .expect("a longer first seat");
+    let full = lanes.region(
+        0,
+        (0..21)
+            .find(|lane| lanes.window(*lane).is_none())
+            .expect("a full lane"),
+    );
+    let windowed = lanes.region(
+        0,
+        (0..21)
+            .find(|lane| lanes.window(*lane).is_some())
+            .expect("a ring"),
+    );
+    assert_eq!(table.promised(full).expect("full"), 256);
+    assert_eq!(table.promised(windowed).expect("ring"), ring);
+}
+
+/// The 12B's lanes for one seat over a table that holds one seat's 120K positions; the seat promised `reach`.
+fn twelve_b_seat(reach: usize) -> (SeatLanes, BlockTable) {
+    let lanes = gemma(2, 1, 256);
+    let mut table = table(
+        &lanes,
+        131_072,
+        20 * ring_blocks(1_024, 256, LANE_BLOCK) + 8_200,
+    );
+    lanes.reserve(&mut table, 0, reach).expect("promised");
+    (lanes, table)
+}
+
+/// **A ring drops its head only at a commit, never past what the seat committed; a pass that commits nothing drops
+/// nothing; a release with a mark pending gives back every block.** The 12B's seat writes a 2,048-position prompt in
+/// 256-row chunks: at each chunk's commit the mark of the next pass (the oldest still to read the seat) is committed,
+/// and the rings hold only the window that pass reads;
+/// a fenced pass, a no-effect `BUSY` and a discarded chained pass leave the heads where the last commit put them; a
+/// mark taken for a pass past the committed position is held to it; a release with a mark pending frees the pool whole.
+///
+/// **Mutation caught:** a mark that moves blocks, a head moved by a pass that never committed, a mark past the committed
+/// position, or a release that leaves a marked block off the free list.
+#[test]
+fn a_ring_drops_its_head_only_at_a_commit_and_leaks_nothing() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    let pool = table.free_blocks();
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let full = (0..21)
+        .find(|lane| lanes.window(*lane).is_none())
+        .expect("a full lane");
+    let mut committed = 0;
+    for chunk in 0..8 {
+        let first = chunk * 256;
+        lanes
+            .map_and_rows(&mut table, 0, first + 256)
+            .expect("mapped");
+        committed = first + 256;
+        // committed: the next pass begins where this one ended, and nothing else is in flight
+        let mark = lanes.mark(0, committed, committed);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    // the next pass begins at 2,048: its walk reads from the tile of 1,025, block 64
+    assert_eq!(lanes.origin(0, ring), 64);
+    assert_eq!(lanes.origin(0, full), 0);
+    assert_eq!(table.held(lanes.region(0, ring)).expect("held"), 128 - 64);
+    assert_eq!(table.held(lanes.region(0, full)).expect("held"), 128);
+    assert_eq!(lanes.held_end(&table, 0).expect("end"), 128);
+    let rows = |table: &BlockTable| table.to_le_bytes();
+    // a fenced pass, an ordinary BUSY that moved nothing and a discarded chained pass: their marks never commit
+    for _ in 0..3 {
+        let mark = lanes.mark(0, 2_048, committed);
+        let before = rows(&table);
+        drop(mark);
+        assert_eq!(rows(&table), before);
+        assert_eq!(lanes.origin(0, ring), 64);
+    }
+    // a mark for a pass past the committed position is held to the committed one
+    let ahead = lanes.mark(0, 4_000, committed);
+    lanes.commit(&mut table, ahead).expect("committed");
+    assert_eq!(lanes.origin(0, ring), 64);
+    // a release with a mark pending gives back every block of every lane
+    let pending = lanes.mark(0, 2_048, committed);
+    lanes.release(&mut table, 0).expect("released");
+    assert_eq!(table.free_blocks(), pool);
+    assert_eq!(lanes.origin(0, ring), 0);
+    assert_eq!(lanes.promised_seats(&table), 0);
+    drop(pending);
+}
+
+/// **No seat stands at a position whose window its ring dropped** (decision 6): a cut inside the window the rings hold
+/// keeps the seat; a cut below it releases the seat whole, every lane; a cut to the committed position (where a
+/// speculative rejection lands) stands.
+///
+/// **Mutation caught:** a cut below a ring's head that keeps the seat (a step would read released entries), or one that
+/// releases only the rings.
+#[test]
+fn no_seat_stands_where_its_ring_dropped_the_window() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    let pool = table.free_blocks();
+    for chunk in 0..8 {
+        let first = chunk * 256;
+        lanes
+            .map_and_rows(&mut table, 0, first + 256)
+            .expect("mapped");
+        let committed = first + 256;
+        // committed: the next pass begins where this one ended, and nothing else is in flight
+        let mark = lanes.mark(0, committed, committed);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    // the committed position's window is held: a cut back to it (a speculative rejection's) stands
+    assert!(lanes.stands_at(0, 2_048));
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 2_048).expect("cut"),
+        Rewound::Kept
+    );
+    assert_eq!(lanes.held_end(&table, 0).expect("end"), 128);
+    // a next turn that shares only 1,000 positions: its window starts below the rings' head
+    assert!(!lanes.stands_at(0, 1_000));
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 1_000).expect("released"),
+        Rewound::Released
+    );
+    assert_eq!(table.free_blocks(), pool);
+    for lane in 0..lanes.lanes() {
+        assert_eq!(table.held(lanes.region(0, lane)).expect("held"), 0);
+    }
+}
+
+/// **A ring of a long decode stays within its bound** (decision 4): the 12B's seat decodes 3,000 positions past a
+/// 1,024-position prompt, a mark before each row and a commit after, and no ring ever holds more than its bound while
+/// the full lane holds every block; the pool cut for the rings and the full lane alone never runs short.
+///
+/// **Mutation caught:** a commit that does not put the ring's promise back (the ring runs out of room), or a head that
+/// lags the window (a ring past its bound).
+#[test]
+fn a_rings_long_decode_stays_within_its_bound() {
+    let lanes = gemma(2, 1, 256);
+    let ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    let total: usize = 1_024 + 3_000;
+    let mut table = table(&lanes, 8_192, 20 * ring + total.div_ceil(LANE_BLOCK));
+    let mut lanes = lanes;
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let windowed = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let mut committed = 0;
+    let mut step = |first: usize, rows: usize, committed: &mut usize| {
+        lanes
+            .map_and_rows(&mut table, 0, first + rows)
+            .expect("mapped");
+        // a pass in flight holds at most its bound
+        let held = table.held(lanes.region(0, windowed)).expect("held");
+        assert!(
+            held <= ring,
+            "{held} blocks past the bound {ring} at {first}"
+        );
+        *committed = first + rows;
+        let mark = lanes.mark(0, *committed, *committed);
+        lanes.commit(&mut table, mark).expect("committed");
+    };
+    for chunk in 0..4 {
+        step(chunk * 256, 256, &mut committed);
+    }
+    for position in 1_024..total {
+        step(position, 1, &mut committed);
+    }
+    assert_eq!(
+        lanes.held_end(&table, 0).expect("end"),
+        total.div_ceil(LANE_BLOCK)
+    );
+}
+
+/// **A refusal at a later lane changes no lane, and a refused promise puts back a nonzero one**: on the 12B's 21 lanes a
+/// map that runs out at lane 3 cuts lanes 0 to 2 back (rows, tails, holders, high-water mark; the free list the same
+/// blocks), so the next map takes what a table that never saw it takes; a seat promised 512 positions and refused 8K
+/// keeps its 512 on every lane, the table equal to what it was.
+///
+/// **Mutation caught:** a refusal that leaves the earlier lanes mapped or the high-water mark raised, or a put-back
+/// that restores a zero promise where the seat held one.
+#[test]
+fn a_refusal_at_a_later_lane_changes_no_lane() {
+    let lanes = gemma(2, 1, 256);
+    let mut table = table(&lanes, 8_192, 30);
+    lanes
+        .map_and_rows(&mut table, 0, 16)
+        .expect("a block a lane"); // 21 of 30
+    let before = table.clone();
+    assert!(matches!(
+        lanes.map_and_rows(&mut table, 0, 64),
+        Err(CapacityRefusal::PoolExhausted { .. })
+    ));
+    assert_eq!(table.to_le_bytes(), before.to_le_bytes());
+    for region in 0..lanes.regions() {
+        assert_eq!(table.held(region), before.held(region));
+        assert_eq!(
+            table.frozen_positions(region),
+            before.frozen_positions(region)
+        );
+    }
+    assert_eq!(table.free_blocks(), before.free_blocks());
+    assert_eq!(table.high_water(), before.high_water());
+    let mut never = before;
+    let lane = lanes.region(0, 5);
+    assert_eq!(
+        table
+            .map_and_row(lane, 64)
+            .expect("three blocks of the nine free"),
+        never
+            .map_and_row(lane, 64)
+            .expect("three blocks of the nine free"),
+        "the same blocks taken"
+    );
+    assert_eq!(table.to_le_bytes(), never.to_le_bytes());
+
+    let lanes = gemma(2, 1, 256);
+    let mut table = table_of(&lanes);
+    lanes.reserve(&mut table, 0, 512).expect("a short seat");
+    let before = table.clone();
+    assert!(matches!(
+        lanes.reserve(&mut table, 0, 8_192),
+        Err(CapacityRefusal::PoolExhausted { .. })
+    ));
+    assert_eq!(table, before, "every lane keeps its 512 positions");
+    assert!(table.promised(0).expect("promised") != 0);
+}
+
+/// A table of the 12B's lanes with room for one seat's rings and 300 full-lane blocks.
+fn table_of(lanes: &SeatLanes) -> BlockTable {
+    table(lanes, 8_192, 20 * ring_blocks(1_024, 256, LANE_BLOCK) + 300)
+}
+
+/// **A commit hands back every row it moved** (the review's High): the 12B's seat decodes past its window, and at a
+/// commit whose head drops the next map maps no new block (it answers no row) while the commit answers each moved
+/// ring's row, the table's own; read at the new origin, that row names the block the old row named at the old origin
+/// for every position the next pass reads.
+///
+/// **Mutation caught:** a commit that answers a count alone (the card keeps the old row while the origin moved), or a
+/// row read at the old origin.
+#[test]
+fn a_commit_hands_back_every_row_it_moved() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let region = lanes.region(0, ring);
+    let entries = |table: &BlockTable| -> Vec<u32> {
+        table
+            .row_le_bytes(region)
+            .expect("a row")
+            .chunks(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("a word")))
+            .collect()
+    };
+    lanes.map_and_rows(&mut table, 0, 1_024).expect("a prompt");
+    let mut moved = 0;
+    for position in 1_024..1_200 {
+        lanes
+            .map_and_rows(&mut table, 0, position + 1)
+            .expect("a row");
+        let (old_origin, old) = (lanes.origin(0, ring), entries(&table));
+        let mark = lanes.mark(0, position + 1, position + 1);
+        let (rows, _) = lanes.commit(&mut table, mark).expect("committed");
+        let origin = lanes.origin(0, ring);
+        if origin == old_origin {
+            assert!(rows.is_empty(), "no head moved at {position}");
+            continue;
+        }
+        moved += 1;
+        let sent = rows
+            .iter()
+            .find(|row| row.region() == region)
+            .expect("the ring's row");
+        assert_eq!(
+            sent.to_send(),
+            Some(&table.row_le_bytes(region).expect("a row")[..])
+        );
+        let new = entries(&table);
+        // every block the next pass reads, at its new entry
+        for block in origin..=(position + 1) / LANE_BLOCK {
+            assert_eq!(
+                new[block - origin],
+                old[block - old_origin],
+                "block {block}"
+            );
+        }
+        // the next row maps inside a held block: no row of its own to send, so the commit's is the only word
+        if (position + 2).div_ceil(LANE_BLOCK) == (position + 1).div_ceil(LANE_BLOCK) {
+            let next = lanes
+                .map_and_rows(&mut table, 0, position + 2)
+                .expect("a row");
+            assert!(next.iter().all(|row| row.to_send().is_none()));
+        }
+    }
+    assert!(moved > 5, "{moved} heads moved");
+}
+
+/// **A mark taken before a release drops nothing of the next request** (the review's Medium): the seat is released and
+/// seated again; the earlier request's mark is refused by name and the new request's rows stay whole.
+///
+/// **Mutation caught:** a stale mark committed over the new request (its blocks dropped).
+#[test]
+fn a_stale_mark_drops_nothing_of_the_next_request() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
+    let stale = lanes.mark(0, 2_048, 2_048);
+    lanes.release(&mut table, 0).expect("released");
+    lanes
+        .reserve(&mut table, 0, 4_096)
+        .expect("the next request");
+    lanes
+        .map_and_rows(&mut table, 0, 2_048)
+        .expect("its prompt");
+    let before = table.clone();
+    assert_eq!(
+        lanes.commit(&mut table, stale),
+        Err(CapacityRefusal::StaleMark { seat: 0 })
+    );
+    assert_eq!(table, before);
+    let fresh = lanes.mark(0, 2_048, 2_048);
+    assert!(
+        !lanes
+            .commit(&mut table, fresh)
+            .expect("committed")
+            .0
+            .is_empty()
+    );
+}
+
+/// **A cut below a pending mark's head makes the mark stale** (the review's Medium on a kept rewind): a mark taken for a
+/// pass at 2,048 names the tile of 1,025; a cut to 1,600 that the seat still stands at reads from the tile of 577, so the
+/// mark's commit is refused by name and the rings keep the window the cut seat reads. A cut at or past what the mark
+/// names keeps it.
+///
+/// **Mutation caught:** a kept rewind that leaves the mark live (its commit then drops blocks the cut seat reads).
+#[test]
+fn a_cut_below_a_pending_marks_head_makes_it_stale() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
+    let kept = lanes.mark(0, 2_048, 2_048);
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 2_048).expect("cut"),
+        Rewound::Kept
+    );
+    assert!(
+        lanes.commit(&mut table, kept).is_ok(),
+        "a cut at the mark keeps it"
+    );
+    assert_eq!(lanes.origin(0, ring), 64);
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    lanes.map_and_rows(&mut table, 0, 2_048).expect("a prompt");
+    let pending = lanes.mark(0, 2_048, 2_048);
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 1_600).expect("cut"),
+        Rewound::Kept
+    );
+    let before = table.clone();
+    assert_eq!(
+        lanes.commit(&mut table, pending),
+        Err(CapacityRefusal::StaleMark { seat: 0 })
+    );
+    assert_eq!(table, before);
+    assert_eq!(lanes.origin(0, ring), 0);
+    assert!(lanes.stands_at(0, 1_600));
+}
