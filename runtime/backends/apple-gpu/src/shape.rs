@@ -1209,7 +1209,7 @@ pub const GEMMA4_ATTENTION_WIDTHS: [u32; 2] = [256, 512];
 impl Gemma4AttentionShape {
     /// # Errors
     /// [`MetalError::InvalidShape`] for a narrow cache, a head width with no instance, query heads that are not whole
-    /// groups of at most eight a key head, an offset off a four-element boundary, heads that pass the pool's row, a
+    /// groups of at most sixteen a key head (a decode SIMD group's sixteen fragment rows), an offset off a four-element boundary, heads that pass the pool's row, a
     /// window of zero, no rows, or positions that overflow.
     pub fn new(
         paging: KvPaging,
@@ -1233,7 +1233,7 @@ impl Gemma4AttentionShape {
             || tokens == 0
             || !query_heads.is_multiple_of(kv_heads)
             || query_heads / kv_heads == 0
-            || query_heads / kv_heads > 8
+            || query_heads / kv_heads > 16
         {
             return Err(refuse(format!(
                 "{query_heads} query heads over {kv_heads} key heads, {tokens} rows"

@@ -71,10 +71,38 @@ fn layout(layers: usize, owning: usize, key_heads: usize) -> (ModelShape, KvRows
     (shape, rows)
 }
 
+/// **The 12B's layout** (ADR-0016 amendment of 2026-12-04): `layers` layers, five sliding then one full repeated,
+/// every one owning its keys and values, sixteen query heads, a sliding layer's eight key heads of 256 under a window of
+/// 1,024, a full layer's one key head of 512.
+fn layout_12b(layers: usize) -> (ModelShape, KvRows) {
+    let (mut shape, _) = layout(layers, layers, 1);
+    let sliding = AttentionWidths {
+        kv_elements: 8 * 256,
+        head_dim: 256,
+        rotated_pairs: 128,
+        window: Some(1024),
+    };
+    let full = AttentionWidths {
+        kv_elements: 512,
+        head_dim: 512,
+        rotated_pairs: 128,
+        window: None,
+    };
+    let windowed: Vec<bool> = (0..layers).map(|layer| layer % 6 != 5).collect();
+    shape.query_heads = 16;
+    shape.kv_heads = 8;
+    shape.kv_elements = 8 * 256;
+    shape.kv_layout = Some(KvLayout::new(&windowed, layers, sliding, full).expect("the layout"));
+    let rows = KvRows::of(&shape).expect("the rows");
+    (shape, rows)
+}
+
 /// **One layer's reading**: its place in the pool's rows, its key heads, head and window.
 #[derive(Clone, Copy, Debug)]
 struct Reading {
     place: RowPlace,
+    /// The query heads (E2B's eight, the 12B's sixteen).
+    heads: usize,
     key_heads: usize,
     head: usize,
     window: Option<usize>,
@@ -85,7 +113,8 @@ fn reading(shape: &ModelShape, rows: &KvRows, layer: usize) -> Reading {
     let kv = shape.layer_kv(layer).expect("an attention layer");
     Reading {
         place: rows.place(layer).expect("a place"),
-        key_heads: shape.kv_heads,
+        heads: shape.query_heads,
+        key_heads: kv.widths.kv_elements / kv.widths.head_dim,
         head: kv.widths.head_dim,
         window: kv.widths.window,
     }
@@ -191,7 +220,11 @@ impl PoolBuffers {
 fn shape_of(pool: &Pool, reading: Reading, first: usize, tokens: usize) -> Gemma4AttentionShape {
     Gemma4AttentionShape::new(
         pool.paging(),
-        (HEADS as u32, reading.key_heads as u32, reading.head as u32),
+        (
+            reading.heads as u32,
+            reading.key_heads as u32,
+            reading.head as u32,
+        ),
         tokens as u32,
         first as u32,
         reading.place.offset as u32,
@@ -302,14 +335,15 @@ fn reference(
     queries: &[f32],
 ) -> Vec<f64> {
     let head = reading.head;
-    let group = HEADS / reading.key_heads;
+    let heads = reading.heads;
+    let group = heads / reading.key_heads;
     let mut out = vec![0.0_f64; queries.len()];
     for (row, position) in (first..=last).enumerate() {
         let low = reading
             .window
             .map_or(0, |window| (position + 1).saturating_sub(window));
-        for index in 0..HEADS {
-            let q: Vec<f64> = queries[(row * HEADS + index) * head..][..head]
+        for index in 0..heads {
+            let q: Vec<f64> = queries[(row * heads + index) * head..][..head]
                 .iter()
                 .map(|value| f64::from(fp16_to_f32(f32_to_fp16(*value))))
                 .collect();
@@ -329,7 +363,7 @@ fn reference(
                     .zip(&weights)
                     .map(|(at, w)| w * pool.at(&pool.values, seat, at, base + d))
                     .sum();
-                out[(row * HEADS + index) * head + d] = sum / total;
+                out[(row * heads + index) * head + d] = sum / total;
             }
         }
     }
@@ -339,7 +373,7 @@ fn reference(
 /// Queries of `rows` rows of the reading's heads, in `[-1, 1)`.
 fn queries(rows: usize, reading: Reading, seed: u64) -> Vec<f32> {
     let mut numbers = Numbers(seed);
-    (0..rows * HEADS * reading.head)
+    (0..rows * reading.heads * reading.head)
         .map(|_| numbers.signed_unit())
         .collect()
 }
@@ -374,7 +408,7 @@ fn three_roads(
     let (seat, first, last) = run;
     let prompt = prompt_rows(opened, pool, reading, run, queries);
     let mut moved = differing(&decode_rows(opened, pool, reading, run, queries), &prompt);
-    let width = HEADS * reading.head;
+    let width = reading.heads * reading.head;
     for (row, position) in (first..=last).enumerate() {
         let alone = decode_rows(
             opened,
@@ -410,11 +444,14 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
     let (shape, rows) = layout(35, 15, 1);
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
     let (two_heads, two_rows) = layout(35, 15, 2);
-    // E2B's one key head at every kind of layer, then two key heads (a threadgroup a key head of the one-row runs)
+    let (large, large_rows) = layout_12b(12);
+    // E2B's one key head at every kind of layer, then two key heads (a threadgroup a key head of the one-row runs), then
+    // the 12B's sixteen query heads over eight sliding key heads and over one full key head
     for (shape, rows, layer) in [0_usize, 1, 4, 13, 14, 15, 19]
         .map(|layer| (&shape, &rows, layer))
         .into_iter()
         .chain([0_usize, 4, 19].map(|layer| (&two_heads, &two_rows, layer)))
+        .chain([0_usize, 1, 5, 6, 11].map(|layer| (&large, &large_rows, layer)))
     {
         let kv = shape.layer_kv(layer).expect("an attention layer");
         let reading = reading(shape, rows, layer);
@@ -431,14 +468,17 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
         );
         let buffers = PoolBuffers::new(&opened.device, &pool);
         let (mut worst_relative, mut moved) = (0.0_f64, 0);
-        for (index, run) in RUNS.into_iter().enumerate() {
+        // the 12B's window of 1,024: a run across its first edge too
+        let past_window = (reading.heads == 16).then_some((2, 1015, 1040));
+        for (index, run) in RUNS.into_iter().chain(past_window).enumerate() {
             let q = queries(run.2 - run.1 + 1, reading, (layer * 10 + index) as u64 + 1);
             let (got, differing) = three_roads(opened, (&pool, &buffers), reading, run, &q);
             worst_relative = worst_relative.max(worst(&got, &reference(&pool, reading, run, &q)));
             moved += differing;
         }
         println!(
-            "gemma4_attention key_heads={} layer={layer} owns={} place={}+{} head={} window={:?} worst_relative={worst_relative:.3e} roads_differing={moved}",
+            "gemma4_attention heads={} key_heads={} layer={layer} owns={} place={}+{} head={} window={:?} worst_relative={worst_relative:.3e} roads_differing={moved}",
+            reading.heads,
             reading.key_heads,
             kv.owns(layer),
             reading.place.row,

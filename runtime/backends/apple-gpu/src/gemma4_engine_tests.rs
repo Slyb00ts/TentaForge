@@ -29,9 +29,11 @@ use std::sync::OnceLock;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 
-/// The model files under the test-models directory: E2B, and E4B (the same program at its own widths, two key heads).
+/// The model files under the test-models directory: E2B, E4B (the same program at its own widths, two key heads) and the
+/// 12B (each layer its own key heads, a full layer's values its keys' projection, no per-layer input, a window of 1,024).
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
+const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 
 /// The seats of the engines that batch, and the positions each seat's window holds.
 const SEATS: usize = 3;
@@ -138,6 +140,20 @@ impl Image {
     fn e4b() -> Option<&'static Self> {
         static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
         Self::kept(&IMAGE, MODEL_E4B)
+    }
+
+    /// The 12B image, as [`Self::get`].
+    fn g12b() -> Option<&'static Self> {
+        static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+        Self::kept(&IMAGE, MODEL_12B)
+    }
+
+    /// The sliding layers' window (E2B's and E4B's 512, the 12B's 1,024).
+    fn sliding_window(&self) -> usize {
+        self.metadata
+            .gemma4
+            .as_ref()
+            .map_or(0, |block| block.sliding_window as usize)
     }
 
     fn kept(cell: &'static OnceLock<Option<Image>>, model: &str) -> Option<&'static Self> {
@@ -332,6 +348,15 @@ fn gemma4_e4b_answers_the_oracle_within_twice_its_drift() {
     answers_the_oracle_within_twice_its_drift(image);
 }
 
+/// [`gemma4_e2b_answers_the_oracle_within_twice_its_drift`] on the 12B (48 layers, eight sliding key heads and one full,
+/// a full layer's values its keys' projection, no per-layer input), with a prompt past its window of 1,024 too.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_12b_answers_the_oracle_within_twice_its_drift() {
+    let Some(image) = Image::g12b() else { return };
+    answers_the_oracle_within_twice_its_drift(image);
+}
+
 fn answers_the_oracle_within_twice_its_drift(image: &Image) {
     // the batch's tile for every row (`--decode-precision exact`), and a lone decode row's own order (the default since
     // the owner's exception of 2026-12-05): both within the bound
@@ -343,16 +368,23 @@ fn answers_the_oracle_within_twice_its_drift(image: &Image) {
 
 fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
     let Opened { device, .. } = &open!();
-    let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
+    let decodes = 12;
+    // a prompt past the sliding window where it is wider than the long prompt reaches (the 12B's 1,100 of AMD's check)
+    let past_window =
+        (image.sliding_window() >= LONG_PROMPT).then(|| prompt(14, image.sliding_window() + 76));
+    let mut prompts = vec![prompt(11, 7), prompt(12, 40), prompt(13, LONG_PROMPT)];
+    prompts.extend(past_window);
+    prompts.push(TEXT_PROMPT.to_vec());
+    let window = prompts
+        .iter()
+        .map(|prompt| prompt.len() + decodes + 1)
+        .max()
+        .unwrap_or(0)
+        .max(SEAT_WINDOW)
+        .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, 1, window);
     engine.set_lone_decode_row(lone);
     let arena = arena(&weights);
-    let decodes = 12;
-    let prompts = [
-        prompt(11, 7),
-        prompt(12, 40),
-        prompt(13, LONG_PROMPT),
-        TEXT_PROMPT.to_vec(),
-    ];
     let mut worst = 0.0_f32;
     println!(
         "| prompt | decode tokens | worst row | device against oracle | oracle's drift there | ratio | near-ties (row: gap, the gap's own change, agree) |"
@@ -363,7 +395,7 @@ fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
             &image.metadata,
             &image.constants,
             &image.weights,
-            SEAT_WINDOW,
+            window,
             prompt,
             &fed,
         )
@@ -375,7 +407,7 @@ fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
                     &image.metadata,
                     &image.constants,
                     &image.weights,
-                    SEAT_WINDOW,
+                    window,
                     prompt,
                     &fed,
                     phase,
@@ -489,6 +521,14 @@ fn a_gemma4_lone_decode_row_runs_its_own_order() {
 #[ignore = "opens the Metal device"]
 fn an_e4b_lone_decode_row_runs_its_own_order() {
     let Some(image) = Image::e4b() else { return };
+    lone_decode_row_runs_its_own_order(image);
+}
+
+/// [`a_gemma4_lone_decode_row_runs_its_own_order`] on the 12B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_12b_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::g12b() else { return };
     lone_decode_row_runs_its_own_order(image);
 }
 
@@ -630,6 +670,14 @@ fn an_e4b_rows_bits_do_not_depend_on_the_pass() {
     rows_bits_do_not_depend_on_the_pass(image);
 }
 
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on the 12B (every layer owning: no prefill skip).
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_12b_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::g12b() else { return };
+    rows_bits_do_not_depend_on_the_pass(image);
+}
+
 fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
@@ -746,6 +794,14 @@ fn a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
 #[ignore = "opens the Metal device"]
 fn an_e4b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     let Some(image) = Image::e4b() else { return };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 12B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_12b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g12b() else { return };
     rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
 }
 
@@ -922,14 +978,33 @@ fn gemma4_e2b_answers_its_device_classs_golden_digests() {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
         ));
-        golden_digests(device, image, lone, class, &file);
+        golden_digests(device, image, ("gemma4-e2b", lone), class, &file);
+    }
+}
+
+/// [`gemma4_e2b_answers_its_device_classs_golden_digests`] on the 12B, against `gemma4-12b-digests-apple-<class>.txt`
+/// and `gemma4-12b-lone-row-digests-apple-<class>.txt`.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_12b_answers_its_device_classs_golden_digests() {
+    let Some(image) = Image::g12b() else { return };
+    let Opened { device, .. } = &open!();
+    let class = crate::capability::opened_device_class().expect("a device with matrix units");
+    for (lone, name) in [
+        (false, "gemma4-12b-digests"),
+        (true, "gemma4-12b-lone-row-digests"),
+    ] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
+        ));
+        golden_digests(device, image, ("gemma4-12b", lone), class, &file);
     }
 }
 
 fn golden_digests(
     device: &MetalDevice,
     image: &Image,
-    lone: bool,
+    (label, lone): (&str, bool),
     class: &str,
     file: &std::path::Path,
 ) {
@@ -954,10 +1029,10 @@ fn golden_digests(
         );
         let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
         lines.push(if step == 0 {
-            format!("gemma4-e2b prompt 32 pick {token} {:016x}", digest(row))
+            format!("{label} prompt 32 pick {token} {:016x}", digest(row))
         } else {
             format!(
-                "gemma4-e2b decode {} pick {token} {:016x}",
+                "{label} decode {} pick {token} {:016x}",
                 step - 1,
                 digest(row)
             )

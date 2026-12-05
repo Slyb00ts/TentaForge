@@ -12,11 +12,14 @@
 //!   `P = (rms(W·h · hidden^−½)·w_n + T[tok] · √per_layer) · 2^−½` (`W` the `F16` projection, `T` the `Q6_K` per-layer
 //!   token table).
 //! - Each layer: `x = rms(h)·w_attn`; `q = Q·x`, each head `rms(q)·w_q` then rotated; on an owning layer `k = K·x`
-//!   (`rms(k)·w_k`, rotated) and `v = V·x` (`rms(v)`, no weight) written to the pool at the layer's place; the
+//!   (`rms(k)·w_k`, rotated) and `v = V·x` (`rms(v)`, no weight; a full layer of the 12B and 31B, which carries no `V`,
+//!   takes `v = K·x` before the key's norm and rotary) written to the pool at the layer's place, each layer its own key
+//!   heads; the
 //!   attention over the producer's place (a sliding layer its last `window` positions), scale one, a run of
 //!   [`ATTENTION_PROMPT_MIN_ROWS`] rows or more by the prompt walk, a shorter one by the partials and their combine;
 //!   `h += rms(O·a)·w_post_attn`; `h += rms(D·(gelu(G·x') ⊙ U·x'))·w_post_ffn` with `x' = rms(h)·w_ffn`;
-//!   `h = (h + rms(Pr·(gelu(Gi·h) ⊙ P[l]))·w_post) · layer_output_scale`.
+//!   `h = (h + rms(Pr·(gelu(Gi·h) ⊙ P[l]))·w_post) · layer_output_scale`; a model with no per-layer input (the 12B and
+//!   31B) scales the feed-forward's sum: `h = (h + rms(D·…)·w_post_ffn) · layer_output_scale`.
 //! - **The prefill skip** (decision 7): from the first layer past the last owning one only the last row of each run goes
 //!   on (those layers write no state); a pass that answers nothing stops there.
 //! - The last rows' `rms(h)·w_out`, the tied `Q6_K` head and the engine's picks. The engine answers the raw head: the
@@ -37,7 +40,7 @@ use crate::shape::{
 };
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_VALUES_FROM_KEYS,
     Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
@@ -64,8 +67,11 @@ pub(crate) const GEMMA4_DRAFTER_REFUSED: &str =
 pub(crate) struct Figures {
     pub(crate) hidden: usize,
     pub(crate) query_heads: u32,
+    /// The most key/value heads of any layer.
     pub(crate) kv_heads: u32,
     pub(crate) widest_head: u32,
+    /// The widest key/value row of any layer (its key heads times its head width).
+    pub(crate) key_values: usize,
     /// Elements a position holds in one pool row, one side.
     pub(crate) row_elements: u32,
     /// The pool's rows (`KvRows::rows`).
@@ -80,23 +86,33 @@ struct Layer {
     sliding: bool,
     place: RowPlace,
     head: u32,
+    /// The layer's own key/value heads.
+    kv_heads: u32,
     feed_forward: usize,
     query: Plane,
-    /// An owning layer's key and value planes and its key head norm.
-    key_value: Option<(Plane, Plane, MetalBuffer)>,
+    /// An owning layer's key plane, its value plane (none where its values are its keys' projection) and its key head
+    /// norm.
+    key_value: Option<(Plane, Option<Plane>, MetalBuffer)>,
     output: Plane,
     gate: Plane,
     up: Plane,
     down: Plane,
-    input_gate: Plane,
-    projection: Plane,
+    /// The per-layer input's gate and projection and its post norm, where the model has a per-layer input.
+    per_layer_input: Option<(Plane, Plane, MetalBuffer)>,
     attention_norm: MetalBuffer,
     query_norm: MetalBuffer,
     post_attention_norm: MetalBuffer,
     feed_forward_norm: MetalBuffer,
     post_feed_forward_norm: MetalBuffer,
-    post_norm: MetalBuffer,
     output_scale: f32,
+}
+
+/// The per-layer inputs' tables of a model that has them: the `Q6_K` per-layer token table (`vocabulary` rows of
+/// `layers · per_layer`), the `F16` per-layer projection (`layers · per_layer` rows of `hidden`) and its norm.
+struct PerLayerTables {
+    table: Plane,
+    projection: Plane,
+    norm: MetalBuffer,
 }
 
 /// **Gemma 4's text decoder as the dense engine runs it**: the planes in the weights span as the file stores them, the
@@ -107,11 +123,8 @@ pub(crate) struct Gemma4Program {
     layers: Vec<Layer>,
     /// The `Q6_K` word table: the gather and the tied head.
     embedding: Plane,
-    /// The `Q6_K` per-layer token table (`vocabulary` rows of `layers · per_layer`).
-    table: Plane,
-    /// The `F16` per-layer projection (`layers · per_layer` rows of `hidden`).
-    per_layer_projection: Plane,
-    per_layer_norm: MetalBuffer,
+    /// The per-layer inputs' tables; none for a model with no per-layer input.
+    per_layer_tables: Option<PerLayerTables>,
     /// A widest head's worth of ones: the value norm, which has no weight.
     ones: MetalBuffer,
     epsilon: f32,
@@ -231,9 +244,6 @@ impl Gemma4Program {
         block
             .admit()
             .map_err(|error| refused(format!("the Gemma 4 block: {error}")))?;
-        if !block.e_series_shape() {
-            return Err(refused(GEMMA4_LARGE_SHAPE_REFUSED));
-        }
         let size = |value: u32| value as usize;
         let (hidden, vocabulary, per_layer) = (
             size(block.hidden),
@@ -279,11 +289,16 @@ impl Gemma4Program {
             }
             *kind_head = Some(head);
             let owns = size(row.producer) == index;
-            let (queries, keys) = (size(query_heads) * head, size(kv_heads) * head);
+            let (queries, keys) = (size(query_heads) * head, size(row.kv_heads) * head);
             let key_value = if owns {
+                let value = if row.values == GEMMA4_VALUES_FROM_KEYS {
+                    None
+                } else {
+                    Some(sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?)
+                };
                 Some((
                     sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
-                    sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    value,
                     sources.uploaded(device, &name("attn_k_norm.weight"), head)?,
                 ))
             } else {
@@ -301,10 +316,25 @@ impl Gemma4Program {
             // the upload order of `crate::placement::gemma4_vectors`
             let attention_norm = sources.uploaded(device, &name("attn_norm.weight"), hidden)?;
             let query_norm = sources.uploaded(device, &name("attn_q_norm.weight"), head)?;
+            let post_attention_norm =
+                sources.uploaded(device, &name("post_attention_norm.weight"), hidden)?;
+            let feed_forward_norm = sources.uploaded(device, &name("ffn_norm.weight"), hidden)?;
+            let post_feed_forward_norm =
+                sources.uploaded(device, &name("post_ffw_norm.weight"), hidden)?;
+            let per_layer_input = if per_layer > 0 {
+                Some((
+                    matrix("inp_gate.weight", per_layer, hidden)?,
+                    matrix("proj.weight", hidden, per_layer)?,
+                    sources.uploaded(device, &name("post_norm.weight"), hidden)?,
+                ))
+            } else {
+                None
+            };
             layers.push(Layer {
                 sliding,
                 place,
                 head: row.head_width,
+                kv_heads: row.kv_heads,
                 feed_forward,
                 query: matrix("attn_q.weight", queries, hidden)?,
                 key_value,
@@ -312,22 +342,12 @@ impl Gemma4Program {
                 gate: matrix("ffn_gate.weight", feed_forward, hidden)?,
                 up: matrix("ffn_up.weight", feed_forward, hidden)?,
                 down: matrix("ffn_down.weight", hidden, feed_forward)?,
-                input_gate: matrix("inp_gate.weight", per_layer, hidden)?,
-                projection: matrix("proj.weight", hidden, per_layer)?,
+                per_layer_input,
                 attention_norm,
                 query_norm,
-                post_attention_norm: sources.uploaded(
-                    device,
-                    &name("post_attention_norm.weight"),
-                    hidden,
-                )?,
-                feed_forward_norm: sources.uploaded(device, &name("ffn_norm.weight"), hidden)?,
-                post_feed_forward_norm: sources.uploaded(
-                    device,
-                    &name("post_ffw_norm.weight"),
-                    hidden,
-                )?,
-                post_norm: sources.uploaded(device, &name("post_norm.weight"), hidden)?,
+                post_attention_norm,
+                feed_forward_norm,
+                post_feed_forward_norm,
                 output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?[0],
             });
         }
@@ -341,19 +361,25 @@ impl Gemma4Program {
             ));
         }
         let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
-        let table = sources.matrix(
-            tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
-            GEMMA4_Q6_K,
-            vocabulary,
-            all * per_layer,
-        )?;
-        let per_layer_projection = sources.matrix(
-            "per_layer_model_proj.weight",
-            GEMMA4_F16,
-            all * per_layer,
-            hidden,
-        )?;
-        let per_layer_norm = sources.uploaded(device, "per_layer_proj_norm.weight", per_layer)?;
+        let per_layer_tables = if per_layer > 0 {
+            Some(PerLayerTables {
+                table: sources.matrix(
+                    tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
+                    GEMMA4_Q6_K,
+                    vocabulary,
+                    all * per_layer,
+                )?,
+                projection: sources.matrix(
+                    "per_layer_model_proj.weight",
+                    GEMMA4_F16,
+                    all * per_layer,
+                    hidden,
+                )?,
+                norm: sources.uploaded(device, "per_layer_proj_norm.weight", per_layer)?,
+            })
+        } else {
+            None
+        };
         let ones = uploaded(device, &floats(&vec![1.0_f32; size(widest_head)]))?;
         let output_norm = sources.uploaded(device, "output_norm.weight", hidden)?;
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
@@ -367,11 +393,18 @@ impl Gemma4Program {
             ),
             None => Vec::new(),
         };
+        let key_values = block
+            .layers
+            .iter()
+            .map(|layer| size(layer.kv_heads) * size(layer.head_width))
+            .max()
+            .unwrap_or(0);
         let figures = Figures {
             hidden,
             query_heads,
             kv_heads,
             widest_head,
+            key_values,
             row_elements: narrow(rows.row_elements(), "key-value elements")?,
             pool_rows: rows.rows(),
             vocabulary,
@@ -383,9 +416,7 @@ impl Gemma4Program {
                 figures,
                 layers,
                 embedding,
-                table,
-                per_layer_projection,
-                per_layer_norm,
+                per_layer_tables,
                 ones,
                 epsilon: f32::from_bits(block.epsilon_bits),
                 embedding_scale: f32::from_bits(block.embedding_scale_bits),
@@ -650,8 +681,8 @@ impl DenseEngine {
         let Figures {
             hidden,
             query_heads,
-            kv_heads,
             widest_head,
+            key_values,
             vocabulary,
             per_layer,
             layers: layer_count,
@@ -714,7 +745,7 @@ impl DenseEngine {
                 };
                 let (plan, bytes) = layer_attention(
                     paging,
-                    (query_heads, kv_heads),
+                    (query_heads, layer.kv_heads),
                     (
                         layer.head,
                         narrow(layer.place.offset, "place")?,
@@ -816,7 +847,6 @@ impl DenseEngine {
         let sliding_width = self.gemma4()?.sliding_frequencies.len() * 2;
         let full_width = self.gemma4()?.full_frequencies.len() * 2;
         let queries = query_heads as usize * widest_head as usize;
-        let key_values = kv_heads as usize * widest_head as usize;
         let pick_list = stage_picks(picked)?;
         let held_picks = match chain {
             Some(round) => self.lanes_of(round).lane(round.lane)?.picks.take(),
@@ -961,56 +991,59 @@ impl DenseEngine {
                 let ([], [output]) = set.slots([], [hidden_slot])?;
                 kernels.scale_in_place(hidden_values, embedding_scale, output)
             })?;
-            this.encode_product(
-                &mut batch,
-                arena,
-                LayerSource::Arena,
-                program.per_layer_projection,
-                rows,
-                hidden_slot,
-                wide_a,
-                (half_slot, true),
-            )?;
-            let wide_values = narrow(wide * count, "per-layer values")?;
-            let wide_shape = ElementwiseShape::new(wide_values)?;
-            let scales = program.scales;
-            batch.encode(move |set| {
-                let ([x], [out]) = set.slots([wide_a], [wide_b])?;
-                kernels.encoder_elementwise_f32(wide_shape, 0, scales.projection, x, x, out)
-            })?;
-            let per_layer_norm = &program.per_layer_norm;
-            let segments = RmsNormShape::new(
-                narrow(layer_count * count, "per-layer segments")?,
-                narrow(per_layer, "per-layer width")?,
-                epsilon,
-            )?;
-            batch.encode(move |set| {
-                let ([input], [output]) = set.slots([wide_b], [wide_a])?;
-                kernels.rms_norm_f32(segments, input, per_layer_norm, output)
-            })?;
-            let table_gather = GatherShape::new(
-                crate::shape::BlockFormat::Q6K,
-                narrow(vocabulary, "vocabulary")?,
-                narrow(wide, "per-layer width")?,
-                rows,
-            )?;
-            let table = this.weights(arena, program.table)?;
-            batch.encode(move |set| {
-                let ([tokens], [output]) = set.slots([token_slot], [wide_b])?;
-                kernels.gather_rows_f32(table_gather, table, tokens, output)
-            })?;
-            batch.encode(move |set| {
-                let ([], [output]) = set.slots([], [wide_b])?;
-                kernels.scale_in_place(wide_values, scales.table, output)
-            })?;
-            batch.encode(move |set| {
-                let ([left, right], [output]) = set.slots([wide_a, wide_b], [inputs_slot])?;
-                kernels.residual_add_f32(wide_shape, left, right, output)
-            })?;
-            batch.encode(move |set| {
-                let ([], [output]) = set.slots([], [inputs_slot])?;
-                kernels.scale_in_place(wide_values, scales.sum, output)
-            })?;
+            // the per-layer inputs, where the model has them
+            if let Some(tables) = &program.per_layer_tables {
+                this.encode_product(
+                    &mut batch,
+                    arena,
+                    LayerSource::Arena,
+                    tables.projection,
+                    rows,
+                    hidden_slot,
+                    wide_a,
+                    (half_slot, true),
+                )?;
+                let wide_values = narrow(wide * count, "per-layer values")?;
+                let wide_shape = ElementwiseShape::new(wide_values)?;
+                let scales = program.scales;
+                batch.encode(move |set| {
+                    let ([x], [out]) = set.slots([wide_a], [wide_b])?;
+                    kernels.encoder_elementwise_f32(wide_shape, 0, scales.projection, x, x, out)
+                })?;
+                let per_layer_norm = &tables.norm;
+                let segments = RmsNormShape::new(
+                    narrow(layer_count * count, "per-layer segments")?,
+                    narrow(per_layer, "per-layer width")?,
+                    epsilon,
+                )?;
+                batch.encode(move |set| {
+                    let ([input], [output]) = set.slots([wide_b], [wide_a])?;
+                    kernels.rms_norm_f32(segments, input, per_layer_norm, output)
+                })?;
+                let table_gather = GatherShape::new(
+                    crate::shape::BlockFormat::Q6K,
+                    narrow(vocabulary, "vocabulary")?,
+                    narrow(wide, "per-layer width")?,
+                    rows,
+                )?;
+                let table = this.weights(arena, tables.table)?;
+                batch.encode(move |set| {
+                    let ([tokens], [output]) = set.slots([token_slot], [wide_b])?;
+                    kernels.gather_rows_f32(table_gather, table, tokens, output)
+                })?;
+                batch.encode(move |set| {
+                    let ([], [output]) = set.slots([], [wide_b])?;
+                    kernels.scale_in_place(wide_values, scales.table, output)
+                })?;
+                batch.encode(move |set| {
+                    let ([left, right], [output]) = set.slots([wide_a, wide_b], [inputs_slot])?;
+                    kernels.residual_add_f32(wide_shape, left, right, output)
+                })?;
+                batch.encode(move |set| {
+                    let ([], [output]) = set.slots([], [inputs_slot])?;
+                    kernels.scale_in_place(wide_values, scales.sum, output)
+                })?;
+            }
 
             // **The layers**: `n` rows held, the per-layer inputs and the angle tables where they stand now
             let mut n = count;
@@ -1033,6 +1066,10 @@ impl DenseEngine {
                             (hidden_slot, spare_slot, hidden),
                             (inputs_slot, wide_a, wide),
                         ] {
+                            // a model with no per-layer input carries none
+                            if width == 0 {
+                                continue;
+                            }
                             let words = narrow(width, "row")?;
                             grouped(&mut batch, &mut first_dispatch, move |set| {
                                 let ([source], [target]) = set.slots([from], [to])?;
@@ -1104,7 +1141,10 @@ impl DenseEngine {
                     (half_slot, true),
                 )?;
                 if let Some((key_plane, value_plane, _)) = &layer.key_value {
-                    for (plane, output) in [(*key_plane, gate), (*value_plane, up)] {
+                    // a layer whose values are its keys' projection reads `gate` for both
+                    for (plane, output) in std::iter::once((*key_plane, gate))
+                        .chain(value_plane.map(|plane| (plane, up)))
+                    {
                         this.encode_product(
                             &mut batch,
                             arena,
@@ -1133,7 +1173,10 @@ impl DenseEngine {
                         output,
                     )
                 })?;
-                if let Some((_, _, key_norm)) = &layer.key_value {
+                if let Some((_, value_plane, key_norm)) = &layer.key_value {
+                    let kv_heads = layer.kv_heads;
+                    // the values' projection: its own, or the keys' before their norm and rotary
+                    let value_source = if value_plane.is_some() { up } else { gate };
                     // each run's keys (norm, rotary) and values (norm) written into the layer's place of its seat's
                     // blocks, one dispatch each: an owning layer runs before the skip, so every row of every run
                     let ones = &program.ones;
@@ -1177,7 +1220,7 @@ impl DenseEngine {
                             )
                         })?;
                         grouped(&mut batch, &mut first_dispatch, move |set| {
-                            let ([source], [plane]) = set.slots([up], [values])?;
+                            let ([source], [plane]) = set.slots([value_source], [values])?;
                             kernels.gemma4_head_norm_pool(
                                 heads_norm,
                                 None,
@@ -1405,18 +1448,36 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
-                post_norm!(
-                    &layer.post_feed_forward_norm,
-                    None,
-                    None,
-                    Some(layer.input_gate)
-                );
+                // the next layer's attention norm, where the next layer runs over these rows (not at the skip, which
+                // compacts them first)
+                let next_norm = program
+                    .layers
+                    .get(index + 1)
+                    .filter(|_| skip_at != Some(index + 1))
+                    .map(|next| &next.attention_norm);
+                let next_query = program
+                    .layers
+                    .get(index + 1)
+                    .filter(|_| next_norm.is_some())
+                    .map(|next| next.query);
+                let Some((input_gate, projection, post_norm)) = &layer.per_layer_input else {
+                    // no per-layer input: the feed-forward's sum takes the layer's scale and the next norm
+                    post_norm!(
+                        &layer.post_feed_forward_norm,
+                        Some(layer.output_scale),
+                        next_norm,
+                        next_query
+                    );
+                    attention_normed = next_norm.is_some();
+                    continue;
+                };
+                post_norm!(&layer.post_feed_forward_norm, None, None, Some(*input_gate));
                 // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added, then the layer's scale
                 this.encode_product(
                     &mut batch,
                     arena,
                     LayerSource::Arena,
-                    layer.input_gate,
+                    *input_gate,
                     n_rows,
                     hidden_slot,
                     gate,
@@ -1429,7 +1490,7 @@ impl DenseEngine {
                     narrow(per_layer, "per-layer")?,
                     narrow(wide, "per-layer rows")?,
                 );
-                let given = this.arena_product_reads_half(layer.projection, n_rows);
+                let given = this.arena_product_reads_half(*projection, n_rows);
                 batch.encode(move |set| {
                     let ([gate, inputs], [output, copy]) =
                         set.slots([gate, held_inputs], [activated, half_slot])?;
@@ -1454,30 +1515,13 @@ impl DenseEngine {
                     &mut batch,
                     arena,
                     LayerSource::Arena,
-                    layer.projection,
+                    *projection,
                     n_rows,
                     activated,
                     projected,
                     (half_slot, true),
                 )?;
-                // the next layer's attention norm, where the next layer runs over these rows (not at the skip, which
-                // compacts them first)
-                let next_norm = program
-                    .layers
-                    .get(index + 1)
-                    .filter(|_| skip_at != Some(index + 1))
-                    .map(|next| &next.attention_norm);
-                let next_query = program
-                    .layers
-                    .get(index + 1)
-                    .filter(|_| next_norm.is_some())
-                    .map(|next| next.query);
-                post_norm!(
-                    &layer.post_norm,
-                    Some(layer.output_scale),
-                    next_norm,
-                    next_query
-                );
+                post_norm!(post_norm, Some(layer.output_scale), next_norm, next_query);
                 attention_normed = next_norm.is_some();
             }
             if !stopped && !headless {

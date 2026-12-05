@@ -334,8 +334,9 @@ pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 19] = [
 
 /// **The vectors the dense engine uploads for Gemma 4's program**, in elements, in the order it uploads them: each
 /// layer's attention norm, query head norm, an owning layer's key head norm, its post-attention, feed-forward,
-/// post-feed-forward and post norms; the per-layer projection's norm, the value norm's weight of ones (the widest head)
-/// and the output norm. `None` for a block of no layer.
+/// post-feed-forward norms and, where the model has a per-layer input, its post norm; the per-layer projection's norm
+/// (a model with a per-layer input), the value norm's weight of ones (the widest head) and the output norm. `None` for a
+/// block of no layer.
 pub(crate) fn gemma4_vectors(block: &tenta_execution_artifact::Gemma4Metadata) -> Option<Vec<u64>> {
     let widths = Gemma4PassWidths::of(block)?;
     let mut vectors = Vec::with_capacity(7 * block.layers.len() + 3);
@@ -345,9 +346,15 @@ pub(crate) fn gemma4_vectors(block: &tenta_execution_artifact::Gemma4Metadata) -
         if layer.producer as usize == index {
             vectors.push(head);
         }
-        vectors.extend([widths.hidden; 4]);
+        vectors.extend([widths.hidden; 3]);
+        if widths.per_layer > 0 {
+            vectors.push(widths.hidden);
+        }
     }
-    vectors.extend([widths.per_layer, widths.widest_head, widths.hidden]);
+    if widths.per_layer > 0 {
+        vectors.push(widths.per_layer);
+    }
+    vectors.extend([widths.widest_head, widths.hidden]);
     Some(vectors)
 }
 
@@ -433,13 +440,7 @@ pub fn kv_block_bytes(
     key_encoding: u32,
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
-    if let Some((shape, block)) = tenta_pool_runtime::closed_gemma4(shape) {
-        // the engine computes the E series's shapes alone: the 12B and 31B are refused by name before any pool is cut
-        if !block.e_series_shape() {
-            return Err(AppleRefusal::PlacementUnanswered(
-                tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED,
-            ));
-        }
+    if let Some((shape, _)) = tenta_pool_runtime::closed_gemma4(shape) {
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
     let Some(kind) = CacheKind::of_pair(key_encoding, value_encoding) else {
@@ -2000,23 +2001,9 @@ mod gemma4_text_tests {
     /// list priced as the Llama-family engine's (four buffers a layer), or the caches counted in the working set.
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
-        for (shape, block) in
-            tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {
             let repr = shape_repr(&shape);
-            // the 12B and 31B are refused by name until the engine computes them
-            if !block.e_series_shape() {
-                assert!(matches!(
-                    kv_block_bytes(
-                        &repr,
-                        KvBlockBytesRepr::ENCODING_FP16,
-                        KvBlockBytesRepr::ENCODING_FP16,
-                    ),
-                    Err(AppleRefusal::PlacementUnanswered(why))
-                        if why == tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED
-                ));
-                continue;
-            }
             let rows = tenta_pool_runtime::KvRows::of(&shape).expect("the rows");
             let e2b = shape.layers == 35;
             if e2b {
