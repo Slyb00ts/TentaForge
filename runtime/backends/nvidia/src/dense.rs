@@ -765,6 +765,18 @@ impl DenseProgram {
         }
     }
 
+    /// **The decode grid of a step whose longest row holds `longest` positions**: the splits a key head the one-row
+    /// attention launches, the widest any layer's plan needs at its own key/value heads (Gemma 4's two attentions each
+    /// at theirs; a layer launches at most its own plan's splits); 0 without a one-row attention.
+    fn decode_grid(&self, longest: u32) -> u32 {
+        match self {
+            Self::Llama(_) => self.flash_decode().map_or(0, |fd| {
+                crate::engine::flash_decode_grid(&fd.plan, self.kv_heads(), longest)
+            }),
+            Self::Gemma4(gemma) => gemma.decode_grid(longest),
+        }
+    }
+
     /// The tensor-core prompt attention with half probabilities over an f16 pool.
     fn prompt_flash(&self) -> Option<&Function> {
         match self {
@@ -2268,9 +2280,7 @@ impl DenseEngine {
             return Ok(());
         }
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
-        let grid = self.program.flash_decode().map_or(0, |fd| {
-            crate::engine::flash_decode_grid(&fd.plan, self.program.kv_heads(), longest)
-        });
+        let grid = self.program.decode_grid(longest);
         self.decode_grid.set(grid);
         let launched = self.launch_decode(m, grid);
         self.decode_grid.set(0);
@@ -2434,9 +2444,7 @@ impl DenseEngine {
         }
         let m = rows.len() as u32;
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
-        let grid = self.program.flash_decode().map_or(0, |fd| {
-            crate::engine::flash_decode_grid(&fd.plan, self.program.kv_heads(), longest)
-        });
+        let grid = self.program.decode_grid(longest);
         !self.graph_set.contains(m) || self.graph_set.would_retarget(m, grid)
     }
 

@@ -1,21 +1,24 @@
 // =============================================================================
 // File: dense_gemma4.rs
-// Description: Gemma 4's text forward pass (E2B and E4B: GGUF `gemma4`, Q4_0 layers, the Q6_K word and per-layer tables,
-//              the F16 per-layer projection) as a program of the dense engine on sm_86 and sm_121a: the layers' key and
-//              value heads at their places of the pool's rows (`tenta_pool_runtime::KvRows`), the sliding layers'
-//              windowed attention, the full layers' heads of 512, and the prefill skip past the last layer that owns keys
-//              and values.
+// Description: Gemma 4's text forward pass (E2B, E4B, the 12B and the 31B: GGUF `gemma4`, Q4_0 layers, the Q6_K word
+//              table, and where the block has them the Q6_K per-layer table and the F16 per-layer projection) as a program
+//              of the dense engine on sm_86 and sm_121a: every layer's key and value heads at its place of the pool's rows
+//              (`tenta_pool_runtime::KvRows`) and its attention read there (the sliding layers through their window, the
+//              full layers' heads of 512 over every position), a full layer's values from its keys where the block says
+//              so, and the prefill skip past the last layer that owns keys and values.
 // Example: let engine = DenseEngine::from_gemma4(&card, &metadata, &weights, &constants, limits)?;
 // =============================================================================
 
 //! **The step** (`tenta_backend_cpu`'s Gemma 4 engine is the definition, ADR-0016 amendment of 2026-12-02, row 6): the
 //! word table's rows gathered from the one interleaved copy the tied head reads, scaled by the embedding scale; the
-//! per-layer inputs (the `F16` projection of the scaled rows, the per-layer table's rows, normed, scaled and summed);
-//! per layer the attention norm, the query (and an owning layer's key and value) products, the head norms and the
+//! per-layer inputs where the block has them (the `F16` projection of the scaled rows, the per-layer table's rows, normed,
+//! scaled and summed; the 12B and the 31B have none); per layer the attention norm, the query (and an owning layer's key
+//! and value: none where its values are its keys, the 12B's and 31B's full layers) products, the head norms and the
 //! rotary from the host's angle tables, an owning layer's keys and values written at its place, the attention at the
 //! producer's place (unscaled scores, a sliding layer through its window), the output product and the sandwich norm,
 //! the tanh `GeGLU` feed-forward and its sandwich, the per-layer gate against the layer's input, its projection, the
-//! last sandwich and the layer's output scale; then the output norm and the tied `Q6_K` head. The logits are the raw
+//! last sandwich and the layer's output scale (without per-layer inputs the feed-forward's sandwich is the last, scaled);
+//! then the output norm and the tied `Q6_K` head. The logits are the raw
 //! head: the soft cap is the host's pick definition.
 //!
 //! **The prefill skip (decision 7).** From the first layer past the last owning one a pass carries only the rows whose
@@ -41,8 +44,8 @@ use std::sync::Arc;
 
 use tenta_core_types::encoding_code::{Q4_0_BLOCK_BYTES, Q4_0_SOURCE};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_LARGE_SHAPE_REFUSED, GEMMA4_Q6_K,
-    GEMMA4_TABLE_SOURCE, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
+    GEMMA4_VALUES_FROM_KEYS, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
 };
 use tenta_pool_runtime::KvRows;
 use tenta_schedule::rotary::{
@@ -101,20 +104,21 @@ struct Gemma4Layer {
     offset: u32,
     feed_forward: u32,
     query: Q4Matrix,
-    /// An owning layer's key and value matrices and its key norm.
-    key_value: Option<(Q4Matrix, Q4Matrix, DeviceBuffer)>,
+    /// An owning layer's key and value matrices and its key norm; no value matrix where its values are read from its
+    /// keys (the 12B's and 31B's full layers, `GEMMA4_VALUES_FROM_KEYS`).
+    key_value: Option<(Q4Matrix, Option<Q4Matrix>, DeviceBuffer)>,
     query_norm: DeviceBuffer,
     output: Q4Matrix,
     gate: Q4Matrix,
     up: Q4Matrix,
     down: Q4Matrix,
-    input_gate: Q4Matrix,
-    projection: Q4Matrix,
+    /// The per-layer input's gate, projection and post norm; none on a block without per-layer inputs (the 12B, the
+    /// 31B).
+    per_layer_input: Option<(Q4Matrix, Q4Matrix, DeviceBuffer)>,
     attention_norm: DeviceBuffer,
     post_attention_norm: DeviceBuffer,
     feed_forward_norm: DeviceBuffer,
     post_feed_forward_norm: DeviceBuffer,
-    post_norm: DeviceBuffer,
     output_scale: f32,
 }
 
@@ -137,11 +141,8 @@ struct Gemma4Kernels {
     /// The head preparation by `(head width, owning)`.
     head_prep: BTreeMap<(u32, bool), Function>,
     kv_write: Function,
-    per_layer_inputs: Function,
-    /// The per-layer projection for `tokens` rows at index `tokens - 1`: its lanes, its rows a thread and the kernel.
-    projection: Vec<(u32, u32, Function)>,
-    /// The per-layer projection of [`gemma4_projection::TILED_FROM_TOKENS`] rows or more.
-    projection_tiled: Function,
+    /// The per-layer inputs' kernels, none on a block without them.
+    per_layer: Option<PerLayerKernels>,
     word_gather: Function,
     table_gather: Function,
     gather_rows: Function,
@@ -154,6 +155,23 @@ struct Gemma4Kernels {
     /// The split attention of the sliding layers (the windowed builds) and of the full layers.
     sliding: FlashDecode,
     full: FlashDecode,
+}
+
+/// The kernels of the per-layer inputs.
+struct PerLayerKernels {
+    inputs: Function,
+    /// The per-layer projection for `tokens` rows at index `tokens - 1`: its lanes, its rows a thread and the kernel.
+    projection: Vec<(u32, u32, Function)>,
+    /// The per-layer projection of [`gemma4_projection::TILED_FROM_TOKENS`] rows or more.
+    projection_tiled: Function,
+}
+
+/// The per-layer inputs' weights: the `Q6_K` per-layer token table as stored (one row a token of every layer's input), the
+/// `F16` projection and its norm.
+struct PerLayerWeights {
+    table: DeviceBuffer,
+    projection: DeviceBuffer,
+    norm: DeviceBuffer,
 }
 
 /// The step buffers of the program, `max_rows` rows each.
@@ -198,10 +216,8 @@ pub(super) struct Gemma4Part {
     /// The `Q6_K` word table in the head's interleaved layout (`gemma4_head::q6_k_interleave`): the head and the token
     /// embedding's gather read this one copy.
     word_table: DeviceBuffer,
-    /// The `Q6_K` per-layer token table as stored, one row a token of every layer's input.
-    per_layer_table: DeviceBuffer,
-    per_layer_projection: DeviceBuffer,
-    per_layer_norm: DeviceBuffer,
+    /// The per-layer inputs' weights, none on a block without them.
+    per_layer_weights: Option<PerLayerWeights>,
     output_norm: DeviceBuffer,
     /// The angle rows of every position the table reaches, the sliding layers' and the full layers' (the cosines then
     /// the sines, `tenta_schedule::rotary`).
@@ -228,8 +244,19 @@ impl Gemma4Part {
         &self.shape
     }
 
-    /// The full layers' attention (heads of 512): the decode grid the engine plans is its, the sliding layers' plan
-    /// cutting the same splits.
+    /// **The decode grid of a step whose longest row holds `longest` positions**: the larger of the two attentions'
+    /// grids, each its own plan's at its own key/value heads.
+    pub(super) fn decode_grid(&self, longest: u32) -> u32 {
+        let (sliding, full) = layers_heads_of_kinds(&self.layers);
+        [(&self.kernels.sliding, sliding), (&self.kernels.full, full)]
+            .into_iter()
+            .map(|(fd, kv_heads)| crate::engine::flash_decode_grid(&fd.plan, kv_heads, longest))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The full layers' attention (heads of 512), the engine's one-row attention for what it reads of a plan's
+    /// accumulation; the decode grid is [`Self::decode_grid`], both attentions'.
     pub(super) const fn full_attention(&self) -> &FlashDecode {
         &self.kernels.full
     }
@@ -300,8 +327,11 @@ impl Gemma4Part {
         [w_at, x_at, out_at]: [usize; 3],
         stream: &Stream,
     ) -> R<()> {
-        let (k, b) = (&self.kernels, &self.buffers);
-        let w = view_from(&self.per_layer_projection, w_at)?;
+        let b = &self.buffers;
+        let (Some(k), Some(weights)) = (&self.kernels.per_layer, &self.per_layer_weights) else {
+            return Err("a per-layer projection of a block without per-layer inputs".into());
+        };
+        let w = view_from(&weights.projection, w_at)?;
         let launch_on = |function: &Function,
                          config: Option<LaunchConfig>,
                          m: u32,
@@ -362,6 +392,9 @@ impl Gemma4Part {
         stream: &Stream,
     ) -> R<()> {
         let b = &self.buffers;
+        let (Some(k), Some(weights)) = (&self.kernels.per_layer, &self.per_layer_weights) else {
+            return Err("the per-layer inputs of a block without them".into());
+        };
         let layers = self.layers.len() as u32;
         let at = (row as usize * layers as usize + first as usize) * self.per_layer as usize * 4;
         let (projected, table, inputs) = (
@@ -370,13 +403,13 @@ impl Gemma4Part {
             view_from(&b.inputs, at)?,
         );
         launch(
-            &self.kernels.per_layer_inputs,
+            &k.inputs,
             gemma4_kernels::per_layer_launch_config(rows, slices, self.per_layer, pitch * layers)
                 .ok_or("the per-layer inputs' launch")?,
             &[
                 Arg::View(&projected),
                 Arg::View(&table),
-                Arg::Ptr(&self.per_layer_norm),
+                Arg::Ptr(&weights.norm),
                 Arg::View(&inputs),
                 f(self.epsilon),
                 f(self.scales.projection),
@@ -599,8 +632,8 @@ impl DenseEngine {
     /// # Errors
     /// A card without the program's `F16` projection (sm_86 and sm_121a have it; refused by name at the load's admission
     /// and its placement, `plugin::placement::gemma4_card_refusal`), metadata that is not a Gemma 4 text block this
-    /// program reads (one head width and key/value head count an attention kind, a full layer at a whole row, whole
-    /// 256-column steps), a source missing or of
+    /// program reads (one head width and key/value head count an attention kind, a place of whole 16-byte pieces, whole
+    /// 256-column steps, per-layer inputs of 256 or none), a source missing or of
     /// another encoding or size, limits that hold no step, or a driver refusal.
     #[allow(clippy::too_many_lines)]
     pub fn from_gemma4(
@@ -624,9 +657,6 @@ impl DenseEngine {
         block
             .admit()
             .map_err(|error| EngineError(format!("the Gemma 4 block: {error}")))?;
-        if !block.e_series_shape() {
-            return Err(EngineError(GEMMA4_LARGE_SHAPE_REFUSED.to_owned()));
-        }
         let image = Image {
             metadata,
             weights,
@@ -650,13 +680,13 @@ impl DenseEngine {
                 limits.pool_blocks
             )));
         }
-        if per_layer != gemma4_kernels::PER_LAYER_WIDTH
+        if (per_layer != 0 && per_layer != gemma4_kernels::PER_LAYER_WIDTH)
             || !hidden.is_multiple_of(256)
             || block.sliding_window == 0
         {
             return Err(EngineError(format!(
-                "Gemma 4's program reads per-layer inputs of {} and a hidden width of whole 256-column steps beside a \
-                 window, not {per_layer} and {hidden}",
+                "Gemma 4's program reads per-layer inputs of {} (or none) and a hidden width of whole 256-column steps \
+                 beside a window, not {per_layer} and {hidden}",
                 gemma4_kernels::PER_LAYER_WIDTH
             )));
         }
@@ -676,12 +706,6 @@ impl DenseEngine {
                 return Err(EngineError(format!(
                     "layer {index}: its place begins at element {}, not at a whole {KV_ALIGN_ELEMENTS}-element piece",
                     place.offset
-                )));
-            }
-            // the full layers' kernels read a row head-major, which is position-major only for a whole row
-            if !sliding && (place.offset != 0 || place.width != size(pitch)) {
-                return Err(EngineError(format!(
-                    "layer {index}: a full layer's keys and values fill a whole pool row here"
                 )));
             }
             let previous = if sliding {
@@ -710,7 +734,11 @@ impl DenseEngine {
             let key_value = if owns {
                 Some((
                     image.q4_0(card, &name("attn_k.weight"), keys, hidden_columns)?,
-                    image.q4_0(card, &name("attn_v.weight"), keys, hidden_columns)?,
+                    if row.values == GEMMA4_VALUES_FROM_KEYS {
+                        None
+                    } else {
+                        Some(image.q4_0(card, &name("attn_v.weight"), keys, hidden_columns)?)
+                    },
                     image.vector_on(card, &name("attn_k_norm.weight"), size(head))?,
                 ))
             } else {
@@ -730,18 +758,20 @@ impl DenseEngine {
                 gate: image.q4_0(card, &name("ffn_gate.weight"), feed_forward, hidden_columns)?,
                 up: image.q4_0(card, &name("ffn_up.weight"), feed_forward, hidden_columns)?,
                 down: image.q4_0(card, &name("ffn_down.weight"), hidden_columns, feed_forward)?,
-                input_gate: image.q4_0(
-                    card,
-                    &name("inp_gate.weight"),
-                    size(per_layer),
-                    hidden_columns,
-                )?,
-                projection: image.q4_0(
-                    card,
-                    &name("proj.weight"),
-                    hidden_columns,
-                    size(per_layer),
-                )?,
+                per_layer_input: if per_layer > 0 {
+                    Some((
+                        image.q4_0(
+                            card,
+                            &name("inp_gate.weight"),
+                            size(per_layer),
+                            hidden_columns,
+                        )?,
+                        image.q4_0(card, &name("proj.weight"), hidden_columns, size(per_layer))?,
+                        image.vector_on(card, &name("post_norm.weight"), hidden_columns)?,
+                    ))
+                } else {
+                    None
+                },
                 attention_norm: image.vector_on(card, &name("attn_norm.weight"), hidden_columns)?,
                 post_attention_norm: image.vector_on(
                     card,
@@ -758,7 +788,6 @@ impl DenseEngine {
                     &name("post_ffw_norm.weight"),
                     hidden_columns,
                 )?,
-                post_norm: image.vector_on(card, &name("post_norm.weight"), hidden_columns)?,
                 output_scale: image.vector(&name("layer_output_scale.weight"), 1)?[0],
             });
         }
@@ -776,21 +805,26 @@ impl DenseEngine {
         let word_table = held::upload_weight(card, &interleaved)?;
         drop(interleaved);
         let width = count * size(per_layer);
-        let per_layer_table = held::upload_weight(
-            card,
-            image.plane(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, size(vocabulary), width)?,
-        )?;
-        let per_layer_projection = held::upload_weight(
-            card,
-            image.plane(
-                "per_layer_model_proj.weight",
-                GEMMA4_F16,
-                width,
-                size(hidden),
-            )?,
-        )?;
-        let per_layer_norm =
-            image.vector_on(card, "per_layer_proj_norm.weight", size(per_layer))?;
+        let per_layer_weights = if per_layer > 0 {
+            Some(PerLayerWeights {
+                table: held::upload_weight(
+                    card,
+                    image.plane(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, size(vocabulary), width)?,
+                )?,
+                projection: held::upload_weight(
+                    card,
+                    image.plane(
+                        "per_layer_model_proj.weight",
+                        GEMMA4_F16,
+                        width,
+                        size(hidden),
+                    )?,
+                )?,
+                norm: image.vector_on(card, "per_layer_proj_norm.weight", size(per_layer))?,
+            })
+        } else {
+            None
+        };
         let output_norm = image.vector_on(card, "output_norm.weight", size(hidden))?;
         let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let sliding_frequencies = half_frequencies(
@@ -803,7 +837,13 @@ impl DenseEngine {
             f32::from_bits(block.full_rope_base_bits),
             &factors,
         );
-        let kernels = Gemma4Kernels::load(card, &layers, (sliding_width, full_width), &limits)?;
+        let kernels = Gemma4Kernels::load(
+            card,
+            &layers,
+            (sliding_width, full_width),
+            per_layer > 0,
+            &limits,
+        )?;
         let feed_forward = layers
             .iter()
             .map(|layer| layer.feed_forward)
@@ -825,9 +865,7 @@ impl DenseEngine {
         let part = Gemma4Part {
             kernels,
             word_table,
-            per_layer_table,
-            per_layer_projection,
-            per_layer_norm,
+            per_layer_weights,
             output_norm,
             sliding_table: held::step_upload(
                 card,
@@ -922,7 +960,9 @@ impl DenseEngine {
             RowsRead::Last | RowsRead::Every => (layers, 0),
         };
         let row_bytes = |values: u32| values as usize * 4;
-        if every_row > 0 {
+        if gemma.per_layer == 0 {
+            // no per-layer input (the 12B, the 31B): nothing to project or gather
+        } else if every_row > 0 {
             gemma.project(
                 gemma4_projection::ProjectionShape {
                     k: hidden,
@@ -935,7 +975,7 @@ impl DenseEngine {
                 stream,
             )?;
         }
-        if last_row > 0 {
+        if gemma.per_layer > 0 && last_row > 0 {
             let first = skip * gemma.per_layer;
             gemma.project(
                 gemma4_projection::ProjectionShape {
@@ -953,23 +993,25 @@ impl DenseEngine {
                 stream,
             )?;
         }
-        launch(
-            &k.table_gather,
-            gather(m, width)?,
-            &[
-                Arg::Ptr(&gemma.per_layer_table),
-                Arg::Ptr(&io.ids),
-                Arg::Ptr(&b.table_rows),
-                Arg::U32(width),
-                Arg::U32(vocabulary),
-            ],
-            stream,
-        )?;
-        if every_row > 0 {
-            gemma.per_layer_inputs(m, [0, 1], [0, every_row], stream)?;
-        }
-        if last_row > 0 {
-            gemma.per_layer_inputs(m / per, [per - 1, per], [skip, last_row], stream)?;
+        if let Some(weights) = &gemma.per_layer_weights {
+            launch(
+                &k.table_gather,
+                gather(m, width)?,
+                &[
+                    Arg::Ptr(&weights.table),
+                    Arg::Ptr(&io.ids),
+                    Arg::Ptr(&b.table_rows),
+                    Arg::U32(width),
+                    Arg::U32(vocabulary),
+                ],
+                stream,
+            )?;
+            if every_row > 0 {
+                gemma.per_layer_inputs(m, [0, 1], [0, every_row], stream)?;
+            }
+            if last_row > 0 {
+                gemma.per_layer_inputs(m / per, [per - 1, per], [skip, last_row], stream)?;
+            }
         }
         let mut rows = Rows {
             m,
@@ -1065,6 +1107,10 @@ impl DenseEngine {
             (rows.lens, &b.lens_cut, 1),
             (rows.table, &b.table_cut, table_blocks),
         ] {
+            // no per-layer input: no inputs' rows to gather
+            if row_width == 0 {
+                continue;
+            }
             let n = seats * row_width;
             launch(
                 &gemma.kernels.gather_last,
@@ -1120,8 +1166,16 @@ impl DenseEngine {
         gemma.product(&layer.query, &b.query, m, stream)?;
         if let Some((key, value, _)) = &layer.key_value {
             gemma.product(key, &b.key, m, stream)?;
-            gemma.product(value, &b.value, m, stream)?;
+            if let Some(value) = value {
+                gemma.product(value, &b.value, m, stream)?;
+            }
         }
+        // a layer whose values are its keys (`GEMMA4_VALUES_FROM_KEYS`) prepares them from the key product, before its
+        // norm and rotary: each value head normed without a gain, as every layer's values are
+        let values = match &layer.key_value {
+            Some((_, None, _)) => &b.key,
+            _ => &b.value,
+        };
         let owns = layer.key_value.is_some();
         let key_norm = layer
             .key_value
@@ -1141,7 +1195,7 @@ impl DenseEngine {
             &[
                 Arg::Ptr(&b.query),
                 Arg::Ptr(&b.key),
-                Arg::Ptr(&b.value),
+                Arg::Ptr(values),
                 Arg::Ptr(&layer.query_norm),
                 Arg::Ptr(key_norm),
                 Arg::Ptr(angles),
@@ -1161,13 +1215,9 @@ impl DenseEngine {
                 view(k_pool, at, k_pool.len() - at)?,
                 view(v_pool, at, v_pool.len() - at)?,
             );
-            // a sliding layer's heads side by side at its place of a position-major row (the windowed attention's
-            // read); a full layer's whole row head-major (the plain attention's block): one head is the same either way
-            let (head_stride, slot_stride) = if layer.sliding {
-                (head, gemma.pitch)
-            } else {
-                (CUDA_POOL_BLOCK_POSITIONS * head, head)
-            };
+            // every layer's heads side by side at its place of a position-major row (`KvRows`), the placed attention's
+            // read
+            let (head_stride, slot_stride) = (head, gemma.pitch);
             launch(
                 &k.kv_write,
                 gemma4_kernels::kv_write_launch_config(m, kv_heads, head)
@@ -1211,10 +1261,11 @@ impl DenseEngine {
             prompt_tiles: rows.per_seat > 1,
             quantized: None,
             scale: 1.0,
-            place: layer.sliding.then_some(WindowedPlace {
+            // every layer is read at its place; a full layer's window is 0, every position
+            place: Some(WindowedPlace {
                 offset: layer.offset,
                 pitch: gemma.pitch,
-                window: gemma.window,
+                window: if layer.sliding { gemma.window } else { 0 },
             }),
         }
         .pass(k_pool, v_pool, None)?;
@@ -1267,13 +1318,26 @@ impl DenseEngine {
         let ffn = layer.feed_forward;
         geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
         gemma.product(&layer.down, &b.update, m, stream)?;
+        let next = gemma
+            .layers
+            .get(index + 1)
+            .map_or(&gemma.output_norm, |next| &next.attention_norm);
+        let Some((input_gate, projection, post_norm)) = &layer.per_layer_input else {
+            // no per-layer input: the feed-forward's sandwich ends the layer, scaled
+            return sandwich(
+                &k.sandwich_scaled,
+                &layer.post_feed_forward_norm,
+                next,
+                layer.output_scale,
+            );
+        };
         sandwich(
             &k.sandwich_plain,
             &layer.post_feed_forward_norm,
             &layer.post_feed_forward_norm,
             1.0,
         )?;
-        gemma.product(&layer.input_gate, &b.gated, m, stream)?;
+        gemma.product(input_gate, &b.gated, m, stream)?;
         let at = index * gemma.per_layer as usize * 4;
         geglu(
             &b.gated,
@@ -1281,17 +1345,8 @@ impl DenseEngine {
             gemma.per_layer,
             width,
         )?;
-        gemma.product(&layer.projection, &b.update, m, stream)?;
-        let next = gemma
-            .layers
-            .get(index + 1)
-            .map_or(&gemma.output_norm, |next| &next.attention_norm);
-        sandwich(
-            &k.sandwich_scaled,
-            &layer.post_norm,
-            next,
-            layer.output_scale,
-        )
+        gemma.product(projection, &b.update, m, stream)?;
+        sandwich(&k.sandwich_scaled, post_norm, next, layer.output_scale)
     }
 }
 
@@ -1302,6 +1357,7 @@ impl Gemma4Kernels {
         card: &Arc<Card>,
         layers: &[Gemma4Layer],
         (sliding_width, full_width): (u32, u32),
+        per_layer_input: bool,
         limits: &EngineLimits,
     ) -> R<Self> {
         let t = target_of(card)?;
@@ -1314,11 +1370,13 @@ impl Gemma4Kernels {
                 &layer.gate,
                 &layer.up,
                 &layer.down,
-                &layer.input_gate,
-                &layer.projection,
             ];
+            if let Some((gate, projection, _)) = &layer.per_layer_input {
+                matrices.extend([gate, projection]);
+            }
             if let Some((key, value, _)) = &layer.key_value {
-                matrices.extend([key, value]);
+                matrices.push(key);
+                matrices.extend(value);
             }
             for matrix in matrices {
                 for tokens in 1..=q4_0_gemm::GEMV_MOST_TOKENS {
@@ -1341,14 +1399,31 @@ impl Gemma4Kernels {
                 head_prep.insert((head, owning), load_kernel(card, kernel, &mut keep)?);
             }
         }
-        let projection = (1..=gemma4_projection::PROJECTION_MOST_TOKENS)
-            .map(|tokens| {
-                let (lanes, rows) = gemma4_projection::gemv_build(t, tokens)
-                    .ok_or("the per-layer projection has no build for this card")?;
-                let kernel = e(gemma4_projection::gemma4_f16_gemv(t, tokens, lanes, rows))?;
-                Ok((lanes, rows, load_kernel(card, kernel, &mut keep)?))
+        let per_layer = if per_layer_input {
+            let projection = (1..=gemma4_projection::PROJECTION_MOST_TOKENS)
+                .map(|tokens| {
+                    let (lanes, rows) = gemma4_projection::gemv_build(t, tokens)
+                        .ok_or("the per-layer projection has no build for this card")?;
+                    let kernel = e(gemma4_projection::gemma4_f16_gemv(t, tokens, lanes, rows))?;
+                    Ok((lanes, rows, load_kernel(card, kernel, &mut keep)?))
+                })
+                .collect::<R<Vec<_>>>()?;
+            Some(PerLayerKernels {
+                inputs: load_kernel(
+                    card,
+                    e(gemma4_kernels::gemma4_per_layer_inputs_f32(t))?,
+                    &mut keep,
+                )?,
+                projection,
+                projection_tiled: load_kernel(
+                    card,
+                    e(gemma4_projection::gemma4_f16_gemm_tiled(t))?,
+                    &mut keep,
+                )?,
             })
-            .collect::<R<Vec<_>>>()?;
+        } else {
+            None
+        };
         let head = (1..=gemma4_head::HEAD_MOST_TOKENS)
             .map(|tokens| {
                 load_kernel(
@@ -1394,7 +1469,8 @@ impl Gemma4Kernels {
             })
         };
         let sliding = flash(sliding_width, true)?;
-        let full = flash(full_width, false)?;
+        // the full layers are read at their places too (`KvRows`: the 12B's four a row), window 0
+        let full = flash(full_width, true)?;
         let mut load = |kernel| load_kernel(card, e(kernel)?, &mut keep);
         Ok(Self {
             quantize: load(q4_0_gemm::q4_0_quantize_f32(t))?,
@@ -1408,7 +1484,6 @@ impl Gemma4Kernels {
                 })
                 .collect::<R<Vec<_>>>()?,
             target: t,
-            projection_tiled: load(gemma4_projection::gemma4_f16_gemm_tiled(t))?,
             entry_norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, true))?,
             norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, false))?,
             sandwich: load(gemma4_kernels::gemma4_sandwich_f32(
@@ -1428,7 +1503,6 @@ impl Gemma4Kernels {
             ))?,
             geglu: load(gemma4_kernels::gemma4_geglu_q8_f32(t))?,
             kv_write: load(gemma4_kernels::gemma4_kv_write_f16(t))?,
-            per_layer_inputs: load(gemma4_kernels::gemma4_per_layer_inputs_f32(t))?,
             word_gather: load(gemma4_head::gemma4_q6_k_gather_f32(t))?,
             table_gather: load(kquant_gemm::q6k_embedding_gather(t))?,
             gather_rows: load(elementwise::gather_indexed_rows_f32(t))?,
@@ -1438,13 +1512,24 @@ impl Gemma4Kernels {
             chain_ids: load(elementwise::chain_ids_u32(t))?,
             gemv,
             head_prep,
-            projection,
+            per_layer,
             head,
             sliding,
             full,
             _modules: keep,
         })
     }
+}
+
+/// The key/value heads of the sliding layers and of the full layers (0 for a kind of no layer).
+fn layers_heads_of_kinds(layers: &[Gemma4Layer]) -> (u32, u32) {
+    let of = |sliding: bool| {
+        layers
+            .iter()
+            .find(|layer| layer.sliding == sliding)
+            .map_or(0, |layer| layer.kv_heads)
+    };
+    (of(true), of(false))
 }
 
 /// The query and the key/value heads of the layers of head width `width`: the query product's rows over the width, and the
@@ -1469,6 +1554,8 @@ pub(crate) struct Gemma4Widths {
     full_kv: u32,
     feed_forward: u32,
     inputs: u32,
+    /// A layer's per-layer input width: 0 on a block without per-layer inputs.
+    per_layer: u32,
     vocabulary: u32,
 }
 
@@ -1494,6 +1581,7 @@ impl Gemma4Widths {
             inputs: u32::try_from(block.layers.len())
                 .ok()?
                 .checked_mul(block.per_layer_input)?,
+            per_layer: block.per_layer_input,
             vocabulary: block.vocabulary,
         })
     }
@@ -1582,7 +1670,7 @@ fn buffer_sizes(
         floats(widths.hidden),
         floats(feed_forward),
         floats(feed_forward),
-        floats(gemma4_kernels::PER_LAYER_WIDTH),
+        floats(widths.per_layer),
         widest_k * rows,
         widest_k / 32 * 8 * rows,
         hidden * rows,

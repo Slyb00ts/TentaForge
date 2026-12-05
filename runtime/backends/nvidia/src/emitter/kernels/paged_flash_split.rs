@@ -656,6 +656,13 @@ pub fn paged_flash_prompt_split_f16(
 /// non-finite value of the sequence there reaches the row. A position at or past the block's last row's length is never
 /// read, as in [`paged_flash_prompt_split_f16`].
 ///
+/// Heads of 512 are built too (Gemma 4's full layers read at their place, `window` 0): the ring's copies read a pool
+/// block's 16 rows at `pitch` elements a row from the key head's place in them, and a block that walks several splits
+/// (`walk`, `walkers`) starts at the split holding its first row's first visible position where its walk starts below
+/// it, the splits it passes keeping their records unwritten as blocks of one of them alone would. Their kernel without a
+/// window widens exactly already, so a window that reaches every row's start answers its bits over the head-major copy
+/// of the same keys and values whatever the scores.
+///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
 pub fn paged_flash_prompt_split_windowed_f16(
@@ -724,9 +731,9 @@ fn paged_flash_split(
     // odd one over the second, each sums the two halves in `f32` (so both hold the same scores) and owns its half of the
     // output columns
     let wide_head = head_dim == PAGED_FLASH_WIDE_HEAD;
-    if wide_head && (e4m3 || windowed) {
+    if wide_head && e4m3 {
         return Err(EmitError::BadOperand(
-            "heads of 512 are built over an f16 pool without a window",
+            "heads of 512 are built over an f16 pool",
         ));
     }
     let threads = paged_flash_split_threads(head_dim);
@@ -957,8 +964,31 @@ fn paged_flash_split(
             k.line(format!("sub.u32 {tmp}, {len}, {window};"));
             k.line(format!("selp.b32 {low}, {tmp}, 0, {short};"));
         }
-        k.line(format!("setp.le.u32 {idle}, {end}, {lowest};"));
-        k.line(format!("@{idle} ret;"));
+        if let Some((walk, walkers)) = walk {
+            // a walking block (heads of 512) starts at the split holding the block's least visible position where its
+            // walk starts below it: the splits it passes hold no position its rows see, and their records stay
+            // unwritten, as a block of one of them alone returns at once. Its walk's end (the continuation's, below)
+            // stays; a walk wholly below the position returns.
+            k.line(format!("mov.u32 {tmp}, %ctaid.z;"));
+            k.line(format!("setp.lt.u32 {short}, {tmp}, {walkers};"));
+            k.line(format!("min.u32 {tmp2}, {tmp}, {walkers};"));
+            k.line(format!("sub.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("mad.lo.u32 {tmp2}, {tmp2}, {walk}, {first_split};"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("selp.b32 {tmp2}, {walk}, 1, {short};"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("min.u32 {tmp}, {tmp}, {splits};"));
+            k.line(format!("div.u32 {tmp2}, {lowest}, {split};"));
+            k.line(format!("max.u32 {z}, {z}, {tmp2};"));
+            k.line(format!("setp.ge.u32 {idle}, {z}, {tmp};"));
+            k.line(format!("@{idle} ret;"));
+            k.line(format!("mul.lo.u32 {start}, {z}, {split};"));
+            k.line(format!("setp.ge.u32 {idle}, {start}, {kmax};"));
+            k.line(format!("@{idle} ret;"));
+        } else {
+            k.line(format!("setp.le.u32 {idle}, {end}, {lowest};"));
+            k.line(format!("@{idle} ret;"));
+        }
         Some((low0, low1, lowest))
     } else {
         None
@@ -1275,8 +1305,15 @@ fn paged_flash_split(
             (r(&mut k), r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
         k.line(format!("shr.u32 {key0}, {tid}, 6;"));
         k.line(format!("and.b32 {column}, {tid}, 63;"));
-        // the source's offset in a block: the key's row, then the piece
-        k.line(format!("mul.lo.u32 {tmp}, {key0}, {};", d * 2));
+        if let Some(row_pitch) = row_pitch {
+            // position-major: the key's row of `pitch` elements, the key head's place in it, then the piece
+            k.line(format!("mul.lo.u32 {tmp}, {key0}, {row_pitch};"));
+            k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 1;"));
+        } else {
+            // the source's offset in a block: the key's row, then the piece
+            k.line(format!("mul.lo.u32 {tmp}, {key0}, {};", d * 2));
+        }
         k.line(format!("mad.lo.u32 {tmp}, {column}, 16, {tmp};"));
         k.line(format!("cvt.u64.u32 {src}, {tmp};"));
         // the destination's offsets: the key's row and its swizzled column, for even and odd `j`
@@ -1293,11 +1330,22 @@ fn paged_flash_split(
         let Some((key0, even, odd, src)) = ring_thread else {
             return;
         };
-        let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
-        k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
-        k.line(format!(
-            "mad.wide.u32 {src_k}, {tmp}, {block_bytes}, {src};"
-        ));
+        if let Some(row_pitch) = row_pitch {
+            // position-major: the block's first row, `16 * pitch` elements a block (the host bounds the pool's blocks by
+            // the pitch, so the product fits 32 bits as in [`copy_f16`])
+            k.line(format!("mul.lo.u32 {tmp}, {block}, {row_pitch};"));
+            k.line(format!(
+                "mul.wide.u32 {src_k}, {tmp}, {};",
+                FLASH_BLOCK_POSITIONS * 2
+            ));
+            k.line(format!("add.u64 {src_k}, {src_k}, {src};"));
+        } else {
+            let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
+            k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
+            k.line(format!(
+                "mad.wide.u32 {src_k}, {tmp}, {block_bytes}, {src};"
+            ));
+        }
         k.line(format!(
             "add.u64 {src_k}, {src_k}, {};",
             if values { vp } else { kp }
@@ -1306,17 +1354,40 @@ fn paged_flash_split(
         k.line(format!("add.u32 {piece}, {stage}, {odd};"));
         k.line(format!("add.u32 {pos}, {tile}, {key0};"));
         let past = if values { tile_bytes } else { 0 };
+        let keys_a_step = threads / parts;
         for j in 0..per_thread {
-            let keys = threads / parts * j;
+            let keys = keys_a_step * j;
             k.line(format!("add.u32 {tmp2}, {pos}, {keys};"));
             k.line(format!("setp.lt.u32 {inside}, {tmp2}, {kmax};"));
+            if let Some((_, _, lowest)) = lows {
+                // under a window a position below the block's least visible one is zero-filled, as in `copy_f16`
+                k.line(format!(
+                    "setp.ge.and.u32 {inside}, {tmp2}, {lowest}, {inside};"
+                ));
+            }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
-            k.line(format!(
-                "cp.async.cg.shared.global [{}+{}], [{src_k}+{}], 16, {size};",
-                if j % 2 == 0 { dst } else { piece },
-                keys * pitch + past,
-                keys * d * 2
-            ));
+            if let Some(row_pitch) = row_pitch {
+                // the source of the keys `keys` rows on: `pitch` elements a row, so the step is a register's
+                if j > 0 {
+                    k.line(format!(
+                        "mad.wide.u32 {src_v}, {row_pitch}, {}, {src_k};",
+                        keys * 2
+                    ));
+                }
+                k.line(format!(
+                    "cp.async.cg.shared.global [{}+{}], [{}], 16, {size};",
+                    if j % 2 == 0 { dst } else { piece },
+                    keys * pitch + past,
+                    if j > 0 { src_v } else { src_k }
+                ));
+            } else {
+                k.line(format!(
+                    "cp.async.cg.shared.global [{}+{}], [{src_k}+{}], 16, {size};",
+                    if j % 2 == 0 { dst } else { piece },
+                    keys * pitch + past,
+                    keys * d * 2
+                ));
+            }
         }
         k.line("cp.async.commit_group;");
     };
@@ -2029,9 +2100,8 @@ fn combine_kernel(
             "a quantised combine needs a head width that is a multiple of 32 (a quantiser block lies in one head)",
         ));
     }
-    // heads of 512 take the plain combine without a window
-    let wide_plain =
-        head_dim == PAGED_FLASH_WIDE_HEAD && output == CombineOutput::Plain && !windowed;
+    // heads of 512 take the plain combine, with a window or without
+    let wide_plain = head_dim == PAGED_FLASH_WIDE_HEAD && output == CombineOutput::Plain;
     if !paged_flash_supports(head_dim) && !wide_plain {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144, or 512 for the plain combine",
@@ -2697,10 +2767,12 @@ mod tests {
         assert!(paged_flash_combine_f32(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
     }
 
-    /// Heads of 512 build the plain decode, prompt tile and combine (a prompt block of eight warps, its launch of 256
-    /// threads) and nothing else: no E4M3 pool, no window, no gated or quantised combine.
+    /// Heads of 512 build the decode, prompt tile and combine without a window and with one (a prompt block of eight
+    /// warps, its launch of 256 threads, the same ring and exchange) and nothing else: no E4M3 pool, no gated or quantised
+    /// combine. The windowed builds take the plain kernels' parameters, then `window` and `pitch` (the attention) or
+    /// `window` and `first_split` (the combine).
     #[test]
-    fn heads_of_512_build_the_plain_kernels_alone() {
+    fn heads_of_512_build_the_plain_and_windowed_kernels_alone() {
         use crate::emitter::kernels::paged_flash_decode::{
             paged_flash_decode_split_e4m3, paged_flash_decode_split_f16,
             paged_flash_decode_split_windowed_f16, paged_flash_decode_supports,
@@ -2732,12 +2804,48 @@ mod tests {
                     assert!(text.contains("0f7FFFFFFF"));
                 }
                 assert!(paged_flash_prompt_split_e4m3(t, d, a).is_err());
-                assert!(paged_flash_prompt_split_windowed_f16(t, d, a).is_err());
                 assert!(paged_flash_decode_split_e4m3(t, d, a).is_err());
-                assert!(paged_flash_decode_split_windowed_f16(t, d, a).is_err());
                 let combine = paged_flash_combine_f32(t, d, a).expect("builds");
                 assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
-                assert!(paged_flash_combine_windowed_f32(t, d, a).is_err());
+                // the windowed builds: the same block, ring, exchange and rule, two words more
+                let win_prompt = paged_flash_prompt_split_windowed_f16(t, d, a).expect("builds");
+                let win_decode = paged_flash_decode_split_windowed_f16(t, d, a).expect("builds");
+                let win_combine = paged_flash_combine_windowed_f32(t, d, a).expect("builds");
+                for (plain, windowed) in [
+                    (&prompt, &win_prompt),
+                    (&decode, &win_decode),
+                    (&combine, &win_combine),
+                ] {
+                    assert_eq!(
+                        windowed.descriptor.name,
+                        format!("{}_win", plain.descriptor.name)
+                    );
+                    assert_eq!(
+                        windowed.descriptor.bounds.exact_block,
+                        plain.descriptor.bounds.exact_block
+                    );
+                    assert_eq!(
+                        (
+                            windowed.descriptor.bounds.static_shared_bytes,
+                            windowed.descriptor.bounds.max_dynamic_shared_bytes
+                        ),
+                        (
+                            plain.descriptor.bounds.static_shared_bytes,
+                            plain.descriptor.bounds.max_dynamic_shared_bytes
+                        )
+                    );
+                    assert_eq!(
+                        windowed.descriptor.args.len(),
+                        plain.descriptor.args.len() + 2
+                    );
+                }
+                for (text, exchange) in [
+                    (win_prompt.image.text(), prompt_exchange),
+                    (win_decode.image.text(), "ld.shared.v4.f32"),
+                ] {
+                    assert!(text.contains(exchange));
+                    assert!(text.contains("0f7FFFFFFF"));
+                }
                 assert!(paged_flash_combine_gated_f32(t, d, a).is_err());
                 assert!(paged_flash_combine_quantize_f32(t, d, a).is_err());
             }
@@ -4250,6 +4358,17 @@ mod flash_order {
         records: Option<RecordColumns>,
         splits_a_block: Option<u32>,
         walkers: Option<u32>,
+        place: Option<Place>,
+    }
+
+    /// A layer's place in the windowed kernels' position-major pool: `pitch` elements a position, the layer's key heads
+    /// from element `offset`, every other element of a row another layer's finite halves (a read outside the place moves
+    /// a row's bits). `None` in [`Layout::place`]: the layer's heads from element 64 of rows 128 elements wider than the
+    /// layer, an infinity in every other element (a read outside the place makes its head NaN).
+    #[derive(Clone, Copy, Debug)]
+    struct Place {
+        pitch: u32,
+        offset: u32,
     }
 
     /// Three seats of 128 prompt rows from positions 0, 300 and 2,000, the engine's walk.
@@ -4260,6 +4379,7 @@ mod flash_order {
         records: None,
         splits_a_block: None,
         walkers: None,
+        place: None,
     };
 
     /// The outputs of the windowed fixture and what the reference needs of it.
@@ -4539,18 +4659,32 @@ mod flash_order {
             (up(&bytes(&keys)), up(&bytes(&values)))
         };
         // The windowed kernels read a position-major pool (`tenta_pool_runtime::KvRows`): a position's row of `pitch`
-        // elements, the layer's key heads side by side from element `LAYER_OFFSET`, an infinity in every other element
-        // (a read outside the layer's place makes its head NaN). The host passes the pool's base at the layer's offset.
-        const LAYER_OFFSET: usize = 64;
-        let pitch = (kv_heads * head_dim) as usize + 2 * LAYER_OFFSET;
+        // elements, the layer's key heads side by side from element `layer_offset` and the rest of the row another
+        // layer's ([`Layout::place`]). The host passes the pool's base at the layer's offset.
+        let (pitch, layer_offset) = layout
+            .place
+            .map_or(((kv_heads * head_dim) as usize + 128, 64), |place| {
+                (place.pitch as usize, place.offset as usize)
+            });
+        assert!(
+            layer_offset + (kv_heads * head_dim) as usize <= pitch,
+            "the layer's place lies in the row"
+        );
         let position_major = |head_major: &[u16]| -> Vec<u16> {
             let (d, heads) = (head_dim as usize, kv_heads as usize);
-            let mut rows = vec![0x7c00u16; seats as usize * max_blocks * bp as usize * pitch];
+            let len = seats as usize * max_blocks * bp as usize * pitch;
+            let mut rows = match layout.place {
+                None => vec![0x7c00u16; len],
+                // another layer's finite halves (magnitudes below 1), by the element's index
+                Some(_) => (0..len)
+                    .map(|i| ((i as u32).wrapping_mul(0x9e37_79b9) >> 16) as u16 & 0xbbff)
+                    .collect(),
+            };
             for block in 0..seats as usize * max_blocks {
                 for head in 0..heads {
                     for slot in 0..bp as usize {
                         let from = ((block * heads + head) * bp as usize + slot) * d;
-                        let to = (block * bp as usize + slot) * pitch + LAYER_OFFSET + head * d;
+                        let to = (block * bp as usize + slot) * pitch + layer_offset + head * d;
                         rows[to..to + d].copy_from_slice(&head_major[from..from + d]);
                     }
                 }
@@ -4565,21 +4699,21 @@ mod flash_order {
         } else {
             (up(&[0u8; 16]), up(&[0u8; 16]))
         };
+        // the head-major pool, or (`at`, the windowed kernels) the rows from the layer's place, `at` bytes in
         fn layer_view<'a>(
             pool: &'a crate::driver::DeviceBuffer,
             rows: &'a crate::driver::DeviceBuffer,
-            windowed: bool,
+            at: Option<usize>,
         ) -> crate::driver::DeviceView<'a> {
-            if windowed {
-                rows.view(LAYER_OFFSET * 2, rows.len() - LAYER_OFFSET * 2)
-                    .unwrap()
-            } else {
-                pool.view(0, pool.len()).unwrap()
+            match at {
+                Some(at) => rows.view(at, rows.len() - at).unwrap(),
+                None => pool.view(0, pool.len()).unwrap(),
             }
         }
+        let at = window.map(|_| layer_offset * 2);
         let (k_layer, v_layer) = (
-            layer_view(&k_pool, &k_rows, window.is_some()),
-            layer_view(&v_pool, &v_rows, window.is_some()),
+            layer_view(&k_pool, &k_rows, at),
+            layer_view(&v_pool, &v_rows, at),
         );
         let width = (q_heads * head_dim) as usize;
         let q: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
@@ -5125,6 +5259,241 @@ mod flash_order {
         }
     }
 
+    /// **Heads of 512 read at a place answer the head-major pool's bits** (ignored: a card): Gemma 4's full layers read
+    /// through the windowed builds at `window` 0 from a position-major pool whose rows are wider than the layer, beside
+    /// another layer's finite halves, against the builds without a window over the head-major copy of the same keys and
+    /// values: the decode attention in a batch and every row alone, the prompt pass's tiles, and (where the walk is named)
+    /// every tile launch's record bytes. Query over key heads 8/1, 16/1, 8/2 and 32/4; places of a 1-head layer in rows
+    /// of 2,048 at offsets 0 and 1,536 (the 12B), a 4-head layer in rows of 4,096 at offset 0 (the 31B) and layers at
+    /// nonzero offsets; three seats from 0, 300 and 2,000 and three from 250, 1,013 and 7,941 (64 splits of 128), the
+    /// architecture's walk and blocks walking three splits (spread, and one walker a launch); under single precision and
+    /// half accumulators.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn heads_of_512_at_a_place_answer_the_head_major_pools_bits() {
+        const LONG_SEATS: Layout = Layout {
+            firsts: &[250, 1_013, 7_941],
+            ..THREE_SEATS
+        };
+        let place = |pitch, offset| Place { pitch, offset };
+        let groups: [(u32, u32, &[Place]); 4] = [
+            (8, 1, &[place(2048, 0), place(2048, 1536)]),
+            (16, 1, &[place(2048, 512)]),
+            (8, 2, &[place(2048, 1024), place(3072, 512)]),
+            (32, 4, &[place(4096, 0), place(6144, 1024)]),
+        ];
+        let layouts = [
+            ("three seats", THREE_SEATS),
+            ("long seats", LONG_SEATS),
+            (
+                "long seats, walks of 3",
+                Layout {
+                    splits_a_block: Some(3),
+                    ..LONG_SEATS
+                },
+            ),
+            (
+                "long seats, walks of 3, one walker",
+                Layout {
+                    splits_a_block: Some(3),
+                    walkers: Some(1),
+                    ..LONG_SEATS
+                },
+            ),
+        ];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let mut compared = 0usize;
+        for (q_heads, kv_heads, places) in groups {
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                for (name, layout) in layouts {
+                    let plain = windowed(
+                        PAGED_FLASH_WIDE_HEAD,
+                        q_heads,
+                        kv_heads,
+                        None,
+                        Some(accumulate),
+                        false,
+                        Poison::Clean,
+                        layout,
+                    );
+                    assert!(
+                        plain.tiled > 0,
+                        "{name}: no row ran through the tile kernel"
+                    );
+                    assert!(
+                        plain.batch.iter().chain(&plain.tile).all(|v| v.is_finite()),
+                        "{name}: the head-major pool answers a value that is not finite"
+                    );
+                    for &at in places {
+                        let what = format!(
+                            "d512 q{q_heads} kv{kv_heads} {accumulate:?} {name}, pitch {} offset {}",
+                            at.pitch, at.offset
+                        );
+                        let run = windowed(
+                            PAGED_FLASH_WIDE_HEAD,
+                            q_heads,
+                            kv_heads,
+                            Some(0),
+                            Some(accumulate),
+                            false,
+                            Poison::Clean,
+                            Layout {
+                                place: Some(at),
+                                ..layout
+                            },
+                        );
+                        assert_eq!(run.tiled, plain.tiled, "{what}: the rows tiled");
+                        for (road, a, b) in [
+                            ("decode", &run.batch, &plain.batch),
+                            ("alone", &run.solo, &plain.solo),
+                            ("prompt", &run.tile, &plain.tile),
+                        ] {
+                            identical(&bits(a), &bits(b), &format!("{what}: {road}"));
+                        }
+                        assert_eq!(
+                            run.records.len(),
+                            plain.records.len(),
+                            "{what}: the tile launches"
+                        );
+                        for (launch, ((placed, placed_rest), (head_major, rest))) in
+                            run.records.iter().zip(&plain.records).enumerate()
+                        {
+                            identical(
+                                placed,
+                                head_major,
+                                &format!("{what}: launch {launch}'s records"),
+                            );
+                            assert!(
+                                *placed_rest && *rest,
+                                "{what}: launch {launch} wrote past its records"
+                            );
+                        }
+                        compared += 1;
+                        eprintln!(
+                            "PLACED 512 {what}: {} outputs a road and {} tile launches' records equal ({} rows tiled)",
+                            run.batch.len(),
+                            run.records.len(),
+                            run.tiled
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 2 * 4 * 7);
+    }
+
+    /// **A window over heads of 512 sees what `first_visible` names, in one order** (ignored: a card): the windowed builds
+    /// at heads of 512 (eight query heads over one key head and 16 over two) at windows of 100 and 512, the architecture's
+    /// accumulation and single precision, against the reference of the narrower windowed builds
+    /// ([`check_window`]); and seats far past the window whose blocks walk three splits (the whole walk from split 0, the
+    /// engine's from each run's first split, and one walker a launch) answer one split a block and the decode attention,
+    /// bit for bit, every output finite over the NaN blocks below the window.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_window_over_heads_of_512_sees_what_first_visible_names() {
+        for (q_heads, kv_heads) in [(8, 1), (16, 2)] {
+            for window in [100, 512] {
+                check_window(
+                    PAGED_FLASH_WIDE_HEAD,
+                    q_heads,
+                    kv_heads,
+                    Some(window),
+                    Some(AttentionAccumulate::F32),
+                    5e-4,
+                );
+                check_window(
+                    PAGED_FLASH_WIDE_HEAD,
+                    q_heads,
+                    kv_heads,
+                    Some(window),
+                    None,
+                    1e-2,
+                );
+            }
+        }
+        const FAR: Layout = Layout {
+            firsts: &[0, 2_048, 20_000],
+            per_seat: 256,
+            ..THREE_SEATS
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for accumulate in [None, Some(AttentionAccumulate::F32)] {
+            for window in [100, 512] {
+                let run = |walk, splits_a_block, walkers| {
+                    windowed(
+                        PAGED_FLASH_WIDE_HEAD,
+                        8,
+                        1,
+                        Some(window),
+                        accumulate,
+                        false,
+                        Poison::Clean,
+                        Layout {
+                            walk,
+                            splits_a_block,
+                            walkers,
+                            ..FAR
+                        },
+                    )
+                };
+                let what = format!("d512 q8 kv1 {accumulate:?} window {window}");
+                let one = run(Walk::Bounded, Some(1), None);
+                assert!(one.tiled > 0, "{what}: no row ran through the tile kernel");
+                assert!(
+                    one.first_splits.iter().any(|&split| split > 0),
+                    "{what}: the bound was not exercised ({:?})",
+                    one.first_splits
+                );
+                identical(
+                    &bits(&one.tile),
+                    &bits(&one.batch),
+                    &format!("{what}: one split a block against the decode row"),
+                );
+                identical(
+                    &bits(&one.batch),
+                    &bits(&one.solo),
+                    &format!("{what}: a decode row against itself alone"),
+                );
+                assert!(
+                    one.tile.iter().all(|v| v.is_finite()),
+                    "{what}: a block below the window reached an output"
+                );
+                for (walk, walkers) in [
+                    (Walk::Bounded, None),
+                    (Walk::Bounded, Some(1)),
+                    (Walk::Whole, None),
+                    (Walk::Whole, Some(1)),
+                ] {
+                    let walked = run(walk, Some(3), walkers);
+                    identical(
+                        &bits(&walked.tile),
+                        &bits(&one.tile),
+                        &format!(
+                            "{what}: {walk:?} walks of three, walkers {walkers:?}, against one split a block"
+                        ),
+                    );
+                    if walk == Walk::Bounded {
+                        for (launch, ((walked, walked_rest), (one, one_rest))) in
+                            walked.records.iter().zip(&one.records).enumerate()
+                        {
+                            identical(
+                                walked,
+                                one,
+                                &format!("{what}: walkers {walkers:?}, launch {launch}'s records"),
+                            );
+                            assert!(*walked_rest && *one_rest);
+                        }
+                    }
+                    eprintln!(
+                        "WINDOW 512 WALK {what}: {walk:?} walks of three, walkers {walkers:?}: {} tile blocks against {} \
+                         a split a block, first splits {:?}",
+                        walked.tile_blocks, one.tile_blocks, walked.first_splits
+                    );
+                }
+            }
+        }
+    }
+
     /// **A prompt chunk far past its window launches and walks its window alone, bit for bit** (ignored: a card): seats
     /// whose chunks of 256 rows (Gemma 4's served chunk) start at 0, 2,048 and 20,000, so that most of a seat's blocks lie
     /// below its window (and hold NaN keys and values there), at Gemma 4's sliding width and one other, windows of 100 and
@@ -5141,6 +5510,7 @@ mod flash_order {
             records: None,
             splits_a_block: None,
             walkers: None,
+            place: None,
         };
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [100, 512] {
@@ -5288,7 +5658,7 @@ mod flash_order {
     /// holds an earlier request's leftovers ([`Poison::PastTheSeats`]: `+inf` and NaN keys, NaN values), in the block
     /// of its last token (428 to 431) and the blocks after it. Every row answers the clean pool's bits, decode in a batch
     /// and alone, the engine's prompt pass (tiles and decode rows) and the one-kernel prompt attention: every head width
-    /// the family builds (64 to 256, and 512 without a window), without a window and at windows 100 and 512, over a half
+    /// the family builds (64 to 512), without a window and at windows 100 and 512, over a half
     /// pool and an E4M3 pool (no window), under half and single-precision accumulators. The builds whose bits moved are
     /// named together.
     ///
@@ -5325,7 +5695,7 @@ mod flash_order {
                 (Some(512), false),
                 (None, true),
             ] {
-                if wide && (window.is_some() || e4m3) {
+                if wide && e4m3 {
                     continue;
                 }
                 for accumulate in [AttentionAccumulate::F16, AttentionAccumulate::F32] {
@@ -5489,6 +5859,7 @@ mod flash_order {
             records: None,
             splits_a_block: None,
             walkers: None,
+            place: None,
         };
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -5578,6 +5949,7 @@ mod flash_order {
             records: None,
             splits_a_block: Some(1),
             walkers: None,
+            place: None,
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for accumulate in [None, Some(AttentionAccumulate::F32)] {

@@ -173,7 +173,10 @@ impl PassAttention<'_> {
                 0 => plan.splits,
                 grid => grid,
             };
+            // the engine's grid is the widest of its attentions' (Gemma 4's two, each at its own key heads); the graph
+            // retarget compares that figure, and this layer launches no split past its own plan's
             launched_grid.set(grid);
+            let grid = grid.min(plan.splits);
             let record_floats = (q_heads
                 * plan.splits
                 * paged_flash_split::split_record_floats(head_dim, plan.accumulate))

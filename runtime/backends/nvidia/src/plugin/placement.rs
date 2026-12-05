@@ -534,13 +534,7 @@ pub(crate) fn kv_block_bytes(
     }
     // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
     // row's block a side), never the wire shape's widest figures
-    if let Some((honest, block)) = tenta_pool_runtime::closed_gemma4(shape) {
-        // the engine computes the E series's shapes alone: the 12B and 31B are refused by name before any pool is cut
-        if !block.e_series_shape() {
-            return Err(NvidiaRefusal::PlacementUnanswered(
-                tenta_execution_artifact::GEMMA4_LARGE_SHAPE_REFUSED,
-            ));
-        }
+    if let Some((honest, _)) = tenta_pool_runtime::closed_gemma4(shape) {
         if e4m3 {
             return Err(NvidiaRefusal::PlacementUnanswered(GEMMA4_HALF_POOL));
         }

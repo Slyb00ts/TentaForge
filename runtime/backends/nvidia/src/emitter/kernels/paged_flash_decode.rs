@@ -328,7 +328,9 @@ pub fn paged_flash_decode_split_e4m3(
 /// finite makes the head's outputs NaN, as the CPU oracle's Gemma 4 attention does: a visible `-inf` is NaN before the
 /// mask, and the scores and outputs of half accumulators are widened exactly, never saturated (so a half score past the
 /// half range is NaN as well). A window that reaches the row's start answers the bits of the kernel without one while
-/// every score and output lies inside the half range.
+/// every score and output lies inside the half range. Heads of 512 are built too (Gemma 4's full layers read at their
+/// place, `window` 0): their kernel without a window widens exactly already, so there a window that reaches the row's
+/// start answers its bits over the head-major copy of the same keys and values whatever the scores.
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
@@ -391,9 +393,9 @@ pub(super) fn paged_flash_decode_split(
     // heads of 512: warps 0 and 2 form the scores over the first half of the head width, warps 1 and 3 over the second;
     // every warp sums the two halves in `f32`, so all four hold the same scores
     let wide_head = head_dim == PAGED_FLASH_WIDE_HEAD;
-    if wide_head && (e4m3 || windowed) {
+    if wide_head && e4m3 {
         return Err(EmitError::BadOperand(
-            "heads of 512 are built over an f16 pool without a window",
+            "heads of 512 are built over an f16 pool",
         ));
     }
     let d = head_dim;

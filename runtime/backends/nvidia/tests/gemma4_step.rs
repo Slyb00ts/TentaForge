@@ -34,9 +34,21 @@ const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 /// E4B's file: two key/value heads a layer of either attention. The oracle and the seat-bit tests run it where present.
 const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 
-/// **The models the oracle and the seat-bit tests run**, each where its file is present (E2B always: its tests fail on its
+/// The 12B's file: eight sliding key/value heads of 256 and one full of 512 (four full layers a pool row of 2,048), the
+/// full layers' values read from their keys, no per-layer input.
+const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
+
+/// The 31B's file: sixteen sliding key/value heads of 256 and four full of 512, a hidden width of 5,376, the full layers'
+/// values read from their keys, no per-layer input.
+const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
+
+/// **The models the seat-bit tests and the goldens run**, each where its file is present (E2B always: its tests fail on its
 /// absence).
-const MODELS: [&str; 2] = [MODEL, MODEL_E4B];
+const MODELS: [&str; 4] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B];
+
+/// **The models held to the CPU oracle's bound**: the 12B and the 31B join when the oracle's exact definition and its
+/// bound land (the coordinator's order of 2026-12-05); their bits, seat bits and goldens are held meanwhile.
+const ORACLE_MODELS: [&str; 2] = [MODEL, MODEL_E4B];
 
 /// The seats and their blocks: each seat its own run of `MAX_BLOCKS` blocks.
 const SEATS: usize = 3;
@@ -135,8 +147,8 @@ impl Image {
         }
     }
 
-    /// The image of `model`, read once for the tests that run it in a row: one image is held at a time (the 12B's and
-    /// 31B's files, 7.0 and 17.6 GB, join [`MODELS`] next), the one held before dropped before the next is read.
+    /// The image of `model`, read once for the tests that run it in a row: one image is held at a time (the 31B's file
+    /// is 17.6 GB), the one held before dropped before the next is read.
     fn of(model: &'static str) -> Arc<Self> {
         static HELD: Mutex<Option<(&'static str, Arc<Image>)>> = Mutex::new(None);
         let mut held = HELD
@@ -417,7 +429,7 @@ fn run(
 #[ignore = "a card and the E2B file"]
 fn logits_answer_the_cpu_oracle_within_the_bound() {
     let card = card();
-    for model in present(&MODELS) {
+    for model in present(&ORACLE_MODELS) {
         println!("== {model}");
         logits_answer_the_oracle(&card, model);
     }
@@ -846,63 +858,86 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     }
 }
 
-/// **The golden digests of each model on the card's architecture** (ignored: a card and the E2B file; E4B's too where
-/// present, [`MODELS`]): a prompt of 32 tokens and 24 greedy decode steps alone, every row finite, each row's FNV-1a
-/// digest of its bits against the model's own file, `evidence/TF-P02-104/gemma4-e2b-digests-<architecture>.txt` and
-/// `evidence/TF-P02-104/gemma4-e4b-digests-<architecture>.txt` (`sm86`, `sm121a`; `TENTA_WRITE_DIGESTS=1` writes them).
-/// The decode steps run past the recorded graph's first replays, so a replayed row is held to the eager one's digest.
+/// **The golden digests of each model on the card's architecture** (ignored: a card and the E2B file; every other model
+/// of [`MODELS`] where present): a prompt of 32 tokens and 24 greedy decode steps alone, every row finite, each row's
+/// FNV-1a digest of its bits against `evidence/TF-P02-104/gemma4-<model>-digests-<architecture>.txt` (E2B's and E4B's on `sm86`
+/// and `sm121a`, the 12B's and the 31B's on `sm121a`; another model than E2B is held where its architecture's file is
+/// written, and named where it is not; `TENTA_WRITE_DIGESTS=1` writes them). The decode steps run past the recorded graph's
+/// first replays, so a replayed row is held to the eager one's digest.
 #[test]
-#[ignore = "a card and the E2B file; E4B's where present, with its own golden file"]
+#[ignore = "a card and the E2B file; every other model where present, with its own golden file"]
 fn the_decode_digests_match_the_architectures_golden() {
     let card = card();
-    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
     for model in present(&MODELS) {
-        let name = if model == MODEL {
-            "gemma4-e2b"
-        } else {
-            "gemma4-e4b"
-        };
-        let image = Image::of(model);
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../../evidence/TF-P02-104/{name}-digests-{}.txt",
-            target(&card).key()
-        ));
-        let mut engine = image.engine(&card, None);
-        let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
-        drop(engine);
-        let mut lines = Vec::new();
-        for (step, row) in rows.iter().enumerate() {
-            assert!(
-                row.iter().all(|v| v.is_finite()),
-                "{name}: row {step} is not finite"
-            );
-            let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
-            lines.push(if step == 0 {
-                format!("{name} prompt 32 pick {token} {:016x}", digest(row))
-            } else {
-                format!(
-                    "{name} decode {} pick {token} {:016x}",
-                    step - 1,
-                    digest(row)
-                )
-            });
-        }
-        let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
-        assert_eq!(
-            distinct.len(),
-            rows.len(),
-            "{name}: two rows give the same digest"
+        println!("== {model}");
+        digests_match_the_golden(&card, model);
+    }
+}
+
+/// The name a model's golden file and lines carry.
+fn tag(model: &str) -> &'static str {
+    match model {
+        MODEL => "e2b",
+        MODEL_E4B => "e4b",
+        MODEL_12B => "12b",
+        MODEL_31B => "31b",
+        _ => panic!("{model} has no golden name"),
+    }
+}
+
+/// [`the_decode_digests_match_the_architectures_golden`] on `model`.
+fn digests_match_the_golden(card: &Arc<Card>, model: &'static str) {
+    let tag = tag(model);
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../evidence/TF-P02-104/gemma4-{tag}-digests-{}.txt",
+        target(card).key()
+    ));
+    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
+    // E2B's golden is every architecture's; another model's is held where its architecture has one written
+    if model != MODEL && !writing && !file.exists() {
+        println!(
+            "{model}: no golden on {} ({}), not held",
+            target(card).key(),
+            file.display()
         );
-        let text = lines.join("\n") + "\n";
-        if writing {
-            std::fs::write(&file, text).expect("the golden file");
-            println!("{name}: wrote {}", file.display());
+        return;
+    }
+    let image = Image::of(model);
+    let mut engine = image.engine(card, None);
+    let (rows, fed) = run(&mut engine, &prompt(51, 32), 24, None);
+    drop(engine);
+    let mut lines = Vec::new();
+    for (step, row) in rows.iter().enumerate() {
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "{tag}: row {step} is not finite"
+        );
+        let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
+        lines.push(if step == 0 {
+            format!("gemma4-{tag} prompt 32 pick {token} {:016x}", digest(row))
         } else {
-            let golden = std::fs::read_to_string(&file)
-                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-            assert_eq!(text, golden, "the digests differ from {}", file.display());
-            println!("{name}: {} rows match {}", rows.len(), file.display());
-        }
+            format!(
+                "gemma4-{tag} decode {} pick {token} {:016x}",
+                step - 1,
+                digest(row)
+            )
+        });
+    }
+    let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
+    assert_eq!(
+        distinct.len(),
+        rows.len(),
+        "{tag}: two rows give the same digest"
+    );
+    let text = lines.join("\n") + "\n";
+    if writing {
+        std::fs::write(&file, text).expect("the golden file");
+        println!("{tag}: wrote {}", file.display());
+    } else {
+        let golden = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+        assert_eq!(text, golden, "the digests differ from {}", file.display());
+        println!("{tag}: {} rows match {}", rows.len(), file.display());
     }
 }
 
