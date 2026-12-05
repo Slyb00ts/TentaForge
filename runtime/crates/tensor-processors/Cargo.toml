@@ -24,8 +24,12 @@ tenta-cpu-simd = { path = "../cpu-simd" }
 # decoded on the host into packed rgb8, header first, into caller-funded buffers. JPEG is decoded
 # by the crate's own `jpeg` module (TF-P02-080 slice B1).
 png.workspace = true
+# The structure digest of an ONNX graph (ADR-0070 extended to `onnx-graph`): the SHA-256 of its canonical text.
+sha2.workspace = true
 
 [dev-dependencies]
+# The one test-models directory: the structure tests read every pinned export there and skip one a machine has not linked.
+tenta-test-models = { path = "../test-models" }
 tenta-tensor-processors = { path = ".", features = ["row-oracle"] }
 # The `image-decode` v1 JPEG oracle (zune-jpeg 0.5.15, scalar, strict): the differential controls
 # compare the project-owned decoder with it byte for byte. Test-only since slice B1.

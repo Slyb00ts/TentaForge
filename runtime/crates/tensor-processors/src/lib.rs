@@ -63,6 +63,7 @@ pub mod db;
 pub mod decode;
 pub mod fit;
 pub mod frame;
+pub mod graph_classes;
 pub mod hand;
 pub mod image;
 pub mod jpeg;
@@ -75,6 +76,7 @@ mod prepare;
 pub mod profile;
 pub mod refusal;
 pub mod resize;
+pub mod structure;
 pub mod vision_patches;
 
 pub use answer::{AnswerKeypoint, Detection, DetectionPayload, finish};

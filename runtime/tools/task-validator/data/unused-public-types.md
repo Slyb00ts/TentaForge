@@ -40,6 +40,10 @@ grow without somebody saying so.
   NVIDIA and the Apple GPU, slices 5 to 7) name them, and the count falls then. `tenta-core-types` stays at 2: its new
   `KvLayout` and `AttentionWidths` are named by the Gemma 4 block, `LayerKv` by the pool's `KvRows`.
 
+- **2026-12-05, ONNX graphs recognised by structure, commit 1 (TF-P02-104, ADR-0070 extended to `onnx-graph`).**
+  `tenta-tensor-processors` 30 → **37**: `structure::GraphStructure`, `PortShape`, `StructureRefusal`, `GraphClass`, `PortRule`,
+  `ClassRule` and `ClassRefusal`, the structure digest and the class rules, land with no caller; serving names them when it
+  recognises a graph by its class (the series' second commit), and the count falls then.
 - **2026-12-02, the Qwen3-Reranker 4B kept as released (owner decision of 2026-12-02).** `tenta-fetch` 7 → **6**:
   `HubCaches` is named by `tenta-serving`'s converter test, which finds the pinned release in the machine's Hugging Face
   hub cache (the one model storage scheme) and holds the converted `BF16` file's matrices to its bytes.
@@ -1227,7 +1231,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
 - `tenta-tensor-parallel` — 20
-- `tenta-tensor-processors` — 30
+- `tenta-tensor-processors` — 37
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
 - `tenta-tts` — 3

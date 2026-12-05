@@ -1185,6 +1185,7 @@ dependencies = [
  "tenta-numerics",
  "tenta-rng",
  "tenta-tensor-processors",
+ "tenta-test-models",
  "zune-core",
  "zune-jpeg",
 ]
