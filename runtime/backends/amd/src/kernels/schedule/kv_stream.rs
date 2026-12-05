@@ -840,7 +840,7 @@ impl ScheduleEngine {
     pub(super) fn streams_kv(&self) -> bool {
         self.kv_stream.is_some()
             // while a seat is staged its passes are cut for the window alone (`kv_stage`)
-            && self.pool.table.staged_region().is_none()
+            && self.pool.table.staged_regions().is_empty()
             && self.pool.table.has_store()
             && self.pool.table.store_held() > 0
             && self.tensor_streams_kv()

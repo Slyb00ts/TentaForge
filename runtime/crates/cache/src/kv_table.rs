@@ -384,12 +384,21 @@ impl KvTable {
         }
     }
 
-    /// [`BlockTable::staged_region`]; none on a grid card.
+    /// [`BlockTable::staged_regions`]; none on a grid card.
     #[must_use]
-    pub fn staged_region(&self) -> Option<usize> {
+    pub fn staged_regions(&self) -> &[usize] {
         match self {
-            Self::Whole(table) => table.staged_region(),
-            Self::Sliced { .. } => None,
+            Self::Whole(table) => table.staged_regions(),
+            Self::Sliced { .. } => &[],
+        }
+    }
+
+    /// [`BlockTable::is_staged`]; never on a grid card.
+    #[must_use]
+    pub fn is_staged(&self, region: usize) -> bool {
+        match self {
+            Self::Whole(table) => table.is_staged(region),
+            Self::Sliced { .. } => false,
         }
     }
 

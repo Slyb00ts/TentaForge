@@ -359,7 +359,7 @@ impl SeatPool {
         let staged: Vec<usize> = regions
             .iter()
             .copied()
-            .filter(|&region| host.pool_mut().table.staged_region() == Some(region))
+            .filter(|&region| host.pool_mut().table.is_staged(region))
             .collect();
         for &region in &regions {
             if host.pool_mut().table.deep_slots() == 0 || staged.contains(&region) {

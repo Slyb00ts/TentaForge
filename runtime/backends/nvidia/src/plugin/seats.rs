@@ -835,7 +835,8 @@ impl NvidiaSeatPool {
 
     /// The seat the pool stages from the disk tier now.
     pub(crate) fn staged_seat(&self) -> Option<usize> {
-        self.map().staged_region()
+        // (one lane: the staged region is the seat)
+        self.map().staged_regions().first().copied()
     }
 
     /// One past the highest store slot a seat holds (zero when none is).

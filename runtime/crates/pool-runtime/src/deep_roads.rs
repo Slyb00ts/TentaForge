@@ -122,6 +122,17 @@ impl SeatPool {
         }
     }
 
+    /// **The seat staged now** (decision 8 of the 2026-11-23 amendment): the device's seat of the table's staged
+    /// regions ([`tenta_cache::kv_table::KvTable::staged_regions`], one request's: a region, or a seat's lanes that are
+    /// not rings), read through [`crate::SeatLanes::seat_of`]; one lane: the staged region itself.
+    #[must_use]
+    pub fn staged_seat(&self) -> Option<usize> {
+        self.table
+            .staged_regions()
+            .first()
+            .map(|&region| self.lanes.seat_of(region))
+    }
+
     /// **Whether a rise of `seat` is still owed its step** (the sink ahead keeps its slots).
     #[must_use]
     pub fn rise_owed(&self, seat: usize) -> bool {
@@ -436,7 +447,7 @@ impl SeatPool {
         }
         // **the staged seat never rises** (decision 8): its deep blocks are read where they are,
         // so no rise of it is owed a step
-        if host.pool_mut().table.staged_region() == Some(seat) {
+        if host.pool_mut().table.is_staged(seat) {
             host.pool_mut().forget_rise(seat);
             return Ok(StepRise::Staged { deep });
         }

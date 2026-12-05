@@ -676,13 +676,15 @@ pub struct BlockTable {
     /// **The deep slots' free list and the sinks and rises planned**, made with
     /// [`Self::add_deep_store`] (boxed: a table without deep slots carries one word of it).
     deep: Option<Box<ShiftPlans>>,
-    /// **How many deep slots one staged region may hold** ([`Self::set_stage_window`]; ADR-0069
-    /// amendment of 2026-11-23, decision 8): what a device can read below its store during a
-    /// pass. Zero on every table whose device stages nothing: no region is ever staged there.
+    /// **How many deep slots the staged regions may hold together** ([`Self::set_stage_window`];
+    /// ADR-0069 amendment of 2026-11-23, decision 8): what a device can read below its store during
+    /// a pass. Zero on every table whose device stages nothing: no region is ever staged there.
     stage_window: usize,
-    /// **The region staged now**: the one promised region whose row keeps deep slots while it
-    /// steps ([`Self::reserve`]); none on a table without a stage window.
-    staged: Option<usize>,
+    /// **The regions staged now**, in ascending order: the one promised request whose rows keep
+    /// deep slots while it steps ([`Self::reserve`]: one region; [`Self::reserve_together`]: a
+    /// seat's lanes that are not rings, ADR-0069 amendment of 2026-12-05); empty on a table
+    /// without a stage window.
+    staged: Vec<usize>,
     /// **Whether the store is the device's lowest tier** ([`Self::hold_the_store_for_one_region`]):
     /// a disk under a one-memory device. Its slots are then promised to one region at a time,
     /// the one whose own need passes the card ([`Self::tiered`]).
@@ -1097,7 +1099,7 @@ impl BlockTable {
             deep_slots: 0,
             deep: None,
             stage_window: 0,
-            staged: None,
+            staged: Vec::new(),
             store_is_the_tier: false,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
@@ -1450,7 +1452,7 @@ impl BlockTable {
             deep_slots: 0,
             deep: None,
             stage_window: 0,
-            staged: None,
+            staged: Vec::new(),
             store_is_the_tier: false,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
@@ -1568,9 +1570,7 @@ impl BlockTable {
             // (no region is the asker: every promised region's deep blocks rise but the staged
             // one's, whose own oldest blocks go below the store, as its promise counted them)
             let (_, rising, sinkable) = self.deep_reach(usize::MAX);
-            let own = self.staged.map_or(0, |index| {
-                self.stage_gain(index, self.reserved.get(index).copied().unwrap_or(0))
-            });
+            let own = self.stage_gain(None);
             (
                 promised + rising,
                 free + (own + sinkable).min(self.deep_free() + rising),
@@ -1621,7 +1621,7 @@ impl BlockTable {
     /// at once. A table without deep slots answers what it always did.
     pub fn room_for(&self, region: usize) -> CapacityResult<usize> {
         let index = self.geometry.region(region)?.index();
-        if self.staged == Some(index) {
+        if self.staged.contains(&index) {
             let needed = self.reserved.get(index).copied().unwrap_or(0);
             return Ok(self.staged_room(index, needed));
         }
@@ -1652,11 +1652,18 @@ impl BlockTable {
         self.stage_window
     }
 
-    /// **The region staged now** ([`Self::reserve`]): its row keeps deep slots while it steps, it
-    /// never rises, and its own store slots sink for its own room.
+    /// **The regions staged now**, ascending ([`Self::reserve`], [`Self::reserve_together`]):
+    /// their rows keep deep slots while they step, they never rise, and their own store slots
+    /// sink for their own room. One request's: a region, or a seat's lanes that are not rings.
     #[must_use]
-    pub const fn staged_region(&self) -> Option<usize> {
-        self.staged
+    pub fn staged_regions(&self) -> &[usize] {
+        &self.staged
+    }
+
+    /// **Whether `region` is staged now** ([`Self::staged_regions`]).
+    #[must_use]
+    pub fn is_staged(&self, region: usize) -> bool {
+        self.staged.contains(&region)
     }
 
     /// **Says the store is the device's lowest tier, promised to one region at a time** (the
@@ -1950,38 +1957,58 @@ impl BlockTable {
             })
     }
 
-    /// **The deep slots region `index`, staged with a promise of `needed` blocks, may still
-    /// take**: within the stage window less its blocks below the store (sinks planned among
-    /// them, [`Self::below_the_store`]), and within the blocks its row
-    /// holds or will hold alone (a block a handle or another row holds beside it stays where it
-    /// is).
-    fn stage_gain(&self, index: usize, needed: usize) -> usize {
-        let own = self.below_the_store(index);
-        let alone = needed.saturating_sub(self.held_beside_another(index));
+    /// **The deep slots the staged regions may still take together**, each promised what it is
+    /// ([`Self::reserved`]) but `with`'s region, promised `with`'s blocks and counted among them: within the stage window
+    /// less their blocks below the store (sinks planned among them, [`Self::below_the_store`]),
+    /// and within the blocks their rows hold or will hold alone (a block a handle or another row
+    /// holds beside it stays where it is). One staged region is the region's own figure.
+    fn stage_gain(&self, with: Option<(usize, usize)>) -> usize {
+        let (mut own, mut alone) = (0_usize, 0_usize);
+        // (`with`'s region among them, whether or not it is staged yet: a promise that stages it asks this first)
+        let joining = with
+            .map(|(region, _)| region)
+            .filter(|region| !self.staged.contains(region));
+        for &index in self.staged.iter().chain(joining.iter()) {
+            let needed = match with {
+                Some((region, needed)) if region == index => needed,
+                _ => self.reserved.get(index).copied().unwrap_or(0),
+            };
+            own += self.below_the_store(index);
+            alone += needed.saturating_sub(self.held_beside_another(index));
+        }
         self.stage_window
             .saturating_sub(own)
             .min(alone.saturating_sub(own))
     }
 
-    /// **What the staged region's unmapped promise takes of the deep slots, not of the card and
-    /// the store** ([`Self::stage_gain`], at most the free deep slots and the promise's unmapped
+    /// **What the staged regions' unmapped promises take of the deep slots, not of the card and
+    /// the store** ([`Self::stage_gain`], at most the free deep slots and the promises' unmapped
     /// blocks); zero with no region staged.
     fn staged_gain(&self) -> usize {
-        self.staged.map_or(0, |index| {
-            let needed = self.reserved.get(index).copied().unwrap_or(0);
-            let unmapped = needed.saturating_sub(self.filled.get(index).copied().unwrap_or(0));
-            self.stage_gain(index, needed)
-                .min(self.deep_free())
-                .min(unmapped)
-        })
+        if self.staged.is_empty() {
+            return 0;
+        }
+        let unmapped: usize = self
+            .staged
+            .iter()
+            .map(|&index| {
+                self.reserved
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(self.filled.get(index).copied().unwrap_or(0))
+            })
+            .sum();
+        self.stage_gain(None).min(self.deep_free()).min(unmapped)
     }
 
     /// **The room a staged region is promised from** (decision 8): the card's and the store's
-    /// free blocks, plus what can go below the store, its own oldest blocks ([`Self::stage_gain`])
-    /// and the sole-held blocks of the regions nobody promised, as far as deep slots are free or
-    /// will be freed by the other promised regions' rises, less those rises (a store slot each)
-    /// and every other region's unmapped promise. Its own deep blocks take nothing: they stay
-    /// where they are.
+    /// free blocks, plus what can go below the store, the staged regions' own oldest blocks
+    /// ([`Self::stage_gain`], `index` promised `needed`) and the sole-held blocks of the regions
+    /// nobody promised, as far as deep slots are free or will be freed by the other promised
+    /// regions' rises, less those rises (a store slot each) and every other region's unmapped
+    /// promise (the other staged regions' among them: one request's lanes share the stage window
+    /// and the room). Its own deep blocks take nothing: they stay where they are.
     fn staged_room(&self, index: usize, needed: usize) -> usize {
         let promised: usize = self
             .reserved
@@ -1993,7 +2020,8 @@ impl BlockTable {
             .sum();
         let free = self.free_blocks() + self.store_free.len();
         let (_, rising, sinkable) = self.deep_reach(index);
-        let sinks = (self.stage_gain(index, needed) + sinkable).min(self.deep_free() + rising);
+        let sinks =
+            (self.stage_gain(Some((index, needed))) + sinkable).min(self.deep_free() + rising);
         (free + sinks).saturating_sub(promised + rising)
     }
 
@@ -2067,19 +2095,25 @@ impl BlockTable {
                 })
                 .count();
         }
-        if let Some(staged) = index.filter(|index| self.staged == Some(*index)) {
-            let held = self.filled.get(staged).copied().unwrap_or(0);
-            let row = staged
-                .checked_mul(self.row_entries)
-                .and_then(|base| self.entries.get(base..base + held))
-                .unwrap_or(&[]);
-            let deep = row.iter().filter(|entry| self.is_deep(**entry)).count();
-            let own = row
-                .iter()
-                .filter(|entry| {
-                    self.is_store(**entry) && !self.is_deep(**entry) && self.holders(**entry) == 1
-                })
-                .count();
+        // (the staged request's own: every staged region's, within the window they share)
+        if index.is_some_and(|index| self.staged.contains(&index)) {
+            let (mut deep, mut own) = (0, 0);
+            for &staged in &self.staged {
+                let held = self.filled.get(staged).copied().unwrap_or(0);
+                let row = staged
+                    .checked_mul(self.row_entries)
+                    .and_then(|base| self.entries.get(base..base + held))
+                    .unwrap_or(&[]);
+                deep += row.iter().filter(|entry| self.is_deep(**entry)).count();
+                own += row
+                    .iter()
+                    .filter(|entry| {
+                        self.is_store(**entry)
+                            && !self.is_deep(**entry)
+                            && self.holders(**entry) == 1
+                    })
+                    .count();
+            }
             slots += own.min(self.stage_window.saturating_sub(deep));
         }
         slots.min(self.deep_free())
@@ -2099,7 +2133,7 @@ impl BlockTable {
                 .get(region)
                 .is_some_and(|promise| *promise > 0);
             // (a staged region's deep blocks stay deep while it steps: they take no store slot)
-            let rises = steps && self.staged != Some(region);
+            let rises = steps && !self.staged.contains(&region);
             let Some(row) = region
                 .checked_mul(self.row_entries)
                 .and_then(|base| self.entries.get(base..base + held))
@@ -2153,6 +2187,19 @@ impl BlockTable {
     /// own. The first version refused here, and a one-shot run whose cache is cut for exactly its
     /// reach was refused before it started: `position 768 is outside a cache of 528 positions`.
     pub fn reserve(&mut self, region: usize, positions: usize) -> CapacityResult<()> {
+        self.reserve_region(region, positions, (true, false))
+    }
+
+    /// [`Self::reserve`], the stage decided here (`decides`) or by the caller that promises several regions as one
+    /// ([`Self::reserve_together`]: a region is then staged only where it already is). `its_own_staged`: the staged
+    /// regions are this region's own request's (a seat's full lanes beside this ring), so what their promises take below
+    /// the store ([`Self::staged_gain`]) is not taken of this region's card and store.
+    fn reserve_region(
+        &mut self,
+        region: usize,
+        positions: usize,
+        (decides, its_own_staged): (bool, bool),
+    ) -> CapacityResult<()> {
         let index = self.geometry.region(region)?.index();
         let needed = positions
             .div_ceil(self.geometry.block_positions())
@@ -2166,13 +2213,11 @@ impl BlockTable {
         // first)
         let stages = self.stage_window != 0
             && needed != 0
-            && match self.staged {
-                Some(staged) => staged == index,
-                None => {
-                    needed > self.shallow_range()
-                        && self.below_the_store(index) <= self.stage_window
-                }
-            };
+            && (self.staged.contains(&index)
+                || (decides
+                    && self.staged.is_empty()
+                    && needed > self.shallow_range()
+                    && self.below_the_store(index) <= self.stage_window));
         // **on a table whose store is the tier, one region whose own need passes the most the
         // card can back is promised the tier** (decision 9; one at a time, for the life of its
         // promise): [`Self::promise_room`] reads it
@@ -2190,6 +2235,9 @@ impl BlockTable {
         // (none on a table without deep slots): its step maps no row that names a deep slot
         let (room, own) = if stages {
             (self.staged_room(index, needed), 0)
+        } else if its_own_staged {
+            let (room, own) = self.promise_room(index);
+            (room + self.staged_gain(), own)
         } else {
             self.promise_room(index)
         };
@@ -2237,9 +2285,11 @@ impl BlockTable {
             }
         }
         if stages {
-            self.staged = Some(index);
-        } else if self.staged == Some(index) {
-            self.staged = None;
+            if let Err(at) = self.staged.binary_search(&index) {
+                self.staged.insert(at, index);
+            }
+        } else {
+            self.staged.retain(|&staged| staged != index);
         }
         // (a new promise of the tiered region, or another region tiered, is its own bound again)
         if self.tiered != was_tiered || self.tiered == Some(index) {
@@ -2249,18 +2299,62 @@ impl BlockTable {
     }
 
     /// **Promises several regions as one** (a seat's lanes, ADR-0069 amendment of 2026-12-05, decision 5): each
-    /// `(region, positions)` as [`Self::reserve`], in order. A refusal puts back every promise and the table's stage
-    /// and tier (the staged region, the tiered region and its bound of writes) exactly as they stood, so a refusal
-    /// changes nothing; the refusal is the region's own.
+    /// `(region, positions)` as [`Self::reserve`]. A refusal puts back every promise and the table's stage
+    /// and tier (the staged regions, the tiered region and its bound of writes) exactly as they stood, so a refusal
+    /// changes nothing; the refusal is the region's own. One region is [`Self::reserve`] itself.
+    ///
+    /// **The regions are staged together** (decision 8 of the 2026-11-23 amendment by lane, road (3c) of the
+    /// 2026-12-05 one): with no region staged, where the regions' needs together pass the card and the store
+    /// ([`Self::shallow_range`]) and their blocks below the store fit the stage window, every promised region that is
+    /// not a ring ([`Self::hold_ring_on_card`]) is staged; they share the window and the room. The rings are promised
+    /// first, from the card, the staged regions after them, each from the room the rings left.
     pub fn reserve_together(&mut self, promises: &[(usize, usize)]) -> CapacityResult<()> {
-        let (staged, tiered, tiered_writes) = (self.staged, self.tiered, self.tiered_writes);
+        if let [(region, positions)] = promises {
+            return self.reserve(*region, *positions);
+        }
+        let (staged, tiered, tiered_writes) =
+            (self.staged.clone(), self.tiered, self.tiered_writes);
         let mut before = Vec::with_capacity(promises.len());
-        for &(region, _) in promises {
+        let mut needs = Vec::with_capacity(promises.len());
+        for &(region, positions) in promises {
             let index = self.geometry.region(region)?.index();
             before.push((index, self.reserved.get(index).copied().unwrap_or(0)));
+            let needed = positions
+                .div_ceil(self.geometry.block_positions())
+                .min(self.blocks_per_region());
+            let ring = self.rings.get(index).copied().unwrap_or(false);
+            needs.push((index, needed, ring));
         }
-        for &(region, positions) in promises {
-            if let Err(refusal) = self.reserve(region, positions) {
+        if self.stage_window != 0 && self.staged.is_empty() {
+            let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
+            let members: Vec<usize> = needs
+                .iter()
+                .filter(|&&(_, needed, ring)| needed != 0 && !ring)
+                .map(|&(index, _, _)| index)
+                .collect();
+            let below: usize = members
+                .iter()
+                .map(|&index| self.below_the_store(index))
+                .sum();
+            if !members.is_empty() && need > self.shallow_range() && below <= self.stage_window {
+                self.staged = members;
+                self.staged.sort_unstable();
+            }
+        }
+        // (the rings first: they stay on the card, and a staged region's room is what they leave; a ring of the request
+        // whose full lanes are staged is promised beside what those take below the store, never against it)
+        let its_own_staged = !self.staged.is_empty()
+            && self
+                .staged
+                .iter()
+                .all(|staged| needs.iter().any(|&(index, _, _)| index == *staged));
+        let mut order: Vec<usize> = (0..promises.len()).collect();
+        order.sort_by_key(|&at| !needs.get(at).is_some_and(|&(_, _, ring)| ring));
+        for at in order {
+            let Some(&(region, positions)) = promises.get(at) else {
+                continue;
+            };
+            if let Err(refusal) = self.reserve_region(region, positions, (false, its_own_staged)) {
                 for &(index, blocks) in &before {
                     if let Some(promise) = self.reserved.get_mut(index) {
                         *promise = blocks;
@@ -2997,11 +3091,13 @@ impl BlockTable {
         let id = deep.last;
         // **a staged region's deep slots stay within the stage window** (decision 8: what its
         // device reads below the store during a pass): its own and its sinks already planned
-        let count = if down && self.staged == Some(index) {
-            count.min(
-                self.stage_window
-                    .saturating_sub(self.below_the_store(index)),
-            )
+        let count = if down && self.staged.contains(&index) {
+            let below: usize = self
+                .staged
+                .iter()
+                .map(|&staged| self.below_the_store(staged))
+                .sum();
+            count.min(self.stage_window.saturating_sub(below))
         } else {
             count
         };
@@ -6288,7 +6384,7 @@ mod spill_tests {
             .expect("five blocks against region 0's that can sink");
         table.reserve(0, 208).expect("thirteen blocks");
         assert_eq!(
-            table.staged_region(),
+            table.staged_regions().first().copied(),
             Some(0),
             "past the card and the store"
         );
@@ -6484,12 +6580,12 @@ mod spill_tests {
             Err(CapacityRefusal::PoolExhausted { wanted: 5, free: 3 }),
             "the ordinary shortfall: the store's slots alone are free"
         );
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         table.limit_blocks(2).expect("one extent backed");
         table
             .reserve(0, 80)
             .expect("two on the card, three in the store");
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         table.reserve(0, 0).expect("released");
         // twelve blocks pass the card and the store at any limit: asked as a staged region (its
         // room counts the stage window's four slots), and staged once the card is backed
@@ -6502,7 +6598,7 @@ mod spill_tests {
         );
         table.limit_blocks(8).expect("the card backed");
         table.reserve(0, 192).expect("staged");
-        assert_eq!(table.staged_region(), Some(0));
+        assert_eq!(table.staged_regions().first().copied(), Some(0));
     }
 
     /// **A store that is the device's lowest tier is promised to one region at a time** (the
@@ -7012,6 +7108,60 @@ mod spill_tests {
     /// slot, stage a region whose deep blocks pass the window, count only the committed ones
     /// there, or leave the staged region's own slots out of what a sink frees (or count them
     /// past the window): each fails (run 2026-11-23).
+    /// **A seat's lanes are staged together, its rings never** (road (3c) of ADR-0069's amendment of 2026-12-05): one
+    /// seat of four lanes, two full and two rings, on 8 card blocks, 3 store slots and a stage window of 4. A need that
+    /// the card and the store hold stages nothing; one past them stages both full lanes and neither ring, the rings
+    /// promised from the card first and the full lanes sharing the window and the room; one past the window as well is
+    /// refused by a lane's own figure with every promise and the stage put back; a release unstages the seat.
+    ///
+    /// **Mutation caught:** a ring staged, the lanes staged by one lane's need alone, the window counted for each lane
+    /// apart (the refusal passes), or the stage kept after a refusal or a release.
+    #[test]
+    fn a_seats_full_lanes_are_staged_together_and_its_rings_never() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(3).expect("a store");
+        table.add_deep_store(6).expect("deep slots");
+        table.set_stage_window(4).expect("a window");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(3).expect("a ring");
+        let seat = |full: usize, ring: usize| [(0, full), (1, full), (2, ring), (3, ring)];
+        // ten blocks: the card and the store hold them
+        table.reserve_together(&seat(48, 32)).expect("ten blocks");
+        assert!(table.staged_regions().is_empty());
+        // twelve: both full lanes staged, the rings on the card
+        table
+            .reserve_together(&seat(64, 32))
+            .expect("twelve blocks");
+        assert_eq!(table.staged_regions(), [0, 1]);
+        assert!(!table.is_staged(2) && !table.is_staged(3));
+        assert_eq!(
+            (0..4)
+                .map(|region| table.promised(region))
+                .collect::<Vec<_>>(),
+            [Ok(4), Ok(4), Ok(2), Ok(2)]
+        );
+        // sixteen pass the card, the store and the window together: the second full lane is refused by its own figure,
+        // and everything is as it stood
+        assert_eq!(
+            table.reserve_together(&seat(96, 32)),
+            Err(CapacityRefusal::PoolExhausted { wanted: 6, free: 5 })
+        );
+        assert_eq!(table.staged_regions(), [0, 1]);
+        assert_eq!(
+            (0..4)
+                .map(|region| table.promised(region))
+                .collect::<Vec<_>>(),
+            [Ok(4), Ok(4), Ok(2), Ok(2)]
+        );
+        // released: nothing staged
+        table.reserve_together(&seat(0, 0)).expect("released");
+        assert!(table.staged_regions().is_empty());
+        // and a refusal from nothing staged leaves nothing staged
+        assert!(table.reserve_together(&seat(96, 32)).is_err());
+        assert!(table.staged_regions().is_empty());
+    }
+
     /// (Staging on a table without a window changes no answer: its window gives no slot.)
     #[test]
     fn one_region_past_the_card_and_the_store_is_staged_within_the_stage_window() {
@@ -7028,7 +7178,13 @@ mod spill_tests {
         );
         table.add_deep_store(6).expect("deep slots"); // 11..17
         assert_eq!(table.reserve(0, 192), exhausted(12, 11), "no stage window");
-        assert_eq!((table.staged_region(), table.region_reach()), (None, 11));
+        assert_eq!(
+            (
+                table.staged_regions().first().copied(),
+                table.region_reach()
+            ),
+            (None, 11)
+        );
         for slots in [0, 7] {
             assert_eq!(
                 table.set_stage_window(slots),
@@ -7044,20 +7200,20 @@ mod spill_tests {
         assert_eq!((table.stage_window(), table.region_reach()), (4, 15));
         // a need within the card and the store stages nothing
         table.reserve(0, 176).expect("eleven blocks");
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         // past them the region is staged, as far as the window reaches
         table.reserve(0, 192).expect("twelve blocks");
-        assert_eq!(table.staged_region(), Some(0));
+        assert_eq!(table.staged_regions().first().copied(), Some(0));
         table.reserve(0, 240).expect("fifteen blocks");
         assert_eq!(table.reserve(0, 256), exhausted(16, 15), "past the window");
         assert_eq!(
-            (table.staged_region(), table.room_for(0)),
+            (table.staged_regions().first().copied(), table.room_for(0)),
             (Some(0), Ok(15))
         );
         // one at a time, and nothing else is promised while it holds the card and the store
         assert_eq!(table.reserve(1, 192), exhausted(12, 0));
         assert_eq!(table.reserve(1, 16), exhausted(1, 0));
-        assert_eq!(table.staged_region(), Some(0));
+        assert_eq!(table.staged_regions().first().copied(), Some(0));
         // it grows: the card, its own spill, its own sink
         table.map_through(0, 128).expect("eight blocks");
         assert_eq!(
@@ -7107,7 +7263,7 @@ mod spill_tests {
         table.truncate(0, 192).expect("twelve blocks kept");
         table.reserve(0, 192).expect("its promise follows");
         assert_eq!(
-            table.staged_region(),
+            table.staged_regions().first().copied(),
             Some(0),
             "staged for its promise's life"
         );
@@ -7123,16 +7279,16 @@ mod spill_tests {
         table.reserve(1, 0).expect("released");
         // the end of its promise ends the staging; its blocks are then in another's way
         table.reserve(0, 0).expect("released");
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         assert_eq!(
             table.reserve(1, 192),
             exhausted(12, 5),
             "three free and two of region 0's eight can sink"
         );
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         table.release(0).expect("its blocks go back");
         table.reserve(1, 192).expect("twelve blocks");
-        assert_eq!(table.staged_region(), Some(1));
+        assert_eq!(table.staged_regions().first().copied(), Some(1));
         // a block a handle holds beside the row is no block for a deep slot
         table.map_through(1, 128).expect("eight blocks");
         table.reserve(1, 176).expect("eleven blocks, staged still");
@@ -7168,7 +7324,7 @@ mod spill_tests {
             exhausted(12, 11),
             "six to rise and six more"
         );
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         // and so is one whose sinks planned before its promise pass the window (the settle that
         // follows commits them whatever it was promised since)
         let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
@@ -7189,7 +7345,7 @@ mod spill_tests {
             exhausted(7, 6),
             "one deep and two sinks planned pass a window of two: its deep block rises first"
         );
-        assert_eq!(table.staged_region(), None);
+        assert_eq!(table.staged_regions().first().copied(), None);
         table.commit_shift(plan).expect("a commit");
         assert_eq!(table.deep_held(0), Ok(3));
         // within the window the planned sinks are its window's blocks already
@@ -7207,7 +7363,7 @@ mod spill_tests {
             "five free and one more sink"
         );
         table.reserve(0, 192).expect("twelve blocks");
-        assert_eq!(table.staged_region(), Some(0));
+        assert_eq!(table.staged_regions().first().copied(), Some(0));
         table.commit_shift(plan).expect("a commit");
         let more = table.plan_sink(0, 3, 6).expect("a plan");
         assert!(more.is_empty(), "no store slot of its own is left to sink");

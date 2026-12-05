@@ -5948,7 +5948,7 @@ impl NativePrefillEngine {
         // **a staged seat verifies no run** (the mixed engine's rule, decision 8 of ADR-0069's
         // amendment of 2026-11-23): answered as the verify word's ordinary wait, which a host
         // reads as a plain round, with nothing mapped or dispatched
-        if let Some(staged) = self.pool.table.staged_region().filter(|staged| {
+        if let Some(staged) = self.pool.staged_seat().filter(|staged| {
             verify
                 && streams
                     .iter()
@@ -8649,7 +8649,7 @@ impl NativePrefillEngine {
         let Some(stage) = self.kv_stage.as_mut() else {
             return Ok(row);
         };
-        if self.pool.table.staged_region() != Some(region) {
+        if !self.pool.table.is_staged(region) {
             return Ok(row);
         }
         if let (false, Some(kept)) = (changed, stage.kept_row()) {
@@ -8868,7 +8868,7 @@ impl NativePrefillEngine {
         // read through the stage window alone): refused by name before the write's word or the
         // room is asked, so the refusal cuts and claims nothing
         let seat = self.active_sequence.index();
-        if self.pool.table.staged_region() == Some(seat) {
+        if self.pool.staged_seat() == Some(seat) {
             return Err(io::Error::other(format!(
                 "seat {seat} is staged from the disk tier: a copy by the card reads none of its \
                  blocks there"
@@ -14833,9 +14833,7 @@ pub(crate) mod tests {
         let flat = staged.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains("let Some(stage) = self.kv_stage.as_mut() else { return Ok(row); };")
-                && flat.contains(
-                    "if self.pool.table.staged_region() != Some(region) { return Ok(row); }"
-                )
+                && flat.contains("if !self.pool.table.is_staged(region) { return Ok(row); }")
                 && flat.contains("if let (false, Some(kept)) = (changed, stage.kept_row()) {")
                 && flat.contains("kv_stage::staged_row_of(")
                 && flat.trim_end().ends_with(".unwrap_or(row))"),

@@ -15399,7 +15399,7 @@ impl ScheduleEngine {
             return Some("a spanned model chains no greedy step");
         }
         // **The staged seat's step is cut at every attention layer and waited** (`kv_stage`)
-        if self.pool.table.staged_region().is_some_and(|staged| {
+        if self.pool.staged_seat().is_some_and(|staged| {
             streams
                 .iter()
                 .any(|stream| stream.region as usize == staged)
@@ -16528,7 +16528,7 @@ impl ScheduleEngine {
             let seat = run.seat.index();
             let shadow = run.tokens.len() > 1;
             self.ensure_state_pages(&[seat])?;
-            if shadow && self.pool.table.staged_region() == Some(seat) {
+            if shadow && self.pool.staged_seat() == Some(seat) {
                 // **a staged seat verifies no run** (decision 8 of ADR-0069's amendment of
                 // 2026-11-23): its pass reads the tier layer by layer, and a pool whose staged seat
                 // filled the card and the store has no shadow to give (a record's road spills, it

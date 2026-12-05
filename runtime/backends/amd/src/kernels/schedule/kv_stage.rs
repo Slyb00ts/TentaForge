@@ -308,7 +308,7 @@ pub(crate) fn staged_row_of(
     let Some(stage) = stage else {
         return Ok(None);
     };
-    if table.staged_region() != Some(seat) {
+    if !table.is_staged(seat) {
         return Ok(None);
     }
     let held = table.held(seat).map_err(io::Error::other)?;

@@ -759,7 +759,7 @@ fn deep_roads_the_staged_seat_never_rises_and_sinks_its_own_slots() {
         .reserve(0, 24 * 16)
         .expect("a promise past the card and the store");
     host.pool.granted[0] = 24 * 16;
-    assert_eq!(host.pool.table.staged_region(), Some(0));
+    assert_eq!(host.pool.table.staged_regions(), [0]);
     /// Asks the room for `seat 0`'s blocks through `through`, written from block `from`, until
     /// it is given, landing every job between two asks; answers the refusals met.
     fn grow(host: &mut Host, from: usize, through: usize) -> Vec<String> {

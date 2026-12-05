@@ -678,7 +678,7 @@ impl NativePrefillEngine {
                 "a chained step carries one token, one stream, one source and one draw a row",
             )));
         }
-        if let Some(staged) = self.pool.table.staged_region()
+        if let Some(staged) = self.pool.staged_seat()
             && streams
                 .iter()
                 .any(|stream| stream.region as usize == staged)
@@ -1008,7 +1008,7 @@ impl NativePrefillEngine {
         // **a staged seat verifies no run** (decision 8 of ADR-0069's amendment of 2026-11-23, every engine's rule):
         // answered as the verify word's ordinary wait, which a host reads as a plain round, with nothing mapped or
         // dispatched
-        if let Some(staged) = self.pool.table.staged_region()
+        if let Some(staged) = self.pool.staged_seat()
             && streams
                 .iter()
                 .any(|stream| stream.region as usize == staged)
