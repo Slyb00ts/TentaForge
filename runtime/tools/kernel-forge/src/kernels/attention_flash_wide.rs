@@ -517,9 +517,10 @@ pub(crate) struct Gemma4AttentionProgram {
 }
 
 /// **Every Gemma 4 attention program the AMD backend carries**, two a file the engine computes: E2B's (eight heads
-/// over one key head, a window of 512, a pool row of 512), E4B's (two key heads, a row of 1,024) and the 12B's
-/// (sixteen heads over eight sliding key heads and one full, a window of 1,024, a row of 2,048).
-pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 6] = {
+/// over one key head, a window of 512, a pool row of 512), E4B's (two key heads, a row of 1,024), the 12B's (sixteen
+/// heads over eight sliding key heads and one full, a window of 1,024, a row of 2,048) and the 31B's (thirty-two heads
+/// over sixteen sliding key heads and four full, a window of 1,024, a row of 4,096).
+pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 8] = {
     const fn program(
         heads: usize,
         key_heads: usize,
@@ -597,6 +598,26 @@ pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 6] = {
             (
                 "gemma4-attention-tiled-full-q16-kv1",
                 "gemma4_attention_tiled_full_q16_kv1_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            32,
+            16,
+            Some(1024),
+            4096,
+            (
+                "gemma4-attention-tiled-sliding-q32-kv16",
+                "gemma4_attention_tiled_sliding_q32_kv16_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            32,
+            4,
+            None,
+            4096,
+            (
+                "gemma4-attention-tiled-full-q32-kv4",
+                "gemma4_attention_tiled_full_q32_kv4_gfx1201_v1.s",
             ),
         ),
     ]

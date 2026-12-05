@@ -2711,7 +2711,8 @@ mod tests {
     }
 
     /// **A Gemma 4 text shape's pool block is its rows'** (ADR-0016 amendment of 2026-12-02, slice 5): the block word
-    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`; E4B's 14 rows of 1,024), never the wire shape's
+    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`; E4B's 14 rows of 1,024, the 12B's 42 of 2,048 and the
+    /// 31B's 55 of 4,096), never the wire shape's
     /// 35 layers of 512, and
     /// refuses a narrow pair by name; every other placement word (`shape_of`, their one door) refuses the shape by the
     /// sentence that names the roads it has, and Bielik's shape still answers.
@@ -2721,23 +2722,10 @@ mod tests {
     #[test]
     fn a_gemma4_text_shapes_block_is_its_rows() {
         use KvBlockBytesRepr as Kv;
-        // E2B: 9 rows of 512; E4B: 14 rows of 1,024; the 12B: 42 rows of 2,048 (each layer in the first row with room)
-        let expected = [(9, 512), (14, 1024), (42, 2048)];
+        // E2B: 9 rows of 512; E4B: 14 rows of 1,024; the 12B: 42 rows of 2,048; the 31B: 55 rows of 4,096 (each layer
+        // in the first row with room)
+        let expected = [(9, 512), (14, 1024), (42, 2048), (55, 4096)];
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
-        // the 31B is refused by name until a program is written for its heads
-        let (computed, refused): (Vec<_>, Vec<_>) = closed
-            .into_iter()
-            .partition(|(_, block)| block.query_heads <= 16);
-        assert_eq!(refused.len(), 1);
-        for (shape, _) in &refused {
-            match kv_block_bytes(&repr(shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
-                Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
-                    assert_eq!(why, crate::kernels::gemma4::TILED_SHAPE_REFUSED);
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        let closed = computed;
         assert_eq!(closed.len(), expected.len());
         for ((shape, _), (count, width)) in closed.into_iter().zip(expected) {
             let block = kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16)

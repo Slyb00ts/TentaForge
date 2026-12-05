@@ -1,0 +1,2409 @@
+// =============================================================================
+// File: gemma4_norm_wide_gfx1201_v1.s
+// Description: Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 5376), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.
+// Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj gemma4_norm_wide_gfx1201_v1.s
+// =============================================================================
+
+        .text
+        // s61 the workgroup's segment of its block: the chain's blocks of 128 bytes taken in turn while the
+        // segment lies past a block's segments and its flag bit 4 says another block follows (s[0:1] moved to it)
+        s_mov_b32 s61, ttmp9
+.Ln_block:
+        s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_wait_kmcnt 0x0
+        s_cmp_lt_u32 s61, s12
+        s_cbranch_scc1 .Ln_block_found
+        s_bitcmp1_b32 s15, 4
+        s_cbranch_scc0 .Ln_end
+        s_sub_u32 s61, s61, s12
+        s_add_u32 s0, s0, 128
+        s_addc_u32 s1, s1, 0
+        s_branch .Ln_block
+.Ln_block_found:
+        // s[4:5] out, s[6:7] x, s[8:9] weight, s[10:11] scale, s12 segments, s13 W, s14 eps, s15 flags, s16 W as f32, s[22:23] tile, s[32:33] the second weight, s[34:35] the second output
+        s_load_dwordx8 s[4:11], s[0:1], 0x0
+        s_load_dwordx4 s[12:15], s[0:1], 0x20
+        s_load_dword s16, s[0:1], 0x30
+        s_load_dwordx2 s[22:23], s[0:1], 0x38
+        s_load_dwordx4 s[32:35], s[0:1], 0x40
+        // s[40:41] the angle table, s38 log2 of the segments a row, s[42:43] the row table
+        s_load_dwordx2 s[40:41], s[0:1], 0x50
+        s_load_dword s38, s[0:1], 0x58
+        s_load_dwordx2 s[42:43], s[0:1], 0x60
+        // s[44:45] the pool, s46 its row's bytes, s47 the place's element offset
+        s_load_dwordx4 s[44:47], s[0:1], 0x68
+        // s58 the input's segments a row, or 0 where the input's segments lie back to back
+        s_load_dword s58, s[0:1], 0x78
+        s_wait_kmcnt 0x0
+        s_cmp_ge_u32 s61, s12
+        s_cbranch_scc1 .Ln_end
+        // v1: the lane's first element; v2 its byte offset in the segment's rows
+        s_mul_i32 s17, s61, s13
+        v_add_nc_u32 v1, s17, v0
+        v_lshlrev_b32 v2, 2, v1
+        // v7 the lane's input byte offset: the segment's own, or where s58 names the input's segments a row,
+        // segment (t >> s38) · s58 + (t & (2^s38 - 1)) of the input
+        v_mov_b32 v7, v2
+        s_cmp_eq_u32 s58, 0
+        s_cbranch_scc1 .Ln_input_placed
+        s_lshr_b32 s59, s61, s38
+        s_mul_i32 s59, s59, s58
+        s_lshl_b32 s60, 1, s38
+        s_sub_u32 s60, s60, 1
+        s_and_b32 s60, s61, s60
+        s_add_u32 s59, s59, s60
+        s_mul_i32 s59, s59, s13
+        v_add_nc_u32 v7, s59, v0
+        v_lshlrev_b32 v7, 2, v7
+.Ln_input_placed:
+        s_lshr_b32 s18, s13, 8
+        // every load of the norm issued before one wait: the lane's values, its weights and the output it adds into
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_fetched0
+        global_load_dword v82, v7, s[6:7] offset:0
+.Ln_fetched0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_fetched1
+        global_load_dword v83, v7, s[6:7] offset:1024
+.Ln_fetched1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_fetched2
+        global_load_dword v84, v7, s[6:7] offset:2048
+.Ln_fetched2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_fetched3
+        global_load_dword v85, v7, s[6:7] offset:3072
+.Ln_fetched3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_fetched4
+        global_load_dword v86, v7, s[6:7] offset:4096
+.Ln_fetched4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_fetched5
+        global_load_dword v87, v7, s[6:7] offset:5120
+.Ln_fetched5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_fetched6
+        global_load_dword v88, v7, s[6:7] offset:6144
+.Ln_fetched6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_fetched7
+        global_load_dword v89, v7, s[6:7] offset:7168
+.Ln_fetched7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_fetched8
+        global_load_dword v90, v7, s[6:7] offset:8192
+.Ln_fetched8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_fetched9
+        global_load_dword v91, v7, s[6:7] offset:9216
+.Ln_fetched9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_fetched10
+        global_load_dword v92, v7, s[6:7] offset:10240
+.Ln_fetched10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_fetched11
+        global_load_dword v93, v7, s[6:7] offset:11264
+.Ln_fetched11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_fetched12
+        global_load_dword v94, v7, s[6:7] offset:12288
+.Ln_fetched12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_fetched13
+        global_load_dword v95, v7, s[6:7] offset:13312
+.Ln_fetched13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_fetched14
+        global_load_dword v96, v7, s[6:7] offset:14336
+.Ln_fetched14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_fetched15
+        global_load_dword v97, v7, s[6:7] offset:15360
+.Ln_fetched15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_fetched16
+        global_load_dword v98, v7, s[6:7] offset:16384
+.Ln_fetched16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_fetched17
+        global_load_dword v99, v7, s[6:7] offset:17408
+.Ln_fetched17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_fetched18
+        global_load_dword v100, v7, s[6:7] offset:18432
+.Ln_fetched18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_fetched19
+        global_load_dword v101, v7, s[6:7] offset:19456
+.Ln_fetched19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_fetched20
+        global_load_dword v102, v7, s[6:7] offset:20480
+.Ln_fetched20:
+        v_lshlrev_b32 v29, 2, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_a_fetched0
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight0
+        global_load_dword v52, v29, s[8:9] offset:0
+.Ln_a_no_weight0:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched0
+        global_load_dword v103, v2, s[4:5] offset:0
+.Ln_a_fetched0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_a_fetched1
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight1
+        global_load_dword v53, v29, s[8:9] offset:1024
+.Ln_a_no_weight1:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched1
+        global_load_dword v104, v2, s[4:5] offset:1024
+.Ln_a_fetched1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_a_fetched2
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight2
+        global_load_dword v54, v29, s[8:9] offset:2048
+.Ln_a_no_weight2:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched2
+        global_load_dword v105, v2, s[4:5] offset:2048
+.Ln_a_fetched2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_a_fetched3
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight3
+        global_load_dword v55, v29, s[8:9] offset:3072
+.Ln_a_no_weight3:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched3
+        global_load_dword v106, v2, s[4:5] offset:3072
+.Ln_a_fetched3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_a_fetched4
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight4
+        global_load_dword v56, v29, s[8:9] offset:4096
+.Ln_a_no_weight4:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched4
+        global_load_dword v107, v2, s[4:5] offset:4096
+.Ln_a_fetched4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_a_fetched5
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight5
+        global_load_dword v57, v29, s[8:9] offset:5120
+.Ln_a_no_weight5:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched5
+        global_load_dword v108, v2, s[4:5] offset:5120
+.Ln_a_fetched5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_a_fetched6
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight6
+        global_load_dword v58, v29, s[8:9] offset:6144
+.Ln_a_no_weight6:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched6
+        global_load_dword v109, v2, s[4:5] offset:6144
+.Ln_a_fetched6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_a_fetched7
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight7
+        global_load_dword v59, v29, s[8:9] offset:7168
+.Ln_a_no_weight7:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched7
+        global_load_dword v110, v2, s[4:5] offset:7168
+.Ln_a_fetched7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_a_fetched8
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight8
+        global_load_dword v60, v29, s[8:9] offset:8192
+.Ln_a_no_weight8:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched8
+        global_load_dword v111, v2, s[4:5] offset:8192
+.Ln_a_fetched8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_a_fetched9
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight9
+        global_load_dword v61, v29, s[8:9] offset:9216
+.Ln_a_no_weight9:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched9
+        global_load_dword v112, v2, s[4:5] offset:9216
+.Ln_a_fetched9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_a_fetched10
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight10
+        global_load_dword v62, v29, s[8:9] offset:10240
+.Ln_a_no_weight10:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched10
+        global_load_dword v113, v2, s[4:5] offset:10240
+.Ln_a_fetched10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_a_fetched11
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight11
+        global_load_dword v63, v29, s[8:9] offset:11264
+.Ln_a_no_weight11:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched11
+        global_load_dword v114, v2, s[4:5] offset:11264
+.Ln_a_fetched11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_a_fetched12
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight12
+        global_load_dword v64, v29, s[8:9] offset:12288
+.Ln_a_no_weight12:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched12
+        global_load_dword v115, v2, s[4:5] offset:12288
+.Ln_a_fetched12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_a_fetched13
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight13
+        global_load_dword v65, v29, s[8:9] offset:13312
+.Ln_a_no_weight13:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched13
+        global_load_dword v116, v2, s[4:5] offset:13312
+.Ln_a_fetched13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_a_fetched14
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight14
+        global_load_dword v66, v29, s[8:9] offset:14336
+.Ln_a_no_weight14:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched14
+        global_load_dword v117, v2, s[4:5] offset:14336
+.Ln_a_fetched14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_a_fetched15
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight15
+        global_load_dword v67, v29, s[8:9] offset:15360
+.Ln_a_no_weight15:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched15
+        global_load_dword v118, v2, s[4:5] offset:15360
+.Ln_a_fetched15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_a_fetched16
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight16
+        global_load_dword v68, v29, s[8:9] offset:16384
+.Ln_a_no_weight16:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched16
+        global_load_dword v119, v2, s[4:5] offset:16384
+.Ln_a_fetched16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_a_fetched17
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight17
+        global_load_dword v69, v29, s[8:9] offset:17408
+.Ln_a_no_weight17:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched17
+        global_load_dword v120, v2, s[4:5] offset:17408
+.Ln_a_fetched17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_a_fetched18
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight18
+        global_load_dword v70, v29, s[8:9] offset:18432
+.Ln_a_no_weight18:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched18
+        global_load_dword v121, v2, s[4:5] offset:18432
+.Ln_a_fetched18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_a_fetched19
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight19
+        global_load_dword v71, v29, s[8:9] offset:19456
+.Ln_a_no_weight19:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched19
+        global_load_dword v122, v2, s[4:5] offset:19456
+.Ln_a_fetched19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_a_fetched20
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_no_weight20
+        global_load_dword v72, v29, s[8:9] offset:20480
+.Ln_a_no_weight20:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_fetched20
+        global_load_dword v123, v2, s[4:5] offset:20480
+.Ln_a_fetched20:
+        s_wait_loadcnt 0x0
+        v_mov_b32 v24, 0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_a_loaded0
+        v_mul_f32 v25, v82, v82
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_a_loaded1
+        v_mul_f32 v25, v83, v83
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_a_loaded2
+        v_mul_f32 v25, v84, v84
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_a_loaded3
+        v_mul_f32 v25, v85, v85
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_a_loaded4
+        v_mul_f32 v25, v86, v86
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_a_loaded5
+        v_mul_f32 v25, v87, v87
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_a_loaded6
+        v_mul_f32 v25, v88, v88
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_a_loaded7
+        v_mul_f32 v25, v89, v89
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_a_loaded8
+        v_mul_f32 v25, v90, v90
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_a_loaded9
+        v_mul_f32 v25, v91, v91
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_a_loaded10
+        v_mul_f32 v25, v92, v92
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_a_loaded11
+        v_mul_f32 v25, v93, v93
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_a_loaded12
+        v_mul_f32 v25, v94, v94
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_a_loaded13
+        v_mul_f32 v25, v95, v95
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_a_loaded14
+        v_mul_f32 v25, v96, v96
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_a_loaded15
+        v_mul_f32 v25, v97, v97
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_a_loaded16
+        v_mul_f32 v25, v98, v98
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_a_loaded17
+        v_mul_f32 v25, v99, v99
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_a_loaded18
+        v_mul_f32 v25, v100, v100
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_a_loaded19
+        v_mul_f32 v25, v101, v101
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_a_loaded20
+        v_mul_f32 v25, v102, v102
+        v_add_f32 v24, v24, v25
+.Ln_a_loaded20:
+        // the wave's sum by the xor butterfly, every lane the same value
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,1)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,2)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,4)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,8)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,16)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        // the eight waves' sums through the group segment, added by the fixed tree
+        v_lshrrev_b32 v3, 5, v0
+        v_and_b32 v4, 31, v0
+        v_cmp_eq_u32 vcc_lo, 0, v4
+        s_and_saveexec_b32 s19, vcc_lo
+        v_lshlrev_b32 v3, 2, v3
+        ds_store_b32 v3, v24 offset:0
+        s_mov_b32 exec_lo, s19
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        v_mov_b32 v3, 0
+        ds_load_b32 v26, v3 offset:0
+        ds_load_b32 v27, v3 offset:4
+        ds_load_b32 v28, v3 offset:8
+        ds_load_b32 v29, v3 offset:12
+        ds_load_b32 v30, v3 offset:16
+        ds_load_b32 v31, v3 offset:20
+        ds_load_b32 v32, v3 offset:24
+        ds_load_b32 v33, v3 offset:28
+        s_wait_dscnt 0x0
+        v_add_f32 v26, v26, v27
+        v_add_f32 v28, v28, v29
+        v_add_f32 v30, v30, v31
+        v_add_f32 v32, v32, v33
+        v_add_f32 v26, v26, v28
+        v_add_f32 v30, v30, v32
+        v_add_f32 v24, v26, v30
+        // r = 1 / sqrt(sum / W + eps)
+        v_mov_b32 v26, s16
+        v_div_scale_f32 v40, null, v26, v26, v24
+        v_rcp_f32 v41, v40
+        v_xor_b32 v40, 0x80000000, v40
+        v_fma_f32 v42, v40, v41, 1.0
+        v_fmac_f32 v41, v42, v41
+        v_div_scale_f32 v42, vcc_lo, v24, v26, v24
+        v_mul_f32 v43, v42, v41
+        v_fma_f32 v44, v40, v43, v42
+        v_fmac_f32 v43, v44, v41
+        v_fmac_f32 v42, v40, v43
+        v_div_fmas_f32 v40, v42, v41, v43
+        v_div_fixup_f32 v27, v40, v26, v24
+        v_add_f32 v27, s14, v27
+        v_sqrt_f32 v27, v27
+        v_mov_b32 v26, 1.0
+        v_div_scale_f32 v40, null, v27, v27, v26
+        v_rcp_f32 v41, v40
+        v_xor_b32 v40, 0x80000000, v40
+        v_fma_f32 v42, v40, v41, 1.0
+        v_fmac_f32 v41, v42, v41
+        v_div_scale_f32 v42, vcc_lo, v26, v27, v26
+        v_mul_f32 v43, v42, v41
+        v_fma_f32 v44, v40, v43, v42
+        v_fmac_f32 v43, v44, v41
+        v_fmac_f32 v42, v40, v43
+        v_div_fmas_f32 v40, v42, v41, v43
+        v_div_fixup_f32 v28, v40, v27, v26
+        // v29: the weight's byte offset (the lane's place in the segment)
+        v_lshlrev_b32 v29, 2, v0
+        s_cmp_eq_u64 s[10:11], 0
+        s_cselect_b32 s20, 0, 1
+        s_cmp_eq_u64 s[10:11], 0
+        s_cbranch_scc1 .Ln_no_scale
+        s_load_dword s21, s[10:11], 0x0
+        s_wait_kmcnt 0x0
+.Ln_no_scale:
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_a_done0
+        v_mul_f32 v82, v82, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted0
+        v_mul_f32 v82, v82, v52
+.Ln_a_unweighted0:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written0
+        v_add_f32 v82, v103, v82
+.Ln_a_written0:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store0
+        v_mul_f32 v82, s21, v82
+.Ln_a_store0:
+        global_store_dword v2, v82, s[4:5] offset:0
+.Ln_a_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_a_done1
+        v_mul_f32 v83, v83, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted1
+        v_mul_f32 v83, v83, v53
+.Ln_a_unweighted1:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written1
+        v_add_f32 v83, v104, v83
+.Ln_a_written1:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store1
+        v_mul_f32 v83, s21, v83
+.Ln_a_store1:
+        global_store_dword v2, v83, s[4:5] offset:1024
+.Ln_a_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_a_done2
+        v_mul_f32 v84, v84, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted2
+        v_mul_f32 v84, v84, v54
+.Ln_a_unweighted2:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written2
+        v_add_f32 v84, v105, v84
+.Ln_a_written2:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store2
+        v_mul_f32 v84, s21, v84
+.Ln_a_store2:
+        global_store_dword v2, v84, s[4:5] offset:2048
+.Ln_a_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_a_done3
+        v_mul_f32 v85, v85, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted3
+        v_mul_f32 v85, v85, v55
+.Ln_a_unweighted3:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written3
+        v_add_f32 v85, v106, v85
+.Ln_a_written3:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store3
+        v_mul_f32 v85, s21, v85
+.Ln_a_store3:
+        global_store_dword v2, v85, s[4:5] offset:3072
+.Ln_a_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_a_done4
+        v_mul_f32 v86, v86, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted4
+        v_mul_f32 v86, v86, v56
+.Ln_a_unweighted4:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written4
+        v_add_f32 v86, v107, v86
+.Ln_a_written4:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store4
+        v_mul_f32 v86, s21, v86
+.Ln_a_store4:
+        global_store_dword v2, v86, s[4:5] offset:4096
+.Ln_a_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_a_done5
+        v_mul_f32 v87, v87, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted5
+        v_mul_f32 v87, v87, v57
+.Ln_a_unweighted5:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written5
+        v_add_f32 v87, v108, v87
+.Ln_a_written5:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store5
+        v_mul_f32 v87, s21, v87
+.Ln_a_store5:
+        global_store_dword v2, v87, s[4:5] offset:5120
+.Ln_a_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_a_done6
+        v_mul_f32 v88, v88, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted6
+        v_mul_f32 v88, v88, v58
+.Ln_a_unweighted6:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written6
+        v_add_f32 v88, v109, v88
+.Ln_a_written6:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store6
+        v_mul_f32 v88, s21, v88
+.Ln_a_store6:
+        global_store_dword v2, v88, s[4:5] offset:6144
+.Ln_a_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_a_done7
+        v_mul_f32 v89, v89, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted7
+        v_mul_f32 v89, v89, v59
+.Ln_a_unweighted7:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written7
+        v_add_f32 v89, v110, v89
+.Ln_a_written7:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store7
+        v_mul_f32 v89, s21, v89
+.Ln_a_store7:
+        global_store_dword v2, v89, s[4:5] offset:7168
+.Ln_a_done7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_a_done8
+        v_mul_f32 v90, v90, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted8
+        v_mul_f32 v90, v90, v60
+.Ln_a_unweighted8:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written8
+        v_add_f32 v90, v111, v90
+.Ln_a_written8:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store8
+        v_mul_f32 v90, s21, v90
+.Ln_a_store8:
+        global_store_dword v2, v90, s[4:5] offset:8192
+.Ln_a_done8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_a_done9
+        v_mul_f32 v91, v91, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted9
+        v_mul_f32 v91, v91, v61
+.Ln_a_unweighted9:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written9
+        v_add_f32 v91, v112, v91
+.Ln_a_written9:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store9
+        v_mul_f32 v91, s21, v91
+.Ln_a_store9:
+        global_store_dword v2, v91, s[4:5] offset:9216
+.Ln_a_done9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_a_done10
+        v_mul_f32 v92, v92, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted10
+        v_mul_f32 v92, v92, v62
+.Ln_a_unweighted10:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written10
+        v_add_f32 v92, v113, v92
+.Ln_a_written10:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store10
+        v_mul_f32 v92, s21, v92
+.Ln_a_store10:
+        global_store_dword v2, v92, s[4:5] offset:10240
+.Ln_a_done10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_a_done11
+        v_mul_f32 v93, v93, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted11
+        v_mul_f32 v93, v93, v63
+.Ln_a_unweighted11:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written11
+        v_add_f32 v93, v114, v93
+.Ln_a_written11:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store11
+        v_mul_f32 v93, s21, v93
+.Ln_a_store11:
+        global_store_dword v2, v93, s[4:5] offset:11264
+.Ln_a_done11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_a_done12
+        v_mul_f32 v94, v94, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted12
+        v_mul_f32 v94, v94, v64
+.Ln_a_unweighted12:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written12
+        v_add_f32 v94, v115, v94
+.Ln_a_written12:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store12
+        v_mul_f32 v94, s21, v94
+.Ln_a_store12:
+        global_store_dword v2, v94, s[4:5] offset:12288
+.Ln_a_done12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_a_done13
+        v_mul_f32 v95, v95, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted13
+        v_mul_f32 v95, v95, v65
+.Ln_a_unweighted13:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written13
+        v_add_f32 v95, v116, v95
+.Ln_a_written13:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store13
+        v_mul_f32 v95, s21, v95
+.Ln_a_store13:
+        global_store_dword v2, v95, s[4:5] offset:13312
+.Ln_a_done13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_a_done14
+        v_mul_f32 v96, v96, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted14
+        v_mul_f32 v96, v96, v66
+.Ln_a_unweighted14:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written14
+        v_add_f32 v96, v117, v96
+.Ln_a_written14:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store14
+        v_mul_f32 v96, s21, v96
+.Ln_a_store14:
+        global_store_dword v2, v96, s[4:5] offset:14336
+.Ln_a_done14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_a_done15
+        v_mul_f32 v97, v97, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted15
+        v_mul_f32 v97, v97, v67
+.Ln_a_unweighted15:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written15
+        v_add_f32 v97, v118, v97
+.Ln_a_written15:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store15
+        v_mul_f32 v97, s21, v97
+.Ln_a_store15:
+        global_store_dword v2, v97, s[4:5] offset:15360
+.Ln_a_done15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_a_done16
+        v_mul_f32 v98, v98, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted16
+        v_mul_f32 v98, v98, v68
+.Ln_a_unweighted16:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written16
+        v_add_f32 v98, v119, v98
+.Ln_a_written16:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store16
+        v_mul_f32 v98, s21, v98
+.Ln_a_store16:
+        global_store_dword v2, v98, s[4:5] offset:16384
+.Ln_a_done16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_a_done17
+        v_mul_f32 v99, v99, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted17
+        v_mul_f32 v99, v99, v69
+.Ln_a_unweighted17:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written17
+        v_add_f32 v99, v120, v99
+.Ln_a_written17:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store17
+        v_mul_f32 v99, s21, v99
+.Ln_a_store17:
+        global_store_dword v2, v99, s[4:5] offset:17408
+.Ln_a_done17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_a_done18
+        v_mul_f32 v100, v100, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted18
+        v_mul_f32 v100, v100, v70
+.Ln_a_unweighted18:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written18
+        v_add_f32 v100, v121, v100
+.Ln_a_written18:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store18
+        v_mul_f32 v100, s21, v100
+.Ln_a_store18:
+        global_store_dword v2, v100, s[4:5] offset:18432
+.Ln_a_done18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_a_done19
+        v_mul_f32 v101, v101, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted19
+        v_mul_f32 v101, v101, v71
+.Ln_a_unweighted19:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written19
+        v_add_f32 v101, v122, v101
+.Ln_a_written19:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store19
+        v_mul_f32 v101, s21, v101
+.Ln_a_store19:
+        global_store_dword v2, v101, s[4:5] offset:19456
+.Ln_a_done19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_a_done20
+        v_mul_f32 v102, v102, v28
+        s_cmp_eq_u64 s[8:9], 0
+        s_cbranch_scc1 .Ln_a_unweighted20
+        v_mul_f32 v102, v102, v72
+.Ln_a_unweighted20:
+        s_bitcmp1_b32 s15, 0
+        s_cbranch_scc0 .Ln_a_written20
+        v_add_f32 v102, v123, v102
+.Ln_a_written20:
+        s_cmp_eq_u32 s20, 0
+        s_cbranch_scc1 .Ln_a_store20
+        v_mul_f32 v102, s21, v102
+.Ln_a_store20:
+        global_store_dword v2, v102, s[4:5] offset:20480
+.Ln_a_done20:
+        // the second norm of the stored segment, its wave sums in their own words
+        s_bitcmp1_b32 s15, 1
+        s_cbranch_scc0 .Ln_tile
+        v_lshlrev_b32 v29, 2, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_b_fetched0
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight0
+        global_load_dword v52, v29, s[32:33] offset:0
+.Ln_b_no_weight0:
+.Ln_b_fetched0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_b_fetched1
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight1
+        global_load_dword v53, v29, s[32:33] offset:1024
+.Ln_b_no_weight1:
+.Ln_b_fetched1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_b_fetched2
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight2
+        global_load_dword v54, v29, s[32:33] offset:2048
+.Ln_b_no_weight2:
+.Ln_b_fetched2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_b_fetched3
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight3
+        global_load_dword v55, v29, s[32:33] offset:3072
+.Ln_b_no_weight3:
+.Ln_b_fetched3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_b_fetched4
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight4
+        global_load_dword v56, v29, s[32:33] offset:4096
+.Ln_b_no_weight4:
+.Ln_b_fetched4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_b_fetched5
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight5
+        global_load_dword v57, v29, s[32:33] offset:5120
+.Ln_b_no_weight5:
+.Ln_b_fetched5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_b_fetched6
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight6
+        global_load_dword v58, v29, s[32:33] offset:6144
+.Ln_b_no_weight6:
+.Ln_b_fetched6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_b_fetched7
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight7
+        global_load_dword v59, v29, s[32:33] offset:7168
+.Ln_b_no_weight7:
+.Ln_b_fetched7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_b_fetched8
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight8
+        global_load_dword v60, v29, s[32:33] offset:8192
+.Ln_b_no_weight8:
+.Ln_b_fetched8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_b_fetched9
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight9
+        global_load_dword v61, v29, s[32:33] offset:9216
+.Ln_b_no_weight9:
+.Ln_b_fetched9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_b_fetched10
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight10
+        global_load_dword v62, v29, s[32:33] offset:10240
+.Ln_b_no_weight10:
+.Ln_b_fetched10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_b_fetched11
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight11
+        global_load_dword v63, v29, s[32:33] offset:11264
+.Ln_b_no_weight11:
+.Ln_b_fetched11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_b_fetched12
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight12
+        global_load_dword v64, v29, s[32:33] offset:12288
+.Ln_b_no_weight12:
+.Ln_b_fetched12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_b_fetched13
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight13
+        global_load_dword v65, v29, s[32:33] offset:13312
+.Ln_b_no_weight13:
+.Ln_b_fetched13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_b_fetched14
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight14
+        global_load_dword v66, v29, s[32:33] offset:14336
+.Ln_b_no_weight14:
+.Ln_b_fetched14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_b_fetched15
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight15
+        global_load_dword v67, v29, s[32:33] offset:15360
+.Ln_b_no_weight15:
+.Ln_b_fetched15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_b_fetched16
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight16
+        global_load_dword v68, v29, s[32:33] offset:16384
+.Ln_b_no_weight16:
+.Ln_b_fetched16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_b_fetched17
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight17
+        global_load_dword v69, v29, s[32:33] offset:17408
+.Ln_b_no_weight17:
+.Ln_b_fetched17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_b_fetched18
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight18
+        global_load_dword v70, v29, s[32:33] offset:18432
+.Ln_b_no_weight18:
+.Ln_b_fetched18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_b_fetched19
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight19
+        global_load_dword v71, v29, s[32:33] offset:19456
+.Ln_b_no_weight19:
+.Ln_b_fetched19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_b_fetched20
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_no_weight20
+        global_load_dword v72, v29, s[32:33] offset:20480
+.Ln_b_no_weight20:
+.Ln_b_fetched20:
+        s_wait_loadcnt 0x0
+        v_mov_b32 v24, 0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_b_loaded0
+        v_mul_f32 v25, v82, v82
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_b_loaded1
+        v_mul_f32 v25, v83, v83
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_b_loaded2
+        v_mul_f32 v25, v84, v84
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_b_loaded3
+        v_mul_f32 v25, v85, v85
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_b_loaded4
+        v_mul_f32 v25, v86, v86
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_b_loaded5
+        v_mul_f32 v25, v87, v87
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_b_loaded6
+        v_mul_f32 v25, v88, v88
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_b_loaded7
+        v_mul_f32 v25, v89, v89
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_b_loaded8
+        v_mul_f32 v25, v90, v90
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_b_loaded9
+        v_mul_f32 v25, v91, v91
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_b_loaded10
+        v_mul_f32 v25, v92, v92
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_b_loaded11
+        v_mul_f32 v25, v93, v93
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_b_loaded12
+        v_mul_f32 v25, v94, v94
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_b_loaded13
+        v_mul_f32 v25, v95, v95
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_b_loaded14
+        v_mul_f32 v25, v96, v96
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_b_loaded15
+        v_mul_f32 v25, v97, v97
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_b_loaded16
+        v_mul_f32 v25, v98, v98
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_b_loaded17
+        v_mul_f32 v25, v99, v99
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_b_loaded18
+        v_mul_f32 v25, v100, v100
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_b_loaded19
+        v_mul_f32 v25, v101, v101
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_b_loaded20
+        v_mul_f32 v25, v102, v102
+        v_add_f32 v24, v24, v25
+.Ln_b_loaded20:
+        // the wave's sum by the xor butterfly, every lane the same value
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,1)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,2)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,4)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,8)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,16)
+        s_wait_dscnt 0x0
+        v_add_f32 v24, v24, v25
+        // the eight waves' sums through the group segment, added by the fixed tree
+        v_lshrrev_b32 v3, 5, v0
+        v_and_b32 v4, 31, v0
+        v_cmp_eq_u32 vcc_lo, 0, v4
+        s_and_saveexec_b32 s19, vcc_lo
+        v_lshlrev_b32 v3, 2, v3
+        ds_store_b32 v3, v24 offset:32
+        s_mov_b32 exec_lo, s19
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        v_mov_b32 v3, 0
+        ds_load_b32 v26, v3 offset:32
+        ds_load_b32 v27, v3 offset:36
+        ds_load_b32 v28, v3 offset:40
+        ds_load_b32 v29, v3 offset:44
+        ds_load_b32 v30, v3 offset:48
+        ds_load_b32 v31, v3 offset:52
+        ds_load_b32 v32, v3 offset:56
+        ds_load_b32 v33, v3 offset:60
+        s_wait_dscnt 0x0
+        v_add_f32 v26, v26, v27
+        v_add_f32 v28, v28, v29
+        v_add_f32 v30, v30, v31
+        v_add_f32 v32, v32, v33
+        v_add_f32 v26, v26, v28
+        v_add_f32 v30, v30, v32
+        v_add_f32 v24, v26, v30
+        // r = 1 / sqrt(sum / W + eps)
+        v_mov_b32 v26, s16
+        v_div_scale_f32 v40, null, v26, v26, v24
+        v_rcp_f32 v41, v40
+        v_xor_b32 v40, 0x80000000, v40
+        v_fma_f32 v42, v40, v41, 1.0
+        v_fmac_f32 v41, v42, v41
+        v_div_scale_f32 v42, vcc_lo, v24, v26, v24
+        v_mul_f32 v43, v42, v41
+        v_fma_f32 v44, v40, v43, v42
+        v_fmac_f32 v43, v44, v41
+        v_fmac_f32 v42, v40, v43
+        v_div_fmas_f32 v40, v42, v41, v43
+        v_div_fixup_f32 v27, v40, v26, v24
+        v_add_f32 v27, s14, v27
+        v_sqrt_f32 v27, v27
+        v_mov_b32 v26, 1.0
+        v_div_scale_f32 v40, null, v27, v27, v26
+        v_rcp_f32 v41, v40
+        v_xor_b32 v40, 0x80000000, v40
+        v_fma_f32 v42, v40, v41, 1.0
+        v_fmac_f32 v41, v42, v41
+        v_div_scale_f32 v42, vcc_lo, v26, v27, v26
+        v_mul_f32 v43, v42, v41
+        v_fma_f32 v44, v40, v43, v42
+        v_fmac_f32 v43, v44, v41
+        v_fmac_f32 v42, v40, v43
+        v_div_fmas_f32 v40, v42, v41, v43
+        v_div_fixup_f32 v28, v40, v27, v26
+        // v29: the weight's byte offset (the lane's place in the segment)
+        v_lshlrev_b32 v29, 2, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_b_done0
+        v_mul_f32 v82, v82, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted0
+        v_mul_f32 v82, v82, v52
+.Ln_b_unweighted0:
+        global_store_dword v2, v82, s[34:35] offset:0
+.Ln_b_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_b_done1
+        v_mul_f32 v83, v83, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted1
+        v_mul_f32 v83, v83, v53
+.Ln_b_unweighted1:
+        global_store_dword v2, v83, s[34:35] offset:1024
+.Ln_b_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_b_done2
+        v_mul_f32 v84, v84, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted2
+        v_mul_f32 v84, v84, v54
+.Ln_b_unweighted2:
+        global_store_dword v2, v84, s[34:35] offset:2048
+.Ln_b_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_b_done3
+        v_mul_f32 v85, v85, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted3
+        v_mul_f32 v85, v85, v55
+.Ln_b_unweighted3:
+        global_store_dword v2, v85, s[34:35] offset:3072
+.Ln_b_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_b_done4
+        v_mul_f32 v86, v86, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted4
+        v_mul_f32 v86, v86, v56
+.Ln_b_unweighted4:
+        global_store_dword v2, v86, s[34:35] offset:4096
+.Ln_b_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_b_done5
+        v_mul_f32 v87, v87, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted5
+        v_mul_f32 v87, v87, v57
+.Ln_b_unweighted5:
+        global_store_dword v2, v87, s[34:35] offset:5120
+.Ln_b_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_b_done6
+        v_mul_f32 v88, v88, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted6
+        v_mul_f32 v88, v88, v58
+.Ln_b_unweighted6:
+        global_store_dword v2, v88, s[34:35] offset:6144
+.Ln_b_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_b_done7
+        v_mul_f32 v89, v89, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted7
+        v_mul_f32 v89, v89, v59
+.Ln_b_unweighted7:
+        global_store_dword v2, v89, s[34:35] offset:7168
+.Ln_b_done7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_b_done8
+        v_mul_f32 v90, v90, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted8
+        v_mul_f32 v90, v90, v60
+.Ln_b_unweighted8:
+        global_store_dword v2, v90, s[34:35] offset:8192
+.Ln_b_done8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_b_done9
+        v_mul_f32 v91, v91, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted9
+        v_mul_f32 v91, v91, v61
+.Ln_b_unweighted9:
+        global_store_dword v2, v91, s[34:35] offset:9216
+.Ln_b_done9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_b_done10
+        v_mul_f32 v92, v92, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted10
+        v_mul_f32 v92, v92, v62
+.Ln_b_unweighted10:
+        global_store_dword v2, v92, s[34:35] offset:10240
+.Ln_b_done10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_b_done11
+        v_mul_f32 v93, v93, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted11
+        v_mul_f32 v93, v93, v63
+.Ln_b_unweighted11:
+        global_store_dword v2, v93, s[34:35] offset:11264
+.Ln_b_done11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_b_done12
+        v_mul_f32 v94, v94, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted12
+        v_mul_f32 v94, v94, v64
+.Ln_b_unweighted12:
+        global_store_dword v2, v94, s[34:35] offset:12288
+.Ln_b_done12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_b_done13
+        v_mul_f32 v95, v95, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted13
+        v_mul_f32 v95, v95, v65
+.Ln_b_unweighted13:
+        global_store_dword v2, v95, s[34:35] offset:13312
+.Ln_b_done13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_b_done14
+        v_mul_f32 v96, v96, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted14
+        v_mul_f32 v96, v96, v66
+.Ln_b_unweighted14:
+        global_store_dword v2, v96, s[34:35] offset:14336
+.Ln_b_done14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_b_done15
+        v_mul_f32 v97, v97, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted15
+        v_mul_f32 v97, v97, v67
+.Ln_b_unweighted15:
+        global_store_dword v2, v97, s[34:35] offset:15360
+.Ln_b_done15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_b_done16
+        v_mul_f32 v98, v98, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted16
+        v_mul_f32 v98, v98, v68
+.Ln_b_unweighted16:
+        global_store_dword v2, v98, s[34:35] offset:16384
+.Ln_b_done16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_b_done17
+        v_mul_f32 v99, v99, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted17
+        v_mul_f32 v99, v99, v69
+.Ln_b_unweighted17:
+        global_store_dword v2, v99, s[34:35] offset:17408
+.Ln_b_done17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_b_done18
+        v_mul_f32 v100, v100, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted18
+        v_mul_f32 v100, v100, v70
+.Ln_b_unweighted18:
+        global_store_dword v2, v100, s[34:35] offset:18432
+.Ln_b_done18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_b_done19
+        v_mul_f32 v101, v101, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted19
+        v_mul_f32 v101, v101, v71
+.Ln_b_unweighted19:
+        global_store_dword v2, v101, s[34:35] offset:19456
+.Ln_b_done19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_b_done20
+        v_mul_f32 v102, v102, v28
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_b_unweighted20
+        v_mul_f32 v102, v102, v72
+.Ln_b_unweighted20:
+        global_store_dword v2, v102, s[34:35] offset:20480
+.Ln_b_done20:
+.Ln_tile:
+        s_bitcmp1_b32 s15, 2
+        s_cbranch_scc0 .Ln_rotated
+        v_lshlrev_b32 v30, 2, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_r_passed0
+        ds_store_b32 v30, v82 offset:64
+.Ln_r_passed0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_r_passed1
+        ds_store_b32 v30, v83 offset:1088
+.Ln_r_passed1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_r_passed2
+        ds_store_b32 v30, v84 offset:2112
+.Ln_r_passed2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_r_passed3
+        ds_store_b32 v30, v85 offset:3136
+.Ln_r_passed3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_r_passed4
+        ds_store_b32 v30, v86 offset:4160
+.Ln_r_passed4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_r_passed5
+        ds_store_b32 v30, v87 offset:5184
+.Ln_r_passed5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_r_passed6
+        ds_store_b32 v30, v88 offset:6208
+.Ln_r_passed6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_r_passed7
+        ds_store_b32 v30, v89 offset:7232
+.Ln_r_passed7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_r_passed8
+        ds_store_b32 v30, v90 offset:8256
+.Ln_r_passed8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_r_passed9
+        ds_store_b32 v30, v91 offset:9280
+.Ln_r_passed9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_r_passed10
+        ds_store_b32 v30, v92 offset:10304
+.Ln_r_passed10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_r_passed11
+        ds_store_b32 v30, v93 offset:11328
+.Ln_r_passed11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_r_passed12
+        ds_store_b32 v30, v94 offset:12352
+.Ln_r_passed12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_r_passed13
+        ds_store_b32 v30, v95 offset:13376
+.Ln_r_passed13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_r_passed14
+        ds_store_b32 v30, v96 offset:14400
+.Ln_r_passed14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_r_passed15
+        ds_store_b32 v30, v97 offset:15424
+.Ln_r_passed15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_r_passed16
+        ds_store_b32 v30, v98 offset:16448
+.Ln_r_passed16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_r_passed17
+        ds_store_b32 v30, v99 offset:17472
+.Ln_r_passed17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_r_passed18
+        ds_store_b32 v30, v100 offset:18496
+.Ln_r_passed18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_r_passed19
+        ds_store_b32 v30, v101 offset:19520
+.Ln_r_passed19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_r_passed20
+        ds_store_b32 v30, v102 offset:20544
+.Ln_r_passed20:
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        // s36 W/2, s39 its bytes; s37 the row (t >> s38), its entry's position, then the angle row's bytes: position * W * 4
+        s_lshr_b32 s36, s13, 1
+        s_lshl_b32 s39, s36, 2
+        s_lshr_b32 s37, s61, s38
+        s_lshl_b32 s37, s37, 4
+        s_add_u32 s42, s42, s37
+        s_addc_u32 s43, s43, 0
+        s_load_dword s37, s[42:43], 0x8
+        s_wait_kmcnt 0x0
+        s_mul_i32 s37, s37, s13
+        s_lshl_b32 s37, s37, 2
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_r_done0
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 0, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v82, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v82, v51, v50, vcc_lo
+        global_store_dword v2, v82, s[4:5] offset:0
+.Ln_r_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_r_done1
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 256, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v83, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v83, v51, v50, vcc_lo
+        global_store_dword v2, v83, s[4:5] offset:1024
+.Ln_r_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_r_done2
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 512, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v84, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v84, v51, v50, vcc_lo
+        global_store_dword v2, v84, s[4:5] offset:2048
+.Ln_r_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_r_done3
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 768, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v85, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v85, v51, v50, vcc_lo
+        global_store_dword v2, v85, s[4:5] offset:3072
+.Ln_r_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_r_done4
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 1024, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v86, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v86, v51, v50, vcc_lo
+        global_store_dword v2, v86, s[4:5] offset:4096
+.Ln_r_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_r_done5
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 1280, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v87, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v87, v51, v50, vcc_lo
+        global_store_dword v2, v87, s[4:5] offset:5120
+.Ln_r_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_r_done6
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 1536, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v88, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v88, v51, v50, vcc_lo
+        global_store_dword v2, v88, s[4:5] offset:6144
+.Ln_r_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_r_done7
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 1792, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v89, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v89, v51, v50, vcc_lo
+        global_store_dword v2, v89, s[4:5] offset:7168
+.Ln_r_done7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_r_done8
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 2048, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v90, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v90, v51, v50, vcc_lo
+        global_store_dword v2, v90, s[4:5] offset:8192
+.Ln_r_done8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_r_done9
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 2304, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v91, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v91, v51, v50, vcc_lo
+        global_store_dword v2, v91, s[4:5] offset:9216
+.Ln_r_done9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_r_done10
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 2560, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v92, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v92, v51, v50, vcc_lo
+        global_store_dword v2, v92, s[4:5] offset:10240
+.Ln_r_done10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_r_done11
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 2816, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v93, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v93, v51, v50, vcc_lo
+        global_store_dword v2, v93, s[4:5] offset:11264
+.Ln_r_done11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_r_done12
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 3072, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v94, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v94, v51, v50, vcc_lo
+        global_store_dword v2, v94, s[4:5] offset:12288
+.Ln_r_done12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_r_done13
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 3328, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v95, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v95, v51, v50, vcc_lo
+        global_store_dword v2, v95, s[4:5] offset:13312
+.Ln_r_done13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_r_done14
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 3584, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v96, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v96, v51, v50, vcc_lo
+        global_store_dword v2, v96, s[4:5] offset:14336
+.Ln_r_done14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_r_done15
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 3840, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v97, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v97, v51, v50, vcc_lo
+        global_store_dword v2, v97, s[4:5] offset:15360
+.Ln_r_done15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_r_done16
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 4096, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v98, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v98, v51, v50, vcc_lo
+        global_store_dword v2, v98, s[4:5] offset:16384
+.Ln_r_done16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_r_done17
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 4352, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v99, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v99, v51, v50, vcc_lo
+        global_store_dword v2, v99, s[4:5] offset:17408
+.Ln_r_done17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_r_done18
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 4608, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v100, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v100, v51, v50, vcc_lo
+        global_store_dword v2, v100, s[4:5] offset:18432
+.Ln_r_done18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_r_done19
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 4864, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v101, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v101, v51, v50, vcc_lo
+        global_store_dword v2, v101, s[4:5] offset:19456
+.Ln_r_done19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_r_done20
+        // v40 e, v43 its partner, v44 the pair i
+        v_add_nc_u32 v40, 5120, v0
+        v_add_nc_u32 v41, s36, v40
+        v_subrev_nc_u32 v42, s36, v40
+        v_cmp_gt_u32 vcc_lo, s36, v40
+        v_cndmask_b32 v43, v42, v41, vcc_lo
+        v_cndmask_b32 v44, v42, v40, vcc_lo
+        v_lshlrev_b32 v43, 2, v43
+        ds_load_b32 v45, v43 offset:64
+        v_lshlrev_b32 v44, 2, v44
+        v_add_nc_u32 v44, s37, v44
+        v_add_nc_u32 v31, s39, v44
+        global_load_dword v46, v44, s[40:41]
+        global_load_dword v47, v31, s[40:41]
+        s_wait_dscnt 0x0
+        s_wait_loadcnt 0x0
+        // own * c, partner * s: a*c - b*s below the half, b*c + a*s above
+        v_mul_f32 v48, v102, v46
+        v_mul_f32 v49, v45, v47
+        v_sub_f32 v50, v48, v49
+        v_add_f32 v51, v48, v49
+        v_cndmask_b32 v102, v51, v50, vcc_lo
+        global_store_dword v2, v102, s[4:5] offset:20480
+.Ln_r_done20:
+.Ln_rotated:
+        s_bitcmp1_b32 s15, 3
+        s_cbranch_scc0 .Ln_pooled
+        // s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54
+        s_lshr_b32 s48, s61, s38
+        s_lshl_b32 s49, 1, s38
+        s_sub_u32 s49, s49, 1
+        s_and_b32 s49, s61, s49
+        s_load_dwordx2 s[42:43], s[0:1], 0x60
+        s_wait_kmcnt 0x0
+        s_lshl_b32 s48, s48, 4
+        s_load_dwordx4 s[52:55], s[42:43], s48
+        s_wait_kmcnt 0x0
+        s_lshr_b32 s50, s54, 4
+        s_lshl_b32 s50, s50, 2
+        s_load_dword s51, s[52:53], s50
+        s_wait_kmcnt 0x0
+        // pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, two bytes each
+        s_and_b32 s50, s54, 15
+        s_lshl_b32 s51, s51, 4
+        s_or_b32 s51, s51, s50
+        s_mul_i32 s56, s51, s46
+        s_mul_hi_u32 s57, s51, s46
+        s_mul_i32 s50, s49, s13
+        s_add_u32 s50, s50, s47
+        s_lshl_b32 s50, s50, 1
+        s_add_u32 s56, s56, s50
+        s_addc_u32 s57, s57, 0
+        s_add_u32 s56, s44, s56
+        s_addc_u32 s57, s45, s57
+        v_lshlrev_b32 v30, 1, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_p_done0
+        v_cvt_f16_f32 v40, v82
+        global_store_short v30, v40, s[56:57] offset:0
+.Ln_p_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_p_done1
+        v_cvt_f16_f32 v41, v83
+        global_store_short v30, v41, s[56:57] offset:512
+.Ln_p_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_p_done2
+        v_cvt_f16_f32 v42, v84
+        global_store_short v30, v42, s[56:57] offset:1024
+.Ln_p_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_p_done3
+        v_cvt_f16_f32 v43, v85
+        global_store_short v30, v43, s[56:57] offset:1536
+.Ln_p_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_p_done4
+        v_cvt_f16_f32 v44, v86
+        global_store_short v30, v44, s[56:57] offset:2048
+.Ln_p_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_p_done5
+        v_cvt_f16_f32 v45, v87
+        global_store_short v30, v45, s[56:57] offset:2560
+.Ln_p_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_p_done6
+        v_cvt_f16_f32 v46, v88
+        global_store_short v30, v46, s[56:57] offset:3072
+.Ln_p_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_p_done7
+        v_cvt_f16_f32 v47, v89
+        global_store_short v30, v47, s[56:57] offset:3584
+.Ln_p_done7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_p_done8
+        v_cvt_f16_f32 v48, v90
+        global_store_short v30, v48, s[56:57] offset:4096
+.Ln_p_done8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_p_done9
+        v_cvt_f16_f32 v49, v91
+        global_store_short v30, v49, s[56:57] offset:4608
+.Ln_p_done9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_p_done10
+        v_cvt_f16_f32 v50, v92
+        global_store_short v30, v50, s[56:57] offset:5120
+.Ln_p_done10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_p_done11
+        v_cvt_f16_f32 v51, v93
+        global_store_short v30, v51, s[56:57] offset:5632
+.Ln_p_done11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_p_done12
+        v_cvt_f16_f32 v52, v94
+        global_store_short v30, v52, s[56:57] offset:6144
+.Ln_p_done12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_p_done13
+        v_cvt_f16_f32 v53, v95
+        global_store_short v30, v53, s[56:57] offset:6656
+.Ln_p_done13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_p_done14
+        v_cvt_f16_f32 v54, v96
+        global_store_short v30, v54, s[56:57] offset:7168
+.Ln_p_done14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_p_done15
+        v_cvt_f16_f32 v55, v97
+        global_store_short v30, v55, s[56:57] offset:7680
+.Ln_p_done15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_p_done16
+        v_cvt_f16_f32 v56, v98
+        global_store_short v30, v56, s[56:57] offset:8192
+.Ln_p_done16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_p_done17
+        v_cvt_f16_f32 v57, v99
+        global_store_short v30, v57, s[56:57] offset:8704
+.Ln_p_done17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_p_done18
+        v_cvt_f16_f32 v58, v100
+        global_store_short v30, v58, s[56:57] offset:9216
+.Ln_p_done18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_p_done19
+        v_cvt_f16_f32 v59, v101
+        global_store_short v30, v59, s[56:57] offset:9728
+.Ln_p_done19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_p_done20
+        v_cvt_f16_f32 v60, v102
+        global_store_short v30, v60, s[56:57] offset:10240
+.Ln_p_done20:
+.Ln_pooled:
+        // the tile: lane q of the first W / 8 converts values 8q .. 8q + 7 of the last stored segment
+        s_cmp_eq_u64 s[22:23], 0
+        s_cbranch_scc1 .Ln_end
+        v_lshlrev_b32 v30, 2, v0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_passed0
+        ds_store_b32 v30, v82 offset:64
+.Ln_passed0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_passed1
+        ds_store_b32 v30, v83 offset:1088
+.Ln_passed1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_passed2
+        ds_store_b32 v30, v84 offset:2112
+.Ln_passed2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_passed3
+        ds_store_b32 v30, v85 offset:3136
+.Ln_passed3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_passed4
+        ds_store_b32 v30, v86 offset:4160
+.Ln_passed4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_passed5
+        ds_store_b32 v30, v87 offset:5184
+.Ln_passed5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_passed6
+        ds_store_b32 v30, v88 offset:6208
+.Ln_passed6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_passed7
+        ds_store_b32 v30, v89 offset:7232
+.Ln_passed7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_passed8
+        ds_store_b32 v30, v90 offset:8256
+.Ln_passed8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_passed9
+        ds_store_b32 v30, v91 offset:9280
+.Ln_passed9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_passed10
+        ds_store_b32 v30, v92 offset:10304
+.Ln_passed10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_passed11
+        ds_store_b32 v30, v93 offset:11328
+.Ln_passed11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_passed12
+        ds_store_b32 v30, v94 offset:12352
+.Ln_passed12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_passed13
+        ds_store_b32 v30, v95 offset:13376
+.Ln_passed13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_passed14
+        ds_store_b32 v30, v96 offset:14400
+.Ln_passed14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_passed15
+        ds_store_b32 v30, v97 offset:15424
+.Ln_passed15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_passed16
+        ds_store_b32 v30, v98 offset:16448
+.Ln_passed16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_passed17
+        ds_store_b32 v30, v99 offset:17472
+.Ln_passed17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_passed18
+        ds_store_b32 v30, v100 offset:18496
+.Ln_passed18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_passed19
+        ds_store_b32 v30, v101 offset:19520
+.Ln_passed19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_passed20
+        ds_store_b32 v30, v102 offset:20544
+.Ln_passed20:
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait -1
+        s_lshr_b32 s24, s13, 3
+        s_wait_dscnt 0x0
+        // s25 segment t's place: (t >> 4) * 32 W + (t & 15) * 16
+        s_lshr_b32 s25, s61, 4
+        s_lshl_b32 s26, s13, 5
+        s_mul_i32 s25, s25, s26
+        s_and_b32 s26, s61, 15
+        s_lshl_b32 s26, s26, 4
+        s_add_u32 s25, s25, s26
+        // pass 0: lane q = 0 + the lane converts values 8q .. 8q + 7 where q < W / 8
+        v_add_nc_u32 v29, 0, v0
+        v_cmp_gt_u32 vcc_lo, s24, v29
+        s_and_saveexec_b32 s19, vcc_lo
+        s_cbranch_execz .Ln_tile_passed0
+        v_lshlrev_b32 v30, 5, v29
+        ds_load_b128 v[32:35], v30 offset:64
+        ds_load_b128 v[36:39], v30 offset:80
+        // value 8q's place: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256
+        v_lshrrev_b32 v31, 4, v29
+        v_lshlrev_b32 v31, 12, v31
+        v_bfe_u32 v40, v29, 1, 3
+        v_lshl_add_u32 v31, v40, 9, v31
+        v_and_b32 v40, 1, v29
+        v_lshl_add_u32 v31, v40, 8, v31
+        v_add_nc_u32 v31, s25, v31
+        s_wait_dscnt 0x0
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f16_f32 v41, v34
+        v_cvt_f16_f32 v42, v33
+        v_cvt_f16_f32 v43, v35
+        v_cvt_f16_f32 v44, v36
+        v_cvt_f16_f32 v45, v38
+        v_cvt_f16_f32 v46, v37
+        v_cvt_f16_f32 v47, v39
+        v_pack_b32_f16 v48, v40, v41
+        v_pack_b32_f16 v49, v42, v43
+        v_pack_b32_f16 v50, v44, v45
+        v_pack_b32_f16 v51, v46, v47
+        global_store_dwordx4 v31, v[48:51], s[22:23]
+.Ln_tile_passed0:
+        s_mov_b32 exec_lo, s19
+        // pass 1: lane q = 256 + the lane converts values 8q .. 8q + 7 where q < W / 8
+        v_add_nc_u32 v29, 256, v0
+        v_cmp_gt_u32 vcc_lo, s24, v29
+        s_and_saveexec_b32 s19, vcc_lo
+        s_cbranch_execz .Ln_tile_passed1
+        v_lshlrev_b32 v30, 5, v29
+        ds_load_b128 v[32:35], v30 offset:64
+        ds_load_b128 v[36:39], v30 offset:80
+        // value 8q's place: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256
+        v_lshrrev_b32 v31, 4, v29
+        v_lshlrev_b32 v31, 12, v31
+        v_bfe_u32 v40, v29, 1, 3
+        v_lshl_add_u32 v31, v40, 9, v31
+        v_and_b32 v40, 1, v29
+        v_lshl_add_u32 v31, v40, 8, v31
+        v_add_nc_u32 v31, s25, v31
+        s_wait_dscnt 0x0
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f16_f32 v41, v34
+        v_cvt_f16_f32 v42, v33
+        v_cvt_f16_f32 v43, v35
+        v_cvt_f16_f32 v44, v36
+        v_cvt_f16_f32 v45, v38
+        v_cvt_f16_f32 v46, v37
+        v_cvt_f16_f32 v47, v39
+        v_pack_b32_f16 v48, v40, v41
+        v_pack_b32_f16 v49, v42, v43
+        v_pack_b32_f16 v50, v44, v45
+        v_pack_b32_f16 v51, v46, v47
+        global_store_dwordx4 v31, v[48:51], s[22:23]
+.Ln_tile_passed1:
+        s_mov_b32 exec_lo, s19
+        // pass 2: lane q = 512 + the lane converts values 8q .. 8q + 7 where q < W / 8
+        v_add_nc_u32 v29, 512, v0
+        v_cmp_gt_u32 vcc_lo, s24, v29
+        s_and_saveexec_b32 s19, vcc_lo
+        s_cbranch_execz .Ln_tile_passed2
+        v_lshlrev_b32 v30, 5, v29
+        ds_load_b128 v[32:35], v30 offset:64
+        ds_load_b128 v[36:39], v30 offset:80
+        // value 8q's place: (q >> 4) * 4096 + ((q >> 1) & 7) * 512 + (q & 1) * 256
+        v_lshrrev_b32 v31, 4, v29
+        v_lshlrev_b32 v31, 12, v31
+        v_bfe_u32 v40, v29, 1, 3
+        v_lshl_add_u32 v31, v40, 9, v31
+        v_and_b32 v40, 1, v29
+        v_lshl_add_u32 v31, v40, 8, v31
+        v_add_nc_u32 v31, s25, v31
+        s_wait_dscnt 0x0
+        // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f16_f32 v41, v34
+        v_cvt_f16_f32 v42, v33
+        v_cvt_f16_f32 v43, v35
+        v_cvt_f16_f32 v44, v36
+        v_cvt_f16_f32 v45, v38
+        v_cvt_f16_f32 v46, v37
+        v_cvt_f16_f32 v47, v39
+        v_pack_b32_f16 v48, v40, v41
+        v_pack_b32_f16 v49, v42, v43
+        v_pack_b32_f16 v50, v44, v45
+        v_pack_b32_f16 v51, v46, v47
+        global_store_dwordx4 v31, v[48:51], s[22:23]
+.Ln_tile_passed2:
+        s_mov_b32 exec_lo, s19
+.Ln_end:
+        s_endpgm

@@ -538,6 +538,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         // **Gemma 4's own programs** (ADR-0016 amendment of 2026-12-02, slice 5); its products are
         // the dense engine's.
         "gemma4-norm" => (kernels::gemma4::norm(), "gemma4_norm_gfx1201_v1.s"),
+        "gemma4-norm-wide" => (
+            kernels::gemma4::norm_wide(),
+            "gemma4_norm_wide_gfx1201_v1.s",
+        ),
         "gemma4-gelu-gate" => (
             kernels::gemma4::gelu_gate(),
             "gemma4_gelu_gate_gfx1201_v1.s",
@@ -1367,6 +1371,7 @@ const EVERY: &[(&str, &str)] = &[
     ("stream-ple-conv", "stream_ple_conv"),
     ("stream-attention", "stream_attention"),
     ("gemma4-norm", "gemma4_norm"),
+    ("gemma4-norm-wide", "gemma4_norm_wide"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     (
         "gemma4-attention-tiled-sliding",
@@ -1388,6 +1393,14 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-q16-kv1",
         "gemma4_attention_tiled_full_q16_kv1",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q32-kv16",
+        "gemma4_attention_tiled_sliding_q32_kv16",
+    ),
+    (
+        "gemma4-attention-tiled-full-q32-kv4",
+        "gemma4_attention_tiled_full_q32_kv4",
     ),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
@@ -2934,6 +2947,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::NORM_WIDEST),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_NORM_WIDEST",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::NORM_WIDE_WIDEST),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_NORM_WIDE_WIDEST",
         },
         HostConstant {
             generated: u64::from(kernels::gemma4::GELU_THREADS),

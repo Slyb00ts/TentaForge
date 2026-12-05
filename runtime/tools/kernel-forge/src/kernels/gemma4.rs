@@ -20,6 +20,40 @@ pub const NORM_THREADS: u32 = 256;
 /// 1,536). A narrower segment skips the lane's values past its own, so its sums and its order are a narrower
 /// program's.
 pub const NORM_WIDEST: u32 = 3840;
+/// The widest segment the wide norm takes: twenty-one values a lane (Gemma 4 31B's width of 5,376). Its own program,
+/// so the narrower models keep the norm's eleven granules.
+pub const NORM_WIDE_WIDEST: u32 = 5376;
+
+/// **Where a norm program holds a lane's values**: the widest segment it takes, the first register of the lane's values
+/// and the first of the output's values the add reads (the weights are at `v52` in both).
+#[derive(Clone, Copy)]
+struct NormLayout {
+    widest: u32,
+    values: u32,
+    adds: u32,
+}
+
+impl NormLayout {
+    /// The values a lane holds at the widest segment.
+    const fn lanes(self) -> u32 {
+        self.widest / NORM_THREADS
+    }
+}
+
+/// The norm's: `v[8:22]` the values, `v[52:66]` the weights, `v[67:81]` the added output; eleven granules.
+const NORM_NARROW: NormLayout = NormLayout {
+    widest: NORM_WIDEST,
+    values: 8,
+    adds: 67,
+};
+
+/// The wide norm's: `v[82:102]` the values (above every register another stage takes), `v[52:72]` the weights (the pool's
+/// conversions reach `v60` once the weights are read), `v[103:123]` the added output; sixteen granules.
+const NORM_WIDE: NormLayout = NormLayout {
+    widest: NORM_WIDE_WIDEST,
+    values: 82,
+    adds: 103,
+};
 /// Threads of the GELU gate's workgroup: one value a lane.
 pub const GELU_THREADS: u32 = 256;
 
@@ -37,7 +71,7 @@ fn barrier(out: &mut Source) {
 /// where no weight is given). Under the add flag the result is added into the output (`h += norm(x) · w`); where a
 /// scale is given the output is then multiplied by it (`layer_output_scale`). Kernel arguments: the output (`0x00`),
 /// the input (`0x08`), the weight of `W` values or 0 (`0x10`), the scale's address or 0 (`0x18`), the segments
-/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 3,840), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
+/// (`0x20`), `W` (`0x24`, a multiple of 256 up to 3,840; [`norm_wide`]'s to 5,376), ε's bits (`0x28`), the flags (`0x2c`, bit 0 add, bit 1
 /// a second norm), `W` as binary32 (`0x30`), the half-precision tile's address or 0 (`0x38`), and the second norm's
 /// weight or 0 (`0x40`) and output (`0x48`), and the rotary's (bit 2; never with a tile or a second norm): the
 /// resident angle table (`0x50`, a row a position), `log2` of the segments a row (`0x58`) and the row table
@@ -72,9 +106,25 @@ fn barrier(out: &mut Source) {
 /// `0, 2, 1, 3, 4, 6, 5, 7`). The stored values pass through the group segment so that one lane writes eight
 /// neighbours: the norm's own reduction order is unchanged.
 pub fn norm() -> String {
+    norm_program(NORM_NARROW, "gemma4_norm_gfx1201_v1.s")
+}
+
+/// **The wide norm**: [`norm`]'s program for segments up to [`NORM_WIDE_WIDEST`] (the 31B's hidden row), its lane's
+/// values and the added output in registers above the narrow program's, so [`norm`] keeps its eleven granules. Its
+/// arithmetic is [`norm`]'s, instruction for instruction.
+pub fn norm_wide() -> String {
+    norm_program(NORM_WIDE, "gemma4_norm_wide_gfx1201_v1.s")
+}
+
+/// The norm's program over `layout`, written to `file`.
+#[allow(clippy::too_many_lines)]
+fn norm_program(layout: NormLayout, file: &str) -> String {
     let mut out = Source::new(
-        "gemma4_norm_gfx1201_v1.s",
-        "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to 3840), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
+        file,
+        &format!(
+            "Project-owned gfx1201 root-mean-square norm of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a segment of W values (a multiple of 256 up to {}), each lane's squares in ascending order, the wave's by the ds_swizzle xor butterfly, the eight waves' by a fixed tree, r = 1 / sqrt(sum / W + eps) by the IEEE division over v_sqrt_f32, (x * r) * w or x * r, written or added into the output, then multiplied by a scale where one is given; a second norm of the stored segment where one is asked, and the half-precision tile of the last stored where one is given; denormals kept.",
+            layout.widest
+        ),
     );
     out.comment("s61 the workgroup's segment of its block: the chain's blocks of 128 bytes taken in turn while the");
     out.comment("segment lies past a block's segments and its flag bit 4 says another block follows (s[0:1] moved to it)");
@@ -129,19 +179,19 @@ pub fn norm() -> String {
     out.label(".Ln_input_placed");
     out.line("s_lshr_b32 s18, s13, 8");
     out.comment("every load of the norm issued before one wait: the lane's values, its weights and the output it adds into");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+    for j in 0..layout.lanes() {
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_fetched{j}"));
         out.line(&format!(
             "global_load_dword v{}, v7, s[6:7] offset:{}",
-            NORM_VALUES + j,
+            layout.values + j,
             1024 * j
         ));
         out.label(&format!(".Ln_fetched{j}"));
     }
-    norm_fetch(&mut out, "a", "s[8:9]", Some("s[4:5]"));
+    norm_fetch(&mut out, layout, "a", "s[8:9]", Some("s[4:5]"));
     out.line("s_wait_loadcnt 0x0");
-    norm_reduce(&mut out, "a", 0);
+    norm_reduce(&mut out, layout, "a", 0);
     out.line("s_cmp_eq_u64 s[10:11], 0");
     out.line("s_cselect_b32 s20, 0, 1");
     out.line("s_cmp_eq_u64 s[10:11], 0");
@@ -149,29 +199,29 @@ pub fn norm() -> String {
     out.line("s_load_dword s21, s[10:11], 0x0");
     out.line("s_wait_kmcnt 0x0");
     out.label(".Ln_no_scale");
-    norm_apply(&mut out, "a", "s[8:9]", "s[4:5]", true);
+    norm_apply(&mut out, layout, "a", "s[8:9]", "s[4:5]", true);
     out.comment("the second norm of the stored segment, its wave sums in their own words");
     out.line("s_bitcmp1_b32 s15, 1");
     out.line("s_cbranch_scc0 .Ln_tile");
-    norm_fetch(&mut out, "b", "s[32:33]", None);
+    norm_fetch(&mut out, layout, "b", "s[32:33]", None);
     out.line("s_wait_loadcnt 0x0");
-    norm_reduce(&mut out, "b", NORM_SECOND_SUMS);
-    norm_apply(&mut out, "b", "s[32:33]", "s[34:35]", false);
+    norm_reduce(&mut out, layout, "b", NORM_SECOND_SUMS);
+    norm_apply(&mut out, layout, "b", "s[32:33]", "s[34:35]", false);
     out.label(".Ln_tile");
-    norm_rotary(&mut out);
-    norm_pool(&mut out);
+    norm_rotary(&mut out, layout);
+    norm_pool(&mut out, layout);
     out.comment(
         "the tile: lane q of the first W / 8 converts values 8q .. 8q + 7 of the last stored segment",
     );
     out.line("s_cmp_eq_u64 s[22:23], 0");
     out.line("s_cbranch_scc1 .Ln_end");
     out.line("v_lshlrev_b32 v30, 2, v0");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+    for j in 0..layout.lanes() {
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_passed{j}"));
         out.line(&format!(
             "ds_store_b32 v30, v{} offset:{}",
-            NORM_VALUES + j,
+            layout.values + j,
             NORM_TILE_BYTES + 1024 * j
         ));
         out.label(&format!(".Ln_passed{j}"));
@@ -187,7 +237,7 @@ pub fn norm() -> String {
     out.line("s_lshl_b32 s26, s26, 4");
     out.line("s_add_u32 s25, s25, s26");
     // a pass of the workgroup's lanes converts 256 runs of eight; W / 8 runs past 2,048
-    for pass in 0..NORM_WIDEST.div_ceil(8 * NORM_THREADS) {
+    for pass in 0..layout.widest.div_ceil(8 * NORM_THREADS) {
         out.comment(&format!(
             "pass {pass}: lane q = {} + the lane converts values 8q .. 8q + 7 where q < W / 8",
             pass * NORM_THREADS
@@ -239,16 +289,16 @@ pub fn norm() -> String {
 /// `b = e + W/2` where `e < W/2`, else `b·c + a·s` with `a = e − W/2`, each product and the sum rounded once; the
 /// cosine and sine of pair `i` at `i` and `W/2 + i` of the angle table's row of the position that row `t >> s38` of
 /// the row table names.
-fn norm_rotary(out: &mut Source) {
+fn norm_rotary(out: &mut Source, layout: NormLayout) {
     out.line("s_bitcmp1_b32 s15, 2");
     out.line("s_cbranch_scc0 .Ln_rotated");
     out.line("v_lshlrev_b32 v30, 2, v0");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+    for j in 0..layout.lanes() {
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_r_passed{j}"));
         out.line(&format!(
             "ds_store_b32 v30, v{} offset:{}",
-            NORM_VALUES + j,
+            layout.values + j,
             NORM_TILE_BYTES + 1024 * j
         ));
         out.label(&format!(".Ln_r_passed{j}"));
@@ -265,8 +315,8 @@ fn norm_rotary(out: &mut Source) {
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mul_i32 s37, s37, s13");
     out.line("s_lshl_b32 s37, s37, 2");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
-        let value = NORM_VALUES + j;
+    for j in 0..layout.lanes() {
+        let value = layout.values + j;
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_r_done{j}"));
         out.comment("v40 e, v43 its partner, v44 the pair i");
@@ -303,7 +353,7 @@ fn norm_rotary(out: &mut Source) {
 /// **The stored segment into the paged pool** (flag bit 3): the address of the segment's row and head in the pool,
 /// each lane's values rounded by `v_cvt_f16_f32` (to nearest, ties to even: `tenta_quant`'s `f32_to_fp16` for every
 /// finite value) and stored as halves.
-fn norm_pool(out: &mut Source) {
+fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_bitcmp1_b32 s15, 3");
     out.line("s_cbranch_scc0 .Ln_pooled");
     out.comment("s48 the row (t >> s38), s49 its head; the row's entry: its seat's table row s[52:53], its position s54");
@@ -334,10 +384,14 @@ fn norm_pool(out: &mut Source) {
     out.line("s_add_u32 s56, s44, s56");
     out.line("s_addc_u32 s57, s45, s57");
     out.line("v_lshlrev_b32 v30, 1, v0");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+    for j in 0..layout.lanes() {
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_p_done{j}"));
-        out.line(&format!("v_cvt_f16_f32 v{}, v{}", 40 + j, NORM_VALUES + j));
+        out.line(&format!(
+            "v_cvt_f16_f32 v{}, v{}",
+            40 + j,
+            layout.values + j
+        ));
         out.line(&format!(
             "global_store_short v30, v{}, s[56:57] offset:{}",
             40 + j,
@@ -348,25 +402,25 @@ fn norm_pool(out: &mut Source) {
     out.label(".Ln_pooled");
 }
 
-/// The lane's values of the norm: `v[8:15]`.
-const NORM_VALUES: u32 = 8;
-/// The lane's weights: `v[52:66]`, above every register the program's other
-/// stages hold while the weights are read, since the lane's values `v[8:22]` reach past where they began at a width
-/// of 2,048 (the pool's conversions reach `v54` once the weights are read).
+/// The lane's weights, in both layouts: above every register the program's other stages hold while the weights are read.
 const NORM_WEIGHTS: u32 = 52;
-/// The output's values the add reads: `v[67:81]`, loaded beside the lane's values and weights.
-const NORM_ADDS: u32 = 67;
 /// The group segment's words of the second norm's wave sums, past the first's.
 pub const NORM_SECOND_SUMS: u32 = 32;
 /// Where the stored segment passes to the tile in the group segment, past both norms' wave sums.
 pub const NORM_TILE_BYTES: u32 = 64;
 
-/// **One norm's loads issued, none waited on**: the lane's weights into `v[52:66]` where a weight is given and, where
-/// `output` is given and the add flag is set, the output's values the add reads into `v[67:81]`. The caller waits once
+/// **One norm's loads issued, none waited on**: the lane's weights into `v[52:72]` where a weight is given and, where
+/// `output` is given and the add flag is set, the output's values the add reads into `v[103:123]`. The caller waits once
 /// for these and the values the norm reads, so the lane's loads are in flight together.
-fn norm_fetch(out: &mut Source, stage: &str, weight_address: &str, output: Option<&str>) {
+fn norm_fetch(
+    out: &mut Source,
+    layout: NormLayout,
+    stage: &str,
+    weight_address: &str,
+    output: Option<&str>,
+) {
     out.line("v_lshlrev_b32 v29, 2, v0");
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
+    for j in 0..layout.lanes() {
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_fetched{j}"));
         out.line(&format!("s_cmp_eq_u64 {weight_address}, 0"));
@@ -382,7 +436,7 @@ fn norm_fetch(out: &mut Source, stage: &str, weight_address: &str, output: Optio
             out.line(&format!("s_cbranch_scc0 .Ln_{stage}_fetched{j}"));
             out.line(&format!(
                 "global_load_dword v{}, v2, {output} offset:{}",
-                NORM_ADDS + j,
+                layout.adds + j,
                 1024 * j
             ));
         }
@@ -393,11 +447,11 @@ fn norm_fetch(out: &mut Source, stage: &str, weight_address: &str, output: Optio
 /// **One norm's `r` into `v28`**: the squares of the lane's values (already in its registers) added in ascending
 /// order, the wave's by the xor butterfly, the eight waves' through the group segment at `sums` by the fixed tree,
 /// then `r = 1 / sqrt(sum / W + eps)`.
-fn norm_reduce(out: &mut Source, stage: &str, sums: u32) {
+fn norm_reduce(out: &mut Source, layout: NormLayout, stage: &str, sums: u32) {
     let (sum, scratch) = (24, 25);
     out.line(&format!("v_mov_b32 v{sum}, 0"));
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
-        let value = NORM_VALUES + j;
+    for j in 0..layout.lanes() {
+        let value = layout.values + j;
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_loaded{j}"));
         out.line(&format!("v_mul_f32 v{scratch}, v{value}, v{value}"));
@@ -450,9 +504,16 @@ fn norm_reduce(out: &mut Source, stage: &str, sums: u32) {
 
 /// **One norm's values stored** (its weights and the output's values fetched by [`norm_fetch`]): each `(x · r) · w`
 /// (`x · r` where the weight's address is 0); where `full`, added into the output under the add flag and multiplied by the scale where one is given.
-fn norm_apply(out: &mut Source, stage: &str, weight_address: &str, output: &str, full: bool) {
-    for j in 0..(NORM_WIDEST / NORM_THREADS) {
-        let (value, weight) = (NORM_VALUES + j, NORM_WEIGHTS + j);
+fn norm_apply(
+    out: &mut Source,
+    layout: NormLayout,
+    stage: &str,
+    weight_address: &str,
+    output: &str,
+    full: bool,
+) {
+    for j in 0..layout.lanes() {
+        let (value, weight) = (layout.values + j, NORM_WEIGHTS + j);
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_done{j}"));
         out.line(&format!("v_mul_f32 v{value}, v{value}, v28"));
@@ -463,7 +524,10 @@ fn norm_apply(out: &mut Source, stage: &str, weight_address: &str, output: &str,
         if full {
             out.line("s_bitcmp1_b32 s15, 0");
             out.line(&format!("s_cbranch_scc0 .Ln_{stage}_written{j}"));
-            out.line(&format!("v_add_f32 v{value}, v{}, v{value}", NORM_ADDS + j));
+            out.line(&format!(
+                "v_add_f32 v{value}, v{}, v{value}",
+                layout.adds + j
+            ));
             out.label(&format!(".Ln_{stage}_written{j}"));
             out.line("s_cmp_eq_u32 s20, 0");
             out.line(&format!("s_cbranch_scc1 .Ln_{stage}_store{j}"));

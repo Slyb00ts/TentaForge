@@ -30,6 +30,8 @@ const NORM_BLOCKS: usize = 3;
 const NORM_KERNARG_BYTES: u16 = (NORM_BLOCK_BYTES * NORM_BLOCKS) as u16;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 3840;
+/// The widest segment the wide norm takes (the 31B's hidden row): its own program, so the norm keeps eleven granules.
+pub(crate) const GEMMA4_NORM_WIDE_WIDEST: u64 = 5376;
 /// The GELU gate's argument block and workgroup.
 const GELU_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
@@ -94,13 +96,20 @@ pub(crate) enum Gemma4Kernel {
     /// layers' (sixteen heads over one key head), a pool row of 2,048 halves.
     AttentionTiledSlidingQ16Kv8,
     AttentionTiledFullQ16Kv1,
+    /// The norm of segments past [`GEMMA4_NORM_WIDEST`] up to [`GEMMA4_NORM_WIDE_WIDEST`] (the 31B's hidden row): the
+    /// norm's program with its lane's values in higher registers.
+    NormWide,
+    /// The 31B's sliding layers' attention (thirty-two heads over sixteen key heads, a window of 1,024) and its full
+    /// layers' (thirty-two heads over four key heads), a pool row of 4,096 halves.
+    AttentionTiledSlidingQ32Kv16,
+    AttentionTiledFullQ32Kv4,
     /// The final logit soft-cap of a sampled row (ABI 71, ADR-0016 amendment of 2026-12-02 decision 8):
     /// `tenta_numerics::tenta_soft_cap` in place, before the row's sampled pick.
     SoftCap,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -125,6 +134,9 @@ impl Gemma4Kernel {
         Self::AttentionTiledFullKv2,
         Self::AttentionTiledSlidingQ16Kv8,
         Self::AttentionTiledFullQ16Kv1,
+        Self::NormWide,
+        Self::AttentionTiledSlidingQ32Kv16,
+        Self::AttentionTiledFullQ32Kv4,
         Self::SoftCap,
     ];
 
@@ -165,19 +177,21 @@ impl Gemma4Kernel {
             return program.threads();
         }
         match self {
-            Self::Norm => GEMMA4_NORM_THREADS as u16,
+            Self::Norm | Self::NormWide => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
-            | Self::AttentionTiledSlidingQ16Kv8 => {
+            | Self::AttentionTiledSlidingQ16Kv8
+            | Self::AttentionTiledSlidingQ32Kv16 => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
             }
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
-            | Self::AttentionTiledFullQ16Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
+            | Self::AttentionTiledFullQ16Kv1
+            | Self::AttentionTiledFullQ32Kv4 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -199,7 +213,7 @@ impl Gemma4Kernel {
             Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
             Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
-            Self::Norm => NORM_KERNARG_BYTES,
+            Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
@@ -209,7 +223,9 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingKv2
             | Self::AttentionTiledFullKv2
             | Self::AttentionTiledSlidingQ16Kv8
-            | Self::AttentionTiledFullQ16Kv1 => TILED_KERNARG_BYTES,
+            | Self::AttentionTiledFullQ16Kv1
+            | Self::AttentionTiledSlidingQ32Kv16
+            | Self::AttentionTiledFullQ32Kv4 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -221,16 +237,19 @@ impl Gemma4Kernel {
         }
         match self {
             Self::Norm => 64 + 4 * GEMMA4_NORM_WIDEST as u32,
+            Self::NormWide => 64 + 4 * GEMMA4_NORM_WIDE_WIDEST as u32,
             // a workgroup's values on their way to the tile
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // the walk's exchange of partial scores, then the fold, in the same bytes
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
-            | Self::AttentionTiledFullQ16Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
+            | Self::AttentionTiledFullQ16Kv1
+            | Self::AttentionTiledFullQ32Kv4 => GEMMA4_FULL_GROUP_SEGMENT,
             // the sliding walk's fold
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
-            | Self::AttentionTiledSlidingQ16Kv8 => GEMMA4_SLIDING_GROUP_SEGMENT,
+            | Self::AttentionTiledSlidingQ16Kv8
+            | Self::AttentionTiledSlidingQ32Kv16 => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -239,6 +258,7 @@ impl Gemma4Kernel {
     pub(super) fn source_ir(self) -> [u8; 24] {
         let name: &[u8] = match self {
             Self::Norm => b"tf.gemma4.norm",
+            Self::NormWide => b"tf.gemma4.norm_wide",
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
@@ -249,6 +269,8 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullKv2 => b"tf.gemma4.att_full2",
             Self::AttentionTiledSlidingQ16Kv8 => b"tf.gemma4.att_s16k8",
             Self::AttentionTiledFullQ16Kv1 => b"tf.gemma4.att_f16k1",
+            Self::AttentionTiledSlidingQ32Kv16 => b"tf.gemma4.att_s32k16",
+            Self::AttentionTiledFullQ32Kv4 => b"tf.gemma4.att_f32k4",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -268,6 +290,7 @@ impl Gemma4Kernel {
         }
         match self {
             Self::Norm => emitter.emit_gemma4_norm(),
+            Self::NormWide => emitter.emit_gemma4_norm_wide(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
@@ -280,6 +303,10 @@ impl Gemma4Kernel {
                 emitter.emit_gemma4_attention_tiled_sliding_q16_kv8()
             }
             Self::AttentionTiledFullQ16Kv1 => emitter.emit_gemma4_attention_tiled_full_q16_kv1(),
+            Self::AttentionTiledSlidingQ32Kv16 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q32_kv16()
+            }
+            Self::AttentionTiledFullQ32Kv4 => emitter.emit_gemma4_attention_tiled_full_q32_kv4(),
             _ => unreachable!("a dense program is built above"),
         }
     }
@@ -334,8 +361,18 @@ pub(crate) struct NormArguments {
 }
 
 impl NormArguments {
+    /// **The program these arguments run**: the norm up to [`GEMMA4_NORM_WIDEST`], the wide norm past it.
+    pub(crate) const fn kernel(&self) -> Gemma4Kernel {
+        if self.width as u64 > GEMMA4_NORM_WIDEST {
+            Gemma4Kernel::NormWide
+        } else {
+            Gemma4Kernel::Norm
+        }
+    }
+
     /// # Errors
-    /// No segment, a width that is not a multiple of 256 up to [`GEMMA4_NORM_WIDEST`], or rows past 32-bit offsets.
+    /// No segment, a width that is not a multiple of 256 up to [`GEMMA4_NORM_WIDE_WIDEST`], or rows past 32-bit
+    /// offsets.
     pub(crate) fn new(
         out: u64,
         x: u64,
@@ -347,10 +384,10 @@ impl NormArguments {
         if segments == 0
             || width == 0
             || !width.is_multiple_of(GEMMA4_NORM_THREADS)
-            || width > GEMMA4_NORM_WIDEST
+            || width > GEMMA4_NORM_WIDE_WIDEST
         {
             return Err(Gemma4ArgumentError(
-                "a Gemma 4 norm of no segment or of a width not a multiple of 256 up to 3840",
+                "a Gemma 4 norm of no segment or of a width not a multiple of 256 up to 5376",
             ));
         }
         below_offsets(
@@ -545,6 +582,15 @@ impl NormArguments {
         if norms.is_empty() || norms.len() > NORM_BLOCKS {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm chain of no norm or of more than three",
+            ));
+        }
+        // (a chain runs the norm's program: the head norms, never a wide segment)
+        if norms
+            .iter()
+            .any(|norm| norm.width as u64 > GEMMA4_NORM_WIDEST)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm chain of a segment past the norm's width",
             ));
         }
         let mut arguments = Vec::with_capacity(usize::from(NORM_KERNARG_BYTES));
@@ -1126,6 +1172,8 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullKv2 => (8, 2, None, 1024),
             Self::AttentionTiledSlidingQ16Kv8 => (16, 8, Some(1024), 2048),
             Self::AttentionTiledFullQ16Kv1 => (16, 1, None, 2048),
+            Self::AttentionTiledSlidingQ32Kv16 => (32, 16, Some(1024), 4096),
+            Self::AttentionTiledFullQ32Kv4 => (32, 4, None, 4096),
             _ => return None,
         };
         Some(TiledShape {
@@ -1194,7 +1242,8 @@ mod tests {
         assert_eq!(word(&norm.kernarg(), 0x30), 256.0_f32.to_bits());
         assert!(NormArguments::new(1, 2, None, 1, 2560, 1e-6).is_ok());
         assert!(NormArguments::new(1, 2, None, 1, 3840, 1e-6).is_ok());
-        assert!(NormArguments::new(1, 2, None, 1, 4096, 1e-6).is_err());
+        assert!(NormArguments::new(1, 2, None, 1, 5376, 1e-6).is_ok());
+        assert!(NormArguments::new(1, 2, None, 1, 5632, 1e-6).is_err());
         assert!(NormArguments::new(1, 2, None, 1, 100, 1e-6).is_err());
         assert_eq!(
             GeluArguments::new(1, 2, 3, 257).expect("gelu").workgroups(),
@@ -1230,8 +1279,15 @@ mod tests {
         );
         assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 0).is_err());
         assert!(TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 0, 257).is_err());
-        // E4B's row of two key heads and the 12B's of 2,048 halves are read; a row no program reads is refused
-        for (row_bytes, read) in [(2048, true), (4096, true), (8192, false), (3072, false)] {
+        // E4B's row of two key heads, the 12B's of 2,048 halves and the 31B's of 4,096 are read; a row no program reads
+        // is refused
+        for (row_bytes, read) in [
+            (2048, true),
+            (4096, true),
+            (8192, true),
+            (16384, false),
+            (3072, false),
+        ] {
             let row = PoolPlace { row_bytes, ..place };
             assert_eq!(
                 TiledAttentionRecord::new(0x10, 0x20, row, 0x30, 0, 1).is_ok(),
@@ -1253,6 +1309,8 @@ mod tests {
                 shape(8, 2, None, 1024),
                 shape(16, 8, Some(1024), 2048),
                 shape(16, 1, None, 2048),
+                shape(32, 16, Some(1024), 4096),
+                shape(32, 4, None, 4096),
             ]
             .map(tiled_attention),
             [
@@ -1262,6 +1320,8 @@ mod tests {
                 Some(Gemma4Kernel::AttentionTiledFullKv2),
                 Some(Gemma4Kernel::AttentionTiledSlidingQ16Kv8),
                 Some(Gemma4Kernel::AttentionTiledFullQ16Kv1),
+                Some(Gemma4Kernel::AttentionTiledSlidingQ32Kv16),
+                Some(Gemma4Kernel::AttentionTiledFullQ32Kv4),
             ]
         );
         // a window, a group or a row the table does not hold is no program's
@@ -1270,7 +1330,8 @@ mod tests {
             shape(16, 8, Some(512), 2048),
             shape(16, 2, None, 2048),
             shape(16, 1, None, 4096),
-            shape(32, 16, Some(1024), 4096),
+            shape(32, 16, Some(1024), 2048),
+            shape(32, 8, None, 4096),
         ] {
             assert_eq!(tiled_attention(missing), None, "{missing:?}");
         }

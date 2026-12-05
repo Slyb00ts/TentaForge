@@ -1605,7 +1605,7 @@ impl Gemma4Engine {
         if let Some(offset) = scale {
             args = args.scaled_by(self.constants.va() + offset);
         }
-        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())
     }
 
     /// [`Self::norm`] over `rows` rows of the hidden width that also writes the products' tile of what it stores
@@ -1636,7 +1636,7 @@ impl Gemma4Engine {
         if let Some(offset) = scale {
             args = args.scaled_by(self.constants.va() + offset);
         }
-        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())
     }
 
     fn scale_add(
@@ -2110,7 +2110,7 @@ impl Gemma4Engine {
             self.runner
                 .push_reading(Gemma4Kernel::Norm, workgroups, &chain, place.row)?;
         } else {
-            self.push(Gemma4Kernel::Norm, queries.workgroups(), &queries.kernarg())?;
+            self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
         }
         // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
         let row_bytes = (heads * head * 4) as u64;
@@ -2158,7 +2158,7 @@ impl Gemma4Engine {
         })
         .and_then(|args| args.tiling(tile))
         .map_err(argument)?;
-        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())?;
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
         self.product(gate, gate_out, rows)?;
         // (the up product reads the gate's tile and writes its own buffer)
@@ -2234,7 +2234,7 @@ impl Gemma4Engine {
         })
         .and_then(|args| args.tiling(tile))
         .map_err(argument)?;
-        self.push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())
     }
 }
 

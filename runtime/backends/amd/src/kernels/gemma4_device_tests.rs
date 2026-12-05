@@ -240,6 +240,15 @@ fn the_norm_answers_the_oracle_within_its_tolerance() {
             true,
         ),
         ("an unweighted row of 2,560", None, 2560, 1, false),
+        // the 31B's hidden row: twenty-one values a lane, the widest the program takes
+        (
+            "a row of 5,376, added and scaled (the 31B's hidden)",
+            Some(activations(1, 5376, 37)),
+            5376,
+            1,
+            true,
+        ),
+        ("an unweighted row of 5,376", None, 5376, 1, false),
     ];
     let tokens = 7;
     for (name, w, width, heads, residual) in cases {
@@ -271,7 +280,7 @@ fn the_norm_answers_the_oracle_within_its_tolerance() {
                     args = args.adding().scaled_by(sb.va());
                 }
                 runner
-                    .push(Gemma4Kernel::Norm, args.workgroups(), &args.kernarg())
+                    .push(args.kernel(), args.workgroups(), &args.kernarg())
                     .expect("pushed");
                 runner.flush().expect("ran");
                 out.read_f32(0, count * width).expect("read")
@@ -310,6 +319,78 @@ fn the_norm_answers_the_oracle_within_its_tolerance() {
         );
         assert!(worst <= TOLERANCE, "{name}: {worst:e}");
         assert_eq!(alone_against_batch, 0, "{name}");
+    }
+}
+
+/// **The wide norm answers the norm's bits at every width both take**: segments of 256, 1,536, 2,560 and 3,840 values,
+/// written alone, added and scaled, normed a second time and tiled, through the norm's program and the wide one on the
+/// same arguments. The wide program holds a lane's values and the added output in other registers and nothing else.
+///
+/// **Mutation caught.** A wide lane's value or added output read from the narrow program's register moves the bits.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_wide_norm_answers_the_norms_bits_at_every_width_both_take() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let segments = 19;
+    for width in [256_usize, 1536, 2560, 3840] {
+        let x = activations(segments, width, width as u64);
+        let h = activations(segments, width, 7);
+        let (w, w2) = (activations(1, width, 11), activations(1, width, 13));
+        let (xb, wb, w2b) = (
+            buffer(&context, &floats(&x)),
+            buffer(&context, &floats(&w)),
+            buffer(&context, &floats(&w2)),
+        );
+        let sb = buffer(&context, &floats(&[0.75]));
+        for case in 0..3 {
+            let mut answers = Vec::new();
+            for kernel in [Gemma4Kernel::Norm, Gemma4Kernel::NormWide] {
+                let out = buffer(&context, &floats(&h));
+                let second = buffer(&context, &floats(&vec![0.0; segments * width]));
+                let tile = buffer(
+                    &context,
+                    &vec![0_u8; segments.next_multiple_of(16) * width * 2],
+                );
+                let mut args = NormArguments::new(
+                    out.va(),
+                    xb.va(),
+                    Some(wb.va()),
+                    segments as u64,
+                    width as u64,
+                    1e-6,
+                )
+                .expect("the arguments");
+                if case >= 1 {
+                    args = args.adding().scaled_by(sb.va());
+                }
+                if case == 2 {
+                    args = args
+                        .then_norm(Some(w2b.va()), second.va())
+                        .and_then(|args| args.tiling(tile.va()))
+                        .expect("the second norm and the tile");
+                }
+                runner
+                    .push(kernel, args.workgroups(), &args.kernarg())
+                    .expect("pushed");
+                runner.flush().expect("ran");
+                let bits =
+                    |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+                answers.push((
+                    bits(out.read_f32(0, segments * width).expect("read")),
+                    bits(second.read_f32(0, segments * width).expect("read")),
+                    {
+                        let mut bytes = vec![0_u8; segments.next_multiple_of(16) * width * 2];
+                        tile.read(0, &mut bytes).expect("read");
+                        bytes
+                    },
+                ));
+            }
+            assert!(
+                answers[0] == answers[1],
+                "width {width} case {case}: the wide norm's bits differ"
+            );
+        }
     }
 }
 
@@ -1629,6 +1710,10 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
         .and_then(|block| block.model_shape())
         .expect("the 12B's shape");
     let twelve_rows = KvRows::of(&twelve).expect("the 12B's rows");
+    let thirty_one = tenta_execution_artifact::gemma4_31b_block()
+        .and_then(|block| block.model_shape())
+        .expect("the 31B's shape");
+    let thirty_one_rows = KvRows::of(&thirty_one).expect("the 31B's rows");
     let model = |(name, layers, owning, key_heads, period): Model| {
         let (shape, rows) = layout(layers, owning, key_heads, period);
         (name, shape, rows, 8)
@@ -1645,6 +1730,13 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
             ("12b", twelve, twelve_rows, 16),
             &[0, 1, 5, 6, 11, 17, 23, 46, 47][..],
             (42, 2048),
+        ),
+        // the 31B: thirty-two heads over sixteen sliding key heads and four full, the first layers, the full layers
+        // that share their row, and the last layers of both kinds
+        (
+            ("31b", thirty_one, thirty_one_rows, 32),
+            &[0, 1, 5, 6, 11, 17, 23, 58, 59][..],
+            (55, 4096),
         ),
     ] {
         assert_eq!((rows.rows(), rows.row_elements()), packed, "{name}");

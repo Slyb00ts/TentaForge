@@ -127,12 +127,15 @@ mod gelu_tanh_half;
 mod gemma4_attention_tiled_full;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_q16_kv1;
+mod gemma4_attention_tiled_full_q32_kv4;
 mod gemma4_attention_tiled_sliding;
 mod gemma4_attention_tiled_sliding_kv2;
 mod gemma4_attention_tiled_sliding_q16_kv8;
+mod gemma4_attention_tiled_sliding_q32_kv16;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_norm;
+mod gemma4_norm_wide;
 pub(crate) mod gemma4_program;
 mod gemma4_scale_add;
 mod gemma4_soft_cap;
@@ -683,6 +686,7 @@ pub enum Instruction {
     WhisperRotaryTableProgram,
     // Gemma 4's products (ADR-0016 amendment of 2026-12-02, slice 5).
     Gemma4NormProgram,
+    Gemma4NormWideProgram,
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
     Gemma4AttentionTiledFullProgram,
@@ -690,6 +694,8 @@ pub enum Instruction {
     Gemma4AttentionTiledFullKv2Program,
     Gemma4AttentionTiledSlidingQ16Kv8Program,
     Gemma4AttentionTiledFullQ16Kv1Program,
+    Gemma4AttentionTiledSlidingQ32Kv16Program,
+    Gemma4AttentionTiledFullQ32Kv4Program,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
     Gemma4SoftCapProgram,
@@ -7558,6 +7564,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_norm::program());
                 return Ok(());
             }
+            Instruction::Gemma4NormWideProgram => {
+                output.extend_from_slice(&gemma4_norm_wide::program());
+                return Ok(());
+            }
             Instruction::Gemma4GeluGateProgram => {
                 output.extend_from_slice(&gemma4_gelu_gate::program());
                 return Ok(());
@@ -7584,6 +7594,14 @@ impl Emitter {
             }
             Instruction::Gemma4AttentionTiledFullQ16Kv1Program => {
                 output.extend_from_slice(&gemma4_attention_tiled_full_q16_kv1::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionTiledSlidingQ32Kv16Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_sliding_q32_kv16::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionTiledFullQ32Kv4Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_full_q32_kv4::program());
                 return Ok(());
             }
             Instruction::Gemma4GatherProgram => {
@@ -9026,6 +9044,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Norm)
     }
 
+    /// **Gemma 4: the wide norm**, segments up to 5,376 (the 31B's hidden row).
+    pub fn emit_gemma4_norm_wide(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::NormWide)
+    }
+
     /// **Gemma 4: the GELU-tanh gate in binary32.**
     pub fn emit_gemma4_gelu_gate(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
@@ -9062,6 +9085,21 @@ impl Emitter {
     /// **Gemma 4: the 12B's full layers' attention, sixteen heads over one key head, every seat of a wave.**
     pub fn emit_gemma4_attention_tiled_full_q16_kv1(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFullQ16Kv1)
+    }
+
+    /// **Gemma 4: the 31B's sliding layers' attention, thirty-two heads over sixteen key heads, every seat of a wave.**
+    pub fn emit_gemma4_attention_tiled_sliding_q32_kv16(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionTiledSlidingQ32Kv16,
+        )
+    }
+
+    /// **Gemma 4: the 31B's full layers' attention, thirty-two heads over four key heads, every seat of a wave.**
+    pub fn emit_gemma4_attention_tiled_full_q32_kv4(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFullQ32Kv4)
     }
 
     /// **Gemma 4: the `Q6_K` table rows gathered by token, scaled.**
@@ -10407,6 +10445,10 @@ fn gemma4_norm_program() -> [Instruction; 1] {
     [Instruction::Gemma4NormProgram]
 }
 
+fn gemma4_norm_wide_program() -> [Instruction; 1] {
+    [Instruction::Gemma4NormWideProgram]
+}
+
 fn gemma4_gelu_gate_program() -> [Instruction; 1] {
     [Instruction::Gemma4GeluGateProgram]
 }
@@ -10433,6 +10475,14 @@ fn gemma4_attention_tiled_sliding_q16_kv8_program() -> [Instruction; 1] {
 
 fn gemma4_attention_tiled_full_q16_kv1_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionTiledFullQ16Kv1Program]
+}
+
+fn gemma4_attention_tiled_sliding_q32_kv16_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledSlidingQ32Kv16Program]
+}
+
+fn gemma4_attention_tiled_full_q32_kv4_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledFullQ32Kv4Program]
 }
 
 fn gemma4_gather_program() -> [Instruction; 1] {
