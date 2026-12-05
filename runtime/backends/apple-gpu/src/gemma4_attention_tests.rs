@@ -75,23 +75,38 @@ fn layout(layers: usize, owning: usize, key_heads: usize) -> (ModelShape, KvRows
 /// every one owning its keys and values, sixteen query heads, a sliding layer's eight key heads of 256 under a window of
 /// 1,024, a full layer's one key head of 512.
 fn layout_12b(layers: usize) -> (ModelShape, KvRows) {
+    layout_large(layers, 16, (8, 1))
+}
+
+/// **The 31B's layout**: as [`layout_12b`] with thirty-two query heads over a sliding layer's sixteen key heads and a
+/// full layer's four.
+fn layout_31b(layers: usize) -> (ModelShape, KvRows) {
+    layout_large(layers, 32, (16, 4))
+}
+
+/// A large Gemma 4's layout: `query_heads`, and the sliding and full layers' key heads.
+fn layout_large(
+    layers: usize,
+    query_heads: usize,
+    (sliding_heads, full_heads): (usize, usize),
+) -> (ModelShape, KvRows) {
     let (mut shape, _) = layout(layers, layers, 1);
     let sliding = AttentionWidths {
-        kv_elements: 8 * 256,
+        kv_elements: sliding_heads * 256,
         head_dim: 256,
         rotated_pairs: 128,
         window: Some(1024),
     };
     let full = AttentionWidths {
-        kv_elements: 512,
+        kv_elements: full_heads * 512,
         head_dim: 512,
         rotated_pairs: 128,
         window: None,
     };
     let windowed: Vec<bool> = (0..layers).map(|layer| layer % 6 != 5).collect();
-    shape.query_heads = 16;
-    shape.kv_heads = 8;
-    shape.kv_elements = 8 * 256;
+    shape.query_heads = query_heads;
+    shape.kv_heads = sliding_heads;
+    shape.kv_elements = (sliding_heads * 256).max(full_heads * 512);
     shape.kv_layout = Some(KvLayout::new(&windowed, layers, sliding, full).expect("the layout"));
     let rows = KvRows::of(&shape).expect("the rows");
     (shape, rows)
@@ -101,7 +116,7 @@ fn layout_12b(layers: usize) -> (ModelShape, KvRows) {
 #[derive(Clone, Copy, Debug)]
 struct Reading {
     place: RowPlace,
-    /// The query heads (E2B's eight, the 12B's sixteen).
+    /// The query heads (E2B's eight, the 12B's sixteen, the 31B's thirty-two).
     heads: usize,
     key_heads: usize,
     head: usize,
@@ -445,13 +460,16 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
     let (two_heads, two_rows) = layout(35, 15, 2);
     let (large, large_rows) = layout_12b(12);
+    let (largest, largest_rows) = layout_31b(12);
     // E2B's one key head at every kind of layer, then two key heads (a threadgroup a key head of the one-row runs), then
-    // the 12B's sixteen query heads over eight sliding key heads and over one full key head
+    // the 12B's sixteen query heads over eight sliding key heads and over one full key head, and the 31B's thirty-two
+    // over sixteen and over four
     for (shape, rows, layer) in [0_usize, 1, 4, 13, 14, 15, 19]
         .map(|layer| (&shape, &rows, layer))
         .into_iter()
         .chain([0_usize, 4, 19].map(|layer| (&two_heads, &two_rows, layer)))
         .chain([0_usize, 1, 5, 6, 11].map(|layer| (&large, &large_rows, layer)))
+        .chain([0_usize, 5, 11].map(|layer| (&largest, &largest_rows, layer)))
     {
         let kv = shape.layer_kv(layer).expect("an attention layer");
         let reading = reading(shape, rows, layer);
@@ -469,7 +487,7 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
         let buffers = PoolBuffers::new(&opened.device, &pool);
         let (mut worst_relative, mut moved) = (0.0_f64, 0);
         // the 12B's window of 1,024: a run across its first edge too
-        let past_window = (reading.heads == 16).then_some((2, 1015, 1040));
+        let past_window = (reading.heads >= 16).then_some((2, 1015, 1040));
         for (index, run) in RUNS.into_iter().chain(past_window).enumerate() {
             let q = queries(run.2 - run.1 + 1, reading, (layer * 10 + index) as u64 + 1);
             let (got, differing) = three_roads(opened, (&pool, &buffers), reading, run, &q);

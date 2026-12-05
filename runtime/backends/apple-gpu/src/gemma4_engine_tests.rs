@@ -34,6 +34,7 @@ use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
 const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
+const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 
 /// The seats of the engines that batch, and the positions each seat's window holds.
 const SEATS: usize = 3;
@@ -148,7 +149,13 @@ impl Image {
         Self::kept(&IMAGE, MODEL_12B)
     }
 
-    /// The sliding layers' window (E2B's and E4B's 512, the 12B's 1,024).
+    /// The 31B image, as [`Self::get`].
+    fn g31b() -> Option<&'static Self> {
+        static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+        Self::kept(&IMAGE, MODEL_31B)
+    }
+
+    /// The sliding layers' window (E2B's and E4B's 512, the 12B's and the 31B's 1,024).
     fn sliding_window(&self) -> usize {
         self.metadata
             .gemma4
@@ -532,6 +539,14 @@ fn a_12b_lone_decode_row_runs_its_own_order() {
     lone_decode_row_runs_its_own_order(image);
 }
 
+/// [`a_gemma4_lone_decode_row_runs_its_own_order`] on the 31B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::g31b() else { return };
+    lone_decode_row_runs_its_own_order(image);
+}
+
 fn lone_decode_row_runs_its_own_order(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
@@ -678,6 +693,14 @@ fn a_12b_rows_bits_do_not_depend_on_the_pass() {
     rows_bits_do_not_depend_on_the_pass(image);
 }
 
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on the 31B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::g31b() else { return };
+    rows_bits_do_not_depend_on_the_pass(image);
+}
+
 fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
@@ -802,6 +825,14 @@ fn an_e4b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
 #[ignore = "opens the Metal device"]
 fn a_12b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     let Some(image) = Image::g12b() else { return };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 31B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g31b() else { return };
     rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
 }
 
@@ -998,6 +1029,25 @@ fn gemma4_12b_answers_its_device_classs_golden_digests() {
             "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
         ));
         golden_digests(device, image, ("gemma4-12b", lone), class, &file);
+    }
+}
+
+/// [`gemma4_e2b_answers_its_device_classs_golden_digests`] on the 31B, against `gemma4-31b-digests-apple-<class>.txt`
+/// and `gemma4-31b-lone-row-digests-apple-<class>.txt`.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_answers_its_device_classs_golden_digests() {
+    let Some(image) = Image::g31b() else { return };
+    let Opened { device, .. } = &open!();
+    let class = crate::capability::opened_device_class().expect("a device with matrix units");
+    for (lone, name) in [
+        (false, "gemma4-31b-digests"),
+        (true, "gemma4-31b-lone-row-digests"),
+    ] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
+        ));
+        golden_digests(device, image, ("gemma4-31b", lone), class, &file);
     }
 }
 
