@@ -880,6 +880,13 @@ impl DenseEngine {
         let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
         // a streamed pass's carry, the set's last
         let carry_slot = slot(19);
+        // `--diagnostics gemma4-layers`: the rows a pass answers after each layer's two stages, read back after it
+        let layers_on = tenta_execution_artifact::gemma4_layers::on()
+            && !verify
+            && !headless
+            && chain.is_none();
+        let mut layers_slot: Option<usize> = None;
+        let mut layer_values: Option<Vec<f32>> = None;
         let outcome = (|| -> AppleResult<(PassOutcome, f64)> {
             let rows_of = |elements: usize| (elements * count * 4).max(4);
             for (role, bytes) in [
@@ -929,6 +936,20 @@ impl DenseEngine {
             if let Some(buffer) = carry.take() {
                 set.push(buffer);
             }
+            if layers_on {
+                set.push(
+                    device.allocate(
+                        (layer_count
+                            * tenta_execution_artifact::gemma4_layers::STAGES
+                            * answered
+                            * hidden
+                            * 4)
+                        .max(4),
+                    )?,
+                );
+                layers_slot = Some(set.len() - 1);
+            }
+            let layers_slot = layers_slot;
 
             let this: &Self = self;
             let program = this.gemma4()?;
@@ -1403,12 +1424,44 @@ impl DenseEngine {
                         std::mem::swap(&mut hidden_slot, &mut spare_slot);
                     }};
                 }
+                // `--diagnostics gemma4-layers`: each answered run's row of the stream after the stage `$stage`
+                macro_rules! capture {
+                    ($stage:expr, $from:expr) => {{
+                        if let Some(target) = layers_slot {
+                            let words = narrow(hidden, "row")?;
+                            let from = $from;
+                            for (run, info) in infos.iter().enumerate() {
+                                let row = if skip_at.is_some_and(|skip| index >= skip) {
+                                    run
+                                } else {
+                                    info.offset + info.count - 1
+                                };
+                                let at = ((index
+                                    * tenta_execution_artifact::gemma4_layers::STAGES
+                                    + $stage)
+                                    * answered
+                                    + run)
+                                    * hidden
+                                    * 4;
+                                batch.encode(move |set| {
+                                    let ([source], [target]) = set.slots([from], [target])?;
+                                    kernels.copy_f32(
+                                        words,
+                                        MetalView::new(source, row * hidden * 4, hidden * 4)?,
+                                        MetalViewMut::new(target, at, hidden * 4)?,
+                                    )
+                                })?;
+                            }
+                        }
+                    }};
+                }
                 post_norm!(
                     &layer.post_attention_norm,
                     None,
                     Some(&layer.feed_forward_norm),
                     Some(layer.gate)
                 );
+                capture!(0, hidden_slot);
                 for (plane, output, convert) in [(layer.gate, gate, true), (layer.up, up, false)] {
                     this.encode_product(
                         &mut batch,
@@ -1448,6 +1501,7 @@ impl DenseEngine {
                     projected,
                     (half_slot, true),
                 )?;
+                capture!(1, projected);
                 // the next layer's attention norm, where the next layer runs over these rows (not at the skip, which
                 // compacts them first)
                 let next_norm = program
@@ -1468,6 +1522,7 @@ impl DenseEngine {
                         next_norm,
                         next_query
                     );
+                    capture!(2, hidden_slot);
                     attention_normed = next_norm.is_some();
                     continue;
                 };
@@ -1522,6 +1577,7 @@ impl DenseEngine {
                     (half_slot, true),
                 )?;
                 post_norm!(post_norm, Some(layer.output_scale), next_norm, next_query);
+                capture!(2, hidden_slot);
                 attention_normed = next_norm.is_some();
             }
             if !stopped && !headless {
@@ -1588,6 +1644,17 @@ impl DenseEngine {
                 return Ok((PassOutcome::Chained(flight), 0.0));
             }
             let gpu_seconds = batch.finish()?.gpu_seconds;
+            if let Some(slot) = layers_slot {
+                layer_values = Some(
+                    set[slot]
+                        .as_bytes()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| f32::from_le_bytes(*word))
+                        .collect(),
+                );
+            }
             if headless {
                 return Ok((
                     PassOutcome::Answered(PassAnswers {
@@ -1608,6 +1675,10 @@ impl DenseEngine {
                 gpu_seconds,
             ))
         })();
+        // the instrument's buffer is the set's last: it goes first, and its rows are written
+        if let Some(slot) = layers_slot.filter(|slot| *slot < set.len()) {
+            set.remove(slot);
+        }
         // the streamed pass's carry and store go back first (the carry is the set's last)
         if streamed && set.len() > carry_slot {
             let buffer = set.remove(carry_slot);
@@ -1638,6 +1709,14 @@ impl DenseEngine {
             None => self.picks = picks,
         }
         self.caches = set;
+        // the instrument's rows are written once every buffer of the engine is back
+        if let Some(values) = layer_values {
+            tenta_execution_artifact::gemma4_layers::record(
+                "apple-gpu",
+                (layer_count, answered, hidden),
+                &values,
+            );
+        }
         self.rows_mode = false;
         self.one_row_pass = false;
         let (answer, gpu_seconds) = outcome?;

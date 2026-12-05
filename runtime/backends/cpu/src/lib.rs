@@ -57,6 +57,9 @@ pub mod executor;
 mod ffi;
 /// The CPU oracle's Gemma 4 products, for the GPU backends' card checks (ADR-0016 amendment of 2026-12-02).
 pub mod gemma4_oracle;
+/// Gemma 4's residual stream layer by layer against another run's (`--diagnostics gemma4-layers`): the switch a host
+/// turns on here reaches the Apple GPU's engine too, which writes through the same module.
+pub use tenta_execution_artifact::gemma4_layers;
 pub mod graph;
 pub mod graph_kernels;
 mod graph_simd;

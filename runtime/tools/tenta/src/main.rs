@@ -613,6 +613,11 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      stage-times  the hybrid engine prints each pass's host time per stage (the
                        products by kind, attention, convolution, delta rule, norms, residuals,
                        head) against the pass's wall
+                     gemma4-layers=<dir>  (the CPU and the Apple GPU) Gemma 4's residual stream after
+                       each layer's attention sum and output, the rows each pass answers, one file a
+                       pass in <dir>
+                     gemma4-layers-against=<dir>  with gemma4-layers, each layer's distance from the
+                       same pass of another run's <dir> (the CPU oracle's), printed
                      serving:
                      verify-width=<rows>  every drafting request verifies runs of <rows> rows
                        (2 to 16: its anchor and rows - 1 proposals), past the round gate and the

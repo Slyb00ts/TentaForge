@@ -382,6 +382,18 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::Path,
         backend: Instrumented::AppleGpu,
     },
+    // Gemma 4's residual stream after each layer's attention sum and output, the rows a pass answers, into <dir>
+    Known {
+        name: "gemma4-layers",
+        takes: Takes::Path,
+        backend: Instrumented::CpuAndAppleGpu,
+    },
+    // with gemma4-layers, each layer's distance from another run's directory of the same passes, printed
+    Known {
+        name: "gemma4-layers-against",
+        takes: Takes::Path,
+        backend: Instrumented::CpuAndAppleGpu,
+    },
 ];
 
 /// One named instrument and what was written after its `=`.

@@ -1011,6 +1011,20 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
             // the CPU's switch here; the Apple GPU's is read with its others below
             Instrumented::CpuAndAppleGpu => match known.name {
                 "stage-times" => tenta_backend_cpu::diagnostics::stage_times(),
+                // one switch for the CPU's engine and the Apple GPU's, which writes through the same module
+                "gemma4-layers" => tenta_backend_cpu::gemma4_layers::enable(
+                    list.text(known.name)
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_default(),
+                    list.text("gemma4-layers-against")
+                        .map(std::path::PathBuf::from),
+                ),
+                "gemma4-layers-against" if list.text("gemma4-layers").is_none() => {
+                    return Err(
+                        "--diagnostics gemma4-layers-against: needs gemma4-layers=<dir>".to_owned(),
+                    );
+                }
+                "gemma4-layers-against" => {}
                 other => return Err(format!("--diagnostics {other}: no CPU instrument")),
             },
             // this binary's own, read where its commands run
@@ -4672,8 +4686,8 @@ mod tests {
             if name == "backend.rs" {
                 let flat_code = &flat;
                 assert_eq!(
-                    cpu, 11,
-                    "the adapter names `tenta_backend_cpu` {cpu} time(s); eleven times cover the test that holds the encoder rows to the CPU's own constants (twice), registration, device, measured provenance, the graph class quota (S4d E1), the graph group it declares (TF-P02-080 S6-A), its registration's largest allocation (TF-P02-026), the operating system's available-memory reading where `/proc/meminfo` does not exist (Windows; the CPU decoder's resident budget, TF-P02-104) and the hybrid engine's `--diagnostics stage-times` switch"
+                    cpu, 12,
+                    "the adapter names `tenta_backend_cpu` {cpu} time(s); twelve times cover the test that holds the encoder rows to the CPU's own constants (twice), registration, device, measured provenance, the graph class quota (S4d E1), the graph group it declares (TF-P02-080 S6-A), its registration's largest allocation (TF-P02-026), the operating system's available-memory reading where `/proc/meminfo` does not exist (Windows; the CPU decoder's resident budget, TF-P02-104) the hybrid engine's `--diagnostics stage-times` switch and Gemma 4's `--diagnostics gemma4-layers` switch"
                 );
                 assert!(
                     flat_code.contains("=> tenta_backend_cpu::diagnostics::stage_times(),"),

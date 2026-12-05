@@ -946,6 +946,20 @@ impl Gemma4Body {
         let (mut query, mut key, mut value) = (Vec::new(), Vec::new(), Vec::new());
         let (mut projected, mut gate, mut up) = (Vec::new(), Vec::new(), Vec::new());
         let mut stopped = false;
+        // `--diagnostics gemma4-layers`: the rows read after each layer's two stages (`gemma4_layers::record`)
+        let mut layer_rows = (tenta_execution_artifact::gemma4_layers::on()
+            && !deciding.is_empty())
+        .then(|| Vec::with_capacity(self.layers.len() * 3 * deciding.len() * hidden));
+        let capture = |state: &[f32], current: &[usize], into: &mut Option<Vec<f32>>| {
+            if let Some(into) = into {
+                for (_, row) in &deciding {
+                    match current.iter().position(|held| held == row) {
+                        Some(place) => into.extend_from_slice(&state[place * hidden..][..hidden]),
+                        None => into.extend(std::iter::repeat_n(f32::NAN, hidden)),
+                    }
+                }
+            }
+        };
         for (ordinal, layer) in self.layers.iter().enumerate() {
             if Some(ordinal) == self.skip_from && self.skip {
                 // decision 7: past the last owning layer only the rows read go on
@@ -1071,6 +1085,7 @@ impl Gemma4Body {
                 &mut [&mut projected],
             )?;
             self.add_normed(&mut state, &projected, &layer.post_attention_norm);
+            capture(&state, &current, &mut layer_rows);
             let normed = self.normed(&state, &layer.feed_forward_norm);
             Self::products(
                 weights,
@@ -1087,6 +1102,7 @@ impl Gemma4Body {
                 }
             });
             Self::products(weights, &[&layer.down], &gate, n, &mut [&mut projected])?;
+            capture(&projected, &current, &mut layer_rows);
             self.add_normed(&mut state, &projected, &layer.post_feed_forward_norm);
             // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added
             if let Some((input_gate, projection, post_norm)) = &layer.per_layer_input {
@@ -1105,6 +1121,14 @@ impl Gemma4Body {
             for value in &mut state {
                 *value *= layer.output_scale;
             }
+            capture(&state, &current, &mut layer_rows);
+        }
+        if let Some(rows) = layer_rows.filter(|_| !stopped) {
+            tenta_execution_artifact::gemma4_layers::record(
+                "cpu",
+                (self.layers.len(), deciding.len(), hidden),
+                &rows,
+            );
         }
         if !stopped && !deciding.is_empty() {
             let places: Vec<usize> = deciding

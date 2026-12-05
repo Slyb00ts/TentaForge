@@ -28,6 +28,8 @@ pub use dflash::*;
 mod dspine;
 pub use dspine::*;
 pub mod dspine_walk;
+/// Gemma 4's residual stream layer by layer against another run's (`--diagnostics gemma4-layers`).
+pub mod gemma4_layers;
 mod mtp;
 pub mod pass_cost;
 pub use mtp::*;
