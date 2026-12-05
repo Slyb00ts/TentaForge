@@ -382,10 +382,28 @@ impl SeatLanes {
         })
     }
 
+    /// **How far a seat's request is promised**, in positions from zero: its full lanes' promise, each counted from
+    /// position zero (a full lane never drops); on a seat of rings alone, the farthest promise past a ring's head.
+    /// Zero for a seat with no promise.
+    pub fn promised_reach(&self, table: &BlockTable, seat: usize) -> CapacityResult<usize> {
+        self.check(seat)?;
+        let (mut full, mut rings) = (None, 0);
+        for lane in 0..self.lanes() {
+            let promised = table.promised(self.region(seat, lane))?;
+            if self.window(lane).is_none() {
+                full = Some(full.unwrap_or(0).max(promised * self.block));
+            } else if promised > 0 {
+                rings = rings.max((promised + self.origin(seat, lane)) * self.block);
+            }
+        }
+        Ok(full.unwrap_or(rings))
+    }
+
     /// **Cuts a seat to `position`** (a rewind, a next turn's shared prefix, an idle seat cut to a kept prefix): every
     /// lane keeps its blocks through `position` where the seat can stand there ([`Self::stands_at`]); otherwise the seat
-    /// is released whole ([`Self::release`]), every lane, and its next step begins at position zero or at a prefix that
-    /// holds its window. A frozen block a lane's cut would end inside is the table's refusal, with no lane cut. Answers
+    /// is released whole ([`Self::release`]), every lane, its promise kept (the request goes on), and its next step
+    /// begins at position zero or at a prefix that holds its window, each lane's promise kept and the reach from zero
+    /// asked on top where the pool gives it now (never a refusal for room). A frozen block a lane's cut would end inside is the table's refusal, with no lane cut. Answers
     /// what the cut did, the row of every lane it touched (in lane order, each to send where its bytes are `Some`, as
     /// `BlockTable::truncate_and_row` answers it) and the blocks that reached the free list. **A cut
     /// below the head a pending mark names** (a step at `position` reads from a tile below it) makes the seat's marks
@@ -399,7 +417,19 @@ impl SeatLanes {
     ) -> CapacityResult<(Rewound, Vec<MappedRow>, usize)> {
         self.check(seat)?;
         if !self.stands_at(seat, position) {
-            let (rows, returned) = self.release(table, seat)?;
+            // **a rewind keeps its request's promise** (only the blocks and heads go): the seat's request goes on, its next
+            // step at position zero or at a prefix that holds its window, promised its reach again from heads at zero. A
+            // release that cleared it left a seated request mapping against room no promise held, and one that kept each
+            // lane's blocks kept a ring promised from its dropped head, short of its reach from zero
+            let reach = self.promised_reach(table, seat)?;
+            // **the blocks and heads go, each lane's promise stays, and the reach from zero is asked on top**: the ask
+            // changes nothing where the pool cannot give it now (`BlockTable::reserve_together`), so the cut never
+            // refuses for room and its rows are always sent; a ring promised short of that reach finds its missing
+            // blocks as any step does (the step's ordinary `BUSY` while the pool drains), never the request's error
+            let (rows, returned) = self.release_lanes(table, seat, false)?;
+            if reach > 0 {
+                let _short = self.reserve(table, seat, reach);
+            }
             return Ok((Rewound::Released, rows, returned));
         }
         // a frozen block a cut ends inside is refused before any lane is cut
@@ -448,13 +478,25 @@ impl SeatLanes {
         table: &mut BlockTable,
         seat: usize,
     ) -> CapacityResult<(Vec<MappedRow>, usize)> {
+        self.release_lanes(table, seat, true)
+    }
+
+    /// [`Self::release`], each lane's promise cleared where `clear` says (a rewind's release keeps it).
+    fn release_lanes(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        clear: bool,
+    ) -> CapacityResult<(Vec<MappedRow>, usize)> {
         self.check(seat)?;
         self.new_generation(seat);
         let mut rows = Vec::with_capacity(self.lanes());
         let mut returned = 0;
         for lane in 0..self.lanes() {
             let region = self.region(seat, lane);
-            table.reserve(region, 0)?;
+            if clear {
+                table.reserve(region, 0)?;
+            }
             let (row, freed) = table.truncate_and_row(region, 0)?;
             rows.push(row);
             returned += freed;

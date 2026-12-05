@@ -28,8 +28,7 @@ pub(crate) struct Gemma4Part {
     pub(super) pending: Vec<Vec<f32>>,
     /// **The marks of each chained pass on the card**, oldest first, each taken at the pass's submit (a mark is its
     /// request's: a seat released or cut below it meanwhile makes it stale), committed once the chain has drained
-    /// ([`NativePrefillEngine::gemma4_complete_chained`]); a synchronous step's that ran while a chain was on the card
-    /// waits with them.
+    /// ([`NativePrefillEngine::gemma4_complete_chained`]).
     pub(super) chained_runs: std::collections::VecDeque<Vec<tenta_pool_runtime::LaneMark>>,
     /// **A ring's drop that failed after its pass's effect** (decision 3): the pass's answers stood, and every later step
     /// is refused by name before any effect, since the card's table rows may no longer be the host's.
@@ -40,8 +39,8 @@ pub(crate) struct Gemma4Part {
 }
 
 /// **The most rows one seat of a ring writes and has not committed at once** (ADR-0069 amendment of 2026-12-05,
-/// decision 4): a prompt is stepped in pieces of a wave ([`NativePrefillEngine::gemma4_prefill_span`]), each committed
-/// before the next, so `W` is a wave's rows.
+/// decision 4): a prompt word is one piece of a wave at most ([`NativePrefillEngine::gemma4_prefill_span`] refuses a
+/// wider one by name), so `W` is a wave's rows.
 pub(crate) const GEMMA4_RING_ROWS: usize = GEMMA4_WAVE_ROWS;
 
 /// **The chained steps a seat with a ring runs before its chain is drained** (`C` of the amendment's decision 4: one
@@ -123,6 +122,7 @@ impl NativePrefillEngine {
         let regions = sequences
             .checked_mul(lanes.lanes().len())
             .ok_or_else(|| io::Error::other("a Gemma 4 pool's regions past the address space"))?;
+        let pool = lane_pool(pool, lanes.lanes().len())?;
         // **a pool of ring lanes holds no store below the card before the roads carry its lanes** (the series' roads
         // commit: the seat and prefix images, the staged gap by lane): its host store and disk tier are not cut
         let budget = if lanes.lanes().len() > 1 {
@@ -363,10 +363,9 @@ impl NativePrefillEngine {
         let stepped = self.gemma4_prepare(runs)?;
         // **the pass's marks, taken before it runs** (decision 3: a mark is its request's; one the pass does not commit
         // is dropped with it)
-        let marks = self.take_marks(
-            runs.iter()
-                .map(|&(seat, _, first, _)| (seat.index(), first)),
-        );
+        let marks = self.take_marks(runs.iter().map(|&(seat, tokens, first, read)| {
+            (seat.index(), next_pass_first(first, tokens.len(), read))
+        }));
         let view = self.gemma4_view();
         // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
         let mut staged = match self
@@ -402,15 +401,9 @@ impl NativePrefillEngine {
             .flat_map(|(seat, ..)| self.lane_regions(seat.index()))
             .collect();
         self.pool.note_stepped(&seats);
-        // **the pass committed: its seats' rings drop below what it read** (decision 3), where no chained pass on the
-        // card still reads the rows a drop moves; otherwise its marks wait with the chain's
-        if self.gemma4_chained_in_flight() == 0 {
-            self.drop_after_effect(marks);
-        } else if !marks.is_empty()
-            && let ProgramPart::Gemma4(part) = &mut self.program
-        {
-            part.chained_runs.push_back(marks);
-        }
+        // **the pass committed: its seats' rings drop below what it read** (decision 3): the program refuses a step while
+        // a chained pass is on the card (`Gemma4Engine::step_drawn`), so no pass in flight reads a row a drop moves
+        self.drop_after_effect(marks);
         Ok(answered)
     }
 
@@ -421,9 +414,9 @@ impl NativePrefillEngine {
             .collect()
     }
 
-    /// **The marks of a pass's runs `(seat, first)`** (decision 3: no pass after it reads below the tile of its first row
-    /// less the window, and a rewind stands at its first row at least), taken as the pass is put to the card; none on a
-    /// pool of one lane.
+    /// **The marks of a pass's runs `(seat, next)`**, `next` the first row of the pass after it ([`next_pass_first`];
+    /// decision 3: no pass after it reads below the tile of that row less the window), taken as the pass is put to the
+    /// card; none on a pool of one lane.
     pub(super) fn take_marks(
         &mut self,
         runs: impl Iterator<Item = (usize, usize)>,
@@ -823,32 +816,23 @@ impl NativePrefillEngine {
         let seat = self.active_sequence;
         self.admit_unfrozen(seat.index(), base)?;
         let began = std::time::Instant::now();
-        // **a seat of ring lanes writes its prompt in pieces of a wave** (decision 4), each committed before the next:
-        // where the waves are cut changes no row's bits (`wave_ends`)
-        // (a seat of one lane, or a prompt of no token, is one step: the program's own answer for either)
-        if self.pool.lanes.lanes() == 1 || tokens.is_empty() {
-            let read = if decide {
-                RowsRead::Last
-            } else {
-                RowsRead::None
-            };
-            let mut rows = self.gemma4_step(&[(seat, tokens, base, read)])?;
-            return Ok((rows.pop().flatten(), began.elapsed()));
+        // **a ring's prompt word is one piece** (decision 4): a word wider than a ring's `W` is the host's composition
+        // error, refused by name before any effect (`INVALID`, never the room's `BUSY`): pieces committed one by one
+        // would drop the rings below the word's base, where the host's retry of a later piece's wait cannot stand
+        if self.pool.lanes.lanes() > 1 && tokens.len() > GEMMA4_RING_ROWS {
+            return Err(io::Error::other(
+                crate::plugin::AmdPluginRefusal::MalformedStepPayload(
+                    "a Gemma 4 prompt word wider than its rings' piece",
+                ),
+            ));
         }
-        let piece = GEMMA4_RING_ROWS;
-        let mut last = None;
-        let pieces = tokens.chunks(piece).count();
-        for (index, chunk) in tokens.chunks(piece).enumerate() {
-            let read = if decide && index + 1 == pieces {
-                RowsRead::Last
-            } else {
-                RowsRead::None
-            };
-            let at = base + index * piece;
-            let mut rows = self.gemma4_step(&[(seat, chunk, at, read)])?;
-            last = rows.pop().flatten();
-        }
-        Ok((last, began.elapsed()))
+        let read = if decide {
+            RowsRead::Last
+        } else {
+            RowsRead::None
+        };
+        let mut rows = self.gemma4_step(&[(seat, tokens, base, read)])?;
+        Ok((rows.pop().flatten(), began.elapsed()))
     }
 
     /// **[`Self::decode_step_logits_into`] for Gemma 4**: one token at `position` of the selected seat, its row into
@@ -1041,18 +1025,41 @@ impl NativePrefillEngine {
     }
 }
 
+/// **Where a run's mark stands** (decision 3: the first row of the pass after it that may read the seat): a prompt
+/// piece of several rows is followed at its end, since no road gives a written prompt piece back; a verify run (every
+/// row read) may be rolled back to its own first row; a decode row (one row, chained or not) stays at its own row, since
+/// a chained round settled into staging may be given up and its position stepped again (the one row `R` counts in `C`).
+/// A mark at a prompt piece's own first row held its ring a whole piece past the window, past `R`.
+pub(super) const fn next_pass_first(first: usize, rows: usize, read: RowsRead) -> usize {
+    match read {
+        RowsRead::None | RowsRead::Last if rows > 1 => first + rows,
+        _ => first,
+    }
+}
+
+/// **A pool asked in positions, as lane positions** (ADR-0069 amendment of 2026-12-05, decision 2): the host prices a
+/// position at every row, and a block of a pool of `lanes` lanes holds one lane's rows (a lane is `g` rows, every lane
+/// as wide, so a whole position is `lanes` lane positions); the same bytes are `lanes` times the positions. A fit reads
+/// its blocks from the card at the lane's own size, and a whole pool is every region's blocks: both as asked. One lane
+/// is the pool as asked.
+///
+/// # Errors
+///
+/// A figure past the address space.
+pub(super) fn lane_pool(pool: KvPoolSize, lanes: usize) -> io::Result<KvPoolSize> {
+    match pool {
+        KvPoolSize::Positions(positions) => positions
+            .checked_mul(lanes.max(1))
+            .map(KvPoolSize::Positions)
+            .ok_or_else(|| {
+                io::Error::other("a Gemma 4 pool's lane positions past the address space")
+            }),
+        other => Ok(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    /// **A Gemma 4 step over the staged seat reads the tier through the stage window in that order**: the room road and
-    /// the rows (whose staged row is written through the window, `staged_or`) first, the pass's tier runs taken after
-    /// them, and the program's step handed the reads, its pool readers each naming the row it reads (a load of
-    /// `kv_stage::stage_marks`). The bits against a resident run are the card test's
-    /// (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`).
-    ///
-    /// **Mutation caught:** the tier's runs taken before the rows are mapped (a stale or missing staged row), the step
-    /// handed no reads, or any pool reader, not only the first of a kernel, that names no row (an ungated read of the
-    /// window): a dispatch handed the pool's address by a plain push, or the key/value write or the attention pushed
-    /// plainly anywhere.
     /// **A ring's marks are their passes', and their drop never takes a pass's answers** (the review's Medium of the
     /// engine commit): a chained pass's marks are taken at its submit and kept with it until the chain drains, a
     /// synchronous step's before it runs; the drop after the passes' effect answers no error (a stale mark drops
@@ -1094,6 +1101,14 @@ mod tests {
             .find("self.drop_after_effect(marks);")
             .expect("the drop");
         assert!(marked < ran && ran < dropped);
+        // **a ring's prompt word is one piece**: a wider word is refused by name before its step
+        let span = body("fn gemma4_prefill_span(");
+        let refused = span
+            .find("tokens.len() > GEMMA4_RING_ROWS")
+            .expect("a wide word refused");
+        let stepped = span.find("self.gemma4_step(").expect("the step");
+        assert!(refused < stepped);
+        assert!(!span.contains("tokens.chunks("));
         let complete = body("fn gemma4_complete_chained(");
         assert!(
             complete
@@ -1115,6 +1130,16 @@ mod tests {
         assert!(prepare.contains("&part.ring_fault"));
     }
 
+    /// **A Gemma 4 step over the staged seat reads the tier through the stage window in that order**: the room road and
+    /// the rows (whose staged row is written through the window, `staged_or`) first, the pass's tier runs taken after
+    /// them, and the program's step handed the reads, its pool readers each naming the row it reads (a load of
+    /// `kv_stage::stage_marks`). The bits against a resident run are the card test's
+    /// (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`).
+    ///
+    /// **Mutation caught:** the tier's runs taken before the rows are mapped (a stale or missing staged row), the step
+    /// handed no reads, or any pool reader, not only the first of a kernel, that names no row (an ungated read of the
+    /// window): a dispatch handed the pool's address by a plain push, or the key/value write or the attention pushed
+    /// plainly anywhere.
     #[test]
     fn a_gemma4_step_over_the_staged_seat_reads_the_tier_after_its_rows_are_mapped() {
         let source = include_str!("gemma4_program.rs");
@@ -1246,5 +1271,60 @@ mod tests {
         ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);
+    }
+
+    /// **A pool asked in positions is the same bytes in lane positions** (the probe of 2026-12-05: the 12B with rings
+    /// on cut 4,223 blocks of a lane, a twenty-first of the bytes the host priced, and refused 8 clients of 2K by 429):
+    /// `lanes` times the positions, a fit and a whole pool as asked, one lane unchanged; and the lanes of every closed
+    /// Gemma 4 shape are equally wide, so a whole position is that many lane positions.
+    ///
+    /// **Mutation caught:** the positions passed through (the probe's pool), or scaled for one lane.
+    #[test]
+    fn a_pool_asked_in_positions_is_the_same_bytes_in_lane_positions() {
+        use super::KvPoolSize;
+        assert_eq!(
+            super::lane_pool(KvPoolSize::Positions(67_568), 21).expect("scaled"),
+            KvPoolSize::Positions(67_568 * 21)
+        );
+        assert_eq!(
+            super::lane_pool(KvPoolSize::Positions(67_568), 1).expect("one lane"),
+            KvPoolSize::Positions(67_568)
+        );
+        assert_eq!(
+            super::lane_pool(KvPoolSize::FitDevice, 21).expect("a fit"),
+            KvPoolSize::FitDevice
+        );
+        assert_eq!(
+            super::lane_pool(KvPoolSize::Whole, 21).expect("whole"),
+            KvPoolSize::Whole
+        );
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            let rows = tenta_pool_runtime::KvRows::of(&shape).expect("rows");
+            let lanes = rows.lanes();
+            assert!(
+                lanes
+                    .lanes()
+                    .iter()
+                    .all(|lane| lane.rows.len() == lanes.width())
+            );
+            assert_eq!(lanes.width() * lanes.lanes().len(), rows.rows());
+        }
+    }
+
+    /// **A prompt piece's mark is its end; a decode row's and a verify's their own first row** (the 32-client probe of
+    /// 2026-12-05: a prompt piece marked at its own first row held its ring a piece past `R`, and every later piece
+    /// waited for room; a decode row marked at its end fenced the model at 8 clients, a settled round given up and its
+    /// position stepped again reading a tile its ring had dropped).
+    ///
+    /// **Mutation caught:** a prompt piece marked at its own first row, a decode row or a verify marked past it.
+    #[test]
+    fn a_runs_mark_is_the_first_row_of_the_pass_after_it() {
+        use tenta_schedule::shared_kv::RowsRead;
+        assert_eq!(super::next_pass_first(512, 256, RowsRead::None), 768);
+        assert_eq!(super::next_pass_first(768, 256, RowsRead::Last), 1_024);
+        assert_eq!(super::next_pass_first(2_048, 1, RowsRead::Last), 2_048);
+        assert_eq!(super::next_pass_first(2_048, 1, RowsRead::None), 2_048);
+        assert_eq!(super::next_pass_first(2_048, 5, RowsRead::Every), 2_048);
     }
 }

@@ -216,8 +216,8 @@ fn a_ring_drops_its_head_only_at_a_commit_and_leaks_nothing() {
 /// keeps the seat; a cut below it releases the seat whole, every lane; a cut to the committed position (where a
 /// speculative rejection lands) stands.
 ///
-/// **Mutation caught:** a cut below a ring's head that keeps the seat (a step would read released entries), or one that
-/// releases only the rings.
+/// **Mutation caught:** a cut below a ring's head that keeps the seat (a step would read released entries), one that
+/// releases only the rings, or one that drops its request's promise (the request then maps against no promise).
 #[test]
 fn no_seat_stands_where_its_ring_dropped_the_window() {
     let (mut lanes, mut table) = twelve_b_seat(4_096);
@@ -239,16 +239,36 @@ fn no_seat_stands_where_its_ring_dropped_the_window() {
         Rewound::Kept
     );
     assert_eq!(lanes.held_end(&table, 0).expect("end"), 128);
-    // a next turn that shares only 1,000 positions: its window starts below the rings' head
+    // a next turn that shares only 1,000 positions: its window starts below the rings' head; the request's promise
+    // stays (the seat's request goes on from position zero against it)
     assert!(!lanes.stands_at(0, 1_000));
+    // (the seat's request reached 4,096 positions: from heads at zero, a ring is promised its whole ring again and the
+    // full lane the reach)
+    let mut fresh = table.clone();
+    let mut fresh_lanes = lanes.clone();
+    fresh_lanes.release(&mut fresh, 0).expect("released");
+    fresh_lanes
+        .reserve(&mut fresh, 0, 4_096)
+        .expect("promised from zero");
+    let promised: Vec<usize> = (0..lanes.lanes())
+        .map(|lane| fresh.promised(lanes.region(0, lane)).expect("promised"))
+        .collect();
+    assert!(promised.iter().all(|blocks| *blocks > 0));
     assert_eq!(
         lanes.rewind(&mut table, 0, 1_000).expect("released").0,
         Rewound::Released
     );
     assert_eq!(table.free_blocks(), pool);
-    for lane in 0..lanes.lanes() {
+    for (lane, owed) in promised.iter().enumerate() {
         assert_eq!(table.held(lanes.region(0, lane)).expect("held"), 0);
+        assert_eq!(lanes.origin(0, lane), 0);
+        assert_eq!(
+            table.promised(lanes.region(0, lane)).expect("promised"),
+            *owed,
+            "a rewind keeps its request's promise"
+        );
     }
+    assert_eq!(lanes.promised_seats(&table), 1);
 }
 
 /// **A ring of a long decode stays within its bound** (decision 4): the 12B's seat decodes 3,000 positions past a
@@ -641,4 +661,139 @@ fn marks_commit_oldest_first_and_a_stale_one_drops_nothing() {
     );
     assert_eq!(origins(&lanes), next_request);
     assert_eq!(table, alone);
+}
+
+/// **A reused seat promised before its cut to zero is promised its reach from zero** (the 32-client probe of
+/// 2026-12-05): the host promises a new 2,310-position request on a seat whose rings had dropped 1,264 positions, so
+/// each ring is promised from its old head; the cut to zero releases the seat and promises the request again from heads
+/// at zero, its whole ring and the full lane its reach. A ring kept at its old promise refused the request's next prompt
+/// piece for room it was owed.
+///
+/// **Mutation caught:** the release keeping each lane's old promise, or clearing it.
+#[test]
+fn a_reused_seat_cut_to_zero_is_promised_its_reach_from_zero() {
+    let (mut lanes, mut table) = twelve_b_seat(4_096);
+    // the request before: a 2,053-token prompt in pieces of 256 and 256 decoded rows, its rings dropping as it went
+    for piece in 0..9 {
+        let end = ((piece + 1) * 256).min(2_053);
+        lanes.map_and_rows(&mut table, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    for row in 2_053..2_309 {
+        lanes.map_and_rows(&mut table, 0, row + 1).expect("mapped");
+        let mark = lanes.mark(0, row, row + 1);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    assert!(lanes.origin(0, ring) > 0);
+    // the next request's promise, asked before the seat is cut
+    lanes
+        .reserve(&mut table, 0, 2_310)
+        .expect("the next request");
+    let short = table.promised(lanes.region(0, ring)).expect("promised");
+    let mut want = table.clone();
+    let mut want_lanes = lanes.clone();
+    want_lanes.release(&mut want, 0).expect("released");
+    want_lanes
+        .reserve(&mut want, 0, 2_310)
+        .expect("promised from zero");
+    let owed = want.promised(lanes.region(0, ring)).expect("owed");
+    assert!(short < owed, "{short} {owed}");
+    assert_eq!(
+        lanes.rewind(&mut table, 0, 0).expect("cut").0,
+        Rewound::Released
+    );
+    assert_eq!(table.promised(lanes.region(0, ring)), Ok(owed));
+    assert_eq!(table, want);
+}
+
+/// **A cut to zero whose promise from zero the pool cannot give now still cuts, keeping each lane's promise** (the review
+/// of the 32-client fix: a truncate's refusal is the request's error at a seat's reuse, never the host's wait): the
+/// seat's old request dropped its rings, its next request was promised from the old heads, and another seat took every
+/// block left. The rewind releases the seat's blocks and heads, answers every lane's row to send, and keeps each lane's
+/// promise as it stood; the reach from zero the pool cannot give is asked again by the steps (the ordinary `BUSY` while
+/// the pool drains). Once the other seat's request is over, the request's next promise is its reach from zero.
+///
+/// **Mutation caught:** a cut that refuses for room (the request's error), or one that clears the promise (a seated
+/// request mapping against room no promise holds).
+#[test]
+fn a_cut_to_zero_the_pool_cannot_promise_keeps_each_lanes_promise() {
+    let mut lanes = gemma(2, 2, 256);
+    let mut table = table(
+        &lanes,
+        131_072,
+        20 * ring_blocks(1_024, 256, LANE_BLOCK) + 8_200,
+    );
+    lanes.reserve(&mut table, 0, 4_096).expect("promised");
+    for piece in 0..9 {
+        let end = ((piece + 1) * 256).min(2_053);
+        lanes.map_and_rows(&mut table, 0, end).expect("mapped");
+        let mark = lanes.mark(0, end, end);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    for row in 2_053..2_309 {
+        lanes.map_and_rows(&mut table, 0, row + 1).expect("mapped");
+        let mark = lanes.mark(0, row, row + 1);
+        lanes.commit(&mut table, mark).expect("committed");
+    }
+    lanes
+        .reserve(&mut table, 0, 2_310)
+        .expect("the next request");
+    // the other seat takes the most the pool still promises
+    let (mut low, mut high) = (0_usize, 131_072_usize);
+    while low < high {
+        let ask = (low + high).div_ceil(2);
+        let mut trial = table.clone();
+        if lanes.reserve(&mut trial, 1, ask).is_ok() {
+            low = ask;
+        } else {
+            high = ask - 1;
+        }
+    }
+    lanes.reserve(&mut table, 1, low).expect("the other seat");
+    let promised = |lanes: &SeatLanes, table: &BlockTable| -> Vec<usize> {
+        (0..lanes.lanes())
+            .map(|lane| table.promised(lanes.region(0, lane)).expect("promised"))
+            .collect()
+    };
+    let before = promised(&lanes, &table);
+    let held: usize = (0..lanes.lanes())
+        .map(|lane| table.held(lanes.region(0, lane)).expect("held"))
+        .sum();
+    let (rewound, rows, returned) = lanes.rewind(&mut table, 0, 0).expect("cut, never refused");
+    assert_eq!(rewound, Rewound::Released);
+    assert_eq!(rows.len(), lanes.lanes());
+    assert_eq!(returned, held);
+    assert_eq!(promised(&lanes, &table), before, "each lane's promise kept");
+    assert!((0..lanes.lanes()).all(|lane| lanes.origin(0, lane) == 0));
+    // a ring mapped past its kept promise on a pool the other seat holds whole is refused, with nothing mapped
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let past = (before[ring] + 4) * LANE_BLOCK;
+    let (lanes_before, table_before) = (lanes.clone(), table.clone());
+    assert!(matches!(
+        lanes.map_and_rows(&mut table, 0, past),
+        Err(CapacityRefusal::PoolExhausted { .. })
+    ));
+    assert_eq!((&lanes, &table), (&lanes_before, &table_before));
+    // the other request over, the ring maps past its kept promise into the free room
+    let mut freed = table.clone();
+    let mut freed_lanes = lanes.clone();
+    freed_lanes.release(&mut freed, 1).expect("released");
+    freed_lanes
+        .map_and_rows(&mut freed, 0, past)
+        .expect("mapped into free room");
+    assert!(freed.held(lanes.region(0, ring)).expect("held") > before[ring]);
+    // and the request's next promise (the host's top-up) is its reach from zero
+    lanes
+        .release(&mut table, 1)
+        .expect("the other request over");
+    lanes
+        .reserve(&mut table, 0, 2_310)
+        .expect("promised from zero");
+    assert!(promised(&lanes, &table)[ring] > before[ring]);
 }

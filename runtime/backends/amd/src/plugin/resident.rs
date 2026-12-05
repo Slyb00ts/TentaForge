@@ -3239,8 +3239,9 @@ impl LoadedModel {
             ResidentEngine::PostNorm(_) => {}
             ResidentEngine::Dense(_) | ResidentEngine::Mixed(_) => {}
         }
-        let gave_back = self.truncate_untrimmed(slot, 0).map(|_| ());
+        // the promise goes first, so the cut to nothing finds none to keep (a seat of ring lanes asks no promise again)
         let released = self.reserve_seat(slot, 0).map(|_| ());
+        let gave_back = self.truncate_untrimmed(slot, 0).map(|_| ());
         // a released seat's request holds no pin (ABI 53)
         if let Ok(seat) = self.seat_of(slot) {
             self.set_pin(seat, false);
