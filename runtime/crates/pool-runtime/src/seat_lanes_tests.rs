@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime seat_lanes
 // =============================================================================
 
-use super::{Rewound, SeatLanes, ring_blocks};
+use super::{Rewound, SeatLanes, promise_backed, ring_blocks};
 use crate::KvRows;
 use tenta_cache::{BlockTable, CacheGeometry, CapacityRefusal};
 
@@ -519,4 +519,126 @@ fn a_new_generation_forgets_the_marked_heads() {
         lanes.commit(&mut table, own).is_ok(),
         "its own mark stays live"
     );
+}
+
+/// **A seat of several lanes on a pool backed on demand is promised once the pool backs every lane's lack** (the dense engines'
+/// rule at a promise, `promise_backed`): the table refuses the seat by its first lane short and names only that lane's
+/// lack, so one backing and one more ask leave the next lane short (what refused the 12B's first request with rings
+/// on: 47 blocks wanted, 15 of room, 4,159 free); asked once a lane, the seat is promised, and a backing that adds no
+/// block stops the asks.
+///
+/// **Mutation caught:** the seat asked once whatever its lanes, the backing sized to the whole shortfall's room twice,
+/// or the asks going on past a backing that grew nothing.
+#[test]
+fn a_seat_of_lanes_backed_on_demand_is_promised_once_every_lane_is_backed() {
+    let lanes = gemma(2, 2, 256);
+    assert!(lanes.lanes() >= 2);
+    let pool = 2_000;
+    let fresh = || {
+        let mut table = table(&lanes, 4_096, pool);
+        table.limit_blocks(0).expect("an unbacked pool");
+        (table, 0_usize)
+    };
+    let ask = |engine: &mut (BlockTable, usize)| -> Result<Option<(usize, usize)>, String> {
+        match lanes.reserve(&mut engine.0, 1, 741) {
+            Ok(()) => Ok(None),
+            Err(CapacityRefusal::PoolExhausted { wanted, free }) => Ok(Some((wanted, free))),
+            Err(other) => Err(other.to_string()),
+        }
+    };
+    let back = |engine: &mut (BlockTable, usize), blocks: usize| -> Result<bool, String> {
+        let before = engine.0.block_limit();
+        let limit = (before + blocks).min(pool);
+        engine
+            .0
+            .limit_blocks(limit)
+            .map_err(|refusal| refusal.to_string())?;
+        engine.1 += 1;
+        Ok(limit > before)
+    };
+    // the first lane's lack alone: one backing leaves the second lane short, by name, with no promise held
+    let mut once = fresh();
+    let short = promise_backed(&mut once, 1, ask, back).expect("an answer");
+    let (wanted, room) = short.expect("the second lane short");
+    assert!(room < wanted, "{wanted} {room}");
+    assert_eq!(lanes.promised_seats(&once.0), 0);
+    // once a lane: promised, no lane backed twice
+    let mut each = fresh();
+    assert_eq!(
+        promise_backed(&mut each, lanes.lanes(), ask, back),
+        Ok(None)
+    );
+    assert!((2..=lanes.lanes()).contains(&each.1), "{}", each.1);
+    assert_eq!(lanes.promised_seats(&each.0), 1);
+    // a backing that grows nothing ends the asks: a pool at its whole size is asked once more and answers short
+    let mut whole = fresh();
+    whole.0.limit_blocks(pool).expect("the whole pool");
+    let mut full = (whole.0, 0);
+    // (the other seat promised the whole window takes the room the asking seat needs)
+    let mut other = 4_096;
+    while lanes.reserve(&mut full.0, 0, other).is_err() {
+        other -= LANE_BLOCK;
+    }
+    let mut room = full.0.clone();
+    assert!(
+        lanes.reserve(&mut room, 1, 741).is_err(),
+        "the pool left the asker room"
+    );
+    let answer = promise_backed(&mut full, 5, ask, back).expect("an answer");
+    assert!(answer.is_some());
+    assert_eq!(full.1, 1, "the asks stop at the backing that grew nothing");
+}
+
+/// **Marks of passes that ran commit oldest first, a stale one dropping nothing and refusing nothing** (the review's
+/// Medium on the engine: a chained pass's mark is taken at its submit and kept with it; a seat released while the pass
+/// ran commits nothing of the next request's blocks, and the marks after it still commit). The engine's drop runs after
+/// the pass's effect, so a stale mark there must be no error that loses the pass's answers.
+///
+/// **Mutation caught:** a stale mark answered as a refusal (the step's answers lost), a stale mark committed (the next
+/// request's head dropped under it), or the marks after a stale one skipped.
+#[test]
+fn marks_commit_oldest_first_and_a_stale_one_drops_nothing() {
+    let mut lanes = gemma(2, 2, 256);
+    let mut table = table(
+        &lanes,
+        131_072,
+        40 * ring_blocks(1_024, 256, LANE_BLOCK) + 16_400,
+    );
+    let origins = |lanes: &SeatLanes| -> Vec<usize> {
+        (0..lanes.lanes())
+            .map(|lane| lanes.origin(0, lane))
+            .collect()
+    };
+    for seat in 0..2 {
+        lanes.reserve(&mut table, seat, 4_096).expect("promised");
+        lanes
+            .map_and_rows(&mut table, seat, 2_048)
+            .expect("a prompt");
+    }
+    let stale = lanes.mark(0, 2_048, 2_048);
+    let live = lanes.mark(1, 2_048, 2_048);
+    lanes
+        .release(&mut table, 0)
+        .expect("released while the pass ran");
+    lanes
+        .reserve(&mut table, 0, 4_096)
+        .expect("the next request");
+    lanes
+        .map_and_rows(&mut table, 0, 2_048)
+        .expect("its prompt");
+    let mut alone = table.clone();
+    let mut alone_lanes = lanes.clone();
+    let seat_one = alone_lanes.mark(1, 2_048, 2_048);
+    let want = alone_lanes
+        .commit(&mut alone, seat_one)
+        .expect("seat 1 alone");
+    assert!(!want.0.is_empty());
+    let next_request = origins(&lanes);
+    assert_eq!(
+        lanes.commit_marks(&mut table, [stale, live]),
+        Ok(want),
+        "the stale mark drops nothing and the live one commits"
+    );
+    assert_eq!(origins(&lanes), next_request);
+    assert_eq!(table, alone);
 }

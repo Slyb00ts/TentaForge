@@ -26,9 +26,14 @@ pub(crate) struct Gemma4Part {
     /// ([`NativePrefillEngine::gemma4_take_rows`]): the Bielik plan's batched step leaves its rows on the card for the
     /// head the same way.
     pub(super) pending: Vec<Vec<f32>>,
-    /// **Each chained pass on the card's runs, `(seat, first)`**, oldest first: their marks are committed once the
-    /// chain has drained ([`NativePrefillEngine::gemma4_complete_chained`]).
-    pub(super) chained_runs: std::collections::VecDeque<Vec<(usize, usize)>>,
+    /// **The marks of each chained pass on the card**, oldest first, each taken at the pass's submit (a mark is its
+    /// request's: a seat released or cut below it meanwhile makes it stale), committed once the chain has drained
+    /// ([`NativePrefillEngine::gemma4_complete_chained`]); a synchronous step's that ran while a chain was on the card
+    /// waits with them.
+    pub(super) chained_runs: std::collections::VecDeque<Vec<tenta_pool_runtime::LaneMark>>,
+    /// **A ring's drop that failed after its pass's effect** (decision 3): the pass's answers stood, and every later step
+    /// is refused by name before any effect, since the card's table rows may no longer be the host's.
+    pub(super) ring_fault: Option<String>,
     /// **One a seat: its chained passes since its rings last dropped** (ADR-0069 amendment of 2026-12-05, decision 4):
     /// a seat with a ring refuses its chain at [`GEMMA4_RING_CHAIN`].
     pub(super) chained_since_drop: Vec<usize>,
@@ -239,6 +244,7 @@ impl NativePrefillEngine {
                 engine: None,
                 pending: Vec::new(),
                 chained_runs: std::collections::VecDeque::new(),
+                ring_fault: None,
                 chained_since_drop: vec![0; sequences],
             })),
             stage: None,
@@ -355,6 +361,12 @@ impl NativePrefillEngine {
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
         let stepped = self.gemma4_prepare(runs)?;
+        // **the pass's marks, taken before it runs** (decision 3: a mark is its request's; one the pass does not commit
+        // is dropped with it)
+        let marks = self.take_marks(
+            runs.iter()
+                .map(|&(seat, _, first, _)| (seat.index(), first)),
+        );
         let view = self.gemma4_view();
         // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
         let mut staged = match self
@@ -391,13 +403,13 @@ impl NativePrefillEngine {
             .collect();
         self.pool.note_stepped(&seats);
         // **the pass committed: its seats' rings drop below what it read** (decision 3), where no chained pass on the
-        // card still reads the rows a drop moves
+        // card still reads the rows a drop moves; otherwise its marks wait with the chain's
         if self.gemma4_chained_in_flight() == 0 {
-            let committed: Vec<(usize, usize)> = runs
-                .iter()
-                .map(|&(seat, _, first, _)| (seat.index(), first))
-                .collect();
-            self.drop_ring_heads(&committed)?;
+            self.drop_after_effect(marks);
+        } else if !marks.is_empty()
+            && let ProgramPart::Gemma4(part) = &mut self.program
+        {
+            part.chained_runs.push_back(marks);
         }
         Ok(answered)
     }
@@ -409,32 +421,57 @@ impl NativePrefillEngine {
             .collect()
     }
 
-    /// **Drops each committed run's rings to the mark of its first row** (decision 3: no pass after it reads below the
-    /// tile of its first row less the window, and a rewind stands at its first row at least), each moved row sent to
-    /// the card's table; nothing on a pool of one lane. Called only where no chained pass is on the card, so no pass in
-    /// flight reads a row a drop moves.
-    pub(super) fn drop_ring_heads(&mut self, committed: &[(usize, usize)]) -> io::Result<()> {
+    /// **The marks of a pass's runs `(seat, first)`** (decision 3: no pass after it reads below the tile of its first row
+    /// less the window, and a rewind stands at its first row at least), taken as the pass is put to the card; none on a
+    /// pool of one lane.
+    pub(super) fn take_marks(
+        &mut self,
+        runs: impl Iterator<Item = (usize, usize)>,
+    ) -> Vec<tenta_pool_runtime::LaneMark> {
         if self.pool.lanes.lanes() == 1 {
-            return Ok(());
+            return Vec::new();
         }
-        for &(seat, first) in committed {
-            let mark = self.pool.lanes.mark(seat, first, first);
-            let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
-            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
-                return Err(Self::not_one_table());
+        runs.map(|(seat, first)| self.pool.lanes.mark(seat, first, first))
+            .collect()
+    }
+
+    /// **Drops the rings of passes that ran to their marks** (`SeatLanes::commit_marks`: a stale mark drops nothing and
+    /// refuses nothing), each moved row sent to the card's table. Called only where no chained pass is on the card, so
+    /// no pass in flight reads a row a drop moves, and after the passes' effects: a failure is kept as the engine's ring
+    /// fault, which refuses every later step by name ([`Self::gemma4_prepare`]), and never takes the passes' answers.
+    pub(super) fn drop_after_effect(&mut self, marks: Vec<tenta_pool_runtime::LaneMark>) {
+        if marks.is_empty() {
+            return;
+        }
+        let seats: Vec<usize> = marks
+            .iter()
+            .map(tenta_pool_runtime::LaneMark::seat)
+            .collect();
+        let dropped = (|| -> io::Result<()> {
+            let (rows, _freed) = {
+                let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+                let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                    return Err(Self::not_one_table());
+                };
+                lanes.commit_marks(table, marks).map_err(io::Error::other)?
             };
-            let (rows, _freed) = lanes.commit(table, mark).map_err(io::Error::other)?;
             for row in rows {
                 let region = row.region();
                 let _ = self.send_row(region, row)?;
             }
-            if let ProgramPart::Gemma4(part) = &mut self.program
-                && let Some(count) = part.chained_since_drop.get_mut(seat)
-            {
-                *count = 0;
+            Ok(())
+        })();
+        if let ProgramPart::Gemma4(part) = &mut self.program {
+            for seat in seats {
+                if let Some(count) = part.chained_since_drop.get_mut(seat) {
+                    *count = 0;
+                }
+            }
+            if let Err(error) = dropped {
+                eprintln!("tenta-backend-amd gemma4_ring_fault {error}");
+                part.ring_fault.get_or_insert(error.to_string());
             }
         }
-        Ok(())
     }
 
     /// **The table rows of each of `seat`'s lanes a pass reads through `positions`**, each lane mapped through its own
@@ -509,6 +546,14 @@ impl NativePrefillEngine {
                 io::ErrorKind::Unsupported,
                 "this dense engine runs no resident Gemma 4 program",
             ));
+        }
+        // **a ring's drop that failed after its pass refuses every later step**, before any effect
+        if let ProgramPart::Gemma4(part) = &self.program
+            && let Some(fault) = &part.ring_fault
+        {
+            return Err(io::Error::other(format!(
+                "a ring's head did not drop after a pass that ran, so the card's table rows may not be the host's: {fault}"
+            )));
         }
         // **what each seat holds before this step maps anything**: its mapped blocks' positions, so a run that starts
         // past them is refused by the program and never reads a block no step wrote
@@ -677,13 +722,14 @@ impl NativePrefillEngine {
             .flat_map(|stream| self.lane_regions(stream.region as usize))
             .collect();
         self.pool.note_stepped(&seats);
+        // **the pass's marks, taken at its submit** (decision 3), kept with it until the chain drains
+        let marks = self.take_marks(
+            streams
+                .iter()
+                .map(|stream| (stream.region as usize, stream.position as usize)),
+        );
         if let ProgramPart::Gemma4(part) = &mut self.program {
-            part.chained_runs.push_back(
-                streams
-                    .iter()
-                    .map(|stream| (stream.region as usize, stream.position as usize))
-                    .collect(),
-            );
+            part.chained_runs.push_back(marks);
             for stream in streams {
                 if let Some(count) = part.chained_since_drop.get_mut(stream.region as usize) {
                     *count += 1;
@@ -700,17 +746,25 @@ impl NativePrefillEngine {
     pub(crate) fn gemma4_complete_chained(
         &mut self,
     ) -> io::Result<(Vec<crate::kernels::gemma4::Picked>, Duration)> {
-        let completed = self.gemma4_engine()?.complete_chained()?;
+        let completed = self.gemma4_engine()?.complete_chained();
+        // (a pass that did not complete commits nothing: its marks go with it, and with the chain's where none is left)
+        if completed.is_err()
+            && let ProgramPart::Gemma4(part) = &mut self.program
+        {
+            let _ = part.chained_runs.pop_front();
+        }
         // **the chain drained: the passes it ran commit their marks** (decision 3: no pass on the card reads a row a
         // drop moves now)
         if self.gemma4_chained_in_flight() == 0 {
-            let committed: Vec<(usize, usize)> = match &mut self.program {
+            let marks: Vec<tenta_pool_runtime::LaneMark> = match &mut self.program {
                 ProgramPart::Gemma4(part) => part.chained_runs.drain(..).flatten().collect(),
                 _ => Vec::new(),
             };
-            self.drop_ring_heads(&committed)?;
+            if completed.is_ok() {
+                self.drop_after_effect(marks);
+            }
         }
-        Ok(completed)
+        completed
     }
 
     /// **The chained passes of Gemma 4's program on the card**: none for an engine that runs another program.
@@ -999,6 +1053,68 @@ mod tests {
     /// handed no reads, or any pool reader, not only the first of a kernel, that names no row (an ungated read of the
     /// window): a dispatch handed the pool's address by a plain push, or the key/value write or the attention pushed
     /// plainly anywhere.
+    /// **A ring's marks are their passes', and their drop never takes a pass's answers** (the review's Medium of the
+    /// engine commit): a chained pass's marks are taken at its submit and kept with it until the chain drains, a
+    /// synchronous step's before it runs; the drop after the passes' effect answers no error (a stale mark drops
+    /// nothing, `SeatLanes::commit_marks`, held by its host test; any other failure is the engine's ring fault, which the
+    /// next step's preparation refuses by name); a pass that did not complete commits nothing.
+    ///
+    /// **Mutation caught:** a mark taken at collection (it carries the generation of whatever request the seat holds
+    /// then), the drop's failure propagated after the effect (`?`), a fault no step refuses, or a failed pass's marks
+    /// committed.
+    #[test]
+    fn a_rings_marks_are_their_passes_and_their_drop_takes_no_answer() {
+        let source = include_str!("gemma4_program.rs");
+        let body = |name: &str| {
+            source
+                .split_once(name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .1
+                .split_once("\n    }\n")
+                .expect("the function's end")
+                .0
+        };
+        let submit = body("fn gemma4_chained_submit(");
+        let submitted = submit
+            .find("engine.chained_submit(&view, &stepped, sources, draws)?")
+            .expect("the submit");
+        let marked = submit
+            .find("self.take_marks(")
+            .expect("the marks at submit");
+        let kept = submit
+            .find("part.chained_runs.push_back(marks)")
+            .expect("kept with the pass");
+        assert!(submitted < marked && marked < kept);
+        let step = body("fn gemma4_step_drawn(");
+        let marked = step
+            .find("self.take_marks(")
+            .expect("the marks before the step");
+        let ran = step.find("engine.step_drawn(").expect("the step");
+        let dropped = step
+            .find("self.drop_after_effect(marks);")
+            .expect("the drop");
+        assert!(marked < ran && ran < dropped);
+        let complete = body("fn gemma4_complete_chained(");
+        assert!(
+            complete
+                .contains("if completed.is_ok() {\n                self.drop_after_effect(marks);")
+        );
+        assert!(complete.contains("part.chained_runs.pop_front()"));
+        let program = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("the program's side");
+        assert!(!program.contains("drop_after_effect(marks)?"));
+        assert_eq!(program.matches(".mark(seat, first, first)").count(), 1);
+        assert_eq!(
+            program.matches("lanes.commit_marks(table, marks)").count(),
+            1
+        );
+        assert!(!program.contains("lanes.commit(table"));
+        let prepare = body("fn gemma4_prepare<'t>(");
+        assert!(prepare.contains("&part.ring_fault"));
+    }
+
     #[test]
     fn a_gemma4_step_over_the_staged_seat_reads_the_tier_after_its_rows_are_mapped() {
         let source = include_str!("gemma4_program.rs");

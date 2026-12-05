@@ -343,6 +343,35 @@ impl SeatLanes {
         Ok((rows, returned))
     }
 
+    /// **Commits the marks of passes that ran, oldest first** ([`Self::commit`] each): a stale mark (one its seat's
+    /// request no longer owns, its seat released or cut below it since) drops nothing and is no refusal, so a pass that
+    /// ran over a seat the host released meanwhile commits as the nothing it now owns. Answers every moved row, in the
+    /// marks' order, and the blocks that reached the free list.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal but a stale mark's, at the mark it met (the marks before it committed: their rows are not answered,
+    /// so a caller treats it as a table the card no longer agrees with).
+    pub fn commit_marks(
+        &mut self,
+        table: &mut BlockTable,
+        marks: impl IntoIterator<Item = LaneMark>,
+    ) -> CapacityResult<(Vec<MappedRow>, usize)> {
+        let mut rows = Vec::new();
+        let mut returned = 0;
+        for mark in marks {
+            match self.commit(table, mark) {
+                Ok((moved, freed)) => {
+                    rows.extend(moved);
+                    returned += freed;
+                }
+                Err(CapacityRefusal::StaleMark { .. }) => {}
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        Ok((rows, returned))
+    }
+
     /// **Whether seat `seat` can stand at `position`** (decision 6): every windowed lane holds the tile of
     /// `position − (window − 1)`, so a step that begins there reads no entry its ring dropped.
     #[must_use]
@@ -447,6 +476,36 @@ impl SeatLanes {
             })
             .count()
     }
+}
+
+/// **A seat's promise on a pool backed on demand** (the dense engines' rule at a promise): `ask` promises the seat's lanes
+/// and answers the shortfall `(wanted, room)`, `back` backs `blocks` more of the pool and answers whether the pool grew.
+/// The table refuses a seat of several lanes by its first lane short, with that lane's own lack, so the pool is backed
+/// and asked again at most `asks` times (a seat's lanes: once a lane; zero on a pool not backed on demand), stopping
+/// where a backing adds no block. A refused promise never answers room for itself.
+///
+/// # Errors
+///
+/// `ask`'s or `back`'s.
+pub fn promise_backed<E, X>(
+    engine: &mut E,
+    asks: usize,
+    mut ask: impl FnMut(&mut E) -> Result<Option<(usize, usize)>, X>,
+    mut back: impl FnMut(&mut E, usize) -> Result<bool, X>,
+) -> Result<Option<(usize, usize)>, X> {
+    let mut answer = ask(engine)?;
+    let mut asked = 0;
+    while let Some((wanted, room)) = answer
+        && asked < asks
+    {
+        asked += 1;
+        let grew = back(engine, wanted.saturating_sub(room))?;
+        answer = ask(engine)?.map(|(wanted, room)| (wanted, room.min(wanted.saturating_sub(1))));
+        if !grew {
+            break;
+        }
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]

@@ -6442,19 +6442,26 @@ impl NativePrefillEngine {
             "a reservation names a cache region this engine does not hold",
         )?;
         let live = self.pool.table.promised_regions();
-        let mut answer = seat_rules::shortfall(self.reserve_lanes(region, positions)?)?;
         // **A pool backed on demand backs what the promise lacks** and asks again (the mixed
         // engine's rule at its own promise): a budget that cannot answers the room the table has
         // after the backing (a backing that stopped short keeps the extents it mapped), never
-        // the room before it, which a fresh pool answers as nothing
-        if let Some((wanted, room)) = answer
-            && self.pool.extents.is_some()
-        {
-            let _ = self.back_on_demand(wanted.saturating_sub(room))?;
-            answer = seat_rules::shortfall(self.reserve_lanes(region, positions)?)?
-                // a refused promise never answers room for itself
-                .map(|(wanted, room)| (wanted, room.min(wanted.saturating_sub(1))));
-        }
+        // the room before it, which a fresh pool answers as nothing; a seat of several lanes is
+        // refused by its first lane short, so it is asked once a lane (`promise_backed`)
+        let asks = if self.pool.extents.is_some() {
+            self.pool.lanes.lanes()
+        } else {
+            0
+        };
+        let answer = tenta_pool_runtime::promise_backed(
+            self,
+            asks,
+            |engine| seat_rules::shortfall(engine.reserve_lanes(region, positions)?),
+            |engine, blocks| {
+                let limit = engine.pool.table.block_limit();
+                let _ = engine.back_on_demand(blocks)?;
+                Ok(engine.pool.table.block_limit() > limit)
+            },
+        )?;
         // **A promise against the host store holds every live seat's keep tail on the card** (the
         // mixed engine's rule, `SeatPool::store_promise_shortfall`): a new live seat is promised
         // only while every promised seat's keep tail fits what the card can give; nothing on a
