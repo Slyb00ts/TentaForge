@@ -5843,12 +5843,12 @@ mod flash_order {
 
     /// **Heads of 512 launched together keep the bits of one head-tile a launch** (ignored: a card): Gemma 4's full
     /// layers (eight query heads over one key head, no window, the architecture's accumulation), a seat of two tiles from
-    /// position 256 (splits of 64) and two seats of two tiles from 7,936 and 8,064 (one run of four tiles, 64 splits of
-    /// 128). The engine's launches ([`Walk::Bounded`]) answer the bits of every tile launched alone, one head a launch
-    /// ([`Walk::Apart`]), and of the decode attention alone and in a batch, every output finite. Where the architecture's
-    /// row leaves a launch to the workspace (sm_86, whose half accumulators keep records of half columns) a launch at 64
-    /// splits holds the run's four tiles and more than one head but not all eight, so a group that starts past the first
-    /// head is launched as well.
+    /// position 256 and two seats of two tiles from 7,936 and 8,064 (one run of four tiles, as many splits as the
+    /// architecture's rule cuts 8,192 positions into: 64 of 128 on sm_86, 8 of 1,024 on sm_121a). The engine's launches
+    /// ([`Walk::Bounded`]) answer the bits of every tile launched alone, one head a launch ([`Walk::Apart`]), and of the
+    /// decode attention alone and in a batch, every output finite. Where the architecture's row leaves a launch to the
+    /// workspace (sm_86, whose half accumulators keep records of half columns) a launch of the run's splits holds the run's
+    /// four tiles and more than one head but not all eight, so a group that starts past the first head is launched as well.
     #[test]
     #[ignore = "opens card 0"]
     fn heads_of_512_launched_together_keep_the_bits_of_one_head_tile_a_launch() {
@@ -5887,17 +5887,25 @@ mod flash_order {
             "{what}: a launch apart held more than one head-tile ({:?})",
             apart.launches
         );
-        let at_64: Vec<&[u32; 3]> = together
+        // the run's splits: its longest row (to 8,192) over the architecture's own split there (64 of 128 on sm_86)
+        let run_splits = 8_192u32.div_ceil(
+            super::super::paged_flash_decode::paged_flash_decode_effective_split(t, 1, 8_192),
+        );
+        let at_run: Vec<&[u32; 3]> = together
             .launches
             .iter()
-            .filter(|grid| grid[2] == 64)
+            .filter(|grid| grid[2] == run_splits)
             .collect();
-        assert!(!at_64.is_empty(), "{what}: no launch of 64 splits");
+        assert!(
+            !at_run.is_empty(),
+            "{what}: no launch of the run's {run_splits} splits ({:?})",
+            together.launches
+        );
         if flash_split_rule(t).prompt_records_in_flight == 0 {
             assert!(
-                at_64.iter().all(|grid| grid[1] == 4)
-                    && at_64.iter().any(|grid| grid[0] > 1 && grid[0] < 8),
-                "{what}: the launches of 64 splits did not take the run's four tiles and a group of heads ({at_64:?})"
+                at_run.iter().all(|grid| grid[1] == 4)
+                    && at_run.iter().any(|grid| grid[0] > 1 && grid[0] < 8),
+                "{what}: the launches of the run's splits did not take the run's four tiles and a group of heads ({at_run:?})"
             );
         }
         same_bits(

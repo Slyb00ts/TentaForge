@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 60] = [
+    let expectations: [PredicateCase; 61] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -490,6 +490,13 @@ fn probe_reports_no_false_support() {
             false,
             "the CPU declares no group 48: a seat's prompt chunks are its steps one word each (ABI 72, ADR-0013 \
              amendment of 2026-12-04 on the prompt chunk run)",
+        ),
+        (
+            CapabilityPredicate::PrefixAtOwnEnd,
+            false,
+            "the CPU rings no lane: its Gemma 4 seats keep every position and share no prefix, and its only shared \
+             prefix, a qwen35-hybrid seat's, already attaches at its own end through group 29 (ABI 73, ADR-0013 \
+             amendment of 2026-12-05 on a prefix at its own end)",
         ),
     ];
     for (predicate, expected, why) in expectations {

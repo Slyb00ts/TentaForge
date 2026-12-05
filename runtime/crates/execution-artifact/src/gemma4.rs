@@ -85,10 +85,6 @@ pub const GEMMA4_VALUES_OWN: u32 = 0;
 /// A layer's values in the block's table: read from its key projection before the key's norm and rotary, under a norm
 /// with no weight (the file carries no `attn_v` for the layer).
 pub const GEMMA4_VALUES_FROM_KEYS: u32 = 1;
-/// **The refusal of a Gemma 4 shape an engine written for E2B and E4B does not compute**: key/value heads that differ
-/// between the two attentions, values read from keys, or no per-layer input (the 12B's and 31B's shapes). Each backend
-/// answers it by name until its engine computes them ([`Gemma4Metadata::e_series_shape`]).
-pub const GEMMA4_LARGE_SHAPE_REFUSED: &str = "a Gemma 4 shape with key/value heads a kind, values read from keys or no per-layer input (the 12B and 31B), which this engine does not compute yet";
 
 /// **One layer's row of the block's table.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,19 +403,6 @@ impl Gemma4Metadata {
             .map(|layer| layer.kv_heads)
             .max()
             .unwrap_or(0)
-    }
-
-    /// **Whether a shape is one an engine written for E2B and E4B computes**: one key/value head count every layer, every
-    /// layer's own values and a per-layer input. A backend refuses any other shape with [`GEMMA4_LARGE_SHAPE_REFUSED`]
-    /// until its engine computes it.
-    #[must_use]
-    pub fn e_series_shape(&self) -> bool {
-        self.uniform_kv_heads().is_some()
-            && self.has_per_layer_input()
-            && self
-                .layers
-                .iter()
-                .all(|layer| layer.values == GEMMA4_VALUES_OWN)
     }
 
     /// The full layers' head width, where there is one.

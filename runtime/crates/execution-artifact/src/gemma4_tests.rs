@@ -745,7 +745,7 @@ fn an_owning_layers_query_key_and_value_lie_back_to_back() {
 
 /// **The 12B's and 31B's blocks name their QAT files' tensors** (667 and 833, the files' tensor counts): every layer
 /// owns its keys, a full layer carries no `attn_v` (its values are read from its keys), and no per-layer input tensor is
-/// named. Their shapes are not the E series's, so an engine written for E2B and E4B refuses them by name.
+/// named. Their shapes are not the E series's: key/value heads differ between the kinds and there is no per-layer input.
 ///
 /// **Mutation caught:** an `attn_v` named on a full layer, a per-layer input tensor named at a width of zero, or the
 /// full layers' key/value heads taken as the sliding layers'.
@@ -766,7 +766,7 @@ fn the_large_blocks_name_their_files_tensors() {
         ),
     ] {
         block.admit().expect("admitted");
-        assert!(!block.e_series_shape() && !block.has_per_layer_input());
+        assert!(block.uniform_kv_heads().is_none() && !block.has_per_layer_input());
         assert_eq!(block.owning_layers() as usize, block.layers.len());
         let names = gemma4_source_names(&block);
         assert_eq!(names.len(), tensors);
@@ -795,6 +795,16 @@ fn the_large_blocks_name_their_files_tensors() {
         };
         assert_eq!(Gemma4Metadata::decode(&mut reader).expect("decoded"), block);
     }
-    assert!(gemma4_e2b_block().expect("E2B").e_series_shape());
-    assert!(gemma4_e4b_block().expect("E4B").e_series_shape());
+    for block in [
+        gemma4_e2b_block().expect("E2B"),
+        gemma4_e4b_block().expect("E4B"),
+    ] {
+        assert!(block.uniform_kv_heads().is_some() && block.has_per_layer_input());
+        assert!(
+            block
+                .layers
+                .iter()
+                .all(|layer| layer.values == GEMMA4_VALUES_OWN)
+        );
+    }
 }
