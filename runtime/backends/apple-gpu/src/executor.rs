@@ -3329,12 +3329,14 @@ struct FitFigures {
 
 /// **A cut engine under the load plan's prompt product**: the W8A8 product where the plan requires
 /// `int8` prompt activations (`--prompt-precision w8a8`), refused by name — and the seal with it —
-/// where the engine cannot compute it, so a model that asked for it never runs half precision instead.
+/// where the engine cannot compute it, so a model that asked for it never runs half precision instead;
+/// and a lone decode row's order where the plan names `lone-decode-row` (role 23).
 fn with_prompt_int8(
     mut engine: PlatformEngine,
     model: &SealedModel<PlatformBuffer>,
 ) -> AppleResult<PlatformEngine> {
     engine.set_prompt_int8(model.precision.prompt_int8)?;
+    engine.set_lone_decode_row(model.precision.lone_decode_row);
     Ok(engine)
 }
 

@@ -671,6 +671,21 @@ impl Backend {
         matches!(self, Self::Cpu) && integer_decode_on(std::env::consts::ARCH, std::env::consts::OS)
     }
 
+    /// **Whether the host's plan asks this backend's decoders to run a lone decode row in its own one-row order**
+    /// (`lone-decode-row`, role 23; the owner's exception of 2026-12-05, ADR-0050 amendment of 2026-12-05): the Apple GPU,
+    /// whose `Q4_0` products of a pass of one decode row run a fixed `f32` order of that row alone instead of the
+    /// matrix tile every row of a batch shares. The plan carries it (`precision::lone_decode_row_entry`), and
+    /// `--decode-precision exact` or `--precision exact` writes none.
+    pub(crate) const fn orders_a_lone_decode_row(self) -> bool {
+        match self {
+            Self::Amd | Self::Cpu => false,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => true,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => false,
+        }
+    }
+
     /// Whether `--precision exact` asks this backend's encoders for the `f32` attention kernels (the NVIDIA encoders'
     /// attention runs in half precision on the matrix unit by default, ADR-0050 amendment of 2026-11-04).
     pub(crate) const fn exact_means_f32_encoder_attention(self) -> bool {

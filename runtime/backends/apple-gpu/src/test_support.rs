@@ -83,3 +83,61 @@ fn run_with_half<'a>(
 }
 
 pub(crate) use crate::kernels::accumulation_is_ordered;
+
+/// **The definition of a lone decode row's `Q4_0` product** (`vec_decode_q40_lone_row`, the owner's exception of
+/// 2026-12-05): `weights` in the resident layout (steps of eight 18-byte blocks, rows interleaved in groups of
+/// `1 << group_shift` as `block_offset` places them), `rows × columns`, against one row of `f32` activations. Each of the
+/// 32 lanes of a row folds its half blocks (block `lane / 2`, `lane / 2 + 16`, ..., codes `il .. il + 7`,
+/// `il = 8 (lane % 2)`) in increasing order: `sumy` the sixteen activations added one after another from the first, `acc` one `fma`
+/// chain from +0.0 over the masked codes against the activations scaled by the code's power of two, then
+/// `sum = fma(d, fma(sumy, -8, acc), sum)`; the lanes are added by the xor tree 16, 8, 4, 2, 1.
+pub(crate) fn lone_row_product_oracle(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    group_shift: u32,
+    input: &[f32],
+) -> Vec<f32> {
+    const STEP_BYTES: usize = 144;
+    let steps = columns / 256;
+    let per_group = 1_usize << group_shift;
+    let step_at = |row: usize, step: usize| {
+        (((row >> group_shift) * steps + step) * per_group + (row & (per_group - 1))) * STEP_BYTES
+    };
+    (0..rows)
+        .map(|row| {
+            let mut lanes = [0.0_f32; 32];
+            for (lane, sum) in lanes.iter_mut().enumerate() {
+                let il = (lane % 2) * 8;
+                for block in (lane / 2..columns / 32).step_by(16) {
+                    let y = &input[block * 32 + il..];
+                    let (low, high) = (&y[..8], &y[16..24]);
+                    // from the first activation, as the kernel adds them (a -0.0 stays one)
+                    let sumy = low[1..]
+                        .iter()
+                        .chain(high)
+                        .fold(low[0], |total, v| total + v);
+                    let at = step_at(row, block / 8) + 18 * (block % 8);
+                    let d = fp16_to_f32(u16::from_le_bytes([weights[at], weights[at + 1]]));
+                    let mut acc = 0.0_f32;
+                    for i in 0..4 {
+                        let code = 2 + at + il + 2 * i;
+                        let q = u32::from(u16::from_le_bytes([weights[code], weights[code + 1]]));
+                        acc = low[2 * i].mul_add((q & 0x000F) as f32, acc);
+                        acc = (low[2 * i + 1] * (1.0 / 256.0)).mul_add((q & 0x0F00) as f32, acc);
+                        acc = (high[2 * i] * (1.0 / 16.0)).mul_add((q & 0x00F0) as f32, acc);
+                        acc = (high[2 * i + 1] * (1.0 / 4096.0)).mul_add((q & 0xF000) as f32, acc);
+                    }
+                    *sum = d.mul_add(sumy.mul_add(-8.0, acc), *sum);
+                }
+            }
+            for distance in [16, 8, 4, 2, 1] {
+                let before = lanes;
+                for (lane, value) in lanes.iter_mut().enumerate() {
+                    *value += before[lane ^ distance];
+                }
+            }
+            lanes[0]
+        })
+        .collect()
+}

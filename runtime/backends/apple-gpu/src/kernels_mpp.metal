@@ -5145,6 +5145,78 @@ template [[host_name("nax_decode_q40_s16_f32")]] kernel void nax_decode_q40_t<16
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]);
+// **A lone decode row's Q4_0 product** (the owner's exception of 2026-12-05, ADR-0050 amendment of 2026-12-05): the
+// order of one row alone, `f32` throughout, the form of llama.cpp's `kernel_mul_mv_q4_0_f32`. A SIMD group answers
+// `LONE_ROW_WEIGHT_ROWS` weight rows of the one token row; lane `l` takes half of every sixteenth 32-element block from
+// block `l / 2` (codes `il .. il + 7` of it, `il = 8 (l % 2)`: elements `il .. il + 7` and `16 + il .. 23 + il`). For each
+// of its blocks in increasing order, the lane sums its sixteen activations one after another (`sumy`), scales the odd
+// and high-nibble ones by the exact powers 2^-8, 2^-4 and 2^-12 the masked codes carry, folds the sixteen products in one
+// `fma` chain from +0.0 (`acc`), and adds `d * (acc - 8 sumy)` by `fma(d, fma(sumy, -8, acc), sum)`. The lanes' sums are
+// added by the xor tree 16, 8, 4, 2, 1. Every bit is a function of the row, the weights and the library's safe math
+// alone: `lone_row_product_oracle` is its definition on the host.
+constant uint LONE_ROW_WEIGHT_ROWS = 4;
+kernel void vec_decode_q40_lone_row(device const uchar *weights [[buffer(0)]],
+                                    device const float *input [[buffer(1)]],
+                                    device float *output [[buffer(2)]],
+                                    constant GemmParams &params [[buffer(3)]],
+                                    uint2 tile [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tile.x * 2 + simd_gid) * LONE_ROW_WEIGHT_ROWS;
+    const uint columns = params.columns;
+    const uint blocks = columns / 32;
+    const uint steps = columns / 256;
+    const uint il = (lane % 2) * 8;
+    device const float *x = input + il;
+    device const uchar *w_row[LONE_ROW_WEIGHT_ROWS];
+    _Pragma("unroll") for (uint r = 0; r < LONE_ROW_WEIGHT_ROWS; ++r) {
+        w_row[r] = weights + block_offset(min(row0 + r, params.rows - 1), 0, steps, Q40_STEP_BYTES, params.group_shift);
+    }
+    const ulong step_stride = block_offset(0, 1, steps, Q40_STEP_BYTES, params.group_shift);
+    float sum[LONE_ROW_WEIGHT_ROWS];
+    _Pragma("unroll") for (uint r = 0; r < LONE_ROW_WEIGHT_ROWS; ++r) {
+        sum[r] = 0.0f;
+    }
+    for (uint block = lane / 2; block < blocks; block += 16) {
+        device const float *y = x + block * 32;
+        const float4 a0 = *(device const float4 *)(y);
+        const float4 a1 = *(device const float4 *)(y + 4);
+        const float4 b0 = *(device const float4 *)(y + 16);
+        const float4 b1 = *(device const float4 *)(y + 20);
+        const float sumy = (((((((((((((((a0.x + a0.y) + a0.z) + a0.w) + a1.x) + a1.y) + a1.z) + a1.w) + b0.x) + b0.y)
+            + b0.z) + b0.w) + b1.x) + b1.y) + b1.z) + b1.w);
+        const float yl[16] = {a0.x, a0.y * (1.0f / 256.0f), a0.z, a0.w * (1.0f / 256.0f),
+                              a1.x, a1.y * (1.0f / 256.0f), a1.z, a1.w * (1.0f / 256.0f),
+                              b0.x * (1.0f / 16.0f), b0.y * (1.0f / 4096.0f), b0.z * (1.0f / 16.0f), b0.w * (1.0f / 4096.0f),
+                              b1.x * (1.0f / 16.0f), b1.y * (1.0f / 4096.0f), b1.z * (1.0f / 16.0f), b1.w * (1.0f / 4096.0f)};
+        const ulong at = ulong(block / 8) * step_stride + 18 * (block % 8);
+        _Pragma("unroll") for (uint r = 0; r < LONE_ROW_WEIGHT_ROWS; ++r) {
+            device const uchar *sub = w_row[r] + at;
+            const float d = float(as_type<half>(*(device const ushort *)sub));
+            device const ushort *qs = (device const ushort *)(sub + 2 + il);
+            float acc = 0.0f;
+            _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
+                const uint q = qs[i];
+                acc = fma(yl[2 * i], float(q & 0x000Fu), acc);
+                acc = fma(yl[2 * i + 1], float(q & 0x0F00u), acc);
+                acc = fma(yl[8 + 2 * i], float(q & 0x00F0u), acc);
+                acc = fma(yl[8 + 2 * i + 1], float(q & 0xF000u), acc);
+            }
+            sum[r] = fma(d, fma(sumy, -8.0f, acc), sum[r]);
+        }
+    }
+    _Pragma("unroll") for (uint r = 0; r < LONE_ROW_WEIGHT_ROWS; ++r) {
+        float v = sum[r];
+        v += simd_shuffle_xor(v, ushort(16));
+        v += simd_shuffle_xor(v, ushort(8));
+        v += simd_shuffle_xor(v, ushort(4));
+        v += simd_shuffle_xor(v, ushort(2));
+        v += simd_shuffle_xor(v, ushort(1));
+        if (lane == 0 && row0 + r < params.rows) {
+            output[row0 + r] = v;
+        }
+    }
+}
 template [[host_name("nax_decode_f16")]] kernel void nax_decode_f16_t<4>(device const uchar *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],
     device float *output [[buffer(2)]],

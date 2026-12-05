@@ -48,6 +48,11 @@ const PROBE_SOURCE: &str = include_str!("matrix_probe.metal");
 const WIDE_STEPS_SOURCE: &str = include_str!("wide_steps_probe.metal");
 const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
 
+/// **The weight rows a SIMD group of the lone-row `Q4_0` product answers** (`LONE_ROW_WEIGHT_ROWS` of
+/// `kernels_mpp.metal`): four, the fastest of 1, 2, 4 and 8 on the M5 Max (2026-12-05). It moves no bit: each row's sum
+/// is its own lanes' alone.
+pub(crate) const LONE_ROW_WEIGHT_ROWS: u32 = 4;
+
 /// `MPP_TILE_N`, `MPP_TILE_M` and `MPP_SIMDGROUPS` in the MPP source: a threadgroup covers 64
 /// weight rows by 128 tokens with eight SIMD groups.
 const MPP_ROWS_TILE: usize = 64;
@@ -502,6 +507,8 @@ struct MppKernels {
     nax_decode_q40_s16: MetalPipeline,
     nax_decode_q40_f32: MetalPipeline,
     nax_decode_q40_s16_f32: MetalPipeline,
+    /// A lone decode row's `Q4_0` product in its own order ([`KernelSet::gemv_q40_lone_row`]).
+    vec_decode_q40_lone_row: MetalPipeline,
     nax_decode_f16: MetalPipeline,
     nax_decode_f16_s16: MetalPipeline,
     nax_decode_affine: MetalPipeline,
@@ -1017,6 +1024,7 @@ impl KernelSet {
                     nax_decode_q40: pipeline("nax_decode_q40")?,
                     nax_decode_q40_s16: pipeline("nax_decode_q40_s16")?,
                     nax_decode_q40_f32: pipeline("nax_decode_q40_f32")?,
+                    vec_decode_q40_lone_row: pipeline("vec_decode_q40_lone_row")?,
                     nax_decode_q40_s16_f32: pipeline("nax_decode_q40_s16_f32")?,
                     nax_decode_f16: pipeline("nax_decode_f16")?,
                     nax_decode_f16_s16: pipeline("nax_decode_f16_s16")?,
@@ -2778,6 +2786,63 @@ impl KernelSet {
     /// products are Gemma 4's, and whose conversions were a fifth of its one-row step's dispatches.
     pub fn nax_decode_reads_f32(&self, format: BlockFormat) -> bool {
         self.mpp.is_some() && format == BlockFormat::Q40
+    }
+
+    /// **Whether a lone decode row of `format` over `columns` has its own one-row order** ([`Self::gemv_q40_lone_row`]):
+    /// `Q4_0` where the decode tile serves it.
+    pub fn lone_row_serves(&self, format: BlockFormat, columns: u32) -> bool {
+        format == BlockFormat::Q40 && self.nax_decode_serves(format, columns)
+    }
+
+    /// **A lone decode row's `Q4_0` product** (`vec_decode_q40_lone_row`; the owner's exception of 2026-12-05, ADR-0050
+    /// amendment of 2026-12-05): `output = input · weightsᵀ` for one token row of float activations, in that row's own
+    /// `f32` order, two SIMD groups of [`LONE_ROW_WEIGHT_ROWS`] weight rows each a threadgroup. Its bits are
+    /// [`crate::test_support::lone_row_product_oracle`]'s; they are not the tile's, so the engines run it only for a
+    /// pass of one decode row under the plan's `lone-decode-row` entry. Only where [`Self::lone_row_serves`] says so.
+    pub fn gemv_q40_lone_row<'a>(
+        &'a self,
+        shape: GemvShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let (Some(mpp), true) = (
+            self.mpp.as_ref(),
+            self.lone_row_serves(shape.format(), shape.columns()),
+        ) else {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_q40_lone_row",
+                reason: format!(
+                    "{:?} over {} columns has no lone-row product",
+                    shape.format(),
+                    shape.columns()
+                ),
+            });
+        };
+        let pipeline = &mpp.vec_decode_q40_lone_row;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    1,
+                    shape.rows(),
+                    shape.columns(),
+                    shape.group_shift(),
+                    0,
+                    0,
+                    0,
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(2 * LONE_ROW_WEIGHT_ROWS as usize),
+                1,
+                1,
+            ],
+            [fixed_threads(pipeline, 64)?, 1, 1],
+        ))
     }
 
     /// **The decode tile over float activations** (`nax_decode_q40_f32`): [`Self::gemv_nax_decode`] where the tile

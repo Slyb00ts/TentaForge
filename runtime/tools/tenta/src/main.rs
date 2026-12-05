@@ -20764,6 +20764,14 @@ fn precision_of(
         {
             precision::insert_in_role_order(&mut plan, entry);
         }
+        // a decoder's lone decode row runs the backend's one-row order where the backend orders it so by default (the
+        // Apple GPU's `Q4_0` products; owner, 2026-12-05), and the operator's exact decode keeps the batch's order
+        if arguments.backend.orders_a_lone_decode_row()
+            && !all_encoders
+            && let Some(entry) = precision::lone_decode_row_entry(&resolved)
+        {
+            precision::insert_in_role_order(&mut plan, entry);
+        }
         let (prompt, decode, kv_cache) = (
             resolved.prompt.0.as_str(),
             resolved.decode.0.as_str(),
@@ -20771,7 +20779,7 @@ fn precision_of(
         );
         let line = format!(
             "precision={} prompt={}/{} decode={}/{} kv_cache={}/{} exchange={} auto={}{} prefill_chunk={chunk} \
-         pass_rule={pass_rule} quality_profile={} decode_activation={} plan=abi22-group24",
+         pass_rule={pass_rule} quality_profile={} decode_activation={} lone_decode_row={} plan=abi22-group24",
             resolved.summary(),
             resolved.prompt.0.as_str(),
             resolved.prompt.1.as_str(),
@@ -20788,6 +20796,7 @@ fn precision_of(
             auto_prompt,
             precision::quality_profile(prompt, decode, kv_cache, &classes),
             precision::decode_activation_word(&resolved, &plan),
+            precision::lone_decode_row_word(&plan),
         );
         (
             line,

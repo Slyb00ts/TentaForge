@@ -6514,6 +6514,16 @@ pub mod precision_role {
     /// backend that lists the role, before `plan_working_set_bytes` and the load; the backend echoes it, and one that
     /// does not list it refuses it as it refuses every required entry it does not compute.
     pub const HOST_REGISTRATIONS: u32 = 22;
+    /// `lone-decode-row` (ADR-0050 amendment of 2026-12-05, the owner's exception of the same day): a pass of **one decode
+    /// row** (one seat, no verify, not a prompt chunk) computes the products the backend names in its own one-row order, a
+    /// fixed `f32` order over K that is a function of that row alone, where a pass of two or more rows keeps the order every
+    /// row of a batch shares. A lone row's bits then differ from its bits inside a batch, within the oracle's bound; every
+    /// pass of two or more rows is still bit for bit the same row alone, in eight and in thirty-two. The encoding is
+    /// `NATIVE`, no parameter. The host writes it PREFERRED to a decoder on a backend that orders a lone row by default
+    /// (the Apple GPU's `Q4_0` products) unless the operator wrote `--decode-precision exact` or `--precision exact`; it is
+    /// absent otherwise, and a backend asked none runs every decode row in the batch's order. A backend that does not list
+    /// the role answers it unknown.
+    pub const LONE_DECODE_ROW: u32 = 23;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
     /// `kv-disk-store`'s `parameters[1]`: every block of the tier is sealed with AES-256-GCM under a key held only in the
@@ -6535,7 +6545,7 @@ pub mod precision_role {
     pub const E4M3_BLOCK16_FEATURES: u64 = 16;
 
     /// Every role version 1 names, in increasing order.
-    pub const KNOWN: [u32; 22] = [
+    pub const KNOWN: [u32; 23] = [
         WEIGHT_STORAGE,
         PROMPT_ACTIVATION,
         DECODE_ACTIVATION,
@@ -6558,6 +6568,7 @@ pub mod precision_role {
         MOVE_POOL,
         KV_DISK_STORE,
         HOST_REGISTRATIONS,
+        LONE_DECODE_ROW,
     ];
 
     /// The role's name in the ADR's table, or `None` for an id version 1 does not name.
@@ -6586,6 +6597,7 @@ pub mod precision_role {
             MOVE_POOL => "move-pool",
             KV_DISK_STORE => "kv-disk-store",
             HOST_REGISTRATIONS => "host-registrations",
+            LONE_DECODE_ROW => "lone-decode-row",
             _ => return None,
         })
     }
@@ -6613,7 +6625,7 @@ pub mod precision_role {
             POOL_ACCOUNTING => 3,
             EXPERT_PRODUCT | EXPERT_SKIP => 2,
             WEIGHT_STORAGE | ATTENTION_QK | ATTENTION_PV | KV_CACHE_KEY | KV_CACHE_VALUE
-            | RECURRENT_STATE => 0,
+            | RECURRENT_STATE | LONE_DECODE_ROW => 0,
             _ => return None,
         })
     }
@@ -6855,8 +6867,10 @@ pub fn admit_precision_plan(
             entry.requirement,
             PrecisionRoleRepr::PREFERRED | PrecisionRoleRepr::REQUIRED
         ) || entry.reason != 0
-            || (entry.role == precision_role::WEIGHT_STORAGE
-                && entry.encoding != PrecisionRoleRepr::NATIVE)
+            || (matches!(
+                entry.role,
+                precision_role::WEIGHT_STORAGE | precision_role::LONE_DECODE_ROW
+            ) && entry.encoding != PrecisionRoleRepr::NATIVE)
         {
             return Err(malformed());
         }

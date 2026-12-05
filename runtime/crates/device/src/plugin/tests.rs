@@ -34341,6 +34341,50 @@ fn the_kv_disk_store_role_is_one_spelling() {
     }
 }
 
+/// **`lone-decode-row` is role 23, spelled one way** (ADR-0050 amendment of 2026-12-05): `NATIVE` with no parameter,
+/// asked preferred or required; another encoding or any parameter is refused on both sides (`admit_precision_plan`), and
+/// the role is named and listed last.
+///
+/// **Mutation.** Admit another encoding or a parameter, or drop the role from the known list or its name: this fails.
+#[test]
+fn the_lone_decode_row_role_is_one_spelling() {
+    use crate::plugin::repr::{PrecisionRoleRepr, admit_precision_plan, precision_role};
+    let entry = |requirement, encoding, parameters: [u64; 4]| PrecisionRoleRepr {
+        struct_size: std::mem::size_of::<PrecisionRoleRepr>(),
+        role: precision_role::LONE_DECODE_ROW,
+        requirement,
+        encoding,
+        reason: 0,
+        parameters,
+    };
+    assert_eq!(precision_role::LONE_DECODE_ROW, 23);
+    assert_eq!(precision_role::name(23), Some("lone-decode-row"));
+    assert_eq!(precision_role::KNOWN.last(), Some(&23));
+    assert_eq!(precision_role::KNOWN.len(), 23);
+    assert_eq!(precision_role::meaningful_parameters(23), Some(0));
+    for function in [
+        GroupFunction::SetPrecisionPlan,
+        GroupFunction::PlanWorkingSetBytes,
+    ] {
+        for requirement in [PrecisionRoleRepr::PREFERRED, PrecisionRoleRepr::REQUIRED] {
+            assert!(
+                admit_precision_plan(
+                    &[entry(requirement, PrecisionRoleRepr::NATIVE, [0; 4])],
+                    function
+                )
+                .is_ok()
+            );
+            for refused in [
+                entry(requirement, 0, [0; 4]),
+                entry(requirement, PrecisionRoleRepr::NATIVE, [1, 0, 0, 0]),
+                entry(requirement, PrecisionRoleRepr::NATIVE, [0, 0, 0, 1]),
+            ] {
+                assert!(admit_precision_plan(&[refused], function).is_err());
+            }
+        }
+    }
+}
+
 /// **`host-registrations` is role 22, spelled one way** (ADR-0050 amendment of 2026-12-03): `NATIVE`, a non-zero byte count
 /// beside the load in `parameters[0]` and the part of it the workspaces before it on its device register in
 /// `parameters[1]`, never past it; a zero count, a part past the count, another encoding or a stray third parameter is
@@ -34361,8 +34405,7 @@ fn the_host_registrations_role_is_one_spelling() {
     };
     assert_eq!(precision_role::HOST_REGISTRATIONS, 22);
     assert_eq!(precision_role::name(22), Some("host-registrations"));
-    assert_eq!(precision_role::KNOWN.last(), Some(&22));
-    assert_eq!(precision_role::KNOWN.len(), 22);
+    assert!(precision_role::KNOWN.contains(&22));
     assert_eq!(precision_role::meaningful_parameters(22), Some(2));
     for function in [
         GroupFunction::SetPrecisionPlan,

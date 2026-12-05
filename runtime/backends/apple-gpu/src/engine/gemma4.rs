@@ -645,6 +645,7 @@ impl DenseEngine {
         self.half_given.set(false);
         self.i8_ready.set(false);
         self.rows_mode = verify || runs.len() > 1;
+        self.one_row_pass = !verify && count == 1;
         let figures = self.gemma4()?.figures();
         let Figures {
             hidden,
@@ -1594,6 +1595,7 @@ impl DenseEngine {
         }
         self.caches = set;
         self.rows_mode = false;
+        self.one_row_pass = false;
         let (answer, gpu_seconds) = outcome?;
         self.commit_pass(&infos, gpu_seconds);
         Ok(answer)

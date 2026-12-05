@@ -531,6 +531,28 @@ pub(crate) fn integer_decode_entry(resolved: &Resolved, plan: &[Role]) -> Option
     ))
 }
 
+/// **The `lone-decode-row` entry of a decoder's plan** (role 23; the owner's exception of 2026-12-05, ADR-0050 amendment
+/// of 2026-12-05): PREFERRED and `NATIVE`, so a pass of one decode row runs the backend's one-row order, unless the
+/// operator wrote the exact decode (`--decode-precision exact` or `--precision exact`), which keeps every decode row in
+/// the order a batch shares. The caller asks it only for a backend that orders a lone row by default and a model that
+/// decodes, and inserts the answer in role order.
+#[must_use]
+pub(crate) fn lone_decode_row_entry(resolved: &Resolved) -> Option<Role> {
+    (resolved.decode != (Decode::Exact, Chooser::Option))
+        .then(|| Role::request(role::LONE_DECODE_ROW, Role::PREFERRED, Role::NATIVE, [0; 4]))
+}
+
+/// **The `lone_decode_row=` word of a run's precision line**: `vector` where the plan asks a lone decode row in the
+/// backend's one-row order, `batch` where it does not.
+#[must_use]
+pub(crate) fn lone_decode_row_word(plan: &[Role]) -> &'static str {
+    if plan.iter().any(|entry| entry.role == role::LONE_DECODE_ROW) {
+        "vector"
+    } else {
+        "batch"
+    }
+}
+
 /// **The `decode_activation=` word of a run's precision line**: an operator's `--decode-activation-precision`, else what
 /// the plan asks of the backend ([`integer_decode_entry`]), else `native`.
 #[must_use]
@@ -4466,6 +4488,53 @@ mod tests {
             cfg!(all(target_arch = "aarch64", target_os = "linux"))
         );
         assert!(!crate::backend::Backend::Amd.decodes_in_integers_by_default());
+    }
+
+    /// **A lone decode row's order is the plan's default on a backend that orders it so, and the exact decode's word
+    /// keeps the batch's** (owner, 2026-12-05; ADR-0050 amendment of 2026-12-05): with nothing written, `auto`, `fp8` or
+    /// `--decode-precision fp8` the plan carries `lone-decode-row` PREFERRED and `NATIVE` (the line's `lone_decode_row=vector`);
+    /// `--decode-precision exact` and `--precision exact` write none (`batch`). The site asks it only for the backend's row and
+    /// a decoder, and only the Apple GPU's row is on.
+    ///
+    /// **Mutation caught:** the entry written required, written under the exact decode, the word reading `vector` without the
+    /// entry, the site asking it for an encoder or for every backend.
+    #[test]
+    fn a_lone_decode_rows_order_is_the_default_and_the_exact_decode_keeps_the_batchs() {
+        let planned = |words: &[(&str, &str)]| {
+            let resolved =
+                resolve(&options(words).expect("parsed"), &[Q4], true, false).expect("resolved");
+            let mut plan = plan_of(&resolved, EXACT_PASS, false, false);
+            if let Some(entry) = lone_decode_row_entry(&resolved) {
+                insert_in_role_order(&mut plan, entry);
+            }
+            assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+            (
+                plan.iter()
+                    .find(|entry| entry.role == role::LONE_DECODE_ROW)
+                    .map(|entry| (entry.requirement, entry.encoding, entry.parameters)),
+                lone_decode_row_word(&plan),
+            )
+        };
+        let vector = (Some((Role::PREFERRED, Role::NATIVE, [0; 4])), "vector");
+        let batch = (None, "batch");
+        assert_eq!(planned(&[]), vector);
+        assert_eq!(planned(&[("--precision", "auto")]), vector);
+        assert_eq!(planned(&[("--prompt-precision", "exact")]), vector);
+        assert_eq!(planned(&[("--decode-precision", "exact")]), batch);
+        assert_eq!(planned(&[("--precision", "exact")]), batch);
+        let site: String = include_str!("main.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(site.contains(
+            "if arguments.backend.orders_a_lone_decode_row() && !all_encoders && let Some(entry) = \
+             precision::lone_decode_row_entry(&resolved) { precision::insert_in_role_order(&mut plan, entry); }"
+        ));
+        assert!(site.contains("precision::lone_decode_row_word(&plan),"));
+        assert!(!crate::backend::Backend::Amd.orders_a_lone_decode_row());
+        assert!(!crate::backend::Backend::Cpu.orders_a_lone_decode_row());
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        assert!(crate::backend::Backend::AppleGpu.orders_a_lone_decode_row());
     }
 
     /// **`--prompt-precision w8a8` is a required `int8` prompt activation** (owner decision of 2026-11-09: the Apple GPU W8A8

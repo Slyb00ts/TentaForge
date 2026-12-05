@@ -383,8 +383,9 @@ struct Gemma4PostNormParams {
 };
 
 // The columns a thread of the post norm holds in registers: a row of at most this many a thread is read once, every
-// read issued before the first reduction (Gemma 4 E2B's 1,536 over 256 threads: six).
-constant uint GEMMA4_POST_NORM_HELD = 8;
+// read issued before the first reduction (Gemma 4 E2B's 1,536 over 256 threads: six; E4B's 2,560: ten; the 12B's
+// 3,840: fifteen).
+constant uint GEMMA4_POST_NORM_HELD = 16;
 
 // Under HALF the value the next product reads (the next norm under NEXT, else the sum) is also written as its half copy,
 // `f32_to_f16`'s rounding of the same float.

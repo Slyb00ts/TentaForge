@@ -742,8 +742,9 @@ fn the_gemma4_per_layer_inputs_answer_the_oracle_within_their_tolerance() {
 
 /// **Gemma 4's post norm answers the kernels it replaces, bit for bit** (`gemma4_post_norm_f32`): for each of its four
 /// variants (the next norm or not, the layer's scale or not), rows of the hidden width and of a head's, which a
-/// thread's registers hold, of 1,000 (threads holding four columns beside threads holding three) and of 2,600
-/// columns, past what a thread holds (the loop's road), 1, 3 and 37 rows, the stream's values
+/// thread's registers hold, of 1,000 (threads holding four columns beside threads holding three), of 2,600 and 3,840
+/// (E4B's and the 12B's widths, ten and fifteen columns a thread, held since 2026-12-05) and of 5,376 columns, past what
+/// a thread holds (the loop's road), 1, 3 and 37 rows, the stream's values
 /// large beside the norm's so a fused multiply-add would show, the sum and the next norm are the bits of
 /// `rms_norm_f32`, `residual_add_f32`, `scale_in_place` and `rms_norm_f32` run in turn.
 ///
@@ -759,7 +760,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
     } = &open!();
     let mut numbers = Numbers(0x6e4a_9057);
     let mut checked = 0;
-    for columns in [HIDDEN, PER_LAYER, 1_000, 2_600] {
+    for columns in [HIDDEN, PER_LAYER, 1_000, 2_600, 3_840, 5_376] {
         for rows in [1_usize, 3, 37] {
             let count = rows * columns;
             let mut values = |scale: f32| -> Vec<f32> {
@@ -873,7 +874,7 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
             }
         }
     }
-    assert_eq!(checked, 96);
+    assert_eq!(checked, 144);
 }
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**

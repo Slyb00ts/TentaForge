@@ -333,8 +333,18 @@ fn gemma4_e4b_answers_the_oracle_within_twice_its_drift() {
 }
 
 fn answers_the_oracle_within_twice_its_drift(image: &Image) {
+    // the batch's tile for every row (`--decode-precision exact`), and a lone decode row's own order (the default since
+    // the owner's exception of 2026-12-05): both within the bound
+    for lone in [false, true] {
+        println!("lone decode row in its own order: {lone}");
+        answers_the_oracle_within_twice_its_drift_as(image, lone);
+    }
+}
+
+fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
+    engine.set_lone_decode_row(lone);
     let arena = arena(&weights);
     let decodes = 12;
     let prompts = [
@@ -453,6 +463,146 @@ fn answers_the_oracle_within_twice_its_drift(image: &Image) {
     }
     println!(
         "the largest ratio of a row to the oracle's own drift there {worst:.3} (bound {DRIFT_FACTOR})"
+    );
+}
+
+/// **A lone decode row runs its own order, and every other pass the batch's tile** (`lone-decode-row`, the owner's
+/// exception of 2026-12-05, ADR-0050 amendment of 2026-12-05): with the engine's lone row on, a seat's prompt row is the
+/// tile's bits and each of its eight decode steps alone answers other bits than the tile's (its `Q4_0` products are
+/// [`crate::test_support::lone_row_product_oracle`]'s, `a_lone_rows_q40_product_is_its_definition_bit_for_bit`), the same
+/// greedy token where the tile's top two are not a near-tie; a step of three seats (a pass of three decode rows), a
+/// verify of four rows on one seat and a one-token prompt chunk answer the tile's bits with it on as off. The oracle's
+/// bound holds for both (`gemma4_e4b_answers_the_oracle_within_twice_its_drift`).
+///
+/// **Mutation caught (2026-12-05):** the engine choosing the lone product by a product's row count alone, not the pass's
+/// (Gemma 4's prompt row past the prefill skip moves), or ignoring the flag (the decode rows of the flag-off run are the
+/// lone order's, so a decode row "differs" from nothing): this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_gemma4_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::get() else { return };
+    lone_decode_row_runs_its_own_order(image);
+}
+
+/// [`a_gemma4_lone_decode_row_runs_its_own_order`] on E4B.
+#[test]
+#[ignore = "opens the Metal device"]
+fn an_e4b_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::e4b() else { return };
+    lone_decode_row_runs_its_own_order(image);
+}
+
+fn lone_decode_row_runs_its_own_order(image: &Image) {
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
+    let arena = arena(&weights);
+    let vocabulary = image.vocabulary();
+    let prompts = [prompt(51, 40), prompt(52, 24), prompt(53, LONG_PROMPT)];
+    let decodes = prompt(54, 9)[1..].to_vec();
+    let alone = |engine: &mut DenseEngine, lone: bool| {
+        engine.set_lone_decode_row(lone);
+        run(
+            engine,
+            device,
+            &arena,
+            0,
+            &prompts[0],
+            PASS,
+            decodes.len(),
+            Some(&decodes),
+        )
+        .0
+    };
+    let tile = alone(&mut engine, false);
+    let own = alone(&mut engine, true);
+    assert_eq!(bits(&own[0]), bits(&tile[0]), "the prompt row");
+    let mut worst = 0.0_f32;
+    for step in 1..own.len() {
+        assert_ne!(
+            bits(&own[step]),
+            bits(&tile[step]),
+            "decode step {step} alone answered the tile's bits with the lone row on"
+        );
+        worst = worst.max(difference(&own[step], &tile[step]).0);
+        if top_gap(&tile[step]) > 0.05 {
+            assert_eq!(
+                argmax(&own[step]),
+                argmax(&tile[step]),
+                "decode step {step}'s greedy token"
+            );
+        }
+    }
+    println!(
+        "a lone decode row against the tile: largest relative difference {worst:.3e} over {} steps",
+        own.len() - 1
+    );
+    // a pass of three decode rows, a verify of four rows and a one-token prompt chunk: the tile's bits, on as off
+    for (seat, tokens) in prompts.iter().enumerate().skip(1) {
+        engine
+            .step_from(device, &arena, seat, 0, tokens, PASS, Pick::Nothing)
+            .expect("a seat's prompt");
+    }
+    let batch = |engine: &mut DenseEngine, lone: bool| {
+        engine.set_lone_decode_row(lone);
+        let steps: Vec<(usize, usize, u32)> = (0..SEATS)
+            .map(|seat| (seat, prompts[seat].len(), decodes[seat]))
+            .collect();
+        engine
+            .step_batch(device, &arena, &steps, PASS, &[Pick::Logits; SEATS])
+            .expect("a step of three seats")
+            .rows
+    };
+    let batch_tile = batch(&mut engine, false);
+    assert_eq!(batch_tile.len(), SEATS * vocabulary);
+    assert_eq!(
+        bits(&batch(&mut engine, true)),
+        bits(&batch_tile),
+        "a step of three seats"
+    );
+    let verify = |engine: &mut DenseEngine, lone: bool| {
+        engine.set_lone_decode_row(lone);
+        // seat 0 stands after the step of three seats; the verify commits none of its rows
+        let first = prompts[0].len() + 1;
+        let rows = engine
+            .verify_from(device, &arena, 0, first, &decodes[1..5], &[Pick::Logits; 4])
+            .expect("a verify of four rows")
+            .rows;
+        engine.commit_verified(0, 0).expect("the commit of none");
+        rows
+    };
+    let verify_tile = verify(&mut engine, false);
+    assert_eq!(
+        bits(&verify(&mut engine, true)),
+        bits(&verify_tile),
+        "a verify of four rows"
+    );
+    let chunk = |engine: &mut DenseEngine, lone: bool| {
+        engine.set_lone_decode_row(lone);
+        engine.set_prompt_rows(true);
+        let answer = engine
+            .step_from(
+                device,
+                &arena,
+                1,
+                prompts[1].len(),
+                &decodes[..1],
+                PASS,
+                Pick::Logits,
+            )
+            .expect("a one-token prompt chunk")
+            .rows;
+        engine.set_prompt_rows(false);
+        answer
+    };
+    let chunk_tile = chunk(&mut engine, false);
+    assert_eq!(
+        bits(&chunk(&mut engine, true)),
+        bits(&chunk_tile),
+        "a one-token prompt chunk"
+    );
+    engine.set_lone_decode_row(false);
+    println!(
+        "a step of three seats, a verify of four rows and a one-token prompt chunk: the tile's bits with the lone row on"
     );
 }
 
@@ -750,7 +900,9 @@ fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
 
 /// **The golden digests of E2B on this device class**: a prompt of 32 tokens and 24 greedy decode steps, every row
 /// finite and no two alike, each row's FNV-1a digest of its bits against
-/// `evidence/TF-P02-104/gemma4-e2b-digests-apple-<class>.txt`, the class the open-time probe answered
+/// `evidence/TF-P02-104/gemma4-e2b-digests-apple-<class>.txt` with every decode row in the batch's tile
+/// (`--decode-precision exact`) and `gemma4-e2b-lone-row-digests-apple-<class>.txt` with a lone decode row in its own
+/// order (the default since 2026-12-05), the class the open-time probe answered
 /// (`capability::opened_device_class`). Where the file is absent the digests are printed and the test fails by name:
 /// the file is frozen from those lines (bits are equal within a device class, not across).
 ///
@@ -760,12 +912,30 @@ fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
 fn gemma4_e2b_answers_its_device_classs_golden_digests() {
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
-    let arena = arena(&weights);
     let class = crate::capability::opened_device_class().expect("a device with matrix units");
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../../evidence/TF-P02-104/gemma4-e2b-digests-apple-{class}.txt"
-    ));
+    // the batch's tile for every row (`--decode-precision exact`), then a lone decode row's own order (the default since
+    // the owner's exception of 2026-12-05), each against its own file
+    for (lone, name) in [
+        (false, "gemma4-e2b-digests"),
+        (true, "gemma4-e2b-lone-row-digests"),
+    ] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
+        ));
+        golden_digests(device, image, lone, class, &file);
+    }
+}
+
+fn golden_digests(
+    device: &MetalDevice,
+    image: &Image,
+    lone: bool,
+    class: &str,
+    file: &std::path::Path,
+) {
+    let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
+    engine.set_lone_decode_row(lone);
+    let arena = arena(&weights);
     let (rows, fed) = run(
         &mut engine,
         device,
@@ -796,7 +966,7 @@ fn gemma4_e2b_answers_its_device_classs_golden_digests() {
     let distinct: std::collections::HashSet<u64> = rows.iter().map(|row| digest(row)).collect();
     assert_eq!(distinct.len(), rows.len(), "two rows give the same digest");
     let text = lines.join("\n") + "\n";
-    match std::fs::read_to_string(&file) {
+    match std::fs::read_to_string(file) {
         Ok(golden) => assert_eq!(text, golden, "the digests differ from {}", file.display()),
         Err(_) => {
             println!("{text}");

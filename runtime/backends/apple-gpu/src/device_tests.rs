@@ -5217,3 +5217,121 @@ kernel void k_split_probe(device half *a [[buffer(0)]], device half *b [[buffer(
         );
     }
 }
+
+/// **A lone decode row's `Q4_0` product is its definition, bit for bit** (`vec_decode_q40_lone_row`, the owner's exception
+/// of 2026-12-05, ADR-0050 amendment of 2026-12-05): every output of the kernel equals
+/// [`crate::test_support::lone_row_product_oracle`]'s over E4B's and E2B's `Q4_0` shapes, a row count that is no whole
+/// number of the kernel's eight rows a threadgroup, and the resident layout's row groups, under activations from 1e-3 to
+/// 30 in size and of both signs; and every output is within 2^-16 of the sum of its terms' sizes of the exact product
+/// (the bound the batch's tile keeps, which rounds each activation to half, is far wider).
+///
+/// **Mutation caught (2026-12-05):** the xor tree's distances in reverse order, the high nibbles' scales 2^-4 and 2^-12
+/// swapped, `sumy` adding the high half's activations before the low half's: each fails here (165, 256 and 214 of the
+/// first shape's 256 outputs differ).
+#[test]
+#[ignore = "runs on the Apple GPU"]
+fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_1e40);
+    let cases = [
+        (256_u32, 2_560_u32, 0_u32),
+        (2_048, 2_560, 0),
+        (2_560, 256, 0),
+        (2_560, 2_048, 0),
+        (2_560, 10_240, 0),
+        (10_240, 2_560, 0),
+        (1_536, 12_288, 0),
+        (101, 512, 0),
+        (2_560, 2_048, 2),
+        (1_024, 2_560, 4),
+    ];
+    for (rows, columns, shift) in cases {
+        let shape = GemvShape::new(BlockFormat::Q40, rows, columns)
+            .and_then(|shape| shape.with_group_shift(shift))
+            .expect("a shape");
+        let padded = rows.next_multiple_of(1 << shift);
+        let matrix = block_matrix(&mut numbers, BlockFormat::Q40, padded, columns);
+        assert_eq!(matrix.len(), shape.weight_bytes());
+        let weights = filled(device, &matrix);
+        for trial in 0..3 {
+            let size = [1e-3_f32, 1.0, 30.0][trial];
+            let mut input: Vec<f32> = (0..columns).map(|_| numbers.signed_unit() * size).collect();
+            // a negative zero leads a half block: its sum keeps the sign
+            input[0] = -0.0;
+            input[1] = -0.0;
+            let source = filled(device, &f32_bytes(&input));
+            let mut output = filled(device, &vec![0xee_u8; rows as usize * 4]);
+            device
+                .run(&[kernels
+                    .gemv_q40_lone_row(shape, &weights, &source, &mut output)
+                    .expect("a dispatch")])
+                .expect("it runs");
+            let answer = read_f32s(&output);
+            let oracle = crate::test_support::lone_row_product_oracle(
+                &matrix,
+                rows as usize,
+                columns as usize,
+                shift,
+                &input,
+            );
+            let differ = answer
+                .iter()
+                .zip(&oracle)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "{rows}x{columns} shift {shift} size {size}: {differ} of {rows} differ from the definition"
+            );
+            // within the bound of the exact product
+            let exact = q40_exact_rows(&matrix, rows as usize, columns as usize, shift, &input);
+            for (row, (got, (value, magnitude))) in answer.iter().zip(&exact).enumerate() {
+                let error = (f64::from(*got) - value).abs();
+                assert!(
+                    error <= magnitude * f64::powi(2.0, -16),
+                    "{rows}x{columns} row {row}: {got} against {value} (sizes {magnitude})"
+                );
+            }
+        }
+    }
+}
+
+/// The exact product of `Q4_0` weights in the resident layout against `input` in `f64`, and the sum of its terms' sizes,
+/// row by row.
+fn q40_exact_rows(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    shift: u32,
+    input: &[f32],
+) -> Vec<(f64, f64)> {
+    let steps = columns / 256;
+    let per_group = 1_usize << shift;
+    (0..rows)
+        .map(|row| {
+            let (mut value, mut magnitude) = (0.0_f64, 0.0_f64);
+            for block in 0..columns / 32 {
+                let step = block / 8;
+                let at = (((row >> shift) * steps + step) * per_group + (row & (per_group - 1)))
+                    * 144
+                    + 18 * (block % 8);
+                let d = f64::from(fp16_to_f32(u16::from_le_bytes([
+                    weights[at],
+                    weights[at + 1],
+                ])));
+                for j in 0..16 {
+                    let byte = weights[at + 2 + j];
+                    for (element, code) in [(j, byte & 0xF), (16 + j, byte >> 4)] {
+                        let term =
+                            d * (f64::from(code) - 8.0) * f64::from(input[block * 32 + element]);
+                        value += term;
+                        magnitude += term.abs();
+                    }
+                }
+            }
+            (value, magnitude)
+        })
+        .collect()
+}

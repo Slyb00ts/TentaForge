@@ -222,6 +222,14 @@ pub(crate) struct DenseEngine {
     /// so a prompt's tail under the prompt product's floor is a prompt token's bits, never the decode tile's. Every other
     /// call (a step word, a batch of seats, a verify) is a decode road and leaves it off.
     prompt_rows: bool,
+    /// **Whether a pass of one decode row runs its `Q4_0` products in that row's own order** (`lone-decode-row`, role 23;
+    /// the owner's exception of 2026-12-05, ADR-0050 amendment of 2026-12-05), set when the engine is cut
+    /// ([`Self::set_lone_decode_row`]): a pass of one row in all (`one_row_pass`), not a prompt chunk (`prompt_rows`).
+    /// Off, every decode row runs the tile a batch shares.
+    lone_decode_row: bool,
+    /// **Whether the pass being encoded is one row in all**: one run of one token, not a verify. A pass of more rows
+    /// whose walk answers a row alone (Gemma 4's last row past the prefill skip) is not one.
+    one_row_pass: bool,
     /// **Whether the decode products run on the matrix units** (TF-P02-096): one kernel for the
     /// single step, a verify pass and a batch of seats, every row the same whatever the others
     /// are. Set while the workspace has several seats; one seat keeps the exact fp32 vector
@@ -573,6 +581,8 @@ impl DenseEngine {
             stream,
             rows_mode: false,
             prompt_rows: false,
+            lone_decode_row: false,
+            one_row_pass: false,
             matrix_decode,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
@@ -835,15 +845,23 @@ impl DenseEngine {
                 {
                     let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?;
                     // A tile that reads the float activations makes no conversion: a product that starts its group
-                    // waits for the activations' writer, one that shares them does not wait for the one before.
+                    // waits for the activations' writer, one that shares them does not wait for the one before. A lone
+                    // decode row reads the same floats in its own order.
                     if self.kernels.nax_decode_reads_f32(format) {
                         floats_read("float decode tile")?;
+                        let lone = self.lone_row(format, columns, rows);
                         macro_rules! product {
                             () => {
                                 move |set| {
                                     let ([source], [output]) = set.slots([input], [output])?;
-                                    self.kernels
-                                        .gemv_nax_decode_f32(shape, rows, weights, source, output)
+                                    if lone {
+                                        self.kernels
+                                            .gemv_q40_lone_row(shape, weights, source, output)
+                                    } else {
+                                        self.kernels.gemv_nax_decode_f32(
+                                            shape, rows, weights, source, output,
+                                        )
+                                    }
                                 }
                             };
                         }
@@ -936,18 +954,21 @@ impl DenseEngine {
                 // the decode tile that reads the float activations, as a layer held in memory takes it
                 if decode && self.kernels.nax_decode_reads_f32(format) {
                     floats_read("float decode tile")?;
+                    let lone = self.lone_row(format, columns, rows);
                     macro_rules! product {
                         () => {
                             move |set| {
                                 let ([source, slot], [output]) =
                                     set.slots([input, index], [output])?;
-                                self.kernels.gemv_nax_decode_f32(
-                                    GemvShape::new(format, plane_rows, columns)?,
-                                    rows,
-                                    MetalView::new(slot, offset, plane.bytes)?,
-                                    source,
-                                    output,
-                                )
+                                let shape = GemvShape::new(format, plane_rows, columns)?;
+                                let weights = MetalView::new(slot, offset, plane.bytes)?;
+                                if lone {
+                                    self.kernels
+                                        .gemv_q40_lone_row(shape, weights, source, output)
+                                } else {
+                                    self.kernels
+                                        .gemv_nax_decode_f32(shape, rows, weights, source, output)
+                                }
                             }
                         };
                     }
@@ -1022,6 +1043,20 @@ impl DenseEngine {
     /// # Errors
     ///
     /// [`AppleRefusal::PrecisionRefused`] naming why, with nothing changed.
+    /// Sets [`Self::lone_decode_row`] from the load's plan.
+    pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
+        self.lone_decode_row = on;
+    }
+
+    /// **Whether a product of `rows` over a `format` plane of `columns` is a lone decode row's** ([`Self::lone_decode_row`]).
+    fn lone_row(&self, format: BlockFormat, columns: u32, rows: u32) -> bool {
+        self.lone_decode_row
+            && self.one_row_pass
+            && rows == 1
+            && !self.prompt_rows
+            && self.kernels.lone_row_serves(format, columns)
+    }
+
     pub(crate) fn set_prompt_int8(&mut self, on: bool) -> AppleResult<()> {
         if on {
             if matches!(self.program, EngineProgram::Gemma4(_)) {
@@ -1879,6 +1914,7 @@ impl DenseEngine {
         self.half_given.set(false);
         self.i8_ready.set(false);
         self.rows_mode = verify || runs.len() > 1;
+        self.one_row_pass = !verify && count == 1;
         let rows = narrow(count, "tokens")?;
         // the plan's figures this pass reads before its walk (the walk reads the plan through the engine)
         let (hidden, kv, feed_forward, epsilon) = {
@@ -2529,6 +2565,7 @@ impl DenseEngine {
         self.picks = PickBuffers::take_back(&mut set, pick_capacity);
         self.caches = set;
         self.rows_mode = false;
+        self.one_row_pass = false;
         let answer = outcome?;
         self.commit_pass(&infos, gpu_seconds);
         if self.dflash.is_some() {

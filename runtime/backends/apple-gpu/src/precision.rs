@@ -36,6 +36,12 @@
 //!   may keep a sequence's key/value blocks in below the device, never zero (absent is no disk tier), echoed as asked
 //!   in the answer and the effective plan; the files are made in the directory group 46 set on the load. Any other
 //!   spelling is refused. The tier itself is not built yet (ADR-0069 B3, commits 2 and 3);
+//! - `lone-decode-row` (role 23, the owner's exception of 2026-12-05, ADR-0050 amendment of 2026-12-05): native, no
+//!   parameter. Where the plan names it, a pass of one decode row runs its `Q4_0` products in that row's own `f32` order
+//!   (`vec_decode_q40_lone_row`) on the dense engine (Gemma 4 and the Llama-family program); a pass of two or more rows,
+//!   a verify and a prompt chunk keep the tile every row of a batch shares. Absent (`--decode-precision exact`) is the
+//!   tile for every row. The hybrid engine, an encoder and a side model answer it honoured and run no `Q4_0` decode
+//!   product it would change;
 //! - `tensor-parallel-exchange`: not a row. One memory has no second device to exchange with, so a
 //!   plan naming it is answered `NATIVE` with reason `SINGLE_DEVICE` (a required one is refused).
 //!
@@ -76,6 +82,8 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // through the stream window (the dense and hybrid passes: step, prompt, verify_batch); a model whose seats rewind
         // holds it too, its steps asking the shared write word first (ADR-0069's amendment of 2026-11-25)
         Row::native(role::KV_DISK_STORE),
+        // `lone-decode-row` (role 23): a pass of one decode row in its own order, the dense engine's `Q4_0` products
+        Row::native(role::LONE_DECODE_ROW),
     ]
 }
 
@@ -103,6 +111,9 @@ pub(crate) struct LoadPrecision {
     /// **Whether the key/value disk tier is sealed** (`kv-disk-store`'s `parameters[1]`, ADR-0050 amendment of
     /// 2026-11-23: [`role::KV_DISK_SEAL_NONE`], the default, or [`role::KV_DISK_SEAL_AES_256_GCM`]).
     pub(crate) kv_disk_seal: u64,
+    /// **Whether a pass of one decode row runs its own order** (`lone-decode-row`, role 23): handed to the engine when it
+    /// is cut.
+    pub(crate) lone_decode_row: bool,
     /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
     pub(crate) answers: Vec<Role>,
 }
@@ -526,6 +537,9 @@ pub(crate) fn resolve_plan_of(
             );
         }
     };
+    // **A lone decode row's order** (`lone-decode-row`): its one spelling, `NATIVE` with no parameter, is the crate's
+    // admission rule, so naming it is asking it.
+    let lone_decode_row = named(role::LONE_DECODE_ROW).is_some();
     // **The answer to each entry.**
     let rows = capability_rows();
     let mut answers = Vec::with_capacity(plan.len());
@@ -558,6 +572,7 @@ pub(crate) fn resolve_plan_of(
         account_cap,
         kv_disk_bytes,
         kv_disk_seal,
+        lone_decode_row,
         answers,
     })
 }
