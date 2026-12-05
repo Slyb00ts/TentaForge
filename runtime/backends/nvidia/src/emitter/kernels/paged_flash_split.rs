@@ -85,7 +85,7 @@ pub const fn paged_flash_split_threads(head_dim: u32) -> u32 {
 }
 
 /// The area past the ring through which a warp pair exchanges its halves of the scores at heads of
-/// [`PAGED_FLASH_WIDE_HEAD`]: eight warps of 32 lanes, eight `f32` each (8 KiB).
+/// [`PAGED_FLASH_WIDE_HEAD`]: eight warps of 32 lanes, eight `f32` each (8 KiB; half accumulators fill the first half).
 const SPLIT_EXCHANGE_BYTES: u32 = 8 * 32 * 8 * 4;
 
 /// The dynamic shared memory of a block of `paged_flash_split_f16` at heads of `head_dim`: at heads of
@@ -111,12 +111,91 @@ pub struct PromptSplitSpan {
     pub split: u32,
 }
 
-/// A launch of `paged_flash_split_f16`: its grid and block, and its `walk` word, the splits a block walks
-/// ([`paged_flash_split_walk`]).
+/// A launch of `paged_flash_split_f16`: its grid and block, its `walk` word, the splits a block walks
+/// ([`paged_flash_split_walk`]), its `walkers` word, the blocks along the grid's splits that walk them (a block past them
+/// takes one split, [`paged_flash_split_walkers`]), and the span's splits (`count`), which the grid's third extent covers:
+/// `walkers + count - min(walkers * walk, count)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptSplitLaunch {
     pub config: LaunchConfig,
     pub walk: u32,
+    pub walkers: u32,
+    pub count: u32,
+}
+
+impl PromptSplitLaunch {
+    /// This launch over `heads` heads and `tiles` tiles (its grid's first two extents) on a card of `multiprocessors`
+    /// SMs, its walkers [`paged_flash_split_walkers`]'s for them.
+    #[must_use]
+    pub fn spread(self, heads: u32, tiles: u32, multiprocessors: u32) -> Self {
+        let walkers = paged_flash_split_walkers(
+            self.walk,
+            self.count,
+            u64::from(heads) * u64::from(tiles),
+            multiprocessors,
+        );
+        self.walked_by(walkers, heads, tiles)
+    }
+
+    /// This launch over `heads` heads and `tiles` tiles with `walkers` walking blocks along the splits (at most the
+    /// walks that cover the span): the grid `(heads, tiles, walkers + the splits past their walks)`.
+    #[must_use]
+    pub fn walked_by(self, walkers: u32, heads: u32, tiles: u32) -> Self {
+        let walkers = walkers.min(self.count.div_ceil(self.walk));
+        let walked = walkers.saturating_mul(self.walk).min(self.count);
+        let mut launch = self;
+        launch.config.grid = [heads, tiles, walkers + self.count - walked];
+        launch.walkers = walkers;
+        launch
+    }
+}
+
+/// The cost of a split's tiles and of a block's start and end in [`paged_flash_split_walkers`]'s estimate, in sixteenths
+/// of a split (the 3090's split of 512 positions against the start a block walking three of them saves: a walk of three
+/// was measured 2.4 % faster than a block a split over 1,984 blocks).
+const SPLIT_COST: u64 = 16;
+const BLOCK_COST: u64 = 1;
+
+/// The blocks of a launch of heads of 512 that walk `walk` splits each over a span of `count` splits, `blocks_a_split`
+/// blocks a split (heads times tiles) on a card of `multiprocessors` SMs that each hold one block: the blocks past them take
+/// one split each and are in practice scheduled after them (the grid's splits are its slowest extent), so they fill the
+/// last wave the walkers leave uneven. The count whose estimated finish is earliest (the walkers' whole waves against the
+/// work spread evenly plus one single block), the most walkers among equals; every walk where `walk` is one. Which block
+/// writes a split moves no bit: every split's record is the one a block of that split alone writes.
+#[must_use]
+pub fn paged_flash_split_walkers(
+    walk: u32,
+    count: u32,
+    blocks_a_split: u64,
+    multiprocessors: u32,
+) -> u32 {
+    let all = count.div_ceil(walk.max(1));
+    if walk <= 1 || multiprocessors == 0 || blocks_a_split == 0 {
+        return all;
+    }
+    let sms = u64::from(multiprocessors);
+    // a walker covers at most the span's splits
+    let (walker, single) = (
+        u64::from(walk.min(count)) * SPLIT_COST + BLOCK_COST,
+        SPLIT_COST + BLOCK_COST,
+    );
+    let finish = |walkers: u32| {
+        let walked = (u64::from(walkers) * u64::from(walk)).min(u64::from(count));
+        let (blocks, singles) = (
+            blocks_a_split * u64::from(walkers),
+            blocks_a_split * (u64::from(count) - walked),
+        );
+        let waves = blocks.div_ceil(sms) * walker;
+        if singles == 0 {
+            waves
+        } else {
+            waves.max((blocks * walker + singles * single).div_ceil(sms) + single)
+        }
+    };
+    (0..=all)
+        .rev()
+        .min_by_key(|&walkers| finish(walkers))
+        .unwrap_or(all)
 }
 
 /// The splits a block of `paged_flash_split_f16` walks over `span` at heads of `head_dim`, where at most `most` may be
@@ -137,10 +216,11 @@ pub fn paged_flash_split_walk(head_dim: u32, span: PromptSplitSpan, most: u32) -
 }
 
 /// The launch of `paged_flash_split_f16` for `m` rows of `per_seat` a seat, `q_heads` heads of `head_dim` over `span`,
-/// at most `most` splits a block: grid `(q_heads, seats * ceil(per_seat / 64), ceil(span.count / walk))`, block
-/// `(paged_flash_split_threads(head_dim), 1, 1)`, the walk [`paged_flash_split_walk`]'s (every caller's `walk` word is
-/// the one this answers), and the ring's dynamic shared memory at heads of 512 (72 KiB; none below). `None` for an empty
-/// span, a span past the rows' splits or a `most` of zero.
+/// at most `most` splits a block: grid `(q_heads, seats * ceil(per_seat / 64), ceil(span.count / walk))`, every block
+/// along the splits a walker, block `(paged_flash_split_threads(head_dim), 1, 1)`, the walk [`paged_flash_split_walk`]'s
+/// (every caller's `walk` word is the one this answers), and the ring's dynamic shared memory at heads of 512 (72 KiB;
+/// none below). A caller that launches it over other heads or tiles takes [`PromptSplitLaunch::spread`]. `None` for an
+/// empty span, a span past the rows' splits or a `most` of zero.
 #[must_use]
 pub fn paged_flash_split_launch_config(
     m: u32,
@@ -173,6 +253,8 @@ pub fn paged_flash_split_launch_config(
             dynamic_shared_bytes: split_ring_bytes(head_dim),
         },
         walk,
+        walkers: span.count.div_ceil(walk),
+        count: span.count,
     })
 }
 
@@ -510,16 +592,19 @@ pub(super) fn emit_effective_split(
 /// row's index to give its record row: the launch's records start at its first row when this is the negated index of it),
 /// `scale` (`f32`), `tile_first` (the pass's tile the grid's first row of blocks takes), `head_first`, `heads`,
 /// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows), `walk`
-/// (the splits a block walks at heads of 512: block `z` of the grid's third axis takes the splits from `first_split + z *
-/// walk`, at most `walk` of them, to `splits` and to its longest row's length, its query fragments loaded once and each
-/// split's state and record its own, as a block of that split alone would write it; the kernel bounds a walk by `splits`,
-/// not by the launch's span, so the word is [`paged_flash_split_launch_config`]'s, which walks one over a span that ends
-/// before `splits` or over splits that are not whole key tiles; below heads of 512 a block takes one split whatever `walk`
-/// says, [`prompt_walk`]). At heads of 512 a block keeps its key and value tiles in a ring of two stages (the launch's
-/// 72 KiB of dynamic shared memory): a tile's copies are issued a tile ahead into the stage the tile before it was read
-/// from, and a tile meets the whole block once (its copies landed, the other stage free) and its warp pair once (the two
-/// halves of the scores); every product and sum keeps its operands and order, so a row's bits are those of the tiles
-/// copied one at a time. Under
+/// and `walkers` (the splits a block walks at heads of 512: block `z < walkers` of the grid's third axis takes the splits
+/// from `first_split + z * walk`, at most `walk` of them, a block past them the one split `first_split + walkers * walk +
+/// z - walkers`, each to `splits` and to its longest row's length, its query fragments loaded once and each split's state
+/// and record its own, as a block of that split alone would write it; the kernel bounds a walk by `splits`, not by the
+/// launch's span, so the words are [`paged_flash_split_launch_config`]'s and [`PromptSplitLaunch::spread`]'s, which walk
+/// one over a span that ends before `splits` or over splits that are not whole key tiles; below heads of 512 a block takes
+/// one split whatever the words say, [`prompt_walk`]). At heads of 512 a block keeps its key and value tiles in a ring of
+/// two stages (the launch's 72 KiB of dynamic shared memory): a tile's copies are issued a tile ahead into the stage the
+/// tile before it was read from, and a tile meets the whole block once (its copies landed, the other stage free) and its
+/// warp pair once (the two halves of the scores). Under half accumulators the ring is pipelined: a tile's keys land two
+/// tiles ahead and its values one, so that a tile's scores are formed before the tile's meeting, from the other stage,
+/// while the tile before it runs its softmax and meets its values. Every product and sum keeps its operands and order, so
+/// a row's bits are those of the tiles copied one at a time. Under
 /// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
 /// saturate an infinite score (`emit_half_to_f32`), but at heads of 512 (eight warps, two a 16 rows,
 /// [`paged_flash_split_threads`]) they widen exactly and take the rule as well. A key or value at or past the length of
@@ -708,6 +793,7 @@ fn paged_flash_split(
     k.param("heads", ArgKind::U32)?;
     k.param("first_split", ArgKind::U32)?;
     k.param("walk", ArgKind::U32)?;
+    k.param("walkers", ArgKind::U32)?;
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
@@ -733,12 +819,13 @@ fn paged_flash_split(
     let tile_first = k.ld_param("tile_first")?;
     let (head_first, heads) = (k.ld_param("head_first")?, k.ld_param("heads")?);
     let first_split = k.ld_param("first_split")?;
-    // a block of heads of 512 walks `walk` consecutive splits (one such block holds an SM, so its fixed cost is worth
-    // amortising); a narrower kernel's block keeps one split, whatever the word says (a walk's loop around the tiles moves
-    // its registers past what its blocks an SM leave), and the launch refuses any other walk for it
+    // a block of heads of 512 among the launch's first `walkers` walks `walk` consecutive splits (one such block holds an
+    // SM, so its fixed cost is worth amortising) and a block past them one ([`paged_flash_split_walkers`]); a narrower
+    // kernel's block keeps one split, whatever the words say (a walk's loop around the tiles moves its registers past what
+    // its blocks an SM leave), and the launch refuses any other walk for it
     let walks = wide_head;
     let walk = if walks {
-        Some(k.ld_param("walk")?)
+        Some((k.ld_param("walk")?, k.ld_param("walkers")?))
     } else {
         None
     };
@@ -831,8 +918,12 @@ fn paged_flash_split(
     // own slot and the combine folds them all in ascending order; a walking block `b` starts at split `first_split + b *
     // walk` and walks at most to the rows' last record (`splits`)
     k.line(format!("mov.u32 {z}, %ctaid.z;"));
-    if let Some(walk) = walk {
-        k.line(format!("mad.lo.u32 {z}, {z}, {walk}, {first_split};"));
+    if let Some((walk, walkers)) = walk {
+        // the first `walkers` blocks walk `walk` splits each; a block past them takes the one split past the walkers'
+        k.line(format!("min.u32 {tmp}, {z}, {walkers};"));
+        k.line(format!("sub.u32 {tmp2}, {z}, {tmp};"));
+        k.line(format!("mad.lo.u32 {z}, {tmp}, {walk}, {first_split};"));
+        k.line(format!("add.u32 {z}, {z}, {tmp2};"));
     } else {
         k.line(format!("add.u32 {z}, {z}, {first_split};"));
     }
@@ -949,9 +1040,101 @@ fn paged_flash_split(
     let pfr: Vec<[Reg; 4]> = (0..key_tile / 16)
         .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
         .collect();
+    // under the pipelined ring (heads of 512, half accumulators) the scores' half accumulators of this tile and of the
+    // next: the next tile's scores are formed while this tile's softmax runs
+    let pipelined = ring && half;
+    let (early16, s16n): (Vec<[Reg; 2]>, Vec<[Reg; 2]>) = if pipelined {
+        (
+            s.iter().map(|_| [r(&mut k), r(&mut k)]).collect(),
+            s.iter().map(|_| [r(&mut k), r(&mut k)]).collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let more = p(&mut k);
     let bfr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
+    // S = Q K^T of the key tile at `keys_at` into the half accumulators `acc16` (or the `f32` ones `acc32`), from zero: the
+    // key fragments by matrix loads, one load a pair of eight-key tiles and a 16-wide step (the same bytes the word
+    // loads read, in the same fragments)
+    let scores = |k: &mut KernelBuilder,
+                  keys_at: Reg,
+                  acc16: &[[Reg; 2]],
+                  acc32: &[[Reg; 4]]|
+     -> Result<(), EmitError> {
+        for h in acc16 {
+            emit_half_zero(k, *h);
+        }
+        if !half {
+            for c in acc32 {
+                for reg in c {
+                    k.line(format!("mov.b32 {reg}, 0f00000000;"));
+                }
+            }
+        }
+        let (kbase, kxor, rr, hi) = (
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+        );
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("shr.u32 {hi}, {lane}, 4;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        k.line(format!("mad.lo.u32 {kbase}, {hi}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {keys_at};"));
+        k.line(format!("shr.u32 {hi}, {lane}, 3;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        if swizzled {
+            k.line(format!("xor.b32 {kxor}, {hi}, {rr};"));
+        } else {
+            k.line(format!("mad.lo.u32 {kbase}, {hi}, 16, {kbase};"));
+        }
+        if let Some(h) = half_of {
+            // the warp's half of the key row: its 16-byte pieces past the swizzle's reach
+            k.line(format!(
+                "mad.lo.u32 {kbase}, {h}, {}, {kbase};",
+                qsteps * 32
+            ));
+        }
+        let kaddr = k.reg(RegClass::B32);
+        for ks in 0..qsteps {
+            if swizzled {
+                k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
+                k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
+            } else {
+                k.line(format!("add.u32 {kaddr}, {kbase}, {};", ks * 32));
+            }
+            for ntp in 0..acc32.len() / 2 {
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{kaddr}+{}];",
+                    bfr[0],
+                    bfr[1],
+                    bfr[2],
+                    bfr[3],
+                    ntp as u32 * 16 * pitch
+                ));
+                if half {
+                    emit_mma_half(k, acc16[2 * ntp], afr[ks as usize], [bfr[0], bfr[1]]);
+                    emit_mma_half(k, acc16[2 * ntp + 1], afr[ks as usize], [bfr[2], bfr[3]]);
+                } else {
+                    k.mma_f16_m16n8k16_to(
+                        acc32[2 * ntp],
+                        afr[ks as usize],
+                        [bfr[0], bfr[1]],
+                        acc32[2 * ntp],
+                    )?;
+                    k.mma_f16_m16n8k16_to(
+                        acc32[2 * ntp + 1],
+                        afr[ks as usize],
+                        [bfr[2], bfr[3]],
+                        acc32[2 * ntp + 1],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    };
     let ts = r(&mut k);
     k.line(format!("mov.u32 {ts}, {start};"));
     if let Some((_, _, lowest)) = lows {
@@ -1078,6 +1261,72 @@ fn paged_flash_split(
         }
         k.line("cp.async.commit_group;");
     };
+    // The ring's copies (heads of 512): a tile is one pool block of one key head, 16 rows of 1,024 bytes, and thread `tid`
+    // copies the 16-byte piece `tid % 64` of the keys `tid / 64 + 4 j` (j < 4), the pieces [`copy_f16`] gives it. Its
+    // sources lie 4,096 bytes apart from the block's base and its destinations alternate between two swizzled columns
+    // (`(key % 8) ^ piece` takes `key0 ^ piece` and its flip by 4), so the addresses are a thread's constants and a
+    // tile's base: the same bytes into the same places as [`copy_f16`], a position past `kmax` zero-filled.
+    let ring_thread = if pipelined {
+        debug_assert!(
+            threads == 256 && parts == 64 && per_thread == 4 && key_tile == 16 && swizzled,
+            "the ring's copies are laid out for heads of 512"
+        );
+        let (key0, column, even, odd, src) =
+            (r(&mut k), r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
+        k.line(format!("shr.u32 {key0}, {tid}, 6;"));
+        k.line(format!("and.b32 {column}, {tid}, 63;"));
+        // the source's offset in a block: the key's row, then the piece
+        k.line(format!("mul.lo.u32 {tmp}, {key0}, {};", d * 2));
+        k.line(format!("mad.lo.u32 {tmp}, {column}, 16, {tmp};"));
+        k.line(format!("cvt.u64.u32 {src}, {tmp};"));
+        // the destination's offsets: the key's row and its swizzled column, for even and odd `j`
+        k.line(format!("mul.lo.u32 {tmp}, {key0}, {pitch};"));
+        k.line(format!("xor.b32 {column}, {column}, {key0};"));
+        k.line(format!("mad.lo.u32 {even}, {column}, 16, {tmp};"));
+        k.line(format!("xor.b32 {column}, {column}, 4;"));
+        k.line(format!("mad.lo.u32 {odd}, {column}, 16, {tmp};"));
+        Some((key0, even, odd, src))
+    } else {
+        None
+    };
+    let ring_copy = |k: &mut KernelBuilder, tile: Reg, values: bool, block: Reg, stage: Reg| {
+        let Some((key0, even, odd, src)) = ring_thread else {
+            return;
+        };
+        let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
+        k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
+        k.line(format!(
+            "mad.wide.u32 {src_k}, {tmp}, {block_bytes}, {src};"
+        ));
+        k.line(format!(
+            "add.u64 {src_k}, {src_k}, {};",
+            if values { vp } else { kp }
+        ));
+        k.line(format!("add.u32 {dst}, {stage}, {even};"));
+        k.line(format!("add.u32 {piece}, {stage}, {odd};"));
+        k.line(format!("add.u32 {pos}, {tile}, {key0};"));
+        let past = if values { tile_bytes } else { 0 };
+        for j in 0..per_thread {
+            let keys = threads / parts * j;
+            k.line(format!("add.u32 {tmp2}, {pos}, {keys};"));
+            k.line(format!("setp.lt.u32 {inside}, {tmp2}, {kmax};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            k.line(format!(
+                "cp.async.cg.shared.global [{}+{}], [{src_k}+{}], 16, {size};",
+                if j % 2 == 0 { dst } else { piece },
+                keys * pitch + past,
+                keys * d * 2
+            ));
+        }
+        k.line("cp.async.commit_group;");
+    };
+    let copy = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg], stage: Reg| {
+        if pipelined {
+            ring_copy(k, tile, values, blocks[0], stage);
+        } else {
+            copy_f16(k, tile, values, blocks, stage);
+        }
+    };
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
     // while its scores are formed, the next tile's keys while its probabilities meet the values. The ring (heads of
     // 512) copies a whole tile a tile ahead instead: the first tile's keys and values before the loop, the next tile's
@@ -1086,7 +1335,7 @@ fn paged_flash_split(
         if hoisted {
             load_blocks(&mut k, ts, &cur);
         }
-        copy_f16(&mut k, ts, false, &cur, sbase);
+        copy(&mut k, ts, false, &cur, sbase);
     }
     let next_ts = r(&mut k);
     // the ring's stages (the one read, the one filled), the warp pair's barrier (1 to 4, 64 threads) and the tile whose
@@ -1098,13 +1347,30 @@ fn paged_flash_split(
         k.line(format!("add.u32 {fill}, {sbase}, {};", 2 * tile_bytes));
         k.line(format!("shr.u32 {pair}, {wid}, 1;"));
         k.line(format!("add.u32 {pair}, {pair}, 1;"));
-        copy_f16(&mut k, ts, true, &cur, read);
+        copy(&mut k, ts, true, &cur, read);
         // `cur` now holds the next tile's block, the one the loop's first copies name
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
         load_blocks(&mut k, next_ts, &cur);
+        if pipelined {
+            // the next tile's keys into the other stage and the block of the tile after it (`nxt`), then this tile's
+            // scores once its keys have landed (its values and the next keys may still be on their way)
+            copy(&mut k, next_ts, false, &cur, fill);
+            k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
+            load_blocks(&mut k, ahead, &nxt);
+            k.line("cp.async.wait_group 2;");
+            k.line("bar.sync 0;");
+            scores(&mut k, read, &early16, &s)?;
+        }
         Some((read, fill, pair, ahead))
     } else {
         None
+    };
+    // the pipelined ring's position of the tile after the next (whose keys a tile's copies fetch) and the block of the
+    // tile after that, looked up a tile ahead of its copies
+    let (after_next, far): (Reg, Vec<Reg>) = if pipelined {
+        (r(&mut k), (0..nblk).map(|_| r(&mut k)).collect())
+    } else {
+        (next_ts, Vec::new())
     };
 
     // ---- a split of the walk: its positions to the longest row's length, and its state from the start; its first tile
@@ -1156,10 +1422,17 @@ fn paged_flash_split(
         .emit(&mut k);
         k.line("bar.sync 0;");
     } else if let Some((.., ahead)) = ring_regs {
-        // the block of the tile after the next, for the next tile's copies
+        // the block of the tile after the next, for the next tile's copies (pipelined: the next tile's values and the keys
+        // of the tile after it, so the block of the tile after that)
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
-        load_blocks(&mut k, ahead, &nxt);
+        if pipelined {
+            k.line(format!("add.u32 {after_next}, {ts}, {};", 2 * key_tile));
+            k.line(format!("add.u32 {ahead}, {ts}, {};", 3 * key_tile));
+            load_blocks(&mut k, ahead, &far);
+        } else {
+            k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
+            load_blocks(&mut k, ahead, &nxt);
+        }
         // the one block-wide meeting of a tile: every copy of this tile has landed, and every warp has finished the
         // tile before it, so the stage it read (and the exchange it wrote) may be written again
         k.line("cp.async.wait_group 0;");
@@ -1169,93 +1442,38 @@ fn paged_flash_split(
             k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
             load_blocks(&mut k, next_ts, &nxt);
         }
-        copy_f16(&mut k, ts, true, &cur, sbase);
+        copy(&mut k, ts, true, &cur, sbase);
         // the tile's keys are in (its values may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
     }
     // ---- S = Q K^T ----
-    let s16: Vec<[Reg; 2]> = if half {
+    let s16: Vec<[Reg; 2]> = if pipelined {
+        early16.clone()
+    } else if half {
         s.iter().map(|_| [r(&mut k), r(&mut k)]).collect()
     } else {
         Vec::new()
     };
-    for h in &s16 {
-        emit_half_zero(&mut k, *h);
-    }
-    if !half {
-        for c in &s {
-            for reg in c {
-                k.line(format!("mov.b32 {reg}, 0f00000000;"));
-            }
-        }
-    }
-    {
-        // The key fragments by matrix loads: one load a pair of eight-key tiles and a 16-wide step (the same bytes the
-        // word loads read, in the same fragments).
-        let (kbase, kxor, rr, hi) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
-        k.line(format!("and.b32 {rr}, {lane}, 7;"));
-        k.line(format!("shr.u32 {hi}, {lane}, 4;"));
-        k.line(format!("and.b32 {hi}, {hi}, 1;"));
-        k.line(format!("mad.lo.u32 {kbase}, {hi}, 8, {rr};"));
+    // pipelined, this tile's scores were formed a tile ago (or before the loop) and its softmax below runs beside the next
+    // tile's products
+    if !pipelined {
         let keys_at = ring_regs.map_or(sbase, |(read, ..)| read);
-        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {keys_at};"));
-        k.line(format!("shr.u32 {hi}, {lane}, 3;"));
-        k.line(format!("and.b32 {hi}, {hi}, 1;"));
-        if swizzled {
-            k.line(format!("xor.b32 {kxor}, {hi}, {rr};"));
-        } else {
-            k.line(format!("mad.lo.u32 {kbase}, {hi}, 16, {kbase};"));
-        }
-        if let Some(h) = half_of {
-            // the warp's half of the key row: its 16-byte pieces past the swizzle's reach
-            k.line(format!(
-                "mad.lo.u32 {kbase}, {h}, {}, {kbase};",
-                qsteps * 32
-            ));
-        }
-        let kaddr = r(&mut k);
-        for ks in 0..qsteps {
-            if swizzled {
-                k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
-                k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
-            } else {
-                k.line(format!("add.u32 {kaddr}, {kbase}, {};", ks * 32));
-            }
-            for ntp in 0..s.len() / 2 {
-                k.line(format!(
-                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{kaddr}+{}];",
-                    bfr[0],
-                    bfr[1],
-                    bfr[2],
-                    bfr[3],
-                    ntp as u32 * 16 * pitch
-                ));
-                if half {
-                    emit_mma_half(&mut k, s16[2 * ntp], afr[ks as usize], [bfr[0], bfr[1]]);
-                    emit_mma_half(&mut k, s16[2 * ntp + 1], afr[ks as usize], [bfr[2], bfr[3]]);
-                } else {
-                    k.mma_f16_m16n8k16_to(
-                        s[2 * ntp],
-                        afr[ks as usize],
-                        [bfr[0], bfr[1]],
-                        s[2 * ntp],
-                    )?;
-                    k.mma_f16_m16n8k16_to(
-                        s[2 * ntp + 1],
-                        afr[ks as usize],
-                        [bfr[2], bfr[3]],
-                        s[2 * ntp + 1],
-                    )?;
-                }
-            }
-        }
+        scores(&mut k, keys_at, &s16, &s)?;
     }
-    if let Some((_, fill, ..)) = ring_regs {
-        // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so that
-        // their address arithmetic fills the products' latency rather than delaying the first of them
-        copy_f16(&mut k, next_ts, false, &cur, fill);
-        copy_f16(&mut k, next_ts, true, &cur, fill);
+    if let Some((read, fill, ..)) = ring_regs.filter(|_| pipelined) {
+        // the next tile's scores from the other stage's keys (landed at the meeting) while this tile's softmax waits on
+        // its exchange (the two share no register: the compiler interleaves them), then the next tile's values into the
+        // other stage and the keys of the tile after it into this stage's keys, which the meeting freed (the tile before
+        // read them)
+        scores(&mut k, fill, &s16n, &s)?;
+        copy(&mut k, next_ts, true, &cur, fill);
+        copy(&mut k, after_next, false, &nxt, read);
+    } else if let Some((_, fill, ..)) = ring_regs {
+        // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so
+        // that their address arithmetic fills the products' latency rather than delaying the first of them
+        copy(&mut k, next_ts, false, &cur, fill);
+        copy(&mut k, next_ts, true, &cur, fill);
     }
     for (c, h) in s.iter().zip(&s16) {
         if windowed || wide_head {
@@ -1268,42 +1486,74 @@ fn paged_flash_split(
         // the two halves of the head width: each warp's scores through shared memory, then its partner's (warp `wid ^ 1`)
         // added in `f32`, the same sum in both warps; the exchange lies past the ring's two stages, and only the pair
         // meets over it (a warp writes its slot again after the next tile's block-wide meeting, which its partner reaches
-        // only once it has read the slot)
+        // only once it has read the slot). Half accumulators cross as they stand (16 bytes a lane) and the partner's are
+        // widened exactly on arrival, the same `f32` values the partner adds; `f32` accumulators cross as they are.
         let exchange_at = 4 * tile_bytes;
         let (_, _, pair, _) = ring_regs.ok_or(EmitError::BadOperand(
             "heads of 512 exchange their halves past the ring",
         ))?;
         let (xoff, xaddr) = (r(&mut k), r(&mut k));
         let other_half = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+        // a lane's bytes of the exchange: the four words of its half accumulators, or its eight `f32`
+        let lane_bytes: u32 = if half { 16 } else { 32 };
         k.line(format!("mad.lo.u32 {xoff}, {wid}, 32, {lane};"));
-        k.line(format!("shl.b32 {xoff}, {xoff}, 5;"));
+        k.line(format!(
+            "shl.b32 {xoff}, {xoff}, {};",
+            lane_bytes.trailing_zeros()
+        ));
         k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
         k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
-        for (nt, c) in s.iter().enumerate() {
+        if half {
+            debug_assert_eq!(s16.len(), 2, "a lane exchanges one 16-byte piece");
             k.line(format!(
-                "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
-                nt * 16,
-                c[0],
-                c[1],
-                c[2],
-                c[3]
+                "st.shared.v4.b32 [{xaddr}], {{{},{},{},{}}};",
+                s16[0][0], s16[0][1], s16[1][0], s16[1][1]
             ));
+        } else {
+            for (nt, c) in s.iter().enumerate() {
+                k.line(format!(
+                    "st.shared.v4.f32 [{xaddr}+{}], {{{},{},{},{}}};",
+                    nt * 16,
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3]
+                ));
+            }
         }
         k.line(format!("bar.sync {pair}, 64;"));
-        k.line(format!("xor.b32 {xoff}, {xoff}, 1024;"));
+        // the partner's slot: a warp's 32 lanes away
+        k.line(format!("xor.b32 {xoff}, {xoff}, {};", 32 * lane_bytes));
         k.line(format!("add.u32 {xaddr}, {xoff}, {sbase};"));
         k.line(format!("add.u32 {xaddr}, {xaddr}, {exchange_at};"));
-        for (nt, c) in s.iter().enumerate() {
+        if half {
+            let other16 = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
             k.line(format!(
-                "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
-                other_half[0],
-                other_half[1],
-                other_half[2],
-                other_half[3],
-                nt * 16
+                "ld.shared.v4.b32 {{{},{},{},{}}}, [{xaddr}];",
+                other16[0], other16[1], other16[2], other16[3]
             ));
-            for (reg, other) in c.iter().zip(&other_half) {
-                k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+            for (c, pairs) in s
+                .iter()
+                .zip([[other16[0], other16[1]], [other16[2], other16[3]]])
+            {
+                emit_half_widen(&mut k, pairs, other_half);
+                for (reg, other) in c.iter().zip(&other_half) {
+                    k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+                }
+            }
+        } else {
+            for (nt, c) in s.iter().enumerate() {
+                k.line(format!(
+                    "ld.shared.v4.f32 {{{},{},{},{}}}, [{xaddr}+{}];",
+                    other_half[0],
+                    other_half[1],
+                    other_half[2],
+                    other_half[3],
+                    nt * 16
+                ));
+                for (reg, other) in c.iter().zip(&other_half) {
+                    k.line(format!("add.rn.f32 {reg}, {reg}, {other};"));
+                }
             }
         }
     }
@@ -1316,7 +1566,7 @@ fn paged_flash_split(
         // every warp has read the keys: the next tile's go in their place
         k.line("bar.sync 0;");
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        copy_f16(
+        copy(
             &mut k,
             next_ts,
             false,
@@ -1518,6 +1768,16 @@ fn paged_flash_split(
             k.line(format!("mov.b32 {c}, {n};"));
         }
     }
+    if pipelined {
+        // the next tile's scores and the block of the tile after the next move up
+        for (c, n) in s16.iter().zip(&s16n) {
+            k.line(format!("mov.b32 {}, {};", c[0], n[0]));
+            k.line(format!("mov.b32 {}, {};", c[1], n[1]));
+        }
+        for (n, f) in nxt.iter().zip(&far) {
+            k.line(format!("mov.b32 {n}, {f};"));
+        }
+    }
     k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
     k.line("bra TILES;");
 
@@ -1595,16 +1855,22 @@ fn paged_flash_split(
         }
         emit_record_columns(&mut k, record, (&o, &o16), [(ok0, o0), (ok1, o1)]);
     }
-    if let Some(walk) = walk {
+    if let Some((walk, walkers)) = walk {
         // the walk's next split, while the block has one and it starts before the longest row's length: its first tile
         // is the one the last tile ended at (a split is a whole number of key tiles, `paged_flash_split_walk`), its keys
         // already on their way. The walk's end is formed again here from `%ctaid.z` and the launch's words rather than
-        // kept in a register of its own; `walk`, `first_split` and `splits` are parameter registers loaded at the start
-        // and live across the tiles. The end is `splits`, not the span's: the launch walks one over a span short of it.
+        // kept in a register of its own; `walk`, `walkers`, `first_split` and `splits` are parameter registers loaded at
+        // the start and live across the tiles. The end is `splits`, not the span's: the launch walks one over a span short
+        // of it.
         k.line(format!("add.u32 {z}, {z}, 1;"));
         k.line(format!("mov.u32 {tmp}, %ctaid.z;"));
-        k.line(format!("mad.lo.u32 {tmp}, {tmp}, {walk}, {first_split};"));
-        k.line(format!("add.u32 {tmp}, {tmp}, {walk};"));
+        k.line(format!("setp.lt.u32 {more}, {tmp}, {walkers};"));
+        k.line(format!("min.u32 {tmp2}, {tmp}, {walkers};"));
+        k.line(format!("sub.u32 {tmp}, {tmp}, {tmp2};"));
+        k.line(format!("mad.lo.u32 {tmp2}, {tmp2}, {walk}, {first_split};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+        k.line(format!("selp.b32 {tmp2}, {walk}, 1, {more};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
         k.line(format!("min.u32 {tmp}, {tmp}, {splits};"));
         k.line(format!("setp.lt.u32 {more}, {z}, {tmp};"));
         k.line(format!("mul.lo.u32 {tmp}, {z}, {split};"));
@@ -2451,9 +2717,18 @@ mod tests {
                 assert!(prompt.image.text().contains(".extern .shared"));
                 let decode = paged_flash_decode_split_f16(t, d, a).expect("builds");
                 assert_eq!(decode.descriptor.bounds.exact_block, Some([128, 1, 1]));
-                for text in [prompt.image.text(), decode.image.text()] {
-                    // the partner's half of the scores, and the rule on a visible -inf under either accumulation
-                    assert!(text.contains("ld.shared.v4.f32"));
+                // the partner's half of the scores (the prompt's half accumulators as they stand), and the rule on a
+                // visible -inf under either accumulation
+                let prompt_exchange = if a == AttentionAccumulate::F16 {
+                    "ld.shared.v4.b32"
+                } else {
+                    "ld.shared.v4.f32"
+                };
+                for (text, exchange) in [
+                    (prompt.image.text(), prompt_exchange),
+                    (decode.image.text(), "ld.shared.v4.f32"),
+                ] {
+                    assert!(text.contains(exchange));
                     assert!(text.contains("0f7FFFFFFF"));
                 }
                 assert!(paged_flash_prompt_split_e4m3(t, d, a).is_err());
@@ -2585,6 +2860,69 @@ mod tests {
         assert_eq!(prompt_walk(Target::Sm86, 256), 1);
         assert_eq!(prompt_walk(Target::Sm89, d), 1);
         assert_eq!(prompt_walk(Target::Sm121a, d), 1);
+    }
+
+    /// **A launch's walking blocks leave the last wave to blocks of one split, and its grid covers each split once**: on
+    /// the 3090's 82 SMs a 32K pass's tile run of 64 splits walked by three over one head of 16 tiles takes 20 walkers
+    /// (four whole waves) and four splits of single blocks, where every block walking took five waves; a launch too small
+    /// to fill the card takes a split a block; a walk of one, a card of no SMs or no blocks keep every block walking. Every
+    /// count of walkers gives a grid whose blocks take the span's splits once each, in order, as the kernel maps them.
+    #[test]
+    fn a_launchs_walkers_fill_its_last_wave_with_single_splits() {
+        assert_eq!(paged_flash_split_walkers(3, 64, 16, 82), 20);
+        assert_eq!(paged_flash_split_walkers(3, 64, 32, 82), 20);
+        assert_eq!(paged_flash_split_walkers(8, 6, 16, 82), 0);
+        assert_eq!(paged_flash_split_walkers(1, 64, 16, 82), 64);
+        assert_eq!(paged_flash_split_walkers(3, 64, 16, 0), 22);
+        assert_eq!(paged_flash_split_walkers(3, 64, 0, 82), 22);
+        let d = PAGED_FLASH_WIDE_HEAD;
+        for (first, count, splits, walk) in
+            [(0, 64, 64, 3), (2, 62, 64, 3), (0, 17, 17, 4), (0, 5, 5, 8)]
+        {
+            let span = PromptSplitSpan {
+                first,
+                count,
+                splits,
+                split: 64,
+            };
+            let launch =
+                paged_flash_split_launch_config(128, 128, 8, d, span, walk).expect("a launch");
+            assert_eq!(launch.walk, walk);
+            assert_eq!(
+                launch.walkers,
+                count.div_ceil(walk),
+                "every block walks by default"
+            );
+            for walkers in 0..=count.div_ceil(walk) + 1 {
+                let walked = launch.walked_by(walkers, 3, 2);
+                let [heads, tiles, z] = walked.config.grid;
+                assert_eq!((heads, tiles), (3, 2));
+                // the kernel's map: a walker from `first + z * walk` to `walk` splits on, bounded by `splits`; a block
+                // past them the one split after the walkers' and the blocks before it
+                let taken: Vec<u32> = (0..z)
+                    .flat_map(|z| {
+                        let w = z.min(walked.walkers);
+                        let start = w * walk + first + (z - w);
+                        let end = if z < walked.walkers {
+                            start + walk
+                        } else {
+                            start + 1
+                        };
+                        start..end.min(splits)
+                    })
+                    .collect();
+                assert_eq!(
+                    taken,
+                    (first..first + count).collect::<Vec<_>>(),
+                    "span {first}+{count} of {splits}, walk {walk}, walkers {walkers}"
+                );
+            }
+            let spread = launch.spread(8, 16, 82);
+            assert_eq!(
+                spread,
+                launch.walked_by(paged_flash_split_walkers(walk, count, 128, 82), 8, 16)
+            );
+        }
     }
 
     /// **A record's columns follow the accumulation alone**: half accumulators keep half columns (a record of heads of
@@ -3668,6 +4006,7 @@ mod flash_order {
                                     Arg::U32(heads),
                                     Arg::U32(0),
                                     Arg::U32(launch.walk),
+                                    Arg::U32(launch.walkers),
                                 ],
                                 None,
                             )
@@ -3901,7 +4240,8 @@ mod flash_order {
     /// ([`RecordColumns::of`]), and then the fixture also runs the gated and the quantised combine over the decode
     /// attention's records where they are built (no window, no E4M3 pool, heads below 512).
     /// `splits_a_block` names the most splits a block of the tile kernel walks in place of the architecture's rule
-    /// ([`prompt_walk`]), and then the fixture keeps every tile launch's records ([`Windowed::records`]).
+    /// ([`prompt_walk`]), and then the fixture keeps every tile launch's records ([`Windowed::records`]); `walkers` names
+    /// the blocks of a launch that walk them in place of the engine's spread over the card ([`PromptSplitLaunch::spread`]).
     #[derive(Clone, Copy)]
     struct Layout {
         firsts: &'static [u32],
@@ -3909,6 +4249,7 @@ mod flash_order {
         walk: Walk,
         records: Option<RecordColumns>,
         splits_a_block: Option<u32>,
+        walkers: Option<u32>,
     }
 
     /// Three seats of 128 prompt rows from positions 0, 300 and 2,000, the engine's walk.
@@ -3918,6 +4259,7 @@ mod flash_order {
         walk: Walk::Bounded,
         records: None,
         splits_a_block: None,
+        walkers: None,
     };
 
     /// The outputs of the windowed fixture and what the reference needs of it.
@@ -4425,7 +4767,6 @@ mod flash_order {
                     let launch =
                         paged_flash_split_launch_config(m, per_seat, q_heads, head_dim, span, most)
                             .unwrap();
-                    let mut fc = launch.config;
                     // the run's launches of tiles (first tile, tiles, first row, rows): the run, or a tile apiece
                     let (parts, group) = if layout.walk == Walk::Apart {
                         let parts = (first_tile..first_tile + count)
@@ -4442,10 +4783,13 @@ mod flash_order {
                         (vec![(first_tile, count, first_row, rows)], group)
                     };
                     for (first_tile, count, first_row, rows) in parts {
-                        fc.grid[1] = count;
                         for head_first in (0..q_heads).step_by(group as usize) {
                             let heads = group.min(q_heads - head_first);
-                            fc.grid[0] = heads;
+                            let launch = match layout.walkers {
+                                Some(walkers) => launch.walked_by(walkers, heads, count),
+                                None => launch.spread(heads, count, card.info().multiprocessors),
+                            };
+                            let fc = launch.config;
                             tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
                             launches.push([fc.grid[0], fc.grid[1], held]);
                             let mut args = vec![
@@ -4468,6 +4812,7 @@ mod flash_order {
                                 Arg::U32(heads),
                                 Arg::U32(first_split),
                                 Arg::U32(launch.walk),
+                                Arg::U32(launch.walkers),
                             ];
                             args.extend(pool_tail.iter().cloned());
                             if layout.splits_a_block.is_some() {
@@ -4795,6 +5140,7 @@ mod flash_order {
             walk: Walk::Bounded,
             records: None,
             splits_a_block: None,
+            walkers: None,
         };
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [100, 512] {
@@ -5142,6 +5488,7 @@ mod flash_order {
             walk: Walk::Bounded,
             records: None,
             splits_a_block: None,
+            walkers: None,
         };
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -5213,8 +5560,9 @@ mod flash_order {
     /// under single precision (records of half and of `f32` columns), three seats of two tiles whose rows end inside a key
     /// tile: from 250 (five and six splits of 64, the last of 58 positions), from 1,013 (17 and 18 splits of 64, the last
     /// of 53) and from 7,941 (63 and 64 splits of 128, the last of 69 and of 5 positions). The tile kernel's blocks walk 2,
-    /// 3, 4 and 8 splits (a run's last block walking the splits left, a block's walk ending at its longest row), in fewer
-    /// blocks, against one split a block, bit for bit: every output, and every tile launch's records launch by launch
+    /// 3, 4 and 8 splits (a run's last block walking the splits left, a block's walk ending at its longest row), spread
+    /// as the engine spreads them over the card ([`PromptSplitLaunch::spread`]) and with one walking block a launch's
+    /// (head, tile), the blocks past it a split each, in fewer blocks, against one split a block, bit for bit: every output, and every tile launch's records launch by launch
     /// (every run and every group of heads; the workspace set to `0xff` before each launch and read back after it, before
     /// its combine and the next launch, so no launch's records are overwritten before they are compared): the bytes of
     /// the launch's rows, heads and records a (row, head) (a record one walk leaves unwritten keeps `0xff` and differs),
@@ -5229,10 +5577,11 @@ mod flash_order {
             walk: Walk::Bounded,
             records: None,
             splits_a_block: Some(1),
+            walkers: None,
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for accumulate in [None, Some(AttentionAccumulate::F32)] {
-            let run = |walk: u32| {
+            let run = |walk: u32, walkers: Option<u32>| {
                 windowed(
                     PAGED_FLASH_WIDE_HEAD,
                     8,
@@ -5243,11 +5592,12 @@ mod flash_order {
                     Poison::Clean,
                     Layout {
                         splits_a_block: Some(walk),
+                        walkers,
                         ..SEATS
                     },
                 )
             };
-            let one = run(1);
+            let one = run(1, None);
             let what = format!("d512 q8 kv1 {accumulate:?}");
             assert_eq!(one.tiled, 384, "{what}: a row missed the tile kernel");
             same_bits(
@@ -5259,8 +5609,12 @@ mod flash_order {
                 one.tile.iter().all(|v| v.is_finite()),
                 "{what}: an output is not finite"
             );
-            for walk in [2, 3, 4, 8] {
-                let walked = run(walk);
+            for (walk, walkers) in [2, 3, 4, 8]
+                .into_iter()
+                .flat_map(|walk| [(walk, None), (walk, Some(1))])
+            {
+                let walked = run(walk, walkers);
+                let what = format!("{what}, walkers {walkers:?}");
                 identical(
                     &bits(&walked.tile),
                     &bits(&one.tile),
@@ -5290,8 +5644,10 @@ mod flash_order {
                         .count();
                 }
                 assert!(written > 0, "{what}: no launch wrote a record");
+                // the engine's spread may take a split a block over a launch too small to fill the card
                 assert!(
-                    walked.tile_blocks < one.tile_blocks,
+                    walked.tile_blocks < one.tile_blocks
+                        || (walkers.is_none() && walked.tile_blocks == one.tile_blocks),
                     "{what}: {walk} splits a block launched {} blocks, one split a block {}",
                     walked.tile_blocks,
                     one.tile_blocks
@@ -5414,6 +5770,7 @@ mod flash_order {
                                 Arg::U32(q_heads),
                                 Arg::U32(0),
                                 Arg::U32(launch.walk),
+                                Arg::U32(launch.walkers),
                             ],
                             None,
                         )

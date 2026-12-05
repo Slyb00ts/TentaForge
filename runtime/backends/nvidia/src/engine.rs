@@ -2215,6 +2215,8 @@ pub(crate) struct FlashDecode {
     pub(crate) combine_quantized: Option<Function>,
     /// The key-split tile kernel of a prompt pass (the half-precision cache), whose rows take the decode attention's bits.
     pub(crate) prompt_tiles: Option<Function>,
+    /// The card's SMs, over which a tile launch spreads its walking blocks (`PromptSplitLaunch::spread`).
+    pub(crate) multiprocessors: u32,
     pub(crate) plan: FlashDecodePlan,
 }
 
@@ -3166,6 +3168,7 @@ impl Engine {
                                 })?,
                                 &mut keep,
                             )?),
+                            multiprocessors: card.info().multiprocessors,
                             plan,
                         })
                     })
@@ -8884,6 +8887,7 @@ impl Engine {
                                         Arg::U32(q_heads),
                                         Arg::U32(0),
                                         Arg::U32(fc.walk),
+                                        Arg::U32(fc.walkers),
                                     ],
                                     Some(stream),
                                 )?;

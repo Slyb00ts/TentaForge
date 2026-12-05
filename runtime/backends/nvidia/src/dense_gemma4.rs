@@ -1363,6 +1363,7 @@ impl Gemma4Kernels {
                 combine_gated: None,
                 combine_quantized: None,
                 prompt_tiles: Some(load_kernel(card, e(tiles)?, &mut keep)?),
+                multiprocessors: card.info().multiprocessors,
                 plan,
             })
         };

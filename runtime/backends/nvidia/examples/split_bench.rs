@@ -4,7 +4,10 @@
 //              position (default 15,360 of a 32-head, 8-key-head, 128-wide model: the 16k-token prefill's last chunks), with the
 //              TFLOP/s of the causal work and an FNV digest of the output rows, so a kernel variant is checked bit for bit against the original; a split other than the decode attention's 256 is a numerics experiment (timing only).
 //              The third argument is the most splits a block walks (1 by default; the launch walks them where it admits a
-//              walk, `paged_flash_split_walk`, and prints the walk it took; any walk keeps the digest).
+//              walk, `paged_flash_split_walk`, and prints the walk it took; any walk keeps the digest). The blocks that walk
+//              are the launch's (`PromptSplitLaunch::spread` on the card's SMs) or `--walkers` (a measurement; any count
+//              keeps the digest), and `--ptx <file>` loads the split kernel from a PTX file of the same name and parameters
+//              (a diagnostic variant; its digest says whether it kept the bits).
 //              The shape and architecture are named arguments: `--q-heads` (32), `--kv-heads` (8), `--head-dim` (128),
 //              `--rows` (chunk rows, 256), `--heads` (heads a launch, as the engine's head groups; all of them by default),
 //              `--target sm86|sm89|sm121a` (sm86) and `--accumulate f16|f32` (sm_86's default is half precision, sm_89's
@@ -12,6 +15,7 @@
 //              is refused before any allocation.
 // Example: cargo run --release -p tenta-backend-nvidia --example split_bench -- [position] [split positions] [walk]
 //          [--q-heads 8] [--kv-heads 1] [--head-dim 512] [--rows 1024] [--heads 1] [--target sm86] [--accumulate f16]
+//          [--walkers 19] [--ptx variant.ptx]
 // =============================================================================
 
 #[cfg(target_os = "linux")]
@@ -40,7 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             positional.push(word);
         }
     }
-    const NAMES: [&str; 7] = [
+    const NAMES: [&str; 9] = [
+        "ptx",
+        "walkers",
         "q-heads",
         "kv-heads",
         "head-dim",
@@ -131,7 +137,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((module, f))
         };
     let e = |x: tenta_backend_nvidia::emitter::EmitError| format!("{x:?}");
-    let (_m1, split) = load(paged_flash_prompt_split_f16(target, d, accumulate).map_err(e)?)?;
+    let built = paged_flash_prompt_split_f16(target, d, accumulate).map_err(e)?;
+    let (_m1, split) = match text("ptx") {
+        Some(path) => {
+            let module = card.load_ptx(&std::fs::read_to_string(path)?)?;
+            let f = module.function(&built.descriptor.name)?;
+            (module, f)
+        }
+        None => load(built)?,
+    };
     let (_m2, combine) = load(paged_flash_combine_f32(target, d, accumulate).map_err(e)?)?;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
@@ -177,37 +191,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let launch =
         paged_flash_split_launch_config(rows, rows, heads, d, span, most).ok_or("launch")?;
-    let (fc, walk) = (launch.config, launch.walk);
+    let launch = match text("walkers") {
+        Some(_) => launch.walked_by(number("walkers", 0)?, heads, launch.config.grid[1]),
+        None => launch.spread(heads, launch.config.grid[1], card.info().multiprocessors),
+    };
+    let (fc, walk, walkers) = (launch.config, launch.walk, launch.walkers);
     let cc = paged_flash_combine_launch_config(rows, heads, d).ok_or("combine launch")?;
-    let run = |split_only: bool| -> Result<(), Box<dyn std::error::Error>> {
-        split.launch(
-            fc.grid,
-            fc.block,
-            fc.dynamic_shared_bytes,
-            &[
-                Arg::Ptr(&q_d),
-                Arg::Ptr(&kp),
-                Arg::Ptr(&vp),
-                Arg::Ptr(&table_d),
-                Arg::Ptr(&lens_d),
-                Arg::Ptr(&work),
-                Arg::U32(q_heads),
-                Arg::U32(kv_heads),
-                Arg::U32(max_blocks),
-                Arg::U32(rows),
-                Arg::U32(splits),
-                Arg::U32(base),
-                Arg::U32(0),
-                Arg::U32((1.0 / (d as f32).sqrt()).to_bits()),
-                Arg::U32(0),
-                Arg::U32(0),
-                Arg::U32(heads),
-                Arg::U32(0),
-                Arg::U32(walk),
-            ],
-            None,
-        )?;
-        if !split_only {
+    // the split kernel, the combine, or both
+    let run = |splits_run: bool, combine_run: bool| -> Result<(), Box<dyn std::error::Error>> {
+        if splits_run {
+            split.launch(
+                fc.grid,
+                fc.block,
+                fc.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&q_d),
+                    Arg::Ptr(&kp),
+                    Arg::Ptr(&vp),
+                    Arg::Ptr(&table_d),
+                    Arg::Ptr(&lens_d),
+                    Arg::Ptr(&work),
+                    Arg::U32(q_heads),
+                    Arg::U32(kv_heads),
+                    Arg::U32(max_blocks),
+                    Arg::U32(rows),
+                    Arg::U32(splits),
+                    Arg::U32(base),
+                    Arg::U32(0),
+                    Arg::U32((1.0 / (d as f32).sqrt()).to_bits()),
+                    Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(heads),
+                    Arg::U32(0),
+                    Arg::U32(walk),
+                    Arg::U32(walkers),
+                ],
+                None,
+            )?;
+        }
+        if combine_run {
             combine.launch(
                 cc.grid,
                 cc.block,
@@ -228,34 +250,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     };
-    run(false)?;
+    run(true, true)?;
     card.synchronize()?;
     let mut bytes = vec![0u8; out_bytes];
     out.read(&mut bytes)?;
     let digest = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     });
-    let time = |split_only: bool| -> Result<f64, Box<dyn std::error::Error>> {
+    let time = |splits_run: bool, combine_run: bool| -> Result<f64, Box<dyn std::error::Error>> {
         let mut best = f64::MAX;
         for _ in 0..5 {
             let started = Instant::now();
             for _ in 0..10 {
-                run(split_only)?;
+                run(splits_run, combine_run)?;
             }
             card.synchronize()?;
             best = best.min(started.elapsed().as_secs_f64() / 10.0);
         }
         Ok(best)
     };
-    let (both, only) = (time(false)?, time(true)?);
+    let (only, combined) = (time(true, false)?, time(false, true)?);
     // causal pairs of the chunk: each row r attends position + r + 1 keys
     let pairs: f64 = (0..rows).map(|r| f64::from(position + r + 1)).sum();
     let flops = pairs * f64::from(heads) * f64::from(d) * 4.0;
     println!(
-        "position {position} split of {base} walk {walk}: split {:.1} us ({:.1} TFLOP/s), combine {:.1} us, digest {digest:016x}",
+        "position {position} split of {base} walk {walk} walkers {walkers} grid {}: split {:.1} us ({:.1} TFLOP/s), combine {:.1} us, digest {digest:016x}",
+        fc.grid[2],
         only * 1e6,
         flops / only / 1e12,
-        (both - only) * 1e6
+        combined * 1e6
     );
     Ok(())
 }

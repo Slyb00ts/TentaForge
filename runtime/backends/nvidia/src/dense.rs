@@ -575,6 +575,7 @@ impl KvE4m3Kernels {
                                 ))?,
                                 &mut keep,
                             )?),
+                            multiprocessors: card.info().multiprocessors,
                             plan,
                         })
                     })
@@ -1135,6 +1136,7 @@ impl DenseEngine {
                                 ))?,
                                 &mut keep,
                             )?),
+                            multiprocessors: card.info().multiprocessors,
                             plan,
                         })
                     })

@@ -371,6 +371,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::U32(q_heads as u32),
             Arg::U32(0),
             Arg::U32(sc.walk),
+            Arg::U32(sc.walkers),
         ];
         let ca = vec![
             Arg::Ptr(&ws),
