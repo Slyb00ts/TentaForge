@@ -1202,7 +1202,12 @@ impl DenseEngine {
                     // blocks, one dispatch each: an owning layer runs before the skip, so every row of every run
                     let ones = &program.ones;
                     let head_bytes = head_usize * 4;
-                    let mut first_dispatch = true;
+                    // **The keys' and values' norms share the query norm's wait** (bit for bit: no number moves): the
+                    // query norm waits for the three products, and these read only the products' outputs and write
+                    // the seat's blocks, which the query norm neither reads nor writes, so they run beside it under
+                    // that one barrier (a barrier a layer fewer,
+                    // `evidence/TF-P02-104/apple-gemma4-31b-decode-20261206.md`).
+                    let mut first_dispatch = false;
                     for (run, info) in infos.iter().enumerate() {
                         let append = Gemma4AttentionShape::new(
                             paging,
