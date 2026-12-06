@@ -596,5 +596,23 @@ fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
             best * 1e6,
             bytes / best / 1e9
         );
+        // a feed-forward's gate and up run as two products beside each other under one barrier (`Gemma4Engine::
+        // beside`): priced so, a product's time is half the pair's
+        if name.contains("gate") {
+            let mut beside = passes.clone();
+            for (pass, dispatch) in beside.iter_mut().enumerate() {
+                dispatch.barrier = pass % 2 == 0;
+            }
+            let mut best_beside = f64::MAX;
+            for _ in 0..5 {
+                let took = runner.submit(&beside).expect("the passes run");
+                best_beside = best_beside.min(took.as_secs_f64() / PASSES as f64);
+            }
+            println!(
+                "q4_0_one_row_beside shape=\"{name}\" us={:.1} gb_s={:.0}",
+                best_beside * 1e6,
+                bytes / best_beside / 1e9
+            );
+        }
     }
 }
