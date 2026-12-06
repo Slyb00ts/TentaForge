@@ -345,6 +345,7 @@ const fn attention_output_splits(ranks: usize) -> bool {
 #[must_use]
 pub(crate) const fn dense_facts(layers: usize, query_heads: usize) -> ShapeFacts {
     ShapeFacts {
+        layer_kinds: None,
         engine: ShardEngine::Dense,
         layers,
         query_heads,
@@ -1970,6 +1971,7 @@ mod bank_tests {
     fn a_dense_rank_holds_its_shards_packed() {
         let (layers, starts, arena) = bielik();
         let facts = ShapeFacts {
+            layer_kinds: None,
             engine: ShardEngine::Dense,
             layers: 40,
             query_heads: 32,

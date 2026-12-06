@@ -340,9 +340,10 @@ pub const GEMMA4_TEXT_SHAPE_NAMES: [&str; 4] =
     ["gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-31b"];
 
 /// **The closed shapes of the profile's files, each with its block**: a backend that is handed only a shape (the
-/// placement words, asked before any load, carry `ModelShapeRepr`, which has no word for the per-layer table) finds the
-/// honest shape there, its [`KvLayout`] included, and the block beside it. One row a file the profile admits, in the
-/// order of [`GEMMA4_TEXT_SHAPE_NAMES`]: E2B's, E4B's, the 12B's and the 31B's.
+/// placement words, asked before any load, carry `ModelShapeRepr`, whose layout block since ABI 75 states the per-layer
+/// table but not the rest of the block) finds the honest shape there, its [`KvLayout`] included, and the block beside
+/// it. One row a file the profile admits, in the order of [`GEMMA4_TEXT_SHAPE_NAMES`]: E2B's, E4B's, the 12B's and the
+/// 31B's.
 ///
 /// # Errors
 ///

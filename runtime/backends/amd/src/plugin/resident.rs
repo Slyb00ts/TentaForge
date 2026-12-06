@@ -11741,6 +11741,7 @@ fn later_ranks_on_a_card(ids: &[u32]) -> Vec<usize> {
 /// The shape figures the residency rule reads off a mixed plan (ADR-0049 slice S24-4).
 fn shard_facts(plan: &MixedPlan) -> tenta_tensor_parallel::residency::ShapeFacts {
     tenta_tensor_parallel::residency::ShapeFacts {
+        layer_kinds: None,
         engine: tenta_tensor_parallel::residency::ShardEngine::Hybrid,
         layers: plan.shape.layers,
         query_heads: plan.shape.query_heads,

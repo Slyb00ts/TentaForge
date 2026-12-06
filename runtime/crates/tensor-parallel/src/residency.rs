@@ -422,6 +422,39 @@ pub struct ShapeFacts {
     pub kv_heads: usize,
     pub head_dim: usize,
     pub recurrence: Option<RecurrenceFacts>,
+    /// **The key/value layers stated one by one** (ABI 75, `ModelShapeRepr::kv_layout`): Gemma 4's two attention
+    /// kinds and its shared key/value layers, where `kv_heads` and `head_dim` are the widest kind's. `None` for a model
+    /// whose every layer is of the shape's one kind. A shape that names one is cut layer by layer
+    /// ([`layer_attention_split`]); the group rule [`attention_split`] keeps it whole.
+    pub layer_kinds: Option<tenta_core_types::KvLayout>,
+}
+
+impl ShapeFacts {
+    /// **Layer `layer`'s own figures**: its kind's key/value heads and head width where the shape names layer kinds,
+    /// the shape itself otherwise. The answer names no layer kinds, so the group rule reads it as one kind.
+    #[must_use]
+    pub fn of_layer(&self, layer: usize) -> Self {
+        match self.layer_kinds {
+            None => *self,
+            Some(layout) => {
+                let kind = layout.kind_of(layer);
+                Self {
+                    kv_heads: kind.kv_elements / kind.head_dim.max(1),
+                    head_dim: kind.head_dim,
+                    layer_kinds: None,
+                    ..*self
+                }
+            }
+        }
+    }
+
+    /// **Whether layer `layer` caches keys and values of its own**: every layer of a shape with no layer kinds; an
+    /// owning layer of one that names them (a shared layer reads an earlier layer's cache and holds none).
+    #[must_use]
+    pub fn caches(&self, layer: usize) -> bool {
+        self.layer_kinds
+            .is_none_or(|layout| layout.producer(layer) == Some(layer))
+    }
 }
 
 /// **The model as a split sees it**: its engine, its arena's length, each layer's split tensors and
@@ -764,6 +797,11 @@ pub fn attention_split(
     if ranks < 2 {
         return whole(WholeAttention::OneCard);
     }
+    // **a shape of two attention kinds is cut layer by layer** ([`layer_attention_split`], ADR-0049 amendment of
+    // 2026-12-06): its widest figures describe no layer, so the group rule has no split program for them
+    if shape.layer_kinds.is_some() {
+        return whole(WholeAttention::Shape);
+    }
     // **The engine decides whose programs a share needs** (S24-7b review M1): the dense engine's,
     // or the hybrid engine's, whose split programs are a recurrent shape's gated attention — its
     // attention-only models keep their attention whole
@@ -919,6 +957,63 @@ pub fn rank_block_bytes(whole_block: u64, kv_heads: usize, keys: usize, slices: 
         .unwrap_or(u64::MAX)
 }
 
+/// **How a group of `ranks` lays out layer `layer`'s attention** (ADR-0049 amendment of 2026-12-06, a layer's own
+/// cut): the group rule [`attention_split`] for a shape of one kind; for a shape that names layer kinds
+/// ([`ShapeFacts::layer_kinds`]), the layer's own kind cut **by key heads where the cards divide them** (each card an
+/// equal share of the key heads and the query heads that read them) and **in query-head shares over replicated key
+/// heads otherwise** ([`AttentionSplit::query_heads`]); whole on one card, over the narrow cache, under a diagnostic
+/// that keeps the attention whole, and where the kind has fewer query heads than cards. A shared layer is cut as the
+/// layer whose cache it reads (they are of one kind). Which engine runs the cut is the engine's to answer: every road
+/// that has no program for a form refuses it by name.
+#[must_use]
+pub fn layer_attention_split(
+    shape: &ShapeFacts,
+    layer: usize,
+    ranks: usize,
+    inputs: AttentionInputs,
+) -> AttentionSplit {
+    if shape.layer_kinds.is_none() {
+        return attention_split(shape, ranks, inputs);
+    }
+    let whole = AttentionSplit::Whole;
+    if ranks < 2 {
+        return whole(WholeAttention::OneCard);
+    }
+    let own = shape.of_layer(layer);
+    if own.kv_heads == 0 || own.head_dim == 0 || !own.query_heads.is_multiple_of(own.kv_heads) {
+        return whole(WholeAttention::Shape);
+    }
+    if inputs.narrow_cache {
+        return whole(WholeAttention::NarrowCache);
+    }
+    if inputs.replicated || inputs.vector_attention || inputs.one_kv_head {
+        return whole(WholeAttention::Diagnostic);
+    }
+    let split = if own.kv_heads.is_multiple_of(ranks) {
+        key_head_shares(own.query_heads, own.kv_heads, ranks).map(AttentionSplit::KeyHeads)
+    } else {
+        AttentionSplit::query_heads(own.query_heads, own.kv_heads, ranks)
+    };
+    split.unwrap_or(whole(WholeAttention::Shape))
+}
+
+/// **The key heads each card caches of layer `layer`**, in rank order ([`layer_attention_split`]): none for a shared
+/// layer (it reads an earlier layer's cache, [`ShapeFacts::caches`]); its share's otherwise, a replicated key head
+/// counted on every card that holds it, every key head of its kind where the attention stays whole.
+#[must_use]
+pub fn layer_cache_key_heads(
+    shape: &ShapeFacts,
+    layer: usize,
+    ranks: usize,
+    inputs: AttentionInputs,
+) -> Vec<usize> {
+    if !shape.caches(layer) {
+        return vec![0; ranks.max(1)];
+    }
+    layer_attention_split(shape, layer, ranks, inputs)
+        .cache_key_heads(ranks, shape.of_layer(layer).kv_heads)
+}
+
 /// **Whether a key-head split's output projection is split by its contraction** (ADR-0049 slice
 /// S24-7): past a pair each card projects its own heads' columns of the attended row into a partial
 /// that is all-reduced by the rank tree, as a feed-forward's down projection is; a pair gathers the
@@ -951,6 +1046,7 @@ impl ShapeFacts {
             query_heads: word(shape.query_heads)?,
             kv_heads: word(shape.kv_heads)?,
             head_dim: word(shape.head_dim)?,
+            layer_kinds: shape.kv_layout.layout(shape.layers),
             recurrence: if shape.recurrence_present != 0 {
                 Some(RecurrenceFacts {
                     value_heads: word(shape.recurrence_value_heads)?,
@@ -1873,6 +1969,7 @@ mod tests {
             arena_bytes,
             layers,
             shape: ShapeFacts {
+                layer_kinds: None,
                 engine: ShardEngine::Hybrid,
                 layers: 64,
                 query_heads: 24,
@@ -2482,6 +2579,7 @@ mod tests {
             arena_bytes: at + 2 * 32_128 * 16 * 144,
             layers,
             shape: ShapeFacts {
+                layer_kinds: None,
                 engine: ShardEngine::Dense,
                 layers: 40,
                 query_heads: 32,
@@ -2724,6 +2822,7 @@ mod tests {
             rank_block_bytes(2 * P, facts.kv_heads, keys, slices)
         };
         let hybrid = ShapeFacts {
+            layer_kinds: None,
             engine: ShardEngine::Hybrid,
             layers: 64,
             query_heads: 24,
@@ -2776,6 +2875,7 @@ mod tests {
             }
         }
         let dense = ShapeFacts {
+            layer_kinds: None,
             engine: ShardEngine::Dense,
             layers: 40,
             query_heads: 32,
@@ -3283,5 +3383,154 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// Gemma 4's closed shapes as the ABI carries them (ABI 75): the widest figures and the layout block, read back by
+    /// `ShapeFacts::of_abi` for the dense engine.
+    fn gemma4_facts() -> Vec<(&'static str, ShapeFacts, tenta_core_types::KvLayout)> {
+        tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .zip(tenta_execution_artifact::GEMMA4_TEXT_SHAPE_NAMES)
+            .map(|((shape, _), name)| {
+                let mut repr = tenta_device::plugin::conformance::conformance_shape();
+                repr.layers = shape.layers as u64;
+                repr.query_heads = shape.query_heads as u64;
+                repr.kv_heads = shape.kv_heads as u64;
+                repr.head_dim = shape.head_dim as u64;
+                repr.kv_layout =
+                    tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref());
+                let facts = ShapeFacts::of_abi(&repr, ShardEngine::Dense).expect("facts");
+                let layout = shape.kv_layout.expect("a Gemma 4 layout");
+                assert_eq!(
+                    facts.layer_kinds,
+                    Some(layout),
+                    "{name}: the block reads back"
+                );
+                (name, facts, layout)
+            })
+            .collect()
+    }
+
+    /// **A Gemma 4 layer is cut by its own kind** (ADR-0049 amendment of 2026-12-06, slice a2): by key heads where
+    /// the cards divide the kind's key heads, in query-head shares over replicated key heads otherwise, whole where the
+    /// kind has fewer query heads than cards; every query head on one card; a shared layer caches nothing; the group rule
+    /// keeps a two-kind shape whole; and a shape of one kind answers the group rule on every layer.
+    #[test]
+    fn a_gemma4_layer_is_cut_by_its_own_kind() {
+        let none = AttentionInputs::default();
+        for (name, facts, layout) in gemma4_facts() {
+            for ranks in 2..=8 {
+                assert_eq!(
+                    attention_split(&facts, ranks, none),
+                    AttentionSplit::Whole(WholeAttention::Shape),
+                    "{name}: the group rule has no program for the widest figures"
+                );
+                for layer in 0..facts.layers {
+                    let kind = layout.kind_of(layer);
+                    let kv_heads = kind.kv_elements / kind.head_dim;
+                    let split = layer_attention_split(&facts, layer, ranks, none);
+                    let shares = match &split {
+                        AttentionSplit::KeyHeads(shares) => {
+                            assert!(kv_heads.is_multiple_of(ranks), "{name} {layer} {ranks}");
+                            assert!(
+                                shares
+                                    .iter()
+                                    .all(|share| share.key.len() == kv_heads / ranks)
+                            );
+                            shares
+                        }
+                        AttentionSplit::QueryHeads(shares) => {
+                            assert!(!kv_heads.is_multiple_of(ranks), "{name} {layer} {ranks}");
+                            shares
+                        }
+                        AttentionSplit::Whole(WholeAttention::Shape) => {
+                            assert!(facts.query_heads < ranks, "{name} {layer} {ranks}");
+                            continue;
+                        }
+                        other => panic!("{name} {layer} {ranks}: {other:?}"),
+                    };
+                    let mut seen = vec![0_usize; facts.query_heads];
+                    for share in shares {
+                        for head in share.query.clone() {
+                            seen[head] += 1;
+                        }
+                    }
+                    assert!(
+                        seen.iter().all(|count| *count == 1),
+                        "{name} {layer} {ranks}"
+                    );
+                    let cached = layer_cache_key_heads(&facts, layer, ranks, none);
+                    if layout.producer(layer) == Some(layer) {
+                        assert_eq!(cached, split.cache_key_heads(ranks, kv_heads));
+                        assert!(cached.iter().sum::<usize>() >= kv_heads);
+                    } else {
+                        assert_eq!(cached, vec![0; ranks], "{name} {layer}: a shared layer");
+                    }
+                }
+            }
+        }
+        // the pins of the plan's table
+        let by_name = |wanted: &str| {
+            gemma4_facts()
+                .into_iter()
+                .find(|(name, ..)| *name == wanted)
+                .expect("a closed shape")
+        };
+        let label = |facts: &ShapeFacts, layer: usize, ranks: usize| {
+            layer_attention_split(facts, layer, ranks, none).label()
+        };
+        let (_, b31, layout31) = by_name("gemma4-31b");
+        let (sliding, full) = (
+            (0..b31.layers)
+                .find(|layer| layout31.is_windowed(*layer))
+                .expect("sliding"),
+            (0..b31.layers)
+                .find(|layer| !layout31.is_windowed(*layer))
+                .expect("full"),
+        );
+        assert_eq!(label(&b31, sliding, 2), "key-heads 8,8");
+        assert_eq!(label(&b31, full, 2), "key-heads 2,2");
+        assert_eq!(label(&b31, full, 4), "key-heads 1,1,1,1");
+        assert_eq!(
+            label(&b31, full, 8),
+            "query-heads 4/1,4/1,4/1,4/1,4/1,4/1,4/1,4/1"
+        );
+        assert_eq!(label(&b31, full, 3), "query-heads 10/2,11/2,11/2");
+        let (_, b12, layout12) = by_name("gemma4-12b");
+        let full12 = (0..b12.layers)
+            .find(|layer| !layout12.is_windowed(*layer))
+            .expect("full");
+        assert_eq!(label(&b12, 0, 2), "key-heads 4,4");
+        assert_eq!(label(&b12, full12, 2), "query-heads 8/1,8/1");
+        assert_eq!(layer_cache_key_heads(&b12, full12, 2, none), vec![1, 1]);
+        let (_, e2b, layout2) = by_name("gemma4-e2b");
+        assert_eq!(label(&e2b, 0, 2), "query-heads 4/1,4/1");
+        assert_eq!(layout2.owning_layers(), 15);
+        assert_eq!(layer_cache_key_heads(&e2b, 34, 2, none), vec![0, 0]);
+        let (_, e4b, _) = by_name("gemma4-e4b");
+        assert_eq!(label(&e4b, 0, 2), "key-heads 1,1");
+        assert_eq!(label(&e4b, 0, 4), "query-heads 2/1,2/1,2/1,2/1");
+        // what keeps an attention whole keeps a layer's whole
+        assert_eq!(
+            layer_attention_split(&b31, 0, 2, AttentionInputs::of_cache(true, false)),
+            AttentionSplit::Whole(WholeAttention::NarrowCache)
+        );
+        assert_eq!(
+            layer_attention_split(&b31, 0, 1, none),
+            AttentionSplit::Whole(WholeAttention::OneCard)
+        );
+        // a shape of one kind: every layer answers the group rule, and every layer caches
+        let dense = bielik().shape;
+        for ranks in 1..=8 {
+            for layer in 0..dense.layers {
+                assert_eq!(
+                    layer_attention_split(&dense, layer, ranks, none),
+                    attention_split(&dense, ranks, none)
+                );
+                assert!(dense.caches(layer));
+                assert_eq!(dense.of_layer(layer), dense);
+            }
+        }
     }
 }

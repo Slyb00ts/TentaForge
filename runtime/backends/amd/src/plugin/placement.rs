@@ -150,10 +150,24 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // **A Gemma 4 text shape is priced by its rows, never by these figures** (ADR-0016 amendment of 2026-12-02):
     // `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
     // layers hold), so the words that answer it ([`kv_block_bytes`], the plan's working set over the image's metadata)
-    // read `tenta_pool_runtime::KvRows` of the closed shape (`tenta_pool_runtime::closed_gemma4`) first, and every other word refuses it
-    if tenta_pool_runtime::closed_gemma4(repr).is_some() {
+    // read `tenta_pool_runtime::KvRows` of the shape its layout states ([`layered_shape`], ABI 75) first, and every other
+    // word refuses it
+    if repr.kv_layout.layout_present != 0 {
         return Err(unanswered(GEMMA4_PRICED_BY_ITS_ROWS));
     }
+    shape_figures(repr)
+}
+
+/// **A shape whose layout block states two attention kinds** (ABI 75; Gemma 4, a closed shape or a fine-tune of one with
+/// another vocabulary, context or rotary base): its figures with the layout, `None` for a shape that states none. The
+/// host admitted the block beside the shape's widest figures, so the rows [`tenta_pool_runtime::KvRows`] reads of it are
+/// the file's own.
+fn layered_shape(repr: &ModelShapeRepr) -> Option<AmdPluginResult<ModelShape>> {
+    (repr.kv_layout.layout_present != 0).then(|| shape_figures(repr))
+}
+
+/// The shape's figures as the wire states them, its layout block read back ([`shape_of`]'s and [`layered_shape`]'s).
+fn shape_figures(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // **A routed-stream shape has no engine here yet** (ADR-0068): no figure of this backend's
     // describes it, so a placement word answers none rather than the figures of another engine.
     if repr.stream.stream_present != 0 {
@@ -328,7 +342,7 @@ pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profil
 /// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
 /// [`shape_of`] reads it.
 pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    tenta_pool_runtime::closed_gemma4(repr).map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
+    layered_shape(repr).unwrap_or_else(|| shape_of(repr))
 }
 
 /// **A Gemma 4 pool's block** (profile kind 16, AMD's dense engine): `tenta_pool_runtime::KvRows` rows of its widest
@@ -503,12 +517,22 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, block)) = tenta_pool_runtime::closed_gemma4(repr) {
+    if let Some(shape) = layered_shape(repr) {
+        let shape = shape?;
         // a shape a layer of which no tiled attention program is written for is refused by name before any pool is cut
         let rows = tenta_pool_runtime::KvRows::of(&shape)
             .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
-        if block.layers.iter().any(|layer| {
-            crate::kernels::gemma4::layer_attention(&block, layer, rows.row_elements()).is_none()
+        let layout = shape
+            .kv_layout
+            .ok_or_else(|| unanswered("the Gemma 4 shape states no layout"))?;
+        if (0..shape.layers).any(|layer| {
+            crate::kernels::gemma4::layout_attention(
+                shape.query_heads,
+                &layout,
+                layer,
+                rows.row_elements(),
+            )
+            .is_none()
         }) {
             return Err(unanswered(crate::kernels::gemma4::TILED_SHAPE_REFUSED));
         }
@@ -2793,6 +2817,41 @@ mod tests {
         }
         let bielik = tenta_execution_artifact::dense_native_shapes()[0];
         shape_of(&repr(&bielik)).expect("Bielik's shape answers");
+    }
+
+    /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file
+    /// with another vocabulary, context and rotary base (no closed shape, `closed_gemma4` answers none) carries its
+    /// layout through `plan_shape`, its block word answers the closed shape's block and the tiled programs' refusal, and
+    /// `shape_of` refuses it by the same sentence.
+    ///
+    /// **Mutation caught:** the block word or `plan_shape` keyed on the closed shapes (a fine-tune refused or priced by
+    /// its widest figures), or the layout dropped on the way.
+    #[test]
+    fn a_gemma4_fine_tune_is_priced_as_its_closed_shape() {
+        use KvBlockBytesRepr as Kv;
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for (shape, _) in closed {
+            let mut tuned = shape;
+            tuned.vocabulary += 256;
+            tuned.context /= 2;
+            tuned.rope_base *= 2.0;
+            let wire = repr(&tuned);
+            assert!(tenta_pool_runtime::closed_gemma4(&wire).is_none());
+            let read = plan_shape(&wire).expect("the fine-tune's shape");
+            assert_eq!(read.kv_layout, shape.kv_layout);
+            assert!(read.kv_layout.is_some());
+            assert_eq!(read, tuned);
+            let fp16 = |wire: &ModelShapeRepr| {
+                kv_block_bytes(wire, Kv::ENCODING_FP16, Kv::ENCODING_FP16).expect("the block")
+            };
+            assert_eq!(fp16(&wire), fp16(&repr(&shape)));
+            match shape_of(&wire) {
+                Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
+                    assert_eq!(why, GEMMA4_PRICED_BY_ITS_ROWS);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// **A routed shape loads under schedule class 4 alone, and a span or a shape the routed engine

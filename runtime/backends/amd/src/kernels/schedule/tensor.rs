@@ -1220,6 +1220,7 @@ pub(super) fn cut_state_heads(
 /// The shape figures the residency rule reads, off this engine's shape and recurrence.
 pub(crate) fn shape_facts(shape: &ModelShape, recurrence: &RecurrenceShape) -> ShapeFacts {
     ShapeFacts {
+        layer_kinds: shape.kv_layout,
         engine: ShardEngine::Hybrid,
         layers: shape.layers,
         query_heads: shape.query_heads,
@@ -1239,6 +1240,7 @@ pub(crate) fn shape_facts(shape: &ModelShape, recurrence: &RecurrenceShape) -> S
 /// words, which are asked of a shape before any load).
 pub(crate) fn attention_facts(shape: &ModelShape) -> ShapeFacts {
     ShapeFacts {
+        layer_kinds: shape.kv_layout,
         engine: ShardEngine::Hybrid,
         layers: shape.layers,
         query_heads: shape.query_heads,
@@ -6666,6 +6668,7 @@ mod tree_tests {
             full_attention_interval: 4,
         };
         let facts = ShapeFacts {
+            layer_kinds: None,
             engine: ShardEngine::Hybrid,
             layers: 64,
             query_heads: 24,

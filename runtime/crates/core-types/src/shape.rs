@@ -359,8 +359,8 @@ pub struct ModelShape {
     /// 4's owning and shared layers, its two head widths, its window and its rotated pairs); absent where every attention
     /// layer owns keys and values of [`ModelShape::kv_elements`], rotates [`ModelShape::rotary_dim`] and sees every
     /// earlier position. Where it is present, `kv_elements`, `head_dim` and `rotary_dim` are the widest layer's, never a
-    /// price: [`ModelShape::layer_kv`] and the figures behind it are what a pool is priced by. It does not cross the
-    /// Plugin ABI (`ModelShapeRepr` has no word for it): a backend finds it beside the closed shape it recognises.
+    /// price: [`ModelShape::layer_kv`] and the figures behind it are what a pool is priced by. It crosses the Plugin
+    /// ABI as `ModelShapeRepr::kv_layout` (ABI 75, ADR-0013 amendment of 2026-12-06).
     pub kv_layout: Option<KvLayout>,
 }
 
