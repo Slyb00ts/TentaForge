@@ -124,10 +124,15 @@ pub(crate) enum Gemma4Kernel {
     /// A `Q4_0` plane's rows copied into the interleaved layout, or as they lie (the load's repack of the products'
     /// planes, [`InterleaveArguments`]): loads and stores alone, every bit kept.
     Interleave,
+    /// **A tensor group's exchange** (ADR-0049 amendment of 2026-12-06): the dense engine's elementwise sums of the
+    /// partials (the pair's two-operand add, the rank tree's adds) and its list copies of a partial into the peers'
+    /// slots (`kernels::group::frame`).
+    Elementwise,
+    CopyList,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -159,6 +164,8 @@ impl Gemma4Kernel {
         Self::AttentionTiledFullQ32Kv4,
         Self::SoftCap,
         Self::Interleave,
+        Self::Elementwise,
+        Self::CopyList,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -184,6 +191,8 @@ impl Gemma4Kernel {
             Self::ArgmaxPick => Program::F32ArgmaxPick,
             Self::SampledPick => Program::F32SampledPick,
             Self::ChainIds => Program::ChainIds,
+            Self::Elementwise => Program::Elementwise,
+            Self::CopyList => Program::CopyList,
             _ => return None,
         })
     }
@@ -239,6 +248,8 @@ impl Gemma4Kernel {
             Self::ArgmaxPick => super::ArgmaxPickKernelIr::V1.kernarg_bytes,
             Self::SampledPick => super::SampledPickKernelIr::V1.kernarg_bytes,
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
+            Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,
+            Self::CopyList => super::CopyListKernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,

@@ -488,6 +488,25 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.flush_marked(&[], &[], DEADLINE)
     }
 
+    /// The dispatches queued for the next flush.
+    pub(crate) fn queued(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// **[`Self::flush`] of a tensor group's wave** (ADR-0049 amendment of 2026-12-06): a barrier-AND on each
+    /// `gates` signal before the dispatch it names (a segment's first, behind every peer's handoff of the exchange
+    /// before it) and one lowering each `handoffs` signal after the dispatch it names (a segment's last).
+    ///
+    /// # Errors
+    /// As [`Self::flush`].
+    pub(crate) fn flush_group(
+        &mut self,
+        gates: &[(usize, u64)],
+        handoffs: &[(usize, u64)],
+    ) -> io::Result<()> {
+        self.flush_marked(gates, handoffs, DEADLINE)
+    }
+
     /// [`Self::flush`] with a barrier-AND waiting on each `gates` signal before the dispatch it
     /// names and one lowering each `handoffs` signal after the dispatch it names (a staged pass,
     /// [`kv_stage::StagedPublish`](crate::kernels::schedule::kv_stage::StagedPublish)), waited
