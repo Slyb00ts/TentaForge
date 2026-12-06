@@ -44,7 +44,7 @@ const INTERLEAVE_KERNARG_BYTES: u16 = 24;
 /// Threads of the interleave's workgroup (kernel-forge's `INTERLEAVE_THREADS`).
 pub(crate) const GEMMA4_INTERLEAVE_THREADS: u64 = 64;
 /// Rows a group of the interleaved layout holds (kernel-forge's `INTERLEAVE_GROUP_ROWS`, the resident layout's).
-pub(crate) const GEMMA4_INTERLEAVE_ROWS: usize = 32;
+pub(crate) const GEMMA4_INTERLEAVE_GROUP_ROWS: usize = 32;
 /// Bytes of one 256-value step of a `Q4_0` row (kernel-forge's `INTERLEAVE_STEP_BYTES`).
 pub(crate) const GEMMA4_INTERLEAVE_STEP_BYTES: usize = 144;
 /// The soft-cap's argument block: the row, the count and the cap's bits.
@@ -962,7 +962,7 @@ impl SoftCapArguments {
 }
 
 /// **One interleave's arguments**: `rows` rows of `steps` 256-value `Q4_0` steps read row-major at `source` and written
-/// at `destination` in the interleaved layout (rows in groups of [`GEMMA4_INTERLEAVE_ROWS`] whose steps lie together,
+/// at `destination` in the interleaved layout (rows in groups of [`GEMMA4_INTERLEAVE_GROUP_ROWS`] whose steps lie together,
 /// `resident::interleaved`), or as they lie where `interleaved` is false. A dispatch's bytes stay below 2^32 and its
 /// steps below 2^24 (the program's offsets), and an interleaved run is whole groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,7 +989,7 @@ impl InterleaveArguments {
                 "a Gemma 4 interleave of no row or step",
             ));
         }
-        if interleaved && !rows.is_multiple_of(GEMMA4_INTERLEAVE_ROWS as u64) {
+        if interleaved && !rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS as u64) {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 interleave of a part of a group of rows",
             ));

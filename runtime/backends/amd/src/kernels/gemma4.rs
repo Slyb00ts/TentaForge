@@ -39,7 +39,7 @@ use super::selection::{
 };
 use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
 use crate::emitter::gemma4_program::{
-    GEMMA4_INTERLEAVE_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
+    GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
     TiledShape, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
@@ -124,17 +124,18 @@ struct Plane {
     kind: Kind,
 }
 
-const _: () = assert!(GEMMA4_INTERLEAVE_ROWS == super::resident::INTERLEAVE);
+const _: () = assert!(GEMMA4_INTERLEAVE_GROUP_ROWS == super::resident::INTERLEAVE);
+const _: () = assert!(GEMMA4_INTERLEAVE_STEP_BYTES == kernel_block_bytes(Kind::Q40));
 
 impl Plane {
     /// **Whether the engine lays this plane out in the interleaved layout** (b1 of the one-client decode plan,
-    /// 2026-12-06): a `Q4_0` plane of whole groups of [`GEMMA4_INTERLEAVE_ROWS`] rows, whose steps then lie together a
+    /// 2026-12-06): a `Q4_0` plane of whole groups of [`GEMMA4_INTERLEAVE_GROUP_ROWS`] rows, whose steps then lie together a
     /// group (the dense engine's resident layout, `resident::interleaved`). A row-major stride of a multiple of 1,024
     /// bytes (the 31B's full output, 9,216) read at 410 GB/s, and every `Q4_0` program reads a row in the same order
     /// in both layouts, so every bit is the row-major plane's (`an_interleaved_q4_0_plane_answers_the_row_major_planes_
     /// bits_in_every_program`).
     fn interleaves(self) -> bool {
-        self.kind == Kind::Q40 && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_ROWS)
+        self.kind == Kind::Q40 && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
     }
 
     /// The plane as the product table reads it.
@@ -147,7 +148,7 @@ impl Plane {
             kernel_block_bytes(self.kind),
         );
         if self.interleaves() {
-            plane.group_shift = GEMMA4_INTERLEAVE_ROWS.trailing_zeros();
+            plane.group_shift = GEMMA4_INTERLEAVE_GROUP_ROWS.trailing_zeros();
         }
         plane
     }
@@ -166,14 +167,19 @@ fn interleave_planes(
     scratch: &MemoryBuffer,
 ) -> io::Result<(usize, u64)> {
     let (mut count, mut bytes) = (0, 0_u64);
-    for plane in planes.iter().filter(|plane| plane.interleaves()) {
+    let mut laid = std::collections::HashSet::new();
+    // a plane named twice is laid out once: a second pass would move rows already laid out
+    for plane in planes
+        .iter()
+        .filter(|plane| plane.interleaves() && laid.insert(plane.offset))
+    {
         let steps = plane.columns / 256;
         let row_bytes = steps * GEMMA4_INTERLEAVE_STEP_BYTES;
-        let group_bytes = GEMMA4_INTERLEAVE_ROWS * row_bytes;
+        let group_bytes = GEMMA4_INTERLEAVE_GROUP_ROWS * row_bytes;
         // whole groups a run, within the scratch and the program's 24-bit steps
         let groups = (scratch.size() / group_bytes)
-            .min(((1 << 24) - 1) / (GEMMA4_INTERLEAVE_ROWS * steps))
-            .min(plane.rows / GEMMA4_INTERLEAVE_ROWS);
+            .min(((1 << 24) - 1) / (GEMMA4_INTERLEAVE_GROUP_ROWS * steps))
+            .min(plane.rows / GEMMA4_INTERLEAVE_GROUP_ROWS);
         if groups == 0 {
             return Err(refused(
                 "a Gemma 4 scratch that holds no group of a plane's rows to lay out",
@@ -181,7 +187,7 @@ fn interleave_planes(
         }
         let mut first = 0;
         while first < plane.rows {
-            let rows = (groups * GEMMA4_INTERLEAVE_ROWS).min(plane.rows - first);
+            let rows = (groups * GEMMA4_INTERLEAVE_GROUP_ROWS).min(plane.rows - first);
             let at = card + plane.offset + (first * row_bytes) as u64;
             for (to, from, interleaved) in [(scratch.va(), at, true), (at, scratch.va(), false)] {
                 let args =

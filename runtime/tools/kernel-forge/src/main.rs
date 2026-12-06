@@ -3006,7 +3006,7 @@ fn host_constants() -> Vec<HostConstant> {
         HostConstant {
             generated: u64::from(kernels::gemma4::INTERLEAVE_GROUP_ROWS),
             host: "backends/amd/src/emitter/gemma4_program.rs",
-            constant: "GEMMA4_INTERLEAVE_ROWS",
+            constant: "GEMMA4_INTERLEAVE_GROUP_ROWS",
         },
         HostConstant {
             generated: u64::from(kernels::gemma4::INTERLEAVE_STEP_BYTES),

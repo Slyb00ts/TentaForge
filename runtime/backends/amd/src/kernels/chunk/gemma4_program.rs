@@ -67,7 +67,7 @@ impl Gemma4Part {
 /// planes out in the interleaved layout in place on the card, once, as it is made (`gemma4::interleave_planes`). A
 /// road that wrote a plane's bytes after that (weights streamed into a slot, a stage of a span, a rank's share) would
 /// write the file's row-major rows where the products read interleaved ones, so a road of that kind lays its planes out
-/// the same way before it lifts this refusal.
+/// the same way before it lifts this refusal; `load_weights` refuses a write into the arena once the program is made.
 pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights split past the per-layer token \
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";

@@ -4111,7 +4111,18 @@ impl NativePrefillEngine {
     /// `mod resident_weights`. There used to be a `weight_va` beside this that handed out an
     /// unguarded base-plus-offset to anyone who asked; it had no caller, and a boundary with a
     /// second ungated exit would be the rotary hole again.
+    ///
+    /// # Errors
+    ///
+    /// Bytes written into Gemma 4's arena once its program is resident: its `Q4_0` planes are laid out interleaved then
+    /// (`gemma4::interleave_planes`), and the file's row-major rows would land where the products read interleaved ones.
     pub fn load_weights(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if matches!(&self.program, ProgramPart::Gemma4(part) if part.engine.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Gemma 4's weights are written before its program is made: its planes are laid out then",
+            ));
+        }
         self.program.weights_mut().write(offset, bytes)
     }
 
