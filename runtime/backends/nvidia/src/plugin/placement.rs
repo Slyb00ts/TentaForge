@@ -382,11 +382,11 @@ pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision k
 pub(crate) const GEMMA4_NO_STORE_BELOW: &str = "a Gemma 4 pool takes no key/value store below the NVIDIA card yet \
      (the host store, role 19, and the disk tier, role 21): its program reads no history streamed from below the card";
 pub(crate) const GEMMA4_NO_PROJECTION_BUILD: &str = "a Gemma 4 text model (profile kind 16) runs on an NVIDIA card whose \
-     per-layer F16 projection has a measured build (sm_86, sm_121a): this card's architecture has none";
+     per-layer F16 projection has a measured build (sm_86, sm_89, sm_121a): this card's architecture has none";
 
 /// **Why a card of `compute_capability` does not run Gemma 4's program**: [`GEMMA4_NO_PROJECTION_BUILD`] where its
-/// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86 and
-/// sm_121a.
+/// per-layer projection has no build for the card's target (or the backend has no kernels for it); `None` on sm_86,
+/// sm_89 and sm_121a.
 pub(crate) fn gemma4_card_refusal(compute_capability: (u32, u32)) -> Option<&'static str> {
     let target = crate::engine::target_of_capability(compute_capability).ok();
     target
@@ -1602,8 +1602,8 @@ pub(crate) fn gemma4_working_bytes(
 /// code the card's runtime overhead, no graph priced (the dense engine's are not), the host part the engine's
 /// page-locked buffers (the dense engine keeps its block tables on the card), the tables the card's page tables of what
 /// the start registers ([`registration_tables`]) and, beside a manifest, the weights as the build uploads them
-/// (`engine::weights_on_card_bytes`). The pool's figures are the shape's rows ([`engine_shape`]). A card other than
-/// sm_86 ([`gemma4_card_refusal`]) and a plan naming a road the program does not take ([`gemma4_plan_refusal`]) are
+/// (`engine::weights_on_card_bytes`). The pool's figures are the shape's rows ([`engine_shape`]). A card with no
+/// projection build ([`gemma4_card_refusal`]) and a plan naming a road the program does not take ([`gemma4_plan_refusal`]) are
 /// refused by name before anything is priced.
 fn gemma4_working_parts(
     shape: &ModelShapeRepr,
@@ -3507,7 +3507,7 @@ mod tests {
     /// a tensor group's placement ([`GEMMA4_ONE_CARD`]), a plan naming the key/value host store (role 19) or disk store
     /// (role 21) ([`GEMMA4_NO_STORE_BELOW`]) or the E4M3 cache ([`GEMMA4_HALF_POOL`]); a plan of the pool's accounting
     /// alone is run. The working set itself refuses a card of no projection build
-    /// ([`GEMMA4_NO_PROJECTION_BUILD`]: a 4090 and a card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
+    /// ([`GEMMA4_NO_PROJECTION_BUILD`]: a card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
     /// plan word answer.
     ///
     /// **Mutation.** Drop any one test: its row answers another sentence (or none) and fails.
@@ -3555,14 +3555,12 @@ mod tests {
             Some(GEMMA4_HALF_POOL)
         );
         assert_eq!(gemma4_card_refusal((8, 6)), None);
+        assert_eq!(gemma4_card_refusal((8, 9)), None);
         assert_eq!(gemma4_card_refusal((12, 1)), None);
-        for other in [(8, 9), (7, 5)] {
-            assert_eq!(
-                gemma4_card_refusal(other),
-                Some(GEMMA4_NO_PROJECTION_BUILD),
-                "{other:?}"
-            );
-        }
+        assert_eq!(
+            gemma4_card_refusal((7, 5)),
+            Some(GEMMA4_NO_PROJECTION_BUILD)
+        );
         let hash = |schema: &str| {
             tenta_core_types::ContentHash::new(
                 tenta_core_types::SchemaId::new(schema, 1).expect("a schema"),
@@ -3611,9 +3609,10 @@ mod tests {
             )
         };
         assert!(parts((8, 6), vec![accounting]).is_ok());
+        assert!(parts((8, 9), vec![accounting]).is_ok());
         assert!(parts((12, 1), vec![accounting]).is_ok());
         for (capability, plan, why) in [
-            ((8, 9), vec![accounting], GEMMA4_NO_PROJECTION_BUILD),
+            ((7, 5), vec![accounting], GEMMA4_NO_PROJECTION_BUILD),
             (
                 (8, 6),
                 vec![

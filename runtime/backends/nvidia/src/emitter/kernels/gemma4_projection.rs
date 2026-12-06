@@ -69,14 +69,28 @@ const SM121A_GEMV_BUILD_BY_TOKENS: [(u32, u32); PROJECTION_MOST_TOKENS as usize]
     (4, 1),
 ];
 
+/// The 4090's (sm_89) build of [`gemma4_f16_gemv`] for each token count, `(lanes, rows)` a thread: the fastest of every
+/// build on E2B's 8,960 rows of 1,536 columns, the median of three runs, each count's winner the same in all three
+/// (`evidence/TF-P02-104/nvidia-gemma4-sm89-20261206.md`). Every build answers the same bits.
+const SM89_GEMV_BUILD_BY_TOKENS: [(u32, u32); PROJECTION_MOST_TOKENS as usize] = [
+    (2, 1),
+    (2, 1),
+    (2, 1),
+    (2, 1),
+    (2, 1),
+    (2, 1),
+    (2, 1),
+    (2, 3),
+];
+
 /// The build, `(lanes, rows)`, [`gemma4_f16_gemv`] runs on `target` for `tokens` tokens: the target's measured row.
-/// `None` past [`PROJECTION_MOST_TOKENS`] and on a target no row was measured on (sm_89).
+/// `None` past [`PROJECTION_MOST_TOKENS`].
 #[must_use]
 pub fn gemv_build(target: Target, tokens: u32) -> Option<(u32, u32)> {
     let table = match target {
         Target::Sm86 => &SM86_GEMV_BUILD_BY_TOKENS,
         Target::Sm121a => &SM121A_GEMV_BUILD_BY_TOKENS,
-        Target::Sm89 => return None,
+        Target::Sm89 => &SM89_GEMV_BUILD_BY_TOKENS,
     };
     table
         .get(usize::try_from(tokens.checked_sub(1)?).ok()?)
@@ -715,7 +729,7 @@ mod tests {
         assert!(gemv_launch_config(ProjectionShape::packed(1520, 8960, 1), 1, 4, 1).is_none());
         assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 2), 1, 4, 1).is_none());
         assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 1), 1, 8, 1).is_none());
-        for target in [Target::Sm86, Target::Sm121a] {
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             for tokens in 1..=PROJECTION_MOST_TOKENS {
                 let (lanes, rows) = gemv_build(target, tokens).expect("a build");
                 assert!(GEMV_LANES.contains(&lanes) && (1..=GEMV_MOST_ROWS).contains(&rows));
@@ -723,7 +737,6 @@ mod tests {
             assert_eq!(gemv_build(target, 0), None);
             assert_eq!(gemv_build(target, 9), None);
         }
-        assert_eq!(gemv_build(Target::Sm89, 1), None);
         assert!(gemv_launch_config(ProjectionShape::packed(1536, 8960, 1), 1, 1, 1).is_none());
     }
 

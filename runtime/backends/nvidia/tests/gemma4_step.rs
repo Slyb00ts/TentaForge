@@ -1,8 +1,8 @@
 // =============================================================================
 // File: gemma4_step.rs
-// Description: Gemma 4 stepped by the dense engine on an NVIDIA card (sm_86, sm_121a; sm_89 has no per-layer projection
-//              build and is refused). E2B and, where its file is present, E4B: logits against the CPU Gemma 4 oracle
-//              within twice the oracle's own drift on the same rows and greedy tokens the oracle's outside that drift,
+// Description: Gemma 4 stepped by the dense engine on an NVIDIA card (sm_86, sm_89, sm_121a). E2B and, where its
+//              file is present, E4B: logits against the CPU Gemma 4 oracle within twice the oracle's own drift on the
+//              same rows and greedy tokens the oracle's outside that drift,
 //              under the architecture's default and the single-precision attention accumulators; a row's bits alone and
 //              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; each model's golden
 //              digests on the architecture, a file a model. E2B alone: every row of prompts of 2,560 and 8,450 tokens the
@@ -864,8 +864,8 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
 
 /// **The golden digests of each model on the card's architecture** (ignored: a card and the E2B file; every other model
 /// of [`MODELS`] where present): a prompt of 32 tokens and 24 greedy decode steps alone, every row finite, each row's
-/// FNV-1a digest of its bits against `evidence/TF-P02-104/gemma4-<model>-digests-<architecture>.txt` (E2B's and E4B's on `sm86`
-/// and `sm121a`, the 12B's and the 31B's on `sm121a`; another model than E2B is held where its architecture's file is
+/// FNV-1a digest of its bits against `evidence/TF-P02-104/gemma4-<model>-digests-<architecture>.txt` (E2B's and E4B's on `sm86`,
+/// `sm89` and `sm121a`, the 12B's on `sm89` and `sm121a`, the 31B's on `sm121a`; another model than E2B is held where its architecture's file is
 /// written, and named where it is not; `TENTA_WRITE_DIGESTS=1` writes them). The decode steps run past the recorded graph's
 /// first replays, so a replayed row is held to the eager one's digest.
 #[test]
