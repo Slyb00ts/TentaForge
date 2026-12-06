@@ -328,7 +328,7 @@ pub fn model_logits(
     // the exact `f32` product: a reference no noisier than the device it holds (the coordinator's ruling of 2026-12-05)
     program.compute = crate::encoder_int::Compute::Exact;
     #[cfg(feature = "drift-control")]
-    if INTEGER_PRODUCTS.get() {
+    if DECLARED_PRODUCTS.get() == DeclaredProducts::IntegerQ8 {
         program.compute = crate::encoder_int::Compute::Int;
     }
     program.admit_arena(weights.len())?;
@@ -360,46 +360,88 @@ thread_local! {
 
 #[cfg(feature = "drift-control")]
 thread_local! {
-    /// **The declared halves**: while set on the stepping thread, every exact product reads its activations rounded once
-    /// to half precision, every attention its query once in half before the scores and its weights once in half before
-    /// they weigh the values (what the half tiles of AMD and the Apple GPU compute).
-    static DECLARED_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// **The declared products**: while set on the stepping thread, the products step this arithmetic in place of the
+    /// exact one ([`DeclaredProducts`]).
+    static DECLARED_PRODUCTS: std::cell::Cell<DeclaredProducts> = const { std::cell::Cell::new(DeclaredProducts::Exact) };
 }
 
 #[cfg(feature = "drift-control")]
 thread_local! {
-    /// **The declared integer products**: while set on the stepping thread, the oracle steps the integer product (`Q8`
-    /// activation blocks against the weights' own codes, NVIDIA's `Q4_0` products) in place of the exact one.
-    static INTEGER_PRODUCTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// **The declared attention in half**: while set on the stepping thread, every attention reads its query rounded once
+    /// to half before the scores and its weights rounded once to half before they weigh the values, the softmax's total
+    /// in `f32`.
+    static ATTENTION_IN_HALF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the stepping thread runs a draw of the declared halves ([`model_logits_drawn`]).
+/// Whether the stepping thread's exact products read their activations rounded once to half ([`model_logits_drawn`]
+/// under [`DeclaredProducts::HalfOperands`]).
 #[cfg(feature = "drift-control")]
-pub(crate) fn declared_halves() -> bool {
-    DECLARED_HALVES.get()
+pub(crate) fn declared_half_operands() -> bool {
+    DECLARED_PRODUCTS.get() == DeclaredProducts::HalfOperands
 }
 
-/// **The arithmetic a device declares for Gemma 4** (ADR-0016 amendment of 2026-12-05): what its products and its
-/// attention round, which the oracle's drift draws repeat.
+/// Whether the stepping thread's attention rounds its query and its weights once to half ([`model_logits_drawn`] under
+/// [`DeclaredArithmetic::attention_in_half`]).
+#[cfg(feature = "drift-control")]
+pub(crate) fn declared_attention_in_half() -> bool {
+    ATTENTION_IN_HALF.get()
+}
+
+/// **What a device's products compute** (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06): one part of its
+/// [`DeclaredArithmetic`].
 #[cfg(feature = "drift-control")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclaredArithmetic {
-    /// Every product's activations once in half against weights the half holds (`half(q - 8) · d`), sums in `f32`; the
-    /// attention's query once in half before `Q·K`, its weights once in half before `P·V`.
-    Halves,
-    /// The integer product: activations in `Q8` blocks of 32 with an `f32` scale against the weights' own codes, the
-    /// scales applied in `f32`. The roundings of NVIDIA's attention are not yet part of it.
-    IntegerProducts,
+pub enum DeclaredProducts {
+    /// The exact `f32` product of the dequantised rows.
+    Exact,
+    /// The integer product: activations in `Q8` blocks of 32 (of 256 for `Q6_K`) with an `f32` scale against the
+    /// weights' own codes, the scales applied in `f32`.
+    IntegerQ8,
+    /// Every product's activations once in half against weights the half holds (`half(q - 8) · d`), sums in `f32`.
+    HalfOperands,
+}
+
+/// **The arithmetic a device declares for Gemma 4** (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06): what its
+/// products compute and whether its attention rounds in half, two independent parts, which the oracle's drift draws
+/// repeat.
+#[cfg(feature = "drift-control")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredArithmetic {
+    /// The products' arithmetic.
+    pub products: DeclaredProducts,
+    /// The attention's query once in half before `Q·K`, its weights once in half before `P·V`, the softmax's total in
+    /// `f32`.
+    pub attention_in_half: bool,
 }
 
 /// **Each backend's declared arithmetic** (one rule, the drift's draws are the arithmetic the device declares; read from
 /// each backend's kernels: AMD's `asm/q4_0_gemm_f16*_gfx1201_v1.s`, the Apple GPU's `kernels_mpp.metal`, NVIDIA's
-/// `kquant_gemm.rs` and `q4_0_gemm.rs`).
+/// `q4_0_gemm.rs`, `gemma4_head.rs`, and its attention's query and weights in `paged_flash_decode.rs` and
+/// `paged_flash_split.rs`). NVIDIA's sm_86 accumulates its attention in half by default; no other GPU does, so it is not
+/// declared (rule 4 of the amendment): its default is held by its goldens.
 #[cfg(feature = "drift-control")]
 pub const DECLARED_ARITHMETIC: [(&str, DeclaredArithmetic); 3] = [
-    ("amd", DeclaredArithmetic::Halves),
-    ("apple-gpu", DeclaredArithmetic::Halves),
-    ("nvidia", DeclaredArithmetic::IntegerProducts),
+    (
+        "amd",
+        DeclaredArithmetic {
+            products: DeclaredProducts::HalfOperands,
+            attention_in_half: true,
+        },
+    ),
+    (
+        "apple-gpu",
+        DeclaredArithmetic {
+            products: DeclaredProducts::HalfOperands,
+            attention_in_half: true,
+        },
+    ),
+    (
+        "nvidia",
+        DeclaredArithmetic {
+            products: DeclaredProducts::IntegerQ8,
+            attention_in_half: true,
+        },
+    ),
 ];
 
 /// The declared arithmetic of the backend `name` in [`DECLARED_ARITHMETIC`]; `None` for a backend the table does not
@@ -486,12 +528,16 @@ pub fn model_logits_drawn(
     } else {
         draw
     }));
-    DECLARED_HALVES.set(declared && arithmetic == DeclaredArithmetic::Halves);
-    INTEGER_PRODUCTS.set(declared && arithmetic == DeclaredArithmetic::IntegerProducts);
+    DECLARED_PRODUCTS.set(if declared {
+        arithmetic.products
+    } else {
+        DeclaredProducts::Exact
+    });
+    ATTENTION_IN_HALF.set(declared && arithmetic.attention_in_half);
     let rows = model_logits(metadata, constants, weights, capacity, prompt, decodes);
     NORM_LAST_BIT_FLIPPED.set(None);
-    DECLARED_HALVES.set(false);
-    INTEGER_PRODUCTS.set(false);
+    DECLARED_PRODUCTS.set(DeclaredProducts::Exact);
+    ATTENTION_IN_HALF.set(false);
     rows
 }
 

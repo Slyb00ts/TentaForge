@@ -622,10 +622,16 @@ fn oracle_drift_of(name: &str, path: &str) {
         )
         .expect("the oracle");
         // a row's drift is the largest of its draws
-        for arithmetic in [
-            crate::gemma4_oracle::DeclaredArithmetic::Halves,
-            crate::gemma4_oracle::DeclaredArithmetic::IntegerProducts,
-        ] {
+        for arithmetic in crate::gemma4_oracle::DECLARED_ARITHMETIC
+            .iter()
+            .map(|(_, arithmetic)| *arithmetic)
+            .fold(Vec::new(), |mut kinds, arithmetic| {
+                if !kinds.contains(&arithmetic) {
+                    kinds.push(arithmetic);
+                }
+                kinds
+            })
+        {
             let (mut worst, mut greedy_differing) = (0.0_f64, 0);
             for draw in 0..crate::gemma4_oracle::DRIFT_DRAWS {
                 let got = crate::gemma4_oracle::model_logits_drawn(

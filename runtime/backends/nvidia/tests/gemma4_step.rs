@@ -46,9 +46,9 @@ const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 /// absence).
 const MODELS: [&str; 4] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B];
 
-/// **The models held to the CPU oracle's bound**: the 12B and the 31B join when the oracle's exact definition and its
-/// bound land (the coordinator's order of 2026-12-05); their bits, seat bits and goldens are held meanwhile.
-const ORACLE_MODELS: [&str; 2] = [MODEL, MODEL_E4B];
+/// **The models held to the CPU oracle's bound**: every Gemma 4 file present, the 12B and the 31B since the oracle's exact
+/// definition and NVIDIA's declared attention in half (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06).
+const ORACLE_MODELS: [&str; 4] = MODELS;
 
 /// The seats and their blocks: each seat its own run of `MAX_BLOCKS` blocks.
 const SEATS: usize = 3;
@@ -70,7 +70,8 @@ const CUT_PASS: usize = 1_536;
 /// row's largest absolute difference over that row's largest oracle magnitude, within twice the same measure of the
 /// oracle (the exact `f32` product since 2026-12-05) against its twelve drift draws (`gemma4_oracle::model_logits_drawn`:
 /// the norms' last-bit fault at three phases in the exact arithmetic, then at nine patterns in NVIDIA's declared one,
-/// its integer products, `gemma4_oracle::DECLARED_ARITHMETIC`; ADR-0016 amendment of 2026-12-05). Every product, norm, gather and the head are the oracle's
+/// its integer products and its attention's query and weights once in half, `gemma4_oracle::DECLARED_ARITHMETIC`; ADR-0016
+/// amendment of 2026-12-05 and its note of 2026-12-06). Every product, norm, gather and the head are the oracle's
 /// bits on their own inputs; the split attention sums in a tree of tiles where the oracle sums in lanes, and a
 /// difference in its output moves the next product's `Q8` activation codes across a rounding edge, as a norm's last bit
 /// does in the oracle, so a row the oracle itself moves far may move the card as far.

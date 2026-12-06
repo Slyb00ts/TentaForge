@@ -691,7 +691,7 @@ impl Gemma4Body {
             #[cfg(feature = "drift-control")]
             let halved: Vec<f32>;
             #[cfg(feature = "drift-control")]
-            let input = if crate::gemma4_oracle::declared_halves() {
+            let input = if crate::gemma4_oracle::declared_half_operands() {
                 halved = input
                     .iter()
                     .map(|value| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value)))
@@ -870,7 +870,7 @@ impl Gemma4Body {
         // the declared precision (the oracle's drift draws, `gemma4_oracle::model_logits_drawn`): the query once in half before its scores,
         // the weights once in half before they weigh the values
         #[cfg(feature = "drift-control")]
-        let declared = crate::gemma4_oracle::declared_halves();
+        let declared = crate::gemma4_oracle::declared_attention_in_half();
         #[cfg(not(feature = "drift-control"))]
         let declared = false;
         let halved_query: Vec<f32>;

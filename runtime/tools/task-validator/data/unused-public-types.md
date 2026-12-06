@@ -602,6 +602,9 @@ grow without somebody saying so.
 - **2026-12-05, `TF-P02-104`, Gemma 4's exact oracle.** `tenta-backend-cpu` 18 → **19**: the oracle's
   `DeclaredArithmetic`, the arithmetic each backend declares for the drift's draws, which the GPU backends' tests read
   through `declared_arithmetic_of` without naming the type.
+- **2026-12-06, `TF-P02-104`, the declared arithmetic in two parts.** `tenta-backend-cpu` 19 → **20**: the oracle's
+  `DeclaredProducts`, the product part of `DeclaredArithmetic`, read by the GPU backends' tests through the same
+  function without naming the type.
 - **2026-11-01, `TF-P02-080`, slice NV-1 (the NVIDIA tensor-graph kernels).** `tenta-backend-cpu` 20 → **17**:
   the NVIDIA `graph_kernel_check` example (a development edge) names the CPU kernels' `Dims`, `ConvParams` and
   `AddKind` as its oracle. `tenta-backend-nvidia` 66 → **67**: the graph kernels' `GraphKernelError`, named by no one
@@ -1204,7 +1207,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-backend-amd` — 441
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
-- `tenta-backend-cpu` — 19
+- `tenta-backend-cpu` — 20
 - `tenta-backend-nvidia` — 15
 - `tenta-cache` — 26
 - `tenta-catalog` — 4
