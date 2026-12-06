@@ -997,3 +997,127 @@ fn riders_step_plain_where_their_round_rides_a_prompts_call() {
         refused.drafted_beside
     );
 }
+
+/// **A decode round gathered while a prompt waits on a mixing driver states that its seats' next steps ride a prompt's
+/// call; any other round states that they do not** (ADR-0062 amendment of 2026-12-06): the word that keeps a chained
+/// step from running each seat's next step ahead, which a mixed call would find held and decline at every boundary
+/// (one RTX 3090, Qwen3.5 0.8B: 74 of 74 mixed calls declined). Two decoders beside a prompt of 70 words, on an
+/// executor that prepares no mixed call, so every round beside the prompt is a decode round of its own: on a mixing
+/// driver each states the ride, and the rounds before the prompt is seated and after it is written do not; a driver
+/// that does not mix never states it, nor does one whose pass the planner finds too narrow for a chunk beside the
+/// riders (every round declined, so the chain keeps running). The answers are those of a driver that does not mix.
+///
+/// **Mutation.** State the ride wherever rounds mix (drop `prefill_choice` from `mixes_beside_a_prompt`): the rounds
+/// before and after the prompt state it. Never state it: the rounds beside the prompt do not. Drop the planner's call
+/// from `next_steps_ride`: the narrow driver states it.
+#[test]
+fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() {
+    let run = |mixed: Option<MixedRounds>| {
+        let scripts: Vec<Vec<u32>> = (0..3)
+            .map(|seat| {
+                let mut script: Vec<u32> = (0..40).map(|step| ((seat + step) % 2) as u32).collect();
+                script.push(SCRIPT_END_OF_SEQUENCE);
+                script
+            })
+            .collect();
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(scripts)
+            .forming_rounds()
+            .packing_prefill()
+            .on_virtual_time()
+            .strictly();
+        let mut world = ConcurrentWorld::wide(steps, true, 3).expect("a world");
+        world.serving.set_prefill_slice(Duration::ZERO);
+        world.serving.set_rules(&crate::concurrent::BackendRules {
+            mixed,
+            ..crate::concurrent::BackendRules::UNBATCHED
+        });
+        for seat in 0..2 {
+            world
+                .seat(&prompt_of(1))
+                .unwrap_or_else(|refusal| panic!("decoder {seat}: {refusal:?}"));
+        }
+        // (whether a prompt was being written, what the round stated), for every round offered
+        let mut rounds = Vec::new();
+        let mut note = |world: &ConcurrentWorld, offers: usize, prefilling: bool| {
+            let steps = world.steps.borrow();
+            for stated in &steps.rides_stated[offers..] {
+                rounds.push((prefilling, *stated));
+            }
+        };
+        for _ in 0..8 {
+            let offers = world.steps.borrow().offered.len();
+            world.advance().expect("a decoder's turn");
+            note(&world, offers, false);
+        }
+        world.seat(&prompt_of(70)).expect("a prompt");
+        for _ in 0..10_000 {
+            let prefilling = world
+                .serving
+                .seat_progress()
+                .iter()
+                .any(|seat| seat.prefilling);
+            let offers = world.steps.borrow().offered.len();
+            let turn = world.advance().expect("a turn");
+            // a round gathered in a turn that wrote the prompt's last chunk is gathered once it is written
+            let still = world
+                .serving
+                .seat_progress()
+                .iter()
+                .any(|seat| seat.prefilling);
+            note(&world, offers, prefilling && still);
+            if turn == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let mut answers = world.serving.take_answers();
+        assert!(world.serving.take_failures().is_empty(), "a request failed");
+        answers.sort_by_key(|answer| answer.request().get());
+        let answers: Vec<Vec<u32>> = answers
+            .iter()
+            .map(|answer| answer.committed_tokens().to_vec())
+            .collect();
+        (rounds, answers, world.serving.mixed_round_counts())
+    };
+    let (mixing, mixed_answers, counts) = run(ON);
+    assert!(counts.declined_refused > 0, "{counts:?}");
+    let beside: Vec<bool> = mixing
+        .iter()
+        .filter(|(prefilling, _)| *prefilling)
+        .map(|(_, stated)| *stated)
+        .collect();
+    assert!(
+        beside.len() >= 3,
+        "too few rounds beside the prompt to test the rule: {mixing:?}"
+    );
+    assert!(
+        beside.iter().all(|stated| *stated),
+        "a round beside the prompt on a mixing driver did not state the ride: {mixing:?}"
+    );
+    assert!(
+        mixing
+            .iter()
+            .filter(|(prefilling, _)| !*prefilling)
+            .all(|(_, stated)| !*stated),
+        "a round with no prompt waiting stated the ride: {mixing:?}"
+    );
+    let (today, today_answers, _) = run(None);
+    assert!(
+        today.iter().any(|(prefilling, _)| *prefilling),
+        "no round beside the prompt on a driver that does not mix: {today:?}"
+    );
+    assert!(
+        today.iter().all(|(_, stated)| !*stated),
+        "a driver that does not mix stated the ride: {today:?}"
+    );
+    assert_eq!(mixed_answers, today_answers, "an answer moved");
+    // a pass of 32 rows holds no chunk of the prompt (128 a chunk, its tail 36) beside the two riders
+    let (narrow, narrow_answers, narrow_counts) = run(Some(MixedRounds { pass_rows: 32 }));
+    assert!(narrow_counts.declined_narrow > 0, "{narrow_counts:?}");
+    assert!(
+        narrow.iter().any(|(prefilling, _)| *prefilling)
+            && narrow.iter().all(|(_, stated)| !*stated),
+        "a driver whose rounds never ride stated the ride: {narrow:?}"
+    );
+    assert_eq!(narrow_answers, today_answers, "an answer moved");
+}

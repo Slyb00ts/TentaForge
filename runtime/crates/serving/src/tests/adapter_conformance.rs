@@ -9038,6 +9038,92 @@ fn the_chains_decisions_a_set_of_greedy_rounds_takes_are_todays() {
     );
 }
 
+/// **A round whose next steps ride a prompt's call chains nothing ahead; any other chains as it did** (ADR-0062 amendment
+/// of 2026-12-06): two greedy seats through the chained adapter for six rounds, on seats that rewind and on seats that
+/// cannot. Told that the next steps ride from the first round, no batch and no step leaves a chained step in flight;
+/// told from the third round, as when a prompt arrives while the chain runs, the first two rounds chain and every one
+/// after the word leaves none in flight; never told, every round chains. The picks are the same on all three roads.
+///
+/// **Mutation (run).** Drop `next_steps_ride` from `chain_rides` (or never hand it from the executor): the riding
+/// rounds chain and the second assertion fails.
+#[test]
+fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
+    use crate::execute::{BatchedStep, DecodedRow};
+    let vocab = 8_u32;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    // every round's chain positions after its batch and after each step, and every pick
+    let run = |rewinds: bool, ride_from: Option<usize>| {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 4);
+        executor.set_chained_greedy(true);
+        executor.set_rewinds(rewinds);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+            executor.select_row_argmax(slot, true);
+            executor.open_request(slot, false);
+        }
+        let mut state = [(2_u32, 4_u64), (5, 9)];
+        let (mut chained, mut picks) = (Vec::new(), Vec::new());
+        for round in 0..6 {
+            executor.note_next_steps_ride(ride_from.is_some_and(|from| round >= from));
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            let mut seen = vec![executor.chain_in_flight()];
+            for (at, step) in steps.iter().enumerate() {
+                let DecodedRow::Pick(pick) = executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                else {
+                    panic!("a marked seat was answered no pick");
+                };
+                seen.push(executor.chain_in_flight());
+                picks.push(pick.token);
+                state[at] = (pick.token, step.position + 1);
+            }
+            chained.push(seen);
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        fixture.shutdown();
+        (chained, picks)
+    };
+    let chains = |rounds: &[Vec<Option<u64>>]| rounds.iter().flatten().any(Option::is_some);
+    for rewinds in [false, true] {
+        let (plain, plain_picks) = run(rewinds, None);
+        assert!(
+            plain.iter().all(|round| round.iter().any(Option::is_some)),
+            "a round whose next steps do not ride chained nothing (rewinds {rewinds}): {plain:?}"
+        );
+        let (riding, riding_picks) = run(rewinds, Some(0));
+        assert!(
+            !chains(&riding),
+            "a round whose next steps ride chained (rewinds {rewinds}): {riding:?}"
+        );
+        let (arriving, arriving_picks) = run(rewinds, Some(2));
+        assert!(
+            chains(&arriving[..2]) && !chains(&arriving[2..]),
+            "the word turned on while the chain ran did not stop it (rewinds {rewinds}): {arriving:?}"
+        );
+        assert_eq!(
+            riding_picks, plain_picks,
+            "a pick moved (rewinds {rewinds})"
+        );
+        assert_eq!(
+            arriving_picks, plain_picks,
+            "a pick moved where the word came mid-chain (rewinds {rewinds})"
+        );
+    }
+}
+
 /// **A pick prepared for a step that then reads the row fails closed.**
 #[test]
 fn a_pick_is_never_read_as_a_row() {

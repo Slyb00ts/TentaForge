@@ -386,13 +386,18 @@ pub struct ChainAsk {
     /// Every seat of the round picks on the device: marked for the argmax, or drawing on the device where the chained
     /// sampled picks ride (ABI 70).
     pub all_picked: bool,
+    /// **The round's next steps ride a prompt's call** (ADR-0062 amendment of 2026-12-06): the driver mixes decode rows
+    /// into prompt calls and a prompt waits to be written, so each seat's next step is a rider of that call. A chain
+    /// would run those steps ahead, and the call would find them held and be declined at every boundary.
+    pub next_steps_ride: bool,
 }
 
-/// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, and no async ticket
-/// is in the way.
+/// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, no async ticket
+/// is in the way, and the next steps do not ride a prompt's call.
 #[must_use]
 pub const fn chain_rides(ask: ChainAsk) -> bool {
-    ask.chained
+    !ask.next_steps_ride
+        && ask.chained
         && ask.reads_picks
         && ask.rewinds_or_plain
         && ask.chain_offered
@@ -1687,10 +1692,15 @@ mod tests {
             async_steps: false,
             bound: true,
             all_picked: true,
+            next_steps_ride: false,
         };
         assert!(chain_rides(yes));
         assert!(!chain_rides(ChainAsk {
             async_steps: true,
+            ..yes
+        }));
+        assert!(!chain_rides(ChainAsk {
+            next_steps_ride: true,
             ..yes
         }));
         assert!(!chain_rides(ChainAsk {

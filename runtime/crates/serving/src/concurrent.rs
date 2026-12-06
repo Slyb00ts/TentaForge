@@ -2312,6 +2312,37 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .count()
     }
 
+    /// **Whether a prompt waits beside the decoding seats on a driver that mixes**: rounds mix, the backend writes
+    /// batched prefills and a seat is still writing its prompt ([`Self::mixed_round`]'s own condition).
+    fn mixes_beside_a_prompt(&self, runtime: &R) -> bool {
+        self.rules.mixed.is_some() && runtime.prefills_rows() && self.prefill_choice().is_some()
+    }
+
+    /// **Whether the next steps of the round gathered now ride a prompt's call** (ADR-0062 amendment of 2026-12-06): a
+    /// prompt waits beside them on a driver that mixes ([`Self::mixes_beside_a_prompt`]) and the planner composes a
+    /// call for these seats' steps as it stands ([`Self::mixed_call`]; a riding step drafts nothing, ADR-0062 amendment
+    /// of 2026-12-05). Such a round chains no step ahead ([`FlowRuntime::note_next_steps_ride`]); a round the planner
+    /// would decline (too many riders, too narrow a pass) chains as before.
+    fn next_steps_ride(
+        &self,
+        runtime: &R,
+        round: &[(&Seat<R>, tenta_request_runtime::stub::PendingDecode)],
+    ) -> bool {
+        if !self.mixes_beside_a_prompt(runtime) {
+            return false;
+        }
+        let ready: Vec<_> = round
+            .iter()
+            .map(|(seat, pending)| tenta_schedule::planner::StepReady {
+                seat: seat.flight.slot(),
+                token: pending.token,
+                position: pending.position,
+                drafts: false,
+            })
+            .collect();
+        matches!(self.mixed_call(&ready), Ok(Some(_)))
+    }
+
     fn offer_batched_decode(&self, runtime: &R) -> ServingResult<Option<Vec<RequestSlotId>>> {
         let gather = tenta_device::hot_trace::Span::start();
         let mut steps = Vec::with_capacity(self.seated.len());
@@ -2332,6 +2363,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // The requests still writing their prompts wait for this round: a verify round's extra time
         // is theirs too.
         runtime.note_prompts_waiting(self.prompts_waiting());
+        runtime.note_next_steps_ride(self.next_steps_ride(runtime, &round));
         runtime.gate_round(Some(&slots));
         for (seat, pending) in round {
             steps.push(BatchedStep {
@@ -3090,15 +3122,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
 
     /// [`Self::mixed_turn`]'s round: `Ok(None)` where it makes no call.
     fn mixed_round(&mut self, runtime: &R) -> ServingResult<Option<Option<Turn>>> {
-        if self.rules.mixed.is_none() {
-            return Ok(None);
-        }
         let decoding = |seats: &[Seat<R>]| {
             seats
                 .iter()
                 .any(|seat| seat.ready() && seat.flight.pending_decode().is_some())
         };
-        if !runtime.prefills_rows() || self.prefill_choice().is_none() || !decoding(&self.seated) {
+        if !self.mixes_beside_a_prompt(runtime) || !decoding(&self.seated) {
             return Ok(None);
         }
         let started = slice_now(runtime);

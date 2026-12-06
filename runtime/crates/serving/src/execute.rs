@@ -2640,6 +2640,12 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// every request open, so a seat carries its request's mark. The default ignores it.
     fn select_row_argmax(&mut self, _slot: RequestSlotId, _on: bool) {}
 
+    /// **Tells the executor whether the next steps of its seats ride a prompt's call** (ADR-0062 amendment of
+    /// 2026-12-06, [`FlowRuntime::note_next_steps_ride`]): while they do, a round chains no step ahead
+    /// ([`tenta_schedule::planner::ChainAsk::next_steps_ride`]), so the mixed call finds no step held. Stated by the
+    /// driver before every round it gathers. The default ignores it.
+    fn note_next_steps_ride(&mut self, _ride: bool) {}
+
     /// **Tells the executor that a request opens on `slot`, and whether it may draft** (its
     /// request speculates): nothing held for an earlier request on the seat is handed to this one,
     /// and on a model whose seats cannot rewind a request that may draft never rides the chained
@@ -3235,6 +3241,9 @@ pub struct AdapterModelStepExecutor {
     soft_cap_offered: bool,
     /// Whether this executor chains at all: always, except where a test turns it off to compare with the unchained road.
     chained_greedy: bool,
+    /// **Whether the next steps of the seats ride a prompt's call** ([`ModelStepExecutor::note_next_steps_ride`]): a round
+    /// then chains no step ahead.
+    next_steps_ride: bool,
     /// **The slots whose request does not draft** ([`ModelStepExecutor::open_request`]): on a model
     /// whose seats cannot rewind only these ride the chain. A slot nobody said is taken to draft.
     plain_seats: Vec<bool>,
@@ -3614,6 +3623,7 @@ impl AdapterModelStepExecutor {
             chained_sampled_offered: None,
             soft_cap_offered: false,
             chained_greedy: true,
+            next_steps_ride: false,
             plain_seats: Vec::new(),
             parked_ahead: Vec::new(),
             verify_offered: false,
@@ -4628,6 +4638,7 @@ impl AdapterModelStepExecutor {
                     self.argmax_marked(step.slot)
                 }
             }),
+            next_steps_ride: self.next_steps_ride,
         })
     }
 
@@ -11182,6 +11193,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                         .chained
                         .as_ref()
                         .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))))
+    }
+
+    fn note_next_steps_ride(&mut self, ride: bool) {
+        self.next_steps_ride = ride;
     }
 
     fn select_row_argmax(&mut self, slot: RequestSlotId, on: bool) {
@@ -28299,6 +28314,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
     fn note_prompts_waiting(&self, waiting: usize) {
         if let Some(tally) = &self.speculation {
             tally.prompts_waiting.set(waiting);
+        }
+    }
+
+    fn note_next_steps_ride(&self, ride: bool) {
+        if let Ok(mut executor) = self.executor.try_borrow_mut() {
+            executor.note_next_steps_ride(ride);
         }
     }
 
