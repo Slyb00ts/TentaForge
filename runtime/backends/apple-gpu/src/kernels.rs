@@ -207,6 +207,10 @@ impl DspineAttentionShape {
     }
 }
 const RMS_NORM_THREADS: usize = 256;
+
+/// The columns a thread of `gemma4_post_norm_f32`'s narrow form holds in registers (`GEMMA4_POST_NORM_HELD` of
+/// `kernels.metal`): a row past this many a thread takes the wide form.
+const GEMMA4_POST_NORM_HELD: usize = 16;
 /// `PICK_THREADS` in the source: the one threadgroup width of a picked row. A device whose pick
 /// pipeline cannot run it is refused when the kernels are compiled (`selftest::picks`).
 /// A chained row's source that names no record: the token the host gave stays (`chain_tokens_u32`).
@@ -576,9 +580,10 @@ pub struct KernelSet {
     fill_u32: MetalPipeline,
     rms_norm_f32: MetalPipeline,
     residual_rms_norm_f32: MetalPipeline,
-    /// `gemma4_post_norm_f32`'s eight variants, at `half * 4 + scaled * 2 + next`: plain, `NEXT`, `SCALED`, both, then
-    /// the same four writing the half copy.
-    gemma4_post_norm: [MetalPipeline; 8],
+    /// `gemma4_post_norm_f32`'s sixteen variants, at `wide * 8 + half * 4 + scaled * 2 + next`: plain, `NEXT`,
+    /// `SCALED`, both, then the same four writing the half copy; the narrow form (16 columns a thread held) first, then
+    /// the wide one (24).
+    gemma4_post_norm: [MetalPipeline; 16],
     /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone.
     gemma4_head_norm: [MetalPipeline; 3],
     residual_rms_norm_f16_f32: MetalPipeline,
@@ -1095,6 +1100,14 @@ impl KernelSet {
                 pipeline("gemma4_post_norm_next_f16_f32")?,
                 pipeline("gemma4_post_norm_scaled_f16_f32")?,
                 pipeline("gemma4_post_norm_scaled_next_f16_f32")?,
+                pipeline("gemma4_post_norm_wide_f32")?,
+                pipeline("gemma4_post_norm_wide_next_f32")?,
+                pipeline("gemma4_post_norm_wide_scaled_f32")?,
+                pipeline("gemma4_post_norm_wide_scaled_next_f32")?,
+                pipeline("gemma4_post_norm_wide_f16_f32")?,
+                pipeline("gemma4_post_norm_wide_next_f16_f32")?,
+                pipeline("gemma4_post_norm_wide_scaled_f16_f32")?,
+                pipeline("gemma4_post_norm_wide_scaled_next_f16_f32")?,
             ],
             residual_rms_norm_f16_f32: pipeline("residual_rms_norm_f16_f32")?,
             rms_norm_f16_f32: pipeline("rms_norm_f16_f32")?,
@@ -1524,8 +1537,10 @@ impl KernelSet {
     /// next.0` into `next.1`. Every value is the one [`Self::rms_norm_f32`], [`Self::residual_add_f32`],
     /// [`Self::scale_in_place`] and [`Self::rms_norm_f32`] give in turn: the same per-thread order of squares over the
     /// same threadgroup width, each product and sum rounded on its own
-    /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). A row of at most eight columns a thread is held in
-    /// registers, every read issued before the first reduction; a wider one is walked by the loop. Contiguous rows.
+    /// (`gemma4_post_norm_answers_the_kernels_it_replaces`). A row of at most sixteen columns a thread is held in
+    /// registers, every read issued before the first reduction; one of at most 24 by the wide form, which holds more
+    /// registers and is slower where sixteen hold the row; a wider one is walked by the loop. The form is a function of
+    /// the row's width alone, and every form answers the same bits. Contiguous rows.
     /// Under `half` the value the next product reads (the next norm under `next`, else the sum) is also written as its
     /// half copy, `f32_to_f16`'s rounding of the same float.
     #[allow(clippy::too_many_arguments)]
@@ -1550,9 +1565,17 @@ impl KernelSet {
         at_least("weight", weight.byte_len(), shape.weight_bytes())?;
         at_least("h", h.byte_len(), shape.matrix_bytes())?;
         at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
-        let pipeline = &self.gemma4_post_norm[usize::from(half.is_some()) * 4
+        // the threadgroup width of `rms_norm_f32`, so a thread sums the squares that kernel's thread sums: a pipeline
+        // that cannot hold it is refused, never run narrower
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        let variant = usize::from(half.is_some()) * 4
             + usize::from(scale.is_some()) * 2
-            + usize::from(next.is_some())];
+            + usize::from(next.is_some());
+        // the wide form past what the narrow one holds, where its pipeline holds the width; else the narrow form's
+        // loop, the same bits
+        let wide = shape.columns() as usize > threads * GEMMA4_POST_NORM_HELD
+            && self.gemma4_post_norm[8 + variant].max_threads_per_threadgroup() >= threads;
+        let pipeline = &self.gemma4_post_norm[usize::from(wide) * 8 + variant];
         let half = match half {
             Some(half) => {
                 at_least("half copy", half.byte_len(), shape.matrix_bytes() / 2)?;
@@ -1573,9 +1596,6 @@ impl KernelSet {
                 MetalBinding::Inline(vec![0; 4]),
             ),
         };
-        // the threadgroup width of `rms_norm_f32`, so a thread sums the squares that kernel's thread sums: a pipeline
-        // that cannot hold it is refused, never run narrower
-        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
         if pipeline.max_threads_per_threadgroup() < threads {
             return Err(MetalError::InvalidShape {
                 kernel: "gemma4_post_norm_f32",

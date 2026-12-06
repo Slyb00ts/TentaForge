@@ -382,14 +382,19 @@ struct Gemma4PostNormParams {
     float scale;
 };
 
-// The columns a thread of the post norm holds in registers: a row of at most this many a thread is read once, every
-// read issued before the first reduction (Gemma 4 E2B's 1,536 over 256 threads: six; E4B's 2,560: ten; the 12B's
-// 3,840: fifteen).
+// The columns a thread of the post norm holds in registers (`HELD`): a row of at most this many a thread is read once,
+// every read issued before the first reduction. The host takes the narrow form wherever a row fits it (Gemma 4 E2B's
+// 1,536 over 256 threads: six; E4B's 2,560: ten; the 12B's 3,840: fifteen) and the wide one past it (the 31B's 5,376:
+// twenty-one). A row's bits are the same in both and in the loop past them: a thread takes the same columns in the
+// same order (`gemma4_post_norm_answers_the_kernels_it_replaces`). The wide form holds more registers, so a row the
+// narrow one fits is slower in it (3,840 columns 4.6 against 3.4 us a dispatch, the 31B's 5,376 5.1 in it against 9.3 in
+// the loop, `evidence/TF-P02-104/apple-gemma4-31b-wide-post-norm-20261206.md`).
 constant uint GEMMA4_POST_NORM_HELD = 16;
+constant uint GEMMA4_POST_NORM_HELD_WIDE = 24;
 
 // Under HALF the value the next product reads (the next norm under NEXT, else the sum) is also written as its half copy,
 // `f32_to_f16`'s rounding of the same float.
-template <bool SCALED, bool NEXT, bool HALF>
+template <bool SCALED, bool NEXT, bool HALF, uint HELD>
 kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
                                  device const float *weight [[buffer(1)]],
                                  device const float *h [[buffer(2)]],
@@ -406,14 +411,14 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
                                  uint simd_groups [[simdgroups_per_threadgroup]]) {
     threadgroup float partial[32];
     const ulong base = ulong(row) * params.columns;
-    if (params.columns <= threads * GEMMA4_POST_NORM_HELD) {
+    if (params.columns <= threads * HELD) {
         // a row this thread's columns hold in registers: every read is issued at once, the sums read back from them
-        float xs[GEMMA4_POST_NORM_HELD];
-        float hs[GEMMA4_POST_NORM_HELD];
-        float ws[GEMMA4_POST_NORM_HELD];
-        float ns[GEMMA4_POST_NORM_HELD];
+        float xs[HELD];
+        float hs[HELD];
+        float ws[HELD];
+        float ns[HELD];
         #pragma unroll
-        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+        for (uint i = 0; i < HELD; ++i) {
             const uint column = thread_index + i * threads;
             if (column < params.columns) {
                 xs[i] = x[base + column];
@@ -426,7 +431,7 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
         }
         float sum = 0.0f;
         #pragma unroll
-        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+        for (uint i = 0; i < HELD; ++i) {
             if (thread_index + i * threads < params.columns) {
                 sum += xs[i] * xs[i];
             }
@@ -435,7 +440,7 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
             gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
         float next_sum = 0.0f;
         #pragma unroll
-        for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+        for (uint i = 0; i < HELD; ++i) {
             const uint column = thread_index + i * threads;
             if (column < params.columns) {
                 const float norm = xs[i] * inverse * ws[i];
@@ -457,7 +462,7 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
             const float next_inverse =
                 gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, params.columns, params.epsilon);
             #pragma unroll
-            for (uint i = 0; i < GEMMA4_POST_NORM_HELD; ++i) {
+            for (uint i = 0; i < HELD; ++i) {
                 const uint column = thread_index + i * threads;
                 if (column < params.columns) {
                     const float next_value = hs[i] * next_inverse * ns[i];
@@ -505,8 +510,8 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
     }
 }
 
-#define GEMMA4_POST_NORM(name, scaled, next, halves)                                                               \
-    template [[host_name(name)]] kernel void gemma4_post_norm_f32<scaled, next, halves>(                          \
+#define GEMMA4_POST_NORM(name, scaled, next, halves, held)                                                         \
+    template [[host_name(name)]] kernel void gemma4_post_norm_f32<scaled, next, halves, held>(                    \
         device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],                            \
         device const float *h [[buffer(2)]], device float *sum_out [[buffer(3)]],                                 \
         device const float *next_weight [[buffer(4)]], device float *normed [[buffer(5)]],                        \
@@ -515,14 +520,22 @@ kernel void gemma4_post_norm_f32(device const float *x [[buffer(0)]],
         uint thread_index [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],               \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],              \
         uint simd_groups [[simdgroups_per_threadgroup]]);
-GEMMA4_POST_NORM("gemma4_post_norm_f32", false, false, false)
-GEMMA4_POST_NORM("gemma4_post_norm_next_f32", false, true, false)
-GEMMA4_POST_NORM("gemma4_post_norm_scaled_f32", true, false, false)
-GEMMA4_POST_NORM("gemma4_post_norm_scaled_next_f32", true, true, false)
-GEMMA4_POST_NORM("gemma4_post_norm_f16_f32", false, false, true)
-GEMMA4_POST_NORM("gemma4_post_norm_next_f16_f32", false, true, true)
-GEMMA4_POST_NORM("gemma4_post_norm_scaled_f16_f32", true, false, true)
-GEMMA4_POST_NORM("gemma4_post_norm_scaled_next_f16_f32", true, true, true)
+GEMMA4_POST_NORM("gemma4_post_norm_f32", false, false, false, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_next_f32", false, true, false, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_f32", true, false, false, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_next_f32", true, true, false, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_f16_f32", false, false, true, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_next_f16_f32", false, true, true, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_f16_f32", true, false, true, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_scaled_next_f16_f32", true, true, true, GEMMA4_POST_NORM_HELD)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_f32", false, false, false, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_next_f32", false, true, false, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_scaled_f32", true, false, false, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_scaled_next_f32", true, true, false, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_f16_f32", false, false, true, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_next_f16_f32", false, true, true, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_scaled_f16_f32", true, false, true, GEMMA4_POST_NORM_HELD_WIDE)
+GEMMA4_POST_NORM("gemma4_post_norm_wide_scaled_next_f16_f32", true, true, true, GEMMA4_POST_NORM_HELD_WIDE)
 
 // residual_rms_norm_f32: `residual_add_f32` then `rms_norm_f32` over its result in one dispatch: the
 // sum `left + right` is written to `sum` (the residual stream goes on from it) and its norm to
