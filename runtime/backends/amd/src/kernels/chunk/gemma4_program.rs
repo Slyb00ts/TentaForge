@@ -62,6 +62,12 @@ impl Gemma4Part {
 
 /// **The refusal of a Gemma 4 arena whose weights the card does not hold** (the coordinator's decision of 2026-12-02:
 /// card-resident first): only the per-layer token table may leave the card, whole, by `place_gather_part`'s rule.
+///
+/// **The interleaved planes rest on it** (b1 of the one-client decode plan, 2026-12-06): the engine lays its `Q4_0`
+/// planes out in the interleaved layout in place on the card, once, as it is made (`gemma4::interleave_planes`). A
+/// road that wrote a plane's bytes after that (weights streamed into a slot, a stage of a span, a rank's share) would
+/// write the file's row-major rows where the products read interleaved ones, so a road of that kind lays its planes out
+/// the same way before it lifts this refusal.
 pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights split past the per-layer token \
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
@@ -317,6 +323,14 @@ impl NativePrefillEngine {
                 "this dense engine runs no Gemma 4 program",
             ));
         };
+        // **made once** over the weights the file wrote: the engine lays its planes out in place as it is made, so a
+        // second making would lay out planes already laid out
+        if part.engine.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Gemma 4's program is resident already: its planes are laid out once, over the weights as written",
+            ));
+        }
         let (table_offset, table_in_host) = part.table_part;
         let arena_bytes = self.weight_bytes;
         let card = part.weights.region(0)?;

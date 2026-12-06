@@ -134,6 +134,7 @@ mod gemma4_attention_tiled_sliding_q16_kv8;
 mod gemma4_attention_tiled_sliding_q32_kv16;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
+mod gemma4_interleave;
 mod gemma4_norm;
 mod gemma4_norm_wide;
 pub(crate) mod gemma4_program;
@@ -701,6 +702,7 @@ pub enum Instruction {
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
     Gemma4SoftCapProgram,
+    Gemma4InterleaveProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7641,6 +7643,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_soft_cap::program());
                 return Ok(());
             }
+            Instruction::Gemma4InterleaveProgram => {
+                output.extend_from_slice(&gemma4_interleave::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -9146,6 +9152,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::SoftCap)
     }
 
+    /// **Gemma 4: a `Q4_0` plane's rows copied into the interleaved layout, or as they lie**, every bit kept.
+    pub fn emit_gemma4_interleave(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Interleave)
+    }
+
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
     }
@@ -10529,6 +10540,10 @@ fn gemma4_scale_add_program() -> [Instruction; 1] {
 
 fn gemma4_soft_cap_program() -> [Instruction; 1] {
     [Instruction::Gemma4SoftCapProgram]
+}
+
+fn gemma4_interleave_program() -> [Instruction; 1] {
+    [Instruction::Gemma4InterleaveProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

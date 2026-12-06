@@ -557,6 +557,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::graph_transcend::soft_cap(),
             "gemma4_soft_cap_gfx1201_v2.s",
         ),
+        "gemma4-interleave" => (
+            kernels::gemma4::interleave(),
+            "gemma4_interleave_gfx1201_v1.s",
+        ),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),
         "w4a8-down" => (kernels::w4a8::down(), "w4a8_down_gfx1201_v1.s"),
@@ -1413,6 +1417,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
     ("gemma4-soft-cap", "gemma4_soft_cap"),
+    ("gemma4-interleave", "gemma4_interleave"),
     ("w4a8-quantize", "w4a8_quantize"),
     ("w4a8-gate-up", "w4a8_gate_up"),
     ("w4a8-down", "w4a8_down"),
@@ -2991,6 +2996,22 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::ELEMENT_THREADS),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_ELEMENT_THREADS",
+        },
+        // **Gemma 4's load-time interleave of a `Q4_0` plane**: its workgroup, its group of rows and its step's bytes.
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_GROUP_ROWS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_ROWS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_STEP_BYTES),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_STEP_BYTES",
         },
         // **Gemma 4's tiled attention** (lever 1 of the 2026-12-03 profile): a seat's slot of tiles and its record.
         HostConstant {

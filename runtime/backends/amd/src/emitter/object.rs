@@ -197,8 +197,8 @@ use super::{
     gemma4_attention_tiled_sliding_kv2_program, gemma4_attention_tiled_sliding_program,
     gemma4_attention_tiled_sliding_q16_kv8_program,
     gemma4_attention_tiled_sliding_q32_kv16_program, gemma4_gather_program,
-    gemma4_gelu_gate_program, gemma4_norm_program, gemma4_norm_wide_program,
-    gemma4_scale_add_program, gemma4_soft_cap_program,
+    gemma4_gelu_gate_program, gemma4_interleave_program, gemma4_norm_program,
+    gemma4_norm_wide_program, gemma4_scale_add_program, gemma4_soft_cap_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1297,6 +1297,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
         Gemma4Kernel::SoftCap => gemma4_soft_cap_spec(),
+        Gemma4Kernel::Interleave => gemma4_interleave_spec(),
         Gemma4Kernel::AttentionTiledSliding => gemma4_attention_tiled_sliding_spec(),
         Gemma4Kernel::AttentionTiledFull => gemma4_attention_tiled_full_spec(),
         Gemma4Kernel::AttentionTiledSlidingKv2 => gemma4_attention_tiled_sliding_kv2_spec(),
@@ -1483,6 +1484,18 @@ fn gemma4_soft_cap_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0004,
         source_bytes: Gemma4Kernel::SoftCap.source_ir(),
         program: gemma4_soft_cap_program().to_vec(),
+    }
+}
+
+/// The interleave of a `Q4_0` plane: VGPRs up to `v39`, five granules of eight.
+fn gemma4_interleave_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-interleave-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Interleave.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0004,
+        source_bytes: Gemma4Kernel::Interleave.source_ir(),
+        program: gemma4_interleave_program().to_vec(),
     }
 }
 
@@ -6525,6 +6538,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),
         "gfx1201-gemma4-soft-cap-v2" => Ok(gemma4_soft_cap_spec()),
+        "gfx1201-gemma4-interleave-v1" => Ok(gemma4_interleave_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),

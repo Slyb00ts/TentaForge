@@ -294,6 +294,117 @@ fn every_q4_0_and_f16_tile_answers_a_rows_bits_alone_and_in_a_batch() {
     }
 }
 
+/// **A `Q4_0` plane in the interleaved layout answers the row-major plane's bits in every program**: the planes of
+/// [`SHAPES`], laid out by `resident::interleaved` (rows in groups of 32 whose 256-value steps lie together) and read
+/// at a group shift of five, against the same plane row-major: the one-row form, every pass width the table chooses
+/// and every forced tile, bit for bit with the row-major widest pass. A row's contraction runs in the same order in
+/// both layouts; only the addresses it reads move (Gemma 4's planes are laid out so at the load, b1 of the one-client
+/// decode plan).
+///
+/// **Mutation caught:** a program whose row offset ignores the shift, or a load that interleaves by another group.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn an_interleaved_q4_0_plane_answers_the_row_major_planes_bits_in_every_program() {
+    use super::resident::{INTERLEAVE, interleaved};
+    const WAVE: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
+    const SHIFT: u32 = INTERLEAVE.trailing_zeros();
+    let block = kernel_block_bytes(Kind::Q40);
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, kind, rows, columns)) in SHAPES.into_iter().enumerate() {
+        if kind != Kind::Q40 {
+            continue;
+        }
+        assert!(rows.is_multiple_of(INTERLEAVE), "{name}");
+        let seed = 0x41_0000 + shape as u64;
+        let bytes = plane_bytes(kind, rows, columns, seed);
+        let steps = columns / 256;
+        let mut laid = vec![0_u8; bytes.len()];
+        for row in 0..rows {
+            for step in 0..steps {
+                let from = (row * steps + step) * block;
+                let to = interleaved(row, step, steps, block);
+                laid[to..to + block].copy_from_slice(&bytes[from..from + block]);
+            }
+        }
+        let row_major = upload(&runner, &bytes);
+        let grouped = upload(&runner, &laid);
+        let plane = Plane::row_major(0, rows, columns, kind, block);
+        let mut shifted = plane;
+        shifted.group_shift = SHIFT;
+        let input: Vec<f32> = (0..WAVE * columns)
+            .map(|index| pseudo_random(seed ^ 0x33, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((WAVE * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, WAVE),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let widest = runner
+            .allocate_device((WAVE * rows * 4) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[dispatch(plane, &row_major, &tile, &widest, WAVE)])
+            .expect("the row-major pass runs");
+        let widest = widest.read_f32(0, WAVE * rows).expect("read");
+        let mut differing = 0_usize;
+        for tokens in [1_usize, 16, 32, 64, 128] {
+            let output = runner
+                .allocate_device((WAVE * rows * 4) as u64)
+                .expect("a buffer");
+            runner
+                .submit(&[dispatch(shifted, &grouped, &tile, &output, tokens)])
+                .expect("the interleaved pass runs");
+            let got = output.read_f32(0, tokens * rows).expect("read");
+            differing += got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        let mut tiles_differing = 0_usize;
+        for (program, tokens_per_tile, rows_per_group) in tiles_of(kind) {
+            let output = runner
+                .allocate_device((WAVE * rows * 4) as u64)
+                .expect("a buffer");
+            let mut pass = dispatch(shifted, &grouped, &tile, &output, WAVE);
+            let token_tiles = WAVE / tokens_per_tile;
+            pass.program = program;
+            pass.workgroups = (rows / rows_per_group * token_tiles) as u32;
+            pass.arguments = gemm_arguments(
+                output.va(),
+                grouped.va(),
+                tile.va(),
+                rows,
+                columns,
+                token_tiles,
+                0,
+                false,
+                SHIFT,
+            );
+            runner.submit(&[pass]).expect("the pass runs");
+            let got = output.read_f32(0, WAVE * rows).expect("read");
+            tiles_differing += got
+                .iter()
+                .zip(&widest)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        println!(
+            "q4_0_interleaved shape=\"{name}\" rows={rows} columns={columns} against_row_major={differing} \
+             tiles_against_row_major={tiles_differing}"
+        );
+        assert_eq!(differing, 0, "{name}");
+        assert_eq!(tiles_differing, 0, "{name}: a forced tile");
+    }
+}
+
 /// Gemma 4 E2B's tied head: a `Q6_K` plane of the vocabulary's rows over the hidden width.
 const HEAD: (usize, usize) = (262_144, 1_536);
 
@@ -409,25 +520,39 @@ fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
 fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
     const PLANES: usize = 4;
     const PASSES: usize = 16;
-    let shapes: [(&str, usize, usize); 13] = [
-        ("12b gate", 15_360, 3_840),
-        ("12b down", 3_840, 15_360),
-        ("12b query key value", 8_192, 3_840),
-        ("12b output", 3_840, 4_096),
-        ("31b gate", 21_504, 5_376),
-        ("31b down", 5_376, 21_504),
-        ("31b query key value", 16_384, 5_376),
-        ("31b output", 5_376, 8_192),
-        ("12b full query key", 8_704, 3_840),
-        ("12b full output", 3_840, 8_192),
-        ("31b full query key", 18_432, 5_376),
-        ("31b full output", 5_376, 16_384),
+    let shapes: [(&str, usize, usize, u32); 25] = [
+        ("12b gate", 15_360, 3_840, 0),
+        ("12b down", 3_840, 15_360, 0),
+        ("12b query key value", 8_192, 3_840, 0),
+        ("12b output", 3_840, 4_096, 0),
+        ("31b gate", 21_504, 5_376, 0),
+        ("31b down", 5_376, 21_504, 0),
+        ("31b query key value", 16_384, 5_376, 0),
+        ("31b output", 5_376, 8_192, 0),
+        ("12b full query key", 8_704, 3_840, 0),
+        ("12b full output", 3_840, 8_192, 0),
+        ("31b full query key", 18_432, 5_376, 0),
+        ("31b full output", 5_376, 16_384, 0),
         // the full output with one 144-byte group more a row: its 9,216-byte stride, a multiple of 1,024, is what
         // slows the full output; a stride of 9,360 reads at the other shapes' rate
-        ("31b full output padded", 5_376, 16_640),
+        ("31b full output padded", 5_376, 16_640, 0),
+        // every shape again in the interleaved layout Gemma 4's planes take at the load (a group shift of five): the
+        // full output's stride no longer meets the 1,024-byte slow road, and no shape reads slower
+        ("12b gate s5", 15_360, 3_840, 5),
+        ("12b down s5", 3_840, 15_360, 5),
+        ("12b query key value s5", 8_192, 3_840, 5),
+        ("12b output s5", 3_840, 4_096, 5),
+        ("31b gate s5", 21_504, 5_376, 5),
+        ("31b down s5", 5_376, 21_504, 5),
+        ("31b query key value s5", 16_384, 5_376, 5),
+        ("31b output s5", 5_376, 8_192, 5),
+        ("12b full query key s5", 8_704, 3_840, 5),
+        ("12b full output s5", 3_840, 8_192, 5),
+        ("31b full query key s5", 18_432, 5_376, 5),
+        ("31b full output s5", 5_376, 16_384, 5),
     ];
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
-    for (shape, (name, rows, columns)) in shapes.into_iter().enumerate() {
+    for (shape, (name, rows, columns, shift)) in shapes.into_iter().enumerate() {
         let planes: Vec<MemoryBuffer> = (0..PLANES)
             .map(|plane| {
                 upload(
@@ -454,7 +579,9 @@ fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
         let output = runner
             .allocate_device((16 * rows * 4) as u64)
             .expect("a buffer");
-        let plane = Plane::row_major(0, rows, columns, Kind::Q40, kernel_block_bytes(Kind::Q40));
+        let mut plane =
+            Plane::row_major(0, rows, columns, Kind::Q40, kernel_block_bytes(Kind::Q40));
+        plane.group_shift = shift;
         let passes: Vec<Dispatch> = (0..PASSES)
             .map(|pass| dispatch(plane, &planes[pass % PLANES], &tile, &output, 1))
             .collect();

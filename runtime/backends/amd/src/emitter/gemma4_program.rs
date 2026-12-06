@@ -39,6 +39,14 @@ pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
 pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
+/// The interleave's arguments: two addresses, the steps a row and the mode.
+const INTERLEAVE_KERNARG_BYTES: u16 = 24;
+/// Threads of the interleave's workgroup (kernel-forge's `INTERLEAVE_THREADS`).
+pub(crate) const GEMMA4_INTERLEAVE_THREADS: u64 = 64;
+/// Rows a group of the interleaved layout holds (kernel-forge's `INTERLEAVE_GROUP_ROWS`, the resident layout's).
+pub(crate) const GEMMA4_INTERLEAVE_ROWS: usize = 32;
+/// Bytes of one 256-value step of a `Q4_0` row (kernel-forge's `INTERLEAVE_STEP_BYTES`).
+pub(crate) const GEMMA4_INTERLEAVE_STEP_BYTES: usize = 144;
 /// The soft-cap's argument block: the row, the count and the cap's bits.
 const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's argument: the address of its seats' records.
@@ -111,10 +119,13 @@ pub(crate) enum Gemma4Kernel {
     /// The final logit soft-cap of a sampled row (ABI 71, ADR-0016 amendment of 2026-12-02 decision 8):
     /// `tenta_numerics::tenta_soft_cap` in place, before the row's sampled pick.
     SoftCap,
+    /// A `Q4_0` plane's rows copied into the interleaved layout, or as they lie (the load's repack of the products'
+    /// planes, [`InterleaveArguments`]): loads and stores alone, every bit kept.
+    Interleave,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 30] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -145,6 +156,7 @@ impl Gemma4Kernel {
         Self::AttentionTiledSlidingQ32Kv16,
         Self::AttentionTiledFullQ32Kv4,
         Self::SoftCap,
+        Self::Interleave,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -189,6 +201,7 @@ impl Gemma4Kernel {
             Self::Norm | Self::NormWide => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
+            Self::Interleave => GEMMA4_INTERLEAVE_THREADS as u16,
             // a wave a head of 256, one wave each of the sliding walk's units; two split a head of 512, a pair of
             // them each of the full walk's pairs (`gemma4_walk_rule`)
             Self::AttentionTiledSliding
@@ -229,6 +242,7 @@ impl Gemma4Kernel {
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
             Self::SoftCap => SOFT_CAP_KERNARG_BYTES,
+            Self::Interleave => INTERLEAVE_KERNARG_BYTES,
             Self::AttentionTiledSliding
             | Self::AttentionTiledFull
             | Self::AttentionTiledSlidingKv2
@@ -274,6 +288,7 @@ impl Gemma4Kernel {
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
             Self::SoftCap => b"tf.gemma4.soft_cap",
+            Self::Interleave => b"tf.gemma4.interleave",
             Self::AttentionTiledSliding => b"tf.gemma4.att_slide",
             Self::AttentionTiledFull => b"tf.gemma4.att_full",
             Self::AttentionTiledSlidingKv2 => b"tf.gemma4.att_slide2",
@@ -306,6 +321,7 @@ impl Gemma4Kernel {
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
             Self::SoftCap => emitter.emit_gemma4_soft_cap(),
+            Self::Interleave => emitter.emit_gemma4_interleave(),
             Self::AttentionTiledSliding => emitter.emit_gemma4_attention_tiled_sliding(),
             Self::AttentionTiledFull => emitter.emit_gemma4_attention_tiled_full(),
             Self::AttentionTiledSlidingKv2 => emitter.emit_gemma4_attention_tiled_sliding_kv2(),
@@ -942,6 +958,73 @@ impl SoftCapArguments {
 
     pub(crate) fn workgroups(&self) -> u32 {
         self.count.div_ceil(GEMMA4_ELEMENT_THREADS as u32)
+    }
+}
+
+/// **One interleave's arguments**: `rows` rows of `steps` 256-value `Q4_0` steps read row-major at `source` and written
+/// at `destination` in the interleaved layout (rows in groups of [`GEMMA4_INTERLEAVE_ROWS`] whose steps lie together,
+/// `resident::interleaved`), or as they lie where `interleaved` is false. A dispatch's bytes stay below 2^32 and its
+/// steps below 2^24 (the program's offsets), and an interleaved run is whole groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InterleaveArguments {
+    destination: u64,
+    source: u64,
+    rows: u32,
+    steps: u32,
+    interleaved: bool,
+}
+
+impl InterleaveArguments {
+    /// # Errors
+    /// No row or step, an interleaved run of a part of a group, or a run past the program's offsets.
+    pub(crate) fn new(
+        destination: u64,
+        source: u64,
+        rows: u64,
+        steps: u64,
+        interleaved: bool,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if rows == 0 || steps == 0 {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 interleave of no row or step",
+            ));
+        }
+        if interleaved && !rows.is_multiple_of(GEMMA4_INTERLEAVE_ROWS as u64) {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 interleave of a part of a group of rows",
+            ));
+        }
+        let units = rows
+            .checked_mul(steps)
+            .filter(|units| *units < 1 << 24)
+            .ok_or(Gemma4ArgumentError(
+                "a Gemma 4 interleave past 24-bit steps",
+            ))?;
+        below_offsets(
+            units * GEMMA4_INTERLEAVE_STEP_BYTES as u64,
+            "a Gemma 4 interleave past 32-bit offsets",
+        )?;
+        Ok(Self {
+            destination,
+            source,
+            rows: size(rows)?,
+            steps: size(steps)?,
+            interleaved,
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(INTERLEAVE_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.destination);
+        put_u64(&mut block, 0x08, self.source);
+        put_u32(&mut block, 0x10, self.steps);
+        put_u32(&mut block, 0x14, u32::from(self.interleaved));
+        block
+    }
+
+    /// One workgroup a row.
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.rows
     }
 }
 

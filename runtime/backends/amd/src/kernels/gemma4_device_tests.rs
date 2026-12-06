@@ -11,9 +11,9 @@ use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, Plane, kernel_block_bytes};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, NormArguments, PoolPlace,
-    ScaleAddArguments, SoftCapArguments, TiledAttentionRecord, gemma4_row_entry, gemma4_walk_rule,
-    tiled_attention_workgroups,
+    GEMMA4_TARGET, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
+    NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
+    gemma4_row_entry, gemma4_walk_rule, tiled_attention_workgroups,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -2390,6 +2390,69 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
         );
         assert!(nans > 0, "{name}");
         assert_eq!(differing, 0, "{name}");
+    }
+}
+
+/// **The interleave moves every byte of a `Q4_0` plane to the place `resident::interleaved` names, and copies as it lies
+/// in its other mode**: a plane of 96 rows of 21 steps (the 31B's hidden width) and one of 64 rows of 84 steps (its
+/// down product's), bytes that are no number's in particular, copied into the interleaved layout and back as they lie;
+/// both bit for bit what the host's mapping answers. The load's repack of Gemma 4's products' planes is these two.
+///
+/// **Mutation caught:** a destination by another group of rows, or a step's quad left out.
+#[test]
+#[ignore = "opens /dev/kfd on card 1; a GPU process"]
+fn the_interleave_lays_a_q4_0_plane_out_as_the_resident_layout_and_copies_it_as_it_lies() {
+    use super::resident::{INTERLEAVE, interleaved};
+    const STEP: usize = 144;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (rows, steps) in [(96_usize, 21_usize), (64, 84)] {
+        let bytes: Vec<u8> = (0..rows * steps * STEP)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let source = buffer(&context, &bytes);
+        let laid = buffer(&context, &vec![0; bytes.len()]);
+        let back = buffer(&context, &vec![0; bytes.len()]);
+        let to_groups =
+            InterleaveArguments::new(laid.va(), source.va(), rows as u64, steps as u64, true)
+                .expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::Interleave,
+            to_groups.workgroups(),
+            &to_groups.kernarg(),
+        );
+        let as_it_lies =
+            InterleaveArguments::new(back.va(), laid.va(), rows as u64, steps as u64, false)
+                .expect("the arguments");
+        run(
+            &mut runner,
+            Gemma4Kernel::Interleave,
+            as_it_lies.workgroups(),
+            &as_it_lies.kernarg(),
+        );
+        let mut got = vec![0_u8; bytes.len()];
+        laid.read(0, &mut got).expect("read");
+        let mut want = vec![0_u8; bytes.len()];
+        for row in 0..rows {
+            for step in 0..steps {
+                let from = (row * steps + step) * STEP;
+                let to = interleaved(row, step, steps, STEP);
+                want[to..to + STEP].copy_from_slice(&bytes[from..from + STEP]);
+            }
+        }
+        let mut copied = vec![0_u8; bytes.len()];
+        back.read(0, &mut copied).expect("read");
+        let (laid_differing, copied_differing) = (
+            got.iter().zip(&want).filter(|(a, b)| a != b).count(),
+            copied.iter().zip(&want).filter(|(a, b)| a != b).count(),
+        );
+        println!(
+            "gemma4_interleave rows={rows} steps={steps} group={INTERLEAVE} laid_differing={laid_differing} \
+             copied_differing={copied_differing}"
+        );
+        assert_eq!(laid_differing, 0, "{rows} x {steps}: laid out");
+        assert_eq!(copied_differing, 0, "{rows} x {steps}: copied as it lies");
     }
 }
 

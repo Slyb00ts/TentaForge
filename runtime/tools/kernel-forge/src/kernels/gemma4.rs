@@ -759,6 +759,93 @@ pub fn gather() -> String {
     out.finish()
 }
 
+/// Threads of the interleave's workgroup: one lane a 256-value step of its row, the row's steps taken 64 at a time.
+pub const INTERLEAVE_THREADS: u32 = 64;
+
+/// Rows a group of the interleaved layout holds together: the dense engine's resident layout's (`resident::INTERLEAVE`).
+pub const INTERLEAVE_GROUP_ROWS: u32 = 32;
+
+/// Bytes of one 256-value step of a `Q4_0` row: eight 18-byte blocks.
+pub const INTERLEAVE_STEP_BYTES: u32 = 144;
+
+/// **A `Q4_0` plane's rows copied into the interleaved layout, or as they lie** (`gemma4-interleave`): one workgroup a
+/// row `r`, one lane a step `k` of it, the step's 144 bytes moved as nine sixteen-byte quads by loads and stores alone,
+/// so every bit is kept. The source is row-major, step `k` of row `r` at `(r · S + k) · 144`; the destination is the
+/// same where the mode word is zero, and otherwise the dense engine's interleaved layout, rows in groups of
+/// [`INTERLEAVE_GROUP_ROWS`] whose steps lie together: `((r / 32) · S · 32 + k · 32 + r mod 32) · 144`. Kernel arguments: the
+/// destination (`0x00`), the source (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`). A plane's bytes are
+/// below 2^32, and its steps below 2^24.
+pub fn interleave() -> String {
+    let mut out = Source::new(
+        "gemma4_interleave_gfx1201_v1.s",
+        "Project-owned gfx1201 copy of a Q4_0 plane into the interleaved layout (rows in groups of 32 whose 256-value steps lie together) or as it lies: one workgroup a row, one lane a 144-byte step moved as nine 16-byte quads by loads and stores alone.",
+    );
+    out.comment("s[4:5] destination, s[6:7] source, s8 steps a row, s9 the mode (0 as it lies)");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx2 s[8:9], s[0:1], 0x10");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s10 the row; s11 its first step in the source; s12 its first step in the destination, s14 the steps");
+    out.comment("between two of its steps there");
+    out.line("s_mov_b32 s10, ttmp9");
+    out.line("s_mul_i32 s11, s10, s8");
+    out.line("s_mov_b32 s12, s11");
+    out.line("s_mov_b32 s14, 1");
+    out.line("s_cmp_eq_u32 s9, 0");
+    out.line("s_cbranch_scc1 .Li_placed");
+    out.line(&format!(
+        "s_lshr_b32 s12, s10, {}",
+        INTERLEAVE_GROUP_ROWS.ilog2()
+    ));
+    out.line("s_mul_i32 s12, s12, s8");
+    out.line(&format!(
+        "s_lshl_b32 s12, s12, {}",
+        INTERLEAVE_GROUP_ROWS.ilog2()
+    ));
+    out.line(&format!(
+        "s_and_b32 s13, s10, {}",
+        INTERLEAVE_GROUP_ROWS - 1
+    ));
+    out.line("s_add_u32 s12, s12, s13");
+    out.line(&format!("s_mov_b32 s14, {INTERLEAVE_GROUP_ROWS}"));
+    out.label(".Li_placed");
+    out.comment("v1 the lane's step");
+    out.line("v_mov_b32 v1, v0");
+    out.label(".Li_step");
+    out.line("v_cmp_gt_u32 vcc_lo, s8, v1");
+    out.line("s_and_saveexec_b32 s15, vcc_lo");
+    out.line("s_cbranch_execz .Li_end");
+    out.comment("v2 the step's source bytes, v3 its destination bytes");
+    out.line("v_add_nc_u32 v2, s11, v1");
+    out.line(&format!("v_mul_u32_u24 v2, {INTERLEAVE_STEP_BYTES}, v2"));
+    out.line("v_mul_u32_u24 v3, s14, v1");
+    out.line("v_add_nc_u32 v3, s12, v3");
+    out.line(&format!("v_mul_u32_u24 v3, {INTERLEAVE_STEP_BYTES}, v3"));
+    let quads = INTERLEAVE_STEP_BYTES / 16;
+    for quad in 0..quads {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v2, s[6:7] offset:{}",
+            4 + 4 * quad,
+            7 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for quad in 0..quads {
+        out.line(&format!(
+            "global_store_dwordx4 v3, v[{}:{}], s[4:5] offset:{}",
+            4 + 4 * quad,
+            7 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_mov_b32 exec_lo, s15");
+    out.line(&format!("v_add_nc_u32 v1, {INTERLEAVE_THREADS}, v1"));
+    out.line("s_branch .Li_step");
+    out.label(".Li_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
 /// **A scaled sum** (`gemma4-scale-add`): `out[i] = (x[i] + y[i]) · s`, or `x[i] · s` where the add flag is clear, in
 /// binary32 (the engine's per-layer input: the projection's `hidden^−½` before its norm, and `(normed + table) · 2^−½`).
 /// Kernel arguments: out (`0x00`), x (`0x08`), y (`0x10`), the count (`0x18`), s (`0x1c`), the add flag (`0x20`).
