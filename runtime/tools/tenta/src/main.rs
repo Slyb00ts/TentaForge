@@ -16482,10 +16482,22 @@ fn one_model_plan(
     } else {
         (0, output_bytes)
     };
-    // **the process's own memory is printed, never charged** (the owner's three tiers of 2026-11-21: "the process takes its
-    // own memory; what --ram holds is only the additional things"): `--ram` is the ceiling over the tiers `serve` places in
-    // host memory, so the process's `other=` stands on its line for the record and comes off neither ceiling
-    say_the_ram_others_terms(host, host_held_terms(host).as_ref());
+    // **the process's own memory**: the owner's three tiers of 2026-11-21 ("the process takes its own memory; what --ram holds
+    // is only the additional things") govern `--ram` and a discrete card, where the process's `other=` comes off no ceiling;
+    // **on one memory it is charged inside `--vram`'s ceiling** (the owner, 2026-12-06, "charge it to the budget";
+    // `decisions/ADR-0067-amendment-2026-12-06-one-memory-charges-the-process.md`): the same memory as the device's, it is
+    // placed beside the device's parts and `P` shrinks by it ([`memory_ceiling::one_memory_process_charge`], whole granules
+    // where it is the process's own figure). One reading for the line and the charge
+    let host_terms = host_held_terms(host);
+    say_the_ram_others_terms(host, host_terms.as_ref());
+    let process_charge = host_terms.as_ref().map_or(0, |terms| {
+        memory_ceiling::one_memory_process_charge(
+            host.unified_card(host.loading_card()),
+            terms.other_raw,
+            terms.process_resident.is_some(),
+        )
+    });
+    memory_ceiling::note_process_charged(process_charge);
     let host_held = output_in_host;
     // the bytes a unified device's one budget leaves the pool (and its arenas' slack), where the arm below cuts it
     let mut unified_cap = None;
@@ -16538,7 +16550,7 @@ fn one_model_plan(
                 store,
                 &reports,
                 &artifact.shape(),
-                (weights_in_host, kv_in_host, host_held),
+                (weights_in_host, kv_in_host, process_charge),
                 (
                     budget,
                     device_parts,
@@ -16548,9 +16560,9 @@ fn one_model_plan(
             )?;
             // **the device's budget carries the device's own parts, never a host tier** (the owner's three tiers of
             // 2026-11-21): the spill tiers (the swap store, the prefix cache's memory tier, the move pool and its staging,
-            // the host key/value store) are --ram's, the process's own memory no one's; what stands beside the pool here
-            // is the drafter's host tables and the snapshot store, the device's own on one memory, as
-            // `yield_the_stores_to_the_pool` cut it
+            // the host key/value store) are --ram's; what stands beside the pool here is the drafter's host tables, the
+            // snapshot store, as `yield_the_stores_to_the_pool` cut it, and the process's own memory, the device's own on one
+            // memory (the owner, 2026-12-06)
             let _ = (weights_in_host, kv_in_host, host_held);
             // (the workspace's own host bytes, the backend's answer, are the device's working set on one memory)
             let workspace_host = reports
@@ -16569,7 +16581,8 @@ fn one_model_plan(
                 .planned_drafter_host()
                 .saturating_add(workspace_host)
                 .saturating_add(snapshot_part)
-                .saturating_add(staging);
+                .saturating_add(staging)
+                .saturating_add(process_charge);
             // **The drafter's converted image is counted at its own instant** (the owner's rule confirmed 2026-11-21:
             // weights have priority on the device, the key/value pool takes what fits there): the drafter loads before
             // the target on every road (`load_pinned_drafter` before `seal_served` or `seal`) and its load takes the
@@ -17062,11 +17075,17 @@ fn one_model_plan(
             // the reserve is never taken off the ceiling as well (Spark's check of 2026-11-15: two reserves). **What the
             // server holds and the stores placed first come off both**: where the measured budget is the smaller (a
             // small host, `--vram 100%`) they would otherwise be held out of the reserve the budget leaves the system
+            // **and the process's own memory comes off the ceiling** (the owner, 2026-12-06: on one memory it is charged inside
+            // `--vram`'s ceiling), never off the resident budget, which is read off the host's available memory and so
+            // already shows it
             let beside = host_held.saturating_add(stores_beside);
             host.ceiling_on(host.loading_card())
                 .map(|(_, bytes, ..)| bytes)
                 .map_or(resident, |ceiling| {
-                    ceiling.saturating_sub(fixed).min(resident)
+                    ceiling
+                        .saturating_sub(fixed)
+                        .saturating_sub(process_charge)
+                        .min(resident)
                 })
                 .saturating_sub(beside)
         } else {
@@ -17148,12 +17167,13 @@ fn one_model_plan(
             bytes = within;
         }
         // **the room the device ceiling leaves the load outside `P`** (ABI 64's `pool-accounting` `parameters[2]`): the ceiling
-        // less what the server holds there, the stores beside `P` and `P`
+        // less what the server holds there, the process's own memory where one memory charges it, the stores beside `P` and `P`
         if let Some((_, ceiling_bytes, _, _, held_on_device)) = host.ceiling_on(card) {
             memory_ceiling::note_device_room(
                 &declared.name,
                 ceiling_bytes
                     .saturating_sub(held_on_device)
+                    .saturating_sub(process_charge)
                     .saturating_sub(stores_beside)
                     .saturating_sub(bytes),
             );
@@ -17565,6 +17585,13 @@ fn hold_every_card_to_its_ceiling(
 ) -> io::Result<()> {
     let word = plan_word();
     let cards = cards_held_now(arguments, host)?;
+    // what the unified devices hold now, for the RAM line's host-only part below; unread where no card was read (the CPU)
+    let unified_held = cards.as_ref().map(|cards| {
+        cards
+            .iter()
+            .filter(|(card, ..)| host.unified_card(*card))
+            .fold(0_u64, |sum, (.., held, _)| sum.saturating_add(*held))
+    });
     if cards.is_none() {
         for card in host.cards_under_the_ceiling() {
             println!("tenta {word} vram_held card={card} read=at-the-seal reason=the-cpu-ledger");
@@ -17621,11 +17648,25 @@ fn hold_every_card_to_its_ceiling(
             memory_ceiling::kv_host_store_noted().map_or_else(String::new, |(bytes, holders)| {
                 format!(" kv_host_store_total={bytes} kv_host_store_holders={holders}")
             });
-        // (on one memory the host's fall is the device's own holding, under --vram, never a host tier's: printed for the
-        // record, not against --ram; Spark's GB10 cell of 3a1874c4e read `ram_held=26414301184 ram_ceiling=0`)
+        // (on one memory the host's fall is the device's own holding, under --vram, never a host tier's: not against --ram;
+        // Spark's GB10 cell of 3a1874c4e read `ram_held=26414301184 ram_ceiling=0`. What of it the devices do not show is
+        // the process's own memory, `host_only`, which the plan charged inside --vram's ceiling as `charged` (the owner,
+        // 2026-12-06): `unpriced` is what it grew past the charge since the plan, which nothing holds)
         if memory_ceiling::unified_device_read() {
+            let charged = memory_ceiling::process_charged_noted().unwrap_or(0);
+            let (host_only, unpriced) = unified_held.map_or_else(
+                || ("unread".to_owned(), "unread".to_owned()),
+                |device| {
+                    let host_only = memory_ceiling::host_held_beside(held, device);
+                    (
+                        host_only.to_string(),
+                        host_only.saturating_sub(charged).to_string(),
+                    )
+                },
+            );
             println!(
-                "tenta {word} ram_ceiling={bytes} host_fall={held} counted=none reason=one-memory{store}"
+                "tenta {word} ram_ceiling={bytes} host_fall={held} host_only={host_only} charged={charged} \
+                 unpriced={unpriced} counted=vram reason=one-memory{store}"
             );
         } else {
             println!(
@@ -17933,7 +17974,8 @@ fn host_store_shares(
 /// stores the operator wrote and the snapshot store's floor
 /// ([`memory_ceiling::snapshot_floor`] over a seat's recurrent state,
 /// `tenta_serving::placement::recurrent_seat_state_bytes`) are placed with the host's fixed holdings
-/// first, the pool (`pool_max`, what it takes uncut) next, and the defaults of the swap store, the
+/// (among them `process_charge`, the process's own memory as one memory charges it,
+/// [`memory_ceiling::one_memory_process_charge`]) first, the pool (`pool_max`, what it takes uncut) next, and the defaults of the swap store, the
 /// prefix cache's memory tier and the snapshot store past its floor share what the pool leaves
 /// ([`memory_ceiling::unified_cut`]); the cut is kept for every store size read after it, so the
 /// staged image is charged at the memory tier that results. Answers what each default became, for
@@ -17949,7 +17991,7 @@ fn yield_the_stores_to_the_pool(
     store: HostStore,
     reports: &plugin_session::PlacementReports,
     shape: &tenta_serving::plugin::ModelShapeRepr,
-    (weights_in_host, kv_in_host, host_held): (u64, u64, u64),
+    (weights_in_host, kv_in_host, process_charge): (u64, u64, u64),
     (budget, device_parts, pool_max): (u64, u64, u64),
     floor_before_pool: bool,
 ) -> io::Result<Option<memory_ceiling::StoreYield>> {
@@ -17980,13 +18022,14 @@ fn yield_the_stores_to_the_pool(
         .map_or(0, |(_, working)| working.host_held_bytes);
     // **only the snapshot store yields to the pool** (the owner's three tiers of 2026-11-21): it is the device's on one
     // memory; the swap store and the prefix cache's memory tier are --ram's spill tiers, cut there, and so is the staged
-    // image; the process's own memory comes off nothing
-    let _ = host_held;
+    // image; the process's own memory, charged inside the one budget on one memory (the owner, 2026-12-06), is placed
+    // before the store as the pool's cap places it
     // (the workspace's own host bytes are the device's working set on one memory, beside its parts)
     let host_fixed = weights_in_host
         .saturating_add(kv_in_host)
         .saturating_add(host.planned_drafter_host())
-        .saturating_add(kv_host_store);
+        .saturating_add(kv_host_store)
+        .saturating_add(process_charge);
     let spill = [asked[0], asked[1]];
     for share in &mut asked[..2] {
         *share = (share.0, Some(0), 0);
@@ -18210,8 +18253,9 @@ fn host_split_of(
     }))
 }
 
-/// **The terms of the process's own host memory, each as it was read** (printed on the `ram_other` line for the record, never
-/// charged since the owner's three tiers of 2026-11-21), `None` without a RAM ceiling: the host's available
+/// **The terms of the process's own host memory, each as it was read** (printed on the `ram_other` line; charged inside the one
+/// budget on one memory since the owner's word of 2026-12-06, [`memory_ceiling::one_memory_process_charge`], and to no
+/// ceiling elsewhere, the owner's three tiers of 2026-11-21), `None` without a RAM ceiling: the host's available
 /// memory at the RAM ceiling's reading and now, its fall, what the unified devices count as held since their own first
 /// readings, the drafter image in flight, the process's own figure and what of the device is inside it, and what is
 /// left, the RAM line's `other=`.
@@ -18277,7 +18321,8 @@ fn host_held_terms(host: &impl plugin_session::PlanReadings) -> Option<HostHeldT
 /// other_raw=.. other=..`, once a
 /// start): the figure is a difference of two readings' views of one machine, and on the GB10 0.7 to 0.85 GB stood in
 /// it beside a prefetched DFlash 2 drafter with the process holding nothing but the image (Spark's VmRSS, 2026-11-20),
-/// so which term carries it is to be read on the device, not inferred. It moves no figure.
+/// so which term carries it is to be read on the device, not inferred. The line moves no figure; its `other=` is what the
+/// plan charges inside the one budget (the owner, 2026-12-06), since it is said on a unified device alone.
 fn say_the_ram_others_terms(
     host: &impl plugin_session::PlanReadings,
     terms: Option<&HostHeldTerms>,
@@ -29156,8 +29201,8 @@ mod ",
             let slack = (blocks.key_slack_bytes + blocks.value_slack_bytes) * blocks.cache_layers;
             let pool_bytes =
                 (positions as u64).div_ceil(blocks.block_positions) * per_block + slack;
-            // (the backend's host-held workspace is the device's working set on one memory and the process's own memory
-            // no one's: the owner's three tiers of 2026-11-21)
+            // (the backend's host-held workspace is the device's working set on one memory; the process's own memory, charged
+            // inside the one budget there since 2026-12-06, only lowers the pool, so the bound below holds without it)
             let host_parts = working.host_held_bytes;
             let held = kept
                 + tenta_serving::placement::charged_working_set(working, granule)
@@ -29538,8 +29583,8 @@ mod ",
     /// the RAM line's `other` reads it as nothing once it is set aside.
     ///
     /// **Mutations (run).** Leave the set-aside image off the reading: `other` is the image. Count it as in flight: the
-    /// set-aside plan keeps the in-flight plan's weights. Charge the process's `other=` beside the host's parts again:
-    /// the grown process keeps fewer weights.
+    /// set-aside plan keeps the in-flight plan's weights. Charge nothing for the process's `other=` on one memory: the
+    /// grown process keeps the weights of one that did not grow.
     #[test]
     fn a_drafter_set_aside_takes_no_room_and_is_off_the_hosts_reading() {
         use tenta_serving::plugin::StreamingWindowRepr;
@@ -29644,13 +29689,96 @@ mod ",
             other(&host_of(0, 0, fallen)) >= IMAGE,
             "the scripted fall is not read"
         );
-        // **the process's own memory comes off no ceiling** (the owner's three tiers of 2026-11-21): a process grown by
-        // the image's bytes since the start, with no image, keeps the weights a process that did not grow keeps, its
-        // growth on the `ram_other` line alone
+        // **on one memory the process's own memory is charged inside the one budget** (the owner, 2026-12-06, reversing
+        // for one memory the three tiers' "comes off no ceiling" of 2026-11-21): a process grown by the image's bytes since
+        // the start, with no image, keeps fewer weights than a process that did not grow
+        assert!(
+            kept(&host_of(0, 0, fallen)) < none,
+            "the process's own memory was not charged inside the one budget"
+        );
+    }
+
+    /// **On one memory `P` shrinks by the process's own host memory; on a discrete card it does not** (the owner, 2026-12-06,
+    /// "charge it to the budget"; the GB10's 31B Gemma 4 default start left the host 9.4 GiB with its process's 3.80 GB
+    /// charged nowhere): a dense model whose weights fit whole under `--vram 24GiB` and one byte budget, planned once with
+    /// the host's available memory where it stood at the start and once fallen by 1 GB the process grew by. On a unified
+    /// device `P` is less by exactly that fall (the machine's fall is charged as read, [`memory_ceiling::charged_other`]);
+    /// on a discrete card of the same reports `P` is the same in both.
+    ///
+    /// **Mutation (run).** Charge nothing on one memory: the unified `P`s are equal (and the grown process of
+    /// `a_drafter_set_aside_takes_no_room_and_is_off_the_hosts_reading` keeps the ungrown one's weights).
+    #[test]
+    fn one_memory_p_shrinks_by_the_process_memory_and_a_discrete_cards_does_not() {
+        const GIB: u64 = 1 << 30;
+        const GROWN: u64 = 1_000_000_000;
+        let (available, total) = (40 * GIB, 48 * GIB);
+        let arguments = parsed_arguments(
+            ["serve", "--model", "a.gguf", "--vram", "24GiB"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("parsed");
+        let ceiling = memory_ceiling::MemoryCeiling::device(arguments.vram);
+        let bytes = ceiling.bytes_on(available, total).expect("a ceiling");
+        let host_of = |unified: bool, host_free: u64| ScriptedHost {
+            ceiling: Some((ceiling, bytes, available, total, 0)),
+            reports: |_| unified_reports_of(40 << 30, 48 << 30, 160_776_192),
+            unified,
+            drafter: std::cell::Cell::new(0),
+            slope: std::cell::Cell::new(None),
+            ram: Some(
+                memory_ceiling::RamState::new(
+                    memory_ceiling::MemoryCeiling::ram(arguments.ram),
+                    Some(available),
+                    Some(total),
+                )
+                .expect("a RAM ceiling"),
+            ),
+            host_free: Some(host_free),
+            image: std::cell::Cell::new(0),
+            aside: std::cell::Cell::new(0),
+            one_budget: true,
+            seat_ring: std::cell::Cell::new(0),
+            roles: &[],
+        };
+        let p = |host: &ScriptedHost| {
+            let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
+            shape.recurrence_present = 0;
+            let model = std::rc::Rc::new(ScriptedModel {
+                shape,
+                weights: 4 * GIB,
+            });
+            let need = PlanNeed::serving(&arguments, 4096).expect("a serving need");
+            let planned = one_model_plan(
+                &arguments,
+                host,
+                &[(&arguments.models[0], false, model)],
+                1,
+                true,
+                &need,
+            )
+            .expect("the dense model plans whole");
+            assert!(
+                !matches!(planned.4, WeightsOnCard::AtMost(_)),
+                "the weights stand whole"
+            );
+            match planned.0 {
+                KvPoolSize::FitBudget(p) => p,
+                pool => panic!("a one-budget pool: {pool:?}"),
+            }
+        };
+        let unified = p(&host_of(true, available));
+        let unified_grown = p(&host_of(true, available - GROWN));
         assert_eq!(
-            kept(&host_of(0, 0, fallen)),
-            none,
-            "the process's own memory was charged under a ceiling"
+            unified - unified_grown,
+            GROWN,
+            "one memory's P did not shrink by the process's own memory"
+        );
+        let discrete = p(&host_of(false, available));
+        let discrete_grown = p(&host_of(false, available - GROWN));
+        assert_eq!(
+            discrete, discrete_grown,
+            "a discrete card's P was charged the process's own memory"
         );
     }
 
@@ -32112,7 +32240,8 @@ mod ",
             "P {roomy} is the measured budget {measured} less the weights and the working set"
         );
         // and what the server holds in host memory and the stores placed first come off the budget whichever term
-        // binds (the code alone is read: the scripted host holds neither)
+        // binds, the process's own memory off the ceiling alone (the owner, 2026-12-06; the code alone is read: the
+        // scripted host holds none of them)
         let code = include_str!("main.rs")
             .split_once("\n#[cfg(test)]")
             .expect("the tests")
@@ -32122,8 +32251,8 @@ mod ",
             .join(" ");
         assert!(code.contains(
             "let beside = host_held.saturating_add(stores_beside); host.ceiling_on(host.loading_card()) .map(|(_, \
-             bytes, ..)| bytes) .map_or(resident, |ceiling| { ceiling.saturating_sub(fixed).min(resident) }) \
-             .saturating_sub(beside)"
+             bytes, ..)| bytes) .map_or(resident, |ceiling| { ceiling .saturating_sub(fixed) \
+             .saturating_sub(process_charge) .min(resident) }) .saturating_sub(beside)"
         ));
     }
 

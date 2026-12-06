@@ -601,6 +601,42 @@ pub(crate) const fn charged_other(remainder: u64, from_the_process: bool) -> u64
     }
 }
 
+/// **What a plan charges inside the one budget for the process's own host memory** (the owner, 2026-12-06, "charge it
+/// to the budget"; `decisions/ADR-0067-amendment-2026-12-06-one-memory-charges-the-process.md`): on a device whose memory
+/// is the host's own (`one_memory`: the GB10, the Apple GPU, the CPU) the remainder past the named and priced parts
+/// ([`other_of_the_process`]) is that same memory, so it comes off `--vram`'s ceiling beside the device's parts and `P`
+/// shrinks by it, charged as [`charged_other`] charges it (whole granules where it is the process's own figure, so a
+/// sized start's `P` is the same from start to start). Nothing on a discrete card: there the owner's three tiers of
+/// 2026-11-21 stand, the process takes its own memory and `--ram` holds only the tiers placed in host memory.
+pub(crate) const fn one_memory_process_charge(
+    one_memory: bool,
+    remainder: u64,
+    from_the_process: bool,
+) -> u64 {
+    if one_memory {
+        charged_other(remainder, from_the_process)
+    } else {
+        0
+    }
+}
+
+/// What the latest plan charged for the process's own host memory on a one-memory device
+/// ([`one_memory_process_charge`], [`note_process_charged`]).
+static PROCESS_CHARGED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// **Notes what the plan charged inside the one budget for the process's own host memory**, for the readers that follow
+/// the plan without its host (the post-load RAM line and the warm-up's check), which print it beside what they measure.
+pub(crate) fn note_process_charged(bytes: u64) {
+    if let Ok(mut noted) = PROCESS_CHARGED.lock() {
+        *noted = Some(bytes);
+    }
+}
+
+/// What [`note_process_charged`] kept: `None` before any plan read the process's memory.
+pub(crate) fn process_charged_noted() -> Option<u64> {
+    PROCESS_CHARGED.lock().ok().and_then(|noted| *noted)
+}
+
 /// **The overhead the first reading charges as held** (the GB10's double count of 2026-11-13): what
 /// the device probe saw the process cost past its allocations (`probed`, a CUDA context), less what
 /// the backend's working-set answer already prices of it (`priced`, NVIDIA's per-architecture
@@ -1992,9 +2028,10 @@ pub(crate) fn held_beside_the_pool_noted() -> Option<u64> {
 /// pool bytes they mapped, `mapped_grew`: one source at two instants); and the host's fall since the server's start
 /// (`host_fell`) less everything the device shows (that holding and the mapped pool, `mapped`). The host-only part is
 /// real memory of a unified device outside the device's counter and outside `P` (the stores reserved and touched at
-/// the start, a drafter's kept image, a conversion source's kept pages); it is under `--ram` (`ram_held=` is the
-/// host's whole fall) and never part of the device ceiling's check, which the host's fall used to be compared with
-/// (the Mac's Bielik starts of 2026-11-20: a false 1.5 GB over).
+/// the start, a drafter's kept image, a conversion source's kept pages). The host's whole fall is never the device
+/// ceiling's check, which it used to be compared with (the Mac's Bielik starts of 2026-11-20: a false 1.5 GB over);
+/// the host-only part is, since the owner's word of 2026-12-06 charges the process's own memory inside `--vram`'s
+/// ceiling on one memory ([`one_memory_process_charge`]).
 pub(crate) const fn unified_held_after_the_warm_up(
     loaded: u64,
     (device_fell, mapped_grew): (u64, u64),
@@ -3053,6 +3090,32 @@ mod tests {
         assert_eq!(cap, pool_alone - (host_parts - 567_008));
         assert!(host(device_parts + cap).admit(ram).is_ok());
         assert!(device_parts + cap + host_parts <= budget);
+    }
+
+    /// **On one memory the process's own host memory comes off the one budget, on a discrete card nothing** (the owner,
+    /// 2026-12-06; the GB10's 31B Gemma 4 default start, whose plan read `other_raw=279941120` and charged nothing, then
+    /// left the host 9.4 GiB): a one-memory device is charged the remainder as [`charged_other`] charges it, whole granules
+    /// where it is the process's own figure and the machine's fall as read; a discrete card is charged nothing whatever the
+    /// remainder; and `P`, the one budget's cap, shrinks by exactly the charge.
+    ///
+    /// **Mutations caught:** charge a discrete card; charge the raw figure where it is the process's own.
+    #[test]
+    fn one_memory_charges_the_process_and_a_discrete_card_does_not() {
+        const RAW: u64 = 279_941_120;
+        assert_eq!(one_memory_process_charge(true, RAW, true), 320 << 20);
+        assert_eq!(one_memory_process_charge(true, RAW, false), RAW);
+        assert_eq!(one_memory_process_charge(false, RAW, true), 0);
+        assert_eq!(one_memory_process_charge(false, RAW, false), 0);
+        assert_eq!(one_memory_process_charge(true, 0, true), 0);
+        // the 31B's budget and device parts, its host parts beside them: `P` is cut by the charge, byte for byte
+        let (budget, device_parts, host_parts) =
+            (113_335_820_697_u64, 19_706_503_168, 1_224_780_288);
+        let uncharged = unified_pool_cap(budget, device_parts, host_parts);
+        let charge = one_memory_process_charge(true, RAW, true);
+        assert_eq!(
+            uncharged - unified_pool_cap(budget, device_parts, host_parts + charge),
+            charge
+        );
     }
 
     /// **A unified device's context and what it holds since the start are counted once** (the GB10 at

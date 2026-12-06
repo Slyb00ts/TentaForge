@@ -4803,7 +4803,7 @@ fn warm_the_pool(
         // the device, its free figure before and after them, one source at two instants (Spark on the GB10: a first
         // reading of MemAvailable against a cuMemGetInfo after the passes gave a false 66 GB over, which is why no
         // reading of the start is mixed with one of now). The host-only part is printed, never lost sight of: it is
-        // real memory of the device, under `--ram`
+        // real memory of the device, the process's own, under `--vram`'s ceiling on one memory (the owner, 2026-12-06)
         let unified_figures = (unified)
             .then(|| {
                 let loaded = crate::memory_ceiling::held_beside_the_pool_noted()?;
@@ -4846,14 +4846,26 @@ fn warm_the_pool(
                 None,
             ),
         };
-        let over = held_nonpool.saturating_add(p).saturating_sub(ceiling);
+        // **on one memory the process's own memory is under the ceiling too** (the owner, 2026-12-06): the plan charged it
+        // beside `P` (`charged`, [`crate::memory_ceiling::one_memory_process_charge`]), so the check counts what it holds
+        // now, `host_only`, and names what it grew past the charge (`unpriced`); a discrete card counts none
+        let charged = crate::memory_ceiling::process_charged_noted().unwrap_or(0);
+        let over = held_nonpool
+            .saturating_add(p)
+            .saturating_add(host_only.unwrap_or(0))
+            .saturating_sub(ceiling);
         if over > 0 || host_only.is_some_and(|bytes| bytes > 0) {
             println!(
                 "tenta serve pool_warmup over_ceiling={over} p={p} held_nonpool={held_nonpool} transient={} ceiling={ceiling} \
-                 model={name} free_before={} free_after={free1} mapped_after={mapped1} host_only={}",
+                 model={name} free_before={} free_after={free1} mapped_after={mapped1} host_only={} charged={} unpriced={}",
                 transient.unwrap_or(0),
                 figure(before, |(free, _)| free),
                 host_only.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string()),
+                host_only.map_or_else(|| "-".to_owned(), |_| charged.to_string()),
+                host_only.map_or_else(
+                    || "-".to_owned(),
+                    |bytes| bytes.saturating_sub(charged).to_string()
+                ),
             );
         }
     }
