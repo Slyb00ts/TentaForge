@@ -9044,8 +9044,8 @@ fn the_chains_decisions_a_set_of_greedy_rounds_takes_are_todays() {
 /// told from the third round, as when a prompt arrives while the chain runs, the first two rounds chain and every one
 /// after the word leaves none in flight; never told, every round chains. The picks are the same on all three roads.
 ///
-/// **Mutation (run).** Drop `next_steps_ride` from `chain_rides` (or never hand it from the executor): the riding
-/// rounds chain and the second assertion fails.
+/// **Mutation (run).** Drop `NextCall::Rides` from `chain_rides` (or never hand the call from the executor): the
+/// riding rounds chain and the second assertion fails.
 #[test]
 fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
     use crate::execute::{BatchedStep, DecodedRow};
@@ -9065,7 +9065,11 @@ fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
         let mut state = [(2_u32, 4_u64), (5, 9)];
         let (mut chained, mut picks) = (Vec::new(), Vec::new());
         for round in 0..6 {
-            executor.note_next_steps_ride(ride_from.is_some_and(|from| round >= from));
+            executor.note_next_call(if ride_from.is_some_and(|from| round >= from) {
+                tenta_schedule::planner::NextCall::Rides
+            } else {
+                tenta_schedule::planner::NextCall::Decode
+            });
             let steps: Vec<BatchedStep> = slots
                 .iter()
                 .zip(&state)
@@ -9120,6 +9124,94 @@ fn a_round_whose_next_steps_ride_a_prompts_call_chains_nothing_ahead() {
         assert_eq!(
             arriving_picks, plain_picks,
             "a pick moved where the word came mid-chain (rewinds {rewinds})"
+        );
+    }
+}
+
+/// **A round a prompt's call follows chains nothing ahead only where the chained step would be cut back** (ADR-0062
+/// amendment of 2026-12-06 on a round a prompt's call follows): two greedy seats through the chained adapter for six
+/// rounds, each round told that a prompt's call the seats do not ride comes next (`NextCall::Prompt`, a driver that does
+/// not mix, a prompt waiting). On seats that rewind under a plan that orders a lone decode row (role 23, the Apple GPU),
+/// where a prompt's chunk cuts every chained step back, no batch and no step leaves a chained step in flight; on seats
+/// that rewind under any other plan, and on seats that cannot rewind, where the chained step is kept beside the chunk,
+/// every round chains as when a decode round follows. The picks are the same on every road.
+///
+/// **Mutation (run).** Read `NextCall::Prompt` as `NextCall::Decode` in `chain_rides` (or hand `kept_beside_a_prompt` as
+/// `true`): the lone-row rounds chain and the first assertion fails. Read it as `NextCall::Rides` (or hand
+/// `kept_beside_a_prompt` as `false`): the kept rounds stop chaining and the second fails.
+#[test]
+fn a_round_a_prompts_call_follows_chains_only_where_its_step_is_kept() {
+    use crate::execute::{BatchedStep, DecodedRow};
+    use tenta_schedule::planner::NextCall;
+    let vocab = 8_u32;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    // every round's chain positions after its batch and after each step, and every pick
+    let run = |rewinds: bool, lone_row: bool, next: NextCall| {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 4);
+        executor.set_chained_greedy(true);
+        executor.set_rewinds(rewinds);
+        executor.set_lone_row_ordered(lone_row);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+            executor.select_row_argmax(slot, true);
+            executor.open_request(slot, false);
+        }
+        let mut state = [(2_u32, 4_u64), (5, 9)];
+        let (mut chained, mut picks) = (Vec::new(), Vec::new());
+        for _ in 0..6 {
+            executor.note_next_call(next);
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            let mut seen = vec![executor.chain_in_flight()];
+            for (at, step) in steps.iter().enumerate() {
+                let DecodedRow::Pick(pick) = executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                else {
+                    panic!("a marked seat was answered no pick");
+                };
+                seen.push(executor.chain_in_flight());
+                picks.push(pick.token);
+                state[at] = (pick.token, step.position + 1);
+            }
+            chained.push(seen);
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        fixture.shutdown();
+        (chained, picks)
+    };
+    let chains = |rounds: &[Vec<Option<u64>>]| rounds.iter().flatten().any(Option::is_some);
+    let every_round_chains =
+        |rounds: &[Vec<Option<u64>>]| rounds.iter().all(|round| round.iter().any(Option::is_some));
+    let (_, plain_picks) = run(true, true, NextCall::Decode);
+    let (cut, cut_picks) = run(true, true, NextCall::Prompt);
+    assert!(
+        !chains(&cut),
+        "a round a prompt's call follows chained on a lone-row plan: {cut:?}"
+    );
+    assert_eq!(cut_picks, plain_picks, "a pick moved on the lone-row plan");
+    for (rewinds, lone_row) in [(true, false), (false, true), (false, false)] {
+        let (decode, decode_picks) = run(rewinds, lone_row, NextCall::Decode);
+        let (kept, kept_picks) = run(rewinds, lone_row, NextCall::Prompt);
+        assert!(
+            every_round_chains(&kept) && kept == decode,
+            "a round whose chained step is kept beside a prompt chained otherwise than before a decode round \
+             (rewinds {rewinds}, lone row {lone_row}): {kept:?} against {decode:?}"
+        );
+        assert_eq!(
+            kept_picks, decode_picks,
+            "a pick moved (rewinds {rewinds}, lone row {lone_row})"
         );
     }
 }

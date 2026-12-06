@@ -386,17 +386,41 @@ pub struct ChainAsk {
     /// Every seat of the round picks on the device: marked for the argmax, or drawing on the device where the chained
     /// sampled picks ride (ABI 70).
     pub all_picked: bool,
-    /// **The round's next steps ride a prompt's call** (ADR-0062 amendment of 2026-12-06): the driver mixes decode rows
-    /// into prompt calls and a prompt waits to be written, so each seat's next step is a rider of that call. A chain
-    /// would run those steps ahead, and the call would find them held and be declined at every boundary.
-    pub next_steps_ride: bool,
+    /// **The call after the round** ([`NextCall`], ADR-0062 amendments of 2026-12-06), as the driver states it.
+    pub next_call: NextCall,
+    /// **A chained step is kept beside a prompt's chunk**: the executor adopts it there (a seat that cannot rewind, or one
+    /// that rewinds under a plan that orders no lone decode row), where a plan that orders a lone decode row (role 23)
+    /// cuts every step back, so the device ran it for nothing.
+    pub kept_beside_a_prompt: bool,
+}
+
+/// **What the call after a decode round is, for that round's seats** (ADR-0062 amendments of 2026-12-06), stated by the
+/// driver before every round it gathers: what a chained step run ahead of it would become.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextCall {
+    /// No prompt waits: the next call is the seats' next decode round, which the chain's step is.
+    #[default]
+    Decode,
+    /// **The seats' next steps ride a prompt's call** (a driver that mixes decode rows into prompt calls, a prompt
+    /// waiting, and the planner composing the call): a chain would run those steps ahead, and the call would find them
+    /// held and be declined at every boundary. No step is chained.
+    Rides,
+    /// **A prompt's call the seats' next steps do not ride comes first** (a driver that does not mix, or a mixed call the
+    /// planner declines): a chained step runs ahead of the prompt's chunk, and is worth it only where it is kept beside
+    /// it ([`ChainAsk::kept_beside_a_prompt`]).
+    Prompt,
 }
 
 /// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, no async ticket
-/// is in the way, and the next steps do not ride a prompt's call.
+/// is in the way, and the call after the round leaves the chained step something to do ([`NextCall`]).
 #[must_use]
 pub const fn chain_rides(ask: ChainAsk) -> bool {
-    !ask.next_steps_ride
+    let ahead = match ask.next_call {
+        NextCall::Decode => true,
+        NextCall::Rides => false,
+        NextCall::Prompt => ask.kept_beside_a_prompt,
+    };
+    ahead
         && ask.chained
         && ask.reads_picks
         && ask.rewinds_or_plain
@@ -1333,9 +1357,9 @@ pub fn plan_verify<S: Copy>(
 mod tests {
     use super::{
         BackendRules, CHUNK_RUN_MOST_CHUNKS, ChainAsk, Chunk, ChunkReady, Declined, DraftReady,
-        DraftedRun, HOLD, MixedRounds, ObservedCost, PROMPT_PASS_ROWS, PassCost, PassCostRow,
-        PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice, StepReady,
-        VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
+        DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
+        PassCostRow, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice,
+        StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
         decode_round_due, lane_prefix, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
         packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes,
         prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
@@ -1692,7 +1716,8 @@ mod tests {
             async_steps: false,
             bound: true,
             all_picked: true,
-            next_steps_ride: false,
+            next_call: NextCall::Decode,
+            kept_beside_a_prompt: false,
         };
         assert!(chain_rides(yes));
         assert!(!chain_rides(ChainAsk {
@@ -1700,7 +1725,18 @@ mod tests {
             ..yes
         }));
         assert!(!chain_rides(ChainAsk {
-            next_steps_ride: true,
+            next_call: NextCall::Rides,
+            kept_beside_a_prompt: true,
+            ..yes
+        }));
+        // a prompt's call first: the chain runs only where its step is kept beside the chunk
+        assert!(!chain_rides(ChainAsk {
+            next_call: NextCall::Prompt,
+            ..yes
+        }));
+        assert!(chain_rides(ChainAsk {
+            next_call: NextCall::Prompt,
+            kept_beside_a_prompt: true,
             ..yes
         }));
         assert!(!chain_rides(ChainAsk {

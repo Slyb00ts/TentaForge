@@ -2318,18 +2318,26 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         self.rules.mixed.is_some() && runtime.prefills_rows() && self.prefill_choice().is_some()
     }
 
-    /// **Whether the next steps of the round gathered now ride a prompt's call** (ADR-0062 amendment of 2026-12-06): a
-    /// prompt waits beside them on a driver that mixes ([`Self::mixes_beside_a_prompt`]) and the planner composes a
-    /// call for these seats' steps as it stands ([`Self::mixed_call`]; a riding step drafts nothing, ADR-0062 amendment
-    /// of 2026-12-05). Such a round chains no step ahead ([`FlowRuntime::note_next_steps_ride`]); a round the planner
-    /// would decline (too many riders, too narrow a pass) chains as before.
-    fn next_steps_ride(
+    /// **What the call after the round gathered now is** (ADR-0062 amendments of 2026-12-06,
+    /// [`tenta_schedule::planner::NextCall`], stated by [`FlowRuntime::note_next_call`]):
+    /// - `Decode` where no prompt waits to be written;
+    /// - `Rides` where a prompt waits beside the seats on a driver that mixes ([`Self::mixes_beside_a_prompt`]) and the
+    ///   planner composes a call for these seats' steps as it stands ([`Self::mixed_call`]; a riding step drafts nothing,
+    ///   ADR-0062 amendment of 2026-12-05): such a round chains no step ahead;
+    /// - `Prompt` where a prompt waits and the seats' next steps do not ride its call (a driver that does not mix, or a
+    ///   round the planner would decline): the prompt's call comes first, and the round chains only where the executor
+    ///   keeps the chained step beside the prompt's chunk.
+    fn next_call(
         &self,
         runtime: &R,
         round: &[(&Seat<R>, tenta_request_runtime::stub::PendingDecode)],
-    ) -> bool {
+    ) -> tenta_schedule::planner::NextCall {
+        use tenta_schedule::planner::NextCall;
+        if self.prefill_choice().is_none() {
+            return NextCall::Decode;
+        }
         if !self.mixes_beside_a_prompt(runtime) {
-            return false;
+            return NextCall::Prompt;
         }
         let ready: Vec<_> = round
             .iter()
@@ -2340,7 +2348,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 drafts: false,
             })
             .collect();
-        matches!(self.mixed_call(&ready), Ok(Some(_)))
+        if matches!(self.mixed_call(&ready), Ok(Some(_))) {
+            NextCall::Rides
+        } else {
+            NextCall::Prompt
+        }
     }
 
     fn offer_batched_decode(&self, runtime: &R) -> ServingResult<Option<Vec<RequestSlotId>>> {
@@ -2363,7 +2375,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // The requests still writing their prompts wait for this round: a verify round's extra time
         // is theirs too.
         runtime.note_prompts_waiting(self.prompts_waiting());
-        runtime.note_next_steps_ride(self.next_steps_ride(runtime, &round));
+        runtime.note_next_call(self.next_call(runtime, &round));
         runtime.gate_round(Some(&slots));
         for (seat, pending) in round {
             steps.push(BatchedStep {

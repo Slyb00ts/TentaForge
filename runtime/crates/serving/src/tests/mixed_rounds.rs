@@ -998,20 +998,26 @@ fn riders_step_plain_where_their_round_rides_a_prompts_call() {
     );
 }
 
-/// **A decode round gathered while a prompt waits on a mixing driver states that its seats' next steps ride a prompt's
-/// call; any other round states that they do not** (ADR-0062 amendment of 2026-12-06): the word that keeps a chained
-/// step from running each seat's next step ahead, which a mixed call would find held and decline at every boundary
-/// (one RTX 3090, Qwen3.5 0.8B: 74 of 74 mixed calls declined). Two decoders beside a prompt of 70 words, on an
-/// executor that prepares no mixed call, so every round beside the prompt is a decode round of its own: on a mixing
-/// driver each states the ride, and the rounds before the prompt is seated and after it is written do not; a driver
-/// that does not mix never states it, nor does one whose pass the planner finds too narrow for a chunk beside the
-/// riders (every round declined, so the chain keeps running). The answers are those of a driver that does not mix.
+/// **A decode round gathered while a prompt waits states the call after it; a round with no prompt waiting states a
+/// decode round** (ADR-0062 amendments of 2026-12-06): the word that keeps a chained step from running each seat's next
+/// step ahead where it would be held (a mixed call would find it held and decline at every boundary, one RTX 3090,
+/// Qwen3.5 0.8B: 74 of 74 mixed calls declined) or cut back (a prompt's chunk on a plan that orders a lone decode row,
+/// the Apple GPU's E4B: a whole 8-row step a pause for nothing). Two decoders beside a prompt of 70 words, on an
+/// executor that prepares no mixed call, so every round beside the prompt is a decode round of its own:
+/// - on a mixing driver each states `Rides`;
+/// - on a driver that does not mix, and on one whose pass the planner finds too narrow for a chunk beside the riders
+///   (every round declined), each states `Prompt`: the prompt's call comes first and the riders do not ride it;
+/// - every round before the prompt is seated and after it is written states `Decode`.
+///
+/// The answers are those of a driver that does not mix.
 ///
 /// **Mutation.** State the ride wherever rounds mix (drop `prefill_choice` from `mixes_beside_a_prompt`): the rounds
 /// before and after the prompt state it. Never state it: the rounds beside the prompt do not. Drop the planner's call
-/// from `next_steps_ride`: the narrow driver states it.
+/// from `next_call`: the narrow driver states `Rides`. Answer `Decode` where the driver does not mix: the driver that
+/// does not mix states no `Prompt`.
 #[test]
-fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() {
+fn a_round_beside_a_prompt_states_the_call_after_it() {
+    use tenta_schedule::planner::NextCall;
     let run = |mixed: Option<MixedRounds>| {
         let scripts: Vec<Vec<u32>> = (0..3)
             .map(|seat| {
@@ -1041,7 +1047,7 @@ fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() 
         let mut rounds = Vec::new();
         let mut note = |world: &ConcurrentWorld, offers: usize, prefilling: bool| {
             let steps = world.steps.borrow();
-            for stated in &steps.rides_stated[offers..] {
+            for stated in &steps.next_calls_stated[offers..] {
                 rounds.push((prefilling, *stated));
             }
         };
@@ -1081,7 +1087,7 @@ fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() 
     };
     let (mixing, mixed_answers, counts) = run(ON);
     assert!(counts.declined_refused > 0, "{counts:?}");
-    let beside: Vec<bool> = mixing
+    let beside: Vec<NextCall> = mixing
         .iter()
         .filter(|(prefilling, _)| *prefilling)
         .map(|(_, stated)| *stated)
@@ -1091,15 +1097,15 @@ fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() 
         "too few rounds beside the prompt to test the rule: {mixing:?}"
     );
     assert!(
-        beside.iter().all(|stated| *stated),
+        beside.iter().all(|stated| *stated == NextCall::Rides),
         "a round beside the prompt on a mixing driver did not state the ride: {mixing:?}"
     );
     assert!(
         mixing
             .iter()
             .filter(|(prefilling, _)| !*prefilling)
-            .all(|(_, stated)| !*stated),
-        "a round with no prompt waiting stated the ride: {mixing:?}"
+            .all(|(_, stated)| *stated == NextCall::Decode),
+        "a round with no prompt waiting stated a prompt's call: {mixing:?}"
     );
     let (today, today_answers, _) = run(None);
     assert!(
@@ -1107,8 +1113,14 @@ fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() 
         "no round beside the prompt on a driver that does not mix: {today:?}"
     );
     assert!(
-        today.iter().all(|(_, stated)| !*stated),
-        "a driver that does not mix stated the ride: {today:?}"
+        today.iter().all(|(prefilling, stated)| *stated
+            == if *prefilling {
+                NextCall::Prompt
+            } else {
+                NextCall::Decode
+            }),
+        "a driver that does not mix stated other than a prompt's call beside the prompt and a decode round elsewhere: \
+         {today:?}"
     );
     assert_eq!(mixed_answers, today_answers, "an answer moved");
     // a pass of 32 rows holds no chunk of the prompt (128 a chunk, its tail 36) beside the two riders
@@ -1116,7 +1128,12 @@ fn a_round_beside_a_prompt_on_a_mixing_driver_states_that_its_next_steps_ride() 
     assert!(narrow_counts.declined_narrow > 0, "{narrow_counts:?}");
     assert!(
         narrow.iter().any(|(prefilling, _)| *prefilling)
-            && narrow.iter().all(|(_, stated)| !*stated),
+            && narrow.iter().all(|(prefilling, stated)| *stated
+                == if *prefilling {
+                    NextCall::Prompt
+                } else {
+                    NextCall::Decode
+                }),
         "a driver whose rounds never ride stated the ride: {narrow:?}"
     );
     assert_eq!(narrow_answers, today_answers, "an answer moved");

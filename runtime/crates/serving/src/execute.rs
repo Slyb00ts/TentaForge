@@ -2640,11 +2640,12 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// every request open, so a seat carries its request's mark. The default ignores it.
     fn select_row_argmax(&mut self, _slot: RequestSlotId, _on: bool) {}
 
-    /// **Tells the executor whether the next steps of its seats ride a prompt's call** (ADR-0062 amendment of
-    /// 2026-12-06, [`FlowRuntime::note_next_steps_ride`]): while they do, a round chains no step ahead
-    /// ([`tenta_schedule::planner::ChainAsk::next_steps_ride`]), so the mixed call finds no step held. Stated by the
+    /// **Tells the executor what the call after the round it gathers is** (ADR-0062 amendments of 2026-12-06,
+    /// [`FlowRuntime::note_next_call`], [`tenta_schedule::planner::NextCall`]): where the seats' next steps ride a prompt's
+    /// call, a round chains no step ahead, so the mixed call finds no step held; where a prompt's call they do not ride
+    /// comes first, a round chains only where the executor keeps the chained step beside a prompt's chunk. Stated by the
     /// driver before every round it gathers. The default ignores it.
-    fn note_next_steps_ride(&mut self, _ride: bool) {}
+    fn note_next_call(&mut self, _next: tenta_schedule::planner::NextCall) {}
 
     /// **Tells the executor that a request opens on `slot`, and whether it may draft** (its
     /// request speculates): nothing held for an earlier request on the seat is handed to this one,
@@ -3128,7 +3129,8 @@ pub struct AdapterModelStepExecutor {
     /// **The effective plan orders a lone decode row in its own one-row order** (`lone-decode-row`, role 23; ADR-0050
     /// amendment of 2026-12-05): a pass's rows then decide a decode row's bits, so a chained round is never adopted
     /// beside a prompt chunk ([`RewindingSettle::AdoptBeside`]), which could leave a seat alone in the next round's fresh
-    /// ticket where the unchained road runs it in the batch.
+    /// ticket where the unchained road runs it in the batch; and, the step being cut back, a round a prompt's call
+    /// follows chains none ahead ([`tenta_schedule::planner::ChainAsk::kept_beside_a_prompt`]).
     lone_row_ordered: bool,
     /// Whether the backend's ordinary `BUSY` of a step moved nothing ([`ModelStepExecutor::busy_has_no_effect`]): told by
     /// the composition root, which knows the backend and the composition ([`Self::with_busy_without_effect`]).
@@ -3241,9 +3243,8 @@ pub struct AdapterModelStepExecutor {
     soft_cap_offered: bool,
     /// Whether this executor chains at all: always, except where a test turns it off to compare with the unchained road.
     chained_greedy: bool,
-    /// **Whether the next steps of the seats ride a prompt's call** ([`ModelStepExecutor::note_next_steps_ride`]): a round
-    /// then chains no step ahead.
-    next_steps_ride: bool,
+    /// **The call after the round, as the driver last stated it** ([`ModelStepExecutor::note_next_call`]).
+    next_call: tenta_schedule::planner::NextCall,
     /// **The slots whose request does not draft** ([`ModelStepExecutor::open_request`]): on a model
     /// whose seats cannot rewind only these ride the chain. A slot nobody said is taken to draft.
     plain_seats: Vec<bool>,
@@ -3623,7 +3624,7 @@ impl AdapterModelStepExecutor {
             chained_sampled_offered: None,
             soft_cap_offered: false,
             chained_greedy: true,
-            next_steps_ride: false,
+            next_call: tenta_schedule::planner::NextCall::Decode,
             plain_seats: Vec::new(),
             parked_ahead: Vec::new(),
             verify_offered: false,
@@ -4638,7 +4639,10 @@ impl AdapterModelStepExecutor {
                     self.argmax_marked(step.slot)
                 }
             }),
-            next_steps_ride: self.next_steps_ride,
+            next_call: self.next_call,
+            // a seat that cannot rewind keeps its chained step beside a prompt's chunk, and so does one that rewinds
+            // unless the plan orders a lone decode row ([`RewindingSettle::AdoptBeside`])
+            kept_beside_a_prompt: !(self.rewinds && self.lone_row_ordered),
         })
     }
 
@@ -5800,6 +5804,13 @@ impl AdapterModelStepExecutor {
                 seat_reads_unfenced: limits.seat_reads_unfenced == 1,
                 host_tier_reachable: limits.host_tier_reachable == 1,
             });
+    }
+
+    /// Says the effective plan orders a lone decode row (role 23), which an executor built without a sealed plan cannot
+    /// know.
+    #[cfg(test)]
+    pub(crate) fn set_lone_row_ordered(&mut self, on: bool) {
+        self.lone_row_ordered = on;
     }
 
     /// Turns the chain off for one executor, to compare it with the unchained road.
@@ -11195,8 +11206,8 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                         .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))))
     }
 
-    fn note_next_steps_ride(&mut self, ride: bool) {
-        self.next_steps_ride = ride;
+    fn note_next_call(&mut self, next: tenta_schedule::planner::NextCall) {
+        self.next_call = next;
     }
 
     fn select_row_argmax(&mut self, slot: RequestSlotId, on: bool) {
@@ -28317,9 +28328,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
         }
     }
 
-    fn note_next_steps_ride(&self, ride: bool) {
+    fn note_next_call(&self, next: tenta_schedule::planner::NextCall) {
         if let Ok(mut executor) = self.executor.try_borrow_mut() {
-            executor.note_next_steps_ride(ride);
+            executor.note_next_call(next);
         }
     }
 

@@ -2863,10 +2863,10 @@ struct ScriptedSteps {
     /// test reads here is what the driver *believed* each seat's next step would be, which is the
     /// half that can be wrong without anything failing.
     offered: Vec<Vec<(u32, u32, u64)>>,
-    /// **What the driver last stated of its seats' next steps** ([`crate::execute::ModelStepExecutor::note_next_steps_ride`]).
-    next_ride: bool,
-    /// For every batch of [`Self::offered`], whether the driver had stated that its seats' next steps ride a prompt's call.
-    rides_stated: Vec<bool>,
+    /// **What the driver last stated of the call after its round** ([`crate::execute::ModelStepExecutor::note_next_call`]).
+    next_call: tenta_schedule::planner::NextCall,
+    /// For every batch of [`Self::offered`], the call after it as the driver had stated it.
+    next_calls_stated: Vec<tenta_schedule::planner::NextCall>,
     prefilled: Vec<(u64, usize, bool)>,
     /// Every step this executor ran, in the order it ran them, with the sequence it ran on.
     ///
@@ -3440,8 +3440,8 @@ impl ScriptedSteps {
             answered: vec![0],
             decoded: Vec::new(),
             offered: Vec::new(),
-            next_ride: false,
-            rides_stated: Vec::new(),
+            next_call: tenta_schedule::planner::NextCall::Decode,
+            next_calls_stated: Vec::new(),
             prefilled: Vec::new(),
             order: Vec::new(),
             order_times: Vec::new(),
@@ -6585,8 +6585,8 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .collect())
     }
 
-    fn note_next_steps_ride(&mut self, ride: bool) {
-        self.next_ride = ride;
+    fn note_next_call(&mut self, next: tenta_schedule::planner::NextCall) {
+        self.next_call = next;
     }
 
     fn select_row_argmax(&mut self, slot: tenta_executor::slot::RequestSlotId, on: bool) {
@@ -6648,7 +6648,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 .map(|step| (step.slot.get(), step.token, step.position))
                 .collect(),
         );
-        self.rides_stated.push(self.next_ride);
+        self.next_calls_stated.push(self.next_call);
         if self.holds_batches {
             // **a batch that names a step still held dispatches nothing** (`PreparedRows::still_held`, the adapter's
             // rule): the last batch is still being claimed

@@ -736,11 +736,13 @@ pub trait FlowRuntime {
     /// prompt waiting), before the lone road gathers the seats again. The default ignores it.
     fn note_round_rides(&self, _rides: bool) {}
 
-    /// **Whether the next steps of the seats about to be gathered ride a prompt's call** (ADR-0062 amendment of
-    /// 2026-12-06): `true` where the driver mixes decode rows into prompt calls and a prompt waits to be written, stated
-    /// before every round the driver gathers. A round then chains no step ahead: a chained step would be held for the
-    /// seat's next step, and the mixed call that step should ride would be declined. The default ignores it.
-    fn note_next_steps_ride(&self, _ride: bool) {}
+    /// **What the call after the round about to be gathered is** (ADR-0062 amendments of 2026-12-06,
+    /// [`tenta_schedule::planner::NextCall`]), stated before every round the driver gathers: `Rides` where the driver
+    /// mixes decode rows into prompt calls, a prompt waits and the planner composes the call (a chained step would be
+    /// held for the seat's next step, and the mixed call that step should ride would be declined); `Prompt` where a
+    /// prompt waits and the seats' next steps do not ride its call (a chained step runs ahead of its chunk); `Decode`
+    /// otherwise. The default ignores it.
+    fn note_next_call(&self, _next: tenta_schedule::planner::NextCall) {}
 
     /// **Runs the next prompt chunk of several seated requests in one call** (ADR-0058).
     ///
