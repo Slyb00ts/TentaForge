@@ -82,6 +82,8 @@ mod delta_state_f16_device_tests;
 #[cfg(test)]
 mod dense_fp8_device_tests;
 #[cfg(test)]
+mod dense_interleave_device_tests;
+#[cfg(test)]
 mod dspine_device_tests;
 #[cfg(test)]
 mod dspine_draft_device_tests;
