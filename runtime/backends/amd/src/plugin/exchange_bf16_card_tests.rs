@@ -125,10 +125,24 @@ fn twin_rows_alone_and_in_batches(group: Group, seats: u32, sizes: &[usize]) {
 
 /// [`twin_rows_alone_and_in_batches`] over the model at `model`.
 fn twin_rows_of(model: &std::path::Path, group: Group, seats: u32, sizes: &[usize]) {
+    twin_rows_under(model, group, seats, sizes, false);
+}
+
+/// [`twin_rows_of`] under the BF16 default or, `exact`, the `f32` exchange's plan.
+fn twin_rows_under(
+    model: &std::path::Path,
+    group: Group,
+    seats: u32,
+    sizes: &[usize],
+    exact: bool,
+) {
     const STEPS: usize = 24;
     let _lock = executor::plugin_lock();
     executor::reset();
     let mut host = group.host();
+    if exact {
+        host.plan = Some(f32_exchange_plan());
+    }
     let (text, vocabulary, prompts) = try_load_qwen_spanning(
         &mut host,
         model,
@@ -146,8 +160,12 @@ fn twin_rows_of(model: &std::path::Path, group: Group, seats: u32, sizes: &[usiz
     assert_eq!(composition.ranks, group.ranks(), "{group:?}");
     assert_eq!(
         composition.exchange_encoding,
-        TensorCompositionRepr::ENCODING_BF16,
-        "a group loaded with no plan exchanges BF16 ({group:?})"
+        if exact {
+            TensorCompositionRepr::ENCODING_F32
+        } else {
+            TensorCompositionRepr::ENCODING_BF16
+        },
+        "a group exchanges what its plan names ({group:?}, f32 {exact})"
     );
     // seats 0 and 1 the twins, the rest the other prompts in turn
     let prompt_of = |slot: u32| {
@@ -191,6 +209,8 @@ fn twin_rows_of(model: &std::path::Path, group: Group, seats: u32, sizes: &[usiz
         rows
     };
     let mut held = 0;
+    // the lone rows' digest (FNV-1a over their bits), printed to hold a refactor to them
+    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     for round in 0..STEPS {
         let size = sizes[round % sizes.len()];
         let alone = rows_of(&mut host, &[step(0, next[0], at[0])]);
@@ -232,12 +252,17 @@ fn twin_rows_of(model: &std::path::Path, group: Group, seats: u32, sizes: &[usiz
         }
         next[0] = pick;
         at[0] += 1;
+        digest = alone[0].iter().fold(digest, |digest, value| {
+            (digest ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+        });
         println!(
-            "exchange-bf16 group={group:?} step={round} batch={size} twin_row=equal pick={pick}"
+            "exchange group={group:?} f32={exact} step={round} batch={size} twin_row=equal pick={pick}"
         );
     }
     assert_eq!(held, STEPS);
-    println!("exchange-bf16 group={group:?} steps={STEPS} verdict=pass");
+    println!(
+        "exchange group={group:?} f32={exact} steps={STEPS} lone_rows_digest={digest:016x} verdict=pass"
+    );
     executor::reset();
 }
 
@@ -548,4 +573,35 @@ fn a_two_shot_forced_on_the_bf16_pair_answers_one_shots_rows() {
 #[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
 fn a_two_shot_forced_on_the_f32_pair_answers_one_shots_rows() {
     forced_two_shot_on_the_pair(&qwen(), true);
+}
+
+/// Bielik 7B, the dense engine's group (ADR-0049 S24-5 and S24-7b).
+fn bielik() -> std::path::PathBuf {
+    path(
+        "TENTA_DENSE",
+        tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"),
+    )
+}
+
+/// **A dense group of two rank engines emulated on one card answers a row's bits alone and in any
+/// batch under the `f32` exchange** (ADR-0049 S24-5, S24-7b: the pair's gather and two-operand
+/// sums), Bielik 7B, the twins of [`twin_rows_under`]. Not one card's bits: the down projection's
+/// two partials are summed after their products, where one card's product sums every step in one
+/// accumulator. The printed digest of the lone rows holds the dense engine's segment bookkeeping
+/// to its bits before and after it is shared with Gemma 4's engine (ADR-0049 amendment of
+/// 2026-12-06).
+#[test]
+#[ignore = "opens /dev/kfd and needs bielik-7b-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_dense_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    twin_rows_under(&bielik(), Group::Emulated(2), 17, &[2, 5, 9, 16], true);
+}
+
+/// **A dense group of three rank engines emulated on one card answers a row's bits alone and in
+/// any batch under the `f32` exchange** (ADR-0049 rule 2: the rank tree `(P0 + P1) + P2`, the
+/// attention's output projection split by its contraction past a pair): Bielik 7B, the twins of
+/// [`twin_rows_under`].
+#[test]
+#[ignore = "opens /dev/kfd and needs bielik-7b-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_dense_group_of_three_answers_a_rows_bits_alone_and_in_any_batch() {
+    twin_rows_under(&bielik(), Group::Emulated(3), 17, &[2, 5, 9, 16], true);
 }

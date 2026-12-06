@@ -52,18 +52,17 @@
 //! two cuts in a row one slot. The host publishes every segment of a step and waits once.
 
 use super::*;
+use crate::kernels::group::frame::{FrameParts, GroupFrame, SegmentRoad};
 use crate::kernels::group::{
-    ExchangeMap, Gate, GroupCards, ReceiveSlots, SIGNAL_STRIDE, TensorMeeting, TensorPeer,
-    TensorRank, TwoShot, admit_cards, pass_word, signal_bank, slot_parity,
+    ExchangeMap, GroupCards, ReceiveSlots, SIGNAL_STRIDE, TensorMeeting, TensorPeer, TensorRank,
+    TwoShot, admit_cards, pass_word, signal_bank,
 };
-use crate::kernels::qwen::{ElementwiseOp, elementwise_flat};
 use crate::kernels::split::{BLOCK_COLUMNS, row_run, row_run_row_major, shard_tensor};
-use crate::kernels::stage::copy;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use tenta_tensor_parallel::exchange::ExchangeChoice;
 use tenta_tensor_parallel::partition::{
-    ExchangeAlgorithm, TreeAdd, TreeOperand, key_head_shares, rank_tree_adds,
+    ExchangeAlgorithm, TreeAdd, key_head_shares, rank_tree_adds,
 };
 use tenta_tensor_parallel::residency::{
     AttentionInputs, ShapeFacts, ShardAttention, ShardEngine, ShardLayer, ShardModel,
@@ -150,65 +149,41 @@ impl Drop for TensorState {
     }
 }
 
-/// What one step reads of the state, taken by value so the plan can be built through `&mut self`.
+/// What one step reads of the state, taken by value so the plan can be built through `&mut self`:
+/// this card's shards and the step's exchange bookkeeping, which Gemma 4's engine shares
+/// ([`GroupFrame`]).
 pub(super) struct TensorStep {
-    rank: usize,
     layers: Vec<LayerShard>,
-    partial_feed: u64,
-    tree: u64,
-    adds: Arc<[TreeAdd]>,
-    map: Arc<ExchangeMap>,
-    next_block: usize,
-    pending_gate: Option<Gate>,
-    meeting: Arc<TensorMeeting>,
-    begun: Instant,
-    segments: usize,
-    /// **The exchanges this pass has cut so far**, which a receive slot's parity is taken from
-    /// (`group::slot_parity`): a layer whose attention splits cuts two, one whose attention is whole
-    /// cuts one.
-    slot_cuts: usize,
-    /// **How this step's all-reduces move their partials** (ADR-0049 S24-9): one-shot, or past a
-    /// pair two-shot, by the group's choice for the step's width.
-    algorithm: ExchangeAlgorithm,
-    /// The first gather signal of the bank (past a pair), `None` for a pair.
-    gathers: Option<usize>,
-    /// The pass's rows, which a refusal of an arena it outgrows names.
-    width: usize,
-    /// **What this pass's segments write for remote peers** (ABI 25).
-    remote: Option<crate::kernels::remote::RemoteCuts>,
+    frame: GroupFrame,
 }
 
 impl TensorStep {
-    /// **Records a write into a peer's memory** for the remote road (ABI 25), as the dispatch
-    /// beside it writes it; an in-process peer's records nothing.
-    fn wrote(
-        &mut self,
-        address: u64,
-        (run, stride, runs): (usize, usize, usize),
-    ) -> io::Result<()> {
-        match self.remote.as_mut() {
-            Some(remote) => remote.wrote(address, (run, stride, runs)),
-            None => Ok(()),
-        }
-    }
-
-    /// [`Self::wrote`] for every range of a list of copies.
-    fn wrote_ranges(&mut self, ranges: &[(u64, u64, usize)]) -> io::Result<()> {
-        match self.remote.as_mut() {
-            Some(remote) => remote.wrote_ranges(ranges),
-            None => Ok(()),
-        }
-    }
-
-    /// **The slot parity of the exchange about to be cut**: [`slot_parity`] of the pass's cuts so
-    /// far.
-    fn next_parity(&self) -> usize {
-        slot_parity(self.slot_cuts)
-    }
-
     /// This layer's attention shards, where the group splits attention by key heads.
     pub(super) fn attention_of(&self, index: usize) -> Option<AttentionShard> {
         self.layers.get(index).and_then(|layer| layer.attention)
+    }
+}
+
+/// **The dense engine's runner publishes a step's segments as they are cut**, each held to the
+/// argument blocks one pass holds.
+impl SegmentRoad for super::super::qwen::DispatchRunner {
+    fn admit(&self, block: usize, dispatches: usize, ranks: usize, width: usize) -> io::Result<()> {
+        crate::kernels::group::admit_pass_blocks(block, dispatches, ranks, width)
+    }
+
+    fn publish(
+        &mut self,
+        plan: &[Dispatch],
+        block: usize,
+        gate: &[u64],
+        handoff: &[u64],
+        completion: bool,
+    ) -> io::Result<u64> {
+        self.enqueue_linked(plan, block, gate, handoff, completion)
+    }
+
+    fn wait(&mut self, submitted: u64) -> io::Result<()> {
+        self.wait_enqueued(submitted, Duration::from_secs(120))
     }
 }
 
@@ -479,64 +454,6 @@ pub(crate) fn admit_dense_attention_residency(
         ));
     }
     Ok(())
-}
-
-/// **The owner's half of a dense two-shot all-reduce** (ADR-0049 S24-9), between its two cuts: the
-/// rank tree over this card's slice of every card's partial (`partial` its own, the slots of
-/// `parity` the peers'), the intermediate sums into the tree's scratch at the slice's offset and the
-/// root into its slice of `output`, then that slice copied into every peer's slot of `gathered`.
-fn two_shot_sum(
-    map: &ExchangeMap,
-    (adds, tree): (&[TreeAdd], u64),
-    partial: u64,
-    (parity, gathered): (usize, usize),
-    output: u64,
-    two: &TwoShot,
-) -> (Vec<Dispatch>, Vec<(u64, u64, usize)>) {
-    let mine = two.mine();
-    let offset = (mine.start * 4) as u64;
-    let leaves = two.leaves(map, parity, partial);
-    let mut plan: Vec<Dispatch> = tree_addresses(
-        adds,
-        &leaves,
-        tree + offset,
-        EXCHANGE_BYTES as u64,
-        output + offset,
-    )
-    .into_iter()
-    .map(|(sum, left, right)| NativePrefillEngine::tensor_add(sum, left, right, mine.len()))
-    .collect();
-    let gather = two.gather_ranges(map, gathered, output);
-    plan.extend(crate::kernels::stage::copy_list(&gather));
-    (plan, gather)
-}
-
-/// **Where each add of the rank tree reads and writes** — `(output, left, right)`, in plan order:
-/// a leaf is the partial of its rank at `leaves[rank]`, an intermediate sum is slot `i` of
-/// `scratch` at `i · stride`, and the last add, the root, writes `output`. A group of one has no
-/// add.
-fn tree_addresses(
-    adds: &[TreeAdd],
-    leaves: &[u64],
-    scratch: u64,
-    stride: u64,
-    output: u64,
-) -> Vec<(u64, u64, u64)> {
-    let node = |index: usize| {
-        if index + 1 == adds.len() {
-            output
-        } else {
-            scratch + index as u64 * stride
-        }
-    };
-    let read = |operand: TreeOperand| match operand {
-        TreeOperand::Leaf(rank) => leaves[rank],
-        TreeOperand::Node(index) => node(index),
-    };
-    adds.iter()
-        .enumerate()
-        .map(|(index, add)| (node(index), read(add.left), read(add.right)))
-        .collect()
 }
 
 impl NativePrefillEngine {
@@ -1115,25 +1032,24 @@ impl NativePrefillEngine {
         meeting.wait_word(pass_word(width))?;
         crate::kernels::group::count_frame(state.group.rank(), &mut state.frames)?;
         Ok(Some(TensorStep {
-            rank: state.group.rank(),
             layers: state.layers.clone(),
-            partial_feed: state.partial_feed.va(),
-            tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
-            adds: Arc::clone(&state.adds),
-            map,
-            next_block: 0,
-            pending_gate: None,
-            meeting,
-            begun: Instant::now(),
-            segments: 0,
-            slot_cuts: 0,
-            algorithm: state.exchange.algorithm(width),
-            gathers,
-            width,
-            remote: state
-                .remote
-                .as_ref()
-                .map(|remote| remote.cuts(state.group.rank())),
+            frame: GroupFrame::of(FrameParts {
+                rank: state.group.rank(),
+                partial: state.partial_feed.va(),
+                tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
+                adds: Arc::clone(&state.adds),
+                map,
+                row_values: HIDDEN,
+                slot_bytes: EXCHANGE_BYTES as u64,
+                meeting,
+                algorithm: state.exchange.algorithm(width),
+                gathers,
+                width,
+                remote: state
+                    .remote
+                    .as_ref()
+                    .map(|remote| remote.cuts(state.group.rank())),
+            }),
         }))
     }
 
@@ -1188,177 +1104,6 @@ impl NativePrefillEngine {
         })
     }
 
-    /// The sum of two f32 buffers of `elements` values into a third.
-    fn tensor_add(output: u64, a: u64, b: u64, elements: usize) -> Dispatch {
-        Dispatch {
-            program: Program::Elementwise,
-            workgroups: elements.div_ceil(256) as u32,
-            barrier: true,
-            arguments: elementwise_flat(output, a, b, 0, elements, ElementwiseOp::Add),
-        }
-    }
-
-    /// **Ends a segment**: publishes what the plan holds behind the gate the last cut left, with the
-    /// handoff signal of `exchange`, and opens the next segment behind the other card's signal for
-    /// the same exchange.
-    fn tensor_cut(
-        &mut self,
-        plan: &mut Vec<Dispatch>,
-        frame: &mut TensorStep,
-        exchange: usize,
-    ) -> io::Result<()> {
-        let (gate, handoff) = (
-            frame.pending_gate.take(),
-            Some(frame.map.out_signals[exchange]),
-        );
-        let gate = match gate.as_ref() {
-            Some(gate) => frame.map.gate(gate)?,
-            None => &[],
-        };
-        crate::kernels::group::admit_pass_blocks(
-            frame.next_block,
-            plan.len(),
-            frame.map.group().ranks(),
-            frame.width,
-        )?;
-        // a member's cut crosses to every remote rank, held to its dispatches (ABI 25)
-        if let Some(remote) = frame.remote.as_mut() {
-            remote.check(plan)?;
-            remote.cut(exchange)?;
-        }
-        self.runner
-            .enqueue_linked(plan, frame.next_block, gate, handoff.as_slice(), false)?;
-        frame.next_block += plan.len();
-        frame.segments += 1;
-        frame.slot_cuts += 1;
-        plan.clear();
-        frame.pending_gate = Some(Gate::Exchange(exchange));
-        Ok(())
-    }
-
-    /// **Copies this card's partial into every peer's slot of parity `parity`, cuts exchange
-    /// `exchange`, and adds every card's partial into `output`** — the pair's two-operand add, or
-    /// the rank tree past it — once every peer's has landed.
-    fn all_reduce(
-        &mut self,
-        plan: &mut Vec<Dispatch>,
-        frame: &mut TensorStep,
-        exchange: usize,
-        parity: usize,
-        output: u64,
-        real: usize,
-    ) -> io::Result<()> {
-        if frame.algorithm == ExchangeAlgorithm::TwoShot
-            && let (Some(first), Some(two)) = (
-                frame.gathers,
-                TwoShot::of(frame.map.group(), real * HIDDEN)?,
-            )
-        {
-            return self.two_shot_reduce(
-                plan,
-                frame,
-                (exchange, first + exchange),
-                parity,
-                output,
-                &two,
-            );
-        }
-        if frame.map.group().pair_peer().is_some() {
-            // the pair's one copy, as it always was
-            for peer in frame.map.group().peers() {
-                let slot = frame.map.slot_on[peer][parity];
-                plan.push(copy(slot, frame.partial_feed, real * HIDDEN * 4));
-                frame.wrote(slot, (real * HIDDEN * 4, 0, 1))?;
-            }
-        } else {
-            // **Past a pair, every peer's copy in list copies** (ADR-0049 S24-12b): one dispatch
-            // for seven peers, so a group past eight cards keeps its pass inside the argument arena;
-            // the copies are exact, so the bits are the per-peer copies'
-            let ranges: Vec<(u64, u64, usize)> = frame
-                .map
-                .group()
-                .peers()
-                .map(|peer| {
-                    (
-                        frame.map.slot_on[peer][parity],
-                        frame.partial_feed,
-                        real * HIDDEN * 4,
-                    )
-                })
-                .collect();
-            frame.wrote_ranges(&ranges)?;
-            plan.extend(crate::kernels::stage::copy_list(&ranges));
-        }
-        self.tensor_cut(plan, frame, exchange)?;
-        if frame.map.group().pair_peer().is_some() {
-            // the pair's two-operand sum, exact in both directions, as it always was
-            plan.push(Self::tensor_add(
-                output,
-                frame.partial_feed,
-                frame.map.pair_from(parity),
-                real * HIDDEN,
-            ));
-            return Ok(());
-        }
-        // **The rank tree over every card's partial** (ADR-0049 rule 2): this card's own at its
-        // rank's leaf, every peer's from its slot of this cut's parity
-        let leaves: Vec<u64> = (0..frame.map.group().ranks())
-            .map(|rank| {
-                if rank == frame.rank {
-                    frame.partial_feed
-                } else {
-                    frame.map.slot_from[rank][parity]
-                }
-            })
-            .collect();
-        for (output, left, right) in tree_addresses(
-            &frame.adds,
-            &leaves,
-            frame.tree,
-            EXCHANGE_BYTES as u64,
-            output,
-        ) {
-            plan.push(Self::tensor_add(output, left, right, real * HIDDEN));
-        }
-        Ok(())
-    }
-
-    /// **The two-shot all-reduce of a group of more than two cards** (ADR-0049 decision 5, slice
-    /// S24-9): slice `s` of this card's partial goes to card `s`'s slot for its rank behind the
-    /// exchange's handoff; once every peer's slices have landed this card adds its own slice of
-    /// every card's partial by the rank tree into its slice of `output` — the same adds over the
-    /// same values one-shot runs for those elements — and copies it into every peer's slot of the
-    /// next cut's parity behind the gather's handoff; once every owner's slice has landed it copies
-    /// each into `output`. The bits are one-shot's.
-    fn two_shot_reduce(
-        &mut self,
-        plan: &mut Vec<Dispatch>,
-        frame: &mut TensorStep,
-        (exchange, gather): (usize, usize),
-        parity: usize,
-        output: u64,
-        two: &TwoShot,
-    ) -> io::Result<()> {
-        let scatter = two.scatter_ranges(&frame.map, parity, frame.partial_feed);
-        frame.wrote_ranges(&scatter)?;
-        plan.extend(crate::kernels::stage::copy_list(&scatter));
-        self.tensor_cut(plan, frame, exchange)?;
-        let gathered = frame.next_parity();
-        let (sum, gathering) = two_shot_sum(
-            &frame.map,
-            (&frame.adds, frame.tree),
-            frame.partial_feed,
-            (parity, gathered),
-            output,
-            two,
-        );
-        frame.wrote_ranges(&gathering)?;
-        plan.extend(sum);
-        self.tensor_cut(plan, frame, gather)?;
-        plan.extend(two.gathered(&frame.map, gathered, output));
-        Ok(())
-    }
-
     /// **The attention output of layer `index` on a card that attends its share of the heads**
     /// (ADR-0049 slice S24-7b), its attended rows in `vas.attention`, compact, into `vas.projected`:
     ///
@@ -1374,7 +1119,7 @@ impl NativePrefillEngine {
     pub(super) fn tensor_attention_out(
         &mut self,
         plan: &mut Vec<Dispatch>,
-        frame: &mut TensorStep,
+        step: &mut TensorStep,
         index: usize,
         shard: &AttentionShard,
         output: Plane,
@@ -1383,6 +1128,7 @@ impl NativePrefillEngine {
         real: usize,
     ) -> io::Result<()> {
         let heads = self.heads;
+        let frame = &mut step.frame;
         let parity = frame.next_parity();
         match shard.output {
             None => {
@@ -1416,7 +1162,7 @@ impl NativePrefillEngine {
                         count.div_ceil(16),
                     ),
                 )?;
-                self.tensor_cut(plan, frame, 2 * index)?;
+                frame.cut(&mut self.runner, plan, 2 * index)?;
                 // from here both cards hold every head's attended row
                 plan.push(self.row_stage(output, vas.projected, own, count, real)?);
                 Ok(())
@@ -1431,12 +1177,18 @@ impl NativePrefillEngine {
                 plan.push(self.shard_stage(
                     columns,
                     columns.offset,
-                    frame.partial_feed,
+                    frame.partial,
                     vas.half_hidden,
                     count,
                     real,
                 )?);
-                self.all_reduce(plan, frame, 2 * index, parity, vas.projected, real)
+                frame.all_reduce(
+                    &mut self.runner,
+                    plan,
+                    (2 * index, parity),
+                    vas.projected,
+                    real,
+                )
             }
         }
     }
@@ -1448,13 +1200,14 @@ impl NativePrefillEngine {
     pub(super) fn tensor_feed(
         &mut self,
         plan: &mut Vec<Dispatch>,
-        frame: &mut TensorStep,
+        step: &mut TensorStep,
         index: usize,
         vas: &Vas,
         count: usize,
         real: usize,
     ) -> io::Result<()> {
-        let shard = frame.layers[index];
+        let shard = step.layers[index];
+        let frame = &mut step.frame;
         plan.push(self.shard_stage(
             shard.gate,
             shard.gate_va,
@@ -1489,64 +1242,38 @@ impl NativePrefillEngine {
         plan.push(self.shard_stage(
             shard.down,
             shard.down_va,
-            frame.partial_feed,
+            frame.partial,
             vas.half_feed,
             count,
             real,
         )?);
         // the partial goes to every peer's slot for this card's rank, of this cut's parity
         let parity = frame.next_parity();
-        self.all_reduce(plan, frame, 2 * index + 1, parity, vas.projected, real)
+        frame.all_reduce(
+            &mut self.runner,
+            plan,
+            (2 * index + 1, parity),
+            vas.projected,
+            real,
+        )
     }
 
     /// **Publishes the last segment of the step with the completion signal, and waits for it.**
     pub(super) fn tensor_finish(
         &mut self,
         plan: &[Dispatch],
-        frame: &mut TensorStep,
+        step: &mut TensorStep,
     ) -> io::Result<()> {
-        let gate = frame.pending_gate.take();
-        let gate = match gate.as_ref() {
-            Some(gate) => frame.map.gate(gate)?,
-            None => &[],
-        };
-        crate::kernels::group::admit_pass_blocks(
-            frame.next_block,
-            plan.len(),
-            frame.map.group().ranks(),
-            frame.width,
-        )?;
-        // a last segment has no handoff: a write into a remote peer's outbox there would never
-        // cross (ABI 25)
-        if let Some(remote) = frame.remote.as_ref() {
-            remote.check(plan)?;
-        }
-        let submitted = self
-            .runner
-            .enqueue_linked(plan, frame.next_block, gate, &[], true)?;
-        frame.next_block += plan.len();
-        let published = frame.begun.elapsed();
-        self.runner
-            .wait_enqueued(submitted, Duration::from_secs(120))?;
-        if crate::diagnostics::on(crate::diagnostics::Instrument::TpTrace) {
-            eprintln!(
-                "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}",
-                frame.rank,
-                frame.segments + 1,
-                frame.next_block,
-                published.as_micros(),
-                frame.begun.elapsed().as_micros()
-            );
-        }
-        // No card starts the next step's signals until every card has finished this one.
-        frame.meeting.wait()?;
-        Ok(())
+        step.frame.finish(&mut self.runner, plan)
     }
 }
 
 #[cfg(test)]
 mod bank_tests {
     use super::*;
+    use crate::kernels::group::frame::{rank_tree, two_shot_sum};
+    use crate::kernels::group::slot_parity;
+    use crate::kernels::qwen::ElementwiseOp;
     use tenta_tensor_parallel::partition::rank_tree_sum;
 
     /// Runs the rank tree's dispatches as a device would, one add after another over one value an
@@ -1555,7 +1282,7 @@ mod bank_tests {
         let addresses: Vec<u64> = (0..ranks).map(|rank| 0x1000 * (rank as u64 + 1)).collect();
         let (scratch, stride, output) = (0x10_0000, 0x100, 0x20_0000);
         let adds = rank_tree_adds(ranks).unwrap();
-        let plan = tree_addresses(&adds, &addresses, scratch, stride, output);
+        let plan = rank_tree(&adds, &addresses, scratch, stride, output);
         let mut memory: std::collections::BTreeMap<u64, f32> = addresses
             .iter()
             .copied()
@@ -1723,7 +1450,7 @@ mod bank_tests {
             for (rank, (map, two)) in maps.iter().zip(&twos).enumerate() {
                 let (plan, _) = two_shot_sum(
                     map,
-                    (&adds, scratch(rank)),
+                    (&adds, scratch(rank), EXCHANGE_BYTES as u64),
                     partial(rank),
                     (1, 0),
                     output(rank),
@@ -1751,7 +1478,7 @@ mod bank_tests {
     /// (`2i`, the pair's gather or a larger group's all-reduce) where the attention splits by key
     /// heads (ADR-0049 S24-7b), then its feed-forward's (`2i + 1`). **A model of the sequence, not a
     /// trace**: a pass is built only against a card's runner, so this writes out the order the layer
-    /// loops cut in (`tensor_attention_out`, then `tensor_feed`, each `tensor_cut` once); the
+    /// loops cut in (`tensor_attention_out`, then `tensor_feed`, each `GroupFrame::cut` once); the
     /// emulated and paired runs on the card are what hold the built passes to it.
     fn dense_cuts(layers: usize, attention_splits: bool) -> Vec<usize> {
         let mut cuts = Vec::new();

@@ -41,6 +41,8 @@
 //! there ([`map_into_card`]). `--diagnostics tp-host-links` forces chosen pairs through host slots, so the
 //! fallback for a refused peer mapping runs on a device.
 
+pub(crate) mod frame;
+
 use crate::kernels::program::Dispatch;
 use crate::kernels::stage::{copy_exact, copy_list};
 use crate::memory::{MemoryBuffer, MemoryKind};
