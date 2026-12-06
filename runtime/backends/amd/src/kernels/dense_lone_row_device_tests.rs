@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dense_lone_row_device_tests.rs
-// Description: The dense engine's lone decode row read flat: SiluHalfFlat or HalfFlat and the Q4_K/Q6_K single-token products answer every bit the tiled conversion and the tile-column products answer, over Bielik 7B's down and output shapes, on card 1.
+// Description: The dense engine's lone decode row read flat: SiluHalfFlat or HalfFlat and the Q4_K/Q6_K single-token products answer every bit the tiled conversion and the tile-column products answer, over Bielik 7B's down and output shapes; and the Q6_K tile-column form answering the sixteen-token tile's column zero at the heads' widths, on card 1.
 // Example: cargo test -p tenta-backend-amd --release --lib dense_lone_row -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -185,6 +185,153 @@ fn a_lone_row_read_flat_answers_the_tile_columns_bits() {
             assert_eq!(differing, 0, "{name} at shift {shift}");
             assert!(mutated > rows / 2, "{name}: the mutation is caught");
         }
+    }
+}
+
+/// **The `Q6_K` tile-column form answers the sixteen-token tile's column zero** (`Q6GemmF16T1c` walks a step
+/// ahead since 2026-12-06): over 4,096 rows at Gemma 4 12B's head width (3,840 columns, fifteen steps, so the walk ends
+/// on an odd step), Bielik's 4,096 (sixteen) and the 31B's 5,376 (twenty-one), row-major and at a group shift of five,
+/// the one-row form over a sixteen-token tile against `Q6GemmF16T16`'s column zero over the same tile (the tile's
+/// program is not changed). 0 of 4,096 results differ a shape, and the flat form over the same row's bytes agrees.
+#[test]
+#[ignore = "opens /dev/kfd on card 1"]
+fn a_q6_tile_column_answers_the_sixteen_token_tiles_column_zero() {
+    let mut runner = card();
+    for (shape, columns) in [3_840_usize, 4_096, 5_376].into_iter().enumerate() {
+        let rows = 4_096;
+        let bytes = plane_bytes(Kind::Q6, rows, columns, 0x54_0000 + shape as u64);
+        // sixteen rows of activations: the tile's column zero and the flat row are the first
+        let source = upload(&runner, &floats(16 * columns, 0x95 + shape as u64));
+        let tile = runner
+            .allocate_device((16 * columns * 2) as u64)
+            .expect("a buffer");
+        let row = runner
+            .allocate_device((16 * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[
+                convert(columns, tile.va(), source.va(), None, false),
+                convert(columns, row.va(), source.va(), None, true),
+            ])
+            .expect("the activations are written");
+        for shift in [0_u32, 5] {
+            let plane = plane(Kind::Q6, rows, columns, shift);
+            let laid = if shift == 0 {
+                bytes.clone()
+            } else {
+                super::dense_interleave_device_tests::interleave(Kind::Q6, rows, columns, &bytes)
+            };
+            let weights = upload(&runner, &laid);
+            let outputs: Vec<_> = (0..3)
+                .map(|_| {
+                    runner
+                        .allocate_device((16 * rows * 4) as u64)
+                        .expect("a buffer")
+                })
+                .collect();
+            runner
+                .submit(&[
+                    super::dense_interleave_device_tests::product(
+                        plane,
+                        weights.va(),
+                        outputs[0].va(),
+                        tile.va(),
+                        16,
+                    ),
+                    single(plane, weights.va(), outputs[1].va(), tile.va(), false),
+                    single(plane, weights.va(), outputs[2].va(), row.va(), true),
+                ])
+                .expect("the passes run");
+            let answers: Vec<Vec<f32>> = outputs
+                .iter()
+                .map(|output| output.read_f32(0, rows).expect("read"))
+                .collect();
+            let differ = |at: usize| {
+                answers[0]
+                    .iter()
+                    .zip(&answers[at])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            };
+            let finite = answers[0].iter().all(|value| value.is_finite());
+            let (column, flat) = (differ(1), differ(2));
+            println!(
+                "q6_tile_column columns={columns} shift={shift} column_differing={column} \
+                 flat_differing={flat} finite={finite}"
+            );
+            assert!(finite, "{columns} columns: every result finite");
+            assert_eq!(
+                column, 0,
+                "the tile column at {columns} columns, shift {shift}"
+            );
+            assert_eq!(flat, 0, "the flat row at {columns} columns, shift {shift}");
+        }
+    }
+}
+
+/// **The tied `Q6_K` heads' one-row read, the tile-column form against the flat form and the sixteen-token tile** (a
+/// diagnostic, never a gate): Bielik 7B's head (32,000 x 4,096) and Gemma 4 31B's (262,144 x 5,376, row-major and
+/// interleaved at a group shift of five, as the engine lays it), each plane past the card's last-level cache, eight
+/// products a submission, best of five; microseconds a product and the plane's gigabytes a second.
+#[test]
+#[ignore = "opens /dev/kfd on card 1; a diagnostic"]
+fn q6_heads_one_row_read_rates() {
+    const PASSES: usize = 8;
+    let mut runner = card();
+    for (name, rows, columns, shift) in [
+        ("bielik head", 32_000_usize, 4_096_usize, 0_u32),
+        ("gemma4 31b head", 262_144, 5_376, 0),
+        ("gemma4 31b head interleaved", 262_144, 5_376, 5),
+    ] {
+        let row_major = plane_bytes(Kind::Q6, rows, columns, 0x55_0000);
+        let bytes = if shift == 0 {
+            row_major
+        } else {
+            super::dense_interleave_device_tests::interleave(Kind::Q6, rows, columns, &row_major)
+        };
+        let weights = upload(&runner, &bytes);
+        let tile = activation_tile(&mut runner, columns, 16, 0x96);
+        let output = runner
+            .allocate_device((16 * rows * 4) as u64)
+            .expect("a buffer");
+        let plane = plane(Kind::Q6, rows, columns, shift);
+        let mut time = |passes: &[Dispatch]| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let took = runner.submit(passes).expect("the passes run");
+                best = best.min(took.as_secs_f64() / PASSES as f64);
+            }
+            best
+        };
+        let column: Vec<Dispatch> = (0..PASSES)
+            .map(|_| single(plane, weights.va(), output.va(), tile.va(), false))
+            .collect();
+        let flat: Vec<Dispatch> = (0..PASSES)
+            .map(|_| single(plane, weights.va(), output.va(), tile.va(), true))
+            .collect();
+        let tiled: Vec<Dispatch> = (0..PASSES)
+            .map(|_| {
+                super::dense_interleave_device_tests::product(
+                    plane,
+                    weights.va(),
+                    output.va(),
+                    tile.va(),
+                    16,
+                )
+            })
+            .collect();
+        let (column, flat, tiled) = (time(&column), time(&flat), time(&tiled));
+        let rate = |seconds: f64| bytes.len() as f64 / seconds / 1e9;
+        println!(
+            "q6_head_read_rate shape=\"{name}\" t1c_us={:.1} t1c_gbs={:.0} t1_us={:.1} t1_gbs={:.0} t16_us={:.1} \
+             t16_gbs={:.0}",
+            column * 1e6,
+            rate(column),
+            flat * 1e6,
+            rate(flat),
+            tiled * 1e6,
+            rate(tiled)
+        );
     }
 }
 

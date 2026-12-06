@@ -144,7 +144,9 @@ fn write_split_columned(
     // super-block, each one a wave sitting on a load. `TF-P02-053` measured the same shape of stall
     // on the `Q4_K` product and what removing it is worth: `250 GB/s` to `338` on a four-thousand-row
     // projection. Sixty-four registers is the budget, so the count falls as the token tile widens.
-    let groups_held = if flat && !tile_column {
+    // The walk a step ahead (every flat form, tile column included) holds its activations in a bank of
+    // its own, so the pair's two slots are all it keeps here.
+    let groups_held = if flat {
         2
     } else {
         (64 / (4 * TOKEN_TILES)).clamp(2, 8)
@@ -337,11 +339,12 @@ fn write_split_columned(
             (ROW_GROUPS - 1).ilog2() + 1
         ));
     }
-    // **The flat single-token form walks a step ahead** (a lone decode row's products): the next step's
-    // header and weights are issued into the other register set and a whole step's activations are held
-    // at once, so a wave stops on memory once a step; the unpack and the matrix steps, and so every bit,
-    // are the walk's below.
-    let pipelined = flat && !tile_column && !split && !experts;
+    // **The single-token forms walk a step ahead** (a lone decode row's products, and the tile-column
+    // form that reads a tile's token zero, the tied `Q6_K` head): the next step's header and weights are
+    // issued into the other register set and a whole step's activations are held at once, so a wave
+    // stops on memory once a step; the unpack and the matrix steps, and so every bit, are the walk's
+    // below. The tile column reads its activations at the tile's offsets (`act` is the identity there).
+    let pipelined = flat;
     let sets_at = tmp + 12;
     let set_base = |set: usize| sets_at + 29 * set;
     let activations_at = sets_at + 58;

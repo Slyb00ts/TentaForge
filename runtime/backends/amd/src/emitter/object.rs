@@ -5857,14 +5857,13 @@ fn q6_gemm_f16_t1_spec() -> ModuleSpec {
         program: q6_gemm_f16_t1_program().to_vec(),
     }
 }
-/// The tile-column form holds the tile's eight activation groups: its highest register is `v98`,
-/// so the granule is twelve.
+/// The tile-column form walks a step ahead: its highest register is `v197`, so the granule is twenty-four.
 fn q6_gemm_f16_t1c_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q6-gemm-f16-t1c-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q6GemmF16T1cKernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_000c,
+        compute_pgm_rsrc1: 0xe00c_0018,
         source_bytes: Q6GemmF16T1cKernelIr::V1.canonical_bytes(),
         program: q6_gemm_f16_t1c_program().to_vec(),
     }
