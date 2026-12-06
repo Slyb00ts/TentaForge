@@ -250,6 +250,18 @@ pub fn fp8_quantize_launch_config(k: u32, m: u32) -> Option<LaunchConfig> {
     })
 }
 
+/// The steps of [`q8_gemm_s8`] a warp of one token group loads before computing them on `target` (a warp of `groups`
+/// groups `q8_narrow_loads(target) / groups`, at least one): a narrow product is a few warps that each walk the whole
+/// contraction, so its time is the loads' latency once a batch instead of once a step. Measured on sm_86 alone (Qwen3.5
+/// 4B decode, one client 205.2 -> 210.6 tokens a second, `evidence/TF-P02-104/nvidia-decode-products-20261206.md`); any
+/// other card loads one step at a time.
+const fn q8_narrow_loads(target: Target) -> u32 {
+    match target {
+        Target::Sm86 => 8,
+        _ => 1,
+    }
+}
+
 /// Builds `q8_gemm_s8<groups>`: the product of tile-major `s8` weights by quantised activations, `groups` groups of
 /// eight tokens a warp (the weight fragments are loaded once for all of them). Block `(32, 1, 1)`, grid
 /// `(N / 16, ceil(M / (8 * groups)), 1)` ([`gemm_launch_config`]); `K` a multiple of 32, `N` of 16. The output is
@@ -369,62 +381,131 @@ pub fn q8_gemm_s8(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
             acc,
         });
     }
-    let a = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     let zero = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     for reg in zero {
         k.line(format!("mov.b32 {reg}, 0;"));
     }
-    let b: Vec<[crate::emitter::Reg; 2]> = (0..groups).map(|_| [r(&mut k), r(&mut k)]).collect();
-    let d = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
-    let (ws0, ws1, xv0, xv1, p00, p01, p10, p11, fd) = (
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-        f(&mut k),
-    );
-    let again = p(&mut k);
-    k.label("LOOP")?;
-    k.line(format!(
-        "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp}];",
-        a[0], a[1], a[2], a[3]
-    ));
-    k.line(format!("ld.global.nc.f32 {ws0}, [{sw0}];"));
-    k.line(format!("ld.global.nc.f32 {ws1}, [{sw1}];"));
-    for (state, bb) in group_state.iter().zip(&b) {
-        k.line(format!("ld.global.nc.u32 {}, [{}];", bb[0], state.xp));
-        k.line(format!("ld.global.nc.u32 {}, [{}+16];", bb[1], state.xp));
-        k.line(format!("ld.global.nc.f32 {xv0}, [{}];", state.xs0));
-        k.line(format!("ld.global.nc.f32 {xv1}, [{}];", state.xs1));
-        k.mma_s8_m16n8k32_to(d, a, *bb, zero)?;
-        // the four products' scales: c0 (row g, token 2t), c1 (row g, token 2t+1), c2, c3 (row g + 8)
-        k.line(format!("mul.rn.f32 {p00}, {ws0}, {xv0};"));
-        k.line(format!("mul.rn.f32 {p01}, {ws0}, {xv1};"));
-        k.line(format!("mul.rn.f32 {p10}, {ws1}, {xv0};"));
-        k.line(format!("mul.rn.f32 {p11}, {ws1}, {xv1};"));
-        for (dr, scale, acc) in [
-            (d[0], p00, state.acc[0]),
-            (d[1], p01, state.acc[1]),
-            (d[2], p10, state.acc[2]),
-            (d[3], p11, state.acc[3]),
-        ] {
-            k.line(format!("cvt.rn.f32.s32 {fd}, {dr};"));
-            k.line(format!("fma.rn.f32 {acc}, {fd}, {scale}, {acc};"));
-        }
-        k.line(format!("add.u64 {}, {}, 32;", state.xp, state.xp));
-        k.line(format!("add.u64 {}, {}, 4;", state.xs0, state.xs0));
-        k.line(format!("add.u64 {}, {}, 4;", state.xs1, state.xs1));
+    // A step's operands: the weight fragment and the two rows' scales, and for each group its activation fragment and
+    // its two tokens' scales.
+    struct Step {
+        a: [crate::emitter::Reg; 4],
+        ws: [crate::emitter::Reg; 2],
+        b: Vec<[crate::emitter::Reg; 2]>,
+        xv: Vec<[crate::emitter::Reg; 2]>,
     }
-    k.line(format!("add.u64 {wp}, {wp}, 512;"));
-    k.line(format!("add.u64 {sw0}, {sw0}, 4;"));
-    k.line(format!("add.u64 {sw1}, {sw1}, 4;"));
-    k.line(format!("sub.u32 {steps}, {steps}, 1;"));
-    k.line(format!("setp.ne.u32 {again}, {steps}, 0;"));
-    k.line(format!("@{again} bra LOOP;"));
+    // a batch of steps' loads is issued before any of them is computed, so they are in flight together; the steps are
+    // then computed in order, the same chain of `fma`s as one step at a time
+    let batch = (q8_narrow_loads(target) / groups).max(1);
+    let operands: Vec<Step> = (0..batch)
+        .map(|_| Step {
+            a: [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+            ws: [f(&mut k), f(&mut k)],
+            b: (0..groups).map(|_| [r(&mut k), r(&mut k)]).collect(),
+            xv: (0..groups).map(|_| [f(&mut k), f(&mut k)]).collect(),
+        })
+        .collect();
+    let d = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let (p00, p01, p10, p11, fd) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k), f(&mut k));
+    let load = |k: &mut KernelBuilder, step: &Step, at: u32| {
+        k.line(format!(
+            "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp}+{}];",
+            step.a[0],
+            step.a[1],
+            step.a[2],
+            step.a[3],
+            512 * at
+        ));
+        k.line(format!(
+            "ld.global.nc.f32 {}, [{sw0}+{}];",
+            step.ws[0],
+            4 * at
+        ));
+        k.line(format!(
+            "ld.global.nc.f32 {}, [{sw1}+{}];",
+            step.ws[1],
+            4 * at
+        ));
+        for ((state, bb), xv) in group_state.iter().zip(&step.b).zip(&step.xv) {
+            k.line(format!(
+                "ld.global.nc.u32 {}, [{}+{}];",
+                bb[0],
+                state.xp,
+                32 * at
+            ));
+            k.line(format!(
+                "ld.global.nc.u32 {}, [{}+{}];",
+                bb[1],
+                state.xp,
+                32 * at + 16
+            ));
+            k.line(format!(
+                "ld.global.nc.f32 {}, [{}+{}];",
+                xv[0],
+                state.xs0,
+                4 * at
+            ));
+            k.line(format!(
+                "ld.global.nc.f32 {}, [{}+{}];",
+                xv[1],
+                state.xs1,
+                4 * at
+            ));
+        }
+    };
+    let compute = |k: &mut KernelBuilder, step: &Step| -> Result<(), EmitError> {
+        for ((state, bb), xv) in group_state.iter().zip(&step.b).zip(&step.xv) {
+            k.mma_s8_m16n8k32_to(d, step.a, *bb, zero)?;
+            // the four products' scales: c0 (row g, token 2t), c1 (row g, token 2t+1), c2, c3 (row g + 8)
+            k.line(format!("mul.rn.f32 {p00}, {}, {};", step.ws[0], xv[0]));
+            k.line(format!("mul.rn.f32 {p01}, {}, {};", step.ws[0], xv[1]));
+            k.line(format!("mul.rn.f32 {p10}, {}, {};", step.ws[1], xv[0]));
+            k.line(format!("mul.rn.f32 {p11}, {}, {};", step.ws[1], xv[1]));
+            for (dr, scale, acc) in [
+                (d[0], p00, state.acc[0]),
+                (d[1], p01, state.acc[1]),
+                (d[2], p10, state.acc[2]),
+                (d[3], p11, state.acc[3]),
+            ] {
+                k.line(format!("cvt.rn.f32.s32 {fd}, {dr};"));
+                k.line(format!("fma.rn.f32 {acc}, {fd}, {scale}, {acc};"));
+            }
+        }
+        Ok(())
+    };
+    let advance = |k: &mut KernelBuilder, by: u32| {
+        k.line(format!("add.u64 {wp}, {wp}, {};", 512 * by));
+        k.line(format!("add.u64 {sw0}, {sw0}, {};", 4 * by));
+        k.line(format!("add.u64 {sw1}, {sw1}, {};", 4 * by));
+        for state in &group_state {
+            k.line(format!("add.u64 {}, {}, {};", state.xp, state.xp, 32 * by));
+            k.line(format!("add.u64 {}, {}, {};", state.xs0, state.xs0, 4 * by));
+            k.line(format!("add.u64 {}, {}, {};", state.xs1, state.xs1, 4 * by));
+        }
+        k.line(format!("sub.u32 {steps}, {steps}, {by};"));
+    };
+    let again = p(&mut k);
+    if batch > 1 {
+        k.label("BATCH")?;
+        k.line(format!("setp.lt.u32 {again}, {steps}, {batch};"));
+        k.line(format!("@{again} bra STEP;"));
+        for (at, step) in operands.iter().enumerate() {
+            load(&mut k, step, at as u32);
+        }
+        for step in &operands {
+            compute(&mut k, step)?;
+        }
+        advance(&mut k, batch);
+        k.line("bra.uni BATCH;");
+    }
+    // the steps past the last whole batch, one at a time
+    k.label("STEP")?;
+    k.line(format!("setp.eq.u32 {again}, {steps}, 0;"));
+    k.line(format!("@{again} bra DONE;"));
+    load(&mut k, &operands[0], 0);
+    compute(&mut k, &operands[0])?;
+    advance(&mut k, 1);
+    k.line("bra.uni STEP;");
+    k.label("DONE")?;
     // out[token][row]
     let (idx, ok0, ok1) = (r(&mut k), p(&mut k), p(&mut k));
     let addr = rd(&mut k);

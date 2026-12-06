@@ -1,7 +1,7 @@
 // =============================================================================
 // File: q8_check.rs
 // Description: Device check of the Q8_0 path against a CPU model of its arithmetic, bit for bit: the activation
-//              quantiser, the integer product for 1, 2 and 8 token groups a warp (so a token's row is the same at
+//              quantiser, the integer product for 1, 2, 4 and 8 token groups a warp (so a token's row is the same at
 //              every width), and the Q8_0 embedding gather.
 // Example: cargo run --release -p tenta-backend-nvidia --example q8_check
 // =============================================================================
@@ -74,7 +74,11 @@ mod real {
     pub fn main() -> R<()> {
         let driver = Driver::load()?;
         let card = driver.open(0)?;
-        let t = Target::Sm121a;
+        let t = if card.info().compute_capability == (12, 1) {
+            Target::Sm121a
+        } else {
+            Target::Sm86
+        };
         let load = |k: tenta_backend_nvidia::emitter::PtxKernel| -> R<_> {
             let module = card.load_ptx(k.image.text())?;
             let f = module.function(&k.descriptor.name)?;
@@ -82,7 +86,9 @@ mod real {
         };
         let e = |x: tenta_backend_nvidia::emitter::EmitError| format!("{x:?}");
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let (k, n, m) = (1024usize, 96usize, 77usize);
+        // 42 steps of 32: on sm_86 whole batches of loads and the steps past them at 1 and 2 groups, whole batches at 4,
+        // one step at a time at 8
+        let (k, n, m) = (1344usize, 96usize, 77usize);
         let x: Vec<f32> = (0..m * k)
             .map(|i| rng.f32(if (i / 32) % 5 == 0 { 40.0 } else { 1.0 }))
             .collect();
@@ -161,7 +167,7 @@ mod real {
         }
         let out = card.alloc(m * n * 4)?;
         let mut first: Option<Vec<f32>> = None;
-        for groups in [1u32, 2, 8] {
+        for groups in [1u32, 2, 4, 8] {
             let (_gm, gemm) = load(q8_gemm_s8(t, groups).map_err(e)?)?;
             for tokens in [m, 1, 9] {
                 let cfg = gemm_launch_config(k as u32, n as u32, tokens as u32, groups)
