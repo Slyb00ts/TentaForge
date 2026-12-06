@@ -640,28 +640,14 @@ pub(crate) fn gemma4_working_set(
     let host = allocated(bytes[LOGITS_AT] as u64)
         + allocated((SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64)
         + crate::kernels::transfer::TRANSFER_STAGING_BYTES
-        + allocated(block_table_bytes(seats, lanes, window)?);
+        + allocated(tenta_pool_runtime::block_table_bytes(
+            seats,
+            lanes,
+            window,
+            super::chunk::KV_BLOCK_POSITIONS,
+        )?);
     super::whisper::runner_working_set(&runner, &scratch, host)
         .map_err(|past| invalid(past.to_string()))
-}
-
-/// **The bytes of a Gemma 4 pool's block table** for `seats` seats of `lanes` lanes over a window of `window`
-/// positions: a row a lane of a seat, the window's blocks and the slack entry a row, four bytes an entry (the table the
-/// dense engine's cut writes, `BlockTable::to_le_bytes`).
-///
-/// # Errors
-///
-/// A window the geometry refuses, or a figure past the address space.
-pub(crate) fn block_table_bytes(seats: usize, lanes: usize, window: usize) -> io::Result<u64> {
-    let geometry = dense_geometry_of(seats.max(1), window, 1)?;
-    let entries = geometry.blocks() + tenta_cache::BlockTable::SLACK_ENTRIES;
-    seats
-        .max(1)
-        .checked_mul(lanes)
-        .and_then(|rows| rows.checked_mul(entries))
-        .and_then(|entries| entries.checked_mul(4))
-        .map(|bytes| bytes as u64)
-        .ok_or_else(|| invalid("a Gemma 4 block table past the address space"))
 }
 
 /// **One of the dense engine's dispatches as an entry of Gemma's runner**: the entry and the argument block written as
@@ -2579,8 +2565,8 @@ mod refusal_tests {
 #[cfg(test)]
 mod wave_tests {
     use super::{
-        GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, Gemma4Run, block_table_bytes,
-        dense_geometry_of, gemma4_lanes, wave_ends,
+        GEMMA4_HEAD_ROWS, GEMMA4_RINGS, GEMMA4_WAVE_ROWS, Gemma4Run, dense_geometry_of,
+        gemma4_lanes, wave_ends,
     };
     use tenta_pool_runtime::KvRows;
     use tenta_schedule::shared_kv::RowsRead;
@@ -2636,7 +2622,13 @@ mod wave_tests {
                     dense_geometry_of(regions, window, rows.row_elements()).expect("a geometry");
                 let table = tenta_cache::BlockTable::pooled(geometry, 64).expect("a table");
                 assert_eq!(
-                    block_table_bytes(seats, lanes.lanes().len(), window).expect("priced"),
+                    tenta_pool_runtime::block_table_bytes(
+                        seats,
+                        lanes.lanes().len(),
+                        window,
+                        crate::kernels::chunk::KV_BLOCK_POSITIONS
+                    )
+                    .expect("priced"),
                     table.to_le_bytes().len() as u64
                 );
             }

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lane_rings.rs
 // Description: An engine's side of the sliding-window ring every backend runs the same way (ADR-0069 amendment of 2026-12-05, decisions 2 to 9): the prompt word a ring is cut for, where a pass's mark stands, the marks of the passes on the card (taken at a submit, committed once nothing in flight reads below them, the chain broken once a block), the fault a failed drop leaves, a pool asked in positions as lane positions, and an image's lanes and blocks. Moved from AMD's Gemma 4 program.
-// Example: let marks = RingMarks::take(&mut pool.lanes, runs); rings.commit(&mut pool.lanes, table, marks)?;
+// Example: let marks = RingMarks::take(&mut pool.lanes, runs); rings.commit(&mut pool.lanes, table, marks)?; block_table_bytes(seats, lanes, window, 16)?
 // =============================================================================
 
 //! **The ring's bookkeeping is the engine's, its arithmetic is [`SeatLanes`]'.** A backend whose pool has windowed
@@ -15,8 +15,8 @@
 use std::collections::VecDeque;
 use std::io;
 
-use tenta_cache::BlockTable;
 use tenta_cache::capacity::MappedRow;
+use tenta_cache::{BlockTable, CacheGeometry};
 use tenta_placement_host::KvPoolSize;
 
 use crate::kv_rows::KvLanes;
@@ -87,6 +87,37 @@ pub fn lane_pool(pool: KvPoolSize, lanes: usize, most: usize) -> io::Result<KvPo
             }),
         other => Ok(other),
     }
+}
+
+/// **The bytes of a lane-laid pool's block table** for `seats` seats of `lanes` lanes over a window of `window`
+/// positions in blocks of `block` (ADR-0069 amendment of 2026-12-05, decision 8): a row a lane of a seat, the window's
+/// blocks and the slack entry a row, four bytes an entry (the bytes `BlockTable::to_le_bytes` answers for the seats'
+/// lane regions). One lane is the seats' own table. Moved from AMD's Gemma 4 program, priced alike by every backend.
+///
+/// # Errors
+///
+/// A window or block the geometry refuses, or a figure past the address space.
+pub fn block_table_bytes(
+    seats: usize,
+    lanes: usize,
+    window: usize,
+    block: usize,
+) -> io::Result<u64> {
+    let blocks = window.div_ceil(block.max(1)).max(1);
+    let geometry = blocks
+        .checked_mul(block)
+        .ok_or_else(|| io::Error::other("a block table's window past the address space"))
+        .and_then(|positions| {
+            CacheGeometry::new(positions, seats.max(1), 1, block).map_err(io::Error::other)
+        })?;
+    let entries = geometry.blocks() + BlockTable::SLACK_ENTRIES;
+    seats
+        .max(1)
+        .checked_mul(lanes)
+        .and_then(|rows| rows.checked_mul(entries))
+        .and_then(|entries| entries.checked_mul(4))
+        .map(|bytes| bytes as u64)
+        .ok_or_else(|| io::Error::other("a block table past the address space"))
 }
 
 /// **The lanes of a pool as an image's header names them** (ADR-0013 amendment of 2026-12-05): one a lane, its window

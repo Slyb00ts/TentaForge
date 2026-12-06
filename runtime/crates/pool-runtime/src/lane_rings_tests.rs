@@ -5,8 +5,8 @@
 // =============================================================================
 
 use super::{
-    RING_CHAIN, RING_WORD_REFUSED, RingMarks, image_blocks_of, image_lanes_of, lane_pool,
-    next_pass_first, ring_word_rows,
+    RING_CHAIN, RING_WORD_REFUSED, RingMarks, block_table_bytes, image_blocks_of, image_lanes_of,
+    lane_pool, next_pass_first, ring_word_rows,
 };
 use crate::{KvRows, SeatLanes, ring_blocks};
 use tenta_cache::{BlockTable, CacheGeometry};
@@ -205,4 +205,43 @@ fn a_rings_marks_wait_for_their_chain_and_a_failed_pass_commits_none() {
     rings.fault_with(&std::io::Error::other("first"));
     rings.fault_with(&std::io::Error::other("second"));
     assert_eq!(rings.fault(), Some("first"));
+}
+
+/// **A lane-laid pool's block table is priced at the bytes its table writes** (decision 8): on every closed Gemma 4
+/// shape and one lane, over windows on and off the block grid, the figure is `BlockTable::to_le_bytes` of a pooled table
+/// over the seats' lane regions; a block of no positions is refused.
+///
+/// **Mutation caught:** a table priced for the seats alone, the slack entry left out, or the window rounded down.
+#[test]
+fn a_lane_tables_bytes_are_what_its_table_writes() {
+    let mut widths: Vec<usize> = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .into_iter()
+        .map(|(shape, _)| KvRows::of(&shape).expect("rows").lanes().lanes().len())
+        .collect();
+    widths.push(1);
+    for lanes in widths {
+        for (seats, window) in [
+            (1, 4_096_usize),
+            (8, 32_768),
+            (32, 131_072),
+            (3, 1_000),
+            (0, 17),
+        ] {
+            let geometry = CacheGeometry::new(
+                window.div_ceil(LANE_BLOCK) * LANE_BLOCK,
+                seats.max(1) * lanes,
+                1,
+                LANE_BLOCK,
+            )
+            .expect("a geometry");
+            let table = BlockTable::pooled(geometry, 1).expect("a table");
+            assert_eq!(
+                block_table_bytes(seats, lanes, window, LANE_BLOCK).expect("priced"),
+                table.to_le_bytes().len() as u64,
+                "{lanes} lanes, {seats} seats, {window} positions"
+            );
+        }
+    }
+    assert!(block_table_bytes(1, 1, 4_096, 0).is_err());
 }
