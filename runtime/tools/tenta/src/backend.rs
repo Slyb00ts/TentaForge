@@ -2358,14 +2358,18 @@ pub(crate) fn compose_pass_rules(
 /// 2026-12-05; [`tenta_serving::concurrent::BackendRules::decode_gap`]): the smallest gap that holds a 120K prompt's
 /// first token within 5 % of a whole-slice start beside eight decoders. NVIDIA's row is measured: Gemma 4 E2B on one
 /// RTX 3090 over HTTP, +3.8 to +4.4 % at 125 ms where 100 ms crossed 5 % (`evidence/TF-P02-104/nvidia-decode-gap-20261205.md`).
-/// AMD's, the Apple GPU's and the CPU's rows take the same 125 ms and are not yet measured: each is measured by that
-/// backend's own session in its own cell.
+/// **The Apple GPU's row is 250 ms, the owner's ruling of 2026-12-06 over a cell no row holds**: Gemma 4 E4B on the M5 Max
+/// over HTTP, where a pause costs the prompt 23 to 47 ms (no mixed rounds there, and the prompt passes' pipeline drains
+/// around the round), so 250 ms holds the decoders' gap median under 0.26 s and its longest under 0.5 s at +12.5 to
+/// +19.2 % of the prompt's first token (`evidence/TF-P02-104/apple-decode-gap-20261206.md`); it is sized again once a pause costs
+/// less. AMD's and the CPU's rows take the same 125 ms and are not yet measured: each is measured by that backend's own
+/// session in its own cell.
 pub(crate) const fn decode_gap(backend: Backend) -> Option<std::time::Duration> {
     match backend {
         Backend::Amd => Some(std::time::Duration::from_millis(125)),
         Backend::Cpu => Some(std::time::Duration::from_millis(125)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => Some(std::time::Duration::from_millis(125)),
+        Backend::AppleGpu => Some(std::time::Duration::from_millis(250)),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => Some(std::time::Duration::from_millis(125)),
     }
@@ -6641,6 +6645,18 @@ mod pass_rules_tests {
                 "{backend:?}: {gap:?}"
             );
         }
+    }
+
+    /// **The Apple GPU's row is the owner's 250 ms of 2026-12-06** (`evidence/TF-P02-104/apple-decode-gap-20261206.md`),
+    /// shorter than a slice's hold.
+    ///
+    /// **Mutation caught.** The row left at 125 ms, or put at the hold, fails here.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_gpus_decode_gap_is_the_owners_250_ms() {
+        let gap = decode_gap(Backend::AppleGpu).expect("a row");
+        assert_eq!(gap, std::time::Duration::from_millis(250));
+        assert!(gap < tenta_serving::HOLD);
     }
 
     /// The exact plan with an f16 cache, the one every mixed-round proof ran under.
