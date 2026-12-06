@@ -629,6 +629,11 @@ pub(crate) fn integer_decode_on(arch: &str, os: &str) -> bool {
 ///   byte a page and one more (`evidence/TF-P02-104/gb10-mapped-host-cost-20261206.md`).
 ///
 /// The Apple GPU and the CPU have no row until a start of theirs measures one; sm_86 and sm_89 are discrete cards.
+// Read by NVIDIA's row alone (and the tests).
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
 const MAPPED_HOST_COST_BY_TARGET: &[(&str, &str, u64)] = &[("nvidia", "sm121a", 75)];
 
 /// The mapped bytes a row of [`MAPPED_HOST_COST_BY_TARGET`] charges its bytes for: a 4 KiB page.
@@ -636,6 +641,11 @@ pub(crate) const MAPPED_HOST_COST_PAGE: u64 = 4096;
 
 /// The row of [`MAPPED_HOST_COST_BY_TARGET`] for `backend` (its table word: `nvidia`, `amd`, `apple-gpu`, `cpu`) on
 /// `target` (NVIDIA's `Target::key`), in bytes a [`MAPPED_HOST_COST_PAGE`]; zero for a pair it does not list.
+// Read by NVIDIA's row alone (and the tests).
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
 pub(crate) fn mapped_host_cost_of(backend: &str, target: Option<&str>) -> u64 {
     MAPPED_HOST_COST_BY_TARGET
         .iter()
@@ -2629,6 +2639,9 @@ pub(crate) fn wide_encoder_pass(
 /// passes of 512, of 64, and 320 then 512; `a_gemma4_rows_bits_do_not_depend_on_the_pass`), its attention walked in pieces of 256 rows
 /// (`GEMMA4_PROMPT_ATTENTION_ROWS`): served cold, sustained, 2K 0.121-0.126 -> 0.105-0.108 s, 8K 0.463-0.564 -> 0.401-0.408 s,
 /// 32K 2.74-3.48 -> 2.50 s, 120K level within the rounds' spread (`evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`).
+/// Gemma 4 31B joined on its own tests (`a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut`,
+/// `a_31b_rows_bits_do_not_depend_on_the_pass`): served cold, rested, 2K 2.938 -> 2.895 s, 8K 14.332 -> 14.170 s, 32K
+/// 65.045 -> 64.256 s (`evidence/TF-P02-104/apple-gemma4-31b-prefill-20261206.md`).
 pub(crate) fn apple_tested_pass(
     backend: Backend,
     classes: &[tenta_serving::ModelClass],
@@ -2701,6 +2714,8 @@ const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
     layout("b2b7f65eb7dae32d2feaa128dad0bc54043ddd9b816c594d55f020a904c14bfd"),
     // Gemma 4 E2B QAT Q4_0
     layout("11310876d0e842cd5abd809850d9104b17516a7608e7f0d504f52913dac1260d"),
+    // Gemma 4 31B Q4_0
+    layout("fbdf69e330c38c14f6e963bdcff54bc8bd2a8356e0f7d5f435f28708fd5b5832"),
 ];
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the
