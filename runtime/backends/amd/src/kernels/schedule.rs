@@ -31169,15 +31169,20 @@ mod attention_residency_tests {
         let group = crate::kernels::group::TensorRank::new(0, 2).unwrap();
         for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().unwrap() {
             assert!(shape.kv_layout.is_some());
-            // the cut never splits it, and a split asked anyway is refused, never placed
+            // the cut refuses its cache split by name, and a split asked anyway is refused, never placed
+            let split = tensor_cache_split(
+                &shape,
+                AttentionForm::CAUSAL,
+                crate::kernels::catalogue::CacheStreams::HALF,
+                2,
+            );
+            // the cut's geometry has no attention program for the widest figures: refused by name, never split
+            let error = split
+                .expect_err("no Gemma 4 shape is cut by the dense geometry")
+                .to_string();
             assert!(
-                !tensor_cache_split(
-                    &shape,
-                    AttentionForm::CAUSAL,
-                    crate::kernels::catalogue::CacheStreams::HALF,
-                    2,
-                )
-                .unwrap_or(false)
+                error.contains("attention programs are written for"),
+                "{error}"
             );
             assert!(cached_place(&shape, Some(group), true).is_err());
             assert_eq!(cached_place(&shape, Some(group), false).unwrap(), None);
