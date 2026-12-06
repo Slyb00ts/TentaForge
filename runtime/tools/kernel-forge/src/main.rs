@@ -4884,9 +4884,42 @@ fn unbound_programs(emitter_directory: &Path) -> io::Result<Vec<String>> {
     Ok(unbound)
 }
 
+/// **A directory of the system's temporary space that only this call writes**, removed when dropped. A fixed
+/// `kernel-forge.o` there was shared by every session on the machine, so two checks at once could read each
+/// other's object.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        loop {
+            let call = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kernel-forge-{}-{nanos}-{call}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn assemble(source: &Path) -> io::Result<Vec<u8>> {
-    let object = std::env::temp_dir().join("kernel-forge.o");
-    let binary = std::env::temp_dir().join("kernel-forge.bin");
+    let scratch = Scratch::new()?;
+    let object = scratch.0.join("kernel-forge.o");
+    let binary = scratch.0.join("kernel-forge.bin");
     let assembler =
         std::env::var("TENTA_LLVM_MC").unwrap_or_else(|_| "/opt/rocm/llvm/bin/llvm-mc".to_string());
     let objcopy = std::env::var("TENTA_LLVM_OBJCOPY")
