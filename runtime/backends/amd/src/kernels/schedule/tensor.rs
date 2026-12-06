@@ -1225,19 +1225,23 @@ pub(crate) fn shard_model(
 /// cut before anything is allocated** (TF-P02-099): the heads it walks where the recurrence splits
 /// by heads — the split [`ScheduleEngine::tensor_prepare`] arms, read by the same rule off the same
 /// planes (`ShardModel::recurrence_share`, then [`HeadSplit::of`]) — or `None`, every head, where
-/// it stays whole. A split that is not certain here keeps the whole state.
+/// it stays whole.
+///
+/// # Errors
+///
+/// The model's refusal by name (a layer short of a projection, ADR-0049 amendment of 2026-12-06),
+/// never read as a whole state.
 pub(super) fn cut_state_heads(
     layers: &[Layer],
     shape: &ModelShape,
     recurrence: &RecurrenceShape,
     group: TensorRank,
-) -> Option<(usize, usize)> {
-    shard_model(layers, shape, recurrence, 0)
-        .ok()?
+) -> io::Result<Option<(usize, usize)>> {
+    Ok(shard_model(layers, shape, recurrence, 0)?
         .recurrence_share(group.rank(), group.ranks())
         .and_then(|_| HeadSplit::of(group.rank(), group.ranks(), recurrence))
         .filter(|split| split.heads < recurrence.value_heads)
-        .map(|split| (split.first, split.heads))
+        .map(|split| (split.first, split.heads)))
 }
 
 /// The shape figures the residency rule reads, off this engine's shape and recurrence.
@@ -7126,7 +7130,7 @@ mod residency_tests {
                 let group = TensorRank::new(rank, ranks).unwrap();
                 let held = model.held_state_heads(rank, ranks).unwrap();
                 busiest = busiest.max(held.len());
-                let cut = cut_state_heads(&layers, &shape, &recurrence, group);
+                let cut = cut_state_heads(&layers, &shape, &recurrence, group).expect("the cut");
                 match HeadSplit::of(rank, ranks, &recurrence) {
                     Some(split) if model.recurrence_share(rank, ranks).is_some() => {
                         assert_eq!(cut, Some((split.first, split.heads)), "{rank}/{ranks}");
@@ -7145,7 +7149,10 @@ mod residency_tests {
             whole[index].ssm_out = None;
         }
         let group = TensorRank::new(1, 2).unwrap();
-        assert_eq!(cut_state_heads(&whole, &shape, &recurrence, group), None);
+        assert_eq!(
+            cut_state_heads(&whole, &shape, &recurrence, group).expect("the cut"),
+            None
+        );
     }
 
     #[test]

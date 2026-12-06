@@ -10318,10 +10318,10 @@ impl ScheduleEngine {
         // **A rank of a tensor group holds the recurrent state of the value heads it walks**
         // (TF-P02-099): decided here, before anything is allocated, by the rule its
         // `tensor_prepare` arms the split by; every head where the recurrence stays whole.
-        let state_heads = stage
-            .as_ref()
-            .and_then(|cut| cut.tensor)
-            .and_then(|group| tensor::cut_state_heads(&layers, &shape, &recurrence, group));
+        let state_heads = match stage.as_ref().and_then(|cut| cut.tensor) {
+            Some(group) => tensor::cut_state_heads(&layers, &shape, &recurrence, group)?,
+            None => None,
+        };
         // the step buffers' ids: the engine's own, or under one budget the widest step a host makes
         let row_seats = step_seats(pool_mode, seats);
         let bytes = ScratchBytes::of_stage(

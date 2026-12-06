@@ -713,6 +713,9 @@ pub(crate) fn tensor_placement(
     let engine = ShardEngine::of_schedule_class(manifest.schedule_class)
         .map_err(|error| refused(error.to_string()))?;
     let facts = ShapeFacts::of_abi(repr, engine).map_err(|error| refused(error.to_string()))?;
+    // **the engine the shape reads**, not the class's: a shape of layer kinds is the dense
+    // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
+    let engine = facts.engine;
     let block = kv_block_bytes(repr, query.key_encoding, query.value_encoding)?;
     // what keeps the attention whole, read as each rank's cut reads it: the cache the pair names
     // and nothing else

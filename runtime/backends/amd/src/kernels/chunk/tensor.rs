@@ -1028,6 +1028,11 @@ impl NativePrefillEngine {
     ///
     /// The reason the attention is whole, as an error so a group's layouts collect into one.
     pub fn attention_layout(&self, ranks: usize) -> Result<(usize, usize), &'static str> {
+        // a Gemma 4 program's layers are of its own kinds, which no figure of the Bielik plan's
+        // one-kind geometry below describes (ADR-0049 amendment of 2026-12-06)
+        if self.program.bielik().is_err() {
+            return Err("gemma4-layers-own-cut");
+        }
         if !self.heads.whole() {
             // the dense engine has no grid: one slice
             return Ok((self.heads.key_heads, 1));
