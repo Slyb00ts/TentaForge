@@ -1446,6 +1446,34 @@ pub const DECODE_LOGITS_RESIDENCE: MemoryKind = MemoryKind::HostData;
 /// Query tokens one attention workgroup covers. Every token of the group reads the same key and
 /// value history, so one pass over it serves all of them.
 pub const ATTENTION_TOKEN_GROUP: usize = 16;
+/// **Values one workgroup of the flat conversions converts** (`HalfFlat`, `SiluHalfFlat`): 256 threads of eight.
+const FLAT_VALUES_A_WORKGROUP: usize = 2_048;
+
+/// **Whether a pass's row is converted into a flat half row and read by the flat single-token product**: a lone
+/// row (`real` of one) over a `Q4_K` or `Q6_K` plane of whole workgroups, the planes `row_stage` reads through the
+/// tile-column form. The gated activation and the attention output's conversion then cover the one row (`SiluHalfFlat`,
+/// `HalfFlat`, the tiled forms' per-element instructions) where the tiled forms covered sixteen columns on as few as
+/// eight workgroups, and the flat product (`Q4GemmF16T1`, `Q6GemmF16T1`) runs the tile-column program's arithmetic
+/// over the row, so every bit is the tile column's (`dense_lone_row_device_tests`). Chosen by the row count alone, as
+/// `row_stage`'s single-token form is.
+fn lone_row_reads_flat(projection: Plane, real: usize) -> bool {
+    real == 1
+        && matches!(projection.kind, Kind::Q4 | Kind::Q6)
+        && projection
+            .rows
+            .is_multiple_of(super::qwen::RESIDENT_ROW_GROUP)
+}
+
+/// The attention output of a lone row converted into its flat half row (`HalfFlat`).
+fn half_flat_stage(output: u64, input: u64, columns: usize) -> Dispatch {
+    Dispatch {
+        program: Program::HalfFlat,
+        workgroups: columns.div_ceil(FLAT_VALUES_A_WORKGROUP) as u32,
+        barrier: true,
+        arguments: super::qwen::half_arguments(output, input, columns),
+    }
+}
+
 /// Rotary coefficient pairs one head covers; the pattern repeats for every head.
 const ROTARY_PAIRS: usize = 64;
 
@@ -6241,22 +6269,27 @@ impl NativePrefillEngine {
                     real_tokens,
                 )?,
                 _ => {
+                    // a lone row is converted and read flat (`lone_row_reads_flat`)
+                    let flat = lone_row_reads_flat(layer.output, real_tokens);
                     if !self.omission.conversion {
-                        plan.push(self.half_stage(
-                            vas.half_hidden,
-                            vas.attention,
-                            HIDDEN,
-                            count,
-                        )?);
+                        plan.push(if flat {
+                            half_flat_stage(vas.half_hidden, vas.attention, HIDDEN)
+                        } else {
+                            self.half_stage(vas.half_hidden, vas.attention, HIDDEN, count)?
+                        });
                     }
                     if !self.omission.matrix {
-                        plan.push(self.row_stage(
-                            layer.output,
-                            vas.projected,
-                            vas.half_hidden,
-                            count,
-                            real_tokens,
-                        )?);
+                        plan.push(if flat {
+                            self.flat_row_stage(layer.output, vas.projected, vas.half_hidden)?
+                        } else {
+                            self.row_stage(
+                                layer.output,
+                                vas.projected,
+                                vas.half_hidden,
+                                count,
+                                real_tokens,
+                            )?
+                        });
                     }
                 }
             }
@@ -6329,6 +6362,9 @@ impl NativePrefillEngine {
                     Some(_) => vas.gate + (layer.gate.rows * 4) as u64,
                     None => vas.up,
                 };
+                // a lone row is activated and read flat (`lone_row_reads_flat`): `SiluHalfFlat`'s
+                // per-element instructions are `SiluHalf`'s, over the one row
+                let flat = lone_row_reads_flat(layer.down, real_tokens);
                 let steps = layer.gate.rows / 128;
                 let shift = Self::width_slice_shift(steps)?;
                 let arguments = vec![
@@ -6337,27 +6373,41 @@ impl NativePrefillEngine {
                     (16, up_input),
                     (24, u64::from((-std::f32::consts::LOG2_E).to_bits())),
                     (28, u64::from(1.0f32.to_bits())),
-                    (32, feed_stride as u64),
+                    // the tiled form's row stride, the flat form's count
+                    (32, if flat { layer.gate.rows } else { feed_stride } as u64),
                     (36, u64::from(steps as u32 >> shift)),
                     (40, (layer.gate.rows / 256 * 8_192) as u64),
                     (48, u64::from(shift)),
                 ];
                 if !self.omission.elementwise {
-                    plan.push(Dispatch {
-                        program: Program::SiluHalf,
-                        workgroups: ((count / 16) << shift) as u32,
-                        barrier: true,
-                        arguments,
+                    plan.push(if flat {
+                        Dispatch {
+                            program: Program::SiluHalfFlat,
+                            workgroups: layer.gate.rows.div_ceil(FLAT_VALUES_A_WORKGROUP) as u32,
+                            barrier: true,
+                            arguments,
+                        }
+                    } else {
+                        Dispatch {
+                            program: Program::SiluHalf,
+                            workgroups: ((count / 16) << shift) as u32,
+                            barrier: true,
+                            arguments,
+                        }
                     });
                 }
                 if !self.omission.matrix {
-                    plan.push(self.row_stage(
-                        layer.down,
-                        vas.projected,
-                        vas.half_feed,
-                        count,
-                        real_tokens,
-                    )?);
+                    plan.push(if flat {
+                        self.flat_row_stage(layer.down, vas.projected, vas.half_feed)?
+                    } else {
+                        self.row_stage(
+                            layer.down,
+                            vas.projected,
+                            vas.half_feed,
+                            count,
+                            real_tokens,
+                        )?
+                    });
                 }
             }
             // The last layer's residual has no normalization after it inside this plan — the output
@@ -7662,6 +7712,45 @@ impl NativePrefillEngine {
         Ok(Dispatch {
             program,
             workgroups: (projection.rows / group_rows) as u32,
+            barrier: true,
+            arguments: super::qwen::gemm_arguments(
+                output,
+                self.program.bielik()?.weights.region(projection.offset)?,
+                activation,
+                projection.rows,
+                projection.columns,
+                1,
+                0,
+                false,
+                projection.group_shift,
+            ),
+        })
+    }
+
+    /// **A lone row's product over its flat half row** (`lone_row_reads_flat`): the flat single-token form
+    /// (`Q4GemmF16T1`, `Q6GemmF16T1`), the tile-column form's program read from a row instead of a tile's column zero,
+    /// so the row is the bits `row_stage` answers for it (`dense_lone_row_device_tests`).
+    fn flat_row_stage(
+        &mut self,
+        projection: Plane,
+        output: u64,
+        activation: u64,
+    ) -> io::Result<Dispatch> {
+        let program = match projection.kind {
+            Kind::Q4 => Program::Q4GemmF16T1,
+            Kind::Q6 => Program::Q6GemmF16T1,
+            kind => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "the dense engine reads a flat row through Q4_K and Q6_K planes only, not {kind:?}"
+                    ),
+                ));
+            }
+        };
+        Ok(Dispatch {
+            program,
+            workgroups: (projection.rows / super::qwen::RESIDENT_ROW_GROUP) as u32,
             barrier: true,
             arguments: super::qwen::gemm_arguments(
                 output,
@@ -14742,14 +14831,14 @@ pub(crate) mod tests {
         }
         // Every place the arena's addresses reach a kernel argument block: the chunk embed, the
         // decode embedding, the stage products, the one-row products of `row_stage` (speculation
-        // phase 2), and `gemv_probe` — which is a development probe and asks the gate for exactly
+        // phase 2) and of `flat_row_stage` (a lone row read flat), and `gemv_probe` — which is a development probe and asks the gate for exactly
         // that reason, so a probe cannot reach an arena address the rest of this file may not.
         // (read with no whitespace: a chain the formatter wraps is the same reader)
         let packed: String = text.split_whitespace().collect();
         let region_gate = format!("self.program.bielik()?.{}.region(", "weights");
         assert_eq!(
             packed.matches(&region_gate).count(),
-            5,
+            6,
             "an arena reader was added or removed without its gate"
         );
         let base_gate = format!("{}{}", ".norm_weights", ".base(");

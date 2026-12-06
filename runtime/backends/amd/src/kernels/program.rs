@@ -2630,7 +2630,7 @@ mod tests {
     #[test]
     fn the_two_builders_share_what_they_share_and_the_rest_is_declared() {
         /// Dispatched from both plan builders, each from its own file.
-        const SHARED: [&str; 9] = [
+        const SHARED: [&str; 11] = [
             // **Both engines now move a batched step's rows with it.** It was the dense builder's
             // own until `TF-P02-058`, whose batched head writes a tile of logits into VRAM and has
             // the card copy out the rows the host asked for.
@@ -2649,11 +2649,15 @@ mod tests {
             // append is shared: the recurrent engine has no reader for four-bit keys beside
             // half-precision values, so it never writes that cache either.
             "KvAppendBatchedInt4KeysFp8Values",
+            // **A lone row's flat half row** (the dense engine's since 2026-12-06): the single-token
+            // forms of both engines read one row, converted by the same programs.
+            "HalfFlat",
             "PrefillHalf",
             "SiluHalf",
+            "SiluHalfFlat",
         ];
         /// The dense builder's own, and why the other has no arm for it.
-        const DENSE_ONLY: [(&str, &str); 52] = [
+        const DENSE_ONLY: [(&str, &str); 54] = [
             (
                 "KvAppendFp8H128",
                 "the batched append of the dense engine's FP8 cache: scaled key codes by heads of 128 beside plain value codes (ADR-0050 amendment of 2026-11-27)",
@@ -2848,6 +2852,14 @@ mod tests {
                 "normalizes a tile of tokens; the mixed engine normalizes a row at a time",
             ),
             (
+                "Q4GemmF16T1",
+                "a lone row's product over its flat half row; the mixed engine's product module chooses its own (`matrix_program`)",
+            ),
+            (
+                "Q6GemmF16T1",
+                "the same lone row's product over `Q6_K` planes",
+            ),
+            (
                 "Q4GemmF16T1c",
                 "a single row's product over token zero of a batched step's tile (speculation phase 2)",
             ),
@@ -2866,7 +2878,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 87] = [
+        const MIXED_ONLY: [(&str, &str); 85] = [
             (
                 "F32SampledPick",
                 "the sampled pick of ABI 45 group 42, which only the mixed engine makes on the card",
@@ -3171,10 +3183,6 @@ mod tests {
                 "the gates the recurrence and the attention output pass through",
             ),
             (
-                "HalfFlat",
-                "a flat conversion this engine needs and the other does its own way",
-            ),
-            (
                 "RmsRow",
                 "normalizes one row, which is what a schedule of one token at a time asks for",
             ),
@@ -3190,7 +3198,6 @@ mod tests {
                 "RotaryImrope",
                 "turns an image pass's rows at their three position ids (ADR-0065 S4a-2)",
             ),
-            ("SiluHalfFlat", "the flat gated activation"),
             (
                 "GeluTanhHalf",
                 "Gemma's tanh GELU times its feed or per-layer input",
