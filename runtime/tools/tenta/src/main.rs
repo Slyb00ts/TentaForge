@@ -16498,9 +16498,22 @@ fn one_model_plan(
         )
     });
     memory_ceiling::note_process_charged(process_charge);
+    // **and the kernel's part of what the device maps** (the owner's word of 2026-12-06 and the coordinator's ruling on the
+    // GB10's four sizes): on one memory the page tables and the unreclaimable slab the driver's mappings hold in host memory
+    // grow with every byte the device maps, at its row of `backend::MAPPED_HOST_COST_BY_TARGET` (zero none), so the arm
+    // below charges that rate over everything it places beside `P` but the process's own memory and over `P` itself
+    // ([`memory_ceiling::cap_beside_the_mapped_charge`]); a discrete card is charged nothing
+    let mapped_rate = if host.unified_card(card) {
+        host.mapped_host_cost(card)
+    } else {
+        0
+    };
+    memory_ceiling::note_mapped_host_charged(0);
     let host_held = output_in_host;
-    // the bytes a unified device's one budget leaves the pool (and its arenas' slack), where the arm below cuts it
+    // the bytes a unified device's one budget leaves the pool (and its arenas' slack), where the arm below cuts it, and what
+    // it places beside the pool that the device maps (its parts and host parts less the process's own memory)
     let mut unified_cap = None;
+    let mut unified_mapped_beside = 0_u64;
     // **a pool that may not shrink is stated in positions for the arm below**, which holds only such a pool to a unified
     // device's one budget (a whole pool passed it unchecked), and is handed on as it was asked
     let whole_stated = pool == KvPoolSize::Whole && !need.pool_may_shrink;
@@ -16544,18 +16557,24 @@ fn one_model_plan(
             } else {
                 (positions as u64).div_ceil(blocks.block_positions.max(1))
             };
+            let pool_max = held_blocks.saturating_mul(per_block).saturating_add(slack);
             yielded = yield_the_stores_to_the_pool(
                 arguments,
                 host,
                 store,
                 &reports,
                 &artifact.shape(),
-                (weights_in_host, kv_in_host, process_charge),
                 (
-                    budget,
-                    device_parts,
-                    held_blocks.saturating_mul(per_block).saturating_add(slack),
+                    weights_in_host,
+                    kv_in_host,
+                    // (the process's own memory and the kernel's charge for the device's parts and the uncut pool)
+                    process_charge.saturating_add(memory_ceiling::mapped_host_charge(
+                        true,
+                        mapped_rate,
+                        device_parts.saturating_add(pool_max),
+                    )),
                 ),
+                (budget, device_parts, pool_max),
                 need.stores_floor_before_pool,
             )?;
             // **the device's budget carries the device's own parts, never a host tier** (the owner's three tiers of
@@ -16595,8 +16614,21 @@ fn one_model_plan(
             // until the prefetches no load took are dropped, after every model's load, so it is charged as before.
             let in_flight = host.drafter_image_in_flight();
             let at_its_instant = host.planned_drafter_on(card) > 0;
+            // (the pool's cap with the kernel's charge for what the device maps beside it and for `P` itself)
+            let cap_of = |device_parts: u64, host_parts: u64| {
+                memory_ceiling::cap_beside_the_mapped_charge(
+                    memory_ceiling::unified_pool_cap(budget, device_parts, host_parts),
+                    true,
+                    mapped_rate,
+                    device_parts
+                        .saturating_add(host_parts)
+                        .saturating_sub(process_charge),
+                )
+            };
+            // (and the budget the weights kept beside the floor are cut under, the charge taken over all of it)
+            let mapped_budget = memory_ceiling::pool_beside_its_mapped_charge(budget, mapped_rate);
             let charged_of = |device_parts: u64, weights_on_device: u64, host_parts: u64| {
-                let cap = memory_ceiling::unified_pool_cap(budget, device_parts, host_parts);
+                let cap = cap_of(device_parts, host_parts);
                 let beside = if at_its_instant { weights_on_device } else { 0 };
                 if cap.saturating_add(beside) >= in_flight {
                     host_parts
@@ -16605,7 +16637,7 @@ fn one_model_plan(
                 }
             };
             let mut charged_host = charged_of(device_parts, weights_on_device, host_parts);
-            let cap = memory_ceiling::unified_pool_cap(budget, device_parts, charged_host);
+            let cap = cap_of(device_parts, charged_host);
             // **the split and the cap read one figure** (the Mac's Bielik 7B at 3 GiB, 2026-11-21: the split left the
             // smallest pool beside the weights against the DEVICE ceiling alone, the one budget also carries the host's
             // parts, the cap fell to 0 and `.max(1)` printed it as one block): where the cap leaves less than the
@@ -16762,7 +16794,7 @@ fn one_model_plan(
                     );
                 }
                 charged_host = charged_of(device_parts, weights_on_device, host_parts);
-                cap = memory_ceiling::unified_pool_cap(budget, device_parts, charged_host);
+                cap = cap_of(device_parts, charged_host);
             }
             // **the reach never refuses a start nor moves the weights past their carve** (the review of 89fbd5dc5, its
             // High): where the budget cannot keep it beside weights moved down to what streaming needs on the device, the
@@ -16782,7 +16814,11 @@ fn one_model_plan(
                     && streaming.is_some()
                     && weights_kept_for_the_floor(
                         split.on_device(),
-                        (budget, device_parts.saturating_add(host_parts), floor),
+                        (
+                            mapped_budget,
+                            device_parts.saturating_add(host_parts),
+                            floor,
+                        ),
                         reports.capabilities.allocation_granule,
                     )
                     .is_some_and(|kept| kept > carve);
@@ -16820,8 +16856,11 @@ fn one_model_plan(
                 let held = device_parts.saturating_add(host_parts);
                 // (at its own instant: the floor alone where the weights kept beside the floor and the floor hold the
                 // image, else the larger of the two as before)
-                let beside_the_floor =
-                    weights_kept_for_the_floor(split.on_device(), (budget, held, floor), granule);
+                let beside_the_floor = weights_kept_for_the_floor(
+                    split.on_device(),
+                    (mapped_budget, held, floor),
+                    granule,
+                );
                 let room = if at_its_instant
                     && beside_the_floor.is_some_and(|kept| kept.saturating_add(floor) >= in_flight)
                 {
@@ -16829,7 +16868,7 @@ fn one_model_plan(
                 } else {
                     floor.max(in_flight)
                 };
-                let kept = weights_kept_for_the_floor(split.on_device(), (budget, held, room), granule)
+                let kept = weights_kept_for_the_floor(split.on_device(), (mapped_budget, held, room), granule)
                     .ok_or_else(|| {
                         need.refused_under_the_ceiling(
                             host,
@@ -16878,11 +16917,14 @@ fn one_model_plan(
                     weights_on_device.saturating_sub(moved),
                     host_parts,
                 );
-                cap = memory_ceiling::unified_pool_cap(budget, device_parts, charged_host);
+                cap = cap_of(device_parts, charged_host);
                 weights_on_device = weights_on_device.saturating_sub(moved);
                 weights_on_card = WeightsOnCard::AtMost(again.on_device());
             }
             unified_cap = Some(cap);
+            unified_mapped_beside = device_parts
+                .saturating_add(charged_host)
+                .saturating_sub(process_charge);
             // the blocks are what the cap leaves past the state record
             let room_blocks = cap.saturating_sub(slack).saturating_sub(record) / per_block.max(1);
             // **a cap of no block is refused in its own words**, never printed as a pool of one
@@ -17166,22 +17208,36 @@ fn one_model_plan(
             }
             bytes = within;
         }
+        // **the kernel's charge for what the device maps** where the unified arm cut `P` under it: its rate over the parts
+        // the arm placed beside `P` (less the process's own memory) and over `P` as it stands
+        let mapped_charge = unified_cap.map_or(0, |_| {
+            memory_ceiling::mapped_host_charge(
+                true,
+                mapped_rate,
+                unified_mapped_beside.saturating_add(bytes),
+            )
+        });
+        memory_ceiling::note_mapped_host_charged(mapped_charge);
         // **the room the device ceiling leaves the load outside `P`** (ABI 64's `pool-accounting` `parameters[2]`): the ceiling
-        // less what the server holds there, the process's own memory where one memory charges it, the stores beside `P` and `P`
+        // less what the server holds there, the process's own memory and the kernel's charge for what the device maps where
+        // one memory charges them, the stores beside `P` and `P`
         if let Some((_, ceiling_bytes, _, _, held_on_device)) = host.ceiling_on(card) {
             memory_ceiling::note_device_room(
                 &declared.name,
                 ceiling_bytes
                     .saturating_sub(held_on_device)
                     .saturating_sub(process_charge)
+                    .saturating_sub(mapped_charge)
                     .saturating_sub(stores_beside)
                     .saturating_sub(bytes),
             );
         }
         println!(
-            "tenta serve one_budget card={card} p={bytes} device_free={} weights_kept={weights_kept} working_set={}",
+            "tenta serve one_budget card={card} p={bytes} device_free={} weights_kept={weights_kept} working_set={} \
+             mapped_host_charge={mapped_charge} mapped_host_rate={mapped_rate}/{}",
             reports.capabilities.device_free,
-            charged_working_set(working, reports.capabilities.allocation_granule)
+            charged_working_set(working, reports.capabilities.allocation_granule),
+            backend::MAPPED_HOST_COST_PAGE
         );
         // **the card's fixed parts, as placed** (the memory contract's C6), for the post-load `vram_parts` line
         let mut parts = memory_ceiling::MemoryParts::of(
@@ -17654,19 +17710,25 @@ fn hold_every_card_to_its_ceiling(
         // 2026-12-06): `unpriced` is what it grew past the charge since the plan, which nothing holds)
         if memory_ceiling::unified_device_read() {
             let charged = memory_ceiling::process_charged_noted().unwrap_or(0);
+            // (the kernel's part of what the card maps is priced too, `backend::MAPPED_HOST_COST_BY_TARGET`: the review of
+            // 5d83dd9b4, its M1, read the GB10's 2.0 GB of it as unpriced)
+            let mapped = memory_ceiling::mapped_host_charged_noted().unwrap_or(0);
             let (host_only, unpriced) = unified_held.map_or_else(
                 || ("unread".to_owned(), "unread".to_owned()),
                 |device| {
                     let host_only = memory_ceiling::host_held_beside(held, device);
                     (
                         host_only.to_string(),
-                        host_only.saturating_sub(charged).to_string(),
+                        host_only
+                            .saturating_sub(charged)
+                            .saturating_sub(mapped)
+                            .to_string(),
                     )
                 },
             );
             println!(
                 "tenta {word} ram_ceiling={bytes} host_fall={held} host_only={host_only} charged={charged} \
-                 unpriced={unpriced} counted=vram reason=one-memory{store}"
+                 mapped_host_charge={mapped} unpriced={unpriced} counted=vram reason=one-memory{store}"
             );
         } else {
             println!(
@@ -17974,8 +18036,9 @@ fn host_store_shares(
 /// stores the operator wrote and the snapshot store's floor
 /// ([`memory_ceiling::snapshot_floor`] over a seat's recurrent state,
 /// `tenta_serving::placement::recurrent_seat_state_bytes`) are placed with the host's fixed holdings
-/// (among them `process_charge`, the process's own memory as one memory charges it,
-/// [`memory_ceiling::one_memory_process_charge`]) first, the pool (`pool_max`, what it takes uncut) next, and the defaults of the swap store, the
+/// (among them `charged`, the process's own memory as one memory charges it,
+/// [`memory_ceiling::one_memory_process_charge`], and the kernel's charge for the device's parts and the uncut pool,
+/// [`memory_ceiling::mapped_host_charge`]) first, the pool (`pool_max`, what it takes uncut) next, and the defaults of the swap store, the
 /// prefix cache's memory tier and the snapshot store past its floor share what the pool leaves
 /// ([`memory_ceiling::unified_cut`]); the cut is kept for every store size read after it, so the
 /// staged image is charged at the memory tier that results. Answers what each default became, for
@@ -17991,7 +18054,7 @@ fn yield_the_stores_to_the_pool(
     store: HostStore,
     reports: &plugin_session::PlacementReports,
     shape: &tenta_serving::plugin::ModelShapeRepr,
-    (weights_in_host, kv_in_host, process_charge): (u64, u64, u64),
+    (weights_in_host, kv_in_host, charged): (u64, u64, u64),
     (budget, device_parts, pool_max): (u64, u64, u64),
     floor_before_pool: bool,
 ) -> io::Result<Option<memory_ceiling::StoreYield>> {
@@ -18022,14 +18085,14 @@ fn yield_the_stores_to_the_pool(
         .map_or(0, |(_, working)| working.host_held_bytes);
     // **only the snapshot store yields to the pool** (the owner's three tiers of 2026-11-21): it is the device's on one
     // memory; the swap store and the prefix cache's memory tier are --ram's spill tiers, cut there, and so is the staged
-    // image; the process's own memory, charged inside the one budget on one memory (the owner, 2026-12-06), is placed
-    // before the store as the pool's cap places it
+    // image; the process's own memory and the kernel's charge for what the device maps, charged inside the one budget on
+    // one memory (the owner, 2026-12-06), are placed before the store as the pool's cap places them
     // (the workspace's own host bytes are the device's working set on one memory, beside its parts)
     let host_fixed = weights_in_host
         .saturating_add(kv_in_host)
         .saturating_add(host.planned_drafter_host())
         .saturating_add(kv_host_store)
-        .saturating_add(process_charge);
+        .saturating_add(charged);
     let spill = [asked[0], asked[1]];
     for share in &mut asked[..2] {
         *share = (share.0, Some(0), 0);
@@ -27776,6 +27839,8 @@ mod ",
         /// The precision roles the scripted backend lists; one that lists the move pool (role 20) moves asynchronously
         /// (group 44), as every backend that lists it does.
         roles: &'static [u32],
+        /// The scripted card's row of `backend::MAPPED_HOST_COST_BY_TARGET` (bytes a 4 KiB page it maps).
+        mapped_cost: u64,
     }
 
     /// **A model as the plan reads one** ([`plugin_session::PlanModel`]): a shape and its weights' bytes.
@@ -27890,6 +27955,9 @@ mod ",
                 memory_ceiling::note_unified_device_read();
             }
             self.unified
+        }
+        fn mapped_host_cost(&self, _card: u64) -> u64 {
+            self.mapped_cost
         }
         fn process_resident_for_other(&self) -> Option<u64> {
             None
@@ -28507,6 +28575,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -28628,6 +28697,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -28713,6 +28783,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let plan = || {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -28911,6 +28982,7 @@ mod ",
                         one_budget: false,
                         seat_ring: std::cell::Cell::new(0),
                         roles: &[],
+                        mapped_cost: 0,
                     };
                     let model = std::rc::Rc::new(ScriptedModel {
                         shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -29046,6 +29118,7 @@ mod ",
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -29171,6 +29244,7 @@ mod ",
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -29310,6 +29384,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let disk_of = |pass: &OneModelPlan| pass.2.as_ref().map_or(0, |tiers| tiers.disk_bytes);
         // each plan asked streams `with` bytes beside the drafter and `without` without it (`None`: it does not start)
@@ -29550,6 +29625,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let asked = std::cell::Cell::new(0_u32);
         let kept = drafter_or_stream(
@@ -29645,6 +29721,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let kept = |host: &ScriptedHost| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -29740,6 +29817,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let p = |host: &ScriptedHost| {
             let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
@@ -29779,6 +29857,102 @@ mod ",
         assert_eq!(
             discrete, discrete_grown,
             "a discrete card's P was charged the process's own memory"
+        );
+    }
+
+    /// **On one memory `P` is cut by the kernel's charge for what the device maps; a discrete card and a card with no row
+    /// are not** (the coordinator's ruling of 2026-12-06 on the GB10's four sizes, `backend::MAPPED_HOST_COST_BY_TARGET`):
+    /// the dense model of [`one_memory_p_shrinks_by_the_process_memory_and_a_discrete_cards_does_not`] under `--vram 24GiB`,
+    /// planned with no row and with sm_121a's 75 bytes a 4 KiB page. On a unified device with the row `P` is the solve of
+    /// `P + ⌈P·75/4096⌉ ≤ cap − ⌈(budget − cap)·75/4096⌉` over the cap the plan without a row gave (everything beside `P`
+    /// in the budget is mapped: the scripted process charges nothing), the largest such `P`, and everything with its
+    /// charge stays within the budget; a discrete card with the row keeps what it plans without one.
+    ///
+    /// **Mutations (run).** Charge `P` on every one-budget road instead of in the unified arm alone (a discrete card
+    /// charged): the discrete `P`s differ. Leave `P` out of the charge (the cap less the charge beside it alone): the
+    /// unified `P` is not the solve.
+    #[test]
+    fn one_memory_p_is_cut_by_the_mapped_charge_and_a_discrete_card_or_no_row_is_not() {
+        const GIB: u64 = 1 << 30;
+        const SM121A: u64 = 75;
+        let (available, total) = (40 * GIB, 48 * GIB);
+        let arguments = parsed_arguments(
+            ["serve", "--model", "a.gguf", "--vram", "24GiB"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("parsed");
+        let ceiling = memory_ceiling::MemoryCeiling::device(arguments.vram);
+        let budget = ceiling.bytes_on(available, total).expect("a ceiling");
+        let host_of = |unified: bool, mapped_cost: u64| ScriptedHost {
+            ceiling: Some((ceiling, budget, available, total, 0)),
+            reports: |_| unified_reports_of(40 << 30, 48 << 30, 160_776_192),
+            unified,
+            drafter: std::cell::Cell::new(0),
+            slope: std::cell::Cell::new(None),
+            ram: Some(
+                memory_ceiling::RamState::new(
+                    memory_ceiling::MemoryCeiling::ram(arguments.ram),
+                    Some(available),
+                    Some(total),
+                )
+                .expect("a RAM ceiling"),
+            ),
+            host_free: Some(available),
+            image: std::cell::Cell::new(0),
+            aside: std::cell::Cell::new(0),
+            one_budget: true,
+            seat_ring: std::cell::Cell::new(0),
+            roles: &[],
+            mapped_cost,
+        };
+        let p = |host: &ScriptedHost| {
+            let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
+            shape.recurrence_present = 0;
+            let model = std::rc::Rc::new(ScriptedModel {
+                shape,
+                weights: 4 * GIB,
+            });
+            let need = PlanNeed::serving(&arguments, 4096).expect("a serving need");
+            let planned = one_model_plan(
+                &arguments,
+                host,
+                &[(&arguments.models[0], false, model)],
+                1,
+                true,
+                &need,
+            )
+            .expect("the dense model plans whole");
+            match planned.0 {
+                KvPoolSize::FitBudget(p) => p,
+                pool => panic!("a one-budget pool: {pool:?}"),
+            }
+        };
+        // (the discrete card first, so a charge leaking to it fails here, not in the unified half)
+        assert_eq!(
+            p(&host_of(false, SM121A)),
+            p(&host_of(false, 0)),
+            "a discrete card's P was charged for what it maps"
+        );
+        let uncharged = p(&host_of(true, 0));
+        let charged = p(&host_of(true, SM121A));
+        let beside = budget - uncharged;
+        let expected = memory_ceiling::pool_beside_its_mapped_charge(
+            uncharged - memory_ceiling::mapped_host_charge(true, SM121A, beside),
+            SM121A,
+        );
+        assert_eq!(charged, expected, "one memory's P is not the mapped solve");
+        assert!(charged < uncharged, "one memory's P was not cut");
+        assert!(
+            beside + charged + memory_ceiling::mapped_host_charge(true, SM121A, beside + charged)
+                <= budget,
+            "the charged plan stands over its budget"
+        );
+        // (and the solve is the largest: a byte more of `P` and its charge pass the room)
+        let room = uncharged - memory_ceiling::mapped_host_charge(true, SM121A, beside);
+        assert!(
+            charged + 1 + memory_ceiling::mapped_host_charge(true, SM121A, charged + 1) > room,
+            "P is not the largest the room holds"
         );
     }
 
@@ -29945,6 +30119,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let window = unified_reports_of(40 << 30, 48 << 30, 160_776_192)
             .window()
@@ -30055,6 +30230,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -30281,6 +30457,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape,
@@ -30675,6 +30852,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         let model = std::rc::Rc::new(ScriptedModel {
@@ -30838,6 +31016,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(ring),
             roles: &[],
+            mapped_cost: 0,
         };
         let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         shape.recurrence_present = 0;
@@ -30908,6 +31087,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let mut shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         shape.recurrence_present = 0;
@@ -31030,6 +31210,7 @@ mod ",
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
                 roles,
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape,
@@ -31149,6 +31330,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles,
+            mapped_cost: 0,
         };
         let readings = |roles: &'static [u32], stores: &[u64]| {
             precision::set_move_pool(0);
@@ -31257,6 +31439,7 @@ mod ",
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             memory_ceiling::clear_store_defaults();
             let model = std::rc::Rc::new(ScriptedModel {
@@ -31378,6 +31561,7 @@ mod ",
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -31452,6 +31636,7 @@ mod ",
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -31773,6 +31958,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -31839,6 +32025,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let plan = |need: &PlanNeed| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -31910,6 +32097,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let plan = |host: &ScriptedHost, weights: u64| {
             let model = std::rc::Rc::new(ScriptedModel {
@@ -32037,6 +32225,7 @@ mod ",
                 one_budget: false,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -32124,6 +32313,7 @@ mod ",
             one_budget: true,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let model = std::rc::Rc::new(ScriptedModel {
             shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -32205,6 +32395,7 @@ mod ",
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),
@@ -32400,6 +32591,7 @@ mod ",
             one_budget: false,
             seat_ring: std::cell::Cell::new(0),
             roles: &[],
+            mapped_cost: 0,
         };
         let shape = crate::backend::drafter_sizing_tests::qwen38_27b();
         let manifest = [0_u8; 4];
@@ -36472,6 +36664,7 @@ fn one_budget_applies(",
                 one_budget: true,
                 seat_ring: std::cell::Cell::new(0),
                 roles: &[],
+                mapped_cost: 0,
             };
             let model = std::rc::Rc::new(ScriptedModel {
                 shape: crate::backend::drafter_sizing_tests::qwen38_27b(),

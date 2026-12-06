@@ -4101,6 +4101,9 @@ pub(crate) trait PlanReadings {
     fn process_overhead_charged(&self, ordinal: u64) -> u64;
     /// [`PluginHost::unified_card`].
     fn unified_card(&self, ordinal: u64) -> bool;
+    /// **The row of `backend::MAPPED_HOST_COST_BY_TARGET` for card `ordinal`** ([`crate::backend::mapped_host_cost`]): bytes
+    /// the host's kernel holds a 4 KiB page a one-memory device maps, zero none.
+    fn mapped_host_cost(&self, ordinal: u64) -> u64;
     /// [`PluginHost::read_the_loading_card_under_the_ceiling`].
     ///
     /// # Errors
@@ -4196,6 +4199,9 @@ impl PlanReadings for PluginHost {
     }
     fn unified_card(&self, ordinal: u64) -> bool {
         Self::unified_card(self, ordinal)
+    }
+    fn mapped_host_cost(&self, ordinal: u64) -> u64 {
+        crate::backend::mapped_host_cost(self.chosen, ordinal)
     }
     fn read_the_loading_card_under_the_ceiling(&self) -> io::Result<()> {
         Self::read_the_loading_card_under_the_ceiling(self)

@@ -616,6 +616,55 @@ pub(crate) fn integer_decode_on(arch: &str, os: &str) -> bool {
     target_row(INTEGER_DECODE_BY_TARGET, arch, os)
 }
 
+/// **What the host's kernel holds for every byte a one-memory device maps, a table keyed by backend and target**: the
+/// bytes charged for each [`MAPPED_HOST_COST_PAGE`] bytes the device maps (its weights, its working set, `P` and any store
+/// it maps), inside the one budget beside the process's own memory (the owner's "charge it to the budget" of 2026-12-06,
+/// `decisions/ADR-0067-amendment-2026-12-06-one-memory-charges-the-process.md`). Read only where the loading card's memory
+/// is the host's own ([`crate::memory_ceiling::mapped_host_charge`]); a discrete card is charged nothing whatever its row.
+///
+/// - `("nvidia", "sm121a")`: 75 bytes a 4,096-byte page (1.831 %). On the GB10 the 31B Gemma 4 started at four ceilings
+///   (38.16, 60.31, 82.45 and 111.98 GB mapped) grew the kernel's `SecPageTables` by 0.1948 % of what was mapped (8 B a
+///   4 KiB page) and its `SUnreclaim` by 1.609 % (about 66 B a page), 1.804 % (73.9 B a page) together, through zero
+///   (intercepts −1.4 and −80.8 MB, worst residuals 1.5 and 15.7 MB); the row is that figure rounded up to the next whole
+///   byte a page and one more (`evidence/TF-P02-104/gb10-mapped-host-cost-20261206.md`).
+///
+/// The Apple GPU and the CPU have no row until a start of theirs measures one; sm_86 and sm_89 are discrete cards.
+const MAPPED_HOST_COST_BY_TARGET: &[(&str, &str, u64)] = &[("nvidia", "sm121a", 75)];
+
+/// The mapped bytes a row of [`MAPPED_HOST_COST_BY_TARGET`] charges its bytes for: a 4 KiB page.
+pub(crate) const MAPPED_HOST_COST_PAGE: u64 = 4096;
+
+/// The row of [`MAPPED_HOST_COST_BY_TARGET`] for `backend` (its table word: `nvidia`, `amd`, `apple-gpu`, `cpu`) on
+/// `target` (NVIDIA's `Target::key`), in bytes a [`MAPPED_HOST_COST_PAGE`]; zero for a pair it does not list.
+pub(crate) fn mapped_host_cost_of(backend: &str, target: Option<&str>) -> u64 {
+    MAPPED_HOST_COST_BY_TARGET
+        .iter()
+        .find(|(word, listed, _)| *word == backend && Some(*listed) == target)
+        .map_or(0, |(.., bytes)| *bytes)
+}
+
+/// **The row of [`MAPPED_HOST_COST_BY_TARGET`] for `card`** (its physical id; NVIDIA's from the driver's compute capability
+/// of that card's CUDA ordinal, [`nvidia_driver_ordinal`], read as [`graph_target`] reads it), zero on every backend with
+/// no row and where the capability cannot be read.
+pub(crate) fn mapped_host_cost(backend: Backend, card: u64) -> u64 {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() {
+        return mapped_host_cost_of(
+            "nvidia",
+            nvidia_driver_ordinal(card)
+                .and_then(|ordinal| {
+                    tenta_backend_nvidia::driver::Driver::load()
+                        .and_then(|driver| driver.compute_capability(ordinal))
+                        .ok()
+                })
+                .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+                .map(tenta_backend_nvidia::kernel::Target::key),
+        );
+    }
+    let _ = (backend, card);
+    0
+}
+
 /// Whether `table` lists `arch` on `os` as on: a row is its architecture's on its own system alone.
 fn target_row(table: &[(&str, &str, bool)], arch: &str, os: &str) -> bool {
     table
@@ -1664,7 +1713,8 @@ pub(crate) fn nvidia_target_keys() -> Vec<&'static str> {
 /// - **NVIDIA on a unified card (the GB10)**: nothing of the device is in `VmRSS` (the driver's count rose by
 ///   39.8 GB across a load while `VmRSS` fell: the weights, the pool and the context are the driver's kernel-side
 ///   pages) and the weight file is read, not mapped (`RssFile` 31 to 53 MiB). So the remainder is
-///   `VmRSS - image in flight`: 291 MiB at the plan with DFlash 2, within about 10 MiB across three starts.
+///   the process's own memory ([`process_resident_bytes`]) less the image in flight: 291 MiB at the plan with DFlash 2 (read
+///   as `VmRSS` then), within about 10 MiB across three starts.
 /// - **The Apple GPU**: the whole device IS inside `phys_footprint` (Metal's buffers, to the megabyte: Bielik 7B's
 ///   8,136 MB beside the device's 8,532,918,272 B) and no weight file is ever mapped (the weights are read into
 ///   Metal buffers; "mapped file" 0 B through a whole load), so the remainder is `phys_footprint - device held -
@@ -1701,16 +1751,24 @@ pub(crate) fn host_bytes_priced_on_device() -> u64 {
     }
 }
 
-/// **This process's resident memory**, where the platform gives it with no setting: `VmRSS` of
-/// `/proc/self/status` on Linux, the physical footprint of `task_info` on an Apple silicon Mac (the Apple GPU
-/// backend's reader); unread elsewhere (the caller then keeps the machine's fall, the larger and conservative
-/// figure, so an unread figure never raises a pool).
+/// **This process's own memory**, where the platform gives it with no setting: `RssAnon` and `VmSwap` of
+/// `/proc/self/status` on Linux, the physical footprint of `task_info` on an Apple silicon Mac (the Apple GPU backend's
+/// reader); unread elsewhere (the caller then keeps the machine's fall, the larger and conservative figure, so an unread
+/// figure never raises a pool). Not `VmRSS` (the AMD coordinator's ruling of 2026-12-06): its file-backed and shared
+/// pages (the binary, mapped files) are the page cache's, which the host takes back under pressure and its available
+/// figure already counts; and a page the kernel swaps out is still the process's own, charged on purpose though it holds
+/// no RAM until it faults back (the conservative side). On the GB10's 31B default start the plan reads nothing swapped
+/// (`RssAnon` 239 MiB against `VmRSS` 266 MiB, one 64 MiB granule less charged); the load then lifts `RssAnon` to about
+/// 36 GB for a while, and at ready the kernel has swapped 1.41 GB of the process out (`RssAnon` 157,720 kB, `VmSwap`
+/// 1,380,492 kB; `evidence/TF-P02-104/raw/gb10-one-memory-charge-20261206/sizes/default/`). No reader on the GB10 takes
+/// the figure after the plan, so that later growth stays uncharged by it
+/// (`decisions/ADR-0067-amendment-2026-12-06-one-memory-charges-the-process.md`).
 pub(crate) fn process_resident_bytes() -> Option<u64> {
     apple_process_footprint().or_else(|| {
         std::fs::read_to_string("/proc/self/status")
             .ok()
             .as_deref()
-            .and_then(vm_rss_of)
+            .and_then(process_memory_of)
             .filter(|bytes| *bytes > 0)
     })
 }
@@ -1742,13 +1800,23 @@ fn apple_process_footprint() -> Option<u64> {
     }
 }
 
-/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes.
-fn vm_rss_of(status: &str) -> Option<u64> {
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
-    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    kib.checked_mul(1024)
+/// **The process's own memory of a `/proc/<pid>/status` text**, in bytes: its `RssAnon` line plus its `VmSwap` line (a
+/// text without `VmSwap` swaps nothing), `None` without a readable `RssAnon`, with an unreadable `VmSwap`, or past `u64`.
+fn process_memory_of(status: &str) -> Option<u64> {
+    let kib_of = |key: &str| -> Option<Option<u64>> {
+        match status.lines().find_map(|line| line.strip_prefix(key)) {
+            None => Some(None),
+            Some(line) => line
+                .trim()
+                .strip_suffix("kB")
+                .and_then(|number| number.trim().parse::<u64>().ok())
+                .and_then(|kib| kib.checked_mul(1024))
+                .map(Some),
+        }
+    };
+    let resident = kib_of("RssAnon:")??;
+    let swapped = kib_of("VmSwap:")?.unwrap_or(0);
+    resident.checked_add(swapped)
 }
 
 /// **Whether `backend` runs a drafter beside a target whose weights stream from disk**, for a target of `shape`: the Apple
@@ -4168,6 +4236,33 @@ mod tests {
         assert!(target_row(&apple, "aarch64", "macos"));
     }
 
+    /// **The mapped host cost is sm_121a's alone, at 75 bytes a 4 KiB page** (`MAPPED_HOST_COST_BY_TARGET`, the coordinator's
+    /// ruling of 2026-12-06 on the GB10's four sizes, which measured 73.9 bytes a page): no other NVIDIA target, no unread
+    /// target, no other backend has a row, and the row is at least the measured rate.
+    ///
+    /// **Mutations caught:** the target not compared (sm_86 answers 75); the backend not compared (`amd` on `sm121a`
+    /// answers 75); a row below the measured 1.804 %.
+    #[test]
+    fn the_mapped_host_cost_is_sm121as_alone() {
+        use super::{MAPPED_HOST_COST_PAGE, mapped_host_cost_of};
+        assert_eq!(mapped_host_cost_of("nvidia", Some("sm121a")), 75);
+        for target in [Some("sm86"), Some("sm89"), None] {
+            assert_eq!(mapped_host_cost_of("nvidia", target), 0, "{target:?}");
+        }
+        for backend in ["amd", "apple-gpu", "cpu"] {
+            assert_eq!(mapped_host_cost_of(backend, Some("sm121a")), 0, "{backend}");
+            assert_eq!(mapped_host_cost_of(backend, None), 0, "{backend}");
+        }
+        // the measured slope, 1.8036 % (SecPageTables 0.1948 % and SUnreclaim 1.609 %), is under the row
+        assert!(
+            mapped_host_cost_of("nvidia", Some("sm121a")) * 1_000_000
+                >= 18_036 * MAPPED_HOST_COST_PAGE
+        );
+        // and a build's own backend reads no row but where the driver names sm_121a (the CPU never does)
+        assert_eq!(super::mapped_host_cost(super::Backend::Cpu, 1), 0);
+        assert_eq!(super::mapped_host_cost(super::Backend::Amd, 1), 0);
+    }
+
     /// **A graph's target is NVIDIA's alone**: no other realization reads a target (nor the driver), whatever card it names.
     /// The keys themselves are `Target::key`'s, held by the NVIDIA crate's own test.
     ///
@@ -5461,20 +5556,51 @@ pub(crate) mod drafter_sizing_tests {
         );
     }
 
-    /// **The process's resident figure is read off the status text, and anything else is unread** (design B): the
-    /// GB10's own line at its first report, a text without the line, a line in another unit, and a number that
-    /// does not fit.
+    /// **The process's own memory is read off the status text, anonymous and swapped, and anything else is unread**
+    /// (design B; `RssAnon` and `VmSwap` since 2026-12-06): the GB10's own line at its first report, the 31B's default
+    /// start at ready with 1.41 GB swapped (one run's three figures), a text without `VmSwap`, a text without `RssAnon`, a line in another unit, and numbers that do not
+    /// fit.
     ///
-    /// **Mutation.** Read the figure as bytes: the GB10's 2,409 MiB reads as 2.4 MB.
+    /// **Mutation.** Leave `VmSwap` out: the 31B's start at ready reads 162 MB where the process holds 1.57
+    /// GB. Read `VmRSS`: the
+    /// binary's and mapped files' pages count as the process's. Read the figure as bytes: 2,340 MiB reads as 2.3 MB.
     #[test]
-    fn the_processes_resident_figure_is_read_off_its_status_text() {
-        let status =
-            "Name:\ttenta\nVmPeak:\t 9000000 kB\nVmRSS:\t 2466816 kB\nRssAnon:\t 2396160 kB\n";
-        assert_eq!(super::vm_rss_of(status), Some(2_466_816 * 1024));
-        assert_eq!(super::vm_rss_of("Name:\ttenta\nVmPeak:\t 1 kB\n"), None);
-        assert_eq!(super::vm_rss_of("VmRSS:\t 12 mB\n"), None);
-        assert_eq!(super::vm_rss_of("VmRSS:\t 99999999999999999999 kB\n"), None);
-        assert_eq!(super::vm_rss_of("VmRSS:\t 18446744073709551615 kB\n"), None);
+    fn the_processes_own_memory_is_read_off_its_status_text() {
+        let status = "Name:\ttenta\nVmPeak:\t 9000000 kB\nVmRSS:\t 2466816 kB\nRssAnon:\t 2396160 kB\nVmSwap:\t 0 kB\n";
+        assert_eq!(super::process_memory_of(status), Some(2_396_160 * 1024));
+        let swapped =
+            "Name:\ttenta\nVmRSS:\t 206764 kB\nRssAnon:\t 157720 kB\nVmSwap:\t 1380492 kB\n";
+        assert_eq!(
+            super::process_memory_of(swapped),
+            Some((157_720 + 1_380_492) * 1024)
+        );
+        assert_eq!(
+            super::process_memory_of("RssAnon:\t 12 kB\n"),
+            Some(12 * 1024)
+        );
+        assert_eq!(
+            super::process_memory_of("Name:\ttenta\nVmRSS:\t 1 kB\n"),
+            None
+        );
+        assert_eq!(super::process_memory_of("RssAnon:\t 12 mB\n"), None);
+        assert_eq!(
+            super::process_memory_of("RssAnon:\t 12 kB\nVmSwap:\t 3 mB\n"),
+            None
+        );
+        assert_eq!(
+            super::process_memory_of("RssAnon:\t 99999999999999999999 kB\n"),
+            None
+        );
+        assert_eq!(
+            super::process_memory_of("RssAnon:\t 18446744073709551615 kB\n"),
+            None
+        );
+        assert_eq!(
+            super::process_memory_of(
+                "RssAnon:\t 18014398509481983 kB\nVmSwap:\t 18014398509481983 kB\n"
+            ),
+            None
+        );
     }
 
     #[test]

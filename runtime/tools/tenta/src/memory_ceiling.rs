@@ -637,6 +637,71 @@ pub(crate) fn process_charged_noted() -> Option<u64> {
     PROCESS_CHARGED.lock().ok().and_then(|noted| *noted)
 }
 
+/// **What the host's kernel is charged inside the one budget for `mapped` bytes a one-memory device maps**, at `rate` bytes
+/// a [`crate::backend::MAPPED_HOST_COST_PAGE`] (the row of `backend::MAPPED_HOST_COST_BY_TARGET`, zero none): the page
+/// tables and the unreclaimable slab the driver's mappings hold in host memory, rounded up to a whole byte. Zero on a
+/// discrete card (`one_memory` false), whose mappings are its own memory's.
+pub(crate) const fn mapped_host_charge(one_memory: bool, rate: u64, mapped: u64) -> u64 {
+    if !one_memory || rate == 0 {
+        return 0;
+    }
+    let page = crate::backend::MAPPED_HOST_COST_PAGE as u128;
+    let charge = (mapped as u128 * rate as u128).div_ceil(page);
+    if charge > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        charge as u64
+    }
+}
+
+/// **The pool that fits `room` with its own mapping's charge beside it**: the largest `P` with `P + ⌈P·rate/page⌉ ≤ room`,
+/// `P = ⌊room·page / (page + rate)⌋` ([`mapped_host_charge`]'s rate, `room` what the one budget leaves `P` and its charge
+/// once every other part and its charge are placed). `room` itself where the rate is zero.
+pub(crate) const fn pool_beside_its_mapped_charge(room: u64, rate: u64) -> u64 {
+    if rate == 0 {
+        return room;
+    }
+    let page = crate::backend::MAPPED_HOST_COST_PAGE as u128;
+    // (at most `room`, so it fits a u64)
+    (room as u128 * page / (page + rate as u128)) as u64
+}
+
+/// **The one budget's pool cap on a one-memory device with the kernel's charge for what the device maps**: the cap
+/// ([`unified_pool_cap`], `cap`) less the charge for `mapped_beside` (every byte the budget holds beside `P` but the
+/// process's own memory), then `P` beside its own charge ([`pool_beside_its_mapped_charge`]). `cap` itself where the rate
+/// is zero or the device is a discrete card.
+pub(crate) const fn cap_beside_the_mapped_charge(
+    cap: u64,
+    one_memory: bool,
+    rate: u64,
+    mapped_beside: u64,
+) -> u64 {
+    if !one_memory {
+        return cap;
+    }
+    pool_beside_its_mapped_charge(
+        cap.saturating_sub(mapped_host_charge(true, rate, mapped_beside)),
+        rate,
+    )
+}
+
+/// What the latest plan charged for the kernel's part of what a one-memory device maps ([`mapped_host_charge`] over the
+/// device's parts, the stores it maps and `P`).
+static MAPPED_HOST_CHARGED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// **Notes the plan's charge for what the one-memory device maps**, for the warm-up's check, which prints it beside the
+/// host-only part it measures.
+pub(crate) fn note_mapped_host_charged(bytes: u64) {
+    if let Ok(mut noted) = MAPPED_HOST_CHARGED.lock() {
+        *noted = Some(bytes);
+    }
+}
+
+/// What [`note_mapped_host_charged`] kept: `None` before any plan.
+pub(crate) fn mapped_host_charged_noted() -> Option<u64> {
+    MAPPED_HOST_CHARGED.lock().ok().and_then(|noted| *noted)
+}
+
 /// **The overhead the first reading charges as held** (the GB10's double count of 2026-11-13): what
 /// the device probe saw the process cost past its allocations (`probed`, a CUDA context), less what
 /// the backend's working-set answer already prices of it (`priced`, NVIDIA's per-architecture
@@ -2042,6 +2107,27 @@ pub(crate) const fn unified_held_after_the_warm_up(
     (held, host_only)
 }
 
+/// **How far the warm-up's holding stands over the device ceiling** (S3, a named check): `on_device` (the holding beside
+/// the pool and `P`) and, on one memory, `host` = `(host_only, priced)`: the host-only part as measured and what the plan
+/// charged for it inside the one budget (the process's own memory, [`one_memory_process_charge`], and the kernel's part of
+/// what the device maps, [`mapped_host_charge`]). The larger of the two is counted: the kernel's slab and page tables are
+/// in the machine's fall, so a measured `host_only` may already hold the charge, which is never counted twice; and a
+/// smaller reading is still charged as planned (the process's own figure holds no kernel memory, and the machine's fall
+/// can hide the kernel's growth behind what the load's transient swapped out: the 31B's served start read 77 MB of
+/// `host_only` at the warm-up while the kernel's slab and page tables grew by 1.77 GB, the review of 5d83dd9b4). `None` on a discrete card.
+pub(crate) const fn warm_up_over_ceiling(
+    ceiling: u64,
+    on_device: u64,
+    host: Option<(u64, u64)>,
+) -> u64 {
+    let beside = match host {
+        Some((measured, priced)) if measured > priced => measured,
+        Some((_, priced)) => priced,
+        None => 0,
+    };
+    on_device.saturating_add(beside).saturating_sub(ceiling)
+}
+
 /// Whether the remainder of the RAM line was read from the process's own figure, and if so whether the device is
 /// inside that figure ([`note_process_figure`]).
 static PROCESS_FIGURE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
@@ -3116,6 +3202,108 @@ mod tests {
             uncharged - unified_pool_cap(budget, device_parts, host_parts + charge),
             charge
         );
+    }
+
+    /// **The kernel's charge for what a one-memory device maps, and the pool beside its own charge** (the coordinator's
+    /// ruling of 2026-12-06, `backend::MAPPED_HOST_COST_BY_TARGET`): the charge is `⌈mapped·rate/4096⌉`, nothing on a
+    /// discrete card or at a zero rate; `P` is the largest pool with `P + ⌈P·rate/4096⌉ ≤ room` at every room tried
+    /// (exact pages, one byte past a page, the 31B's room, zero, the largest `u64`), and the room itself at a zero rate.
+    ///
+    /// **Mutations caught:** round the charge down (a 4,096-byte page at 75 charges 75, one byte more 76: the second
+    /// fails); solve `P = room − charge(room)` (not the largest); charge a discrete card.
+    #[test]
+    fn the_mapped_charge_and_the_pool_beside_it_are_exact() {
+        assert_eq!(mapped_host_charge(true, 75, 4096), 75);
+        assert_eq!(mapped_host_charge(true, 75, 4097), 76);
+        assert_eq!(mapped_host_charge(true, 75, 0), 0);
+        assert_eq!(mapped_host_charge(true, 0, 1 << 40), 0);
+        assert_eq!(mapped_host_charge(false, 75, 1 << 40), 0);
+        assert_eq!(
+            mapped_host_charge(true, 75, u64::MAX),
+            u64::MAX / 4096 * 75 + 75
+        );
+        for room in [0, 1, 4096, 4171, 4172, 91_731_223_537, 1 << 40, u64::MAX] {
+            let p = pool_beside_its_mapped_charge(room, 75);
+            assert!(
+                u128::from(p) + u128::from(mapped_host_charge(true, 75, p)) <= u128::from(room),
+                "P {p} and its charge pass the room {room}"
+            );
+            assert!(
+                u128::from(p) + 1 + u128::from(mapped_host_charge(true, 75, p + 1))
+                    > u128::from(room),
+                "P {p} is not the largest the room {room} holds"
+            );
+            assert_eq!(pool_beside_its_mapped_charge(room, 0), room);
+        }
+        assert_eq!(
+            cap_beside_the_mapped_charge(1 << 40, false, 75, 1 << 40),
+            1 << 40
+        );
+        assert_eq!(
+            cap_beside_the_mapped_charge(1 << 40, true, 0, 1 << 40),
+            1 << 40
+        );
+    }
+
+    /// **The 31B Gemma 4's default start on the GB10, charged for what its card maps** (the coordinator's ruling of
+    /// 2026-12-06; the start of `evidence/TF-P02-104/raw/gb10-one-memory-charge-20261206/31b-default-meminfo/`, its plan
+    /// `vram_ceiling=113381314560`, `p=92114486784`, the process charged 335,544,320, `weights_kept=17645174784`,
+    /// `working_set=2060279808` and 1 MiB held, so 1,560,324,608 of host parts beside them; its warm-up read
+    /// `over_ceiling=528078336` with `held_nonpool=19711655936` and `host_only=2083250176`): at sm_121a's 75 bytes a 4 KiB
+    /// page the charge beside `P` is 383,263,247, `P` 90,081,776,937 (2,032,709,847 less), the whole charge 2,032,709,847,
+    /// and the budget closes to the byte; the warm-up's sum of the holding beside the pool, `P` and the larger of the
+    /// measured host-only part (at the old, larger `P`) and the two charges stands 1,219,627,520 under the ceiling.
+    ///
+    /// **Mutations caught:** charge nothing for `P` itself (P is 91,731,223,537); count the measured host-only part and
+    /// the charges both in the warm-up (over by 863,622,656); charge a discrete card.
+    #[test]
+    fn the_31b_default_start_is_charged_for_what_its_card_maps() {
+        const BUDGET: u64 = 113_381_314_560;
+        const OLD_P: u64 = 92_114_486_784;
+        const PROCESS: u64 = 335_544_320;
+        const DEVICE_PARTS: u64 = 17_645_174_784 + 2_060_279_808 + 1_048_576;
+        const HOST_PARTS: u64 = BUDGET - OLD_P - DEVICE_PARTS;
+        const SM121A: u64 = 75;
+        assert_eq!(HOST_PARTS, 1_560_324_608);
+        let cap = unified_pool_cap(BUDGET, DEVICE_PARTS, HOST_PARTS);
+        assert_eq!(cap, OLD_P, "the uncharged plan is the start's");
+        let beside = DEVICE_PARTS + HOST_PARTS - PROCESS;
+        assert_eq!(mapped_host_charge(true, SM121A, beside), 383_263_247);
+        let p = cap_beside_the_mapped_charge(cap, true, SM121A, beside);
+        assert_eq!(p, 90_081_776_937);
+        let charge = mapped_host_charge(true, SM121A, beside + p);
+        assert_eq!(charge, 2_032_709_847);
+        assert_eq!(
+            DEVICE_PARTS + HOST_PARTS + p + charge,
+            BUDGET,
+            "the budget closes"
+        );
+        // a discrete card keeps the uncharged cap
+        assert_eq!(
+            cap_beside_the_mapped_charge(cap, false, SM121A, beside),
+            OLD_P
+        );
+        // the warm-up: the start read 528,078,336 over; charged, it is under
+        let (held_nonpool, host_only) = (19_711_655_936_u64, 2_083_250_176_u64);
+        assert_eq!(
+            warm_up_over_ceiling(BUDGET, held_nonpool + OLD_P, Some((host_only, PROCESS))),
+            528_078_336
+        );
+        assert_eq!(
+            warm_up_over_ceiling(
+                BUDGET,
+                held_nonpool + p,
+                Some((host_only, PROCESS + charge))
+            ),
+            0
+        );
+        assert_eq!(
+            BUDGET - (held_nonpool + p + PROCESS + charge),
+            1_219_627_520,
+            "the charged holding's room under the ceiling"
+        );
+        // and a discrete card counts no host part
+        assert_eq!(warm_up_over_ceiling(BUDGET, held_nonpool + OLD_P, None), 0);
     }
 
     /// **A unified device's context and what it holds since the start are counted once** (the GB10 at

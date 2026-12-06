@@ -4846,25 +4846,36 @@ fn warm_the_pool(
                 None,
             ),
         };
-        // **on one memory the process's own memory is under the ceiling too** (the owner, 2026-12-06): the plan charged it
-        // beside `P` (`charged`, [`crate::memory_ceiling::one_memory_process_charge`]), so the check counts what it holds
-        // now, `host_only`, and names what it grew past the charge (`unpriced`); a discrete card counts none
+        // **on one memory the process's own memory and the kernel's part of what the device maps are under the ceiling
+        // too** (the owner, 2026-12-06): the plan charged them beside `P` (`charged`,
+        // [`crate::memory_ceiling::one_memory_process_charge`]; `mapped_host_charge`,
+        // [`crate::memory_ceiling::mapped_host_charge`]), and both stand in the host's fall the device does not show,
+        // `host_only`, so the check counts the larger of that holding and the two charges
+        // ([`crate::memory_ceiling::warm_up_over_ceiling`]) and names what the holding grew past them (`unpriced`); a
+        // discrete card counts none
         let charged = crate::memory_ceiling::process_charged_noted().unwrap_or(0);
-        let over = held_nonpool
-            .saturating_add(p)
-            .saturating_add(host_only.unwrap_or(0))
-            .saturating_sub(ceiling);
+        let mapped_charged = crate::memory_ceiling::mapped_host_charged_noted().unwrap_or(0);
+        let over = crate::memory_ceiling::warm_up_over_ceiling(
+            ceiling,
+            held_nonpool.saturating_add(p),
+            host_only.map(|bytes| (bytes, charged.saturating_add(mapped_charged))),
+        );
         if over > 0 || host_only.is_some_and(|bytes| bytes > 0) {
             println!(
                 "tenta serve pool_warmup over_ceiling={over} p={p} held_nonpool={held_nonpool} transient={} ceiling={ceiling} \
-                 model={name} free_before={} free_after={free1} mapped_after={mapped1} host_only={} charged={} unpriced={}",
+                 model={name} free_before={} free_after={free1} mapped_after={mapped1} host_only={} charged={} \
+                 mapped_host_charge={} unpriced={}",
                 transient.unwrap_or(0),
                 figure(before, |(free, _)| free),
                 host_only.map_or_else(|| "-".to_owned(), |bytes| bytes.to_string()),
                 host_only.map_or_else(|| "-".to_owned(), |_| charged.to_string()),
+                host_only.map_or_else(|| "-".to_owned(), |_| mapped_charged.to_string()),
                 host_only.map_or_else(
                     || "-".to_owned(),
-                    |bytes| bytes.saturating_sub(charged).to_string()
+                    |bytes| bytes
+                        .saturating_sub(charged)
+                        .saturating_sub(mapped_charged)
+                        .to_string()
                 ),
             );
         }
