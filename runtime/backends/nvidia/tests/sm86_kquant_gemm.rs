@@ -740,6 +740,20 @@ fn the_decode_tiling_by_row_count_gives_a_row_the_same_bits_alone_and_in_a_step_
     check_product(&card, &map, Kq::Q6, 4096, 32_128, &[17, 32], 53);
 }
 
+/// **The long narrow decode products a hybrid takes chained on sm_86 answer the definition's bits** (`kquant_chained`:
+/// at most 160 tiles of a contraction of 4,096 or more for at most eight tokens): Qwen3.5 4B's feed-forward down products
+/// (Q4_K and Q6_K, 9216 -> 2560) and its recurrent output product (Q5_K, 4096 -> 2560), and a 6144 -> 2048 product, under
+/// every tiling and the chained kernels, a row alone and in its step.
+#[test]
+#[ignore = "opens card 0"]
+fn the_long_narrow_decode_products_are_the_definitions_bits_under_every_kernel() {
+    let (card, map) = open_card();
+    check_product(&card, &map, Kq::Q4, 9216, 2560, &[1, 3, 8], 61);
+    check_product(&card, &map, Kq::Q6, 9216, 2560, &[1, 3, 8], 62);
+    check_product(&card, &map, Kq::Q5, 4096, 2560, &[1, 3, 8], 63);
+    check_product(&card, &map, Kq::Q4, 6144, 2048, &[1, 8], 64);
+}
+
 #[test]
 #[ignore = "opens card 0"]
 fn the_q6k_product_is_the_definitions_bits_and_row_invariant() {

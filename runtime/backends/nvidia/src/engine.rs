@@ -1031,9 +1031,50 @@ const KQ_CHAIN_TILES: u32 = 128;
 /// The warps a block of a chained K-quant product.
 const KQ_CHAIN_WARPS: u32 = 4;
 
-/// Whether a K-quant product of `n` rows for `m` tokens takes the chained kernel.
-const fn kquant_chained(n: u32, m: u32) -> bool {
-    m <= 16 && n / 16 < KQ_CHAIN_TILES
+/// **The long narrow decode products a card chains** ([`kquant_chained`]): the most 16-row tiles, the least contraction
+/// of a Q4_K product and the least of a Q5_K or Q6_K one; `None` for a card where none was measured.
+#[derive(Clone, Copy)]
+struct LongChainCut {
+    tiles: u32,
+    k_q4k: u32,
+    k: u32,
+}
+
+/// [`LongChainCut`] of each target: sm_86 alone was measured.
+const fn long_chain_cut(target: Target) -> Option<LongChainCut> {
+    match target {
+        Target::Sm86 => Some(LongChainCut {
+            tiles: 160,
+            k_q4k: 6144,
+            k: 4096,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether a K-quant product of `kind`, `k` by `n` rows, for `m` tokens takes the chained kernel on `target`: a product
+/// narrower than [`KQ_CHAIN_TILES`] tiles for at most sixteen tokens; and where the target has a [`long_chain_cut`], one
+/// of at most eight tokens and the cut's tiles whose contraction is long, where a tile's walk over `k` sets the time
+/// (sm_86: 160 tiles, `k` of 6,144 or more, 4,096 or more for Q5_K and Q6_K; an RTX 3090, 50 launches each, chained
+/// against `r2_g1`: Q4_K 9216 -> 2560 one
+/// row 27.8 -> 20.5 us, eight 30.0 -> 25.2; Q6_K the same 33.3 -> 26.1 and 34.1 -> 30.4; Q5_K 4096 -> 2560 15.1 -> 12.0
+/// and 15.8 -> 13.7; Q4_K 6144 -> 2048 18.9 -> 12.7 and 19.9 -> 15.8; not Q4_K 4096 -> 2560, 10.4 both and eight rows
+/// 11.9 -> 12.7; not sixteen rows, nor 5,120 rows; `evidence/TF-P02-104/nvidia-decode-products-20261206.md`). Every
+/// kernel answers the same bits.
+const fn kquant_chained(target: Target, kind: WeightKind, k: u32, n: u32, m: u32) -> bool {
+    let tiles = n / 16;
+    if m <= 16 && tiles < KQ_CHAIN_TILES {
+        return true;
+    }
+    let Some(cut) = long_chain_cut(target) else {
+        return false;
+    };
+    let least = if matches!(kind, WeightKind::Q4K) {
+        cut.k_q4k
+    } else {
+        cut.k
+    };
+    m <= 8 && tiles <= cut.tiles && k >= least
 }
 
 /// Head rows from which a BF16 head runs `bf16_gemm_g4` over its input rounded once (`round_rows_bf16`), the same
@@ -7174,7 +7215,7 @@ impl Engine {
         let product_from = |w: &Mxfp4, out: &DeviceBuffer, from_silu: bool, rows: u32| -> R<()> {
             let m = rows;
             if matches!(w.kind, WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K) {
-                if kquant_chained(w.n, m) {
+                if kquant_chained(target_of(&self.card)?, w.kind, w.k, w.n, m) {
                     // too few tiles to fill the card: the warps of a block share a tile's stages, chained in stage order
                     let kernel = &kernels.kq_chain[match w.kind {
                         WeightKind::Q4K => 0,
@@ -10724,9 +10765,25 @@ mod tests {
 
     #[test]
     fn narrow_decode_products_take_the_chained_kernel() {
-        assert!(kquant_chained(1024, 1) && kquant_chained(1024, 16));
-        assert!(!kquant_chained(1024, 17));
-        assert!(kquant_chained(2032, 16) && !kquant_chained(2048, 16));
+        let chained = kquant_chained;
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            assert!(chained(target, WeightKind::Q4K, 2560, 1024, 1));
+            assert!(chained(target, WeightKind::Q4K, 2560, 1024, 16));
+            assert!(!chained(target, WeightKind::Q4K, 2560, 1024, 17));
+            assert!(chained(target, WeightKind::Q4K, 2560, 2032, 16));
+            assert!(!chained(target, WeightKind::Q4K, 2560, 2048, 16));
+        }
+        // a long contraction of at most 160 tiles for at most eight tokens, on sm_86 only
+        assert!(chained(Target::Sm86, WeightKind::Q4K, 9216, 2560, 1));
+        assert!(chained(Target::Sm86, WeightKind::Q6K, 9216, 2560, 8));
+        assert!(chained(Target::Sm86, WeightKind::Q5K, 4096, 2560, 8));
+        assert!(chained(Target::Sm86, WeightKind::Q4K, 6144, 2048, 8));
+        assert!(!chained(Target::Sm86, WeightKind::Q4K, 4096, 2560, 1));
+        assert!(!chained(Target::Sm86, WeightKind::Q4K, 9216, 2560, 9));
+        assert!(!chained(Target::Sm86, WeightKind::Q4K, 17408, 5120, 1));
+        assert!(!chained(Target::Sm86, WeightKind::Q4K, 2560, 4096, 1));
+        assert!(!chained(Target::Sm89, WeightKind::Q4K, 9216, 2560, 1));
+        assert!(!chained(Target::Sm121a, WeightKind::Q6K, 9216, 2560, 1));
     }
 
     use super::*;
