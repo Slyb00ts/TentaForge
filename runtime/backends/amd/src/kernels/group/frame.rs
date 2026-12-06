@@ -5,7 +5,7 @@
 //              the gate the last exchange left, the handoff of the next, the slot parity, the
 //              argument blocks published so far, and the all-reduce of a partial (the pair's
 //              two-operand add, the rank tree past it, one-shot or two-shot).
-// Example: frame.all_reduce(&mut road, &mut plan, exchange, frame.next_parity(), output, rows)?;
+// Example: frame.all_reduce(&mut road, &mut plan, (exchange, frame.next_parity()), output, rows)?;
 // =============================================================================
 
 //! **One step's exchanges, whatever engine queues them.** A step is cut into segments: each ends
@@ -116,7 +116,7 @@ pub(crate) fn two_shot_sum(
 
 /// **One step's exchange bookkeeping on one card of a group**, made once every card has met.
 pub(crate) struct GroupFrame {
-    pub(crate) rank: usize,
+    rank: usize,
     /// This card's partial, one exchange slot wide.
     pub(crate) partial: u64,
     /// The rank tree's intermediate sums past a pair, `0` for a pair.
@@ -131,7 +131,7 @@ pub(crate) struct GroupFrame {
     next_block: usize,
     pending_gate: Option<Gate>,
     meeting: Arc<TensorMeeting>,
-    pub(crate) begun: Instant,
+    begun: Instant,
     segments: usize,
     /// **The exchanges this pass has cut so far**, which a receive slot's parity is taken from
     /// ([`slot_parity`]).
@@ -141,7 +141,7 @@ pub(crate) struct GroupFrame {
     /// The first gather signal of the bank (past a pair), `None` for a pair.
     gathers: Option<usize>,
     /// The pass's rows, which a refusal of an arena it outgrows names.
-    pub(crate) width: usize,
+    width: usize,
     /// **What this pass's segments write for remote peers** (ABI 25).
     remote: Option<crate::kernels::remote::RemoteCuts>,
 }

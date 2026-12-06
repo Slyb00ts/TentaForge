@@ -8005,7 +8005,8 @@ pub(crate) fn set_exchange_for_a_test(
     for card in std::iter::once(&mut model.engine).chain(model.stages.iter_mut()) {
         match card {
             resident::ResidentEngine::Mixed(engine) => engine.tensor_set_exchange(choice)?,
-            _ => return Err(std::io::Error::other("not the mixed engine")),
+            resident::ResidentEngine::Dense(engine) => engine.tensor_set_exchange(choice)?,
+            _ => return Err(std::io::Error::other("not a tensor group's engine")),
         }
     }
     Ok(())
