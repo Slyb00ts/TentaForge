@@ -5099,7 +5099,27 @@ fn granule_mismatches(
     Ok(mismatched)
 }
 
+/// **One kernel-forge at a time in a checkout.** `--check` and `--emit` rewrite the shared sources under
+/// `backends/amd/asm`, so two runs at once had one assembler read a source the other was half-way through
+/// writing. Every run holds an exclusive lock on `kernel-forge.lock` in the build directory the binary
+/// lives in (`runtime/target`, the checkout's one build directory), released when the run ends.
+fn checkout_lock() -> io::Result<std::fs::File> {
+    let executable = std::env::current_exe()?;
+    let build = executable
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("the binary lies in no build directory"))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(build.join("kernel-forge.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn run() -> io::Result<()> {
+    let _lock = checkout_lock()?;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
         // **A candidate shape of the Q4_K product, for pricing** (`tenta-backend-amd`'s
