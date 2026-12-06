@@ -569,7 +569,7 @@ fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
 /// of the pool its fill.
 ///
 /// **Mutation caught:** the pitch read as the layer's width, the slot or the head left out of the address, the strides
-/// swapped, or a head's source read at the row's first head.
+/// swapped, a head's source read at the row's first head, or a row's table entry read past its lane's origin.
 #[test]
 #[ignore = "a card"]
 fn the_key_value_write_lands_at_its_place_of_the_pool() {
@@ -578,14 +578,23 @@ fn the_key_value_write_lands_at_its_place_of_the_pool() {
     let mut draw = Draw(0x5eed_1234);
     let (block_positions, blocks, max_blocks) = (16_usize, 6_usize, 4_usize);
     let fill = 0x3c00_u16;
-    let positions: Vec<u32> = vec![0, 17, 33, 47, 5];
+    let positions: Vec<u32> = vec![0, 18, 33, 47, 5];
+    // where each row's table row begins (a ring's dropped blocks): rows 1 and 3 read their entry that many before
+    let origins: Vec<u32> = vec![0, 1, 0, 2, 0];
     let m = positions.len();
     // each row's table: four shuffled blocks of the six
     let table: Vec<u32> = (0..m)
         .flat_map(|row| (0..max_blocks).map(move |b| ((b * 5 + row * 2 + 3) % blocks) as u32))
         .collect();
-    let block_of =
-        |row: usize| table[row * max_blocks + positions[row] as usize / block_positions] as usize;
+    let block_of = |row: usize| {
+        table[row * max_blocks + positions[row] as usize / block_positions - origins[row] as usize]
+            as usize
+    };
+    // no two rows write one place, or the card's order of their writes would decide the pool
+    let places: std::collections::BTreeSet<(usize, u32)> = (0..m)
+        .map(|row| (block_of(row), positions[row] % block_positions as u32))
+        .collect();
+    assert_eq!(places.len(), m, "two rows write one place");
     let halves = |bytes: &[u8]| -> Vec<u16> {
         bytes
             .as_chunks::<2>()
@@ -598,20 +607,15 @@ fn the_key_value_write_lands_at_its_place_of_the_pool() {
         let bytes: Vec<u8> = values.iter().flat_map(|h| h.to_le_bytes()).collect();
         bench.upload(&bytes)
     };
-    let (tb, pb) = (
+    let words = |values: &[u32]| {
         bench.upload(
-            &table
+            &values
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<u8>>(),
-        ),
-        bench.upload(
-            &positions
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        ),
-    );
+        )
+    };
+    let (tb, pb, ob) = (words(&table), words(&positions), words(&origins));
     // (the row's pitch, its layers: (offset, heads, head, head-major))
     type Layer = (usize, usize, usize, bool);
     let cases: [(usize, &[Layer]); 5] = [
@@ -669,6 +673,7 @@ fn the_key_value_write_lands_at_its_place_of_the_pool() {
                     Arg::U32(head_stride as u32),
                     Arg::U32(slot_stride as u32),
                     Arg::U32(max_blocks as u32),
+                    Arg::Ptr(&ob),
                 ],
             );
             for (row, position) in positions.iter().enumerate() {

@@ -557,7 +557,12 @@ pub(crate) fn kv_block_bytes(
             value_bytes_per_block: side,
             key_slack_bytes: 0,
             value_slack_bytes: 0,
-            most_pool_bytes: 0,
+            // the table's blocks at a table block's bytes, every row's both halves: the programs place a block in 64 bits
+            most_pool_bytes: tenta_pool_runtime::table_reach(
+                crate::dense::GEMMA4_BLOCK_OFFSET,
+                &[side],
+                2 * side * rows.rows() as u64,
+            ),
         });
     }
     if is_vision(shape) {

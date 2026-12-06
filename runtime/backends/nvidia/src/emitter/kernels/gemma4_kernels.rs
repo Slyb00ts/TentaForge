@@ -770,10 +770,11 @@ pub fn per_layer_reference(
 }
 
 /// Builds `gemma4_kv_write_f16`, parameters `k, v, k_pool, v_pool, table, positions, head, heads, pitch, head_stride,
-/// slot_stride, max_blocks`: row `r`'s `heads` key and value heads of `head` elements (`f16`, `[m][heads][head]`, as
-/// [`gemma4_head_prep_f32`] writes them) copied bit for bit into the pools at the row's position: element `e` of head `h`
-/// of row `r` to `block * 16 * pitch + (position % 16) * slot_stride + h * head_stride + e`, `block` the row's table
-/// entry `table[r * max_blocks + position / 16]`. A sliding layer's place in a position-major row
+/// slot_stride, max_blocks, origins`: row `r`'s `heads` key and value heads of `head` elements (`f16`,
+/// `[m][heads][head]`, as [`gemma4_head_prep_f32`] writes them) copied bit for bit into the pools at the row's position:
+/// element `e` of head `h` of row `r` to `block * 16 * pitch + (position % 16) * slot_stride + h * head_stride + e`,
+/// `block` the row's table entry `table[r * max_blocks + position / 16 - origins[r]]` (its lane's row begins at
+/// `origins[r]`), the block placed in 64 bits. A sliding layer's place in a position-major row
 /// (`tenta_pool_runtime::KvRows`) is `slot_stride = pitch`, `head_stride = head` (its heads side by side, as the windowed
 /// attention reads them); a full layer filling a whole row is the plain attention's head-major block,
 /// `slot_stride = head`, `head_stride = 16 * head`. One head of a whole row is the same address either way. The host
@@ -798,6 +799,10 @@ pub fn gemma4_kv_write_f16(target: Target) -> Result<PtxKernel, EmitError> {
     ] {
         k.param(name, ArgKind::U32)?;
     }
+    // **a row's table begins at its lane's origin** (ADR-0069 amendment of 2026-12-05, NVIDIA's form): the row writes
+    // position `p` at entry `(p >> 4) - origins[row]`
+    k.param("origins", ArgKind::Ptr)?;
+    let origins = k.ld_param("origins")?;
     let (src_k, src_v, pool_k, pool_v, table, positions) = (
         k.ld_param("k")?,
         k.ld_param("v")?,
@@ -814,10 +819,15 @@ pub fn gemma4_kv_write_f16(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("slot_stride")?,
         k.ld_param("max_blocks")?,
     );
-    let r = regs(&mut k, RegClass::B32, 10);
-    let (row, index, pair, pairs, pos, blk, slot, at, from, word) =
-        (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
-    let (a, b) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let r = regs(&mut k, RegClass::B32, 12);
+    let (row, index, pair, pairs, pos, blk, slot, at, from, word, origin, block_bytes) = (
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
+    );
+    let (a, b, placed) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
     let past = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("mov.u32 {index}, %ctaid.y;"));
@@ -828,25 +838,29 @@ pub fn gemma4_kv_write_f16(target: Target) -> Result<PtxKernel, EmitError> {
     // the row's block and its slot in it
     k.line(format!("mad.wide.u32 {a}, {row}, 4, {positions};"));
     k.line(format!("ld.global.u32 {pos}, [{a}];"));
+    k.line(format!("mad.wide.u32 {a}, {row}, 4, {origins};"));
+    k.line(format!("ld.global.u32 {origin}, [{a}];"));
     k.line(format!("shr.u32 {blk}, {pos}, 4;"));
+    k.line(format!("sub.u32 {blk}, {blk}, {origin};"));
     k.line(format!("mad.lo.u32 {blk}, {row}, {max_blocks}, {blk};"));
     k.line(format!("mad.wide.u32 {a}, {blk}, 4, {table};"));
     k.line(format!("ld.global.u32 {blk}, [{a}];"));
     k.line(format!("and.b32 {slot}, {pos}, 15;"));
-    // the pair's elements: `block * 16 * pitch + slot * slot_stride + head * head_stride + 2 pair` in the pool,
-    // `(row * heads + head) * head + 2 pair` in the rows
-    k.line(format!("shl.b32 {at}, {blk}, 4;"));
-    k.line(format!("mul.lo.u32 {at}, {at}, {pitch};"));
-    k.line(format!("mad.lo.u32 {at}, {slot}, {slot_stride}, {at};"));
+    // the pair's place: the block's bytes in 64 bits (`block * 16 * pitch` halves), then `slot * slot_stride + head *
+    // head_stride + 2 pair` elements inside it; `(row * heads + head) * head + 2 pair` in the rows
+    k.line(format!("shl.b32 {block_bytes}, {pitch}, 5;"));
+    k.line(format!("mul.wide.u32 {placed}, {blk}, {block_bytes};"));
+    k.line(format!("mul.lo.u32 {at}, {slot}, {slot_stride};"));
     k.line(format!("mad.lo.u32 {at}, {index}, {head_stride}, {at};"));
     k.line(format!("shl.b32 {pair}, {pair}, 1;"));
     k.line(format!("add.u32 {at}, {at}, {pair};"));
+    k.line(format!("mad.wide.u32 {placed}, {at}, 2, {placed};"));
     k.line(format!("mad.lo.u32 {from}, {row}, {heads}, {index};"));
     k.line(format!("mad.lo.u32 {from}, {from}, {head}, {pair};"));
     for (src, pool) in [(src_k, pool_k), (src_v, pool_v)] {
         k.line(format!("mad.wide.u32 {a}, {from}, 2, {src};"));
         k.line(format!("ld.global.b32 {word}, [{a}];"));
-        k.line(format!("mad.wide.u32 {b}, {at}, 2, {pool};"));
+        k.line(format!("add.u64 {b}, {placed}, {pool};"));
         k.line(format!("st.global.b32 [{b}], {word};"));
     }
     k.line("ret;");
@@ -912,9 +926,9 @@ pub fn head_prep_launch_config(
 }
 
 /// The launch of [`gemma4_kv_write_f16`] for `m` rows of `heads` heads of `head` elements a side, a block a (row, head);
-/// `None` unless `head` is even and at most two a thread, and the rows' elements lie within 32-bit offsets. The host bounds
-/// the pool's offsets (`(block + 1) * 16 * pitch`) and keeps the pitch, the strides and the layer's offset even (the copies
-/// are 32-bit words).
+/// `None` unless `head` is even and at most two a thread, and the rows' elements lie within 32-bit offsets. A block is
+/// placed in 64 bits; the host bounds a block's own elements (`16 * pitch`) to 32 bits and keeps the pitch, the strides and
+/// the layer's offset even (the copies are 32-bit words).
 #[must_use]
 pub fn kv_write_launch_config(m: u32, heads: u32, head: u32) -> Option<LaunchConfig> {
     (m > 0

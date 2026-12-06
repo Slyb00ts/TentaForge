@@ -64,12 +64,15 @@ pub(crate) struct PassAttention<'a> {
 /// `paged_flash_combine_windowed_f32`), and a row of `len` positions sees `max(0, len - window) .. len`. A prompt pass's
 /// tile run is launched from the split holding its rows' least first visible position and keeps the records of its
 /// splits from there (`PromptAttentionRun::Tiles::first_split`), so a chunk far past the window launches its window's
-/// splits alone; the one-row kernel keeps its fixed grid from split 0. No streamed pass reads one.
+/// splits alone; the one-row kernel keeps its fixed grid from split 0. No streamed pass reads one. `origins` is the card
+/// address of one `u32` a pass row: the entry its lane's table row begins at (ADR-0069 amendment of 2026-12-05,
+/// NVIDIA's form), a row reading position `p` at entry `(p >> 4) - origins[row]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowedPlace {
     pub(crate) offset: u32,
     pub(crate) pitch: u32,
     pub(crate) window: u32,
+    pub(crate) origins: u64,
 }
 
 impl PassAttention<'_> {
@@ -102,10 +105,15 @@ impl PassAttention<'_> {
         Ok(Some([view(k_pool)?, view(v_pool)?]))
     }
 
-    /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`); none without a place.
-    fn attention_tail(&self) -> Vec<Arg<'static>> {
+    /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`, and the origins from
+    /// the launch's first table row `from`); none without a place.
+    fn attention_tail(&self, from: usize) -> Vec<Arg<'static>> {
         self.place.map_or_else(Vec::new, |place| {
-            vec![Arg::U32(place.window), Arg::U32(place.pitch)]
+            vec![
+                Arg::U32(place.window),
+                Arg::U32(place.pitch),
+                Arg::U64(place.origins + 4 * from as u64),
+            ]
         })
     }
 
@@ -246,7 +254,7 @@ impl PassAttention<'_> {
                     Arg::U64(tier_v),
                     Arg::U32(tier_from),
                 ];
-                args.extend(self.attention_tail());
+                args.extend(self.attention_tail(from));
                 fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?;
                 Ok(())
             };
@@ -779,7 +787,7 @@ impl PassAttention<'_> {
                                 Arg::U32(fc.walk),
                                 Arg::U32(fc.walkers),
                             ];
-                            args.extend(self.attention_tail());
+                            args.extend(self.attention_tail(0));
                             tiles.launch(
                                 fc.config.grid,
                                 fc.config.block,

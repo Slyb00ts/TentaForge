@@ -633,10 +633,12 @@ pub fn paged_flash_prompt_split_f16(
 }
 
 /// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_prompt_split_f16`] over a sliding window. Its
-/// parameters are that kernel's, then `window` and `pitch` (`u32`): a row of length `len` sees the positions
+/// parameters are that kernel's, then `window` and `pitch` (`u32`) and `origins` (one `u32` a row: a seat's rows read
+/// position `p` at table entry `(p >> 4) - origins[row]`): a row of length `len` sees the positions
 /// `max(0, len - window) .. len` (`tenta_schedule::shared_kv::first_visible` of its position), every position at
 /// `window` 0. Its pools are position-major, as the windowed decode kernel's
-/// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and bound it shares).
+/// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and 64-bit placement it
+/// shares).
 /// The tiles and splits stay absolute: a position below a row's first visible one scores `-inf`, a position
 /// below the block's first row's is never read (its copy is zero-filled; a seat's rows hold consecutive positions, so
 /// that row's is the least), and a block whose split lies wholly below it returns at once. **The walk covers the
@@ -804,6 +806,9 @@ fn paged_flash_split(
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
+        // **a row's table begins at its lane's origin** (ADR-0069 amendment of 2026-12-05, NVIDIA's form): a seat's rows
+        // read position `p` at entry `(p >> 4) - origins[seat_row]`
+        k.param("origins", ArgKind::Ptr)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -951,6 +956,16 @@ fn paged_flash_split(
     } else {
         None
     };
+    // a block's bytes under a window (`16` positions of `pitch` halves): a block is placed by a 64-bit product of its
+    // entry, so a pool reaches the table's every block whatever its pitch
+    let block_bytes = row_pitch.map(|row_pitch| {
+        let bytes = r(&mut k);
+        k.line(format!(
+            "mul.lo.u32 {bytes}, {row_pitch}, {};",
+            FLASH_BLOCK_POSITIONS * 2
+        ));
+        bytes
+    });
     let lows = if windowed {
         let window = k.ld_param("window")?;
         let (low0, low1, lowest, short) = (r(&mut k), r(&mut k), r(&mut k), p(&mut k));
@@ -1024,10 +1039,18 @@ fn paged_flash_split(
             }
         }
     }
-    // the table row of the seat
+    // the table row of the seat, and where its lane's row begins
     let tbase = rd(&mut k);
     k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {max_blocks};"));
     k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
+    let origin = if windowed {
+        let (origins, at, origin) = (k.ld_param("origins")?, rd(&mut k), r(&mut k));
+        k.line(format!("mad.wide.u32 {at}, {seat_row}, 4, {origins};"));
+        k.line(format!("ld.global.u32 {origin}, [{at}];"));
+        Some(origin)
+    } else {
+        None
+    };
 
     // state (a walking block sets it again at each split's start)
     let half = accumulate == AttentionAccumulate::F16;
@@ -1210,6 +1233,9 @@ fn paged_flash_split(
             if let Some(first_blk) = first_blk {
                 k.line(format!("max.u32 {tmp}, {tmp}, {first_blk};"));
             }
+            if let Some(origin) = origin {
+                k.line(format!("sub.u32 {tmp}, {tmp}, {origin};"));
+            }
             k.line(format!("mad.wide.u32 {ta}, {tmp}, 4, {tbase};"));
             k.line(format!("ld.global.nc.u32 {reg}, [{ta}];"));
         }
@@ -1248,6 +1274,9 @@ fn paged_flash_split(
                     k.line(format!("max.u32 {pos}, {pos}, {lowest};"));
                 }
                 k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+                if let Some(origin) = origin {
+                    k.line(format!("sub.u32 {tmp2}, {tmp2}, {origin};"));
+                }
                 k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
                 k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
                 if row_pitch.is_some() {
@@ -1260,16 +1289,20 @@ fn paged_flash_split(
                     FLASH_BLOCK_POSITIONS - 1
                 ));
             }
-            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
-            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            if let Some(row_pitch) = row_pitch {
-                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {row_pitch};"));
+            if let (Some(block_bytes), Some(row_pitch)) = (block_bytes, row_pitch) {
+                // the block's bytes in 64 bits, then the piece's elements inside it
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, {block_bytes};"));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp2}, {row_pitch};"));
                 k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
+                k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+                k.line(format!("mad.wide.u32 {wide}, {tmp}, 2, {wide};"));
             } else {
+                k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+                k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+                k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             }
-            k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
-            k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             k.line(format!(
                 "add.u64 {src_k}, {wide}, {};",
                 if values { vp } else { kp }
@@ -1330,14 +1363,9 @@ fn paged_flash_split(
         let Some((key0, even, odd, src)) = ring_thread else {
             return;
         };
-        if let Some(row_pitch) = row_pitch {
-            // position-major: the block's first row, `16 * pitch` elements a block (the host bounds the pool's blocks by
-            // the pitch, so the product fits 32 bits as in [`copy_f16`])
-            k.line(format!("mul.lo.u32 {tmp}, {block}, {row_pitch};"));
-            k.line(format!(
-                "mul.wide.u32 {src_k}, {tmp}, {};",
-                FLASH_BLOCK_POSITIONS * 2
-            ));
+        if let Some(block_bytes) = block_bytes {
+            // position-major: the block's first row, `16 * pitch` elements a block, placed in 64 bits as in [`copy_f16`]
+            k.line(format!("mul.wide.u32 {src_k}, {block}, {block_bytes};"));
             k.line(format!("add.u64 {src_k}, {src_k}, {src};"));
         } else {
             let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
@@ -2804,8 +2832,8 @@ mod tests {
 
     /// Heads of 512 build the decode, prompt tile and combine without a window and with one (a prompt block of eight
     /// warps, its launch of 256 threads, the same ring and exchange) and nothing else: no E4M3 pool, no gated or quantised
-    /// combine. The windowed builds take the plain kernels' parameters, then `window` and `pitch` (the attention) or
-    /// `window` and `first_split` (the combine).
+    /// combine. The windowed builds take the plain kernels' parameters, then `window`, `pitch` and `origins` (the
+    /// attention) or `window` and `first_split` (the combine).
     #[test]
     fn heads_of_512_build_the_plain_and_windowed_kernels_alone() {
         use crate::emitter::kernels::paged_flash_decode::{
@@ -2842,14 +2870,15 @@ mod tests {
                 assert!(paged_flash_decode_split_e4m3(t, d, a).is_err());
                 let combine = paged_flash_combine_f32(t, d, a).expect("builds");
                 assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
-                // the windowed builds: the same block, ring, exchange and rule, two words more
+                // the windowed builds: the same block, ring, exchange and rule; the attention three words more (`window`,
+                // `pitch`, `origins`), the combine two (`window`, `first_split`)
                 let win_prompt = paged_flash_prompt_split_windowed_f16(t, d, a).expect("builds");
                 let win_decode = paged_flash_decode_split_windowed_f16(t, d, a).expect("builds");
                 let win_combine = paged_flash_combine_windowed_f32(t, d, a).expect("builds");
-                for (plain, windowed) in [
-                    (&prompt, &win_prompt),
-                    (&decode, &win_decode),
-                    (&combine, &win_combine),
+                for (plain, windowed, more) in [
+                    (&prompt, &win_prompt, 3),
+                    (&decode, &win_decode, 3),
+                    (&combine, &win_combine, 2),
                 ] {
                     assert_eq!(
                         windowed.descriptor.name,
@@ -2871,7 +2900,7 @@ mod tests {
                     );
                     assert_eq!(
                         windowed.descriptor.args.len(),
-                        plain.descriptor.args.len() + 2
+                        plain.descriptor.args.len() + more
                     );
                 }
                 for (text, exchange) in [
@@ -4753,12 +4782,24 @@ mod flash_order {
         let width = (q_heads * head_dim) as usize;
         let q: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
         let q_buffer = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        // a windowed seat's table row begins at its lane's origin (ADR-0069 amendment of 2026-12-05, NVIDIA's form): a
+        // block below its window, less one block, is dropped, and the row reads entry `(p >> 4) - origin`; the blocks
+        // stay where they are, so the answers are the uncut table's
+        let origin_of = |seat: u32| match window {
+            Some(w) if w > 0 => (firsts[seat as usize] + 1).saturating_sub(w + bp) / bp,
+            _ => 0,
+        };
         let table = up(&(0..m)
             .flat_map(|r| {
                 let seat = r / per_seat;
-                (0..max_blocks as u32)
-                    .flat_map(move |b| (seat * max_blocks as u32 + b).to_le_bytes())
+                let origin = origin_of(seat);
+                (0..max_blocks as u32).flat_map(move |b| {
+                    (seat * max_blocks as u32 + (b + origin) % max_blocks as u32).to_le_bytes()
+                })
             })
+            .collect::<Vec<u8>>());
+        let origins = up(&(0..m)
+            .flat_map(|r| origin_of(r / per_seat).to_le_bytes())
             .collect::<Vec<u8>>());
         let lens: Vec<u32> = (0..m)
             .map(|r| firsts[(r / per_seat) as usize] + r % per_seat + 1)
@@ -4800,11 +4841,20 @@ mod flash_order {
                 .flatten()
                 .collect()
         };
-        let pool_tail: Vec<Arg<'_>> = window
-            .map(|w| [Arg::U32(w), Arg::U32(pitch as u32)])
-            .into_iter()
-            .flatten()
-            .collect();
+        // the arguments a windowed attention takes last: the window, the pool's pitch and the origins from pass row `from`
+        let pool_tail = |from: usize| -> Vec<Arg<'static>> {
+            window
+                .map(|w| {
+                    [
+                        Arg::U32(w),
+                        Arg::U32(pitch as u32),
+                        Arg::U64(origins.address() + 4 * from as u64),
+                    ]
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+        };
         let decode_rows = |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
             let extras = std::ptr::eq(out, &outs[0]);
             let mut first = from;
@@ -4835,7 +4885,7 @@ mod flash_order {
                     Arg::U64(0),
                     Arg::U32(u32::MAX),
                 ];
-                args.extend(pool_tail.iter().cloned());
+                args.extend(pool_tail(r));
                 decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
                 let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
                 let mut args = vec![
@@ -4983,7 +5033,7 @@ mod flash_order {
                                 Arg::U32(launch.walk),
                                 Arg::U32(launch.walkers),
                             ];
-                            args.extend(pool_tail.iter().cloned());
+                            args.extend(pool_tail(0));
                             if layout.splits_a_block.is_some() {
                                 work.fill(0xff).unwrap();
                             }

@@ -758,11 +758,17 @@ fn plan_workspace(
         arena_on_card || integrated,
         working(&limits),
     );
-    let addressable = addressable_pool_blocks(if vision {
-        0
+    // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
+    let gemma4 = tenta_pool_runtime::closed_gemma4(&snapshot.shape).is_some();
+    let addressable = if gemma4 {
+        crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64
     } else {
-        u64::from(shape.kv_heads) * u64::from(shape.head_dim)
-    });
+        addressable_pool_blocks(if vision {
+            0
+        } else {
+            u64::from(shape.kv_heads) * u64::from(shape.head_dim)
+        })
+    };
     let mut blocks = workspace_pool_blocks(
         policy,
         (seats, per_seat),

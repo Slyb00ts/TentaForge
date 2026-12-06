@@ -204,6 +204,8 @@ struct Gemma4Buffers {
     head_scales: DeviceBuffer,
     head_sums: DeviceBuffer,
     work: DeviceBuffer,
+    /// One a row: the entry its table row begins at, zero for every row while the pool is laid out as one lane.
+    origins: DeviceBuffer,
 }
 
 /// **Gemma 4's own part of a dense engine** ([`DenseProgram::Gemma4`]).
@@ -468,6 +470,12 @@ impl Gemma4Part {
     }
 }
 
+/// **How Gemma 4's programs place a pool block** (ADR-0069 amendment of 2026-12-05): its attention (the windowed decode
+/// and prompt tile builds) and its key/value write take a table entry's bytes as one 64-bit product, so a pool reaches the
+/// table's every block whatever its rows' pitch; `the_gemma4_programs_place_a_block_in_64_bits` reads their PTX for it.
+pub(crate) const GEMMA4_BLOCK_OFFSET: tenta_pool_runtime::BlockOffset =
+    tenta_pool_runtime::BlockOffset::Bits64;
+
 /// **The rows a pass carries through a layer**: before the cut every row of the pass, past it the rows read.
 #[derive(Clone, Copy)]
 struct Rows<'a> {
@@ -478,6 +486,8 @@ struct Rows<'a> {
     positions: &'a DeviceBuffer,
     lens: &'a DeviceBuffer,
     table: &'a DeviceBuffer,
+    /// One a row: the entry its table row begins at (`WindowedPlace::origins`).
+    origins: &'a DeviceBuffer,
 }
 
 /// Queues `function` at `config` on `stream`.
@@ -674,14 +684,15 @@ impl DenseEngine {
         let rows =
             KvRows::of(&metadata.shape).ok_or("the Gemma 4 shape states no key/value rows")?;
         let pitch = u32::try_from(rows.row_elements()).map_err(fail)?;
-        // the attention addresses a pool's elements in 32-bit offsets
+        // a block is placed in 64 bits ([`GEMMA4_BLOCK_OFFSET`]): its bytes, `16 * pitch` halves, are one 32-bit word, and
+        // the pool's blocks are the table's
         if !pitch.is_multiple_of(KV_ALIGN_ELEMENTS)
-            || u64::from(pitch) * CUDA_POOL_BLOCK_POSITIONS as u64 * limits.pool_blocks as u64
-                >= 1 << 32
+            || u64::from(pitch) * CUDA_POOL_BLOCK_POSITIONS as u64 * 2 >= 1 << 32
+            || limits.pool_blocks > GEMMA4_BLOCK_OFFSET.addressable_blocks(&[])
         {
             return Err(EngineError(format!(
-                "Gemma 4's pool rows take a pitch of whole {KV_ALIGN_ELEMENTS}-element pieces and fewer than 2^32 \
-                 elements a pool, not a pitch of {pitch} over {} blocks",
+                "Gemma 4's pool rows take a pitch of whole {KV_ALIGN_ELEMENTS}-element pieces, a block under 2^32 \
+                 bytes and the blocks a table addresses, not a pitch of {pitch} over {} blocks",
                 limits.pool_blocks
             )));
         }
@@ -1026,6 +1037,7 @@ impl DenseEngine {
             positions: &io.pos,
             lens: &io.lens,
             table: &io.table,
+            origins: &b.origins,
         };
         gemma.angles(&rows, stream)?;
         for (index, layer) in gemma.layers.iter().enumerate() {
@@ -1138,6 +1150,7 @@ impl DenseEngine {
             positions: &b.positions_cut,
             lens: &b.lens_cut,
             table: &b.table_cut,
+            origins: &b.origins,
         };
         gemma.angles(&kept, stream)?;
         if let Some(gain) = next_norm {
@@ -1240,6 +1253,7 @@ impl DenseEngine {
                     Arg::U32(head_stride),
                     Arg::U32(slot_stride),
                     Arg::U32(table_blocks),
+                    Arg::Ptr(rows.origins),
                 ],
                 stream,
             )?;
@@ -1271,6 +1285,7 @@ impl DenseEngine {
                 offset: layer.offset,
                 pitch: gemma.pitch,
                 window: if layer.sliding { gemma.window } else { 0 },
+                origins: rows.origins.address(),
             }),
         }
         .pass(k_pool, v_pool, None)?;
@@ -1611,7 +1626,7 @@ impl Gemma4Widths {
 }
 
 /// The step buffers of [`Gemma4Buffers`], one a field in its order.
-const GEMMA4_BUFFERS: usize = 27;
+const GEMMA4_BUFFERS: usize = 28;
 
 /// **The bytes of [`Gemma4Buffers`]' buffers for `limits`' rows**, in its fields' order: the one definition the build
 /// allocates them by and the working set prices them by. The attention's workspace is `target`'s, or the widest target's
@@ -1685,6 +1700,7 @@ fn buffer_sizes(
         hidden / 256 * 4 * rows,
         hidden / 16 * 4 * rows,
         work,
+        floats(1),
     ]
 }
 
@@ -1788,6 +1804,7 @@ impl Gemma4Buffers {
             head_scales: next()?,
             head_sums: next()?,
             work: next()?,
+            origins: next()?,
         })
     }
 }
@@ -1828,6 +1845,126 @@ mod tests {
                     "{positions} positions of a {head}-wide head"
                 );
             }
+        }
+    }
+
+    /// **The registers of `ptx` that hold a block-table entry, and every 32-bit product one meets** (a `mul`, `mad` or
+    /// `shl` whose result is a 32-bit word): a register loaded through a pointer taken from the `table` parameter holds an
+    /// entry, as does one an instruction writes from one (a move, a select, the tier's subtraction); a 64-bit product of
+    /// one (`mul.wide`) is its place, the allowed form. The scan runs twice over the text in order, so a loop's back edge
+    /// carries what its end holds. Answers the entries' 64-bit products and the 32-bit products' lines.
+    fn table_entry_products(ptx: &str) -> (usize, Vec<String>) {
+        use std::collections::HashSet;
+        let (mut pointers, mut entries) = (HashSet::<String>::new(), HashSet::<String>::new());
+        let (mut wide, mut narrow) = (0, Vec::new());
+        for pass in 0..2 {
+            for line in ptx.lines() {
+                let line = line.trim().trim_end_matches(';');
+                let (guarded, line) = match line.strip_prefix('@') {
+                    Some(rest) => (true, rest.split_once(' ').map_or("", |(_, op)| op)),
+                    None => (false, line),
+                };
+                let Some((op, rest)) = line.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let operands: Vec<String> = rest
+                    .split(',')
+                    .map(|operand| {
+                        operand
+                            .trim()
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .split('+')
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .collect();
+                let Some((dst, sources)) = operands.split_first() else {
+                    continue;
+                };
+                if !dst.starts_with('%') || op.starts_with("st.") {
+                    continue;
+                }
+                if op.starts_with("ld.param.u64") {
+                    if rest.contains("[table]") {
+                        pointers.insert(dst.clone());
+                    } else {
+                        pointers.remove(dst);
+                    }
+                    continue;
+                }
+                let from_pointer = sources.iter().any(|s| pointers.contains(s));
+                let from_entry = sources.iter().any(|s| entries.contains(s));
+                if op.starts_with("ld.global") {
+                    if from_pointer {
+                        entries.insert(dst.clone());
+                    } else if !guarded {
+                        entries.remove(dst);
+                    }
+                    continue;
+                }
+                if from_entry && op.contains(".wide.") {
+                    wide += usize::from(pass == 1);
+                } else if from_entry
+                    && ["mul.", "mad.", "shl."]
+                        .iter()
+                        .any(|form| op.starts_with(form))
+                    && pass == 1
+                {
+                    narrow.push(line.to_string());
+                }
+                if dst.starts_with("%rd") {
+                    if from_pointer {
+                        pointers.insert(dst.clone());
+                    } else if !guarded {
+                        pointers.remove(dst);
+                    }
+                    entries.remove(dst);
+                } else if dst.starts_with("%r") {
+                    if from_entry && !op.contains(".wide.") {
+                        entries.insert(dst.clone());
+                    } else if !guarded {
+                        entries.remove(dst);
+                    }
+                }
+            }
+        }
+        (wide, narrow)
+    }
+
+    /// **Every Gemma 4 program that reads or writes the pool places a block in 64 bits** ([`GEMMA4_BLOCK_OFFSET`]): the
+    /// windowed decode and prompt tile builds at the sliding and full heads' widths (256 and 512), at both accumulations
+    /// on every target, and the key/value write, take each table entry's bytes as a `mul.wide` and never put an entry
+    /// through a 32-bit product, so a pool of the table's every block is reached whatever its pitch.
+    ///
+    /// **Mutation caught:** an entry multiplied in 32 bits before its widening (the write's `shl.b32` of the block, the
+    /// copies' `mul.lo` by the pitch, the ring copy's), or a program that reads no entry at all.
+    #[test]
+    fn the_gemma4_programs_place_a_block_in_64_bits() {
+        use crate::emitter::kernels::paged_flash::AttentionAccumulate;
+        let mut kernels = Vec::new();
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for width in [256, 512] {
+                for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                    kernels.push(paged_flash_decode::paged_flash_decode_split_windowed_f16(
+                        target, width, accumulate,
+                    ));
+                    kernels.push(paged_flash_split::paged_flash_prompt_split_windowed_f16(
+                        target, width, accumulate,
+                    ));
+                }
+            }
+            kernels.push(gemma4_kernels::gemma4_kv_write_f16(target));
+        }
+        for kernel in kernels {
+            let kernel = kernel.expect("a Gemma 4 program builds");
+            let (wide, narrow) = table_entry_products(kernel.image.text());
+            let name = &kernel.descriptor.name;
+            assert!(wide > 0, "{name} places no table entry");
+            assert!(
+                narrow.is_empty(),
+                "{name} puts a table entry through a 32-bit product: {narrow:?}"
+            );
         }
     }
 }

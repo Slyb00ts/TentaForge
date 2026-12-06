@@ -316,14 +316,16 @@ pub fn paged_flash_decode_split_e4m3(
 }
 
 /// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_decode_split_f16`] over a sliding window.
-/// Its parameters are that kernel's, then `window` and `pitch` (`u32`): a row of length `len` sees the positions
+/// Its parameters are that kernel's, then `window` and `pitch` (`u32`) and `origins` (one `u32` a row: the row reads
+/// position `p` at table entry `(p >> 4) - origins[row]`, its lane's row beginning there, ADR-0069 amendment of
+/// 2026-12-05): a row of length `len` sees the positions
 /// `max(0, len - window) .. len`, its own included (`tenta_schedule::shared_kv::first_visible` of its position), and
 /// every position at `window` 0. Its pools are position-major (`tenta_pool_runtime::KvRows`): a position's row holds
 /// `pitch` elements, the layer's key heads side by side from the pools' bases (the host passes each base, and each
 /// tier base, at the layer's offset in the row), so element `i` of key head `h` at a block's slot `s` is
 /// `(block * 16 + s) * pitch + h * head_dim + i`. The copies are 16 bytes: the host keeps the bases 16-byte aligned
-/// and the pitch and the offset multiples of 8 elements, and bounds the pool's blocks by `pitch`, not by the layer's
-/// width. The tiles and splits stay absolute: a position below the row's first visible one
+/// and the pitch and the offset multiples of 8 elements; a block is placed by a 64-bit product of its entry, so the pool
+/// reaches the table's every block whatever the pitch. The tiles and splits stay absolute: a position below the row's first visible one
 /// scores `-inf` and is never read (its copy is zero-filled), and a split wholly below it returns at once, its record
 /// unwritten ([`super::paged_flash_split::paged_flash_combine_windowed_f32`] starts past it). **The walk covers the
 /// window**: a block walks its split's key tiles from the one holding the row's first visible position (rounded down to
@@ -468,6 +470,9 @@ pub(super) fn paged_flash_decode_split(
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
+        // **a row's table begins at its lane's origin** (ADR-0069 amendment of 2026-12-05, NVIDIA's form): the row reads
+        // position `p` at entry `(p >> 4) - origins[row]`
+        k.param("origins", ArgKind::Ptr)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -550,6 +555,24 @@ pub(super) fn paged_flash_decode_split(
     // the layer's from the pool's base (the host passes the base at the layer's offset), its key heads side by side
     let row_pitch = if windowed {
         Some(k.ld_param("pitch")?)
+    } else {
+        None
+    };
+    // a block's bytes under a window (`16` positions of `pitch` halves): a block is placed by a 64-bit product of its
+    // entry, so a pool reaches the table's every block whatever its pitch
+    let block_bytes = row_pitch.map(|row_pitch| {
+        let bytes = r(&mut k);
+        k.line(format!(
+            "mul.lo.u32 {bytes}, {row_pitch}, {};",
+            FLASH_BLOCK_POSITIONS * 2
+        ));
+        bytes
+    });
+    let origin = if windowed {
+        let (origins, at, origin) = (k.ld_param("origins")?, rd(&mut k), r(&mut k));
+        k.line(format!("mad.wide.u32 {at}, {row}, 4, {origins};"));
+        k.line(format!("ld.global.u32 {origin}, [{at}];"));
+        Some(origin)
     } else {
         None
     };
@@ -700,6 +723,9 @@ pub(super) fn paged_flash_decode_split(
                 k.line(format!("max.u32 {pos}, {pos}, {low};"));
             }
             k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+            if let Some(origin) = origin {
+                k.line(format!("sub.u32 {tmp2}, {tmp2}, {origin};"));
+            }
             k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
             k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
             emit_tier_select(
@@ -708,25 +734,29 @@ pub(super) fn paged_flash_decode_split(
                 tier_from,
                 if values { (tier_v, vp) } else { (tier_k, kp) },
             );
-            if row_pitch.is_some() {
-                k.line(format!("mov.b32 {tmp}, {blk};"));
+            let slot_of = |k: &mut KernelBuilder| {
+                k.line(format!(
+                    "and.b32 {tmp2}, {pos}, {};",
+                    FLASH_BLOCK_POSITIONS - 1
+                ));
+            };
+            if let (Some(block_bytes), Some(row_pitch)) = (block_bytes, row_pitch) {
+                // the block's bytes in 64 bits, then the piece's elements inside it
+                k.line(format!("mul.wide.u32 {wide}, {blk}, {block_bytes};"));
+                slot_of(k);
+                k.line(format!("mul.lo.u32 {tmp}, {tmp2}, {row_pitch};"));
+                k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
+                k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+                k.line(format!("mad.wide.u32 {wide}, {tmp}, 2, {wide};"));
             } else {
                 k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
-            }
-            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
-            k.line(format!(
-                "and.b32 {tmp2}, {pos}, {};",
-                FLASH_BLOCK_POSITIONS - 1
-            ));
-            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-            if let Some(row_pitch) = row_pitch {
-                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {row_pitch};"));
-                k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
-            } else {
+                k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+                slot_of(k);
+                k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+                k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             }
-            k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
-            k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
             k.line(format!("add.u64 {src_k}, {wide}, {base};"));
             k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
             if swizzled {
