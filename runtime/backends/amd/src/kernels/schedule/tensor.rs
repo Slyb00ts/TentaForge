@@ -1186,8 +1186,8 @@ pub(crate) fn shard_model(
                     attention: match (layer.query, layer.key, layer.value) {
                         (Some(query), Some(key), Some(value)) => Some(ShardAttention {
                             query: shard_tensor(&query),
-                            key: shard_tensor(&key),
-                            value: shard_tensor(&value),
+                            key: Some(shard_tensor(&key)),
+                            value: Some(shard_tensor(&value)),
                             output: layer.output.as_ref().map(shard_tensor),
                         }),
                         _ => None,

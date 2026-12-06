@@ -235,8 +235,8 @@ pub(crate) fn shard_model(layers: &[LayerPlan], arena_bytes: u64, shape: ShapeFa
                 partial_mixer: false,
                 attention: Some(ShardAttention {
                     query: shard_tensor(&layer.query),
-                    key: shard_tensor(&layer.key),
-                    value: shard_tensor(&layer.value),
+                    key: Some(shard_tensor(&layer.key)),
+                    value: Some(shard_tensor(&layer.value)),
                     output: Some(shard_tensor(&layer.output)),
                 }),
             })
