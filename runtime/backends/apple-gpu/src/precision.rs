@@ -470,7 +470,7 @@ pub(crate) fn resolve_plan_of(
                      hybrid decoders' prompt pass)",
                 );
             }
-            if shape.is_some_and(|shape| tenta_pool_runtime::closed_gemma4(shape).is_some()) {
+            if shape.is_some_and(|shape| tenta_pool_runtime::gemma4_of(shape).is_some()) {
                 return refuse(
                     entry,
                     "does not compute for Gemma 4 (its program of the Metal dense engine has no W8A8 prompt product)",
