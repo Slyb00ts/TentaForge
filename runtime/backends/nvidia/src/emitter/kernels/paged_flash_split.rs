@@ -2562,8 +2562,8 @@ mod tests {
     /// **A windowed run launches and keeps its window's splits alone** (Gemma 4's sliding layers: heads of 256 over one
     /// key head, a window of 512, chunks of 256 rows): its first split is the one holding its shortest row's first
     /// visible position, so a chunk far past the window is one run whose records hold two or three splits and whose
-    /// launch takes every head at once, where the whole row's 64 splits cut it into two runs of one head a launch under a
-    /// bound of the records in flight (sm_89's row).
+    /// launch takes every head at once, where a launch of the whole row's 64 splits holds one head under a bound of the
+    /// records in flight (the GB10's row).
     #[test]
     fn a_windowed_run_starts_at_the_split_of_its_first_visible_position() {
         let (q_heads, head_dim, window) = (8, 256, 512);
@@ -2657,9 +2657,8 @@ mod tests {
             ),
             q_heads
         );
-        // where the L2 bounds a launch's records (sm_89's row, 12 MiB) the whole walk is two runs of one head a launch,
-        // the window's one launch of every head
-        let bounded = |first: u32, window: u32| {
+        // sm_89's launches take what the workspace holds as sm_86's do: the same runs, every head a launch
+        let on_sm89 = |first: u32, window: u32| {
             prompt_runs(
                 Target::Sm89,
                 256,
@@ -2670,10 +2669,37 @@ mod tests {
                 room,
             )
         };
-        assert_eq!(bounded(32_512, window), last);
+        assert_eq!(on_sm89(32_512, window), last);
+        assert_eq!(on_sm89(32_512, 0), run(32_512, 0));
         assert_eq!(
             prompt_head_group(
                 Target::Sm89,
+                256,
+                64,
+                q_heads,
+                head_dim,
+                AttentionAccumulate::F32,
+                room
+            ),
+            q_heads
+        );
+        // where the L2 bounds a launch's records (the GB10's row, 12 MiB) a launch of 64 splits of these rows holds one
+        // head, and the window's two splits every head
+        assert_eq!(
+            prompt_head_group(
+                Target::Sm121a,
+                256,
+                64,
+                q_heads,
+                head_dim,
+                AttentionAccumulate::F32,
+                room
+            ),
+            1
+        );
+        assert_eq!(
+            prompt_head_group(
+                Target::Sm121a,
                 256,
                 64 - 62,
                 q_heads,
@@ -2683,28 +2709,37 @@ mod tests {
             ),
             q_heads
         );
-        let whole = bounded(32_512, 0);
-        assert_eq!(whole.len(), 2);
-        assert!(whole.iter().all(|run| matches!(
-            run,
-            PromptAttentionRun::Tiles {
-                tiles: 2,
-                splits: 64,
-                first_split: 0,
-                ..
-            }
-        )));
+        // and the bound cuts a run of tiles: 2,048 rows from 40,000 positions take splits of 8,192 on the GB10, six a
+        // row at the most, so a tile's records of one head are 64 * 6 of 260 floats and 12 MiB holds 31 tiles of them
+        let wide_room =
+            split_workspace_floats(2_048, q_heads, head_dim, 6, AttentionAccumulate::F32);
+        let long_pass = |target: Target| {
+            prompt_runs(
+                target,
+                2_048,
+                &[40_000],
+                1,
+                (head_dim, AttentionAccumulate::F32),
+                0,
+                wide_room,
+            )
+        };
+        let tiles_of = |runs: &[PromptAttentionRun]| -> Vec<(u32, u32, u32)> {
+            runs.iter()
+                .map(|run| match *run {
+                    PromptAttentionRun::Tiles {
+                        tiles,
+                        splits,
+                        split,
+                        ..
+                    } => (tiles, splits, split),
+                    PromptAttentionRun::Rows { .. } => (0, 0, 0),
+                })
+                .collect()
+        };
         assert_eq!(
-            prompt_head_group(
-                Target::Sm89,
-                128,
-                64,
-                q_heads,
-                head_dim,
-                AttentionAccumulate::F32,
-                room
-            ),
-            1
+            tiles_of(&long_pass(Target::Sm121a)),
+            vec![(31, 6, 8_192), (1, 6, 8_192)]
         );
         // two seats in one run take the lesser first split
         let both = prompt_runs(

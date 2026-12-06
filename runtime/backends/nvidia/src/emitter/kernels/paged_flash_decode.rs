@@ -98,15 +98,20 @@ pub(crate) struct FlashSplitRule {
 /// three key heads. sm_86 (82 SMs, 936 GB/s): a rank of more than two key heads cuts a row into at most
 /// `max(1, 192 / key_heads)` splits (about 2.3 blocks an SM; 24 splits of 256 positions for 8 key heads), which leaves the
 /// 16,384-position prefill 10 % sooner and its decode 3 to 9 % faster against the 512 splits it had, and accumulates
-/// `Q K^T` and `P V` in half precision on the matrix unit (llama.cpp's mode), the card's wider ceiling. The GB10 and
-/// sm_89 keep the 12 MiB of records in flight their prompt tiles were launched under (not measured against the
-/// workspace there). sm_86's L2 (6 MB) never held them (one 64-row tile of a head of 512 over 64 splits is 8.45 MB), so
-/// its launches take what the workspace holds: a launch of one head-tile of Gemma 4's full layers at 32,768 positions
-/// read the 64 MB of its key head's keys and values from memory, every launch again (96 us a launch, about 660 GB/s),
-/// where a launch of sixteen head-tiles reads them once for all sixteen (69 us a head-tile;
-/// evidence/TF-P02-104/nvidia-gemma4-full-attention-20261204.md). sm_86's blocks of heads of 512 walk three splits a
-/// block: Gemma 4's full layers' split kernel takes 18 % less card time over a 2K prompt, 15 % over 8K and 4.5 % over 32K
-/// than a block a split, against 16, 14 and 2.6 % at four splits and 16, 12 and 4.1 % at two (a walk of more splits
+/// `Q K^T` and `P V` in half precision on the matrix unit (llama.cpp's mode), the card's wider ceiling. The GB10 keeps
+/// the 12 MiB of records in flight its prompt tiles were launched under (not measured against the workspace there, and
+/// suspect: on sm_89 the same bound cost Gemma 4's long prompts half their rate). sm_86's L2 (6 MB) never held them (one
+/// 64-row tile of a head of 512 over 64 splits is 8.45 MB), so its launches take what the workspace holds: a launch of
+/// one head-tile of Gemma 4's full layers at 32,768 positions read the 64 MB of its key head's keys and values from
+/// memory, every launch again (96 us a launch, about 660 GB/s), where a launch of sixteen head-tiles reads them once for
+/// all sixteen (69 us a head-tile; evidence/TF-P02-104/nvidia-gemma4-full-attention-20261204.md). sm_89's launches take
+/// what the workspace holds too: under 12 MiB a head-tile of a head of 512 over 48 splits or more was a launch of its
+/// own (on one key head the top quarter of each doubling of the split, and every row past 32K), 384 launches of
+/// about 296 us a 1,050-row chunk at 120K positions on E2B, each reading its key head's 247 MB again; from the
+/// workspace, its 122,881-token prompt is served in 5.13 s where it took 9.08
+/// (evidence/TF-P02-104/nvidia-gemma4-sm89-long-prefill-20261206.md). sm_86's blocks of heads of 512 walk
+/// three splits a block: Gemma 4's full layers' split kernel takes 18 % less card time over a 2K prompt, 15 % over 8K
+/// and 4.5 % over 32K than a block a split, against 16, 14 and 2.6 % at four splits and 16, 12 and 4.1 % at two (a walk of more splits
 /// amortises a block's fixed cost further, but leaves fewer blocks to fill the SMs' waves; a launch of one head over 64
 /// splits of 512 positions is 6.4 % slower at three, 7.7 % served; evidence/TF-P02-104/nvidia-gemma4-split-walk-20261204.md); the GB10
 /// and sm_89 keep a block a split (not measured).
@@ -136,7 +141,7 @@ pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
             accumulate: AttentionAccumulate::F32,
             decode_blocks_per_sm: 0,
             tile_blocks_per_sm: [0, 0],
-            prompt_records_in_flight: 12 << 20,
+            prompt_records_in_flight: 0,
             wide_prompt_walk: 1,
         },
         Target::Sm86 => FlashSplitRule {
@@ -1366,12 +1371,9 @@ mod tests {
             (gb10.base, gb10.base_few_heads, gb10.max_splits),
             (256, 256, [8, 8, 8])
         );
-        // the GB10 and sm_89 keep 12 MiB of records in flight; sm_86's launches take what the workspace holds
+        // the GB10 keeps 12 MiB of records in flight; sm_86's and sm_89's launches take what the workspace holds
         assert_eq!(gb10.prompt_records_in_flight, 12 << 20);
-        assert_eq!(
-            flash_split_rule(Target::Sm89).prompt_records_in_flight,
-            12 << 20
-        );
+        assert_eq!(flash_split_rule(Target::Sm89).prompt_records_in_flight, 0);
         assert_eq!(sm86.prompt_records_in_flight, 0);
         // sm_86's blocks of heads of 512 walk three splits; the GB10 and sm_89 keep one a block
         assert_eq!(sm86.wide_prompt_walk, 3);
