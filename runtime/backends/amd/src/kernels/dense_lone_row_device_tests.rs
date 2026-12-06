@@ -189,15 +189,19 @@ fn a_lone_row_read_flat_answers_the_tile_columns_bits() {
 }
 
 /// **The `Q6_K` tile-column form answers the sixteen-token tile's column zero** (`Q6GemmF16T1c` walks a step
-/// ahead since 2026-12-06): over 4,096 rows at Gemma 4 12B's head width (3,840 columns, fifteen steps, so the walk ends
-/// on an odd step), Bielik's 4,096 (sixteen) and the 31B's 5,376 (twenty-one), row-major and at a group shift of five,
+/// ahead since 2026-12-06): over 4,096 rows at 256 and 512 columns (one and two steps: the walk's first step is its
+/// last, or its two sets each run once), Gemma 4 12B's head width (3,840 columns, fifteen steps, so the walk ends on an
+/// odd step), Bielik's 4,096 (sixteen) and the 31B's 5,376 (twenty-one), row-major and at a group shift of five,
 /// the one-row form over a sixteen-token tile against `Q6GemmF16T16`'s column zero over the same tile (the tile's
 /// program is not changed). 0 of 4,096 results differ a shape, and the flat form over the same row's bytes agrees.
 #[test]
 #[ignore = "opens /dev/kfd on card 1"]
 fn a_q6_tile_column_answers_the_sixteen_token_tiles_column_zero() {
     let mut runner = card();
-    for (shape, columns) in [3_840_usize, 4_096, 5_376].into_iter().enumerate() {
+    for (shape, columns) in [256_usize, 512, 3_840, 4_096, 5_376]
+        .into_iter()
+        .enumerate()
+    {
         let rows = 4_096;
         let bytes = plane_bytes(Kind::Q6, rows, columns, 0x54_0000 + shape as u64);
         // sixteen rows of activations: the tile's column zero and the flat row are the first
@@ -270,9 +274,10 @@ fn a_q6_tile_column_answers_the_sixteen_token_tiles_column_zero() {
 }
 
 /// **The tied `Q6_K` heads' one-row read, the tile-column form against the flat form and the sixteen-token tile** (a
-/// diagnostic, never a gate): Bielik 7B's head (32,000 x 4,096) and Gemma 4 31B's (262,144 x 5,376, row-major and
-/// interleaved at a group shift of five, as the engine lays it), each plane past the card's last-level cache, eight
-/// products a submission, best of five; microseconds a product and the plane's gigabytes a second.
+/// diagnostic, never a gate): Bielik 7B's head (32,000 x 4,096, row-major as served and
+/// interleaved) and Gemma 4 31B's (262,144 x 5,376, row-major and interleaved at a group shift of five, as the engine
+/// lays it), each plane past the card's last-level cache, eight products a submission, best of five; microseconds a
+/// product and the plane's gigabytes a second.
 #[test]
 #[ignore = "opens /dev/kfd on card 1; a diagnostic"]
 fn q6_heads_one_row_read_rates() {
@@ -280,6 +285,7 @@ fn q6_heads_one_row_read_rates() {
     let mut runner = card();
     for (name, rows, columns, shift) in [
         ("bielik head", 32_000_usize, 4_096_usize, 0_u32),
+        ("bielik head interleaved", 32_000, 4_096, 5),
         ("gemma4 31b head", 262_144, 5_376, 0),
         ("gemma4 31b head interleaved", 262_144, 5_376, 5),
     ] {
