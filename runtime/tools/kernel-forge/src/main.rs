@@ -3013,6 +3013,11 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_INTERLEAVE_STEP_BYTES",
         },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::INTERLEAVE_HALFWORD_RUN),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_INTERLEAVE_HALFWORD_RUN",
+        },
         // **Gemma 4's tiled attention** (lever 1 of the 2026-12-03 profile): a seat's slot of tiles and its record.
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_SEAT_TILES as u64,

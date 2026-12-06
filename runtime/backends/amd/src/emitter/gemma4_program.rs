@@ -40,13 +40,15 @@ pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 /// The interleave's arguments: two addresses, the steps a row and the mode.
-const INTERLEAVE_KERNARG_BYTES: u16 = 24;
+const INTERLEAVE_KERNARG_BYTES: u16 = 32;
 /// Threads of the interleave's workgroup (kernel-forge's `INTERLEAVE_THREADS`).
 pub(crate) const GEMMA4_INTERLEAVE_THREADS: u64 = 64;
 /// Rows a group of the interleaved layout holds (kernel-forge's `INTERLEAVE_GROUP_ROWS`, the resident layout's).
 pub(crate) const GEMMA4_INTERLEAVE_GROUP_ROWS: usize = 32;
 /// Bytes of one 256-value step of a `Q4_0` row (kernel-forge's `INTERLEAVE_STEP_BYTES`).
 pub(crate) const GEMMA4_INTERLEAVE_STEP_BYTES: usize = 144;
+/// Halfwords the interleave moves a run on its halfword road (kernel-forge's `INTERLEAVE_HALFWORD_RUN`).
+pub(crate) const GEMMA4_INTERLEAVE_HALFWORD_RUN: usize = 15;
 /// The soft-cap's argument block: the row, the count and the cap's bits.
 const SOFT_CAP_KERNARG_BYTES: u16 = 16;
 /// The tiled attention's argument: the address of its seats' records.
@@ -809,6 +811,7 @@ pub(crate) struct GatherArguments {
     steps: u32,
     count: u32,
     table_rows: u32,
+    group_shift: u32,
 }
 
 impl GatherArguments {
@@ -851,7 +854,26 @@ impl GatherArguments {
             steps: size(columns / 256)?,
             count: size(count)?,
             table_rows: size(table_rows)?,
+            group_shift: 0,
         })
+    }
+
+    /// **The table laid out interleaved** (rows in groups of [`GEMMA4_INTERLEAVE_GROUP_ROWS`] whose steps lie together,
+    /// `resident::interleaved`), where the gather read it row-major.
+    ///
+    /// # Errors
+    /// A table that is not whole groups of rows.
+    pub(crate) fn interleaved(mut self) -> Result<Self, Gemma4ArgumentError> {
+        if !self
+            .table_rows
+            .is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS as u32)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 gathered table laid out interleaved that is not whole groups of rows",
+            ));
+        }
+        self.group_shift = GEMMA4_INTERLEAVE_GROUP_ROWS.trailing_zeros();
+        Ok(self)
     }
 
     pub(crate) fn kernarg(&self) -> Vec<u8> {
@@ -862,6 +884,7 @@ impl GatherArguments {
         put_u32(&mut block, 0x18, self.scale_bits);
         put_u32(&mut block, 0x1c, self.steps);
         put_u32(&mut block, 0x20, self.table_rows);
+        put_u32(&mut block, 0x24, self.group_shift);
         block
     }
 
@@ -971,19 +994,30 @@ pub(crate) struct InterleaveArguments {
     source: u64,
     rows: u32,
     steps: u32,
+    step_bytes: u32,
     interleaved: bool,
 }
 
 impl InterleaveArguments {
     /// # Errors
-    /// No row or step, an interleaved run of a part of a group, or a run past the program's offsets.
+    /// No row or step, a step's bytes the program does not move (not the `Q4_0` step's quads, nor whole halfword runs),
+    /// an interleaved run of a part of a group, or a run past the program's offsets.
     pub(crate) fn new(
         destination: u64,
         source: u64,
         rows: u64,
         steps: u64,
+        step_bytes: u64,
         interleaved: bool,
     ) -> Result<Self, Gemma4ArgumentError> {
+        if step_bytes != GEMMA4_INTERLEAVE_STEP_BYTES as u64
+            && (step_bytes == 0
+                || !step_bytes.is_multiple_of(2 * GEMMA4_INTERLEAVE_HALFWORD_RUN as u64))
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 interleave of a step whose bytes are neither quads nor halfword runs",
+            ));
+        }
         if rows == 0 || steps == 0 {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 interleave of no row or step",
@@ -1001,7 +1035,7 @@ impl InterleaveArguments {
                 "a Gemma 4 interleave past 24-bit steps",
             ))?;
         below_offsets(
-            units * GEMMA4_INTERLEAVE_STEP_BYTES as u64,
+            units * step_bytes,
             "a Gemma 4 interleave past 32-bit offsets",
         )?;
         Ok(Self {
@@ -1009,6 +1043,7 @@ impl InterleaveArguments {
             source,
             rows: size(rows)?,
             steps: size(steps)?,
+            step_bytes: size(step_bytes)?,
             interleaved,
         })
     }
@@ -1019,6 +1054,7 @@ impl InterleaveArguments {
         put_u64(&mut block, 0x08, self.source);
         put_u32(&mut block, 0x10, self.steps);
         put_u32(&mut block, 0x14, u32::from(self.interleaved));
+        put_u32(&mut block, 0x18, self.step_bytes);
         block
     }
 

@@ -663,18 +663,20 @@ pub const ELEMENT_THREADS: u32 = 256;
 /// **A `Q6_K` table's rows gathered by token** (`gemma4-gather`): one workgroup a row, one lane an element of each
 /// 256-value step, `((d · f32(sc)) · f32(q − 32)) · scale` in binary32 (the CPU's `dequantize_q6k` and the engine's scale
 /// after it). Kernel arguments: the binary32 rows (`0x00`), the table (`0x08`, row-major 210-byte steps), the tokens
-/// (`0x10`, `u32`), the scale (`0x18`), the steps a row (`0x1c`), the table's rows (`0x20`). A token at or past the
-/// table's rows reads nothing and writes a row of NaN (the host refuses such a token before it dispatches).
+/// (`0x10`, `u32`), the scale (`0x18`), the steps a row (`0x1c`), the table's rows (`0x20`), the table's group shift
+/// (`0x24`: zero row-major; `g` the interleaved layout, rows in groups of `2^g` whose steps lie together, step `k` of row
+/// `t` at `((t >> g) · S · 2^g + k · 2^g + (t mod 2^g)) · 210`). A token at or past the table's rows reads nothing and
+/// writes a row of NaN (the host refuses such a token before it dispatches).
 pub fn gather() -> String {
     let mut out = Source::new(
         "gemma4_gather_gfx1201_v1.s",
         "Project-owned gfx1201 gather of Gemma 4's Q6_K tables (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a token's row, one lane an element of each 256-value step, value ((d * f32(sc)) * f32(q - 32)) * scale in binary32, every product rounded once; the CPU oracle's dequantize_q6k and the engine's scale bit for bit, denormals kept; a token past the table's rows reads nothing and writes a NaN row.",
     );
     out.comment(
-        "s[4:5] out, s[6:7] table, s[8:9] tokens, s10 scale, s11 steps, s20 the table's rows",
+        "s[4:5] out, s[6:7] table, s[8:9] tokens, s10 scale, s11 steps, s20 the table's rows, s21 its group shift",
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
-    out.line("s_load_dword s20, s[0:1], 0x20");
+    out.line("s_load_dwordx2 s[20:21], s[0:1], 0x20");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_lshl_b32 s12, ttmp9, 2");
     out.line("s_load_dword s13, s[8:9], s12");
@@ -683,7 +685,16 @@ pub fn gather() -> String {
     out.comment(
         "s15: the token's row in the table; s16: the row's first value in the output, in bytes",
     );
-    out.line("s_mul_i32 s15, s13, s14");
+    out.comment("(t >> g) * S * 210 << g, then (t mod 2^g) * 210; s23 the bytes between two of the row's steps");
+    out.line("s_lshr_b32 s15, s13, s21");
+    out.line("s_mul_i32 s15, s15, s14");
+    out.line("s_lshl_b32 s15, s15, s21");
+    out.line("s_lshl_b32 s22, 1, s21");
+    out.line("s_add_i32 s22, s22, -1");
+    out.line("s_and_b32 s22, s13, s22");
+    out.line("s_mul_i32 s22, s22, 210");
+    out.line("s_add_u32 s15, s15, s22");
+    out.line("s_lshl_b32 s23, 210, s21");
     out.line("s_mul_i32 s16, ttmp9, s11");
     out.line("s_lshl_b32 s16, s16, 10");
     out.comment(
@@ -725,7 +736,7 @@ pub fn gather() -> String {
     out.line("s_cbranch_scc1 .Lg_nan");
     out.line("s_endpgm");
     out.label(".Lg_step");
-    out.line("s_mul_i32 s18, s17, 210");
+    out.line("s_mul_i32 s18, s17, s23");
     out.line("s_add_u32 s18, s18, s15");
     out.line("v_add_nc_u32 v11, s18, v5");
     out.line("v_add_nc_u32 v12, s18, v6");
@@ -765,24 +776,32 @@ pub const INTERLEAVE_THREADS: u32 = 64;
 /// Rows a group of the interleaved layout holds together: the dense engine's resident layout's (`resident::INTERLEAVE`).
 pub const INTERLEAVE_GROUP_ROWS: u32 = 32;
 
-/// Bytes of one 256-value step of a `Q4_0` row: eight 18-byte blocks.
+/// Bytes of one 256-value step of a `Q4_0` row: eight 18-byte blocks, moved as nine sixteen-byte quads.
 pub const INTERLEAVE_STEP_BYTES: u32 = 144;
 
-/// **A `Q4_0` plane's rows copied into the interleaved layout, or as they lie** (`gemma4-interleave`): one workgroup a
-/// row `r`, one lane a step `k` of it, the step's 144 bytes moved as nine sixteen-byte quads by loads and stores alone,
-/// so every bit is kept. The source is row-major, step `k` of row `r` at `(r · S + k) · 144`; the destination is the
-/// same where the mode word is zero, and otherwise the dense engine's interleaved layout, rows in groups of
-/// [`INTERLEAVE_GROUP_ROWS`] whose steps lie together: `((r / 32) · S · 32 + k · 32 + r mod 32) · 144`. Kernel arguments: the
-/// destination (`0x00`), the source (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`). A plane's bytes are
-/// below 2^32, and its steps below 2^24.
+/// Halfwords the interleave moves at a time on its halfword road (a step of another width, a `Q6_K` row's 210 bytes,
+/// which lie two-byte aligned): a step's bytes are a whole number of these runs.
+pub const INTERLEAVE_HALFWORD_RUN: u32 = 15;
+
+/// **A plane's rows copied into the interleaved layout, or as they lie** (`gemma4-interleave`): one workgroup a row `r`,
+/// one lane a step `k` of it, the step's `B` bytes moved by loads and stores alone, so every bit is kept: a `Q4_0` step
+/// (`B` = 144) as nine sixteen-byte quads, any other (`B` a whole number of [`INTERLEAVE_HALFWORD_RUN`] halfwords, a
+/// `Q6_K` step's 210) as runs of halfwords. The source is row-major, step `k` of row `r` at `(r · S + k) · B`; the
+/// destination is the same where the mode word is zero, and otherwise the dense engine's interleaved layout, rows in
+/// groups of [`INTERLEAVE_GROUP_ROWS`] whose steps lie together: `((r / 32) · S · 32 + k · 32 + r mod 32) · B`. Kernel
+/// arguments: the destination (`0x00`), the source (`0x08`), the steps a row `S` (`0x10`), the mode (`0x14`), the step's
+/// bytes `B` (`0x18`). A plane's bytes are below 2^32, and its steps below 2^24.
 pub fn interleave() -> String {
     let mut out = Source::new(
         "gemma4_interleave_gfx1201_v1.s",
-        "Project-owned gfx1201 copy of a Q4_0 plane into the interleaved layout (rows in groups of 32 whose 256-value steps lie together) or as it lies: one workgroup a row, one lane a 144-byte step moved as nine 16-byte quads by loads and stores alone.",
+        "Project-owned gfx1201 copy of a Q4_0 or Q6_K plane into the interleaved layout (rows in groups of 32 whose 256-value steps lie together) or as it lies: one workgroup a row, one lane a step moved by loads and stores alone, a 144-byte step as nine 16-byte quads and any other as runs of halfwords.",
     );
-    out.comment("s[4:5] destination, s[6:7] source, s8 steps a row, s9 the mode (0 as it lies)");
+    out.comment(
+        "s[4:5] destination, s[6:7] source, s8 steps a row, s9 the mode (0 as it lies), s16 a step's bytes",
+    );
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx2 s[8:9], s[0:1], 0x10");
+    out.line("s_load_dword s16, s[0:1], 0x18");
     out.line("s_wait_kmcnt 0x0");
     out.comment("s10 the row; s11 its first step in the source; s12 its first step in the destination, s14 the steps");
     out.comment("between two of its steps there");
@@ -816,10 +835,12 @@ pub fn interleave() -> String {
     out.line("s_cbranch_execz .Li_end");
     out.comment("v2 the step's source bytes, v3 its destination bytes");
     out.line("v_add_nc_u32 v2, s11, v1");
-    out.line(&format!("v_mul_u32_u24 v2, {INTERLEAVE_STEP_BYTES}, v2"));
+    out.line("v_mul_u32_u24 v2, s16, v2");
     out.line("v_mul_u32_u24 v3, s14, v1");
     out.line("v_add_nc_u32 v3, s12, v3");
-    out.line(&format!("v_mul_u32_u24 v3, {INTERLEAVE_STEP_BYTES}, v3"));
+    out.line("v_mul_u32_u24 v3, s16, v3");
+    out.line(&format!("s_cmp_eq_u32 s16, {INTERLEAVE_STEP_BYTES}"));
+    out.line("s_cbranch_scc0 .Li_halfwords");
     let quads = INTERLEAVE_STEP_BYTES / 16;
     for quad in 0..quads {
         out.line(&format!(
@@ -838,6 +859,41 @@ pub fn interleave() -> String {
             16 * quad
         ));
     }
+    out.line("s_branch .Li_next");
+    out.comment("another step's width: runs of halfwords, s17 the bytes moved so far");
+    out.label(".Li_halfwords");
+    out.line("s_mov_b32 s17, 0");
+    out.label(".Li_run");
+    for half in 0..INTERLEAVE_HALFWORD_RUN {
+        out.line(&format!(
+            "global_load_u16 v{}, v2, s[6:7] offset:{}",
+            4 + half,
+            2 * half
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for half in 0..INTERLEAVE_HALFWORD_RUN {
+        out.line(&format!(
+            "global_store_short v3, v{}, s[4:5] offset:{}",
+            4 + half,
+            2 * half
+        ));
+    }
+    out.line(&format!(
+        "v_add_nc_u32 v2, {}, v2",
+        2 * INTERLEAVE_HALFWORD_RUN
+    ));
+    out.line(&format!(
+        "v_add_nc_u32 v3, {}, v3",
+        2 * INTERLEAVE_HALFWORD_RUN
+    ));
+    out.line(&format!(
+        "s_add_u32 s17, s17, {}",
+        2 * INTERLEAVE_HALFWORD_RUN
+    ));
+    out.line("s_cmp_lt_u32 s17, s16");
+    out.line("s_cbranch_scc1 .Li_run");
+    out.label(".Li_next");
     out.line("s_mov_b32 exec_lo, s15");
     out.line(&format!("v_add_nc_u32 v1, {INTERLEAVE_THREADS}, v1"));
     out.line("s_branch .Li_step");

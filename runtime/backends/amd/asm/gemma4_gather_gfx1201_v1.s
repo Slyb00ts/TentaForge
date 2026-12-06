@@ -5,16 +5,25 @@
 // =============================================================================
 
         .text
-        // s[4:5] out, s[6:7] table, s[8:9] tokens, s10 scale, s11 steps, s20 the table's rows
+        // s[4:5] out, s[6:7] table, s[8:9] tokens, s10 scale, s11 steps, s20 the table's rows, s21 its group shift
         s_load_dwordx8 s[4:11], s[0:1], 0x0
-        s_load_dword s20, s[0:1], 0x20
+        s_load_dwordx2 s[20:21], s[0:1], 0x20
         s_wait_kmcnt 0x0
         s_lshl_b32 s12, ttmp9, 2
         s_load_dword s13, s[8:9], s12
         s_mul_i32 s14, s11, 210
         s_wait_kmcnt 0x0
         // s15: the token's row in the table; s16: the row's first value in the output, in bytes
-        s_mul_i32 s15, s13, s14
+        // (t >> g) * S * 210 << g, then (t mod 2^g) * 210; s23 the bytes between two of the row's steps
+        s_lshr_b32 s15, s13, s21
+        s_mul_i32 s15, s15, s14
+        s_lshl_b32 s15, s15, s21
+        s_lshl_b32 s22, 1, s21
+        s_add_i32 s22, s22, -1
+        s_and_b32 s22, s13, s22
+        s_mul_i32 s22, s22, 210
+        s_add_u32 s15, s15, s22
+        s_lshl_b32 s23, 210, s21
         s_mul_i32 s16, ttmp9, s11
         s_lshl_b32 s16, s16, 10
         // v2 half, v3 lane, v4 quarter: the element's ql byte, qh byte and scale byte, the shifts
@@ -54,7 +63,7 @@
         s_cbranch_scc1 .Lg_nan
         s_endpgm
 .Lg_step:
-        s_mul_i32 s18, s17, 210
+        s_mul_i32 s18, s17, s23
         s_add_u32 s18, s18, s15
         v_add_nc_u32 v11, s18, v5
         v_add_nc_u32 v12, s18, v6

@@ -434,6 +434,10 @@ fn q6_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
 /// `q6_tile_column` (`Q6GemmF16T1c`, 2026-12-06). Over Gemma 4 E2B's 262,144×1,536 head, every row read at 1, 16,
 /// 17, 32, 33 and 128 rows, and the one-row form's row, is the bits of that row read alone.
 /// Were they to differ, the head would have to run one tile for every count.
+///
+/// **The head laid out interleaved answers the same bits** (b3 of the one-client decode plan, the engine's layout of its
+/// tied head): every read count and the one-row form over the plane laid out by `resident::interleaved` and read at a
+/// group shift of five, against the row-major rows read alone. A mutation that reads the plane at a shift of four fails.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
@@ -509,6 +513,50 @@ fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
         .count();
     println!("gemma4_head read=1 program={program:?} differing={differing}");
     assert_eq!(differing, 0, "one row read through {program:?}");
+    // **the head laid out interleaved** (b3 of the one-client decode plan): every read, and the one-row form, at the
+    // plane's group shift answers the row-major rows read alone
+    let block = kernel_block_bytes(Kind::Q6);
+    let steps = columns / 256;
+    let row_major = q6_k_plane_bytes(rows, columns, seed);
+    let mut laid = vec![0_u8; row_major.len()];
+    for row in 0..rows {
+        for step in 0..steps {
+            let from = (row * steps + step) * block;
+            let to = super::resident::interleaved(row, step, steps, block);
+            laid[to..to + block].copy_from_slice(&row_major[from..from + block]);
+        }
+    }
+    let grouped = upload(&runner, &laid);
+    let mut shifted = plane;
+    shifted.group_shift = super::resident::INTERLEAVE.trailing_zeros();
+    for read in [1_usize, 16, 17, 32, 33, 128] {
+        let pass = dispatch(shifted, &grouped, &tile, &output, batch_width(read));
+        let program = pass.program;
+        runner.submit(&[pass]).expect("the pass runs");
+        let got = output.read_f32(0, read * rows).expect("read");
+        let differing = got
+            .iter()
+            .zip(&alone)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!("gemma4_head interleaved read={read} program={program:?} differing={differing}");
+        assert_eq!(
+            differing, 0,
+            "{read} rows read interleaved through {program:?}"
+        );
+    }
+    let column = q6_tile_column(shifted, grouped.va(), output.va(), tile.va())
+        .expect("an interleaved Q6_K plane of whole workgroups has its one-row form");
+    let program = column.program;
+    runner.submit(&[column]).expect("the pass runs");
+    let got = output.read_f32(0, rows).expect("read");
+    let differing = got
+        .iter()
+        .zip(&alone[..rows])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!("gemma4_head interleaved read=1 program={program:?} differing={differing}");
+    assert_eq!(differing, 0, "one row read interleaved through {program:?}");
 }
 
 /// **The one-row `Q4_0` product's time over Gemma 4 12B's and 31B's decode shapes** (a diagnostic, never a gate): each
@@ -612,6 +660,87 @@ fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
                 "q4_0_one_row_beside shape=\"{name}\" us={:.1} gb_s={:.0}",
                 best_beside * 1e6,
                 bytes / best_beside / 1e9
+            );
+        }
+    }
+}
+
+/// **Gemma 4's tied `Q6_K` head through the one-row form, priced row-major and in the interleaved layout** (a
+/// diagnostic, b3 of the one-client decode plan): the 12B's and the 31B's heads, 262,144 rows over their hidden widths,
+/// one row read and eight (an eight-client decode step's tile), best of five over sixteen passes. Bits are the other
+/// tests'; this prints the time and the rate.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700 (card 0), under the card's lock; a diagnostic"]
+fn the_one_row_q6_k_head_priced_row_major_and_interleaved() {
+    const PASSES: usize = 16;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (name, rows, columns) in [
+        ("12b head", 262_144_usize, 3_840_usize),
+        ("31b head", 262_144, 5_376),
+    ] {
+        let weights = upload(&runner, &q6_k_plane_bytes(rows, columns, 0x47_0000));
+        let input: Vec<f32> = (0..16 * columns)
+            .map(|index| pseudo_random(0x78, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((16 * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, 16),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        // sixteen rows of logits: the tile eight read rows run writes its whole width
+        let output = runner
+            .allocate_device((16 * rows * 4) as u64)
+            .expect("a buffer");
+        let plane = Plane::row_major(0, rows, columns, Kind::Q6, kernel_block_bytes(Kind::Q6));
+        let column =
+            q6_tile_column(plane, weights.va(), output.va(), tile.va()).expect("the one-row form");
+        for shift in [0_u32, 5] {
+            let mut pass = column.clone();
+            pass.arguments = gemm_arguments(
+                output.va(),
+                weights.va(),
+                tile.va(),
+                rows,
+                columns,
+                1,
+                0,
+                false,
+                shift,
+            );
+            let passes = vec![pass; PASSES];
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let took = runner.submit(&passes).expect("the passes run");
+                best = best.min(took.as_secs_f64() / PASSES as f64);
+            }
+            let bytes = (rows * columns / 256 * 210) as f64;
+            println!(
+                "q6_k_head shape=\"{name}\" read=1 shift={shift} us={:.1} gb_s={:.0}",
+                best * 1e6,
+                bytes / best / 1e9
+            );
+            // eight rows read, as eight clients' decode step reads the head: the tile the engine hands that count
+            let mut shifted = plane;
+            shifted.group_shift = shift;
+            let wide = dispatch(shifted, &weights, &tile, &output, batch_width(8));
+            let program = wide.program;
+            let passes = vec![wide; PASSES];
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let took = runner.submit(&passes).expect("the passes run");
+                best = best.min(took.as_secs_f64() / PASSES as f64);
+            }
+            println!(
+                "q6_k_head shape=\"{name}\" read=8 program={program:?} shift={shift} us={:.1} gb_s={:.0}",
+                best * 1e6,
+                bytes / best / 1e9
             );
         }
     }

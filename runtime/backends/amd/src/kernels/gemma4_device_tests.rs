@@ -689,6 +689,55 @@ fn gather_read_from(
     out.read_f32(0, tokens.len() * columns).expect("read")
 }
 
+/// The rows of a `Q6_K` table laid out interleaved on the card (`resident::interleaved`) gathered by `tokens`, each value
+/// times `scale`: the gather of the tied head's table as the engine lays it out.
+fn gather_interleaved(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    row_major: &[u8],
+    rows: usize,
+    columns: usize,
+    tokens: &[u32],
+    scale: f32,
+) -> Vec<f32> {
+    use super::resident::interleaved;
+    const STEP: usize = 210;
+    let steps = columns / 256;
+    let mut laid = vec![0_u8; row_major.len()];
+    for row in 0..rows {
+        for step in 0..steps {
+            let from = (row * steps + step) * STEP;
+            let to = interleaved(row, step, steps, STEP);
+            laid[to..to + STEP].copy_from_slice(&row_major[from..from + STEP]);
+        }
+    }
+    let table = buffer(context, &laid);
+    let ids: Vec<u8> = tokens
+        .iter()
+        .flat_map(|token| token.to_le_bytes())
+        .collect();
+    let ids = buffer(context, &ids);
+    let out = buffer(context, &floats(&vec![f32::NAN; tokens.len() * columns]));
+    let args = GatherArguments::new(
+        out.va(),
+        table.va(),
+        ids.va(),
+        tokens,
+        rows as u64,
+        columns as u64,
+        scale,
+    )
+    .and_then(GatherArguments::interleaved)
+    .expect("the arguments");
+    run(
+        runner,
+        Gemma4Kernel::Gather,
+        args.workgroups(),
+        &args.kernarg(),
+    );
+    out.read_f32(0, tokens.len() * columns).expect("read")
+}
+
 /// The E2B file's figures the per-layer input reads.
 const HIDDEN: usize = 1536;
 const PER_LAYER: usize = 256;
@@ -989,9 +1038,11 @@ const TOKENS: [u32; 7] = [0, 2, 105, 106, 2, 151_000, 262_143];
 
 /// **The gather answers the CPU oracle's bits**: the word table's rows of 1,536 times the embedding scale (39.25) and
 /// the per-layer token table's rows of 8,960 times `√256`, tokens from both ends of the vocabulary, alone and in a
-/// batch.
+/// batch; and the word table laid out interleaved, as the engine lays out its tied head (b3 of the one-client decode
+/// plan), read at its group shift: the same bits.
 ///
-/// **Mutation caught.** A code less 31 in place of 32 moves every value of every row.
+/// **Mutation caught.** A code less 31 in place of 32 moves every value of every row; an interleaved table read
+/// row-major moves every row but token zero's.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_gather_answers_the_cpu_bits_alone_and_in_a_batch() {
@@ -1037,13 +1088,34 @@ fn the_gather_answers_the_cpu_bits_alone_and_in_a_batch() {
             .zip(&want)
             .filter(|(got, want)| got.to_bits() != want.to_bits())
             .count();
+        let interleaved_differing = if name == "token_embd.weight" {
+            gather_interleaved(
+                &context,
+                &mut runner,
+                bytes,
+                VOCABULARY,
+                columns,
+                &TOKENS,
+                scale,
+            )
+            .iter()
+            .zip(&want)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count()
+        } else {
+            0
+        };
         println!(
             "gemma4_gather {name} columns={columns} tokens={} differing={differing} \
-             alone_against_batch={alone_against_batch}",
+             alone_against_batch={alone_against_batch} interleaved_differing={interleaved_differing}",
             TOKENS.len()
         );
         assert!(want.iter().all(|value| value.is_finite()), "{name}");
-        assert_eq!((differing, alone_against_batch), (0, 0), "{name}");
+        assert_eq!(
+            (differing, alone_against_batch, interleaved_differing),
+            (0, 0, 0),
+            "{name}"
+        );
     }
 }
 
@@ -2393,38 +2465,56 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
     }
 }
 
-/// **The interleave moves every byte of a `Q4_0` plane to the place `resident::interleaved` names, and copies as it lies
-/// in its other mode**: a plane of 96 rows of 21 steps (the 31B's hidden width) and one of 64 rows of 84 steps (its
-/// down product's), bytes that are no number's in particular, copied into the interleaved layout and back as they lie;
-/// both bit for bit what the host's mapping answers. The load's repack of Gemma 4's products' planes is these two.
+/// **The interleave moves every byte of a plane to the place `resident::interleaved` names, and copies as it lies in its
+/// other mode**: `Q4_0` planes of 144-byte steps (96 rows of 21 steps, the 31B's hidden width, and 64 rows of 84, its
+/// down product's) on the quads' road, and `Q6_K` planes of 210-byte steps (96 rows of 21, 64 of 15, the 12B's hidden
+/// width) on the halfwords' road, bytes that are no number's in particular, copied into the interleaved layout and back
+/// as they lie; every one bit for bit what the host's mapping answers. The load's repack of Gemma 4's products' planes
+/// and its tied head is these.
 ///
 /// **Mutation caught:** a destination by another group of rows, or a step's quad left out.
 #[test]
 #[ignore = "opens /dev/kfd on card 0; a GPU process"]
-fn the_interleave_lays_a_q4_0_plane_out_as_the_resident_layout_and_copies_it_as_it_lies() {
+fn the_interleave_lays_a_plane_out_as_the_resident_layout_and_copies_it_as_it_lies() {
     use super::resident::{INTERLEAVE, interleaved};
-    const STEP: usize = 144;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    for (rows, steps) in [(96_usize, 21_usize), (64, 84)] {
-        let bytes: Vec<u8> = (0..rows * steps * STEP)
+    for (rows, steps, unit) in [
+        (96_usize, 21_usize, 144_usize),
+        (64, 84, 144),
+        (96, 21, 210),
+        (64, 15, 210),
+    ] {
+        let bytes: Vec<u8> = (0..rows * steps * unit)
             .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
         let source = buffer(&context, &bytes);
         let laid = buffer(&context, &vec![0; bytes.len()]);
         let back = buffer(&context, &vec![0; bytes.len()]);
-        let to_groups =
-            InterleaveArguments::new(laid.va(), source.va(), rows as u64, steps as u64, true)
-                .expect("the arguments");
+        let to_groups = InterleaveArguments::new(
+            laid.va(),
+            source.va(),
+            rows as u64,
+            steps as u64,
+            unit as u64,
+            true,
+        )
+        .expect("the arguments");
         run(
             &mut runner,
             Gemma4Kernel::Interleave,
             to_groups.workgroups(),
             &to_groups.kernarg(),
         );
-        let as_it_lies =
-            InterleaveArguments::new(back.va(), laid.va(), rows as u64, steps as u64, false)
-                .expect("the arguments");
+        let as_it_lies = InterleaveArguments::new(
+            back.va(),
+            laid.va(),
+            rows as u64,
+            steps as u64,
+            unit as u64,
+            false,
+        )
+        .expect("the arguments");
         run(
             &mut runner,
             Gemma4Kernel::Interleave,
@@ -2436,9 +2526,9 @@ fn the_interleave_lays_a_q4_0_plane_out_as_the_resident_layout_and_copies_it_as_
         let mut want = vec![0_u8; bytes.len()];
         for row in 0..rows {
             for step in 0..steps {
-                let from = (row * steps + step) * STEP;
-                let to = interleaved(row, step, steps, STEP);
-                want[to..to + STEP].copy_from_slice(&bytes[from..from + STEP]);
+                let from = (row * steps + step) * unit;
+                let to = interleaved(row, step, steps, unit);
+                want[to..to + unit].copy_from_slice(&bytes[from..from + unit]);
             }
         }
         let mut copied = vec![0_u8; bytes.len()];
@@ -2448,7 +2538,7 @@ fn the_interleave_lays_a_q4_0_plane_out_as_the_resident_layout_and_copies_it_as_
             copied.iter().zip(&want).filter(|(a, b)| a != b).count(),
         );
         println!(
-            "gemma4_interleave rows={rows} steps={steps} group={INTERLEAVE} laid_differing={laid_differing} \
+            "gemma4_interleave rows={rows} steps={steps} step_bytes={unit} group={INTERLEAVE} laid_differing={laid_differing} \
              copied_differing={copied_differing}"
         );
         assert_eq!(laid_differing, 0, "{rows} x {steps}: laid out");

@@ -122,6 +122,9 @@ struct Plane {
     rows: usize,
     columns: usize,
     kind: Kind,
+    /// The tied `Q6_K` head, which the products and the gather read laid out interleaved (b3 of the one-client decode
+    /// plan); the per-layer token table, another `Q6_K` plane, stays row-major.
+    head: bool,
 }
 
 const _: () = assert!(GEMMA4_INTERLEAVE_GROUP_ROWS == super::resident::INTERLEAVE);
@@ -135,7 +138,8 @@ impl Plane {
     /// in both layouts, so every bit is the row-major plane's (`an_interleaved_q4_0_plane_answers_the_row_major_planes_
     /// bits_in_every_program`).
     fn interleaves(self) -> bool {
-        self.kind == Kind::Q40 && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
+        (self.kind == Kind::Q40 || self.head)
+            && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
     }
 
     /// The plane as the product table reads it.
@@ -154,7 +158,8 @@ impl Plane {
     }
 }
 
-/// **Lays the `Q4_0` planes [`Plane::interleaves`] names out in the interleaved layout, in place on the card**, once,
+/// **Lays the planes [`Plane::interleaves`] names (`Q4_0` and the tied `Q6_K` head) out in the interleaved layout, in
+/// place on the card**, once,
 /// as the engine is made over the weights the file wrote row-major: each run of whole groups copied into `scratch` in
 /// the interleaved layout and back as it lies, by loads and stores alone (`gemma4-interleave`), as many groups a run as
 /// `scratch` holds. The planes lie on the card (the engine refuses any other placement, and the program's arena is the
@@ -174,7 +179,8 @@ fn interleave_planes(
         .filter(|plane| plane.interleaves() && laid.insert(plane.offset))
     {
         let steps = plane.columns / 256;
-        let row_bytes = steps * GEMMA4_INTERLEAVE_STEP_BYTES;
+        let step_bytes = kernel_block_bytes(plane.kind);
+        let row_bytes = steps * step_bytes;
         let group_bytes = GEMMA4_INTERLEAVE_GROUP_ROWS * row_bytes;
         // whole groups a run, within the scratch and the program's 24-bit steps
         let groups = (scratch.size() / group_bytes)
@@ -190,9 +196,15 @@ fn interleave_planes(
             let rows = (groups * GEMMA4_INTERLEAVE_GROUP_ROWS).min(plane.rows - first);
             let at = card + plane.offset + (first * row_bytes) as u64;
             for (to, from, interleaved) in [(scratch.va(), at, true), (at, scratch.va(), false)] {
-                let args =
-                    InterleaveArguments::new(to, from, rows as u64, steps as u64, interleaved)
-                        .map_err(argument)?;
+                let args = InterleaveArguments::new(
+                    to,
+                    from,
+                    rows as u64,
+                    steps as u64,
+                    step_bytes as u64,
+                    interleaved,
+                )
+                .map_err(argument)?;
                 runner.push(Gemma4Kernel::Interleave, args.workgroups(), &args.kernarg())?;
             }
             first += rows;
@@ -788,6 +800,7 @@ impl Sources<'_> {
             rows,
             columns,
             kind,
+            head: false,
         })
     }
 
@@ -1022,7 +1035,10 @@ impl Gemma4Engine {
                 output_scale: sources.vector(&name("layer_output_scale.weight"), 1)?,
             });
         }
-        let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
+        let embedding = Plane {
+            head: true,
+            ..sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?
+        };
         // (the per-layer input's table, projection and norm, where the model has one)
         let per_layer_planes = if per_layer == 0 {
             None
@@ -1987,6 +2003,13 @@ impl Gemma4Engine {
             hidden as u64,
             figures.embedding_scale,
         )
+        .and_then(|args| {
+            if self.embedding.interleaves() {
+                args.interleaved()
+            } else {
+                Ok(args)
+            }
+        })
         .map_err(argument)?;
         self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
         // the per-layer inputs, where the model has them

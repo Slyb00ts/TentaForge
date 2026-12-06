@@ -183,12 +183,13 @@ pub const Q40_WIDE_TILE_ROWS: usize = 1_024;
 /// **The most output rows a `Q4_0` plane takes the sixteen-token tile at, at every width.**
 pub const GEMM_Q40_MICRO_TILE_ROWS: usize = 256;
 
-/// **A one-row pass over a row-major `Q6_K` plane, read as the sixteen-token tile's column zero** (Gemma 4's tied
+/// **A one-row pass over a `Q6_K` plane, read as the sixteen-token tile's column zero** (Gemma 4's tied
 /// head of a lone decode row): `Q6GemmF16T1c`, the dense engine's single-column form, reads token zero of the
 /// lane-major half tile with every lane and runs the tile's matrix steps, so the row is the bits
-/// `Q6GemmF16T16` answers for that column (`the_heads_rows_are_their_bits_alone_at_every_count_read`). `None`
-/// where the plane is not row-major `Q6_K` of whole thirty-two-row workgroups: the table's single-token row for
-/// such a plane is the scalar product over a `Q8_0` activation, another definition, so the caller keeps the tile.
+/// `Q6GemmF16T16` answers for that column (`the_heads_rows_are_their_bits_alone_at_every_count_read`), row-major or
+/// at the plane's group shift (the program's word, as every `Q6_K` program reads it). `None` where the plane is not
+/// `Q6_K` of whole thirty-two-row workgroups: the table's single-token row for such a plane is the scalar product over
+/// a `Q8_0` activation, another definition, so the caller keeps the tile.
 #[must_use]
 pub fn q6_tile_column(
     plane: Plane,
@@ -196,10 +197,7 @@ pub fn q6_tile_column(
     output: u64,
     activation: u64,
 ) -> Option<Dispatch> {
-    if plane.kind != Kind::Q6
-        || plane.group_shift != 0
-        || !plane.rows.is_multiple_of(GEMM_Q6_NARROW_ROWS_PER_GROUP)
-    {
+    if plane.kind != Kind::Q6 || !plane.rows.is_multiple_of(GEMM_Q6_NARROW_ROWS_PER_GROUP) {
         return None;
     }
     Some(Dispatch {
@@ -215,7 +213,7 @@ pub fn q6_tile_column(
             1,
             0,
             false,
-            0,
+            plane.group_shift,
         ),
     })
 }
