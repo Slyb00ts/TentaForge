@@ -14,8 +14,9 @@
 //! decode token, never both: a prompt's chunk now runs the prompt road at any length.
 //!
 //! Seat 0 writes a prompt of [`PROMPT`] tokens as one chunk; seat 1 writes it as a chunk of 256
-//! that decides nothing and a chunk of one that decides. Both answer the same prompt row bit for
-//! bit, then step eight greedy tokens alone with the same rows and tokens.
+//! that decides nothing and a chunk of one that decides (Gemma 4: [`RING_PROMPT`], 255 and one).
+//! Both answer the same prompt row bit for bit, then step eight greedy tokens alone with the same
+//! rows and tokens.
 
 use super::async_card_tests::load_qwen_file;
 use super::executor;
@@ -26,12 +27,17 @@ use tenta_device::plugin::hosting::TrustedModelTransport;
 const PASS: usize = crate::kernels::working::CHUNK_TOKENS;
 /// A pass and one token: the served tail of a prompt one past the chunk grid.
 const PROMPT: usize = PASS + 1;
+/// **A ring's prompt is one piece** (ADR-0069 amendment of 2026-12-05, decision 4): Gemma 4's rings refuse a word wider
+/// than a piece by name, and the host never sends one, so seat 0's whole prompt there is one pass and seat 1 writes it
+/// as `PASS - 1` tokens and a chunk of one.
+const RING_PROMPT: usize = PASS;
 const STEPS: usize = 8;
 const SEATS: u32 = 2;
 const WINDOW: u64 = 1_024;
 
 /// Seat 1's 256 + 1 against seat 0's one chunk, the prompt row and every step's row and token.
-fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize) {
+fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize, length: usize) {
+    let head = length - 1;
     let workspace = host.seat(text, 0);
     for slot in 0..SEATS {
         assert_eq!(
@@ -41,15 +47,15 @@ fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize) {
                 .seat,
             slot
         );
-        host.fresh_seat(text, slot, (PROMPT + STEPS + 64) as u64);
+        host.fresh_seat(text, slot, (length + STEPS + 64) as u64);
     }
-    let prompt = tokens(PROMPT, vocabulary);
+    let prompt = tokens(length, vocabulary);
     let whole = prefill_call(host, text, vocabulary, &[(0, 0, &prompt, true)])
         .pop()
         .expect("seat 0's row");
-    let none = prefill_call(host, text, vocabulary, &[(1, 0, &prompt[..PASS], false)]);
+    let none = prefill_call(host, text, vocabulary, &[(1, 0, &prompt[..head], false)]);
     assert!(none.is_empty(), "{what}: no row asked of the first chunk");
-    let tail = prefill_call(host, text, vocabulary, &[(1, PASS, &prompt[PASS..], true)])
+    let tail = prefill_call(host, text, vocabulary, &[(1, head, &prompt[head..], true)])
         .pop()
         .expect("seat 1's row");
     let row_differing = bits(&whole)
@@ -62,7 +68,7 @@ fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize) {
         let (mut token, mut tokens, mut rows) = (argmax(row), Vec::new(), Vec::new());
         for step in 0..STEPS {
             let row = host
-                .step(text, slot, token, (PROMPT + step) as u64, vocabulary)
+                .step(text, slot, token, (length + step) as u64, vocabulary)
                 .expect("a step");
             tokens.push(token);
             token = argmax(&row);
@@ -77,7 +83,7 @@ fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize) {
         .filter(|(a, b)| a != b)
         .count();
     println!(
-        "prompt_tail model={what} prompt={PROMPT} row_differing={row_differing} \
+        "prompt_tail model={what} prompt={length} row_differing={row_differing} \
          steps_differing={steps_differing} tokens={:?}",
         spoken[0].0
     );
@@ -90,7 +96,8 @@ fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize) {
 }
 
 /// **Gemma 4 E2B** (the dense engine's Gemma program). Its decode is a wave of one row, so the decode road answered
-/// the prompt's bits here before the fix too: the mutation below does not move it.
+/// the prompt's bits here before the fix too: the mutation below does not move it. Its prompt is one ring piece
+/// ([`RING_PROMPT`]): a whole prompt of 257 is a word its rings refuse by name.
 #[test]
 #[ignore = "opens /dev/kfd on card 1 and needs gemma-4-E2B_q4_0-it.gguf"]
 fn a_gemma4_prompt_tail_of_one_token_is_a_prompt_token() {
@@ -100,7 +107,7 @@ fn a_gemma4_prompt_tail_of_one_token_is_a_prompt_token() {
     let (text, vocabulary) =
         super::host_tier_card_tests::gemma4_roads::load_gemma4(&mut host, SEATS, WINDOW)
             .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
-    hold("gemma4-e2b", &mut host, &text, vocabulary);
+    hold("gemma4-e2b", &mut host, &text, vocabulary, RING_PROMPT);
 }
 
 /// **Bielik 7B** (the dense engine).
@@ -115,7 +122,7 @@ fn a_dense_prompt_tail_of_one_token_is_a_prompt_token() {
     let mut host = Host::open_card(crate::discovery::Device::Second);
     let file = std::path::Path::new(tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"));
     let (text, vocabulary, _) = load_qwen_file(&mut host, file, SEATS, WINDOW);
-    hold("bielik-7b", &mut host, &text, vocabulary);
+    hold("bielik-7b", &mut host, &text, vocabulary, PROMPT);
 }
 
 /// **Qwen 3.5 0.8B** (the mixed engine: the delta rule's prompt form for the tail's row).
@@ -129,5 +136,5 @@ fn a_mixed_prompt_tail_of_one_token_is_a_prompt_token() {
     let mut host = Host::open_card(crate::discovery::Device::Second);
     let file = std::path::Path::new(tenta_test_models::path("bench/Qwen3.5-0.8B-Q4_K_M.gguf"));
     let (text, vocabulary, _) = load_qwen_file(&mut host, file, SEATS, WINDOW);
-    hold("qwen35-0.8b", &mut host, &text, vocabulary);
+    hold("qwen35-0.8b", &mut host, &text, vocabulary, PROMPT);
 }
