@@ -760,7 +760,7 @@ fn plan_workspace(
         working(&limits)?,
     );
     // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
-    let gemma4 = tenta_pool_runtime::closed_gemma4(&snapshot.shape).is_some();
+    let gemma4 = matches!(tenta_pool_runtime::gemma4_of(&snapshot.shape), Ok(Some(_)));
     let addressable = if gemma4 {
         crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64
     } else {
