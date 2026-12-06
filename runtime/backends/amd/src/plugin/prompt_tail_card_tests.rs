@@ -35,7 +35,7 @@ const STEPS: usize = 8;
 const SEATS: u32 = 2;
 const WINDOW: u64 = 1_024;
 
-/// Seat 1's 256 + 1 against seat 0's one chunk, the prompt row and every step's row and token.
+/// Seat 1's `length - 1` + 1 (256 + 1, or 255 + 1 on a ring) against seat 0's one chunk, the prompt row and every step's row and token.
 fn hold(what: &str, host: &mut Host, text: &Resident, vocabulary: usize, length: usize) {
     let head = length - 1;
     let workspace = host.seat(text, 0);
