@@ -382,3 +382,75 @@ fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
         assert_eq!(differing, 0, "{read} rows read through {program:?}");
     }
 }
+
+/// **The one-row `Q4_0` product's time over Gemma 4 12B's and 31B's decode shapes** (a diagnostic, never a gate): each
+/// shape's single-row product through the product table over four planes of random blocks, sixteen passes in one
+/// submission cycling the planes, so every pass reads its weights from memory rather than from the card's cache; the
+/// figure is a pass's microseconds and the weights' gigabytes a second.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock; a diagnostic"]
+fn the_one_row_q4_0_product_priced_over_gemma4_decode_shapes() {
+    const PLANES: usize = 4;
+    const PASSES: usize = 16;
+    let shapes: [(&str, usize, usize); 13] = [
+        ("12b gate", 15_360, 3_840),
+        ("12b down", 3_840, 15_360),
+        ("12b query key value", 8_192, 3_840),
+        ("12b output", 3_840, 4_096),
+        ("31b gate", 21_504, 5_376),
+        ("31b down", 5_376, 21_504),
+        ("31b query key value", 16_384, 5_376),
+        ("31b output", 5_376, 8_192),
+        ("12b full query key", 8_704, 3_840),
+        ("12b full output", 3_840, 8_192),
+        ("31b full query key", 18_432, 5_376),
+        ("31b full output", 5_376, 16_384),
+        // the full output with one 144-byte group more a row: its 9,216-byte stride, a multiple of 1,024, is what
+        // slows the full output; a stride of 9,360 reads at the other shapes' rate
+        ("31b full output padded", 5_376, 16_640),
+    ];
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    for (shape, (name, rows, columns)) in shapes.into_iter().enumerate() {
+        let planes: Vec<MemoryBuffer> = (0..PLANES)
+            .map(|plane| {
+                upload(
+                    &runner,
+                    &plane_bytes(Kind::Q40, rows, columns, (shape * PLANES + plane) as u64),
+                )
+            })
+            .collect();
+        let input: Vec<f32> = (0..16 * columns)
+            .map(|index| pseudo_random(0x77, index))
+            .collect();
+        let source = upload(&runner, &floats(&input));
+        let tile = runner
+            .allocate_device((16 * columns * 2) as u64)
+            .expect("a buffer");
+        runner
+            .submit(&[Dispatch {
+                program: Program::PrefillHalf,
+                barrier: true,
+                workgroups: sliced_workgroups(columns, 16),
+                arguments: half_arguments(tile.va(), source.va(), columns),
+            }])
+            .expect("the activation tile is written");
+        let output = runner
+            .allocate_device((16 * rows * 4) as u64)
+            .expect("a buffer");
+        let plane = Plane::row_major(0, rows, columns, Kind::Q40, kernel_block_bytes(Kind::Q40));
+        let passes: Vec<Dispatch> = (0..PASSES)
+            .map(|pass| dispatch(plane, &planes[pass % PLANES], &tile, &output, 1))
+            .collect();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let took = runner.submit(&passes).expect("the passes run");
+            best = best.min(took.as_secs_f64() / PASSES as f64);
+        }
+        let bytes = (rows * columns / 32 * 18) as f64;
+        println!(
+            "q4_0_one_row shape=\"{name}\" rows={rows} columns={columns} us={:.1} gb_s={:.0}",
+            best * 1e6,
+            bytes / best / 1e9
+        );
+    }
+}

@@ -30,13 +30,14 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 181] = [
+pub const COMPARED_ELSEWHERE: [&str; 182] = [
     // the backend's device test `kernels::q4_0_product_device_tests` (ADR-0016 amendment of 2026-12-02,
     // slice 5): Gemma 4's `Q4_0` and `F16` products at every tile against an exact reference, a row
     // alone equal to every wider pass
     "Q40GemmF16",
     "Q40GemmF16T32",
     "Q40GemmF16T16",
+    "Q40GemmF16T1c",
     "F16GemmF16",
     "F16GemmF16T32",
     "F16GemmF16T16",

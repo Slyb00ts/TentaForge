@@ -184,6 +184,17 @@ pub const Q40_WIDE_TILE_ROWS: usize = 1_024;
 pub const GEMM_Q40_MICRO_TILE_ROWS: usize = 256;
 
 fn choose_program(plane: Plane, tokens: usize, narrow_long: bool) -> (Program, usize, u32) {
+    // **A one-row pass over a `Q4_0` plane** (Gemma 4's decode of one seat) reads token zero of the
+    // sixteen-token tile with every lane: the tile's program and grid, the same matrix steps, so the row
+    // is the bits the tile answers for its column (`q4_0_product_device_tests`), without fifteen
+    // columns of activation loads a step. Chosen by the pass's row count alone.
+    if plane.kind == Kind::Q40 && tokens == 1 {
+        return (
+            Program::Q40GemmF16T1c,
+            GEMM_MICRO_TOKENS_PER_TILE,
+            (plane.rows / GEMM_Q4_NARROW_ROWS_PER_GROUP) as u32,
+        );
+    }
     // **A `Q4_0` or `F16` plane has no single-token form** (Gemma 4): a single token is column zero
     // of the sixteen-token tile its engine always writes, so a row alone answers the bits every wider
     // tile answers for it.
@@ -1733,11 +1744,11 @@ mod tests {
             (Kind::Q5, INTERLEAVED, 256, Program::Q5GemmF16),
             (Kind::Q5, INTERLEAVED, 32, Program::Q5GemmF16T32),
             (Kind::Q5, INTERLEAVED, 16, Program::Q5GemmF16T16),
-            // `Q4_0`, Gemma 4's: the `Q4_K` tiles, a single token the sixteen-token tile's
+            // `Q4_0`, Gemma 4's: the `Q4_K` tiles, a single token the sixteen-token tile's column
             (Kind::Q40, 0, 256, Program::Q40GemmF16),
             (Kind::Q40, 0, 32, Program::Q40GemmF16T32),
             (Kind::Q40, 0, 16, Program::Q40GemmF16T16),
-            (Kind::Q40, 0, 1, Program::Q40GemmF16T16),
+            (Kind::Q40, 0, 1, Program::Q40GemmF16T1c),
             // `F16`, Gemma 4's per-layer projection: the BF16 tiles
             (Kind::F16, 0, 256, Program::F16GemmF16),
             (Kind::F16, 0, 32, Program::F16GemmF16T32),

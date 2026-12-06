@@ -1672,15 +1672,22 @@ impl Gemma4Engine {
     /// **`out = plane · tile` of `rows` rows**: the dense engine's product of the plane's kind over the tile the last
     /// [`Self::tile`] wrote, dispatched over the pass's width ([`batch_width`]): a row's bits are one column of the
     /// same matrix steps whatever the width, and no width takes another definition (a single row is a sixteen-row
-    /// tile's column).
+    /// tile's column). A one-row pass over a `Q4_0` plane names one token, so the table hands it the tile's program
+    /// over token zero (`Q40GemmF16T1c`, the same matrix steps); every other plane's single row is the tile's.
     fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
+        let dense = plane.dense();
+        let tokens = if rows == 1 && dense.kind == Kind::Q40 {
+            1
+        } else {
+            batch_width(rows)
+        };
         let dispatch = matrix_product(Product {
-            plane: plane.dense(),
+            plane: dense,
             weights: self.weights.card + plane.offset,
             scales: 0,
             output: out,
             activation: self.scratch.tile.va(),
-            tokens: batch_width(rows),
+            tokens,
             residual: 0,
             accumulate: false,
             narrow_long: false,

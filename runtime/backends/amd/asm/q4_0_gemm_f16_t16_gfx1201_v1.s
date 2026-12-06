@@ -81,7 +81,6 @@
         global_load_dword v113, v118, s[6:7] offset:88
         global_load_dword v114, v118, s[6:7] offset:108
         global_load_dword v115, v118, s[6:7] offset:124
-        s_wait_loadcnt 0x0
         // every sub-block pair's weights, issued before any of them is waited on
         global_load_dwordx3 v[8:10], v119, s[6:7] offset:0
         global_load_dwordx2 v[11:12], v119, s[6:7] offset:20

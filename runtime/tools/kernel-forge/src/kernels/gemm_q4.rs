@@ -632,149 +632,175 @@ fn write_format_columned(
             (ROW_GROUPS - 1).ilog2() + 1
         ));
     }
-    out.label(".Lsuperblock");
-    out.comment("Both row headers are fetched before either is decoded, and every extracted field");
-    out.comment("lands in the register that will hold it, so the eight scales of a row are eight");
-    out.comment("independent chains rather than one chain through a shared temporary.");
-    if q4_0 {
+    // **The one-row `Q4_0` walk runs a step ahead** (the tile-column form): the next step's scales and
+    // weights are issued into the second register set before this step's unpack, so a wave holds two
+    // steps' bytes in flight; the unpack and the matrix steps, and so every bit, are the unpipelined walk's.
+    let pipelined = q4_0 && tile_column;
+    let second = qh + 4 * ROW_TILES;
+    let scales = |set: usize| {
+        if set == 0 {
+            dsc
+        } else {
+            second + 4 * bank_dwords * ROW_TILES
+        }
+    };
+    if !pipelined {
+        out.label(".Lsuperblock");
         out.comment(
-            "a Q4_0 step's eight scales: block j's d is the low half of the dword at 36 (j / 2)",
+            "Both row headers are fetched before either is decoded, and every extracted field",
         );
         out.comment(
-            "for an even block and the high half of the dword at 36 (j / 2) + 16 for an odd one",
+            "lands in the register that will hold it, so the eight scales of a row are eight",
         );
-        for tile in 0..ROW_TILES {
+        out.comment("independent chains rather than one chain through a shared temporary.");
+        if q4_0 {
+            out.comment(
+                "a Q4_0 step's eight scales: block j's d is the low half of the dword at 36 (j / 2)",
+            );
+            out.comment(
+                "for an even block and the high half of the dword at 36 (j / 2) + 16 for an odd one",
+            );
+            for tile in 0..ROW_TILES {
+                for block in 0..8 {
+                    out.line(&format!(
+                        "global_load_dword v{}, v{}, s[6:7] offset:{}",
+                        dsc + 8 * tile + block,
+                        wh + tile,
+                        36 * (block / 2) + 16 * (block % 2)
+                    ));
+                }
+            }
+        } else {
+            for tile in 0..ROW_TILES {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+                    tmp + 4 * tile,
+                    tmp + 4 * tile + 3,
+                    wh + tile
+                ));
+            }
+        }
+        if fifth {
+            out.comment(
+                "the fifth bits of this lane's byte positions, thirty-two and sixteen bytes",
+            );
+            out.comment("before its nibbles");
+            for tile in 0..ROW_TILES {
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-32",
+                    qh + 4 * tile,
+                    qh + 4 * tile + 1,
+                    wq + tile
+                ));
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-16",
+                    qh + 4 * tile + 2,
+                    qh + 4 * tile + 3,
+                    wq + tile
+                ));
+            }
+        }
+        // **A `Q4_0` step's scales are not decoded before its weights are issued**: they land in the
+        // registers the unpack reads, and the wait on the step's activations covers them, so the step
+        // waits on memory once rather than twice. A K-quant's header is decoded first.
+        if !q4_0 {
+            out.line("s_wait_loadcnt 0x0");
+        }
+        for tile in (0..ROW_TILES).filter(|_| !q4_0) {
+            let header = tmp + 4 * tile;
+            out.line(&format!("v_cvt_f32_f16 v{pt}, v{header}"));
+            out.line(&format!("v_lshrrev_b32 v{}, 16, v{header}", pt + 1));
+            out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", pt + 1));
+            out.comment(
+                "the operand carries the minimum as an additive term, so its sign moves here once",
+            );
+            out.line(&format!("v_xor_b32 v{0}, 0x80000000, v{0}", pt + 1));
+            for block in 0..8 {
+                if block < 4 {
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 6",
+                        dsc + 8 * tile + block,
+                        header + 1,
+                        block * 8
+                    ));
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 6",
+                        dmn + 8 * tile + block,
+                        header + 2,
+                        block * 8
+                    ));
+                } else {
+                    let index = block - 4;
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 4",
+                        dsc + 8 * tile + block,
+                        header + 3,
+                        index * 8
+                    ));
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 2",
+                        st + index,
+                        header + 1,
+                        index * 8 + 6
+                    ));
+                    out.line(&format!(
+                        "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
+                        dsc + 8 * tile + block,
+                        st + index
+                    ));
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 4",
+                        dmn + 8 * tile + block,
+                        header + 3,
+                        index * 8 + 4
+                    ));
+                    out.line(&format!(
+                        "v_bfe_u32 v{}, v{}, {}, 2",
+                        st + index,
+                        header + 2,
+                        index * 8 + 6
+                    ));
+                    out.line(&format!(
+                        "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
+                        dmn + 8 * tile + block,
+                        st + index
+                    ));
+                }
+            }
+            for block in 0..8 {
+                out.line(&format!("v_cvt_f32_u32 v{0}, v{0}", dsc + 8 * tile + block));
+                out.line(&format!("v_cvt_f32_u32 v{0}, v{0}", dmn + 8 * tile + block));
+            }
             for block in 0..8 {
                 out.line(&format!(
-                    "global_load_dword v{}, v{}, s[6:7] offset:{}",
-                    dsc + 8 * tile + block,
-                    wh + tile,
-                    36 * (block / 2) + 16 * (block % 2)
+                    "v_mul_f32 v{0}, v{pt}, v{0}",
+                    dsc + 8 * tile + block
+                ));
+                out.line(&format!(
+                    "v_mul_f32 v{0}, v{1}, v{0}",
+                    dmn + 8 * tile + block,
+                    pt + 1
                 ));
             }
         }
-    } else {
-        for tile in 0..ROW_TILES {
-            out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
-                tmp + 4 * tile,
-                tmp + 4 * tile + 3,
-                wh + tile
-            ));
-        }
     }
-    if fifth {
-        out.comment("the fifth bits of this lane's byte positions, thirty-two and sixteen bytes");
-        out.comment("before its nibbles");
-        for tile in 0..ROW_TILES {
-            out.line(&format!(
-                "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-32",
-                qh + 4 * tile,
-                qh + 4 * tile + 1,
-                wq + tile
-            ));
-            out.line(&format!(
-                "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-16",
-                qh + 4 * tile + 2,
-                qh + 4 * tile + 3,
-                wq + tile
-            ));
-        }
-    }
-    out.line("s_wait_loadcnt 0x0");
-    for tile in (0..ROW_TILES).filter(|_| !q4_0) {
-        let header = tmp + 4 * tile;
-        out.line(&format!("v_cvt_f32_f16 v{pt}, v{header}"));
-        out.line(&format!("v_lshrrev_b32 v{}, 16, v{header}", pt + 1));
-        out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", pt + 1));
-        out.comment(
-            "the operand carries the minimum as an additive term, so its sign moves here once",
-        );
-        out.line(&format!("v_xor_b32 v{0}, 0x80000000, v{0}", pt + 1));
-        for block in 0..8 {
-            if block < 4 {
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 6",
-                    dsc + 8 * tile + block,
-                    header + 1,
-                    block * 8
-                ));
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 6",
-                    dmn + 8 * tile + block,
-                    header + 2,
-                    block * 8
-                ));
-            } else {
-                let index = block - 4;
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 4",
-                    dsc + 8 * tile + block,
-                    header + 3,
-                    index * 8
-                ));
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 2",
-                    st + index,
-                    header + 1,
-                    index * 8 + 6
-                ));
-                out.line(&format!(
-                    "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
-                    dsc + 8 * tile + block,
-                    st + index
-                ));
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 4",
-                    dmn + 8 * tile + block,
-                    header + 3,
-                    index * 8 + 4
-                ));
-                out.line(&format!(
-                    "v_bfe_u32 v{}, v{}, {}, 2",
-                    st + index,
-                    header + 2,
-                    index * 8 + 6
-                ));
-                out.line(&format!(
-                    "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
-                    dmn + 8 * tile + block,
-                    st + index
-                ));
-            }
-        }
-        for block in 0..8 {
-            out.line(&format!("v_cvt_f32_u32 v{0}, v{0}", dsc + 8 * tile + block));
-            out.line(&format!("v_cvt_f32_u32 v{0}, v{0}", dmn + 8 * tile + block));
-        }
-        for block in 0..8 {
-            out.line(&format!(
-                "v_mul_f32 v{0}, v{pt}, v{0}",
-                dsc + 8 * tile + block
-            ));
-            out.line(&format!(
-                "v_mul_f32 v{0}, v{1}, v{0}",
-                dmn + 8 * tile + block,
-                pt + 1
-            ));
-        }
-    }
-    let bank = |pair: usize, tile: usize| {
-        araw + bank_dwords * (if hoist { pair * ROW_TILES } else { 0 } + tile)
+    let bank = |pair: usize, tile: usize, set: usize| {
+        let first = if set == 0 { araw } else { second };
+        first + bank_dwords * (if hoist { pair * ROW_TILES } else { 0 } + tile)
     };
-    let weights_of = |out: &mut Source, pair: usize| {
+    let weights_of = |out: &mut Source, pair: usize, set: usize| {
         for tile in (0..ROW_TILES).filter(|_| q4_0) {
             out.line(&format!(
                 "global_load_dwordx3 v[{}:{}], v{}, s[6:7] offset:{}",
-                bank(pair, tile),
-                bank(pair, tile) + 2,
+                bank(pair, tile, set),
+                bank(pair, tile, set) + 2,
                 wq + tile,
                 36 * pair
             ));
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:{}",
-                bank(pair, tile) + 3,
-                bank(pair, tile) + 4,
+                bank(pair, tile, set) + 3,
+                bank(pair, tile, set) + 4,
                 wq + tile,
                 36 * pair + 20
             ));
@@ -782,24 +808,24 @@ fn write_format_columned(
         for tile in (0..ROW_TILES).filter(|_| !q4_0) {
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:{}",
-                bank(pair, tile),
-                bank(pair, tile) + 1,
+                bank(pair, tile, set),
+                bank(pair, tile, set) + 1,
                 wq + tile,
                 pair * 32
             ));
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:{}",
-                bank(pair, tile) + 2,
-                bank(pair, tile) + 3,
+                bank(pair, tile, set) + 2,
+                bank(pair, tile, set) + 3,
                 wq + tile,
                 pair * 32 + 16
             ));
         }
     };
-    if hoist {
+    if hoist && !pipelined {
         out.comment("every sub-block pair's weights, issued before any of them is waited on");
         for pair in 0..4 {
-            weights_of(&mut out, pair);
+            weights_of(&mut out, pair, 0);
         }
     }
     let activation = |block: usize, tile: usize| b + 8 * (TOKEN_TILES * (block % banks) + tile);
@@ -820,246 +846,328 @@ fn write_format_columned(
             ));
         }
     };
-    out.comment("four sub-block pairs");
-    for pair in 0..4 {
-        if !hoist {
-            weights_of(&mut out, pair);
-        }
-        for half in 0..2 {
-            let block = 2 * pair + half;
-            if banks == 1 {
-                activations_of(&mut out, block);
-            } else if block % banks == 0 {
-                out.comment("this bank's sub-blocks, and the only wait they will need");
-                for offset in 0..banks {
-                    activations_of(&mut out, block + offset);
-                }
-                out.line("s_wait_loadcnt 0x0");
+    // **One step's unpack and matrix steps** over register set `set`; `issue` issues and waits on its
+    // activations inside, as the unpipelined walk does.
+    let compute = |out: &mut Source, set: usize, issue: bool| {
+        out.comment("four sub-block pairs");
+        for pair in 0..4 {
+            if !hoist {
+                weights_of(out, pair, set);
             }
-            // **The barrier counts what was issued after the weights, not the weights.** The
-            // unpack below reads every one of this pair's weight loads, so all of them must have
-            // landed; what may still be in flight is exactly this half's activation loads, issued
-            // after them. Counting `ROW_TILES` here — which is what this was before `TF-P02-052` —
-            // is the same number only when the two tile counts agree, and unpacks a second row tile
-            // from weights still in the air when they do not.
-            //
-            // With the weights hoisted there is nothing to permit: the activations of every half are
-            // issued behind all sixteen weight loads, so any count above zero would read an
-            // activation register a load is still writing. The stop is paid once, on all sixteen.
-            if banks == 1 {
-                out.line(&format!(
-                    "s_wait_loadcnt {}",
-                    if hoist || half == 1 {
-                        0
-                    } else {
-                        2 * TOKEN_TILES
+            for half in 0..2 {
+                let block = 2 * pair + half;
+                if !issue {
+                    // (the step's activations were issued, and waited on, before the step)
+                } else if banks == 1 {
+                    activations_of(out, block);
+                } else if block % banks == 0 {
+                    out.comment("this bank's sub-blocks, and the only wait they will need");
+                    for offset in 0..banks {
+                        activations_of(out, block + offset);
                     }
-                ));
-            }
-            for tile in 0..ROW_TILES {
-                out.comment(
-                    "A nibble placed in the mantissa field of a half-precision number with",
-                );
-                out.comment(
-                    "exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a",
-                );
-                out.comment(
-                    "nibble can hold. A single mask reaches bytes zero and two of a word, so",
-                );
-                out.comment(
-                    "one register of the operand holds contraction values zero and two rather",
-                );
-                out.comment("than zero and one; the activation tile is stored in that same order.");
-                let mut sources = Vec::new();
-                if q4_0 {
-                    // block 2 · pair + half: an even block's codes realigned from the dword below
-                    // them, in place; its low nibbles are values 0 to 15 of the block and its high
-                    // nibbles 16 to 31, the Q4_K operand's four low and four high registers
-                    let codes = if half == 0 {
-                        out.line(&format!(
-                            "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
-                            bank(pair, tile),
-                            bank(pair, tile) + 1
-                        ));
-                        out.line(&format!(
-                            "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
-                            bank(pair, tile) + 1,
-                            bank(pair, tile) + 2
-                        ));
-                        bank(pair, tile)
-                    } else {
-                        bank(pair, tile) + 3
-                    };
-                    for index in 0..2 {
-                        out.line(&format!(
-                            "v_lshrrev_b32 v{}, 4, v{}",
-                            st + 2 + index,
-                            codes + index
-                        ));
-                    }
-                    sources.extend([codes, codes + 1, st + 2, st + 3]);
+                    out.line("s_wait_loadcnt 0x0");
                 }
-                for index in (0..4).filter(|_| !q4_0) {
-                    let mut source = bank(pair, tile) + index;
-                    if half == 1 {
-                        out.line(&format!("v_lshrrev_b32 v{}, 4, v{source}", st + index));
-                        source = st + index;
-                    }
-                    sources.push(source);
-                }
-                for (index, source) in sources.iter().enumerate() {
+                // **The barrier counts what was issued after the weights, not the weights.** The
+                // unpack below reads every one of this pair's weight loads, so all of them must have
+                // landed; what may still be in flight is exactly this half's activation loads, issued
+                // after them. Counting `ROW_TILES` here — which is what this was before `TF-P02-052` —
+                // is the same number only when the two tile counts agree, and unpacks a second row tile
+                // from weights still in the air when they do not.
+                //
+                // With the weights hoisted there is nothing to permit: the activations of every half are
+                // issued behind all sixteen weight loads, so any count above zero would read an
+                // activation register a load is still writing. The stop is paid once, on all sixteen.
+                if banks == 1 {
                     out.line(&format!(
-                        "v_and_or_b32 v{}, v{source}, s22, v{bias}",
-                        af + 8 * tile + 2 * index
+                        "s_wait_loadcnt {}",
+                        if hoist || half == 1 {
+                            0
+                        } else {
+                            2 * TOKEN_TILES
+                        }
                     ));
                 }
-                for (index, source) in sources.iter().enumerate() {
-                    out.line(&format!("v_lshrrev_b32 v{}, 8, v{source}", pt + index));
-                }
-                for index in 0..4 {
-                    out.line(&format!(
-                        "v_and_or_b32 v{}, v{}, s22, v{bias}",
-                        af + 8 * tile + 2 * index + 1,
-                        pt + index
-                    ));
-                }
-                if fifth {
+                for tile in 0..ROW_TILES {
                     out.comment(
-                        "The fifth bit of sub-block j is bit j of the value's byte of fifth bits;",
+                        "A nibble placed in the mantissa field of a half-precision number with",
                     );
                     out.comment(
-                        "placed at bit four of each half it makes the seed read 1024 + q exactly.",
+                        "exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a",
                     );
-                    let sub_block = 2 * pair + half;
-                    for index in 0..4 {
-                        let bits = qh + 4 * tile + index;
-                        for (lane_byte, shift) in [(0, sub_block), (1, sub_block + 8)] {
-                            out.line(&format!("v_lshrrev_b32 v{}, {shift}, v{bits}", pt + index));
-                            out.line(&format!("v_and_b32 v{0}, 0x00010001, v{0}", pt + index));
+                    out.comment(
+                        "nibble can hold. A single mask reaches bytes zero and two of a word, so",
+                    );
+                    out.comment(
+                        "one register of the operand holds contraction values zero and two rather",
+                    );
+                    out.comment(
+                        "than zero and one; the activation tile is stored in that same order.",
+                    );
+                    let mut sources = Vec::new();
+                    if q4_0 {
+                        // block 2 · pair + half: an even block's codes realigned from the dword below
+                        // them, in place; its low nibbles are values 0 to 15 of the block and its high
+                        // nibbles 16 to 31, the Q4_K operand's four low and four high registers
+                        let codes = if half == 0 {
                             out.line(&format!(
-                                "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
-                                af + 8 * tile + 2 * index + lane_byte,
-                                pt + index
+                                "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
+                                bank(pair, tile, set),
+                                bank(pair, tile, set) + 1
+                            ));
+                            out.line(&format!(
+                                "v_alignbyte_b32 v{0}, v{1}, v{0}, 2",
+                                bank(pair, tile, set) + 1,
+                                bank(pair, tile, set) + 2
+                            ));
+                            bank(pair, tile, set)
+                        } else {
+                            bank(pair, tile, set) + 3
+                        };
+                        for index in 0..2 {
+                            out.line(&format!(
+                                "v_lshrrev_b32 v{}, 4, v{}",
+                                st + 2 + index,
+                                codes + index
                             ));
                         }
+                        sources.extend([codes, codes + 1, st + 2, st + 3]);
+                    }
+                    for index in (0..4).filter(|_| !q4_0) {
+                        let mut source = bank(pair, tile, set) + index;
+                        if half == 1 {
+                            out.line(&format!("v_lshrrev_b32 v{}, 4, v{source}", st + index));
+                            source = st + index;
+                        }
+                        sources.push(source);
+                    }
+                    for (index, source) in sources.iter().enumerate() {
+                        out.line(&format!(
+                            "v_and_or_b32 v{}, v{source}, s22, v{bias}",
+                            af + 8 * tile + 2 * index
+                        ));
+                    }
+                    for (index, source) in sources.iter().enumerate() {
+                        out.line(&format!("v_lshrrev_b32 v{}, 8, v{source}", pt + index));
+                    }
+                    for index in 0..4 {
+                        out.line(&format!(
+                            "v_and_or_b32 v{}, v{}, s22, v{bias}",
+                            af + 8 * tile + 2 * index + 1,
+                            pt + index
+                        ));
+                    }
+                    if fifth {
+                        out.comment(
+                            "The fifth bit of sub-block j is bit j of the value's byte of fifth bits;",
+                        );
+                        out.comment(
+                            "placed at bit four of each half it makes the seed read 1024 + q exactly.",
+                        );
+                        let sub_block = 2 * pair + half;
+                        for index in 0..4 {
+                            let bits = qh + 4 * tile + index;
+                            for (lane_byte, shift) in [(0, sub_block), (1, sub_block + 8)] {
+                                out.line(&format!(
+                                    "v_lshrrev_b32 v{}, {shift}, v{bits}",
+                                    pt + index
+                                ));
+                                out.line(&format!("v_and_b32 v{0}, 0x00010001, v{0}", pt + index));
+                                out.line(&format!(
+                                    "v_lshl_or_b32 v{0}, v{1}, 4, v{0}",
+                                    af + 8 * tile + 2 * index + lane_byte,
+                                    pt + index
+                                ));
+                            }
+                        }
+                    }
+                    out.comment(
+                        "The seed's own value is removed before the scale is applied, not folded",
+                    );
+                    out.comment(
+                        "into an additive term afterwards. Both `1024 + q` and `q` are exact in",
+                    );
+                    out.comment(
+                        "half precision, so this subtraction is exact, whereas scaling first and",
+                    );
+                    out.comment("subtracting afterwards cancels away most of a small weight.");
+                    for index in (0..8).filter(|_| q4_0) {
+                        out.line(&format!(
+                            "v_pk_add_f16 v{0}, v{0}, v{neg}",
+                            af + 8 * tile + index
+                        ));
+                    }
+                    for index in (0..8).filter(|_| q4_0) {
+                        // `d` is the half the block's dword holds it in: low for an even block, high
+                        // for an odd one; `d · (q − 8)` rounded once
+                        let select = if block % 2 == 0 {
+                            "op_sel_hi:[1,0]"
+                        } else {
+                            "op_sel:[0,1] op_sel_hi:[1,1]"
+                        };
+                        out.line(&format!(
+                            "v_pk_mul_f16 v{0}, v{0}, v{1} {select}",
+                            af + 8 * tile + index,
+                            scales(set) + 8 * tile + block
+                        ));
+                    }
+                    if !q4_0 {
+                        out.line(&format!(
+                            "v_cvt_f16_f32 v{}, v{}",
+                            tmp + 1,
+                            scales(set) + 8 * tile + block
+                        ));
+                        out.line(&format!(
+                            "v_cvt_f16_f32 v{tmp}, v{}",
+                            dmn + 8 * tile + block
+                        ));
+                    }
+                    for index in (0..8).filter(|_| !q4_0) {
+                        out.line(&format!(
+                            "v_pk_add_f16 v{0}, v{0}, v{neg}",
+                            af + 8 * tile + index
+                        ));
+                    }
+                    for index in (0..8).filter(|_| !q4_0) {
+                        out.line(&format!(
+                            "v_pk_fma_f16 v{0}, v{0}, v{1}, v{tmp} op_sel_hi:[1,0,0]",
+                            af + 8 * tile + index,
+                            tmp + 1
+                        ));
                     }
                 }
-                out.comment(
-                    "The seed's own value is removed before the scale is applied, not folded",
-                );
-                out.comment(
-                    "into an additive term afterwards. Both `1024 + q` and `q` are exact in",
-                );
-                out.comment(
-                    "half precision, so this subtraction is exact, whereas scaling first and",
-                );
-                out.comment("subtracting afterwards cancels away most of a small weight.");
-                for index in (0..8).filter(|_| q4_0) {
-                    out.line(&format!(
-                        "v_pk_add_f16 v{0}, v{0}, v{neg}",
-                        af + 8 * tile + index
-                    ));
+                // **The matrix instructions read every token tile, so every token tile has to have
+                // landed.** The partial wait above lets the nibble decode start on the half that has
+                // arrived; it says nothing about the other half, and the decode between the two is not a
+                // guarantee that the remaining loads finished, only a reason they usually had. Reading a
+                // register a load is still writing is a race whichever way it lands, and this program
+                // lost it on the last four tiles of every super-block of every row group of every layer.
+                if half == 0 && banks == 1 {
+                    out.line("s_wait_loadcnt 0x0");
                 }
-                for index in (0..8).filter(|_| q4_0) {
-                    // `d` is the half the block's dword holds it in: low for an even block, high
-                    // for an odd one; `d · (q − 8)` rounded once
-                    let select = if block % 2 == 0 {
-                        "op_sel_hi:[1,0]"
-                    } else {
-                        "op_sel:[0,1] op_sel_hi:[1,1]"
-                    };
-                    out.line(&format!(
-                        "v_pk_mul_f16 v{0}, v{0}, v{1} {select}",
-                        af + 8 * tile + index,
-                        dsc + 8 * tile + block
-                    ));
+                for tile in 0..ROW_TILES {
+                    for token in 0..TOKEN_TILES {
+                        let target = acc + 8 * (tile * TOKEN_TILES + token);
+                        out.line(&format!(
+                            "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
+                            target + 7,
+                            af + 8 * tile,
+                            af + 8 * tile + 3,
+                            activation(block, token),
+                            activation(block, token) + 3,
+                            target + 7
+                        ));
+                    }
                 }
-                if !q4_0 {
-                    out.line(&format!(
-                        "v_cvt_f16_f32 v{}, v{}",
-                        tmp + 1,
-                        dsc + 8 * tile + block
-                    ));
-                    out.line(&format!(
-                        "v_cvt_f16_f32 v{tmp}, v{}",
-                        dmn + 8 * tile + block
-                    ));
-                }
-                for index in (0..8).filter(|_| !q4_0) {
-                    out.line(&format!(
-                        "v_pk_add_f16 v{0}, v{0}, v{neg}",
-                        af + 8 * tile + index
-                    ));
-                }
-                for index in (0..8).filter(|_| !q4_0) {
-                    out.line(&format!(
-                        "v_pk_fma_f16 v{0}, v{0}, v{1}, v{tmp} op_sel_hi:[1,0,0]",
-                        af + 8 * tile + index,
-                        tmp + 1
-                    ));
-                }
-            }
-            // **The matrix instructions read every token tile, so every token tile has to have
-            // landed.** The partial wait above lets the nibble decode start on the half that has
-            // arrived; it says nothing about the other half, and the decode between the two is not a
-            // guarantee that the remaining loads finished, only a reason they usually had. Reading a
-            // register a load is still writing is a race whichever way it lands, and this program
-            // lost it on the last four tiles of every super-block of every row group of every layer.
-            if half == 0 && banks == 1 {
-                out.line("s_wait_loadcnt 0x0");
-            }
-            for tile in 0..ROW_TILES {
-                for token in 0..TOKEN_TILES {
-                    let target = acc + 8 * (tile * TOKEN_TILES + token);
-                    out.line(&format!(
-                        "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
-                        target + 7,
-                        af + 8 * tile,
-                        af + 8 * tile + 3,
-                        activation(block, token),
-                        activation(block, token) + 3,
-                        target + 7
-                    ));
-                }
-            }
-            for tile in 0..ROW_TILES {
-                for token in 0..TOKEN_TILES {
-                    let target = acc + 8 * (tile * TOKEN_TILES + token);
-                    out.line(&format!(
-                        "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
-                        target + 7,
-                        af + 8 * tile + 4,
-                        af + 8 * tile + 7,
-                        activation(block, token) + 4,
-                        activation(block, token) + 7,
-                        target + 7
-                    ));
+                for tile in 0..ROW_TILES {
+                    for token in 0..TOKEN_TILES {
+                        let target = acc + 8 * (tile * TOKEN_TILES + token);
+                        out.line(&format!(
+                            "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
+                            target + 7,
+                            af + 8 * tile + 4,
+                            af + 8 * tile + 7,
+                            activation(block, token) + 4,
+                            activation(block, token) + 7,
+                            target + 7
+                        ));
+                    }
                 }
             }
         }
-    }
-    let weight_step = if split { "s29" } else { "s26" };
-    for tile in 0..ROW_TILES {
-        out.line(&format!("v_add_u32 v{0}, {weight_step}, v{0}", wh + tile));
-        out.line(&format!("v_add_u32 v{0}, {weight_step}, v{0}", wq + tile));
-    }
-    let activation_step = act(8 * 1024) * if split { ROW_GROUPS } else { 1 };
-    for tile in 0..TOKEN_TILES {
+    };
+    if pipelined {
+        let scales_of = |out: &mut Source, set: usize| {
+            for tile in 0..ROW_TILES {
+                for block in 0..8 {
+                    out.line(&format!(
+                        "global_load_dword v{}, v{}, s[6:7] offset:{}",
+                        scales(set) + 8 * tile + block,
+                        wh + tile,
+                        36 * (block / 2) + 16 * (block % 2)
+                    ));
+                }
+            }
+        };
+        let step_on = |out: &mut Source, pointers: &[usize], by: &str| {
+            for pointer in pointers {
+                out.line(&format!("v_add_u32 v{pointer}, {by}, v{pointer}"));
+            }
+        };
+        let weight_pointers: Vec<usize> = (0..ROW_TILES)
+            .flat_map(|tile| [wh + tile, wq + tile])
+            .collect();
+        let activation_pointers: Vec<usize> = (0..TOKEN_TILES)
+            .flat_map(|tile| [xq + tile, xq2 + tile])
+            .collect();
+        out.comment(
+            "the first step's scales and weights; the weight pointers then name the next step",
+        );
+        scales_of(&mut out, 0);
+        for pair in 0..4 {
+            weights_of(&mut out, pair, 0);
+        }
+        step_on(&mut out, &weight_pointers, "s26");
+        out.label(".Lsuperblock");
+        for set in 0..2 {
+            out.comment(&format!(
+                "a step over register set {set}: its activations, then the next step's weights"
+            ));
+            for block in 0..8 {
+                activations_of(&mut out, block);
+            }
+            out.line("s_add_u32 s21, s21, 1");
+            out.line("s_cmp_lt_u32 s21, s10");
+            out.line(&format!("s_cbranch_scc1 .Lahead_{set}"));
+            out.line("s_wait_loadcnt 0x0");
+            out.line(&format!("s_branch .Lheld_{set}"));
+            out.label(&format!(".Lahead_{set}"));
+            scales_of(&mut out, 1 - set);
+            for pair in 0..4 {
+                weights_of(&mut out, pair, 1 - set);
+            }
+            step_on(&mut out, &weight_pointers, "s26");
+            out.comment("everything but the next step's loads has landed");
+            out.line(&format!("s_wait_loadcnt {:#x}", 16 * ROW_TILES));
+            out.label(&format!(".Lheld_{set}"));
+            compute(&mut out, set, false);
+            step_on(
+                &mut out,
+                &activation_pointers,
+                &format!("{}", act(8 * 1024)),
+            );
+            out.line("s_cmp_lt_u32 s21, s10");
+            if set == 0 {
+                out.line("s_cbranch_scc0 .Lwalked");
+            } else {
+                out.line("s_cbranch_scc1 .Lsuperblock");
+            }
+        }
+        out.label(".Lwalked");
+    } else {
+        compute(&mut out, 0, true);
+        let weight_step = if split { "s29" } else { "s26" };
+        for tile in 0..ROW_TILES {
+            out.line(&format!("v_add_u32 v{0}, {weight_step}, v{0}", wh + tile));
+            out.line(&format!("v_add_u32 v{0}, {weight_step}, v{0}", wq + tile));
+        }
+        let activation_step = act(8 * 1024) * if split { ROW_GROUPS } else { 1 };
+        for tile in 0..TOKEN_TILES {
+            out.line(&format!(
+                "v_add_u32 v{0}, {activation_step}, v{0}",
+                xq + tile
+            ));
+            out.line(&format!(
+                "v_add_u32 v{0}, {activation_step}, v{0}",
+                xq2 + tile
+            ));
+        }
+        out.line("s_add_u32 s21, s21, 1");
         out.line(&format!(
-            "v_add_u32 v{0}, {activation_step}, v{0}",
-            xq + tile
+            "s_cmp_lt_u32 s21, {}",
+            if split { "s28" } else { "s10" }
         ));
-        out.line(&format!(
-            "v_add_u32 v{0}, {activation_step}, v{0}",
-            xq2 + tile
-        ));
+        out.line("s_cbranch_scc1 .Lsuperblock");
     }
-    out.line("s_add_u32 s21, s21, 1");
-    out.line(&format!(
-        "s_cmp_lt_u32 s21, {}",
-        if split { "s28" } else { "s10" }
-    ));
-    out.line("s_cbranch_scc1 .Lsuperblock");
     if split {
         // **The partial sums, folded in a fixed order.**
         //

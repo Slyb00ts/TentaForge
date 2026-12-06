@@ -1201,7 +1201,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 440
+- `tenta-backend-amd` — 441
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 19

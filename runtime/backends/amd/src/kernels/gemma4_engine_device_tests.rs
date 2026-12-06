@@ -2066,13 +2066,38 @@ fn chained_passes_answer_the_unchained_picks(
 #[test]
 #[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
 fn gemma4_12b_one_seat_step_by_family_in_place() {
-    use crate::kernels::whisper_runner::ABLATED;
-    let context = card();
-    let image = Image::read(TWELVE);
+    one_seat_step_by_family(TWELVE);
+}
+
+/// [`gemma4_12b_one_seat_step_by_family_in_place`] over the 31B (a diagnostic, never a gate).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+fn gemma4_31b_one_seat_step_by_family_in_place() {
+    one_seat_step_by_family(THIRTY_ONE);
+}
+
+/// **The device's time of each dispatch of a one-seat decode step** (`--diagnostics gpu-stamps`; a diagnostic, never a
+/// gate): one seat past a 2,048-token prompt, 32 decode steps, each dispatch priced on the card's clock by its label
+/// (a product's kind and shape, a program's name).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+fn gemma4_12b_one_seat_step_priced_by_the_device_stamps() {
+    one_seat_step_stamped(TWELVE);
+}
+
+/// [`gemma4_12b_one_seat_step_priced_by_the_device_stamps`] over the 31B (a diagnostic, never a gate).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+fn gemma4_31b_one_seat_step_priced_by_the_device_stamps() {
+    one_seat_step_stamped(THIRTY_ONE);
+}
+
+/// One seat of `model` past a 2,048-token prompt on a pool of 4,096 positions.
+fn one_seat_past_a_prompt(context: &NativeContext, image: &Image) -> (Rig, usize) {
     let mut engine = image.engine(
-        &context,
+        context,
         PoolSize {
-            blocks: 1_024,
+            blocks: 320,
             seats: 2,
             positions: 4_096,
         },
@@ -2087,9 +2112,41 @@ fn gemma4_12b_one_seat_step_by_family_in_place() {
             logits: true,
         }])
         .expect("a prompt");
+    (engine, seat)
+}
+
+fn one_seat_step_stamped(model: &str) {
+    crate::diagnostics::gpu_stamps();
+    let context = card();
+    let image = Image::read(model);
+    let (mut engine, seat) = one_seat_past_a_prompt(&context, &image);
+    let mut at = 2_048;
+    for (name, steps) in [("settle", 2), ("decode-1", 32)] {
+        engine.engine.report_profile("setup");
+        for _ in 0..steps {
+            let token = [tokens(1, at as u64)[0]];
+            engine
+                .step(&[Ask {
+                    seat,
+                    tokens: &token,
+                    first: at,
+                    logits: true,
+                }])
+                .expect("a decode step");
+            at += 1;
+        }
+        engine.engine.report_profile(name);
+    }
+}
+
+fn one_seat_step_by_family(model: &str) {
+    use crate::kernels::whisper_runner::ABLATED;
+    let context = card();
+    let image = Image::read(model);
+    let (mut engine, seat) = one_seat_past_a_prompt(&context, &image);
     let families: [(&str, &[&'static str]); 9] = [
         ("whole", &[]),
-        ("q4_0-products", &["Q40", "Q40T32", "Q40T16"]),
+        ("q4_0-products", &["Q40", "Q40T32", "Q40T16", "Q40T1c"]),
         ("head-q6_k", &["Q6", "Q6T32", "Q6T16"]),
         ("norms", &["Norm", "NormWide"]),
         (

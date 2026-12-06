@@ -658,6 +658,13 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_q4_0(1, 1, kernels::gemm_q4::NARROW_WAVES),
             "q4_0_gemm_f16_t16_gfx1201_v1.s",
         ),
+        // **A one-row pass's `Q4_0` product** (Gemma 4's decode of one seat): the sixteen-token tile's
+        // program whose lanes all read token zero of the lane-major tile, so a row answers the bits the
+        // tile answers for its column, without fifteen columns of activation loads.
+        "gemm-q4-0-t1c" => (
+            kernels::gemm_q4::write_tile_column(kernels::gemm_q4::Format::Q40),
+            "q4_0_gemm_f16_t1c_gfx1201_v1.s",
+        ),
         "gemm-q5" => (
             kernels::gemm_q4::write_q5(4, 1, false, true),
             "q5_gemm_f16_gfx1201_v1.s",
@@ -1153,6 +1160,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q4-0", "q4_0_gemm_f16"),
     ("gemm-q4-0-t32", "q4_0_gemm_f16_t32"),
     ("gemm-q4-0-t16", "q4_0_gemm_f16_t16"),
+    ("gemm-q4-0-t1c", "q4_0_gemm_f16_t1c"),
     ("gemm-q5-t1", "q5_gemm_f16_t1"),
     ("gemm-q5-t16", "q5_gemm_f16_t16"),
     ("gemm-q5-t32", "q5_gemm_f16_t32"),
@@ -1881,6 +1889,27 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
     },
     HostGeometry {
         source: "q4_0_gemm_f16_t16_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t1c_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_NARROW_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t1c_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MICRO_TOKENS_PER_TILE",
+    },
+    HostGeometry {
+        source: "q4_0_gemm_f16_t1c_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
         host: "backends/amd/src/kernels/qwen.rs",

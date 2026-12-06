@@ -331,6 +331,8 @@ pub enum Program {
     Q4GemmF16T16,
     /// The Q4_0 product over a sixteen token tile.
     Q40GemmF16T16,
+    /// The Q4_0 product of a one-row pass, over token zero of the sixteen-token tile (the same bits as its column).
+    Q40GemmF16T1c,
     /// The sixteen-token tile of the Q6_K product.
     Q6GemmF16T16,
     /// The rotary over a whole chunk of positions.
@@ -834,7 +836,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 249;
+    pub const COUNT: usize = 250;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -878,6 +880,7 @@ impl Program {
         Self::Q6GemmF16T32,
         Self::Q4GemmF16T16,
         Self::Q40GemmF16T16,
+        Self::Q40GemmF16T1c,
         Self::Q6GemmF16T16,
         Self::RotaryBatched,
         Self::RotaryHalf,
@@ -1156,6 +1159,7 @@ impl Program {
             Self::Q6GemmF16T32 => "emit_q6_gemm_f16_t32",
             Self::Q4GemmF16T16 => "emit_q4_gemm_f16_t16",
             Self::Q40GemmF16T16 => "emit_q40_gemm_f16_t16",
+            Self::Q40GemmF16T1c => "emit_q40_gemm_f16_t1c",
             Self::Q6GemmF16T16 => "emit_q6_gemm_f16_t16",
             Self::RotaryBatched => "emit_rotary_batched",
             Self::RotaryHalf => "emit_rotary_half",
@@ -1431,6 +1435,7 @@ impl Program {
             Self::Q6GemmF16T32 => emitter.emit_q6_gemm_f16_t32(),
             Self::Q4GemmF16T16 => emitter.emit_q4_gemm_f16_t16(),
             Self::Q40GemmF16T16 => emitter.emit_q40_gemm_f16_t16(),
+            Self::Q40GemmF16T1c => emitter.emit_q40_gemm_f16_t1c(),
             Self::Q6GemmF16T16 => emitter.emit_q6_gemm_f16_t16(),
             Self::RotaryBatched => emitter.emit_rotary_batched(),
             Self::RotaryHalf => emitter.emit_rotary_half(),
@@ -1714,6 +1719,7 @@ impl Program {
             Self::Q6GemmF16T32 => Some("q6_gemm_f16_t32_gfx1201_v1.s"),
             Self::Q4GemmF16T16 => Some("q4_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q40GemmF16T16 => Some("q4_0_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q40GemmF16T1c => Some("q4_0_gemm_f16_t1c_gfx1201_v1.s"),
             Self::Q6GemmF16T16 => Some("q6_gemm_f16_t16_gfx1201_v1.s"),
             Self::RotaryBatched => Some("rotary_batched_gfx1201_v1.s"),
             Self::RotaryHalf => Some("rotary_half_gfx1201_v1.s"),
@@ -2020,6 +2026,7 @@ impl Program {
             Self::Q6GemmF16T32 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::Q4GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q40GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q40GemmF16T1c => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16T16 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::RotaryBatched => 256,
             Self::RotaryHalf => 256,
@@ -2279,6 +2286,7 @@ impl Program {
             Self::Q6GemmF16T32 => 0,
             Self::Q4GemmF16T16 => 0,
             Self::Q40GemmF16T16 => 0,
+            Self::Q40GemmF16T1c => 0,
             Self::Q6GemmF16T16 => 0,
             Self::RotaryBatched => 0,
             Self::RotaryHalf => 0,
