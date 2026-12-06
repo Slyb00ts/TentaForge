@@ -415,7 +415,7 @@ pub(crate) fn gemma4_plan_refusal(
 /// of the row's elements: E2B's 9 rows of 512) beside the block's widths, the shape `DenseEngine::from_gemma4` gives its
 /// program; `None` for every other shape.
 fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
-    let (honest, block) = tenta_pool_runtime::closed_gemma4(shape)?;
+    let (honest, block) = tenta_pool_runtime::gemma4_of(shape)?;
     Some((|| {
         let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
             NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
@@ -534,7 +534,7 @@ pub(crate) fn kv_block_bytes(
     }
     // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
     // row's block a side), never the wire shape's widest figures
-    if let Some((honest, _)) = tenta_pool_runtime::closed_gemma4(shape) {
+    if let Some((honest, _)) = tenta_pool_runtime::gemma4_of(shape) {
         if e4m3 {
             return Err(NvidiaRefusal::PlacementUnanswered(GEMMA4_HALF_POOL));
         }
@@ -1408,7 +1408,7 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
-    if let Some((_, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+    if let Some((_, block)) = tenta_pool_runtime::gemma4_of(shape) {
         return gemma4_working_parts(shape, &block, query);
     }
     let engine = engine_shape(shape)?;
@@ -1596,7 +1596,7 @@ pub(crate) fn gemma4_working_bytes(
     target: Option<crate::kernel::Target>,
     integrated: bool,
 ) -> Option<u64> {
-    let (_, block) = tenta_pool_runtime::closed_gemma4(shape)?;
+    let (_, block) = tenta_pool_runtime::gemma4_of(shape)?;
     crate::dense::gemma4_step_buffer_sizes(&block, limits, target)
         .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
 }
