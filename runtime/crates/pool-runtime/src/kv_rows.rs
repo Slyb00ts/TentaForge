@@ -1,7 +1,7 @@
 // =============================================================================
 // File: kv_rows.rs
-// Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width; each row of one kind, the rows grouped into lanes of one width (ADR-0069 amendment of 2026-12-05).
-// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); gemma4_of(&repr) finds a Gemma 4 shape's honest shape by its layout.
+// Description: The one per-layer layout of a key/value pool's rows (ADR-0016 amendment of 2026-12-02, slice 4), and the one recognition of a Gemma 4 size from its placement words by its layout block (ABI 75; a fine-tune's vocabulary, context, rotary base and epsilon its own, a layout of no size refused by name): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width; each row of one kind, the rows grouped into lanes of one width (ADR-0069 amendment of 2026-12-05).
+// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); gemma4_of(&repr)? finds a Gemma 4 size's honest shape by its layout.
 // =============================================================================
 
 //! **What a pool's row is.** A pool is cut into arenas of one row width each (a position's keys, or its values, of one
@@ -283,30 +283,53 @@ const fn greatest_common_divisor(a: usize, b: usize) -> usize {
     a
 }
 
-/// **The Gemma 4 text shape a placement shape names, with its block** (ADR-0016 amendment of 2026-12-02; by its layout
-/// since ABI 75, the a2 review's M3): a shape whose layout block is present and whose every figure is one of
-/// `tenta_execution_artifact::gemma4_text_shapes`' files' but its vocabulary and context (a fine-tune or a
-/// quantization of a supported size, ADR-0070) answers that size's honest shape and block with the file's own
-/// vocabulary and context; `None` for every other shape, a shape with no layout among them. The one recognition of a
-/// kind-16 shape before a load, every backend's.
-#[must_use]
+/// **Why a shape that states layer kinds is refused where it names no Gemma 4 size** (ABI 75): the layout block is a
+/// Gemma 4 load's alone, and a shape whose other figures are none of the supported sizes' would otherwise be priced by
+/// its widest figures (E2B's 35 layers of 512, 3.9 times its rows). Every backend's placement words answer this
+/// sentence.
+pub const GEMMA4_LAYOUT_OF_NO_SIZE: &str = "the shape states its layer kinds (ABI 75) but its figures are none of \
+     Gemma 4's supported sizes (E2B, E4B, 12B, 31B): no road prices a layout of attention kinds by its widest figures";
+
+/// **The Gemma 4 text shape a placement shape names, with a sizing block** (ADR-0016 amendment of 2026-12-02; by its
+/// layout since ABI 75, the a2 review's M3): a shape whose layout block is present and whose every figure is one of
+/// `tenta_execution_artifact::gemma4_text_shapes`' files' but its vocabulary, context, rotary base and epsilon (a
+/// fine-tune or a quantization of a supported size; ADR-0070: those are the file's own) answers that size's honest
+/// shape, those four figures the wire's, and its block. **The block is a sizing block, not a load's**: its figures are
+/// the size's but the four the wire states, so its sliding rotary base, soft-cap and embedding scale are the closed
+/// size's, never read from the file; a load reads its own block from the resident metadata.
+///
+/// `Ok(None)` for a shape with no layout; [`GEMMA4_LAYOUT_OF_NO_SIZE`] for a shape with a layout that names no size.
+/// The one recognition of a kind-16 shape before a load, every backend's.
+///
+/// # Errors
+///
+/// [`GEMMA4_LAYOUT_OF_NO_SIZE`], which every backend's placement words surface by name.
 pub fn gemma4_of(
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
-) -> Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)> {
+) -> Result<Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)>, &'static str> {
     if shape.kv_layout.layout_present != 1 {
-        return None;
+        return Ok(None);
     }
-    let vocabulary = u32::try_from(shape.vocabulary).ok()?;
-    let context = u32::try_from(shape.context).ok()?;
-    tenta_execution_artifact::gemma4_text_shapes()
-        .ok()?
-        .into_iter()
-        .find_map(|(_, mut block)| {
-            block.vocabulary = vocabulary;
-            block.context = context;
-            let honest = block.model_shape().ok()?;
-            shape.is_exactly(&honest).then_some((honest, block))
-        })
+    let found = (|| {
+        let vocabulary = u32::try_from(shape.vocabulary).ok()?;
+        let context = u32::try_from(shape.context).ok()?;
+        tenta_execution_artifact::gemma4_text_shapes()
+            .ok()?
+            .into_iter()
+            .find_map(|(_, mut block)| {
+                block.vocabulary = vocabulary;
+                block.context = context;
+                if block.has_full_layer() {
+                    block.full_rope_base_bits = shape.rope_base_bits;
+                } else {
+                    block.sliding_rope_base_bits = shape.rope_base_bits;
+                }
+                block.epsilon_bits = shape.epsilon_bits;
+                let honest = block.model_shape().ok()?;
+                shape.is_exactly(&honest).then_some((honest, block))
+            })
+    })();
+    found.map(Some).ok_or(GEMMA4_LAYOUT_OF_NO_SIZE)
 }
 
 #[cfg(test)]

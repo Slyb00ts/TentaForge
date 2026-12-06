@@ -371,8 +371,9 @@ impl Gemma4Metadata {
             .count() as u32
     }
 
-    /// Whether any layer is full (it reads `rope_freqs`).
-    fn has_full_layer(&self) -> bool {
+    /// Whether any layer is full (it reads `rope_freqs`): the model shape's rotary base is then the full layers'.
+    #[must_use]
+    pub fn has_full_layer(&self) -> bool {
         self.layers
             .iter()
             .any(|layer| layer.attention == GEMMA4_FULL_ATTENTION)

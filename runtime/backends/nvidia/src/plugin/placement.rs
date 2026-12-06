@@ -413,9 +413,13 @@ pub(crate) fn gemma4_plan_refusal(
 /// wire shape carries its widest figures (E2B's 35 layers of 512 key/value elements, 3.9 times what its owning layers
 /// hold), so the dense engine's figures are its `tenta_pool_runtime::KvRows` (a pool row a "layer" of one key/value head
 /// of the row's elements: E2B's 9 rows of 512) beside the block's widths, the shape `DenseEngine::from_gemma4` gives its
-/// program; `None` for every other shape.
+/// program; `None` for a shape with no layout, and a layout of no size refused by the shared sentence
+/// (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`), never priced by its widest figures.
 fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShape>> {
-    let (honest, block) = tenta_pool_runtime::gemma4_of(shape)?;
+    let (honest, block) = match tenta_pool_runtime::gemma4_of(shape) {
+        Ok(found) => found?,
+        Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
+    };
     Some((|| {
         let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
             NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
@@ -534,7 +538,9 @@ pub(crate) fn kv_block_bytes(
     }
     // **a Gemma 4 pool's block is its rows'** (`KvRows`: E2B's 9 rows of 512 half-precision elements, 16,384 bytes a
     // row's block a side), never the wire shape's widest figures
-    if let Some((honest, _)) = tenta_pool_runtime::gemma4_of(shape) {
+    if let Some((honest, _)) =
+        tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
+    {
         if e4m3 {
             return Err(NvidiaRefusal::PlacementUnanswered(GEMMA4_HALF_POOL));
         }
@@ -1408,7 +1414,9 @@ fn card_working_parts(
         integrated,
         ref beside,
     } = *query;
-    if let Some((_, block)) = tenta_pool_runtime::gemma4_of(shape) {
+    if let Some((_, block)) =
+        tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
+    {
         return gemma4_working_parts(shape, &block, query);
     }
     let engine = engine_shape(shape)?;
@@ -1589,14 +1597,14 @@ fn registration_tables(
 
 /// **The card bytes Gemma 4's program allocates at its build for `limits` on `target`** (its step buffers, the dense
 /// engine's own and the two angle tables, `dense::gemma4_step_buffer_sizes`), as the card takes them; `None` for every
-/// other shape.
+/// other shape (a layout of no size is refused by the placement words, [`engine_shape`]).
 pub(crate) fn gemma4_working_bytes(
     shape: &ModelShapeRepr,
     limits: &EngineLimits,
     target: Option<crate::kernel::Target>,
     integrated: bool,
 ) -> Option<u64> {
-    let (_, block) = tenta_pool_runtime::gemma4_of(shape)?;
+    let (_, block) = tenta_pool_runtime::gemma4_of(shape).ok()??;
     crate::dense::gemma4_step_buffer_sizes(&block, limits, target)
         .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
 }
@@ -3409,7 +3417,7 @@ mod tests {
     /// refused by name.
     ///
     /// **Mutation.** Price the wire shape (35 layers of 512): the rows and the block fail; drop the E4M3 refusal: the
-    /// pair is priced at a byte an element and the last check fails.
+    /// pair is priced at a byte an element; let a layout of no size through to the dense figures: the last checks fail.
     #[test]
     fn a_gemma4_pool_block_is_its_rows() {
         let (shape, _) = gemma4_e2b();
@@ -3438,6 +3446,19 @@ mod tests {
         assert!(matches!(
             kv_block_bytes(&shape, e4m3, e4m3),
             Err(NvidiaRefusal::PlacementUnanswered(why)) if why == GEMMA4_HALF_POOL
+        ));
+        // a layout beside figures of no Gemma 4 size is refused by the shared sentence, never priced by its widest
+        // figures (E2B's 35 layers of 512)
+        let mut no_size_shape = shape;
+        no_size_shape.hidden += 256;
+        let no_size = tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE;
+        assert!(matches!(
+            kv_block_bytes(&no_size_shape, fp16, fp16),
+            Err(NvidiaRefusal::PlacementUnanswered(why)) if why == no_size
+        ));
+        assert!(matches!(
+            engine_shape(&no_size_shape),
+            Err(NvidiaRefusal::PlacementUnanswered(why)) if why == no_size
         ));
     }
 

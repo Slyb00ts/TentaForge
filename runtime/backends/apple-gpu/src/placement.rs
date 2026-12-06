@@ -441,7 +441,10 @@ pub fn kv_block_bytes(
     key_encoding: u32,
     value_encoding: u32,
 ) -> AppleResult<KvBlockBytesRepr> {
-    if let Some((shape, _)) = tenta_pool_runtime::gemma4_of(shape) {
+    // a layout of no size is refused by the shared sentence, never priced by its widest figures
+    if let Some((shape, _)) =
+        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
+    {
         return gemma4_block_bytes(&shape, key_encoding, value_encoding);
     }
     let Some(kind) = CacheKind::of_pair(key_encoding, value_encoding) else {
@@ -713,7 +716,9 @@ pub(crate) fn engine_buffers(
     }
     // **A Gemma 4 text shape runs Gemma 4's program of the dense engine**: its own list, priced from its honest shape
     // and block (`tenta_pool_runtime::gemma4_of`, the one recognition)
-    if let Some((honest, block)) = tenta_pool_runtime::gemma4_of(shape) {
+    if let Some((honest, block)) =
+        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?
+    {
         return gemma4_engine_buffers(&honest, &block, seats, positions, chunk)
             .ok_or_else(unanswered);
     }
@@ -767,7 +772,7 @@ pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
 /// verify's ([`verify_partials_bytes`]; Gemma 4's over its widest head; the hybrid engine's over its attention heads),
 /// [`PASS_PARTIALS_KEPT_BYTES`] for an encoder. `None` past sixty-four bits.
 pub(crate) fn verify_partials_kept_bytes(shape: &ModelShapeRepr, positions: u64) -> Option<u64> {
-    if let Some((_, block)) = tenta_pool_runtime::gemma4_of(shape) {
+    if let Some((_, block)) = tenta_pool_runtime::gemma4_of(shape).ok()? {
         let widths = Gemma4PassWidths::of(&block)?;
         return verify_partials_bytes(u64::from(block.query_heads), widths.widest_head, positions);
     }
@@ -1656,7 +1661,9 @@ fn working_set_and_parts(
     )?
     .cache_layers;
     // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a pool row
-    let gemma = tenta_pool_runtime::gemma4_of(shape).map(|(_, block)| block);
+    let gemma = tenta_pool_runtime::gemma4_of(shape)
+        .map_err(AppleRefusal::PlacementUnanswered)?
+        .map(|(_, block)| block);
     let encoder = crate::encoder_layout::EncoderFamily::of(shape);
     let hybrid = shape.recurrence_present != 0 && encoder.is_none();
     let dense = shape.recurrence_present == 0 && encoder.is_none() && gemma.is_none();
@@ -2046,7 +2053,9 @@ mod gemma4_text_tests {
                     .iter()
                     .all(|bytes| *bytes == cache)
             );
-            let (_, block) = tenta_pool_runtime::gemma4_of(&repr).expect("a Gemma 4 shape");
+            let (_, block) = tenta_pool_runtime::gemma4_of(&repr)
+                .expect("a size")
+                .expect("a Gemma 4 shape");
             let scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
             assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
             assert_eq!(buffers[buffers.len() - scratch.len()..], scratch[..]);

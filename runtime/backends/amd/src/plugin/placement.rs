@@ -151,8 +151,12 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
     // `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
     // layers hold), so the words that answer it ([`kv_block_bytes`], the plan's working set over the image's metadata)
     // read `tenta_pool_runtime::KvRows` of the shape `tenta_pool_runtime::gemma4_of` recognises by its layout (ABI 75)
-    // first, and every other word refuses a shape that states one
-    if repr.kv_layout.layout_present != 0 {
+    // first, and every other word refuses a shape that states one: a size by the roads it has, a layout of no size by
+    // the shared sentence (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`)
+    if tenta_pool_runtime::gemma4_of(repr)
+        .map_err(unanswered)?
+        .is_some()
+    {
         return Err(unanswered(GEMMA4_PRICED_BY_ITS_ROWS));
     }
     shape_figures(repr)
@@ -334,7 +338,9 @@ pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profil
 /// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
 /// [`shape_of`] reads it.
 pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    tenta_pool_runtime::gemma4_of(repr).map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
+    tenta_pool_runtime::gemma4_of(repr)
+        .map_err(unanswered)?
+        .map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
 }
 
 /// **A Gemma 4 pool's block** (profile kind 16, AMD's dense engine): `tenta_pool_runtime::KvRows` rows of its widest
@@ -509,7 +515,7 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if let Some((shape, block)) = tenta_pool_runtime::gemma4_of(repr) {
+    if let Some((shape, block)) = tenta_pool_runtime::gemma4_of(repr).map_err(unanswered)? {
         // a shape a layer of which no tiled attention program is written for is refused by name before any pool is cut
         let rows = tenta_pool_runtime::KvRows::of(&shape)
             .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
@@ -2802,12 +2808,14 @@ mod tests {
     }
 
     /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file
-    /// with another vocabulary and context (`tenta_pool_runtime::gemma4_of` recognises its size by its layout) carries its
-    /// layout through `plan_shape`, its block word answers the closed shape's block, and `shape_of` refuses it by the
-    /// same sentence.
+    /// with another vocabulary, context, rotary base and epsilon (the file's own, ADR-0070; `tenta_pool_runtime::gemma4_of`
+    /// recognises its size by its layout) carries its layout through `plan_shape`, its block word answers the closed
+    /// shape's block, and `shape_of` refuses it by the same sentence. A layout beside figures of no size is refused by
+    /// the shared sentence on every word.
     ///
     /// **Mutation caught:** the block word or `plan_shape` keyed on the closed shapes (a fine-tune refused or priced by
-    /// its widest figures), or the layout dropped on the way.
+    /// its widest figures), the layout dropped on the way, a fine-tune's rotary base held to its size's, or a layout of
+    /// no size priced or refused as a size.
     #[test]
     fn a_gemma4_fine_tune_is_priced_as_its_closed_shape() {
         use KvBlockBytesRepr as Kv;
@@ -2816,6 +2824,9 @@ mod tests {
             let mut tuned = shape;
             tuned.vocabulary += 256;
             tuned.context /= 2;
+            // the rotary base and the epsilon are the file's own (ADR-0070 section 1.6)
+            tuned.rope_base *= 2.0;
+            tuned.epsilon *= 10.0;
             let wire = repr(&tuned);
             assert!(!wire.is_exactly(&shape));
             let read = plan_shape(&wire).expect("the fine-tune's shape");
@@ -2831,6 +2842,20 @@ mod tests {
                     assert_eq!(why, GEMMA4_PRICED_BY_ITS_ROWS);
                 }
                 other => panic!("{other:?}"),
+            }
+            let mut no_size_shape = wire;
+            no_size_shape.hidden += 256;
+            for answer in [
+                shape_of(&no_size_shape).map(|_| ()),
+                plan_shape(&no_size_shape).map(|_| ()),
+                kv_block_bytes(&no_size_shape, Kv::ENCODING_FP16, Kv::ENCODING_FP16).map(|_| ()),
+            ] {
+                match answer {
+                    Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
+                        assert_eq!(why, tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE);
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
         }
     }

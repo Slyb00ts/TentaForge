@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime kv_rows
 // =============================================================================
 
-use super::{KvLane, KvRows, RowPlace, gemma4_of};
+use super::{GEMMA4_LAYOUT_OF_NO_SIZE, KvLane, KvRows, RowPlace, gemma4_of};
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 
@@ -274,22 +274,29 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
 
 /// **A kind-16 shape is recognised from its placement words alone, and no other registered shape is**: E2B's wire shape
 /// answers its honest shape (its layout, so 9 rows of 512) and its block; every other registered shape answers `None`.
+/// A fine-tune's vocabulary, context, rotary base and epsilon are its own (ADR-0070); a layout beside figures of no
+/// size is refused by name.
 ///
 /// **Mutation caught:** the comparison dropped (every shape answers E2B), the honest shape replaced by the wire one
-/// (no layout: 35 rows), or a wire shape whose key/value elements are not its heads times its head (the 12B's, read
-/// from its widest layer alone).
+/// (no layout: 35 rows), a wire shape whose key/value elements are not its heads times its head (the 12B's, read
+/// from its widest layer alone), a fine-tune's rotary base or epsilon held to the size's, or a layout of no size
+/// answered `None` (priced by its widest figures).
 #[test]
 fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
     let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
     for (shape, block) in &closed {
         // every closed shape crosses the placement words: its wire figures hold `ModelShapeRepr`'s rules
         repr_of(shape).admit().expect("a wire shape the words read");
-        let (honest, found) = gemma4_of(&repr_of(shape)).expect("a closed shape");
+        let (honest, found) = gemma4_of(&repr_of(shape))
+            .expect("a size")
+            .expect("a closed shape");
         assert_eq!(&honest, shape);
         assert_eq!(&found, block);
     }
     // E2B, the first file: its honest shape's layout, never the wire shape's 35 rows
-    let (e2b, _) = gemma4_of(&repr_of(&closed[0].0)).expect("E2B is closed");
+    let (e2b, _) = gemma4_of(&repr_of(&closed[0].0))
+        .expect("a size")
+        .expect("E2B is closed");
     let rows = KvRows::of(&e2b).expect("rows");
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
     let mut others = 0;
@@ -297,27 +304,35 @@ fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
         if closed.iter().any(|(known, _)| *known == shape) {
             continue;
         }
-        assert!(gemma4_of(&repr_of(&shape)).is_none(), "{name}");
+        assert_eq!(gemma4_of(&repr_of(&shape)), Ok(None), "{name}");
         others += 1;
     }
     assert!(others > 10, "{others} other shapes");
-    // **a fine-tune of a supported size** (another vocabulary and context, ADR-0070) answers its size's honest shape
-    // and block with its own vocabulary and context; the same figures with no layout, or another size's, answer none
+    // **a fine-tune of a supported size** (another vocabulary, context, rotary base and epsilon: the file's own,
+    // ADR-0070) answers its size's honest shape and a sizing block with those four figures; the same figures with no
+    // layout answer none, and another size's figures beside a layout are refused by name
     for (shape, block) in &closed {
         let mut tuned = *shape;
         tuned.vocabulary += 256;
         tuned.context /= 2;
-        let (honest, found) = gemma4_of(&repr_of(&tuned)).expect("a fine-tune");
+        tuned.rope_base *= 2.0;
+        tuned.epsilon *= 10.0;
+        let (honest, found) = gemma4_of(&repr_of(&tuned))
+            .expect("a size")
+            .expect("a fine-tune");
         assert_eq!(honest, tuned);
         assert_eq!(found.vocabulary as usize, tuned.vocabulary);
         assert_eq!(found.context as usize, tuned.context);
+        assert_eq!(found.full_rope_base_bits, tuned.rope_base.to_bits());
+        assert_eq!(found.epsilon_bits, tuned.epsilon.to_bits());
+        assert_eq!(found.sliding_rope_base_bits, block.sliding_rope_base_bits);
         assert_eq!(found.layers, block.layers);
         let mut bare = repr_of(&tuned);
         bare.kv_layout = tenta_device::plugin::repr::KvLayoutRepr::NONE;
-        assert!(gemma4_of(&bare).is_none());
+        assert_eq!(gemma4_of(&bare), Ok(None));
         let mut other = repr_of(&tuned);
         other.hidden += 256;
-        assert!(gemma4_of(&other).is_none());
+        assert_eq!(gemma4_of(&other), Err(GEMMA4_LAYOUT_OF_NO_SIZE));
     }
 }
 

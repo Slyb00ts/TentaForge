@@ -130,7 +130,7 @@ pub use import_fit::{ImportFit, blocks_paid};
 pub use import_room::ImportRoom;
 pub use jobs::{CardJob, JobError, JobKey, JobProgress, JobState, JobWay, Jobs, Ordered};
 pub use kv_disk::{KvDisk, KvDiskGeometry};
-pub use kv_rows::{KvLane, KvLanes, KvRows, RowPlace, gemma4_of};
+pub use kv_rows::{GEMMA4_LAYOUT_OF_NO_SIZE, KvLane, KvLanes, KvRows, RowPlace, gemma4_of};
 pub use lane_rings::{
     RING_CHAIN, RING_WORD_REFUSED, RingMarks, block_table_bytes, image_blocks_of, image_lanes_of,
     lane_pool, next_pass_first, ring_word_rows,

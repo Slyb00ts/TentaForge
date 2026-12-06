@@ -2366,7 +2366,10 @@ pub(crate) fn tensor_placement_with(
     compute_capability: Option<(u32, u32)>,
     verify_lanes: Option<u64>,
 ) -> Result<Vec<TensorPlacementRepr>, String> {
-    if tenta_pool_runtime::gemma4_of(shape).is_some() {
+    if tenta_pool_runtime::gemma4_of(shape)
+        .map_err(str::to_owned)?
+        .is_some()
+    {
         return Err(placement::GEMMA4_ONE_CARD.to_owned());
     }
     let ranks = query.ranks as usize;
