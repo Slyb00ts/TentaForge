@@ -664,11 +664,16 @@ impl AttentionSplit {
 
     /// **Every card's place**, in rank order: its key-head share as a place of one slice, or its
     /// grid place; `None` where the attention stays whole.
-    #[must_use]
-    pub fn places(&self) -> Option<Vec<AttentionPlace>> {
+    ///
+    /// # Errors
+    ///
+    /// A query-head cut ([`Self::QueryHeads`]): its places would read back as a key-head share of
+    /// one slice ([`AttentionPlace`] carries no form), so a consumer would take it for
+    /// [`AttentionCut::Split`]. It has no place until a layer's own cut runs it (slice a3).
+    pub fn places(&self) -> TensorParallelResult<Option<Vec<AttentionPlace>>> {
         match self {
-            Self::Whole(_) => None,
-            Self::KeyHeads(shares) | Self::QueryHeads(shares) => Some(
+            Self::Whole(_) => Ok(None),
+            Self::KeyHeads(shares) => Ok(Some(
                 shares
                     .iter()
                     .enumerate()
@@ -681,8 +686,12 @@ impl AttentionSplit {
                         group: rank..rank + 1,
                     })
                     .collect(),
-            ),
-            Self::Grid(places) => Some(places.clone()),
+            )),
+            Self::QueryHeads(_) => Err(refused(
+                "a query-head cut holds no attention place: its places would read as a key-head share"
+                    .to_string(),
+            )),
+            Self::Grid(places) => Ok(Some(places.clone())),
         }
     }
 
@@ -3208,10 +3217,71 @@ mod tests {
                 );
             }
         }
+        // the exact shares, pinned: (key heads, query heads) of each card
+        let ranges = |split: AttentionSplit| -> Vec<(Range<usize>, Range<usize>)> {
+            let AttentionSplit::KeyHeads(shares) = split else {
+                panic!("{split:?}");
+            };
+            shares
+                .into_iter()
+                .map(|share| (share.key, share.query))
+                .collect()
+        };
+        assert_eq!(
+            ranges(attention_split(&dense.shape, 2, none)),
+            vec![(0..4, 0..16), (4..8, 16..32)]
+        );
+        assert_eq!(
+            ranges(attention_split(&dense.shape, 3, none)),
+            vec![(0..2, 0..8), (2..5, 8..20), (5..8, 20..32)]
+        );
+        assert_eq!(
+            ranges(attention_split(&qwen, 2, none)),
+            vec![(0..2, 0..12), (2..4, 12..24)]
+        );
+        assert_eq!(
+            ranges(attention_split(&qwen, 3, none)),
+            vec![(0..1, 0..6), (1..2, 6..12), (2..4, 12..24)]
+        );
+        assert!(matches!(
+            attention_split(&qwen, 5, none),
+            AttentionSplit::Grid(_)
+        ));
         let error = dense
             .split_runs(0, 2, AttentionCut::QueryHeads)
             .unwrap_err()
             .to_string();
         assert!(error.contains("query-head cut"), "{error}");
+    }
+
+    /// **A query-head cut has no attention place** (the a1 review's Medium): its shares laid out as
+    /// places of one slice would read back as a key-head share (`AttentionCut::Split`), so
+    /// `places` refuses it by name, while the key-head shares, the grid and a whole attention keep
+    /// their places.
+    #[test]
+    fn a_query_head_cut_has_no_place_a_key_head_share_reads_back_as() {
+        for ranks in 2..=8 {
+            let split = AttentionSplit::query_heads(16, 1, ranks).unwrap();
+            let error = split.places().unwrap_err().to_string();
+            assert!(error.contains("query-head cut"), "{ranks}: {error}");
+        }
+        let none = AttentionInputs::default();
+        let places = attention_split(&bielik().shape, 2, none)
+            .places()
+            .unwrap()
+            .unwrap();
+        assert_eq!(places.len(), 2);
+        assert!(places.iter().all(|place| !place.sliced()));
+        let grid = attention_split(&qwen38().shape, 8, none)
+            .places()
+            .unwrap()
+            .unwrap();
+        assert!(grid.iter().all(AttentionPlace::sliced));
+        assert_eq!(
+            AttentionSplit::Whole(WholeAttention::OneCard)
+                .places()
+                .unwrap(),
+            None
+        );
     }
 }

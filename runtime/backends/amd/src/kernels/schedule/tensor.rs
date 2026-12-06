@@ -6693,7 +6693,7 @@ mod tree_tests {
         {
             let recurrence = HeadSplit::of(0, ranks, &shape).is_some();
             let split = tenta_tensor_parallel::residency::attention_split(&facts, ranks, inputs);
-            let attention = split.places().is_some();
+            let attention = split.places().unwrap().is_some();
             let grid = matches!(
                 split,
                 tenta_tensor_parallel::residency::AttentionSplit::Grid(_)

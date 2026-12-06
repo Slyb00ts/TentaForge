@@ -7169,12 +7169,12 @@ fn attention_places_of(
     vector_attention: bool,
     one_kv_head: bool,
     ranks: usize,
-) -> Option<Vec<tenta_tensor_parallel::partition::AttentionPlace>> {
+) -> io::Result<Option<Vec<tenta_tensor_parallel::partition::AttentionPlace>>> {
     let runs = attention.gated()
         && form.head_norms
         && attention.prompt(RecurrentCache::Half) == Program::AttentionFlashWide;
     if !runs {
-        return None;
+        return Ok(None);
     }
     tenta_tensor_parallel::residency::attention_split(
         &tensor::attention_facts(shape),
@@ -7182,6 +7182,7 @@ fn attention_places_of(
         residency_inputs(cache, vector_attention, one_kv_head),
     )
     .places()
+    .map_err(io::Error::other)
 }
 
 /// **Whether a card of a tensor-parallel group of `ranks` splits its attention** — by key heads or
@@ -7194,8 +7195,8 @@ fn splits_cache_by_key_heads(
     vector_attention: bool,
     one_kv_head: bool,
     ranks: usize,
-) -> bool {
-    attention_places_of(
+) -> io::Result<bool> {
+    Ok(attention_places_of(
         shape,
         form,
         attention,
@@ -7203,8 +7204,8 @@ fn splits_cache_by_key_heads(
         vector_attention,
         one_kv_head,
         ranks,
-    )
-    .is_some()
+    )?
+    .is_some())
 }
 
 /// **Whether a card of a tensor-parallel group of `ranks` splits its attention by key heads**, as
@@ -7224,7 +7225,7 @@ pub(crate) fn tensor_cache_split(
 ) -> io::Result<bool> {
     let vector_attention = false;
     let cache = narrow_cache_requested(shape.kv_heads * shape.head_dim, vector_attention, streams)?;
-    Ok(splits_cache_by_key_heads(
+    splits_cache_by_key_heads(
         shape,
         form,
         AttentionGeometry::of(shape)?,
@@ -7232,7 +7233,7 @@ pub(crate) fn tensor_cache_split(
         vector_attention,
         false,
         ranks,
-    ))
+    )
 }
 
 /// **Rank `group`'s attention place**, as the cut cuts its cache row, when the cut splits the
@@ -7265,6 +7266,7 @@ pub(crate) fn cached_place(
         residency_inputs(RecurrentCache::Half, false, false),
     )
     .places()
+    .map_err(io::Error::other)?
     .and_then(|places| places.into_iter().nth(group.rank()))
     .map(Some)
     .ok_or_else(|| io::Error::other("a split cut the residency rule does not place"))
@@ -10362,8 +10364,8 @@ impl ScheduleEngine {
         let group = stage.as_ref().and_then(|cut| cut.tensor);
         // **This card's attention place** (ADR-0049 slices S24-7, S24-8): its key-head share, its
         // grid place past the key heads, or none (whole).
-        let attention_place = group.and_then(|group| {
-            attention_places_of(
+        let attention_place = match group {
+            Some(group) => attention_places_of(
                 &shape,
                 form,
                 attention,
@@ -10371,9 +10373,10 @@ impl ScheduleEngine {
                 vector_attention,
                 one_kv_head,
                 group.ranks(),
-            )
-            .and_then(|places| places.into_iter().nth(group.rank()))
-        });
+            )?
+            .and_then(|places| places.into_iter().nth(group.rank())),
+            None => None,
+        };
         let cache_split = attention_place.is_some();
         let held_key_heads = attention_place
             .as_ref()
@@ -31216,7 +31219,8 @@ mod attention_residency_tests {
                 for (vector, one) in [(false, false), (true, false), (false, true)] {
                     let split = splits_cache_by_key_heads(
                         &shape, form, attention, cache, vector, one, ranks,
-                    );
+                    )
+                    .unwrap();
                     // the key heads up to four cards, the grid past them over a half cache
                     // (ADR-0049 S24-8)
                     let plain = cache != RecurrentCache::Int4Fp8 && !vector && !one;
@@ -31389,6 +31393,7 @@ fn pair_caches_half_of(shape: &ModelShape, cache: RecurrentCache) -> bool {
         one_kv_head,
         2,
     )
+    .expect("the group rule never answers a query-head cut")
 }
 
 /// **A packed prompt pass's per-run stages are each chunk's lone pass, shifted to its rows**
