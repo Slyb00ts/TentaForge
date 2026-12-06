@@ -77,19 +77,20 @@ impl DenseWidths {
     }
 }
 
-/// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B, Gemma 4 E2B).
+/// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B), or a Gemma 4 size by its layout
+/// (`tenta_pool_runtime::gemma4_of`, a fine-tune included).
 pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
     dense_native_shapes()
         .iter()
         .any(|known| shape.is_exactly(known))
-        || tenta_pool_runtime::closed_gemma4(shape).is_some()
+        || tenta_pool_runtime::gemma4_of(shape).is_some()
 }
 
 /// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
 /// the shared row layout of its honest shape (`tenta_pool_runtime::KvRows`): its owning layers packed into rows of the
 /// widest owning layer's width (E2B: 9 rows of 512), its shared layers holding none.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
-    if let Some((honest, block)) = tenta_pool_runtime::closed_gemma4(shape) {
+    if let Some((honest, block)) = tenta_pool_runtime::gemma4_of(shape) {
         let rows = tenta_pool_runtime::KvRows::of(&honest)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         return Ok(DenseWidths {
