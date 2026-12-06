@@ -74,6 +74,14 @@ pub(crate) trait SegmentRoad {
         let _ = plan;
         Ok(())
     }
+
+    /// **Drops whatever the step queued and marked so far.** The frame's contract: any `Err` out of
+    /// [`GroupFrame::cut`], [`GroupFrame::all_reduce`] or [`GroupFrame::finish`] (the road's refusal, a gate past
+    /// the map, the remote road's check, a queue that refuses a dispatch) calls it before the error is answered, so
+    /// the next step starts with no stale dispatch, gate or handoff. A road that publishes each segment as it is cut
+    /// (the dense runner's) holds nothing between cuts: the default does nothing. An engine that queues its own
+    /// dispatches outside the frame drops its wave itself where those fail.
+    fn discard(&mut self) {}
 }
 
 /// **The rank tree's adds over `leaves`, the root written into `output`**: `(output, left,
@@ -126,6 +134,20 @@ pub(crate) fn two_shot_sum(
     let gather = two.gather_ranges(map, gathered, output);
     plan.extend(copy_list(&gather));
     (plan, gather)
+}
+
+/// **The two-shot all-reduces this process has cut** (test builds only): a card test that forces two-shot reads it
+/// to prove the road it forced is the road its rows took, and one that does not, that none was.
+#[cfg(test)]
+pub(crate) static TWO_SHOT_REDUCES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// `result`, the road's step discarded first where it is an error ([`SegmentRoad::discard`]).
+fn discarded(road: &mut impl SegmentRoad, result: io::Result<()>) -> io::Result<()> {
+    if result.is_err() {
+        road.discard();
+    }
+    result
 }
 
 /// **One step's exchange bookkeeping on one card of a group**, made once every card has met.
@@ -200,6 +222,59 @@ impl GroupFrame {
         }
     }
 
+    /// **Ends a segment**: publishes what `plan` holds behind the gate the last cut left, with the
+    /// handoff signal of `exchange`, and opens the next segment behind every peer's signal for the
+    /// same exchange. Any failure discards the road's step ([`SegmentRoad::discard`]).
+    ///
+    /// # Errors
+    ///
+    /// The road's or the remote road's refusal, or a gate past the map.
+    pub(crate) fn cut(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &mut Vec<Dispatch>,
+        exchange: usize,
+    ) -> io::Result<()> {
+        let cut = self.cut_segment(road, plan, exchange);
+        discarded(road, cut)
+    }
+
+    /// **Copies this card's partial into every peer's slot of parity `parity`, cuts exchange
+    /// `exchange`, and adds every card's partial into `output`** — the pair's two-operand add, or
+    /// the rank tree past it — once every peer's has landed. `rows` rows of the row width. The sums
+    /// are handed to [`SegmentRoad::queue`]. Any failure discards the road's step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::cut`].
+    pub(crate) fn all_reduce(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &mut Vec<Dispatch>,
+        exchange: (usize, usize),
+        output: u64,
+        rows: usize,
+    ) -> io::Result<()> {
+        let reduced = self.reduce(road, plan, exchange, output, rows);
+        discarded(road, reduced)
+    }
+
+    /// **Publishes the last segment of the step with the completion signal, waits for it, and
+    /// meets every card** before any starts the next step's signals. Any failure discards the
+    /// road's step.
+    ///
+    /// # Errors
+    ///
+    /// The road's refusal, a step that faulted, or a group another card broke up.
+    pub(crate) fn finish(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &[Dispatch],
+    ) -> io::Result<()> {
+        let finished = self.finish_step(road, plan);
+        discarded(road, finished)
+    }
+
     /// **Records a write into a peer's memory** for the remote road (ABI 25), as the dispatch
     /// beside it writes it; an in-process peer's records nothing.
     pub(crate) fn wrote(
@@ -227,14 +302,8 @@ impl GroupFrame {
         slot_parity(self.slot_cuts)
     }
 
-    /// **Ends a segment**: publishes what `plan` holds behind the gate the last cut left, with the
-    /// handoff signal of `exchange`, and opens the next segment behind every peer's signal for the
-    /// same exchange.
-    ///
-    /// # Errors
-    ///
-    /// The road's or the remote road's refusal, or a gate past the map.
-    pub(crate) fn cut(
+    /// [`Self::cut`]'s body, which leaves the discard to its caller.
+    fn cut_segment(
         &mut self,
         road: &mut impl SegmentRoad,
         plan: &mut Vec<Dispatch>,
@@ -268,14 +337,8 @@ impl GroupFrame {
         Ok(())
     }
 
-    /// **Copies this card's partial into every peer's slot of parity `parity`, cuts exchange
-    /// `exchange`, and adds every card's partial into `output`** — the pair's two-operand add, or
-    /// the rank tree past it — once every peer's has landed. `rows` rows of the row width.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::cut`].
-    pub(crate) fn all_reduce(
+    /// [`Self::all_reduce`]'s body, which leaves the discard to its caller.
+    fn reduce(
         &mut self,
         road: &mut impl SegmentRoad,
         plan: &mut Vec<Dispatch>,
@@ -316,7 +379,7 @@ impl GroupFrame {
             self.wrote_ranges(&ranges)?;
             plan.extend(copy_list(&ranges));
         }
-        self.cut(road, plan, exchange)?;
+        self.cut_segment(road, plan, exchange)?;
         if self.map.group().pair_peer().is_some() {
             // the pair's two-operand sum, exact in both directions
             plan.push(add(
@@ -361,10 +424,12 @@ impl GroupFrame {
         output: u64,
         two: &TwoShot,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        TWO_SHOT_REDUCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let scatter = two.scatter_ranges(&self.map, parity, self.partial);
         self.wrote_ranges(&scatter)?;
         plan.extend(copy_list(&scatter));
-        self.cut(road, plan, exchange)?;
+        self.cut_segment(road, plan, exchange)?;
         let gathered = self.next_parity();
         let (sum, gathering) = two_shot_sum(
             &self.map,
@@ -376,22 +441,13 @@ impl GroupFrame {
         );
         self.wrote_ranges(&gathering)?;
         plan.extend(sum);
-        self.cut(road, plan, gather)?;
+        self.cut_segment(road, plan, gather)?;
         plan.extend(two.gathered(&self.map, gathered, output));
         road.queue(plan)
     }
 
-    /// **Publishes the last segment of the step with the completion signal, waits for it, and
-    /// meets every card** before any starts the next step's signals.
-    ///
-    /// # Errors
-    ///
-    /// The road's refusal, a step that faulted, or a group another card broke up.
-    pub(crate) fn finish(
-        &mut self,
-        road: &mut impl SegmentRoad,
-        plan: &[Dispatch],
-    ) -> io::Result<()> {
+    /// [`Self::finish`]'s body, which leaves the discard to its caller.
+    fn finish_step(&mut self, road: &mut impl SegmentRoad, plan: &[Dispatch]) -> io::Result<()> {
         let gate = self.pending_gate.take();
         let gate = match gate.as_ref() {
             Some(gate) => self.map.gate(gate)?,
@@ -437,6 +493,10 @@ mod tests {
     /// A road that records what each publish and each queue held, in the order they came.
     #[derive(Default)]
     struct Recorded {
+        /// Refuses the next admit once, as a road past its arena does.
+        refuse_once: bool,
+        /// The steps the frame discarded.
+        discards: usize,
         /// `(published, programs)`: a segment published, or the sums queued at once.
         events: Vec<(bool, Vec<Program>)>,
         /// Whether the road queues the sums at once (Gemma 4's wave) or leaves them in the plan (the dense runner's).
@@ -445,6 +505,9 @@ mod tests {
 
     impl SegmentRoad for Recorded {
         fn admit(&self, _: usize, _: usize, _: usize, _: usize) -> io::Result<()> {
+            if self.refuse_once {
+                return Err(io::Error::other("the road's refusal"));
+            }
             Ok(())
         }
 
@@ -473,6 +536,12 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+
+        fn discard(&mut self) {
+            self.discards += 1;
+            self.events.clear();
+            self.refuse_once = false;
         }
     }
 
@@ -571,5 +640,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **A failed segment discards the road's step, and the next group step starts clean** (the review of
+    /// `74aaf0dd8`, M1): a road that refuses a segment (Gemma 4's arena) has the step discarded before the error is
+    /// answered, by `all_reduce` and `finish` alike; a new step's frame on the same road then publishes its first
+    /// segment with nothing of the failed step before it.
+    ///
+    /// **Mutation caught:** an error out of the frame that skips [`SegmentRoad::discard`] (the failed step's
+    /// dispatches left queued and marked, the next step's first segment published behind them).
+    #[test]
+    fn a_failed_segment_discards_the_step_and_the_next_step_starts_clean() {
+        let product = || add(0x1, 0x2, 0x3, 256);
+        let mut road = Recorded {
+            queues: true,
+            refuse_once: true,
+            ..Recorded::default()
+        };
+        let mut failed = frame(0, 2);
+        let mut plan = vec![product()];
+        assert!(
+            failed
+                .all_reduce(&mut road, &mut plan, (0, 0), 0x7000_0000, 4)
+                .is_err()
+        );
+        assert_eq!(road.discards, 1);
+        assert!(road.events.is_empty());
+        road.refuse_once = true;
+        assert!(failed.finish(&mut road, &[product()]).is_err());
+        assert_eq!(road.discards, 2);
+        let mut next = frame(0, 2);
+        let mut plan = vec![product()];
+        next.all_reduce(
+            &mut road,
+            &mut plan,
+            (0, next.next_parity()),
+            0x7000_0000,
+            4,
+        )
+        .expect("the next step's all-reduce");
+        assert_eq!(road.discards, 2);
+        assert_eq!(
+            road.events[0],
+            (true, vec![Program::Elementwise, Program::CopyFlat])
+        );
     }
 }

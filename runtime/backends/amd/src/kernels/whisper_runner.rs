@@ -523,6 +523,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 ));
             }
             if self.wave.is_open() {
+                // the wave is dropped with its marks: a group step's failure leaves nothing for the next
+                self.discard();
                 return Err(invalid(
                     "a tensor group's wave past the dispatches one argument arena holds",
                 ));

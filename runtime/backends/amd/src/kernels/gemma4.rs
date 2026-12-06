@@ -2546,7 +2546,18 @@ impl Gemma4Engine {
 /// the engine's next dispatch, which reads them. A wave that has passed [`GEMMA4_GROUP_WAVE_CUT`] dispatches is
 /// published at its segment's end and the next opened, so a step of any length stays inside the argument arena; a
 /// segment past the arena is refused before it is queued. Any failure drops the wave and its marks
-/// ([`WhisperRunner::discard`]).
+/// ([`WhisperRunner::discard`]): the frame's own errors through [`SegmentRoad::discard`], the runner's full arena
+/// inside a wave by the runner itself.
+///
+/// **The group step's plan** (the review of `74aaf0dd8`, M2), for the engine side still to be written:
+/// - the step opens its wave ([`WhisperRunner::open_group`]) before its first dispatch, so no dispatch before the
+///   first mark is flushed ungated by a full arena or the test profile's per-dispatch flush (which would leave the
+///   first segment empty);
+/// - its last segment is published through `GroupFrame::finish`, never `wave()`'s ordinary `self.flush(staged)`,
+///   which the runner refuses inside an open wave;
+/// - a group step with staged reads (the tier's `StagedReads`) is refused by name before anything is queued;
+/// - a wave cut mid-step ([`GEMMA4_GROUP_WAVE_CUT`]) stalls the host until that part has run; the stall is measured
+///   at (c), two real cards.
 impl SegmentRoad for Gemma4Engine {
     fn admit(
         &self,
@@ -2583,6 +2594,10 @@ impl SegmentRoad for Gemma4Engine {
     fn wait(&mut self, _submitted: u64) -> io::Result<()> {
         // the wave's flush waited for it
         Ok(())
+    }
+
+    fn discard(&mut self) {
+        self.runner.discard();
     }
 
     fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
