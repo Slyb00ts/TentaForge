@@ -1,7 +1,7 @@
 // =============================================================================
 // File: kv_rows.rs
 // Description: The one per-layer layout of a key/value pool's rows, and the one recognition of a closed Gemma 4 shape from its placement words (ADR-0016 amendment of 2026-12-02, slice 4): which model layers own rows, where each owning layer's keys and values lie in a row (its row and its offset, the first row with room for it), a shared layer mapped to its producer's place and holding none, and the block bytes a pool is priced by, every owning layer at its own width; each row of one kind, the rows grouped into lanes of one width (ADR-0069 amendment of 2026-12-05).
-// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); closed_gemma4(&repr) finds a kind-16 shape's honest shape.
+// Example: let rows = KvRows::of(&shape).ok_or(refusal)?; let bytes = rows.block_bytes(16, 2); gemma4_of(&repr) finds a Gemma 4 shape's honest shape by its layout.
 // =============================================================================
 
 //! **What a pool's row is.** A pool is cut into arenas of one row width each (a position's keys, or its values, of one
@@ -307,18 +307,6 @@ pub fn gemma4_of(
             let honest = block.model_shape().ok()?;
             shape.is_exactly(&honest).then_some((honest, block))
         })
-}
-
-/// **The closed Gemma 4 text shape a placement shape names exactly**: [`gemma4_of`] held to the files' own vocabulary
-/// and context. Kept only until every backend reads [`gemma4_of`] (the a2 review's M3), then deleted.
-#[must_use]
-pub fn closed_gemma4(
-    shape: &tenta_device::plugin::repr::ModelShapeRepr,
-) -> Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)> {
-    tenta_execution_artifact::gemma4_text_shapes()
-        .ok()?
-        .into_iter()
-        .find(|(known, _)| shape.is_exactly(known))
 }
 
 #[cfg(test)]
