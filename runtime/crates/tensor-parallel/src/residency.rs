@@ -1034,7 +1034,10 @@ pub const fn attention_output_splits(ranks: usize) -> bool {
 
 impl ShapeFacts {
     /// **The shape figures the residency rule reads, off the ABI's shape**, run by `engine` (the
-    /// manifest's schedule class, [`ShardEngine::of_schedule_class`]).
+    /// manifest's schedule class, [`ShardEngine::of_schedule_class`]), and **by the dense engine
+    /// wherever the shape states its layer kinds** (`layout_present == 1`, ABI 75: Gemma 4, whose
+    /// program is the dense engine's though its manifest's class reads the hybrid one; the
+    /// coordinator, 2026-12-06).
     ///
     /// # Errors
     ///
@@ -1047,6 +1050,11 @@ impl ShapeFacts {
             usize::try_from(value).map_err(|_| TensorParallelError::Overflow {
                 what: "a shape figure",
             })
+        };
+        let engine = if shape.kv_layout.layout_present == 1 {
+            ShardEngine::Dense
+        } else {
+            engine
         };
         Ok(Self {
             engine,
@@ -1081,7 +1089,11 @@ impl ShardModel {
         manifest: &tenta_execution_artifact::ExecutionManifest,
         shape: &ShapeFacts,
     ) -> TensorParallelResult<Self> {
-        let engine = ShardEngine::of_schedule_class(manifest.schedule_class)?;
+        // (a shape of layer kinds is the dense engine's whatever its class reads, [`ShapeFacts::of_abi`])
+        let engine = match shape.layer_kinds {
+            Some(_) => ShardEngine::Dense,
+            None => ShardEngine::of_schedule_class(manifest.schedule_class)?,
+        };
         let weights: Vec<&tenta_execution_artifact::ManifestTensorDescriptor> = manifest
             .tensors
             .iter()
@@ -3494,6 +3506,15 @@ mod tests {
                 repr.kv_layout =
                     tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref());
                 let facts = ShapeFacts::of_abi(&repr, ShardEngine::Dense).expect("facts");
+                // **a shape of layer kinds is the dense engine's whatever the manifest's class reads** (the
+                // coordinator, 2026-12-06: Gemma 4's class 1 reads the hybrid engine)
+                assert_eq!(
+                    ShapeFacts::of_abi(&repr, ShardEngine::Hybrid)
+                        .expect("facts")
+                        .engine,
+                    ShardEngine::Dense,
+                    "{name}"
+                );
                 let layout = shape.kv_layout.expect("a Gemma 4 layout");
                 assert_eq!(
                     facts.layer_kinds,

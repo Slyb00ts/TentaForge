@@ -1153,18 +1153,24 @@ const fn row_tile(kind: Kind) -> usize {
 /// **The model as the residency rule reads it, from the planes this engine reads** (ADR-0049
 /// slice S24-4): the split tensors of every layer, the arena's length and the shape's figures. The
 /// plugin holds it to the one the host's ledger reads off the manifest before a byte is placed.
+///
+/// # Errors
+///
+/// A layer that names some of its attention projections but not all three (`attn_q`, `attn_k`, `attn_v`), refused by
+/// name: it is never read as a layer with no attention (ADR-0049 amendment of 2026-12-06, a3).
 pub(crate) fn shard_model(
     layers: &[Layer],
     shape: &ModelShape,
     recurrence: &RecurrenceShape,
     arena_bytes: u64,
-) -> ShardModel {
-    ShardModel {
+) -> io::Result<ShardModel> {
+    Ok(ShardModel {
         engine: tenta_tensor_parallel::residency::ShardEngine::Hybrid,
         arena_bytes,
         layers: layers
             .iter()
-            .map(|layer| {
+            .enumerate()
+            .map(|(index, layer)| {
                 let (mixer, partial_mixer) = match (layer.qkv, layer.gate, layer.ssm_out) {
                     (Some(qkv), Some(gate), Some(out)) => (
                         Some(ShardMixer {
@@ -1177,26 +1183,42 @@ pub(crate) fn shard_model(
                     (None, None, None) => (None, false),
                     _ => (None, true),
                 };
-                ShardLayer {
+                let attention = match (layer.query, layer.key, layer.value) {
+                    (Some(query), Some(key), Some(value)) => Some(ShardAttention {
+                        query: shard_tensor(&query),
+                        key: Some(shard_tensor(&key)),
+                        value: Some(shard_tensor(&value)),
+                        output: layer.output.as_ref().map(shard_tensor),
+                    }),
+                    (None, None, None) => None,
+                    (query, key, value) => {
+                        let missing: Vec<&str> = [
+                            ("attn_q", query.is_none()),
+                            ("attn_k", key.is_none()),
+                            ("attn_v", value.is_none()),
+                        ]
+                        .into_iter()
+                        .filter_map(|(name, absent)| absent.then_some(name))
+                        .collect();
+                        return Err(refused_input(format!(
+                            "layer {index} names some attention projections but no {}: the hybrid engine cuts \
+                             a layer's attention whole or not at all",
+                            missing.join(", ")
+                        )));
+                    }
+                };
+                Ok(ShardLayer {
                     ffn_gate: shard_tensor(&layer.ffn_gate),
                     ffn_up: shard_tensor(&layer.ffn_up),
                     ffn_down: shard_tensor(&layer.ffn_down),
                     mixer,
                     partial_mixer,
-                    attention: match (layer.query, layer.key, layer.value) {
-                        (Some(query), Some(key), Some(value)) => Some(ShardAttention {
-                            query: shard_tensor(&query),
-                            key: Some(shard_tensor(&key)),
-                            value: Some(shard_tensor(&value)),
-                            output: layer.output.as_ref().map(shard_tensor),
-                        }),
-                        _ => None,
-                    },
-                }
+                    attention,
+                })
             })
-            .collect(),
+            .collect::<io::Result<_>>()?,
         shape: shape_facts(shape, recurrence),
-    }
+    })
 }
 
 /// **The value heads of the recurrent state rank `group` holds, `(first, count)`, decided at the
@@ -1211,6 +1233,7 @@ pub(super) fn cut_state_heads(
     group: TensorRank,
 ) -> Option<(usize, usize)> {
     shard_model(layers, shape, recurrence, 0)
+        .ok()?
         .recurrence_share(group.rank(), group.ranks())
         .and_then(|_| HeadSplit::of(group.rank(), group.ranks(), recurrence))
         .filter(|split| split.heads < recurrence.value_heads)
@@ -1271,7 +1294,7 @@ pub(crate) fn shard_window(
     attention: impl Into<tenta_tensor_parallel::residency::AttentionCut>,
 ) -> io::Result<crate::kernels::tiers::StageWindow> {
     let base: Vec<(u64, u64)> = window.ranges().collect();
-    let ranges = shard_model(layers, shape, recurrence, window.arena)
+    let ranges = shard_model(layers, shape, recurrence, window.arena)?
         .rank_ranges(&base, group.rank(), group.ranks(), attention)
         .map_err(|error| refused_input(error.to_string()))?;
     window.narrowed(&ranges)
@@ -1498,7 +1521,7 @@ impl ScheduleEngine {
             &self.shape,
             &self.recurrence,
             self.weights.window().map_or(0, |window| window.arena),
-        );
+        )?;
         let residency =
             |error: tenta_tensor_parallel::TensorParallelError| refused_input(error.to_string());
         // **The recurrence is split by heads only when every recurrent layer can be**: the share of
@@ -7057,6 +7080,36 @@ mod residency_tests {
     /// **Mutation caught:** the stage's two meeting ranges refused as a narrowing (the load that
     /// stopped at its first weights write), a rank's runs not packed together, or a hole left
     /// readable.
+    /// **A layer short of one of its attention projections is refused by name** (ADR-0049 amendment of 2026-12-06, a3):
+    /// the hybrid engine's model never reads a layer that names `attn_q` and `attn_k` but no `attn_v` as a layer with no
+    /// attention; a layer with none of the three still has none.
+    ///
+    /// **Mutation caught:** the partial arm folded into `None` (the layer read as attention-free, its projections left
+    /// out of every rank's window).
+    #[test]
+    fn a_layer_short_of_an_attention_projection_is_refused_by_name() {
+        let (layers, shape, recurrence, _, arena) = qwen38();
+        let index = layers
+            .iter()
+            .position(|layer| layer.value.is_some())
+            .expect("an attention layer");
+        let mut short = layers.clone();
+        short[index].value = None;
+        let refusal = shard_model(&short, &shape, &recurrence, arena).expect_err("refused");
+        assert!(
+            refusal.to_string().contains(&format!("layer {index} "))
+                && refusal.to_string().contains("attn_v"),
+            "{refusal}"
+        );
+        let mut none = layers;
+        none[index].query = None;
+        none[index].key = None;
+        none[index].value = None;
+        none[index].output = None;
+        let model = shard_model(&none, &shape, &recurrence, arena).expect("no attention");
+        assert!(model.layers[index].attention.is_none());
+    }
+
     #[test]
     fn the_cut_holds_the_state_heads_the_rule_and_the_prediction_name() {
         // **The cut's held state heads are the residency rule's and the walk's, for every group
@@ -7066,7 +7119,7 @@ mod residency_tests {
         // head on every rank. **Mutation caught:** a cut that holds its share while the rule or the
         // walk names another, or one that compacts a recurrence the walk keeps whole.
         let (layers, shape, recurrence, _, arena) = qwen38();
-        let model = shard_model(&layers, &shape, &recurrence, arena);
+        let model = shard_model(&layers, &shape, &recurrence, arena).expect("the model");
         for ranks in 2..=8 {
             let mut busiest = 0;
             for rank in 0..ranks {
@@ -7099,7 +7152,7 @@ mod residency_tests {
     fn a_pair_rank_holds_its_shards_packed() {
         let (layers, shape, recurrence, starts, arena) = qwen38();
         let stage = StageWindow::of(&starts, 0..64, arena).expect("every layer");
-        let model = shard_model(&layers, &shape, &recurrence, arena);
+        let model = shard_model(&layers, &shape, &recurrence, arena).expect("the model");
         for rank in 0..2 {
             let group = TensorRank::new(rank, 2).unwrap();
             let window = shard_window(&stage, &layers, &shape, &recurrence, group, true)
