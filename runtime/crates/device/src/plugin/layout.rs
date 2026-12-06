@@ -2660,6 +2660,24 @@ mod tests {
         assert!(recurrent.admit().is_err(), "a layout beside a recurrence");
         recurrent.kv_layout = KvLayoutRepr::NONE;
         assert!(recurrent.admit().is_ok(), "the recurrence alone");
+        // nor a routed block or a stream: the layout is read by dense engines alone; each admitted with no block
+        let unit = crate::plugin::conformance::conformance_unit_shape();
+        for (name, change) in [
+            (
+                "a layout beside a routed block",
+                (|shape: &mut ModelShapeRepr, unit: &ModelShapeRepr| shape.moe = unit.moe)
+                    as fn(&mut ModelShapeRepr, &ModelShapeRepr),
+            ),
+            ("a layout beside a stream", |shape, unit| {
+                shape.stream = unit.stream;
+            }),
+        ] {
+            let mut beside = layered();
+            change(&mut beside, &unit);
+            assert!(beside.admit().is_err(), "{name}");
+            beside.kv_layout = KvLayoutRepr::NONE;
+            assert!(beside.admit().is_ok(), "{name}, its block alone");
+        }
         let mut snapshot = admitted_snapshot();
         snapshot.shape = layered();
         assert!(snapshot.admit().is_ok());

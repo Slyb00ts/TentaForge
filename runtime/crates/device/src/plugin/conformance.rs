@@ -7728,6 +7728,9 @@ pub fn shape_layer_kinds_host_rules_hold() -> bool {
             shape.recurrence_value_heads = 1;
             shape.recurrence_full_attention_interval = 2;
         }),
+        // A layout of attention kinds beside a routed block, and beside a stream.
+        refused(|shape| shape.moe = conformance_unit_shape().moe),
+        refused(|shape| shape.stream = conformance_unit_shape().stream),
     ];
     hostile.iter().all(|held| *held)
         && layered.admit().is_ok()

@@ -2807,6 +2807,55 @@ mod tests {
         shape_of(&repr(&bielik)).expect("Bielik's shape answers");
     }
 
+    /// **One card's per-layer cut caches what the pool block prices** (ADR-0049 amendment of 2026-12-06, the a2
+    /// review's Low): over every layer of each closed Gemma 4 shape, the key heads
+    /// `tenta_tensor_parallel::residency::layer_cache_key_heads` gives one card, times the layer's own head width, sum to
+    /// `tenta_pool_runtime::KvRows`' elements a position and to the half-precision bytes a position of this backend's
+    /// block word (`cache_layers` rows of `key_bytes_per_block` over its positions). A pair's cut caches no less: each
+    /// layer's key heads at least once over the cards.
+    ///
+    /// **Mutation caught:** a shared layer charged its producer's heads (E2B and E4B over the rows), a layer read at the
+    /// widest kind's width or heads (the 12B's and the 31B's full layers), or the block word pricing a row that is not
+    /// the rows' widest.
+    #[test]
+    fn one_cards_layer_cut_caches_what_the_gemma4_block_prices() {
+        use KvBlockBytesRepr as Kv;
+        use tenta_tensor_parallel::residency::{
+            AttentionInputs, ShapeFacts, ShardEngine, layer_cache_key_heads,
+        };
+        let inputs = AttentionInputs::default();
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for (shape, _) in closed {
+            let wire = repr(&shape);
+            let facts = ShapeFacts::of_abi(&wire, ShardEngine::Dense).expect("the facts");
+            let cached = |ranks: usize| -> Vec<usize> {
+                (0..shape.layers)
+                    .map(|layer| {
+                        let width = facts.of_layer(layer).head_dim;
+                        layer_cache_key_heads(&facts, layer, ranks, inputs)
+                            .iter()
+                            .sum::<usize>()
+                            * width
+                    })
+                    .collect()
+            };
+            let one_card: usize = cached(1).iter().sum();
+            let rows = tenta_pool_runtime::KvRows::of(&shape).expect("the rows");
+            assert_eq!(one_card, rows.elements_per_position(), "{}", shape.layers);
+            let block =
+                kv_block_bytes(&wire, Kv::ENCODING_FP16, Kv::ENCODING_FP16).expect("the block");
+            assert_eq!(
+                one_card as u64 * 2,
+                block.cache_layers * block.key_bytes_per_block / block.block_positions,
+                "{}",
+                shape.layers
+            );
+            for (layer, (pair, one)) in cached(2).iter().zip(cached(1)).enumerate() {
+                assert!(pair >= &one, "{} layer {layer}", shape.layers);
+            }
+        }
+    }
+
     /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file
     /// with another vocabulary, context, rotary base and epsilon (the file's own, ADR-0070; `tenta_pool_runtime::gemma4_of`
     /// recognises its size by its layout) carries its layout through `plan_shape`, its block word answers the closed
