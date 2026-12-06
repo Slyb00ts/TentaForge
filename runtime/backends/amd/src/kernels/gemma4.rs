@@ -815,25 +815,6 @@ fn device(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
     )
 }
 
-/// **The tiled attention program of layer `layer` as a shape's layout states it** (ABI 75): the shape's query heads,
-/// the layer's kind's key heads and window and the pool row; [`layer_attention`]'s answer for a Gemma 4 file of that
-/// layout, so the placement's block word holds a fine-tune of a closed shape (another vocabulary or context) to the
-/// same programs as the closed shape.
-pub(crate) fn layout_attention(
-    query_heads: usize,
-    layout: &tenta_core_types::KvLayout,
-    layer: usize,
-    row_elements: usize,
-) -> Option<Gemma4Kernel> {
-    let kind = layout.kind_of(layer);
-    tiled_program(
-        u32::try_from(query_heads).ok()?,
-        u32::try_from(kind.kv_elements.checked_div(kind.head_dim)?).ok()?,
-        kind.window.map(u32::try_from).transpose().ok()?,
-        row_elements,
-    )
-}
-
 /// The little-endian bytes of `values`.
 fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
     values.iter().flat_map(|value| bytes(*value)).collect()
@@ -851,25 +832,10 @@ pub(crate) fn layer_attention(
     layer: &Gemma4Layer,
     row_elements: usize,
 ) -> Option<Gemma4Kernel> {
-    tiled_program(
-        block.query_heads,
-        layer.kv_heads,
-        (layer.attention != GEMMA4_FULL_ATTENTION).then_some(block.sliding_window),
-        row_elements,
-    )
-}
-
-/// The one question of the tiled attention's table ([`layer_attention`]'s and [`layout_attention`]'s).
-fn tiled_program(
-    heads: u32,
-    key_heads: u32,
-    window: Option<u32>,
-    row_elements: usize,
-) -> Option<Gemma4Kernel> {
     tiled_attention(TiledShape {
-        heads,
-        key_heads,
-        window,
+        heads: block.query_heads,
+        key_heads: layer.kv_heads,
+        window: (layer.attention != GEMMA4_FULL_ATTENTION).then_some(block.sliding_window),
         row_halves: u32::try_from(row_elements).ok()?,
     })
 }

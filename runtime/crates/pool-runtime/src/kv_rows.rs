@@ -283,11 +283,34 @@ const fn greatest_common_divisor(a: usize, b: usize) -> usize {
     a
 }
 
-/// **The closed Gemma 4 text shape a placement shape names, with its block** (ADR-0016 amendment of 2026-12-02): the
-/// honest shape of `tenta_execution_artifact::gemma4_text_shapes`, its [`tenta_core_types::KvLayout`] included, which
-/// `ModelShapeRepr` has no word for (it carries the widest figures: E2B's 35 layers of 512 key/value elements), and the
-/// block beside it; `None` for every other shape. The one recognition of a kind-16 shape before a load: the CPU and
-/// NVIDIA read it, and a backend that still compares `gemma4_text_shapes` itself adopts it.
+/// **The Gemma 4 text shape a placement shape names, with its block** (ADR-0016 amendment of 2026-12-02; by its layout
+/// since ABI 75, the a2 review's M3): a shape whose layout block is present and whose every figure is one of
+/// `tenta_execution_artifact::gemma4_text_shapes`' files' but its vocabulary and context (a fine-tune or a
+/// quantization of a supported size, ADR-0070) answers that size's honest shape and block with the file's own
+/// vocabulary and context; `None` for every other shape, a shape with no layout among them. The one recognition of a
+/// kind-16 shape before a load, every backend's.
+#[must_use]
+pub fn gemma4_of(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+) -> Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)> {
+    if shape.kv_layout.layout_present != 1 {
+        return None;
+    }
+    let vocabulary = u32::try_from(shape.vocabulary).ok()?;
+    let context = u32::try_from(shape.context).ok()?;
+    tenta_execution_artifact::gemma4_text_shapes()
+        .ok()?
+        .into_iter()
+        .find_map(|(_, mut block)| {
+            block.vocabulary = vocabulary;
+            block.context = context;
+            let honest = block.model_shape().ok()?;
+            shape.is_exactly(&honest).then_some((honest, block))
+        })
+}
+
+/// **The closed Gemma 4 text shape a placement shape names exactly**: [`gemma4_of`] held to the files' own vocabulary
+/// and context. Kept only until every backend reads [`gemma4_of`] (the a2 review's M3), then deleted.
 #[must_use]
 pub fn closed_gemma4(
     shape: &tenta_device::plugin::repr::ModelShapeRepr,

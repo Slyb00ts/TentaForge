@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime kv_rows
 // =============================================================================
 
-use super::{KvLane, KvRows, RowPlace, closed_gemma4};
+use super::{KvLane, KvRows, RowPlace, gemma4_of};
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 
@@ -279,17 +279,17 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
 /// (no layout: 35 rows), or a wire shape whose key/value elements are not its heads times its head (the 12B's, read
 /// from its widest layer alone).
 #[test]
-fn a_closed_gemma4_shape_is_found_from_its_placement_words_alone() {
+fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
     let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
     for (shape, block) in &closed {
         // every closed shape crosses the placement words: its wire figures hold `ModelShapeRepr`'s rules
         repr_of(shape).admit().expect("a wire shape the words read");
-        let (honest, found) = closed_gemma4(&repr_of(shape)).expect("a closed shape");
+        let (honest, found) = gemma4_of(&repr_of(shape)).expect("a closed shape");
         assert_eq!(&honest, shape);
         assert_eq!(&found, block);
     }
     // E2B, the first file: its honest shape's layout, never the wire shape's 35 rows
-    let (e2b, _) = closed_gemma4(&repr_of(&closed[0].0)).expect("E2B is closed");
+    let (e2b, _) = gemma4_of(&repr_of(&closed[0].0)).expect("E2B is closed");
     let rows = KvRows::of(&e2b).expect("rows");
     assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
     let mut others = 0;
@@ -297,10 +297,28 @@ fn a_closed_gemma4_shape_is_found_from_its_placement_words_alone() {
         if closed.iter().any(|(known, _)| *known == shape) {
             continue;
         }
-        assert!(closed_gemma4(&repr_of(&shape)).is_none(), "{name}");
+        assert!(gemma4_of(&repr_of(&shape)).is_none(), "{name}");
         others += 1;
     }
     assert!(others > 10, "{others} other shapes");
+    // **a fine-tune of a supported size** (another vocabulary and context, ADR-0070) answers its size's honest shape
+    // and block with its own vocabulary and context; the same figures with no layout, or another size's, answer none
+    for (shape, block) in &closed {
+        let mut tuned = *shape;
+        tuned.vocabulary += 256;
+        tuned.context /= 2;
+        let (honest, found) = gemma4_of(&repr_of(&tuned)).expect("a fine-tune");
+        assert_eq!(honest, tuned);
+        assert_eq!(found.vocabulary as usize, tuned.vocabulary);
+        assert_eq!(found.context as usize, tuned.context);
+        assert_eq!(found.layers, block.layers);
+        let mut bare = repr_of(&tuned);
+        bare.kv_layout = tenta_device::plugin::repr::KvLayoutRepr::NONE;
+        assert!(gemma4_of(&bare).is_none());
+        let mut other = repr_of(&tuned);
+        other.hidden += 256;
+        assert!(gemma4_of(&other).is_none());
+    }
 }
 
 /// **Every Gemma 4 shape's rows can be staged** (the review of 2026-12-05): a staged pass reads a row its layers share
