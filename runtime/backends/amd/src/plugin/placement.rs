@@ -762,6 +762,14 @@ pub(crate) fn tensor_placement(
             1,
         ),
         AttentionSplit::KeyHeads(_) => (Rank::LAYOUT_KEY_HEADS, 0, 1),
+        // no engine answers a group's ranks in query-head shares yet (ADR-0049 amendment of
+        // 2026-12-06): the group rule never chooses them, and a layer's own cut is not placed
+        AttentionSplit::QueryHeads(_) => {
+            return Err(refused(
+                "a group's attention in query-head shares is placed by no AMD engine yet"
+                    .to_owned(),
+            ));
+        }
         AttentionSplit::Grid(places) => {
             let slices = places.first().map_or(1, |place| place.slices).max(1);
             (Rank::LAYOUT_GRID, 0, places.len() / slices)

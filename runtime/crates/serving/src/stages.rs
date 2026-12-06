@@ -841,6 +841,9 @@ fn served_layout(
             }
         }
         AttentionSplit::Whole(_) => AttentionLayout::Whole,
+        AttentionSplit::QueryHeads(_) => {
+            unreachable!("the group rule never answers query-head shares")
+        }
     }
 }
 
