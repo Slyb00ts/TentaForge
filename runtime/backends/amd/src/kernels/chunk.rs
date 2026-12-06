@@ -19,6 +19,7 @@ use std::io;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tenta_cache::capacity::{BlockTable, CacheGeometry, MappedRow};
+use tenta_pool_runtime::BlockOffset;
 pub use tenta_schedule::dense::{LayerPlan, ProgramShape};
 use tenta_schedule::seat as seat_rules;
 
@@ -1947,33 +1948,6 @@ impl<'a> tenta_placement::ArenaPlacer for CardArenas<'a> {
             ));
         }
         crate::memory::SplitArena::allocate(self.0, bytes, on_the_card)
-    }
-}
-
-/// **How a pool's programs turn a block-table entry into the block's bytes** (2026-12-06), and so how many blocks of
-/// an arena they reach: the pool is cut to it, so no entry a program cannot address is ever handed out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlockOffset {
-    /// `entry · block bytes` in one 32-bit word, added to the arena's base: `2^32 / block bytes` blocks, a plane's block
-    /// its own (the Bielik, Qwen and OLMoE programs, kernel-forge's `s_lshl_b32`/`s_mul_i32` of an entry).
-    Bits32,
-    /// a 64-bit sum of the arena's base and the block's bytes: the table's own reach (Gemma 4's tiled attention,
-    /// `attention_flash_wide`'s `far` tile, and its pool write, `norm_pool`).
-    Bits64,
-}
-
-impl BlockOffset {
-    /// The blocks the programs address over planes whose blocks are `per_block` bytes, at most the table's ceiling.
-    pub(crate) fn addressable_blocks(self, per_block: &[u64]) -> usize {
-        let table = BlockTable::MOST_ADDRESSABLE_BLOCKS;
-        match self {
-            Self::Bits64 => table,
-            Self::Bits32 => per_block
-                .iter()
-                .filter(|bytes| **bytes > 0)
-                .map(|bytes| usize::try_from((1_u64 << 32) / bytes).unwrap_or(usize::MAX))
-                .fold(table, usize::min),
-        }
     }
 }
 
@@ -8443,7 +8417,7 @@ impl NativePrefillEngine {
     /// inside a block: its image's heads are those of `positions`, and the step after it writes the rest of that block
     /// before anything reads it).
     fn image_layer_bytes(&self, positions: usize) -> io::Result<(usize, usize)> {
-        let blocks = image_blocks_of(&self.pool.lanes, positions)?;
+        let blocks = tenta_pool_runtime::image_blocks_of(&self.pool.lanes, positions)?;
         if self.pool.lanes.lanes() == 1 {
             return self.layer_prefix_bytes(positions);
         }
@@ -9853,28 +9827,6 @@ struct GraftTarget {
 
 /// **The dispatch list a prefix copy is, built where a test can call it.**
 ///
-/// **The blocks an image of a seat's `[0, positions)` carries a layer** (`NativePrefillEngine::image_layer_bytes`): on a
-/// pool of ring lanes every lane's blocks from its head through the block `positions` ends in, at any position
-/// (`SeatLanes::image_blocks`, the blocks `SeatLanes::image_runs` reads and claims); on a pool of one lane the region's
-/// `positions / block`, refused off the block grid, as a prefix always was. Refused for no position.
-pub(crate) fn image_blocks_of(
-    lanes: &tenta_pool_runtime::SeatLanes,
-    positions: usize,
-) -> io::Result<usize> {
-    let block = KV_BLOCK_POSITIONS;
-    if positions == 0 || (lanes.lanes() == 1 && !positions.is_multiple_of(block)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a prefix is a whole number of the cache's own blocks",
-        ));
-    }
-    Ok(if lanes.lanes() > 1 {
-        lanes.image_blocks(positions)
-    } else {
-        positions / block
-    })
-}
-
 /// Taken out of [`NativePrefillEngine::move_prefix`] because the arithmetic in it had no test that
 /// could see it: a mutation dropping the run's first block from the device address — turning every
 /// region's copy into region zero's — compiled and left all one hundred and eighty-four tests
@@ -15802,18 +15754,19 @@ mod dense_room_tests {
             .image_runs(&mut table, 0, 2_300, false)
             .expect("read");
         let read: usize = runs.iter().map(|(_, count)| *count).sum();
-        let counted = super::image_blocks_of(&seat_lanes, 2_300).expect("off the grid");
+        let counted =
+            tenta_pool_runtime::image_blocks_of(&seat_lanes, 2_300).expect("off the grid");
         assert_eq!(counted, read);
         assert!(counted < seat_lanes.lanes() * 2_300_usize.div_ceil(super::KV_BLOCK_POSITIONS));
         let one = tenta_pool_runtime::SeatLanes::one(1, super::KV_BLOCK_POSITIONS);
-        assert!(super::image_blocks_of(&one, 2_300).is_err());
+        assert!(tenta_pool_runtime::image_blocks_of(&one, 2_300).is_err());
         assert_eq!(
-            super::image_blocks_of(&one, 2_304).expect("whole blocks"),
+            tenta_pool_runtime::image_blocks_of(&one, 2_304).expect("whole blocks"),
             144
         );
         assert!(
-            super::image_blocks_of(&one, 0).is_err()
-                && super::image_blocks_of(&seat_lanes, 0).is_err()
+            tenta_pool_runtime::image_blocks_of(&one, 0).is_err()
+                && tenta_pool_runtime::image_blocks_of(&seat_lanes, 0).is_err()
         );
     }
 

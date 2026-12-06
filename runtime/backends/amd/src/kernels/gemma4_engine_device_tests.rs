@@ -293,7 +293,7 @@ impl TestPool {
             weights_stream: false,
             sequences: size.seats * lane_count,
             stage_sets: rows.stage_sets(lanes),
-            block_offset: crate::kernels::chunk::BlockOffset::Bits64,
+            block_offset: tenta_pool_runtime::BlockOffset::Bits64,
         })
         .expect("the dense engine's pool cut");
         assert_eq!(cut.key_cache.len(), lanes.width());

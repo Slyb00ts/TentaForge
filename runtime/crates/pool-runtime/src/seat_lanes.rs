@@ -258,6 +258,12 @@ impl SeatLanes {
         Ok(())
     }
 
+    /// **The positions a block of the table holds.**
+    #[must_use]
+    pub const fn block(&self) -> usize {
+        self.block
+    }
+
     /// **`W`, the most rows one seat writes and has not committed at once**, the rings were cut for (decision 4): a run
     /// of one seat wider than it is the composition's error. Zero for one lane, which holds no ring.
     #[must_use]

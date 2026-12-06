@@ -366,7 +366,7 @@ fn gemma4_block_bytes(
         value_bytes_per_block: block,
         key_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
         value_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
-        most_pool_bytes: table_reach(
+        most_pool_bytes: tenta_pool_runtime::table_reach(
             crate::kernels::chunk::gemma4_program::GEMMA4_BLOCK_OFFSET,
             &[block],
             2 * block * rows.rows() as u64 / lanes,
@@ -612,8 +612,8 @@ pub(crate) fn kv_block_bytes(
         value_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row(value_row),
         key_slack_bytes: slack_rows as u64 * row(key_row),
         value_slack_bytes: slack_rows as u64 * row(value_row),
-        most_pool_bytes: table_reach(
-            crate::kernels::chunk::BlockOffset::Bits32,
+        most_pool_bytes: tenta_pool_runtime::table_reach(
+            tenta_pool_runtime::BlockOffset::Bits32,
             &[
                 KV_BLOCK_POSITIONS as u64 * row(key_row),
                 KV_BLOCK_POSITIONS as u64 * row(value_row),
@@ -621,18 +621,6 @@ pub(crate) fn kv_block_bytes(
             KV_BLOCK_POSITIONS as u64 * (row(key_row) + row(value_row)) * cache_layers as u64,
         ),
     })
-}
-
-/// **The most bytes a pool reaches** (ABI 74): the blocks the table addresses (`BlockTable::MOST_ADDRESSABLE_BLOCKS`)
-/// and its programs reach (`offset` over planes of `plane_blocks` bytes a block, 2026-12-06: a 32-bit block offset
-/// reaches `2^32` bytes of an arena) at `table_block` bytes, a table block's over every cache layer, both halves. A host prices a pool no larger: a pool cut at the table's reach holds no claim past it, and the bytes past it
-/// were the ledger's alone, kept from the card's other accounts.
-pub(crate) fn table_reach(
-    offset: crate::kernels::chunk::BlockOffset,
-    plane_blocks: &[u64],
-    table_block: u64,
-) -> u64 {
-    (offset.addressable_blocks(plane_blocks) as u64).saturating_mul(table_block)
 }
 
 /// **What every rank of a tensor group of `query.ranks` cards holds of a model of `repr` whose

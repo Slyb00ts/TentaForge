@@ -68,6 +68,7 @@
 //! [`PoolRefusal`] where the manager refuses, so the backend's refusal texts and classes stay its
 //! own byte for byte.
 
+pub mod block_reach;
 pub mod caps;
 pub mod card_jobs;
 pub mod constants;
@@ -83,6 +84,7 @@ pub mod import_room;
 pub mod jobs;
 pub mod kv_disk;
 pub mod kv_rows;
+pub mod lane_rings;
 pub mod paired;
 pub mod place;
 pub mod pricing;
@@ -106,6 +108,7 @@ pub mod views;
 pub mod weights;
 pub mod write_roads;
 
+pub use block_reach::{BlockOffset, table_reach};
 pub use caps::{DeviceCaps, GiveRule, SpillRoad, UnmapCredit};
 pub use card_jobs::{CardJobs, JobQueue, JobsPerCall, LendJobs, LentJobs};
 pub use constants::{
@@ -128,6 +131,10 @@ pub use import_room::ImportRoom;
 pub use jobs::{CardJob, JobError, JobKey, JobProgress, JobState, JobWay, Jobs, Ordered};
 pub use kv_disk::{KvDisk, KvDiskGeometry};
 pub use kv_rows::{KvLane, KvLanes, KvRows, RowPlace, closed_gemma4};
+pub use lane_rings::{
+    RING_CHAIN, RING_WORD_REFUSED, RingMarks, image_blocks_of, image_lanes_of, lane_pool,
+    next_pass_first, ring_word_rows,
+};
 pub use paired::Paired;
 pub use place::{ArenaGeometry, ArenaId, ArenaKind, CopyOp, DeviceAddr, Fence, HostRegionId, Loc};
 pub use pricing::{
