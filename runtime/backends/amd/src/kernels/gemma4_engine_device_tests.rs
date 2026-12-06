@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_engine_device_tests.rs
-// Description: AMD's Gemma 4 engine on card 1 over the E2B file's own image (ADR-0016 amendment of 2026-12-02, slice 5): logits held to the CPU oracle's within a stated tolerance, a seat's rows the same bits alone and in a batch, in one chunk or several, with and without the prefill skip, and the position promise refusing a run before any effect. Opens /dev/kfd on card 1 and is ignored by the gate.
+// Description: AMD's Gemma 4 engine on card 0 over the E2B file's own image (ADR-0016 amendment of 2026-12-02, slice 5): logits held to the CPU oracle's within a stated tolerance, a seat's rows the same bits alone and in a batch, in one chunk or several, with and without the prefill skip, and the position promise refusing a run before any effect. Opens /dev/kfd on card 0 and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_engine_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -448,7 +448,7 @@ impl Rig {
 }
 
 fn card() -> NativeContext {
-    NativeContext::open(crate::discovery::Device::Second).expect("card 1")
+    NativeContext::open(crate::discovery::Device::First).expect("card 0")
 }
 
 /// `count` tokens of the vocabulary from `seed`, below the tokens the file reserves at its top.
@@ -1216,7 +1216,7 @@ fn the_dense_engines_pool_cut_holds_gemma4s_rows_with_the_test_pools_bits() {
 /// Fails on: a row the engine's road maps differently from the test pool's (a seat's table row, the arenas' rows),
 /// the table's host part read from the wrong address, or a split past the table taken.
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
 fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
     use crate::kernels::chunk::{CacheExtent, KvPoolSize, NativePrefillEngine};
     use tenta_core_types::seat::Seat;
@@ -1520,37 +1520,37 @@ fn profile_the_phases(model: &str, stamped: bool) {
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file; a diagnostic profile"]
 fn gemma4_phases_priced_by_the_device_stamps() {
     profile_the_phases(E2B, true);
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file; a diagnostic profile"]
 fn gemma4_phases_wall_time_without_stamps() {
     profile_the_phases(E2B, false);
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E4B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E4B file; a diagnostic profile"]
 fn gemma4_e4b_phases_priced_by_the_device_stamps() {
     profile_the_phases(E4B, true);
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E4B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E4B file; a diagnostic profile"]
 fn gemma4_e4b_phases_wall_time_without_stamps() {
     profile_the_phases(E4B, false);
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 12B file; a diagnostic profile"]
 fn gemma4_12b_phases_priced_by_the_device_stamps() {
     profile_the_phases(TWELVE, true);
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic profile"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 12B file; a diagnostic profile"]
 fn gemma4_12b_phases_wall_time_without_stamps() {
     profile_the_phases(TWELVE, false);
 }
@@ -1624,7 +1624,7 @@ const fn gcd(a: usize, b: usize) -> usize {
 }
 
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 12B file; a diagnostic"]
 fn gemma4_12b_decode_over_a_pool_in_order_and_scattered() {
     decode_over_a_scattered_pool(TWELVE, false);
     decode_over_a_scattered_pool(TWELVE, true);
@@ -1721,7 +1721,7 @@ fn a_pick_on_the_card_is_the_one_definition_of_its_row() {
 /// **Mutation caught.** The cap's dispatch dropped (the uncapped draw: the first wave, under the model's own cap of 30,
 /// answers other tokens).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
 fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
     use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
     let image = Image::read(E2B);
@@ -1878,7 +1878,7 @@ fn a_sampled_pick_under_a_soft_cap_is_the_one_definition_of_its_capped_row() {
 /// gather pointed at the host's ids (the previous pick never read), a source taken as the row's own place, or the
 /// lanes' row tables, records or pages shared (the pass behind overwrites the pass on the card).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
 fn a_chained_pass_is_the_unchained_greedy_step_bit_for_bit() {
     chained_passes_answer_the_unchained_picks(&[None, None, None], &[3, 1]);
 }
@@ -1893,7 +1893,7 @@ fn a_chained_pass_is_the_unchained_greedy_step_bit_for_bit() {
 /// **Mutation caught.** A chained pass's rows all drawn greedy (the sampled records read past the greedy ones), or a
 /// sampled row's record read as a greedy record: the records differ from the unchained step's.
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 E2B file"]
 fn a_chained_pass_of_sampled_rows_is_the_unchained_drawn_step_bit_for_bit() {
     let draw = |temperature: f32, top_p: f32, top_k: u32, seed: u64| SamplingParamsRepr {
         temperature,
@@ -2065,14 +2065,14 @@ fn chained_passes_answer_the_unchained_picks(
 /// first whole and then with the dispatches of one family not queued (`whisper_runner::ABLATED`). A step's time less
 /// a family's ablated time is that family's cost in place.
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 12B file; a diagnostic"]
 fn gemma4_12b_one_seat_step_by_family_in_place() {
     one_seat_step_by_family(TWELVE);
 }
 
 /// [`gemma4_12b_one_seat_step_by_family_in_place`] over the 31B (a diagnostic, never a gate).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 31B file; a diagnostic"]
 fn gemma4_31b_one_seat_step_by_family_in_place() {
     one_seat_step_by_family(THIRTY_ONE);
 }
@@ -2081,14 +2081,14 @@ fn gemma4_31b_one_seat_step_by_family_in_place() {
 /// gate): one seat past a 2,048-token prompt, 32 decode steps, each dispatch priced on the card's clock by its label
 /// (a product's kind and shape, a program's name).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B file; a diagnostic"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 12B file; a diagnostic"]
 fn gemma4_12b_one_seat_step_priced_by_the_device_stamps() {
     one_seat_step_stamped(TWELVE);
 }
 
 /// [`gemma4_12b_one_seat_step_priced_by_the_device_stamps`] over the 31B (a diagnostic, never a gate).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+#[ignore = "opens /dev/kfd on card 0 and reads the Gemma 4 31B file; a diagnostic"]
 fn gemma4_31b_one_seat_step_priced_by_the_device_stamps() {
     one_seat_step_stamped(THIRTY_ONE);
 }

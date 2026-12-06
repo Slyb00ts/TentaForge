@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_device_tests.rs
-// Description: Gemma 4's own programs on the card (ADR-0016 amendment of 2026-12-02, slice 5; its products are the dense engine's, held by q4_0_product_device_tests): the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd on card 1 and is ignored by the gate.
+// Description: Gemma 4's own programs on the card (ADR-0016 amendment of 2026-12-02, slice 5; its products are the dense engine's, held by q4_0_product_device_tests): the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd on card 0 and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -108,7 +108,7 @@ fn activations(tokens: usize, k: usize, seed: u64) -> Vec<f32> {
 }
 
 fn card() -> NativeContext {
-    NativeContext::open(crate::discovery::Device::Second).expect("card 1")
+    NativeContext::open(crate::discovery::Device::First).expect("card 0")
 }
 
 fn buffer(context: &NativeContext, bytes: &[u8]) -> MemoryBuffer {
@@ -2400,7 +2400,7 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
 ///
 /// **Mutation caught:** a destination by another group of rows, or a step's quad left out.
 #[test]
-#[ignore = "opens /dev/kfd on card 1; a GPU process"]
+#[ignore = "opens /dev/kfd on card 0; a GPU process"]
 fn the_interleave_lays_a_q4_0_plane_out_as_the_resident_layout_and_copies_it_as_it_lies() {
     use super::resident::{INTERLEAVE, interleaved};
     const STEP: usize = 144;
