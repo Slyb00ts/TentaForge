@@ -42,6 +42,68 @@ use super::program::Program;
 /// Dispatches the arena holds before a chain is flushed in parts.
 const KERNARG_SLOTS: usize = 4096;
 
+/// **The dispatches one wave of a tensor group may queue** ([`WhisperRunner::open_group`]): the argument arena whole,
+/// since a group's wave is published whole or refused, never flushed in parts past its marks.
+pub(crate) const GROUP_WAVE_DISPATCHES: usize = KERNARG_SLOTS;
+
+/// **A tensor group's wave as its segments are cut** (ADR-0049 amendment of 2026-12-06): whether one is open, a gate
+/// on each signal of a segment's gate before the segment's first dispatch, and a handoff of each signal of its
+/// handoff after its last. Only [`WhisperRunner::flush_group`] publishes it; every other flush is refused while it is
+/// open ([`Self::refuse`]), and a discard forgets it ([`Self::clear`]), so no mark outlives the dispatches it names.
+#[derive(Debug, Default)]
+pub(crate) struct GroupWave {
+    open: bool,
+    gates: Vec<(usize, u64)>,
+    handoffs: Vec<(usize, u64)>,
+    /// The wave's first dispatch the next segment holds.
+    start: usize,
+}
+
+impl GroupWave {
+    /// **Ends a segment at `queued` dispatches of the wave**: its gate before its first, its handoff after its last.
+    /// Opens the wave where none is.
+    ///
+    /// # Errors
+    ///
+    /// A segment of no dispatch, which no gate or handoff could stand at.
+    pub(crate) fn mark(&mut self, queued: usize, gate: &[u64], handoff: &[u64]) -> io::Result<()> {
+        if queued <= self.start {
+            return Err(invalid("a tensor group's segment of no dispatch"));
+        }
+        self.open = true;
+        self.gates
+            .extend(gate.iter().map(|signal| (self.start, *signal)));
+        self.handoffs
+            .extend(handoff.iter().map(|signal| (queued - 1, *signal)));
+        self.start = queued;
+        Ok(())
+    }
+
+    /// Whether a wave is open: its dispatches are published by [`WhisperRunner::flush_group`] alone.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// **Refuses `what` while a wave is open**, by name.
+    ///
+    /// # Errors
+    ///
+    /// An open wave.
+    pub(crate) fn refuse(&self, what: &str) -> io::Result<()> {
+        if self.open {
+            return Err(invalid(&format!(
+                "{what} inside a tensor group's wave, whose gates and handoffs only its group flush runs"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Forgets the wave: closed, no mark.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// **The chained lanes** (ABI 44 group 41, [`WhisperRunner::open_lane`]): a pass queued behind the one on the card,
 /// each its own half of the argument arena and its own completion signal, so the host builds and publishes the next
 /// pass while the card runs the one before it.
@@ -195,6 +257,10 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     /// **Whether the queued pass is a staged one** ([`Self::stage`]): a full argument arena then
     /// refuses the next dispatch instead of flushing part of the pass ungated.
     staging: bool,
+    /// **The tensor group's wave the dispatches queued are** ([`Self::open_group`], [`Self::mark_segment`]): its gates
+    /// and handoffs are marked by queue position, so only [`Self::flush_group`] publishes it; an ordinary flush, a
+    /// staged one, the test profile's and a full arena's are refused rather than run it ungated.
+    wave: GroupWave,
     /// Dispatches submitted since the runner opened, for the timing lines.
     dispatched: u64,
     /// Diagnostic (`--diagnostics gpu-stamps`): the device's stamps of every chain and the host's split of each
@@ -307,6 +373,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             kernargs,
             pending: Vec::new(),
             staging: false,
+            wave: GroupWave::default(),
             dispatched: 0,
             stamps: if super::stamp::requested() {
                 Some(RunnerStamps::open(context)?)
@@ -354,6 +421,48 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// then refuses a dispatch rather than flush part of the pass ungated.
     pub(crate) fn stage(&mut self, staging: bool) {
         self.staging = staging;
+    }
+
+    /// **Says the dispatches queued from now are a tensor group's wave** (ADR-0049 amendment of 2026-12-06), until
+    /// [`Self::flush_group`] publishes it or [`Self::discard`] drops it: a full argument arena then refuses a
+    /// dispatch, and every flush but [`Self::flush_group`] is refused, so no gate or handoff marked by its position is
+    /// ever run past or dropped.
+    ///
+    /// # Errors
+    /// A chained lane open (a lane's pass is its own).
+    pub(crate) fn open_group(&mut self) -> io::Result<()> {
+        if self.lane.is_some() {
+            return Err(invalid(
+                "a tensor group's wave opened inside a chained lane",
+            ));
+        }
+        self.wave.open = true;
+        Ok(())
+    }
+
+    /// **Ends a segment of the open group wave** (opening it where none is) at the dispatches queued so far: a gate
+    /// on each `gate` signal before its first dispatch and a lowering of each `handoff` signal after its last.
+    ///
+    /// # Errors
+    /// A segment of no dispatch, or a chained lane open; the wave is dropped.
+    pub(crate) fn mark_segment(&mut self, gate: &[u64], handoff: &[u64]) -> io::Result<()> {
+        let marked = match self.lane {
+            Some(_) => Err(invalid("a tensor group's segment inside a chained lane")),
+            None => self.wave.mark(self.pending.len(), gate, handoff),
+        };
+        if marked.is_err() {
+            self.discard();
+        }
+        marked
+    }
+
+    /// **Refuses an ordinary flush of an open group wave**, dropping the wave: its marks would be run past.
+    fn refuse_grouped(&mut self, what: &str) -> io::Result<()> {
+        let refused = self.wave.refuse(what);
+        if refused.is_err() {
+            self.discard();
+        }
+        refused
     }
 
     /// [`Self::push`] for a dispatch that reads nothing the dispatch before it writes and writes
@@ -413,6 +522,11 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                     "a staged pass past the dispatches one argument arena holds",
                 ));
             }
+            if self.wave.is_open() {
+                return Err(invalid(
+                    "a tensor group's wave past the dispatches one argument arena holds",
+                ));
+            }
             self.flush()?;
         }
         let slot = self.pending.len();
@@ -422,8 +536,9 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             let name = stamps.named.take().unwrap_or_else(|| format!("{kernel:?}"));
             stamps.labels.push((name, workgroups));
         }
+        // (a group wave is published whole: the profile times its dispatches only outside one)
         #[cfg(test)]
-        if self.profile.is_some() {
+        if self.profile.is_some() && !self.wave.is_open() {
             let began = std::time::Instant::now();
             self.flush()?;
             let seconds = began.elapsed().as_secs_f64();
@@ -447,6 +562,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     pub(crate) fn discard(&mut self) {
         self.pending.clear();
         self.lane = None;
+        self.wave.clear();
         if let Some(stamps) = self.stamps.as_mut() {
             stamps.labels.clear();
             stamps.named = None;
@@ -485,6 +601,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// # Errors
     /// A packet the queue refuses, or a chain that faults or outlives [`DEADLINE`].
     pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.refuse_grouped("an ordinary flush")?;
         self.flush_marked(&[], &[], DEADLINE)
     }
 
@@ -493,18 +610,22 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.pending.len()
     }
 
-    /// **[`Self::flush`] of a tensor group's wave** (ADR-0049 amendment of 2026-12-06): a barrier-AND on each
-    /// `gates` signal before the dispatch it names (a segment's first, behind every peer's handoff of the exchange
-    /// before it) and one lowering each `handoffs` signal after the dispatch it names (a segment's last).
+    /// **[`Self::flush`] of a tensor group's wave** (ADR-0049 amendment of 2026-12-06) as [`Self::mark_segment`]
+    /// marked it: a barrier-AND on each gate signal before the dispatch it names (a segment's first, behind every
+    /// peer's handoff of the exchange before it) and one lowering each handoff signal after the dispatch it names (a
+    /// segment's last).
+    ///
+    /// The wave is closed whether it ran or not: a failed one is dropped ([`Self::discard`]).
     ///
     /// # Errors
     /// As [`Self::flush`].
-    pub(crate) fn flush_group(
-        &mut self,
-        gates: &[(usize, u64)],
-        handoffs: &[(usize, u64)],
-    ) -> io::Result<()> {
-        self.flush_marked(gates, handoffs, DEADLINE)
+    pub(crate) fn flush_group(&mut self) -> io::Result<()> {
+        let wave = std::mem::take(&mut self.wave);
+        let flushed = self.flush_marked(&wave.gates, &wave.handoffs, DEADLINE);
+        if flushed.is_err() {
+            self.discard();
+        }
+        flushed
     }
 
     /// [`Self::flush`] with a barrier-AND waiting on each `gates` signal before the dispatch it
@@ -640,7 +761,11 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// A lane past [`CHAIN_LANES`], dispatches already queued, the lane on the card, the stamps, or a signal the
     /// queue cannot create.
     pub(crate) fn open_lane(&mut self, lane: usize) -> io::Result<()> {
-        if lane >= CHAIN_LANES || !self.pending.is_empty() || self.lane.is_some() {
+        if lane >= CHAIN_LANES
+            || !self.pending.is_empty()
+            || self.lane.is_some()
+            || self.wave.is_open()
+        {
             return Err(invalid(
                 "a chained lane past the runner's, or opened over queued dispatches",
             ));
@@ -827,6 +952,7 @@ impl<K: RunnerProgram> crate::kernels::schedule::kv_stage::StagedPublish for Whi
             .zip(consumed_at)
             .filter_map(|(at, signal)| signal.map(|signal| (*at, signal)))
             .collect();
+        self.refuse_grouped("a staged pass")?;
         self.flush_marked(&gates, &handoffs, wait)
     }
 
@@ -1344,6 +1470,50 @@ thread_local! {
     /// the rest of the step and answers nothing.
     pub(crate) static ABLATED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod group_wave_tests {
+    use super::GroupWave;
+
+    /// **A group wave's gates stand before each segment's first dispatch and its handoffs after its last**: three
+    /// segments of 4, 2 and 3 dispatches, the first ungated, the last with no handoff, and a segment of no dispatch
+    /// refused.
+    ///
+    /// **Mutation caught:** a gate at the segment's end or a handoff at its start (the peer's partial read before it
+    /// lands, or a handoff raised before the copy ran), or a start not moved past the segment.
+    #[test]
+    fn a_group_waves_gates_open_each_segment_and_its_handoffs_close_it() {
+        let mut wave = GroupWave::default();
+        wave.mark(4, &[], &[0xa0]).expect("the first segment");
+        wave.mark(6, &[0xb0, 0xb1], &[0xa1]).expect("the second");
+        wave.mark(9, &[0xb2], &[]).expect("the last");
+        assert_eq!(wave.gates, vec![(4, 0xb0), (4, 0xb1), (6, 0xb2)]);
+        assert_eq!(wave.handoffs, vec![(3, 0xa0), (5, 0xa1)]);
+        assert!(wave.mark(9, &[0xb3], &[0xa2]).is_err());
+    }
+
+    /// **An open wave refuses every other flush by name, and a discard forgets its marks** (the review of
+    /// `c8ec1eddb`, High and Medium): a wave marked once refuses an ordinary flush; cleared, it refuses nothing and its
+    /// next segment starts at the queue's first dispatch with no gate or handoff of the dropped wave.
+    ///
+    /// **Mutation caught:** `refuse` answering `Ok` with marks pending (the wave flushed ungated), or `clear` keeping
+    /// the start or a mark (a stale gate placed in the next wave).
+    #[test]
+    fn an_open_wave_refuses_an_ordinary_flush_and_a_discard_clears_its_marks() {
+        let mut wave = GroupWave::default();
+        assert!(wave.refuse("an ordinary flush").is_ok());
+        wave.mark(5, &[0xb0], &[0xa0]).expect("a segment");
+        let error = wave.refuse("an ordinary flush").unwrap_err().to_string();
+        assert!(error.contains("tensor group's wave"), "{error}");
+        wave.clear();
+        assert!(!wave.is_open());
+        assert!(wave.refuse("an ordinary flush").is_ok());
+        wave.mark(2, &[0xb1], &[])
+            .expect("the next wave's first segment");
+        assert_eq!(wave.gates, vec![(0, 0xb1)]);
+        assert!(wave.handoffs.is_empty());
+    }
 }
 
 #[cfg(test)]

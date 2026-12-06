@@ -38,7 +38,7 @@ use super::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE, ChainRefused, chain_ids_dis
 use super::selection::{
     PICK_RECORDS, SELECTION_PAGE_BYTES, SELECTION_PAGES, ScannedRow, SelectionBuffer,
 };
-use super::whisper_runner::{CHAIN_LANES, WhisperRunner};
+use super::whisper_runner::{CHAIN_LANES, GROUP_WAVE_DISPATCHES, WhisperRunner};
 use crate::emitter::gemma4_program::{
     GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
@@ -678,37 +678,6 @@ pub(crate) fn dense_entry(dispatch: &Dispatch) -> io::Result<(Gemma4Kernel, Vec<
     Ok((kernel, block))
 }
 
-/// **A tensor group's wave, marked as its segments are cut** (ADR-0049 amendment of 2026-12-06): a gate on each
-/// signal of a segment's gate before the segment's first dispatch, and a handoff of each signal of its handoff after
-/// its last; the wave is published whole, once, at the step's end ([`WhisperRunner::flush_group`]). The engine is
-/// the group's [`SegmentRoad`].
-#[derive(Debug, Default)]
-pub(crate) struct WaveMarks {
-    gates: Vec<(usize, u64)>,
-    handoffs: Vec<(usize, u64)>,
-    /// The wave's first dispatch the next segment holds.
-    start: usize,
-}
-
-impl WaveMarks {
-    /// **Ends a segment at `queued` dispatches of the wave**: its gate before its first, its handoff after its last.
-    ///
-    /// # Errors
-    ///
-    /// A segment of no dispatch, which no gate or handoff could stand at.
-    fn mark(&mut self, queued: usize, gate: &[u64], handoff: &[u64]) -> io::Result<()> {
-        if queued <= self.start {
-            return Err(invalid("a Gemma 4 group segment of no dispatch"));
-        }
-        self.gates
-            .extend(gate.iter().map(|signal| (self.start, *signal)));
-        self.handoffs
-            .extend(handoff.iter().map(|signal| (queued - 1, *signal)));
-        self.start = queued;
-        Ok(())
-    }
-}
-
 /// **Gemma 4's text engine on one card.**
 pub(crate) struct Gemma4Engine {
     runner: WhisperRunner<Gemma4Kernel>,
@@ -759,9 +728,6 @@ pub(crate) struct Gemma4Engine {
     /// into, held only where the instrument was on at the load, and the wave being read (none otherwise: no buffer,
     /// no dispatch, no bit of any answer moves).
     layer_rows: Option<(NativeContext, Option<LayerRows>)>,
-    /// **A tensor group's wave, marked as its segments are cut** (ADR-0049 amendment of 2026-12-06): empty on an
-    /// engine that holds the whole model.
-    marks: WaveMarks,
     /// The test fault: the wave after this many more fails once its dispatches are queued.
     #[cfg(test)]
     pub(crate) fail_after_waves: Option<usize>,
@@ -1215,7 +1181,6 @@ impl Gemma4Engine {
             skip: true,
             layer_rows: tenta_execution_artifact::gemma4_layers::on()
                 .then(|| (context.clone(), None)),
-            marks: WaveMarks::default(),
             #[cfg(test)]
             fail_after_waves: None,
         })
@@ -2576,16 +2541,25 @@ impl Gemma4Engine {
 /// **Gemma 4's road for a tensor group's segments** (ADR-0049 amendment of 2026-12-06): a segment's exchange
 /// dispatches (the copies of a partial, the pair's add, the rank tree's adds) are queued in the wave behind the
 /// layer's own, a dispatch with no barrier beside the one before it; its gate and handoff are marked at their
-/// positions ([`WaveMarks`]), and the step's last segment publishes the wave whole and waits for it. The runner
-/// bounds its own argument arena.
+/// positions in the runner's open wave ([`WhisperRunner::mark_segment`]), and the step's last segment publishes the
+/// wave whole and waits for it. The sums an all-reduce leaves are queued at once ([`SegmentRoad::queue`]), ahead of
+/// the engine's next dispatch, which reads them. A wave that has passed [`GEMMA4_GROUP_WAVE_CUT`] dispatches is
+/// published at its segment's end and the next opened, so a step of any length stays inside the argument arena; a
+/// segment past the arena is refused before it is queued. Any failure drops the wave and its marks
+/// ([`WhisperRunner::discard`]).
 impl SegmentRoad for Gemma4Engine {
     fn admit(
         &self,
         _block: usize,
-        _dispatches: usize,
+        dispatches: usize,
         _ranks: usize,
         _width: usize,
     ) -> io::Result<()> {
+        if self.runner.queued() + dispatches > GROUP_WAVE_DISPATCHES {
+            return Err(refused(
+                "a Gemma 4 group segment past the dispatches one wave's argument arena holds",
+            ));
+        }
         Ok(())
     }
 
@@ -2597,17 +2571,12 @@ impl SegmentRoad for Gemma4Engine {
         handoff: &[u64],
         completion: bool,
     ) -> io::Result<u64> {
-        for dispatch in plan {
-            if !dispatch.barrier {
-                self.beside();
-            }
-            self.dense(dispatch)?;
+        let published = self.publish_segment(plan, gate, handoff, completion);
+        if published.is_err() {
+            self.runner.discard();
         }
-        self.marks.mark(self.runner.queued(), gate, handoff)?;
-        if completion {
-            let marks = std::mem::take(&mut self.marks);
-            self.runner.flush_group(&marks.gates, &marks.handoffs)?;
-        }
+        published?;
+        // the wave road waits in its own flush, so no packet is left for `wait` to name
         Ok(0)
     }
 
@@ -2615,27 +2584,54 @@ impl SegmentRoad for Gemma4Engine {
         // the wave's flush waited for it
         Ok(())
     }
+
+    fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+        let queued = self.queue_plan(plan);
+        plan.clear();
+        if queued.is_err() {
+            self.runner.discard();
+        }
+        queued
+    }
 }
 
-#[cfg(test)]
-mod wave_marks_tests {
-    use super::WaveMarks;
+/// **The dispatches past which a Gemma 4 group wave is published at its next segment's end** (three quarters of
+/// [`GROUP_WAVE_DISPATCHES`]): the quarter left holds any one segment of a layer (tens of dispatches) and the step's
+/// head, so a wave is never refused for its length.
+const GEMMA4_GROUP_WAVE_CUT: usize = GROUP_WAVE_DISPATCHES / 4 * 3;
 
-    /// **A group wave's gates stand before each segment's first dispatch and its handoffs after its last**: three
-    /// segments of 4, 2 and 3 dispatches, the first ungated, the last with no handoff, and a segment of no dispatch
-    /// refused.
-    ///
-    /// **Mutation caught:** a gate at the segment's end or a handoff at its start (the peer's partial read before it
-    /// lands, or a handoff raised before the copy ran), or a start not moved past the segment.
-    #[test]
-    fn a_group_waves_gates_open_each_segment_and_its_handoffs_close_it() {
-        let mut marks = WaveMarks::default();
-        marks.mark(4, &[], &[0xa0]).expect("the first segment");
-        marks.mark(6, &[0xb0, 0xb1], &[0xa1]).expect("the second");
-        marks.mark(9, &[0xb2], &[]).expect("the last");
-        assert_eq!(marks.gates, vec![(4, 0xb0), (4, 0xb1), (6, 0xb2)]);
-        assert_eq!(marks.handoffs, vec![(3, 0xa0), (5, 0xa1)]);
-        assert!(marks.mark(9, &[0xb3], &[0xa2]).is_err());
+impl Gemma4Engine {
+    /// The dense dispatches of `plan`, queued in the wave in order, each beside its predecessor where it carries no
+    /// barrier.
+    fn queue_plan(&mut self, plan: &[Dispatch]) -> io::Result<()> {
+        for dispatch in plan {
+            if !dispatch.barrier {
+                self.beside();
+            }
+            self.dense(dispatch)?;
+        }
+        Ok(())
+    }
+
+    /// [`SegmentRoad::publish`]'s body: queue, mark, and publish the wave at the step's end or past its cut.
+    fn publish_segment(
+        &mut self,
+        plan: &[Dispatch],
+        gate: &[u64],
+        handoff: &[u64],
+        completion: bool,
+    ) -> io::Result<()> {
+        self.queue_plan(plan)?;
+        self.runner.mark_segment(gate, handoff)?;
+        if completion {
+            return self.runner.flush_group();
+        }
+        if self.runner.queued() >= GEMMA4_GROUP_WAVE_CUT {
+            // the next segment's gate stands at the next wave's first dispatch
+            self.runner.flush_group()?;
+            self.runner.open_group()?;
+        }
+        Ok(())
     }
 }
 

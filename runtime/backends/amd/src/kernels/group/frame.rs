@@ -60,6 +60,20 @@ pub(crate) trait SegmentRoad {
     ///
     /// A step that faulted or outlived its deadline.
     fn wait(&mut self, submitted: u64) -> io::Result<()>;
+
+    /// **Queues what `plan` holds now, ahead of the engine's next dispatch**, and leaves `plan` empty; the default
+    /// leaves it in `plan`. [`GroupFrame::all_reduce`] calls it once the sums are in `plan`: a road whose engine
+    /// builds its segments in `plan` (the dense engine's) keeps them there, in order, for the next cut; a road whose
+    /// engine queues its own dispatches outside `plan` (Gemma 4's wave) must queue the sums here, or the add that
+    /// writes the reduced rows would run after the engine's next dispatches have read them.
+    ///
+    /// # Errors
+    ///
+    /// A dispatch the road refuses.
+    fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+        let _ = plan;
+        Ok(())
+    }
 }
 
 /// **The rank tree's adds over `leaves`, the root written into `output`**: `(output, left,
@@ -311,7 +325,7 @@ impl GroupFrame {
                 self.map.pair_from(parity),
                 values,
             ));
-            return Ok(());
+            return road.queue(plan);
         }
         // **The rank tree over every card's partial** (ADR-0049 rule 2): this card's own at its
         // rank's leaf, every peer's from its slot of this cut's parity
@@ -329,7 +343,7 @@ impl GroupFrame {
         {
             plan.push(add(output, left, right, values));
         }
-        Ok(())
+        road.queue(plan)
     }
 
     /// **The two-shot all-reduce of a group of more than two cards** (ADR-0049 decision 5, slice
@@ -364,7 +378,7 @@ impl GroupFrame {
         plan.extend(sum);
         self.cut(road, plan, gather)?;
         plan.extend(two.gathered(&self.map, gathered, output));
-        Ok(())
+        road.queue(plan)
     }
 
     /// **Publishes the last segment of the step with the completion signal, waits for it, and
@@ -398,6 +412,8 @@ impl GroupFrame {
         self.next_block += plan.len();
         let published = self.begun.elapsed();
         road.wait(submitted)?;
+        // (on a road that publishes its wave whole at the step's end, Gemma 4's, `publish_us` holds the wave's run
+        // as well: its publish waits for the wave)
         if crate::diagnostics::on(crate::diagnostics::Instrument::TpTrace) {
             eprintln!(
                 "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}",
@@ -410,5 +426,150 @@ impl GroupFrame {
         }
         // No card starts the next step's signals until every card has finished this one.
         self.meeting.wait()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::group::{SlotRoad, TensorPeer, TensorRank};
+
+    /// A road that records what each publish and each queue held, in the order they came.
+    #[derive(Default)]
+    struct Recorded {
+        /// `(published, programs)`: a segment published, or the sums queued at once.
+        events: Vec<(bool, Vec<Program>)>,
+        /// Whether the road queues the sums at once (Gemma 4's wave) or leaves them in the plan (the dense runner's).
+        queues: bool,
+    }
+
+    impl SegmentRoad for Recorded {
+        fn admit(&self, _: usize, _: usize, _: usize, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn publish(
+            &mut self,
+            plan: &[Dispatch],
+            _: usize,
+            _: &[u64],
+            _: &[u64],
+            _: bool,
+        ) -> io::Result<u64> {
+            self.events
+                .push((true, plan.iter().map(|dispatch| dispatch.program).collect()));
+            Ok(0)
+        }
+
+        fn wait(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+            if self.queues {
+                self.events.push((
+                    false,
+                    plan.drain(..).map(|dispatch| dispatch.program).collect(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Rank `rank`'s frame of a group of `ranks`, one-shot, two exchanges, every slot at its own address.
+    fn frame(rank: usize, ranks: usize) -> GroupFrame {
+        let slot = |receiver: usize, sender: usize, parity: usize| {
+            0x1000_0000
+                + 0x100_0000 * receiver as u64
+                + 0x1_0000 * sender as u64
+                + 0x100 * parity as u64
+        };
+        let answers: Vec<TensorPeer> = (0..ranks)
+            .map(|receiver| TensorPeer {
+                rank: receiver,
+                signals: 0x100_0000 * (receiver as u64 + 1),
+                received: (0..ranks)
+                    .map(|sender| {
+                        if sender == receiver {
+                            [0, 0]
+                        } else {
+                            [slot(receiver, sender, 0), slot(receiver, sender, 1)]
+                        }
+                    })
+                    .collect(),
+                roads: vec![SlotRoad::Peer; ranks],
+                logits: 0,
+            })
+            .collect();
+        let group = TensorRank::new(rank, ranks).expect("a group");
+        GroupFrame::of(FrameParts {
+            rank,
+            partial: 0x9000_0000,
+            tree: if ranks > 2 { 0xa000_0000 } else { 0 },
+            adds: tenta_tensor_parallel::partition::rank_tree_adds(ranks)
+                .expect("the tree")
+                .into(),
+            map: Arc::new(ExchangeMap::of(group, &answers, 2).expect("the map")),
+            row_values: 256,
+            slot_bytes: 256 * 256 * 4,
+            meeting: TensorMeeting::new(ranks),
+            algorithm: ExchangeAlgorithm::OneShot,
+            gathers: None,
+            width: 4,
+            remote: None,
+        })
+    }
+
+    /// **The sums of an all-reduce reach a wave road before the engine's next dispatch**: on a road that queues
+    /// (Gemma 4's), the layer's product and the partial's copies are published as the segment and the sums are queued
+    /// at once, leaving the plan empty for the engine's next dispatch; on the dense runner's road they stay in the
+    /// plan, in order, for its next cut. A pair's one add and a group of three's tree alike.
+    ///
+    /// **Mutation caught:** `all_reduce` returning without [`SegmentRoad::queue`] (the add left in the plan, run after
+    /// the next layer read its output), or a queue before the cut (the sum gated on nothing).
+    #[test]
+    fn an_all_reduces_sums_drain_into_a_wave_before_the_next_dispatch() {
+        let product = || add(0x1, 0x2, 0x3, 256);
+        for (ranks, sums) in [(2, 1), (3, 2)] {
+            for queues in [true, false] {
+                let mut frame = frame(0, ranks);
+                let mut road = Recorded {
+                    queues,
+                    ..Recorded::default()
+                };
+                let mut plan = vec![product()];
+                frame
+                    .all_reduce(
+                        &mut road,
+                        &mut plan,
+                        (0, frame.next_parity()),
+                        0x7000_0000,
+                        4,
+                    )
+                    .expect("the all-reduce");
+                let copies = if ranks == 2 {
+                    vec![Program::CopyFlat]
+                } else {
+                    copy_list(&[(0, 0, 0), (0, 0, 0)])
+                        .into_iter()
+                        .map(|dispatch| dispatch.program)
+                        .collect()
+                };
+                let mut published = vec![Program::Elementwise];
+                published.extend(copies);
+                assert_eq!(road.events[0], (true, published), "{ranks} {queues}");
+                if queues {
+                    assert_eq!(
+                        road.events[1],
+                        (false, vec![Program::Elementwise; sums]),
+                        "{ranks}"
+                    );
+                    assert!(plan.is_empty(), "{ranks}");
+                } else {
+                    assert_eq!(road.events.len(), 1);
+                    assert_eq!(plan.len(), sums, "{ranks}");
+                }
+            }
+        }
     }
 }
