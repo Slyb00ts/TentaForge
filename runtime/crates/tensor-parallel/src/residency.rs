@@ -1087,6 +1087,15 @@ impl ShardModel {
             .iter()
             .filter(|tensor| tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS)
             .collect();
+        Self::of_weights(engine, &weights, shape)
+    }
+
+    /// [`Self::of_manifest`] over the manifest's weights tensors, for `engine`.
+    fn of_weights(
+        engine: ShardEngine,
+        weights: &[&tenta_execution_artifact::ManifestTensorDescriptor],
+        shape: &ShapeFacts,
+    ) -> TensorParallelResult<Self> {
         let arena_bytes = weights
             .iter()
             .map(|tensor| tensor.offset.saturating_add(tensor.length))
@@ -3683,21 +3692,25 @@ mod tests {
     }
 
     /// **A Gemma 4 rank keeps each layer's runs by the layer's own cut** (ADR-0049 amendment of 2026-12-06, slice a2's
-    /// runs): its query rows of its share at the layer's width, every query row kept by exactly one card; the key
-    /// heads of its share at the layer's width (a replicated key head on each card that reads it), of its keys and,
-    /// where the layer owns them, of its values; nothing of keys or values for a shared layer; past a pair the output
-    /// projection's columns of its query heads. A layered cut of a shape of one kind is the group cut (Bielik's
-    /// test above).
+    /// runs): each rank's kept runs of a layer are, position for position, its share's query rows at the layer's width,
+    /// its share's key heads' rows (a replicated key head on each card that reads it) of the keys and, where the layer
+    /// owns them, the values, nothing of keys or values for a shared layer, and past a pair the output projection's
+    /// steps over its query heads' columns; the 31B's full layer at three cards is pinned.
     ///
     /// **Mutation caught:** the model's widest width used for a layer's rows, a missing `attn_v` refused or cut, a
-    /// shared layer's runs cut, or a replicated key head kept by one card alone.
+    /// share's rows shifted, the output cut at a pair, or a replicated key head kept by one card alone.
     #[test]
     fn a_gemma4_rank_keeps_each_layers_runs_by_its_own_cut() {
         let none = AttentionInputs::default();
+        // a rank's kept runs of `tensor`, empty where it keeps none of it
+        let kept_of = |runs: &[SplitRuns], tensor: &ShardTensor| -> Vec<(u64, u64)> {
+            runs.iter()
+                .filter(|run| run.extent.0 == tensor.offset)
+                .flat_map(|run| run.kept.clone())
+                .collect()
+        };
         for name in tenta_execution_artifact::GEMMA4_TEXT_SHAPE_NAMES {
             let model = gemma4_model(name);
-            let kept =
-                |runs: &[(u64, u64)]| runs.iter().map(|(start, end)| end - start).sum::<u64>();
             for ranks in [2, 3, 4] {
                 let per_rank: Vec<Vec<SplitRuns>> = (0..ranks)
                     .map(|rank| {
@@ -3708,89 +3721,122 @@ mod tests {
                     .collect();
                 for (index, layer) in model.layers.iter().enumerate() {
                     let planes = layer.attention.expect("attention");
-                    let split = layer_attention_split(&model.shape, index, ranks, none);
-                    let of = |tensor: &ShardTensor| -> Vec<u64> {
-                        per_rank
-                            .iter()
-                            .map(|runs| {
-                                runs.iter()
-                                    .filter(|run| run.extent.0 == tensor.offset)
-                                    .map(|run| kept(&run.kept))
-                                    .sum()
-                            })
-                            .collect()
-                    };
-                    let row = |tensor: &ShardTensor| tensor.length / tensor.rows as u64;
-                    let own = model.shape.of_layer(index);
-                    let (shares, replicated) = match &split {
-                        AttentionSplit::KeyHeads(shares) => (shares.clone(), false),
-                        AttentionSplit::QueryHeads(shares) => (shares.clone(), true),
-                        other => {
-                            // whole: no attention run on any card
-                            assert!(
-                                of(&planes.query).iter().all(|bytes| *bytes == 0),
-                                "{name} {index}"
-                            );
-                            let _ = other;
+                    let width = model.shape.of_layer(index).head_dim;
+                    let shares = match layer_attention_split(&model.shape, index, ranks, none) {
+                        AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => {
+                            shares
+                        }
+                        AttentionSplit::Whole(_) => {
+                            for runs in &per_rank {
+                                assert!(kept_of(runs, &planes.query).is_empty(), "{name} {index}");
+                            }
                             continue;
                         }
+                        other => panic!("{name} {index} {ranks}: {other:?}"),
                     };
-                    // every query row on exactly one card, each card its share's rows at the layer's width
-                    let queries = of(&planes.query);
-                    assert_eq!(
-                        queries.iter().sum::<u64>(),
-                        planes.query.length,
-                        "{name} {index} {ranks}"
-                    );
-                    for (share, bytes) in shares.iter().zip(&queries) {
+                    let output = planes.output.expect("attn_output");
+                    for (rank, (share, runs)) in shares.iter().zip(&per_rank).enumerate() {
+                        let at = |what: &str| {
+                            format!("{name} layer {index} rank {rank}/{ranks}: {what}")
+                        };
+                        let queries = share.query.start * width..share.query.end * width;
                         assert_eq!(
-                            *bytes,
-                            (share.query.len() * own.head_dim) as u64 * row(&planes.query),
-                            "{name} {index} {ranks}"
+                            kept_of(runs, &planes.query),
+                            planes
+                                .query
+                                .row_runs(std::slice::from_ref(&queries))
+                                .unwrap(),
+                            "{}",
+                            at("query")
                         );
-                    }
-                    // keys and values: the share's key heads at the layer's width, where the layer has the plane
-                    for plane in [planes.key, planes.value].into_iter().flatten() {
-                        let held = of(&plane);
-                        for (share, bytes) in shares.iter().zip(&held) {
+                        let keys = share.key.start * width..share.key.end * width;
+                        for plane in [planes.key, planes.value].into_iter().flatten() {
                             assert_eq!(
-                                *bytes,
-                                (share.key.len() * own.head_dim) as u64 * row(&plane),
-                                "{name} {index} {ranks}"
+                                kept_of(runs, &plane),
+                                plane.row_runs(std::slice::from_ref(&keys)).unwrap(),
+                                "{}",
+                                at("keys or values")
                             );
                         }
-                        let total: u64 = held.iter().sum();
-                        if replicated {
-                            assert!(total >= plane.length, "{name} {index} {ranks}");
+                        let steps = share.query.start * width / STEP_COLUMNS
+                            ..share.query.end * width / STEP_COLUMNS;
+                        let outputs = kept_of(runs, &output);
+                        if ranks > 2 {
+                            assert_eq!(
+                                outputs,
+                                output.step_runs(&steps).unwrap(),
+                                "{}",
+                                at("output")
+                            );
                         } else {
-                            assert_eq!(total, plane.length, "{name} {index} {ranks}");
+                            assert!(outputs.is_empty(), "{}", at("output on a pair"));
                         }
                     }
-                    if !model.shape.caches(index) {
-                        assert!(planes.key.is_none() && planes.value.is_none());
-                    }
-                    // the output projection: cut past a pair, whole on a pair
-                    let output = planes.output.expect("attn_output");
-                    let outputs = of(&output);
-                    if ranks > 2 {
-                        assert_eq!(
-                            outputs.iter().sum::<u64>(),
-                            output.length,
-                            "{name} {index} {ranks}"
-                        );
-                    } else {
-                        assert!(outputs.iter().all(|bytes| *bytes == 0), "{name} {index}");
-                    }
+                    // a shared layer has neither plane, a caching layer its keys
+                    assert_eq!(
+                        planes.key.is_some(),
+                        model.shape.caches(index),
+                        "{name} {index}"
+                    );
+                    assert!(
+                        planes.value.is_none() || planes.key.is_some(),
+                        "{name} {index}"
+                    );
                 }
             }
         }
+        // the 31B's full layer at three cards, pinned: query heads 0..10, 10..21 and 21..32 over key heads 0..2, 1..3
+        // and 2..4 (heads 1 and 2 on two cards each), and each card's output columns of its query heads (512 a head)
+        let b31 = gemma4_model("gemma4-31b");
+        let full = (0..b31.layers.len())
+            .find(|layer| {
+                b31.shape.caches(*layer)
+                    && b31
+                        .shape
+                        .layer_kinds
+                        .is_some_and(|layout| !layout.is_windowed(*layer))
+            })
+            .expect("a full layer");
+        let AttentionSplit::QueryHeads(shares) = layer_attention_split(&b31.shape, full, 3, none)
+        else {
+            panic!("the 31B's full layer at three cards is a query-head cut");
+        };
+        let pinned: Vec<(Range<usize>, Range<usize>)> = shares
+            .iter()
+            .map(|share| (share.query.clone(), share.key.clone()))
+            .collect();
+        assert_eq!(pinned, vec![(0..10, 0..2), (10..21, 1..3), (21..32, 2..4)]);
+        let planes = b31.layers[full].attention.expect("attention");
+        let output = planes.output.expect("attn_output");
+        let key = planes.key.expect("the full layer's keys");
+        assert_eq!(output.columns, 32 * 512);
+        assert!(
+            planes.value.is_none(),
+            "the 31B's full layer takes its values from its keys"
+        );
+        for (rank, columns) in [(0, 0..5_120), (1, 5_120..10_752), (2, 10_752..16_384)] {
+            let runs = b31.split_runs(rank, 3, AttentionCut::Layered).unwrap();
+            assert_eq!(
+                kept_of(&runs, &output),
+                output
+                    .step_runs(&(columns.start / STEP_COLUMNS..columns.end / STEP_COLUMNS))
+                    .unwrap(),
+                "rank {rank}"
+            );
+            let heads = &pinned[rank].1;
+            assert_eq!(
+                kept_of(&runs, &key),
+                key.row_runs(std::slice::from_ref(&(heads.start * 512..heads.end * 512)))
+                    .unwrap(),
+                "rank {rank}"
+            );
+        }
         // the model-wide cuts read the widest figures, which describe no layer: refused by name (the a2 review's M1)
-        let model = gemma4_model("gemma4-31b");
         for cut in [AttentionCut::Split, AttentionCut::Grid { slices: 2 }] {
-            let error = model.split_runs(0, 2, cut).unwrap_err().to_string();
+            let error = b31.split_runs(0, 2, cut).unwrap_err().to_string();
             assert!(error.contains("layer by layer"), "{error}");
         }
-        assert!(model.split_runs(0, 2, AttentionCut::Whole).is_ok());
+        assert!(b31.split_runs(0, 2, AttentionCut::Whole).is_ok());
         // the 12B's full layer over a pair: one key head of 512 on both cards, no values of its own
         let b12 = gemma4_model("gemma4-12b");
         let full = (0..b12.layers.len())
@@ -3810,5 +3856,93 @@ mod tests {
                 .is_none()
         );
         assert_eq!(layer_cache_key_heads(&b12.shape, full, 2, none), vec![1, 1]);
+    }
+
+    /// **A Gemma 4 manifest's attention tensors are read by its layer kinds** (`of_manifest`'s arm for a shape of layer
+    /// kinds, the review of 5dbbe64cb): a shared layer names no `attn_k` or `attn_v` and is admitted with neither, a
+    /// layer whose values are its keys names no `attn_v` and is admitted with its keys, and a caching layer with no
+    /// `attn_k` is refused by name; a shape of one kind with a layer short of its keys has no attention to cut.
+    #[test]
+    fn a_gemma4_manifest_is_read_by_its_layer_kinds() {
+        let hash = tenta_core_types::ContentHash::new(
+            tenta_core_types::SchemaId::new("test", 1).unwrap(),
+            [0; 32],
+        );
+        let (_, e2b, layout) = gemma4_facts()
+            .into_iter()
+            .find(|(name, ..)| *name == "gemma4-e2b")
+            .expect("E2B");
+        let shared = (0..e2b.layers)
+            .find(|layer| !e2b.caches(*layer))
+            .expect("a shared layer");
+        let tensors_of =
+            |missing: &[(usize, &str)]| -> Vec<tenta_execution_artifact::ManifestTensorDescriptor> {
+                let mut at = 0_u64;
+                let mut tensors = Vec::new();
+                for layer in 0..e2b.layers {
+                    let width = layout.kind_of(layer).head_dim as u64;
+                    for (role, rows, columns) in [
+                        ("attn_q", 8 * width, 1_536),
+                        ("attn_k", width, 1_536),
+                        ("attn_v", width, 1_536),
+                        ("attn_output", 1_536, 8 * width),
+                        ("ffn_gate", 6_144, 1_536),
+                        ("ffn_up", 6_144, 1_536),
+                        ("ffn_down", 1_536, 6_144),
+                    ] {
+                        if missing.contains(&(layer, role)) {
+                            continue;
+                        }
+                        let length = rows * (columns / 256) * 144;
+                        tensors.push(tenta_execution_artifact::ManifestTensorDescriptor {
+                            role: 0,
+                            name: format!("blk.{layer}.{role}.weight"),
+                            dimensions: vec![columns, rows],
+                            // Q4_K ([`PlaneClass::of_encoding`])
+                            encoding: 3,
+                            span: tenta_execution_artifact::COMPONENT_WEIGHTS,
+                            offset: at,
+                            length,
+                            alignment: 256,
+                            chunks: Vec::new(),
+                            hash: hash.clone(),
+                            provenance: String::new(),
+                        });
+                        at += length;
+                    }
+                }
+                tensors
+            };
+        let read = |missing: &[(usize, &str)], shape: &ShapeFacts| {
+            let tensors = tensors_of(missing);
+            let weights: Vec<_> = tensors.iter().collect();
+            ShardModel::of_weights(ShardEngine::Dense, &weights, shape)
+        };
+        // a shared layer with neither, and a layer whose values are its keys with no attn_v
+        let model = read(
+            &[(shared, "attn_k"), (shared, "attn_v"), (0, "attn_v")],
+            &e2b,
+        )
+        .unwrap();
+        let shared_planes = model.layers[shared]
+            .attention
+            .expect("the shared layer's queries");
+        assert_eq!((shared_planes.key, shared_planes.value), (None, None));
+        let first = model.layers[0].attention.expect("layer 0");
+        assert!(first.key.is_some() && first.value.is_none());
+        // a caching layer with no attn_k: refused by name
+        let error = read(&[(0, "attn_k")], &e2b).unwrap_err().to_string();
+        assert!(
+            error.contains("layer 0 caches") && error.contains("attn_k"),
+            "{error}"
+        );
+        // a shape of one kind: a layer short of its keys has no attention to cut, as before
+        let one_kind = ShapeFacts {
+            layer_kinds: None,
+            ..e2b
+        };
+        let model = read(&[(0, "attn_k")], &one_kind).unwrap();
+        assert!(model.layers[0].attention.is_none());
+        assert!(model.layers[1].attention.is_some());
     }
 }
