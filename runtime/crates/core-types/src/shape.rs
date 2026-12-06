@@ -238,6 +238,33 @@ impl KvLayout {
         self.owning
     }
 
+    /// The windowed kind's figures, whether or not a layer is of it.
+    #[must_use]
+    pub const fn windowed_kind(&self) -> AttentionWidths {
+        self.windowed_kind
+    }
+
+    /// The full kind's figures, whether or not a layer is of it.
+    #[must_use]
+    pub const fn full_kind(&self) -> AttentionWidths {
+        self.full_kind
+    }
+
+    /// **The widest key/value heads and the widest head of any layer** (`kv_elements / head_dim` and `head_dim` of
+    /// the kinds the layers are of): what [`ModelShape::kv_heads`] and [`ModelShape::head_dim`] state where a layout is
+    /// present.
+    #[must_use]
+    pub fn widest(&self) -> (usize, usize) {
+        (0..self.layers)
+            .map(|layer| self.kind_of(layer))
+            .fold((0, 0), |(heads, width), kind| {
+                (
+                    heads.max(kind.kv_elements / kind.head_dim.max(1)),
+                    width.max(kind.head_dim),
+                )
+            })
+    }
+
     /// Whether layer `layer` is of the windowed kind.
     #[must_use]
     pub fn is_windowed(&self, layer: usize) -> bool {

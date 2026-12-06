@@ -119,6 +119,7 @@ fn snapshot_of(artifact: &WhisperArtifact) -> ModelSnapshotRepr {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         },
         pinned_model_hash: repr(&hash("model-pin", 2)),
         pinned_processors_hash: repr(&hash("processors-pin", 3)),

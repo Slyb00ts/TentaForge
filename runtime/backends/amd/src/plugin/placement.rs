@@ -174,7 +174,7 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
         None
     };
     Ok(ModelShape {
-        kv_layout: None,
+        kv_layout: repr.kv_layout.layout(repr.layers),
         moe: repr.moe.shape(),
         stream: repr.stream.shape(),
         layers: word(repr.layers)?,
@@ -1793,6 +1793,7 @@ mod tests {
                 .map_or(0, |it| it.full_attention_interval as u64),
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
         }
     }
 

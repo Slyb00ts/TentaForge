@@ -98,6 +98,7 @@ pub(crate) fn fixture(backend: &mut CpuBackend) -> CpuResidentFixture {
         recurrence_full_attention_interval: 0,
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
     };
     let h = ContentHashRepr::of(&hash("cpu-native-load-fixture")).expect("hash");
     let snapshot = ModelSnapshotRepr {
@@ -1593,6 +1594,7 @@ fn a_window_that_does_not_fit_names_its_limit() {
         recurrence_full_attention_interval: 0,
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
     };
     let snapshot = ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

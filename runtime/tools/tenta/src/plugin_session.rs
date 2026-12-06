@@ -9541,6 +9541,7 @@ fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> io::Result<ModelSnapshotRe
                 .map_or(0, |it| words(it.full_attention_interval)),
             moe: tenta_serving::plugin::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: tenta_serving::plugin::StreamShapeRepr::of(shape.stream.as_ref()),
+            kv_layout: tenta_serving::plugin::KvLayoutRepr::of(shape.kv_layout.as_ref()),
         },
         pinned_model_hash: hash(snapshot.model_pin())?,
         pinned_processors_hash: hash(snapshot.processors_pin())?,

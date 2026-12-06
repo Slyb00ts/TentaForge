@@ -1711,6 +1711,7 @@ pub(crate) fn shape_repr_of(engine: &EngineShape) -> ModelShapeRepr {
         recurrence_full_attention_interval: if dense { 0 } else { engine.interval as u64 },
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
     }
 }
 
@@ -1808,6 +1809,7 @@ mod tests {
             recurrence_full_attention_interval: 4,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         }
     }
 
@@ -1858,6 +1860,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
             ..qwen38()
         }
     }
@@ -2367,6 +2370,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         }
     }
 
@@ -2445,6 +2449,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         }
     }
 

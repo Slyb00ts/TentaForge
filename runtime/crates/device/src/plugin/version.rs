@@ -628,7 +628,17 @@ use std::fmt;
 /// block's bytes (a Gemma 4 pool's block is one lane's); every other backend answers zero. The worker bridge carries the
 /// word. No table size, group, opcode or check changes (`PluginTables` 2392 bytes, 61 checks, 136 opcodes); ABI 73 is
 /// refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 74;
+///
+/// Version 75 (ADR-0013 amendment of 2026-12-06 on a shape's layer kinds) appends `ModelShapeRepr::kv_layout`, a
+/// `KvLayoutRepr` of fourteen words (336 -> 448 bytes; the load snapshot 968 -> 1080): `tenta_core_types::KvLayout` as
+/// it crosses, the owning layers, a bitmap of the windowed layers and the two attention kinds' widths, rotated pairs and
+/// windows; all zero for every model whose layers own keys and values of one width. A Gemma 4 load carries it, so a
+/// tensor group's residency can cut a layer by its own kind. A present block is admitted by `KvLayout::new`'s rule with
+/// no bit past the layers and its widest kind equal to the shape's `kv_heads` and `head_dim`, refused before any effect
+/// on both sides; `ModelShapeRepr::is_exactly` compares it. The worker bridge carries the block. Conformance check 62
+/// `shape-layer-kinds-are-admitted` (62 checks); no table size, group or opcode changes (`PluginTables` 2392 bytes, 136
+/// opcodes); ABI 74 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 75;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

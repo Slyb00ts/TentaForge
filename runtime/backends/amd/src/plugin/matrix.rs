@@ -40,9 +40,10 @@ use tenta_device::plugin::lifecycle::LifecyclePhase;
 use tenta_device::plugin::repr::{
     ArtifactRepr, BackendHandle, BackendSubmitIdentity, CHAINED_TOKEN_GIVEN, ChainedStepRepr,
     ContentHashRepr, DeviceHandle, EventHandle, ExecutableHandle, ExecutionBufferRepr,
-    GreedyPickRepr, KvBlockBytesRepr, ModelHandle, ModelShapeRepr, MoeShapeRepr, MutSliceRepr,
-    OperationAttemptKeyRepr, ProfileRefRepr, RefusalReasonRepr, SeatContextRepr, SecurityEnvelope,
-    SliceRepr, StateRepresentationRequirementRepr, StreamShapeRepr, WorkspaceHandle,
+    GreedyPickRepr, KvBlockBytesRepr, KvLayoutRepr, ModelHandle, ModelShapeRepr, MoeShapeRepr,
+    MutSliceRepr, OperationAttemptKeyRepr, ProfileRefRepr, RefusalReasonRepr, SeatContextRepr,
+    SecurityEnvelope, SliceRepr, StateRepresentationRequirementRepr, StreamShapeRepr,
+    WorkspaceHandle,
 };
 use tenta_device::plugin::status::Status;
 use tenta_device::plugin::version::PLUGIN_ABI_VERSION;
@@ -1215,6 +1216,7 @@ fn refusing_shape() -> ModelShapeRepr {
         recurrence_full_attention_interval: 0,
         moe: MoeShapeRepr::NONE,
         stream: StreamShapeRepr::NONE,
+        kv_layout: KvLayoutRepr::NONE,
     }
 }
 

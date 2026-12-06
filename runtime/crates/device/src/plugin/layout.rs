@@ -359,8 +359,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
     pinned("ModelLoadHandle", 16, 8),
     pinned("ModelHandle", 16, 8),
     pinned("WorkspaceHandle", 16, 8),
-    pinned("ModelShapeRepr", 336, 8),
-    pinned("ModelSnapshotRepr", 968, 8),
+    pinned("ModelShapeRepr", 448, 8),
+    pinned("ModelSnapshotRepr", 1080, 8),
     pinned("WorkspacePolicyRepr", 72, 8),
     pinned("ModelLoadWorkspacePairRepr", 40, 8),
     pinned("WorkspaceCapacityRepr", 40, 8),
@@ -559,6 +559,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: crate::plugin::repr::MoeShapeRepr::NONE,
             stream: crate::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
         }
     }
 
@@ -572,6 +573,7 @@ mod tests {
             recurrence_full_attention_interval: 2,
             moe: crate::plugin::repr::MoeShapeRepr::NONE,
             stream: crate::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
             ..dense_shape()
         }
     }
@@ -601,7 +603,8 @@ mod tests {
 
     #[test]
     fn abi9_representations_have_independent_c_layouts() {
-        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 336);
+        // ABI 75 appends the key/value layout block: 336 -> 448 bytes.
+        assert_eq!(std::mem::size_of::<ModelShapeRepr>(), 448);
         assert_eq!(std::mem::align_of::<ModelShapeRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, struct_size), 0);
         assert_eq!(std::mem::offset_of!(ModelShapeRepr, layers), 8);
@@ -639,7 +642,7 @@ mod tests {
             136
         );
 
-        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 968);
+        assert_eq!(std::mem::size_of::<ModelSnapshotRepr>(), 1080);
         assert_eq!(std::mem::align_of::<ModelSnapshotRepr>(), 8);
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, struct_size), 0);
         assert_eq!(
@@ -655,17 +658,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, shape), 344);
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_model_hash),
-            680
+            792
         );
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_processors_hash),
-            752
+            864
         );
         assert_eq!(
             std::mem::offset_of!(ModelSnapshotRepr, pinned_configuration_hash),
-            824
+            936
         );
-        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 896);
+        assert_eq!(std::mem::offset_of!(ModelSnapshotRepr, snapshot_hash), 1008);
 
         assert_eq!(std::mem::size_of::<WorkspacePolicyRepr>(), 72);
         assert_eq!(std::mem::align_of::<WorkspacePolicyRepr>(), 8);
@@ -2531,6 +2534,122 @@ mod tests {
         assert!(absent.admit().is_err(), "an absent block with a word set");
         let mut snapshot = admitted_snapshot();
         snapshot.shape = streamed();
+        assert!(snapshot.admit().is_ok());
+    }
+
+    /// A Gemma 4 12B-like shape (ABI 75): 48 layers, every sixth full; sliding layers 8 key heads of 256 over a window
+    /// of 1,024, full layers 1 key head of 512; the shape's widest figures 8 key heads of 512.
+    fn layered() -> ModelShapeRepr {
+        let windowed: Vec<bool> = (0..48).map(|layer| (layer + 1) % 6 != 0).collect();
+        let layout = tenta_core_types::KvLayout::new(
+            &windowed,
+            48,
+            tenta_core_types::AttentionWidths {
+                kv_elements: 8 * 256,
+                head_dim: 256,
+                rotated_pairs: 128,
+                window: Some(1024),
+            },
+            tenta_core_types::AttentionWidths {
+                kv_elements: 512,
+                head_dim: 512,
+                rotated_pairs: 64,
+                window: None,
+            },
+        )
+        .expect("the 12B's layout");
+        let mut shape = dense_shape();
+        shape.layers = 48;
+        shape.query_heads = 16;
+        shape.kv_heads = 8;
+        shape.head_dim = 512;
+        shape.kv_elements = 8 * 512;
+        shape.rotary_dim = 512;
+        shape.kv_layout = crate::plugin::repr::KvLayoutRepr::of(Some(&layout));
+        shape
+    }
+
+    /// **The key/value layout block is pinned and admitted by its rules** (ABI 75, ADR-0013 amendment of 2026-12-06):
+    /// fourteen words after the stream block; all zero when absent; when present, a layout `KvLayout::new` admits with no
+    /// windowed bit past the layers, whose widest kind is the shape's `kv_heads` and `head_dim`. The host layout
+    /// round-trips through it, and a snapshot carries it.
+    #[test]
+    fn the_kv_layout_block_is_pinned_and_admitted_by_its_rules() {
+        use crate::plugin::repr::{AttentionKindRepr, KvLayoutRepr};
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<AttentionKindRepr>(), 32);
+        assert_eq!(size_of::<KvLayoutRepr>(), 112);
+        assert_eq!(offset_of!(ModelShapeRepr, kv_layout), 336);
+        for (offset, expected) in [
+            (offset_of!(KvLayoutRepr, layout_present), 0),
+            (offset_of!(KvLayoutRepr, owning_layers), 8),
+            (offset_of!(KvLayoutRepr, windowed_layers), 16),
+            (offset_of!(KvLayoutRepr, windowed), 48),
+            (offset_of!(KvLayoutRepr, full), 80),
+            (offset_of!(AttentionKindRepr, kv_elements), 0),
+            (offset_of!(AttentionKindRepr, head_dim), 8),
+            (offset_of!(AttentionKindRepr, rotated_pairs), 16),
+            (offset_of!(AttentionKindRepr, window), 24),
+        ] {
+            assert_eq!(offset, expected);
+        }
+        assert!(layered().admit().is_ok());
+        let layout = layered().kv_layout.layout(48).expect("a layout");
+        assert_eq!(KvLayoutRepr::of(Some(&layout)), layered().kv_layout);
+        assert!(layout.is_windowed(0) && !layout.is_windowed(5) && layout.is_windowed(46));
+        assert_eq!(layout.widest(), (8, 512));
+        assert_eq!(KvLayoutRepr::NONE.layout(48), None);
+        assert_eq!(KvLayoutRepr::of(None), KvLayoutRepr::NONE);
+        for (name, mutate) in [
+            (
+                "a present flag of two",
+                (|m: &mut KvLayoutRepr| m.layout_present = 2) as fn(&mut KvLayoutRepr),
+            ),
+            ("no owning layer", |m| m.owning_layers = 0),
+            ("more owning layers than layers", |m| m.owning_layers = 49),
+            ("a windowed bit past the layers", |m| {
+                m.windowed_layers[0] |= 1 << 48;
+            }),
+            ("a windowed bit in the last word", |m| {
+                m.windowed_layers[3] = 1;
+            }),
+            ("a windowed kind with no window", |m| m.windowed.window = 0),
+            ("a full kind with a window", |m| m.full.window = 512),
+            ("widest key heads that are not the shape's", |m| {
+                m.windowed.kv_elements = 4 * 256;
+            }),
+            ("a widest head that is not the shape's", |m| {
+                m.full.head_dim = 1024;
+                m.full.kv_elements = 1024;
+            }),
+            ("elements that are not whole heads", |m| {
+                m.full.kv_elements = 500;
+            }),
+            ("more rotated pairs than half a head", |m| {
+                m.full.rotated_pairs = 257;
+            }),
+            ("an empty kind", |m| m.full = AttentionKindRepr::NONE),
+            ("a shared layer no owning layer of its kind feeds", |m| {
+                m.windowed_layers = [0; 4];
+                m.windowed_layers[0] = 0b11111;
+                m.owning_layers = 5;
+            }),
+        ] {
+            let mut shape = layered();
+            mutate(&mut shape.kv_layout);
+            assert!(shape.admit().is_err(), "{name}");
+        }
+        // the shape's widest figures follow the block, not the other way: a shape that states other ones is refused
+        let mut wider = layered();
+        wider.kv_heads = 16;
+        wider.kv_elements = 16 * 512;
+        wider.query_heads = 16;
+        assert!(wider.admit().is_err(), "a shape wider than its layout");
+        let mut absent = dense_shape();
+        absent.kv_layout.full.head_dim = 1;
+        assert!(absent.admit().is_err(), "an absent block with a word set");
+        let mut snapshot = admitted_snapshot();
+        snapshot.shape = layered();
         assert!(snapshot.admit().is_ok());
     }
 

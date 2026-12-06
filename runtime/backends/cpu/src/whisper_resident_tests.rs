@@ -275,6 +275,7 @@ fn begun_artifact(
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         },
         snapshot_hash: repr(&artifact.metadata.model_snapshot_hash),
         ..fixture.snapshot
@@ -1729,6 +1730,7 @@ fn a_whisper_releases_planning_figure_is_what_its_one_budget_begin_reserves() {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         }
     };
     let template = fixture.manifest.tensors[0].clone();
@@ -1987,6 +1989,7 @@ fn the_whisper_release_table_is_the_ggml_files_hyperparameters() {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         };
         assert_eq!(release_geometry(&shape), Some(file), "{name}");
         println!("whisper-release {name} {file:?}");

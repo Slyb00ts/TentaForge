@@ -47,14 +47,15 @@ use crate::plugin::hosting::{
 };
 use crate::plugin::lifecycle::{LifecycleHandle, LifecyclePhase};
 use crate::plugin::repr::{
-    ArtifactRepr, AttemptRecoveryOperationCapabilityRepr, BackendAttemptStatusRepr, BackendHandle,
-    BackendSubmitIdentity, BatchedStepRepr, CacheEncodingRowRepr, ContentHashRepr, DeviceHandle,
-    DurabilityProofRepr, EventHandle, ExecutableHandle, ExecutionBufferRepr,
-    ModelArtifactLoadCapabilityRepr, ModelHandle, ModelLoadContextRepr, ModelLoadHandle,
-    ModelLoadWorkspacePairRepr, ModelShapeRepr, ModelSnapshotRepr, MoeShapeRepr, OpaqueHandle,
-    OperationAttemptKeyRepr, PlacementCapabilitiesRepr, PlacementLedgerRepr, PlacementReportRepr,
-    PrefixContextRepr, ProfileRefRepr, QueueHandle, RecoveryDomainPositionRepr, SeatCapacityRepr,
-    SeatContextRepr, SeatReservationRepr, SecurityEnvelope, SliceRepr, StateHandle,
+    ArtifactRepr, AttemptRecoveryOperationCapabilityRepr, AttentionKindRepr,
+    BackendAttemptStatusRepr, BackendHandle, BackendSubmitIdentity, BatchedStepRepr,
+    CacheEncodingRowRepr, ContentHashRepr, DeviceHandle, DurabilityProofRepr, EventHandle,
+    ExecutableHandle, ExecutionBufferRepr, KvLayoutRepr, ModelArtifactLoadCapabilityRepr,
+    ModelHandle, ModelLoadContextRepr, ModelLoadHandle, ModelLoadWorkspacePairRepr, ModelShapeRepr,
+    ModelSnapshotRepr, MoeShapeRepr, OpaqueHandle, OperationAttemptKeyRepr,
+    PlacementCapabilitiesRepr, PlacementLedgerRepr, PlacementReportRepr, PrefixContextRepr,
+    ProfileRefRepr, QueueHandle, RecoveryDomainPositionRepr, SeatCapacityRepr, SeatContextRepr,
+    SeatReservationRepr, SecurityEnvelope, SliceRepr, StateHandle,
     StateRepresentationRequirementRepr, StoreHandle, StreamShapeRepr, WorkingSetRepr,
     WorkspaceCapacityRepr, WorkspaceHandle, WorkspacePolicyRepr,
 };
@@ -1606,6 +1607,11 @@ macro_rules! wire_struct {
             item.encode($encoder);
         }
     };
+    (@put $encoder:ident, $value:expr, words4) => {
+        for word in $value {
+            $encoder.u64(word);
+        }
+    };
     (@put $encoder:ident, $value:expr, words8) => {
         for word in $value {
             $encoder.u64(word);
@@ -1636,6 +1642,15 @@ macro_rules! wire_struct {
                 Wire::decode($decoder)?,
                 Wire::decode($decoder)?,
             ])
+        })()
+    };
+    (@get $decoder:ident, words4) => {
+        (|| -> PluginResult<[u64; 4]> {
+            let mut words = [0_u64; 4];
+            for word in &mut words {
+                *word = $decoder.u64()?;
+            }
+            Ok(words)
         })()
     };
     (@get $decoder:ident, words8) => {
@@ -2094,6 +2109,21 @@ wire_struct!(StreamShapeRepr {
     reserved: u64,
 });
 
+wire_struct!(AttentionKindRepr {
+    kv_elements: u64,
+    head_dim: u64,
+    rotated_pairs: u64,
+    window: u64,
+});
+
+wire_struct!(KvLayoutRepr {
+    layout_present: u64,
+    owning_layers: u64,
+    windowed_layers: words4,
+    windowed: nested,
+    full: nested,
+});
+
 wire_struct!(ModelShapeRepr {
     struct_size: usize,
     layers: u64,
@@ -2117,6 +2147,7 @@ wire_struct!(ModelShapeRepr {
     recurrence_full_attention_interval: u64,
     moe: nested,
     stream: nested,
+    kv_layout: nested,
 });
 
 wire_struct!(ModelSnapshotRepr {

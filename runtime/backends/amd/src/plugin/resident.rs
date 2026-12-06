@@ -12580,6 +12580,7 @@ mod tests {
                 recurrence_full_attention_interval: 0,
                 moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
                 stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+                kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
             },
             pinned_model_hash: hash(5),
             pinned_processors_hash: hash(6),

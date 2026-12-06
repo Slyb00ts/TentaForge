@@ -2426,6 +2426,7 @@ mod tests {
             recurrence_full_attention_interval: 4,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         };
         let weights = 16_810_714_336;
         let roomy = super::SystemMemory::for_a_test(Some(55 * gib));
@@ -2539,6 +2540,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         };
         let weights = 4_499_484_672;
         let roomy = super::SystemMemory::for_a_test(Some(55 * gib));

@@ -89,6 +89,7 @@ pub(super) fn snapshot_repr(snapshot: &AdmittedModelSnapshot) -> ModelSnapshotRe
                 .map_or(0, |it| it.full_attention_interval as u64),
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
         },
         pinned_model_hash: hash(snapshot.model_pin()),
         pinned_processors_hash: hash(snapshot.processors_pin()),

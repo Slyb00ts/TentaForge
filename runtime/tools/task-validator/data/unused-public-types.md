@@ -21,6 +21,9 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-06, ABI 75, a shape's layer kinds (ADR-0013 amendment of 2026-12-06).** `tenta-device` 185 -> **186**:
+  `AttentionKindRepr`, one attention kind's words inside `KvLayoutRepr`, is named only by the device crate; the block
+  itself (`KvLayoutRepr`) is named by every producer of a shape. The scanner is unchanged.
 - **2026-12-04, ADR-0070 commit 5 (per-backend product tables).** `tenta-serving` 148 -> **151**: `products`'
   `TensorRole` and `TensorProduct`, the role a refusal names and the answer `ProductTable::answer` gives, are named by
   the serving crate alone until a backend reads an answer itself; the table (`ProductTable`) is the host's, and the
@@ -1216,7 +1219,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-conformance` — 3
 - `tenta-core-types` — 2
 - `tenta-cpu-simd` — 9
-- `tenta-device` — 185
+- `tenta-device` — 186
 - `tenta-distributed` — 53
 - `tenta-execution-artifact` — 15
 - `tenta-executor` — 75

@@ -664,6 +664,7 @@ mod tests {
             recurrence_full_attention_interval: 0,
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
         }
     }
 

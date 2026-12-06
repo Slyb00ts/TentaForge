@@ -1149,6 +1149,7 @@ pub fn canonical_fixture_snapshot() -> ModelSnapshotRepr {
             recurrence_full_attention_interval: 2,
             moe: crate::plugin::repr::MoeShapeRepr::NONE,
             stream: crate::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
         },
         pinned_model_hash: fixture_hash(b"model", b"model-hash"),
         pinned_processors_hash: fixture_hash(b"processors", b"processors-hash"),

@@ -69,6 +69,7 @@ fn shape_repr(model: &AdmittedModel) -> Result<(ModelSnapshotRepr, ModelShapeRep
             .map_or(0, |it| it.full_attention_interval as u64),
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+        kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
     };
     let snapshot_wire = ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),

@@ -616,6 +616,20 @@ fn expected_shape(bytes: &mut Vec<u8>, value: super::repr::ModelShapeRepr) {
         value.stream.table_conv_dilation,
         value.stream.draft_layers,
         value.stream.reserved,
+        value.kv_layout.layout_present,
+        value.kv_layout.owning_layers,
+        value.kv_layout.windowed_layers[0],
+        value.kv_layout.windowed_layers[1],
+        value.kv_layout.windowed_layers[2],
+        value.kv_layout.windowed_layers[3],
+        value.kv_layout.windowed.kv_elements,
+        value.kv_layout.windowed.head_dim,
+        value.kv_layout.windowed.rotated_pairs,
+        value.kv_layout.windowed.window,
+        value.kv_layout.full.kv_elements,
+        value.kv_layout.full.head_dim,
+        value.kv_layout.full.rotated_pairs,
+        value.kv_layout.full.window,
     ] {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
@@ -751,7 +765,7 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
                 expected_snapshot(bytes, snapshot);
                 expected_policy(bytes, policy);
             });
-            (actual.finish().expect("begin request"), expected, 1228)
+            (actual.finish().expect("begin request"), expected, 1340)
         },
         {
             let mut actual = Encoder::with_opcode(Opcode::WriteModelChunk);
@@ -936,10 +950,10 @@ fn abi9_model_operations_match_independent_wire_bytes_and_fixed_totals() {
             )
         },
     ];
-    let request_bodies = [264, 1228, 204, 128, 128, 112, 180, 112, 112];
+    let request_bodies = [264, 1340, 204, 128, 128, 112, 180, 112, 112];
     let reply_bodies = [292, 40, 0, 16, 0, 0, 16, 40, 0];
-    let payload_totals = [564, 1276, 212, 152, 136, 120, 204, 160, 120];
-    let framed_totals = [572, 1284, 220, 160, 144, 128, 212, 168, 128];
+    let payload_totals = [564, 1388, 212, 152, 136, 120, 204, 160, 120];
+    let framed_totals = [572, 1396, 220, 160, 144, 128, 212, 168, 128];
     for (
         index,
         (
@@ -3275,7 +3289,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(74),
+        supported: AbiVersion(75),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3427,10 +3441,12 @@ fn abi33_refuses_other_versions() {
         // 48's wrapper (`PluginTables` 2368 -> 2392 bytes): an ABI 71 table of 2368 bytes is refused by its version, an ABI
         // 72 table of 2368 by its size. ABI 73 (the handle at its own end) changes no table size: an ABI 72 table of 2392
         // bytes is refused by its version, an ABI 73 table of 2368 by its size. ABI 74 (a pool's reach) changes no table
-        // size: an ABI 73 table of 2392 bytes is refused by its version, an ABI 74 table of 2368 by its size.
+        // size: an ABI 73 table of 2392 bytes is refused by its version, an ABI 74 table of 2368 by its size. ABI 75 (a
+        // shape's layer kinds) changes no table size: an ABI 74 table of 2392 bytes is refused by its version, an ABI 75
+        // table of 2368 by its size.
         ("v71, 2368 bytes", with(71, 2368), mismatch(71)),
-        ("v73, 2392 bytes", with(73, 2392), mismatch(73)),
-        ("v74, 2368 bytes", with(74, 2368), size_mismatch(2368)),
+        ("v74, 2392 bytes", with(74, 2392), mismatch(74)),
+        ("v75, 2368 bytes", with(75, 2368), size_mismatch(2368)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3466,7 +3482,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(74, 2392).admit(), Ok(()));
+    assert_eq!(with(75, 2392).admit(), Ok(()));
 }
 
 #[test]
@@ -4842,8 +4858,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 74);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(74));
+    assert_eq!(PLUGIN_ABI_VERSION, 75);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(75));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4884,8 +4900,8 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("ModelLoadHandle", 16, 8),
         ("ModelHandle", 16, 8),
         ("WorkspaceHandle", 16, 8),
-        ("ModelShapeRepr", 336, 8),
-        ("ModelSnapshotRepr", 968, 8),
+        ("ModelShapeRepr", 448, 8),
+        ("ModelSnapshotRepr", 1080, 8),
         ("WorkspacePolicyRepr", 72, 8),
         ("ModelLoadWorkspacePairRepr", 40, 8),
         ("WorkspaceCapacityRepr", 40, 8),
@@ -28550,6 +28566,29 @@ fn seat_image_representations_round_trip_on_the_wire() {
     assert_eq!(SeatImageAnswerRepr::decode(&mut decoder), Ok(answer));
     assert_eq!(SeatImageLimitsRepr::decode(&mut decoder), Ok(limits));
     decoder.expect_end().expect("nothing left over");
+}
+
+/// **The key/value layout block crosses the worker bridge word for word** (ABI 75): a two-kind shape encodes into the
+/// shape's 448 bytes of words in their laid-out order, decodes to itself, and a load snapshot that carries it stays
+/// far below the bridge's 64 MiB + 4 KiB payload cap.
+#[test]
+fn the_kv_layout_block_round_trips_on_the_wire() {
+    let shape = crate::plugin::conformance::conformance_layered_shape();
+    let mut encoder = Encoder::new();
+    shape.encode(&mut encoder);
+    let bytes = encoder.finish().expect("encoded");
+    let mut expected = Vec::new();
+    expected_shape(&mut expected, shape);
+    assert_eq!(bytes, expected);
+    assert_eq!(
+        bytes.len(),
+        std::mem::size_of::<super::repr::ModelShapeRepr>()
+    );
+    let mut decoder = Decoder::new(&bytes);
+    assert_eq!(super::repr::ModelShapeRepr::decode(&mut decoder), Ok(shape));
+    decoder.expect_end().expect("nothing left over");
+    assert!(std::mem::size_of::<ModelSnapshotRepr>() < 4096);
+    assert_eq!(MAX_FRAME_PAYLOAD, 64 * 1024 * 1024 + 4096);
 }
 
 /// The answer of an import window, as the drives below print it.

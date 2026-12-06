@@ -5164,6 +5164,7 @@ pub(crate) mod drafter_sizing_tests {
             recurrence_full_attention_interval: 4,
             moe: tenta_serving::plugin::MoeShapeRepr::NONE,
             stream: tenta_serving::plugin::StreamShapeRepr::NONE,
+            kv_layout: tenta_serving::plugin::KvLayoutRepr::NONE,
         }
     }
 

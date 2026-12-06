@@ -342,11 +342,17 @@ pub enum ConformanceCheck {
     /// mark, `prompt_end`s that differ, 65 chunks, a token total past the bound and a missing or extra destination, and
     /// admits the well-formed run; its answer admission refuses a count past the run and, on `OK`, one short of it.
     PromptChunkRunAnswersTheChunks,
+    /// **Check 62 (ABI 75): a shape's layer kinds are admitted by their rule.** The host's admission of a model shape
+    /// refuses, before anything crosses, a key/value layout block whose present flag is not zero or one, one absent
+    /// with a word set, one with a windowed bit past the layers, a full kind with a window, and one whose widest kind is
+    /// not the shape's `kv_heads` and `head_dim`, and admits the well-formed two-kind shape; and `get_kv_block_bytes`
+    /// asked for a hostile block is refused without an answer and without a fence, in both hosting modes.
+    ShapeLayerKindsAreAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 62] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -450,6 +456,8 @@ impl ConformanceCheck {
         // Checks 60 and 61, appended in their turn (ABI 72).
         Self::PromptChunkRunFollowsDeclaration,
         Self::PromptChunkRunAnswersTheChunks,
+        // Check 62, appended in its turn (ABI 75).
+        Self::ShapeLayerKindsAreAdmitted,
     ];
 
     #[must_use]
@@ -532,6 +540,7 @@ impl ConformanceCheck {
             Self::ChainedSampledFollowsDeclaration => "chained-sampled-follows-declaration",
             Self::PromptChunkRunFollowsDeclaration => "prompt-chunk-run-follows-declaration",
             Self::PromptChunkRunAnswersTheChunks => "prompt-chunk-run-answers-the-chunks",
+            Self::ShapeLayerKindsAreAdmitted => "shape-layer-kinds-are-admitted",
         }
     }
 
@@ -881,6 +890,12 @@ impl ConformanceCheck {
                 "that a run's chunks are written. The suite loads no model, so the word is refused for its seat before the \
                  backend is reached. What IS checked: that it follows the declaration and that nothing fences (ADR-0013 \
                  amendment of 2026-12-04 on the prompt chunk run).",
+            ),
+            Self::ShapeLayerKindsAreAdmitted => Some(
+                "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
+                 host's admission of hostile layout blocks and that a sizing word asked for one is refused without a fence. \
+                 Each backend that loads a two-kind model (Gemma 4) holds its own pricing and its tensor group's per-layer \
+                 cut to the block by its own tests (ADR-0013 amendment of 2026-12-06 on a shape's layer kinds).",
             ),
             Self::PromptChunkRunAnswersTheChunks => Some(
                 "that each chunk of a run is, bit for bit, the `prefill_rows` call of that one chunk, and that a failure \
@@ -7640,7 +7655,90 @@ pub const fn conformance_shape() -> crate::plugin::repr::ModelShapeRepr {
         recurrence_full_attention_interval: 0,
         moe: crate::plugin::repr::MoeShapeRepr::NONE,
         stream: crate::plugin::repr::StreamShapeRepr::NONE,
+        kv_layout: crate::plugin::repr::KvLayoutRepr::NONE,
     }
+}
+
+/// **The two-kind shape check 62 asks about** (ABI 75): [`conformance_shape`] with its first layer of a windowed kind
+/// (two key heads of 16 over a window of 8) and its second of a full kind (one key head of 16), both owning their keys
+/// and values, so its widest kind is the shape's two key heads of 16.
+#[must_use]
+pub const fn conformance_layered_shape() -> crate::plugin::repr::ModelShapeRepr {
+    use crate::plugin::repr::{AttentionKindRepr, KvLayoutRepr};
+    let mut shape = conformance_shape();
+    shape.kv_layout = KvLayoutRepr {
+        layout_present: 1,
+        owning_layers: 2,
+        windowed_layers: [0b01, 0, 0, 0],
+        windowed: AttentionKindRepr {
+            kv_elements: 32,
+            head_dim: 16,
+            rotated_pairs: 8,
+            window: 8,
+        },
+        full: AttentionKindRepr {
+            kv_elements: 16,
+            head_dim: 16,
+            rotated_pairs: 8,
+            window: 0,
+        },
+    };
+    shape
+}
+
+/// **The host's rules for a shape's layer kinds, asked with hostile blocks (check 62, ABI 75)**: every block the list
+/// holds must be refused by the shape's admission, the well-formed two-kind shape admitted, its host layout read back
+/// whole. Answers whether every one held.
+pub fn shape_layer_kinds_host_rules_hold() -> bool {
+    use crate::plugin::repr::KvLayoutRepr;
+    let layered = conformance_layered_shape();
+    let refused = |change: fn(&mut crate::plugin::repr::ModelShapeRepr)| {
+        let mut hostile = layered;
+        change(&mut hostile);
+        hostile.admit().is_err()
+    };
+    let hostile = [
+        // A present flag of two, and an absent block with a word set.
+        refused(|shape| shape.kv_layout.layout_present = 2),
+        refused(|shape| {
+            shape.kv_layout = KvLayoutRepr::NONE;
+            shape.kv_layout.owning_layers = 1;
+        }),
+        // A windowed bit past the layers, and a full kind with a window.
+        refused(|shape| shape.kv_layout.windowed_layers[0] = 0b101),
+        refused(|shape| shape.kv_layout.full.window = 4),
+        // Widest key heads, and a widest head, that are not the shape's.
+        refused(|shape| shape.kv_layout.windowed.kv_elements = 16),
+        refused(|shape| {
+            shape.kv_layout.full.kv_elements = 32;
+            shape.kv_layout.full.head_dim = 32;
+        }),
+        // No owning layer.
+        refused(|shape| shape.kv_layout.owning_layers = 0),
+    ];
+    hostile.iter().all(|held| *held)
+        && layered.admit().is_ok()
+        && layered
+            .kv_layout
+            .layout(layered.layers)
+            .is_some_and(|layout| KvLayoutRepr::of(Some(&layout)) == layered.kv_layout)
+}
+
+/// **Check 62's outcome**: the host's rules held, the sizing word asked for a hostile block answered nothing, and
+/// nothing fenced.
+#[must_use]
+pub const fn shape_layer_kinds_follow_their_rule(
+    host_rules_hold: bool,
+    hostile_answered: bool,
+    fenced: bool,
+) -> CheckOutcome {
+    if fenced {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    if !host_rules_hold || hostile_answered {
+        return CheckOutcome::Unrefused;
+    }
+    CheckOutcome::Held
 }
 
 /// Runs the suite.
@@ -9583,6 +9681,27 @@ fn run_held<B>(
         } else {
             CheckOutcome::Unrefused
         },
+        not_applicable: None,
+    });
+    // **Check 62 (ABI 75)**: the host's rules for a shape's layer kinds, then a sizing word asked for a hostile block.
+    let layer_kinds_outcome = {
+        let mut hostile = conformance_layered_shape();
+        hostile.kv_layout.windowed.kv_elements = 16;
+        let answer = adapter.kv_block_bytes(
+            device,
+            &hostile,
+            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
+            crate::plugin::repr::KvBlockBytesRepr::ENCODING_FP16,
+        );
+        shape_layer_kinds_follow_their_rule(
+            shape_layer_kinds_host_rules_hold(),
+            answer.is_ok(),
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::ShapeLayerKindsAreAdmitted,
+        outcome: layer_kinds_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

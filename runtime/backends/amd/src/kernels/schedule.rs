@@ -33139,6 +33139,7 @@ mod seat_record_tests {
             recurrence_full_attention_interval: 4,
             moe: tenta_device::plugin::repr::MoeShapeRepr::NONE,
             stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            kv_layout: tenta_device::plugin::repr::KvLayoutRepr::NONE,
         };
         assert_eq!(
             super::one_budget_seat_record_bytes(&shape, false),

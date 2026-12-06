@@ -256,11 +256,11 @@ pub mod plugin {
     pub use tenta_device::plugin::registry::{AdapterRegistry, RegisteredPlugin};
     pub use tenta_device::plugin::repr::{
         ArtifactRepr, ContentHashRepr, DiskDirectoryRepr, ExecutionBufferRepr, KvBlockBytesRepr,
-        ModelArtifactLoadCapabilityRepr, ModelHandle, ModelShapeRepr, ModelSnapshotRepr,
-        MoeShapeRepr, PlacementCapabilitiesRepr, PlacementLedgerRepr, PlacementReportRepr,
-        ProfileRefRepr, RefusalReasonRepr, SeatCapacityRepr, SeatContextRepr, SecurityEnvelope,
-        SliceRepr, StreamShapeRepr, StreamingWindowRepr, WeightTiersRepr, WorkingSetRepr,
-        WorkspaceHandle, WorkspacePolicyRepr,
+        KvLayoutRepr, ModelArtifactLoadCapabilityRepr, ModelHandle, ModelShapeRepr,
+        ModelSnapshotRepr, MoeShapeRepr, PlacementCapabilitiesRepr, PlacementLedgerRepr,
+        PlacementReportRepr, ProfileRefRepr, RefusalReasonRepr, SeatCapacityRepr, SeatContextRepr,
+        SecurityEnvelope, SliceRepr, StreamShapeRepr, StreamingWindowRepr, WeightTiersRepr,
+        WorkingSetRepr, WorkspaceHandle, WorkspacePolicyRepr,
     };
     pub use tenta_device::plugin::repr::{
         PRECISION_PLAN_MAX_ROLES, PrecisionCapabilityRepr, PrecisionRoleRepr, admit_effective_plan,

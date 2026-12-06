@@ -464,6 +464,154 @@ pub struct ModelShapeRepr {
     pub moe: MoeShapeRepr,
     /// The residual-stream block (ABI 47, ADR-0068): all zero when the model has none.
     pub stream: StreamShapeRepr,
+    /// The key/value layers stated one by one (ABI 75, ADR-0013 amendment of 2026-12-06): all zero when every layer
+    /// owns keys and values of the shape's one width.
+    pub kv_layout: KvLayoutRepr,
+}
+
+/// **One attention kind's figures** of a [`KvLayoutRepr`] (ABI 75), `tenta_core_types::AttentionWidths` as it crosses
+/// the boundary: the elements one cache position of one layer of the kind holds (its key/value heads times its head
+/// width), the head width, the rotated frequency pairs of a head, and the positions a query sees (zero for every earlier
+/// position, the full kind's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct AttentionKindRepr {
+    pub kv_elements: u64,
+    pub head_dim: u64,
+    pub rotated_pairs: u64,
+    pub window: u64,
+}
+
+impl AttentionKindRepr {
+    /// No kind: every word zero.
+    pub const NONE: Self = Self {
+        kv_elements: 0,
+        head_dim: 0,
+        rotated_pairs: 0,
+        window: 0,
+    };
+
+    fn of(kind: tenta_core_types::AttentionWidths) -> Self {
+        Self {
+            kv_elements: kind.kv_elements as u64,
+            head_dim: kind.head_dim as u64,
+            rotated_pairs: kind.rotated_pairs as u64,
+            window: kind.window.map_or(0, |window| window as u64),
+        }
+    }
+
+    /// The host figures, `None` where a word does not fit `usize`.
+    fn widths(&self) -> Option<tenta_core_types::AttentionWidths> {
+        let word = |value: u64| usize::try_from(value).ok();
+        Some(tenta_core_types::AttentionWidths {
+            kv_elements: word(self.kv_elements)?,
+            head_dim: word(self.head_dim)?,
+            rotated_pairs: word(self.rotated_pairs)?,
+            window: match self.window {
+                0 => None,
+                window => Some(word(window)?),
+            },
+        })
+    }
+}
+
+/// **The key/value layers stated one by one** as they cross the boundary (ABI 75, ADR-0013 amendment of 2026-12-06):
+/// `tenta_core_types::KvLayout`, fourteen little-endian words appended to the model shape. Every word is zero when
+/// `layout_present` is zero (every model whose layers own keys and values of one width). When it is one: the first
+/// `owning_layers` layers own their keys and values and every later layer reads the last owning layer of its kind; bit
+/// `l` of `windowed_layers` (word `l / 64`, bit `l % 64`) says layer `l` is of the windowed kind, no bit past the
+/// shape's layers; the windowed kind has a window and the full kind none; and the widest key/value heads and head of
+/// the kinds the layers are of are the shape's own `kv_heads` and `head_dim` (Gemma 4: the 12B states 8 key heads of 512
+/// where its sliding layers hold 8 of 256 and its full layers 1 of 512). A block that breaks any of it is refused before
+/// any effect, on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct KvLayoutRepr {
+    pub layout_present: u64,
+    pub owning_layers: u64,
+    pub windowed_layers: [u64; 4],
+    pub windowed: AttentionKindRepr,
+    pub full: AttentionKindRepr,
+}
+
+impl KvLayoutRepr {
+    /// No layout: the whole block zero.
+    pub const NONE: Self = Self {
+        layout_present: 0,
+        owning_layers: 0,
+        windowed_layers: [0; 4],
+        windowed: AttentionKindRepr::NONE,
+        full: AttentionKindRepr::NONE,
+    };
+
+    /// The block of a host shape's layout (`None` is [`Self::NONE`]).
+    #[must_use]
+    pub fn of(layout: Option<&tenta_core_types::KvLayout>) -> Self {
+        layout.map_or(Self::NONE, |layout| {
+            let mut windowed_layers = [0_u64; 4];
+            for layer in (0..layout.layers()).filter(|layer| layout.is_windowed(*layer)) {
+                if let Some(word) = windowed_layers.get_mut(layer / 64) {
+                    *word |= 1 << (layer % 64);
+                }
+            }
+            Self {
+                layout_present: 1,
+                owning_layers: layout.owning_layers() as u64,
+                windowed_layers,
+                windowed: AttentionKindRepr::of(layout.windowed_kind()),
+                full: AttentionKindRepr::of(layout.full_kind()),
+            }
+        })
+    }
+
+    /// **The host layout of `layers` layers this block names**, or `None` for a block with none, or one that states no
+    /// layout `tenta_core_types::KvLayout::new` admits (which [`ModelShapeRepr::admit`] refuses before this is asked).
+    #[must_use]
+    pub fn layout(&self, layers: u64) -> Option<tenta_core_types::KvLayout> {
+        if self.layout_present != 1 {
+            return None;
+        }
+        let layers = usize::try_from(layers).ok()?;
+        if layers > tenta_core_types::KV_LAYOUT_MAX_LAYERS {
+            return None;
+        }
+        let windowed: Vec<bool> = (0..layers).map(|layer| self.windowed_bit(layer)).collect();
+        tenta_core_types::KvLayout::new(
+            &windowed,
+            usize::try_from(self.owning_layers).ok()?,
+            self.windowed.widths()?,
+            self.full.widths()?,
+        )
+    }
+
+    /// Whether bit `layer` of the windowed bitmap is set (`false` past the bitmap).
+    fn windowed_bit(&self, layer: usize) -> bool {
+        self.windowed_layers
+            .get(layer / 64)
+            .is_some_and(|word| (word >> (layer % 64)) & 1 == 1)
+    }
+
+    /// **Admits the block beside the shape's `layers`, `kv_heads` and `head_dim`**: none all zero; one a layout
+    /// `KvLayout::new` admits, with no windowed bit past the layers, whose widest kind is the shape's.
+    fn admit(&self, layers: u64, kv_heads: u64, head_dim: u64) -> bool {
+        match self.layout_present {
+            0 => *self == Self::NONE,
+            1 => {
+                let past_layers = (0..tenta_core_types::KV_LAYOUT_MAX_LAYERS as u64)
+                    .filter(|layer| *layer >= layers)
+                    .any(|layer| self.windowed_bit(layer as usize));
+                if past_layers {
+                    return false;
+                }
+                let Some(layout) = self.layout(layers) else {
+                    return false;
+                };
+                let (widest_heads, widest_head) = layout.widest();
+                widest_heads as u64 == kv_heads && widest_head as u64 == head_dim
+            }
+            _ => false,
+        }
+    }
 }
 
 /// **The routed feed-forward of a mixture-of-experts model** as it crosses the boundary (ABI 40,
@@ -706,6 +854,7 @@ impl ModelShapeRepr {
             .all(|(declared, given)| *declared as u64 == *given)
             && shape.rope_base.to_bits() == self.rope_base_bits
             && shape.epsilon.to_bits() == self.epsilon_bits
+            && KvLayoutRepr::of(shape.kv_layout.as_ref()) == self.kv_layout
     }
 
     pub fn admit(&self) -> PluginResult<()> {
@@ -771,7 +920,12 @@ impl ModelShapeRepr {
         {
             return Err(malformed());
         }
-        if !self.moe.admit(self.layers) || !self.stream.admit(self.layers) {
+        if !self.moe.admit(self.layers)
+            || !self.stream.admit(self.layers)
+            || !self
+                .kv_layout
+                .admit(self.layers, self.kv_heads, self.head_dim)
+        {
             return Err(malformed());
         }
         Ok(())

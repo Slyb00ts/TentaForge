@@ -2311,6 +2311,7 @@ pub(crate) fn seal(
                 .map_or(0, |it| it.full_attention_interval as u64),
             moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
             stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+            kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::of(shape.kv_layout.as_ref()),
         };
         if record.snapshot.shape != actual_shape {
             return Err(CpuResidentError::invalid(
@@ -3075,6 +3076,7 @@ pub(crate) fn install_hybrid_for_test(
         recurrence_full_attention_interval: program.full_attention_interval as u64,
         moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
         stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        kv_layout: ::tenta_device::plugin::repr::KvLayoutRepr::NONE,
     };
     let snapshot = ModelSnapshotRepr {
         struct_size: std::mem::size_of::<ModelSnapshotRepr>(),
