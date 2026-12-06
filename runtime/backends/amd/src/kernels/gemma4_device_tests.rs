@@ -1799,6 +1799,107 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
     }
 }
 
+impl PoolCards {
+    /// **The pool 4 GiB into its arenas**: each side's bytes written past `2^32` zeroed bytes and every table entry moved
+    /// by the blocks those bytes hold, so a block lies where it lay, its number past `2^32 / block bytes`.
+    fn far(context: &NativeContext, pool: &Pool) -> Self {
+        const FAR: u64 = 1 << 32;
+        let block_bytes = (16 * pool.row * 2) as u64;
+        assert_eq!(FAR % block_bytes, 0);
+        let moved = u32::try_from(FAR / block_bytes).expect("a block number");
+        let side = |values: &[u16]| -> MemoryBuffer {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let size = (FAR + bytes.len() as u64).next_multiple_of(4096);
+            let mut buffer =
+                MemoryBuffer::allocate(context, size, MemoryKind::DeviceData).expect("a buffer");
+            buffer.zero().expect("zeroed");
+            buffer.write(FAR as usize, &bytes).expect("written");
+            buffer
+        };
+        let table: Vec<u8> = pool
+            .table
+            .iter()
+            .map(|&entry| {
+                if entry == u32::MAX {
+                    entry
+                } else {
+                    entry + moved
+                }
+            })
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        Self {
+            keys: side(&pool.keys),
+            values: side(&pool.values),
+            table: buffer(context, &table),
+        }
+    }
+}
+
+/// **A pool past 4 GiB answers the bits of the same pool in its first 4 GiB** (2026-12-06, the 12B's lane blocks): the
+/// same keys and values at block numbers moved by `2^32 / block bytes`, every layer kind of the 12B and of E2B, a row
+/// bit for bit what the near pool answers. A block's bytes are a 64-bit sum (`attention_flash_wide`'s `far` tile).
+///
+/// **Mutation caught.** The block's offset formed in 32 bits (`s_lshl_b32` added to the arena's base as a 32-bit
+/// offset, the program before 2026-12-06) wraps to the zeroed first 4 GiB and moves every row.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_pool_past_four_gib_answers_the_near_pools_bits() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let twelve = tenta_execution_artifact::gemma4_12b_block()
+        .and_then(|block| block.model_shape())
+        .expect("the 12B's shape");
+    let twelve_rows = KvRows::of(&twelve).expect("the 12B's rows");
+    let (e2b, e2b_rows) = layout(E2B.1, E2B.2, E2B.3, E2B.4);
+    for (name, shape, rows, heads, read) in [
+        ("12b", twelve, twelve_rows, 16, &[0_usize, 5][..]),
+        ("e2b", e2b, e2b_rows, 8, &[0, 4][..]),
+    ] {
+        let pool = Pool::new(&rows);
+        let near = PoolCards::new(&context, &pool);
+        let far = PoolCards::far(&context, &pool);
+        for &layer in read {
+            let kv = shape.layer_kv(layer).expect("an attention layer");
+            let reading = Reading {
+                place: rows.place(layer).expect("a place"),
+                heads,
+                key_heads: kv.widths.kv_elements / kv.widths.head_dim,
+                head: kv.widths.head_dim,
+                window: kv.widths.window,
+            };
+            let queries = attention_queries(
+                ATTENTION_ROWS.len(),
+                heads * reading.head,
+                (layer + 3) as u64,
+            );
+            let answer = |cards: &PoolCards, runner: &mut WhisperRunner<Gemma4Kernel>| {
+                attention_on_card(
+                    &context,
+                    runner,
+                    (&pool, cards),
+                    &queries,
+                    &ATTENTION_ROWS,
+                    reading,
+                )
+            };
+            let want = answer(&near, &mut runner);
+            let got = answer(&far, &mut runner);
+            let differing = want
+                .iter()
+                .zip(&got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!(
+                "gemma4_attention_far {name} layer={layer} window={:?} values={} differing={differing}",
+                reading.window,
+                got.len()
+            );
+            assert_eq!(differing, 0, "{name} layer {layer}");
+        }
+    }
+}
+
 /// **A NaN or an infinity in a visible key or in a query answers a NaN head; the other heads and rows keep their
 /// numbers**: on E2B's first sliding layer, a key of `+∞` meeting a negative query value (a `−∞` score), a NaN key, a
 /// query head with an infinity and one with a NaN, beside clean rows, one of which ends before the NaN key's position;

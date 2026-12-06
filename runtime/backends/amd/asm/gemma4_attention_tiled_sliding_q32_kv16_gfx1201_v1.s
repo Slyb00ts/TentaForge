@@ -494,9 +494,17 @@
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        s_lshl_b32 s43, s43, 17
-        v_add_u32 v242, s43, v254
-        v_add_u32 v243, s43, v255
+        // **the block's bytes in 64 bits**: block · 16 · the row's bytes passes 2^32 past the
+        // pool's first 2^32 bytes, so the tile's key and value bases are 64-bit sums of their
+        // arenas' bases, s[36:37] and s[38:39], and the lane's part stays the 32-bit offset
+        s_lshr_b32 s39, s43, 15
+        s_lshl_b32 s38, s43, 17
+        s_add_u32 s36, s8, s38
+        s_addc_u32 s37, s9, s39
+        s_add_u32 s38, s10, s38
+        s_addc_u32 s39, s11, s39
+        v_mov_b32 v242, v254
+        v_mov_b32 v243, v255
         v_mov_b32 v200, 0
         v_mov_b32 v201, 0
         v_mov_b32 v202, 0
@@ -505,14 +513,14 @@
         v_mov_b32 v205, 0
         v_mov_b32 v206, 0
         v_mov_b32 v207, 0
-        global_load_dwordx4 v[208:211], v242, s[8:9] offset:0
-        global_load_dwordx4 v[212:215], v242, s[8:9] offset:32
-        global_load_dwordx4 v[216:219], v242, s[8:9] offset:64
-        global_load_dwordx4 v[220:223], v242, s[8:9] offset:96
-        global_load_dwordx4 v[224:227], v242, s[8:9] offset:128
-        global_load_dwordx4 v[228:231], v242, s[8:9] offset:160
-        global_load_dwordx4 v[232:235], v242, s[8:9] offset:192
-        global_load_dwordx4 v[236:239], v242, s[8:9] offset:224
+        global_load_dwordx4 v[208:211], v242, s[36:37] offset:0
+        global_load_dwordx4 v[212:215], v242, s[36:37] offset:32
+        global_load_dwordx4 v[216:219], v242, s[36:37] offset:64
+        global_load_dwordx4 v[220:223], v242, s[36:37] offset:96
+        global_load_dwordx4 v[224:227], v242, s[36:37] offset:128
+        global_load_dwordx4 v[228:231], v242, s[36:37] offset:160
+        global_load_dwordx4 v[232:235], v242, s[36:37] offset:192
+        global_load_dwordx4 v[236:239], v242, s[36:37] offset:224
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[8:11], v[200:207]
@@ -523,14 +531,14 @@
         v_wmma_f32_16x16x16_f16 v[200:207], v[228:231], v[28:31], v[200:207]
         v_wmma_f32_16x16x16_f16 v[200:207], v[232:235], v[32:35], v[200:207]
         v_wmma_f32_16x16x16_f16 v[200:207], v[236:239], v[36:39], v[200:207]
-        global_load_dwordx4 v[208:211], v242, s[8:9] offset:256
-        global_load_dwordx4 v[212:215], v242, s[8:9] offset:288
-        global_load_dwordx4 v[216:219], v242, s[8:9] offset:320
-        global_load_dwordx4 v[220:223], v242, s[8:9] offset:352
-        global_load_dwordx4 v[224:227], v242, s[8:9] offset:384
-        global_load_dwordx4 v[228:231], v242, s[8:9] offset:416
-        global_load_dwordx4 v[232:235], v242, s[8:9] offset:448
-        global_load_dwordx4 v[236:239], v242, s[8:9] offset:480
+        global_load_dwordx4 v[208:211], v242, s[36:37] offset:256
+        global_load_dwordx4 v[212:215], v242, s[36:37] offset:288
+        global_load_dwordx4 v[216:219], v242, s[36:37] offset:320
+        global_load_dwordx4 v[220:223], v242, s[36:37] offset:352
+        global_load_dwordx4 v[224:227], v242, s[36:37] offset:384
+        global_load_dwordx4 v[228:231], v242, s[36:37] offset:416
+        global_load_dwordx4 v[232:235], v242, s[36:37] offset:448
+        global_load_dwordx4 v[236:239], v242, s[36:37] offset:480
         s_wait_loadcnt 0x0
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[40:43], v[200:207]
         v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[44:47], v[200:207]
@@ -855,14 +863,14 @@
         v_cndmask_b32_e64 v253, 0, 0xffff0000, vcc_lo
         v_or_b32 v251, v251, v253
 .Lvalues_whole:
-        global_load_tr_b128 v[208:211], v243, s[10:11] offset:0
-        global_load_tr_b128 v[212:215], v243, s[10:11] offset:32
-        global_load_tr_b128 v[216:219], v243, s[10:11] offset:64
-        global_load_tr_b128 v[220:223], v243, s[10:11] offset:96
-        global_load_tr_b128 v[224:227], v243, s[10:11] offset:128
-        global_load_tr_b128 v[228:231], v243, s[10:11] offset:160
-        global_load_tr_b128 v[232:235], v243, s[10:11] offset:192
-        global_load_tr_b128 v[236:239], v243, s[10:11] offset:224
+        global_load_tr_b128 v[208:211], v243, s[38:39] offset:0
+        global_load_tr_b128 v[212:215], v243, s[38:39] offset:32
+        global_load_tr_b128 v[216:219], v243, s[38:39] offset:64
+        global_load_tr_b128 v[220:223], v243, s[38:39] offset:96
+        global_load_tr_b128 v[224:227], v243, s[38:39] offset:128
+        global_load_tr_b128 v[228:231], v243, s[38:39] offset:160
+        global_load_tr_b128 v[232:235], v243, s[38:39] offset:192
+        global_load_tr_b128 v[236:239], v243, s[38:39] offset:224
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_cmp_eq_u32 s47, 0
@@ -908,14 +916,14 @@
         v_wmma_f32_16x16x16_f16 v[112:119], v[228:231], v[200:203], v[112:119]
         v_wmma_f32_16x16x16_f16 v[120:127], v[232:235], v[200:203], v[120:127]
         v_wmma_f32_16x16x16_f16 v[128:135], v[236:239], v[200:203], v[128:135]
-        global_load_tr_b128 v[208:211], v243, s[10:11] offset:256
-        global_load_tr_b128 v[212:215], v243, s[10:11] offset:288
-        global_load_tr_b128 v[216:219], v243, s[10:11] offset:320
-        global_load_tr_b128 v[220:223], v243, s[10:11] offset:352
-        global_load_tr_b128 v[224:227], v243, s[10:11] offset:384
-        global_load_tr_b128 v[228:231], v243, s[10:11] offset:416
-        global_load_tr_b128 v[232:235], v243, s[10:11] offset:448
-        global_load_tr_b128 v[236:239], v243, s[10:11] offset:480
+        global_load_tr_b128 v[208:211], v243, s[38:39] offset:256
+        global_load_tr_b128 v[212:215], v243, s[38:39] offset:288
+        global_load_tr_b128 v[216:219], v243, s[38:39] offset:320
+        global_load_tr_b128 v[220:223], v243, s[38:39] offset:352
+        global_load_tr_b128 v[224:227], v243, s[38:39] offset:384
+        global_load_tr_b128 v[228:231], v243, s[38:39] offset:416
+        global_load_tr_b128 v[232:235], v243, s[38:39] offset:448
+        global_load_tr_b128 v[236:239], v243, s[38:39] offset:480
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_cmp_eq_u32 s47, 0

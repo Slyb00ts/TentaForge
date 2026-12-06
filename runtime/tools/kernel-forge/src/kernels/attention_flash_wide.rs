@@ -898,6 +898,19 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     let units_of_one = walk.is_some() && !split_head;
     // workgroups a head's walk is spread over
     let spread = walk.map_or(1, |walk| walk.groups);
+    // **A pool past 2^32 bytes** (Gemma 4's lane blocks, 2026-12-06): a tile's block is placed by 64-bit bases of the
+    // key and value arenas (`s[36:37]`, `s[38:39]`), never by a 32-bit offset from them; the other programs keep the
+    // offset, their reach the arena's first 2^32 bytes (`chunk::BlockOffset`)
+    let far = tile_out;
+    assert!(
+        !(far && narrow),
+        "a far pool's tile is the half-precision cache's"
+    );
+    let (keys, values) = if far {
+        ("s[36:37]", "s[38:39]")
+    } else {
+        ("s[8:9]", "s[10:11]")
+    };
     assert!(
         spread.is_power_of_two() && (spread == 1 || tile_out),
         "a spread walk is an all-seats program's, its wave rows named by the tile's token"
@@ -1599,12 +1612,26 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         }
         out.line("s_load_dword s43, s[40:41], s42");
         out.line("s_waitcnt lgkmcnt(0)");
-        out.line(&format!(
-            "s_lshl_b32 s43, s43, {}",
-            BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1
-        ));
-        out.line(&format!("v_add_u32 v{kaddr}, s43, v{kbase}"));
-        out.line(&format!("v_add_u32 v{vaddr}, s43, v{vbase}"));
+        let shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1;
+        if far {
+            out.comment("**the block's bytes in 64 bits**: block · 16 · the row's bytes passes 2^32 past the");
+            out.comment("pool's first 2^32 bytes, so the tile's key and value bases are 64-bit sums of their");
+            out.comment(
+                "arenas' bases, s[36:37] and s[38:39], and the lane's part stays the 32-bit offset",
+            );
+            out.line(&format!("s_lshr_b32 s39, s43, {}", 32 - shift));
+            out.line(&format!("s_lshl_b32 s38, s43, {shift}"));
+            out.line("s_add_u32 s36, s8, s38");
+            out.line("s_addc_u32 s37, s9, s39");
+            out.line("s_add_u32 s38, s10, s38");
+            out.line("s_addc_u32 s39, s11, s39");
+            out.line(&format!("v_mov_b32 v{kaddr}, v{kbase}"));
+            out.line(&format!("v_mov_b32 v{vaddr}, v{vbase}"));
+        } else {
+            out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
+            out.line(&format!("v_add_u32 v{kaddr}, s43, v{kbase}"));
+            out.line(&format!("v_add_u32 v{vaddr}, s43, v{vbase}"));
+        }
     }
     if grouped {
         out.comment(
@@ -1618,13 +1645,13 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             out.line(&format!("s_lshl_b32 s54, {index}, 5"));
             out.line(&format!("v_add_u32 v{tmp}, s54, v{kaddr}"));
             out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v{tmp}, s[8:9]",
+                "global_load_dwordx4 v[{}:{}], v{tmp}, {keys}",
                 kv + 4 * j,
                 kv + 4 * j + 3
             ));
             out.line(&format!("v_add_u32 v{tmp}, s54, v{vaddr}"));
             out.line(&format!(
-                "global_load_tr_b128 v[{}:{}], v{tmp}, s[10:11]",
+                "global_load_tr_b128 v[{}:{}], v{tmp}, {values}",
                 kv + 4 * share + 4 * j,
                 kv + 4 * share + 3 + 4 * j
             ));
@@ -1730,7 +1757,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             for slot in 0..stage {
                 let dimension = group * stage + slot;
                 out.line(&format!(
-                    "global_load_dwordx4 v[{}:{}], v{kaddr}, s[8:9] offset:{}",
+                    "global_load_dwordx4 v[{}:{}], v{kaddr}, {keys} offset:{}",
                     kv + 4 * slot,
                     kv + 4 * slot + 3,
                     32 * dimension
@@ -2046,7 +2073,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                     ));
                 } else {
                     out.line(&format!(
-                        "global_load_tr_b128 v[{}:{}], v{vaddr}, s[10:11] offset:{}",
+                        "global_load_tr_b128 v[{}:{}], v{vaddr}, {values} offset:{}",
                         kv + 4 * slot,
                         kv + 4 * slot + 3,
                         32 * dimension
@@ -3087,14 +3114,30 @@ mod tests {
                 query_group
             );
             assert!(has(&format!("s_mul_i32 s22, s31, {}", shape.head_dim())));
+            // a block of sixteen positions of a pool row, its bytes a 64-bit sum (a 12B lane block is 64 KiB, so a
+            // 32-bit offset wraps at 65,536 blocks)
+            let shift = 4 + shape.kv_row.ilog2() + 1;
+            for line in [
+                format!("s_lshr_b32 s39, s43, {}", 32 - shift),
+                format!("s_lshl_b32 s38, s43, {shift}"),
+                "s_addc_u32 s37, s9, s39".to_owned(),
+                "s_addc_u32 s39, s11, s39".to_owned(),
+            ] {
+                assert!(
+                    has(&line),
+                    "{}: a block of sixteen positions of a pool row of {}",
+                    program.kernel,
+                    shape.kv_row
+                );
+            }
             assert!(
-                has(&format!(
-                    "s_lshl_b32 s43, s43, {}",
-                    4 + shape.kv_row.ilog2() + 1
-                )),
-                "{}: a block of sixteen positions of a pool row of {}",
-                program.kernel,
-                shape.kv_row
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("s_lshl_b32 s43, s43,")
+                        || (line.starts_with("global_load")
+                            && (line.contains("s[8:9]") || line.contains("s[10:11]")))),
+                "{}: a tile placed by a 32-bit offset",
+                program.kernel
             );
             assert!(
                 text.contains("_u24 v")

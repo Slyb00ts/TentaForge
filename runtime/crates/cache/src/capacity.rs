@@ -1036,6 +1036,12 @@ impl BlockTable {
     /// single region comes close. A cache this large is far past anything this tree has run — a
     /// pool of `2^17` blocks is two million positions — which is exactly why the refusal is worth
     /// having in words rather than as a wrap nobody would trace back here.
+    ///
+    /// **A wider block wraps sooner** (2026-12-06): `32768` is not the widest stride. A row of
+    /// 2,048 halves is a 64 KiB block, which a 32-bit offset wraps at 65,536 blocks, inside this
+    /// ceiling (Gemma 4's 12B read another seat's keys there). A backend whose programs read such
+    /// rows cuts its pool to their own reach (AMD's `BlockOffset`); this ceiling is the most any of
+    /// them may take.
     pub const MOST_ADDRESSABLE_BLOCKS: usize = 1 << 17;
 
     /// The identity permutation: region `r`'s block `b` is physical block `r * blocks + b`.

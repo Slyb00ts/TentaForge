@@ -1950,6 +1950,33 @@ impl<'a> tenta_placement::ArenaPlacer for CardArenas<'a> {
     }
 }
 
+/// **How a pool's programs turn a block-table entry into the block's bytes** (2026-12-06), and so how many blocks of
+/// an arena they reach: the pool is cut to it, so no entry a program cannot address is ever handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockOffset {
+    /// `entry · block bytes` in one 32-bit word, added to the arena's base: `2^32 / block bytes` blocks, a plane's block
+    /// its own (the Bielik, Qwen and OLMoE programs, kernel-forge's `s_lshl_b32`/`s_mul_i32` of an entry).
+    Bits32,
+    /// a 64-bit sum of the arena's base and the block's bytes: the table's own reach (Gemma 4's tiled attention,
+    /// `attention_flash_wide`'s `far` tile, and its pool write, `norm_pool`).
+    Bits64,
+}
+
+impl BlockOffset {
+    /// The blocks the programs address over planes whose blocks are `per_block` bytes, at most the table's ceiling.
+    pub(crate) fn addressable_blocks(self, per_block: &[u64]) -> usize {
+        let table = BlockTable::MOST_ADDRESSABLE_BLOCKS;
+        match self {
+            Self::Bits64 => table,
+            Self::Bits32 => per_block
+                .iter()
+                .filter(|bytes| **bytes > 0)
+                .map(|bytes| usize::try_from((1_u64 << 32) / bytes).unwrap_or(usize::MAX))
+                .fold(table, usize::min),
+        }
+    }
+}
+
 /// **The pool a table is cut for, and the seam through it** — `tenta_placement::pool_blocks_of`,
 /// with this card's charge rule and block size.
 ///
@@ -1960,7 +1987,7 @@ impl<'a> tenta_placement::ArenaPlacer for CardArenas<'a> {
 /// it was read; the neutral function asks it where it decides, for the fit and again for the split.
 // **Eight parameters, and they stay flat**, for the reason `Placement::reported`'s do: a struct of
 // them is a struct literal, and a caller that can assemble the inputs to a placement decision can
-// assemble the decision.
+// assemble the decision. The ninth, `offset`, is the reach of the programs that read the pool.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pool_blocks_of(
     pool: KvPoolSize,
@@ -1970,6 +1997,7 @@ pub(crate) fn pool_blocks_of(
     layers: usize,
     in_host_memory: u64,
     per_block: &[u64],
+    offset: BlockOffset,
     bytes_for: impl Fn(usize) -> io::Result<(u64, u64)>,
 ) -> io::Result<PoolPlan> {
     // **A pool is cut to the block table's ceiling, not refused at the seal.** `BlockTable::pooled`
@@ -1978,7 +2006,16 @@ pub(crate) fn pool_blocks_of(
     // 139,714 blocks) reached it and answered `INVALID` at `seal_model`. Every decision of this backend
     // goes through here, so the bound is applied once: the largest pool the table can address, 2^17
     // blocks, two million positions.
-    let whole_blocks = whole_blocks.min(BlockTable::MOST_ADDRESSABLE_BLOCKS);
+    // **And to the reach of the programs that read it** (2026-12-06): a program that forms a block's bytes in 32 bits
+    // reaches `2^32` bytes of an arena, so a row of 2,048 halves (64 KiB a block) wraps at 65,536 blocks, below the
+    // table's ceiling; Gemma 4's 12B read another seat's keys there
+    let reach = offset.addressable_blocks(per_block);
+    if whole_blocks > reach && reach < BlockTable::MOST_ADDRESSABLE_BLOCKS {
+        eprintln!(
+            "tenta-backend-amd pool_cut_to_program_reach whole_blocks={whole_blocks} reach_blocks={reach} offset={offset:?}"
+        );
+    }
+    let whole_blocks = whole_blocks.min(reach);
     tenta_placement::pool_blocks_of(
         pool,
         whole_blocks,
@@ -3275,6 +3312,8 @@ pub(crate) struct DensePoolAsk<'a> {
     /// **The staging set of each row** where the program's pass reads a row again apart (Gemma 4's
     /// `KvRows::stage_sets`); `None`: row `r` takes set `r % 2`.
     pub(crate) stage_sets: Option<Vec<usize>>,
+    /// How the pool's programs address a block: the pool is cut to their reach ([`BlockOffset`]).
+    pub(crate) block_offset: BlockOffset,
 }
 
 /// **The dense engine's pool, cut** ([`cut_dense_pool`]): the reading it was fitted from and to, the block table's
@@ -3370,6 +3409,7 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
         weights_stream,
         sequences,
         stage_sets,
+        block_offset,
     } = ask;
     // **The whole product, counted rather than built.** This built a `BlockTable::identity`
     // only to read `blocks_per_region()` off it, which inherits that constructor's ceiling on
@@ -3400,6 +3440,7 @@ pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> 
             key_row.bytes(a_block) as u64,
             value_row.bytes(a_block) as u64,
         ],
+        block_offset,
         |blocks| layer_kv_bytes(geometry, blocks, streams, CACHE_SLACK_ROWS),
     )?;
     let (pool_blocks, fitted_to) = (plan.blocks(), plan.fitted_to());
@@ -3987,6 +4028,7 @@ impl NativePrefillEngine {
             weights_stream: weights.tiers().first_streamed_layer().is_some(),
             sequences,
             stage_sets: None,
+            block_offset: BlockOffset::Bits32,
         })?;
         let sharded = stage.as_ref().is_some_and(|cut| cut.tensor.is_some());
         // **The seam**: the residual of a whole chunk, the widest pass this engine runs.
@@ -11064,6 +11106,7 @@ pub(crate) mod tests {
                 1,
                 0,
                 &[],
+                BlockOffset::Bits32,
                 |_| Ok((0, 0)),
             )
             .map(|plan| plan.blocks())
@@ -12801,7 +12844,8 @@ pub(crate) mod tests {
             flat.matches(
                 "cut_dense_pool(DensePoolAsk { context, geometry, pool, started_with, cache_layers, kv_in_host, \
                  streams, budget, whole_on_one_card: stage.is_none(), rank_of_a_group: stage.as_ref().is_some_and(|cut| \
-                 cut.tensor.is_some()), weights_stream: weights.tiers().first_streamed_layer().is_some(), sequences, stage_sets: None, })?;"
+                 cut.tensor.is_some()), weights_stream: weights.tiers().first_streamed_layer().is_some(), sequences, stage_sets: None, \
+                 block_offset: BlockOffset::Bits32, })?;"
             )
             .count(),
             1,
@@ -13001,7 +13045,7 @@ pub(crate) mod tests {
             flat.contains(
                 "let plan = pool_blocks_of( pool, whole_blocks, started_with, reading.as_ref(), \
                  cache_layers, kv_in_host, &[ key_row.bytes(a_block) as u64, value_row.bytes(a_block) \
-                 as u64, ], |blocks| layer_kv_bytes(geometry, blocks, streams, CACHE_SLACK_ROWS), )?;"
+                 as u64, ], block_offset, |blocks| layer_kv_bytes(geometry, blocks, streams, CACHE_SLACK_ROWS), )?;"
             ),
             "the dense pool is not decided with this constructor's host allowance and both rows' \
              block costs"
@@ -13242,6 +13286,7 @@ pub(crate) mod tests {
                 4,
                 0,
                 &[],
+                BlockOffset::Bits32,
                 per_layer,
             )
             .is_err(),
@@ -13375,6 +13420,7 @@ pub(crate) mod tests {
                 layers,
                 0,
                 &[],
+                BlockOffset::Bits32,
                 per_layer,
             )
             .map(|plan| (plan.blocks(), plan.fitted_to()))
@@ -13392,6 +13438,7 @@ pub(crate) mod tests {
                 layers,
                 in_host,
                 &[],
+                BlockOffset::Bits32,
                 per_layer,
             )
             .map(|plan| (plan.blocks(), plan.fitted_to()))
@@ -15560,6 +15607,7 @@ mod row_run_tests {
             1,
             0,
             &[],
+            BlockOffset::Bits32,
             |blocks| Ok((blocks as u64, blocks as u64)),
         )
         .expect("a whole pool is cut, not refused");

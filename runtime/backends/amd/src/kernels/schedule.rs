@@ -10858,7 +10858,12 @@ impl ScheduleEngine {
                         cache.key_row().bytes(a_block) as u64,
                         cache.value_row().bytes(a_block) as u64,
                     ],
-                    whole_blocks.min(BlockTable::MOST_ADDRESSABLE_BLOCKS),
+                    whole_blocks.min(
+                        crate::kernels::chunk::BlockOffset::Bits32.addressable_blocks(&[
+                            cache.key_row().bytes(a_block) as u64,
+                            cache.value_row().bytes(a_block) as u64,
+                        ]),
+                    ),
                 );
                 crate::kernels::chunk::KvPoolSize::Positions(
                     blocks * crate::kernels::chunk::KV_BLOCK_POSITIONS,
@@ -10924,6 +10929,7 @@ impl ScheduleEngine {
                 key_row.bytes(a_block) as u64,
                 value_row.bytes(a_block) as u64,
             ],
+            crate::kernels::chunk::BlockOffset::Bits32,
             |blocks| {
                 crate::kernels::chunk::layer_kv_bytes_rows(
                     geometry,
@@ -24321,7 +24327,7 @@ pub(crate) mod tests {
         // and asymmetric coverage between two engines that share a rule is a defect of its own.
         assert!(
             source.contains(
-                "            attention_layers,\n            kv_in_host,\n            &[\n                key_row.bytes(a_block) as u64,\n                value_row.bytes(a_block) as u64,\n            ],\n            |blocks| {\n                crate::kernels::chunk::layer_kv_bytes_rows(\n                    geometry,\n                    blocks,\n                    key_row,\n                    value_row,\n                    CACHE_SLACK_ROWS,\n                )\n            },"
+                "            attention_layers,\n            kv_in_host,\n            &[\n                key_row.bytes(a_block) as u64,\n                value_row.bytes(a_block) as u64,\n            ],\n            crate::kernels::chunk::BlockOffset::Bits32,\n            |blocks| {\n                crate::kernels::chunk::layer_kv_bytes_rows(\n                    geometry,\n                    blocks,\n                    key_row,\n                    value_row,\n                    CACHE_SLACK_ROWS,\n                )\n            },"
             ),
             "the fit stopped charging what this engine's allocation will take: it is asked for \
              every attention layer, at this engine's slack, for the blocks it is offered, with \

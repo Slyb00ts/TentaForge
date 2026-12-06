@@ -52,6 +52,13 @@ pub(crate) const GEMMA4_RING_WORD_REFUSED: &str = "a Gemma 4 pool of ring lanes 
 /// drops, whatever the length of the response.
 pub(crate) const GEMMA4_RING_CHAIN: usize = 16;
 
+/// **How Gemma 4's programs address a pool block** (2026-12-06): its tiled attention (`attention_flash_wide`'s `far`
+/// tile) and its pool write (`norm_pool`) form a block's bytes in 64 bits, so its pool reaches the table's ceiling. A
+/// lane block of the 12B is 64 KiB and of the 31B 128 KiB, so a 32-bit offset wraps at 65,536 and 32,768 blocks: the
+/// 12B's rings read another seat's keys past it. `the_programs_address_a_pool_as_gemma4_block_offset_says` holds this
+/// word to the programs' own code.
+pub(crate) const GEMMA4_BLOCK_OFFSET: BlockOffset = BlockOffset::Bits64;
+
 impl Gemma4Part {
     /// The model's layer count, from its metadata.
     pub(super) fn layers(&self) -> usize {
@@ -151,7 +158,7 @@ impl NativePrefillEngine {
         let most = geometry
             .whole_blocks()
             .map_err(io::Error::other)?
-            .min(tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS)
+            .min(GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]))
             .saturating_mul(KV_BLOCK_POSITIONS);
         let asked = pool;
         let pool = lane_pool(pool, lanes.lanes().len(), most)?;
@@ -248,6 +255,7 @@ impl NativePrefillEngine {
             weights_stream: false,
             sequences: regions,
             stage_sets,
+            block_offset: GEMMA4_BLOCK_OFFSET,
         })?;
         // (a staged seat's rows: one a full lane, the lanes staged together)
         if let Some(stage) = kv_stage.as_mut() {
@@ -1166,6 +1174,8 @@ pub(super) fn lane_pool(pool: KvPoolSize, lanes: usize, most: usize) -> io::Resu
 
 #[cfg(test)]
 mod tests {
+    use super::{BlockOffset, GEMMA4_BLOCK_OFFSET};
+
     /// **A ring's marks are their passes', and their drop never takes a pass's answers** (the review's Medium of the
     /// engine commit): a chained pass's marks are taken at its submit and kept with it until the chain drains, a
     /// synchronous step's before it runs; the drop after the passes' effect answers no error (a stale mark drops
@@ -1407,6 +1417,72 @@ mod tests {
         ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);
+    }
+
+    /// **The programs that read and write a Gemma 4 pool address it as [`GEMMA4_BLOCK_OFFSET`] says**: every tiled
+    /// attention program places its tile by 64-bit bases (no 32-bit block offset of the table's entry is left), and
+    /// both norms write the pool row at a 64-bit offset; a program whose block offset is 32-bit says `Bits32`, and the
+    /// pool is cut to `2^32` bytes of an arena.
+    ///
+    /// **Mutation caught:** the `far` tile turned off in kernel-forge (the attention before 2026-12-06), or
+    /// `GEMMA4_BLOCK_OFFSET` left `Bits64` over a program that forms the offset in 32 bits.
+    #[test]
+    fn the_programs_address_a_pool_as_gemma4_block_offset_says() {
+        let asm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("asm");
+        let read = |name: &str| {
+            std::fs::read_to_string(asm.join(format!("{name}_gfx1201_v1.s")))
+                .expect("the program's source")
+        };
+        let mut wide = true;
+        for shape in [
+            "sliding",
+            "full",
+            "sliding_kv2",
+            "full_kv2",
+            "sliding_q16_kv8",
+            "full_q16_kv1",
+            "sliding_q32_kv16",
+            "full_q32_kv4",
+        ] {
+            let source = read(&format!("gemma4_attention_tiled_{shape}"));
+            let tile = source.contains("s_addc_u32 s37, s9, s39")
+                && source.contains("s_addc_u32 s39, s11, s39");
+            let narrow = source.contains("s_lshl_b32 s43, s43,")
+                || source.lines().any(|line| {
+                    let line = line.trim();
+                    line.starts_with("global_load")
+                        && (line.contains("s[8:9]") || line.contains("s[10:11]"))
+                });
+            assert!(tile != narrow, "{shape}: one way of placing a tile");
+            wide &= tile;
+        }
+        for norm in ["gemma4_norm", "gemma4_norm_wide"] {
+            let source = read(norm);
+            wide &= source.contains("s_mul_hi_u32 s57, s51, s46")
+                && source.contains("s_addc_u32 s57, s45, s57");
+        }
+        assert_eq!(
+            GEMMA4_BLOCK_OFFSET,
+            if wide {
+                BlockOffset::Bits64
+            } else {
+                BlockOffset::Bits32
+            }
+        );
+        // and what each answers: the table's ceiling, or 2^32 bytes of the 12B's 64 KiB blocks
+        assert_eq!(
+            BlockOffset::Bits64.addressable_blocks(&[65_536, 65_536]),
+            tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS
+        );
+        assert_eq!(
+            BlockOffset::Bits32.addressable_blocks(&[65_536, 65_536]),
+            65_536
+        );
+        assert_eq!(BlockOffset::Bits32.addressable_blocks(&[131_072]), 32_768);
+        assert_eq!(
+            BlockOffset::Bits32.addressable_blocks(&[32_768, 16_384]),
+            tenta_cache::BlockTable::MOST_ADDRESSABLE_BLOCKS
+        );
     }
 
     /// **A pool asked in positions is the same bytes in lane positions** (the probe of 2026-12-05: the 12B with rings
