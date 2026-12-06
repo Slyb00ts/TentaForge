@@ -770,28 +770,44 @@ pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
 
 /// **The split attention's partials an engine of `shape` keeps over a window of `positions` where a drafter is placed**: a
 /// verify's ([`verify_partials_bytes`]; Gemma 4's over its widest head; the hybrid engine's over its attention heads),
-/// [`PASS_PARTIALS_KEPT_BYTES`] for an encoder. `None` past sixty-four bits.
-pub(crate) fn verify_partials_kept_bytes(shape: &ModelShapeRepr, positions: u64) -> Option<u64> {
-    if let Some((_, block)) = tenta_pool_runtime::gemma4_of(shape).ok()? {
-        let widths = Gemma4PassWidths::of(&block)?;
-        return verify_partials_bytes(u64::from(block.query_heads), widths.widest_head, positions);
-    }
-    if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
-        return Some(PASS_PARTIALS_KEPT_BYTES);
-    }
-    if shape.recurrence_present != 0 {
-        let (widths, _) = hybrid_widths_of(shape)?;
-        return verify_partials_bytes(
-            u64::try_from(widths.query_heads).ok()?,
-            u64::try_from(widths.head_dim).ok()?,
+/// [`PASS_PARTIALS_KEPT_BYTES`] for an encoder.
+///
+/// # Errors
+///
+/// A layout of no Gemma 4 size by the shared sentence (`tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE`), and
+/// `OutOfRange` past sixty-four bits.
+pub(crate) fn verify_partials_kept_bytes(
+    shape: &ModelShapeRepr,
+    positions: u64,
+) -> AppleResult<u64> {
+    let gemma = tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
+    let kept = (|| {
+        if let Some((_, block)) = gemma {
+            let widths = Gemma4PassWidths::of(&block)?;
+            return verify_partials_bytes(
+                u64::from(block.query_heads),
+                widths.widest_head,
+                positions,
+            );
+        }
+        if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
+            return Some(PASS_PARTIALS_KEPT_BYTES);
+        }
+        if shape.recurrence_present != 0 {
+            let (widths, _) = hybrid_widths_of(shape)?;
+            return verify_partials_bytes(
+                u64::try_from(widths.query_heads).ok()?,
+                u64::try_from(widths.head_dim).ok()?,
+                positions,
+            );
+        }
+        verify_partials_bytes(
+            shape.query_heads,
+            shape.hidden.checked_div(shape.query_heads)?,
             positions,
-        );
-    }
-    verify_partials_bytes(
-        shape.query_heads,
-        shape.hidden.checked_div(shape.query_heads)?,
-        positions,
-    )
+        )
+    })();
+    kept.ok_or(AppleRefusal::OutOfRange)
 }
 
 /// **What a drafter's verifies grow the target's kept partials by** over a window of `positions`, in whole pages of
@@ -802,7 +818,8 @@ pub(crate) fn verify_partials_growth_bytes(
     positions: u64,
     page: u64,
 ) -> Option<u64> {
-    let kept = verify_partials_kept_bytes(shape, positions)?;
+    // (a shape its placement words refused never reaches a drafter's growth)
+    let kept = verify_partials_kept_bytes(shape, positions).ok()?;
     Some(charged(kept, page).saturating_sub(charged(PASS_PARTIALS_KEPT_BYTES, page)))
 }
 

@@ -713,15 +713,16 @@ fn plan_workspace(
         limits.state_pages = 0;
     }
     // the dense engine's working set, and for a speech model its encoder's window buffers and the rows' logits
-    let working = |limits: &EngineLimits| {
+    // (a Gemma 4 shape's working set is its program's, a layout of no size refused by the shared sentence)
+    let working = |limits: &EngineLimits| -> NvidiaResult<u64> {
         if post_norm {
-            return placement::post_norm_working_bytes(
+            return Ok(placement::post_norm_working_bytes(
                 &snapshot.shape,
                 device.card.info().integrated,
-            );
+            ));
         }
         if vision {
-            return placement::vision_working_bytes(&snapshot.shape);
+            return Ok(placement::vision_working_bytes(&snapshot.shape));
         }
         if let Some(bytes) = placement::gemma4_working_bytes(
             &snapshot.shape,
@@ -731,7 +732,7 @@ fn plan_workspace(
         ) {
             return bytes;
         }
-        shape
+        Ok(shape
             .working_bytes_in_mode(
                 limits,
                 4,
@@ -746,7 +747,7 @@ fn plan_workspace(
                 ),
                 device.card.info().integrated,
             )
-            .saturating_add(placement::speech_extra_bytes(&snapshot.shape, limits))
+            .saturating_add(placement::speech_extra_bytes(&snapshot.shape, limits)))
     };
     let report = placement::report(&crate::plugin::card::CardFacts::of_card(&device.card))?;
     let room = report.device_free.saturating_sub(report.driver_headroom);
@@ -756,7 +757,7 @@ fn plan_workspace(
         room,
         arena_bytes,
         arena_on_card || integrated,
-        working(&limits),
+        working(&limits)?,
     );
     // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
     let gemma4 = tenta_pool_runtime::closed_gemma4(&snapshot.shape).is_some();
@@ -813,7 +814,7 @@ fn plan_workspace(
             blocks.saturating_mul(block_bytes)
         };
         let beside = arena_bytes
-            .saturating_add(working(&limits))
+            .saturating_add(working(&limits)?)
             .saturating_add(seal_pool);
         if load_peak(arena_bytes, beside) > room {
             return Err(NvidiaRefusal::LoadPeakShort {
@@ -827,7 +828,7 @@ fn plan_workspace(
         && arena_bytes
             .saturating_mul(2)
             .saturating_add(blocks.saturating_mul(block_bytes))
-            .saturating_add(working(&limits))
+            .saturating_add(working(&limits)?)
             <= room;
     Ok((limits, window, arena_on_card))
 }

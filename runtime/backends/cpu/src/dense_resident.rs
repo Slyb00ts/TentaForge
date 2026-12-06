@@ -77,13 +77,15 @@ impl DenseWidths {
     }
 }
 
-/// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B), or a Gemma 4 size by its layout
-/// (`tenta_pool_runtime::gemma4_of`, a fine-tune included).
+/// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B), or a shape that states its layer kinds
+/// (`tenta_pool_runtime::gemma4_of`: a Gemma 4 size, a fine-tune included, or a layout it refuses by name): a shape with
+/// a layout is the dense decoder's to answer, so its words ([`declared_shape`]) refuse a layout of no size by the shared
+/// sentence and never hand it to the encoders' sizing at its widest figures.
 pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
     dense_native_shapes()
         .iter()
         .any(|known| shape.is_exactly(known))
-        || matches!(tenta_pool_runtime::gemma4_of(shape), Ok(Some(_)))
+        || !matches!(tenta_pool_runtime::gemma4_of(shape), Ok(None))
 }
 
 /// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
@@ -583,6 +585,45 @@ mod tests {
         shape.rope_base_bits = known.rope_base.to_bits();
         shape.epsilon_bits = known.epsilon.to_bits();
         shape
+    }
+
+    /// **A shape that states its layer kinds is the dense decoder's, and a layout of no Gemma 4 size is refused by the
+    /// shared sentence** (the review of d4328c14c): E2B's wire shape is dense and its block word answers; the same
+    /// figures with another hidden width are still the dense decoder's, whose block and working-set words refuse them
+    /// by `GEMMA4_LAYOUT_OF_NO_SIZE`, never the encoders' sizing at the widest figures; a rotary base of zero by its
+    /// own sentence.
+    ///
+    /// **Mutation caught:** `is_dense_shape` reading only `Ok(Some(_))` (the shape goes to `encoder_sizing::kv`).
+    #[test]
+    fn a_layout_of_no_gemma4_size_is_refused_by_the_shared_sentence() {
+        use tenta_device::plugin::repr::KvBlockBytesRepr as Kv;
+        let (e2b, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(0);
+        let mut wire = bielik(&e2b);
+        wire.kv_layout = tenta_device::plugin::repr::KvLayoutRepr::of(e2b.kv_layout.as_ref());
+        assert!(is_dense_shape(&wire));
+        kv_block(&wire, Kv::ENCODING_FP16, Kv::ENCODING_FP16).expect("E2B's block");
+        for (change, sentence) in [
+            (
+                (|shape: &mut ModelShapeRepr| shape.hidden += 256) as fn(&mut ModelShapeRepr),
+                tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE,
+            ),
+            (
+                |shape| shape.rope_base_bits = 0.0_f32.to_bits(),
+                tenta_pool_runtime::GEMMA4_ROPE_BASE_NOT_POSITIVE,
+            ),
+        ] {
+            let mut refused = wire;
+            change(&mut refused);
+            assert!(is_dense_shape(&refused), "{sentence}");
+            let block = kv_block(&refused, Kv::ENCODING_FP16, Kv::ENCODING_FP16)
+                .expect_err("a layout of no size");
+            assert_eq!(block.reason, sentence);
+            let working = working_set(PoolMode::Seats, &refused, 1, 4096, 256, 4096)
+                .expect_err("a layout of no size");
+            assert_eq!(working.reason, sentence);
+        }
     }
 
     /// A manifest of a dense decoder's geometry, as [`manifest_agrees`] reads one: the embedding and each layer's query.

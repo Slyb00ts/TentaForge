@@ -470,13 +470,16 @@ pub(crate) fn resolve_plan_of(
                      hybrid decoders' prompt pass)",
                 );
             }
-            if shape
-                .is_some_and(|shape| matches!(tenta_pool_runtime::gemma4_of(shape), Ok(Some(_))))
-            {
-                return refuse(
-                    entry,
-                    "does not compute for Gemma 4 (its program of the Metal dense engine has no W8A8 prompt product)",
-                );
+            match shape.map(tenta_pool_runtime::gemma4_of) {
+                Some(Ok(Some(_))) => {
+                    return refuse(
+                        entry,
+                        "does not compute for Gemma 4 (its program of the Metal dense engine has no W8A8 prompt \
+                         product)",
+                    );
+                }
+                Some(Err(why)) => return refuse(entry, why),
+                _ => {}
             }
             true
         }

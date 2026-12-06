@@ -1596,17 +1596,25 @@ fn registration_tables(
 }
 
 /// **The card bytes Gemma 4's program allocates at its build for `limits` on `target`** (its step buffers, the dense
-/// engine's own and the two angle tables, `dense::gemma4_step_buffer_sizes`), as the card takes them; `None` for every
-/// other shape (a layout of no size is refused by the placement words, [`engine_shape`]).
+/// engine's own and the two angle tables, `dense::gemma4_step_buffer_sizes`), as the card takes them; `None` for a
+/// shape with no layout; a layout of no size, or buffers past 64 bits, refused by name.
 pub(crate) fn gemma4_working_bytes(
     shape: &ModelShapeRepr,
     limits: &EngineLimits,
     target: Option<crate::kernel::Target>,
     integrated: bool,
-) -> Option<u64> {
-    let (_, block) = tenta_pool_runtime::gemma4_of(shape).ok()??;
-    crate::dense::gemma4_step_buffer_sizes(&block, limits, target)
-        .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
+) -> Option<NvidiaResult<u64>> {
+    let (_, block) = match tenta_pool_runtime::gemma4_of(shape) {
+        Ok(found) => found?,
+        Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
+    };
+    Some(
+        crate::dense::gemma4_step_buffer_sizes(&block, limits, target)
+            .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
+            .ok_or(NvidiaRefusal::PlacementUnanswered(
+                "a Gemma 4 program's step buffers past 64 bits",
+            )),
+    )
 }
 
 /// **One card's working set of a Gemma 4 text model** (profile kind 16, the dense engine's Gemma 4 program): the pass
@@ -3524,6 +3532,7 @@ mod tests {
                 parts.pass_scratch.iter().sum::<u64>(),
                 gemma4_working_bytes(&shape, &limits, Some(crate::kernel::Target::Sm86), false)
                     .expect("a Gemma 4 shape")
+                    .expect("its buffers")
             );
             assert!(parts.graphs.is_empty() && parts.device_weights == 0);
             assert_eq!(parts.host_held, engine.host_pinned_bytes(&limits));

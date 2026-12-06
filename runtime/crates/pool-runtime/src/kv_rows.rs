@@ -290,6 +290,12 @@ const fn greatest_common_divisor(a: usize, b: usize) -> usize {
 pub const GEMMA4_LAYOUT_OF_NO_SIZE: &str = "the shape states its layer kinds (ABI 75) but its figures are none of \
      Gemma 4's supported sizes (E2B, E4B, 12B, 31B): no road prices a layout of attention kinds by its widest figures";
 
+/// **Why a shape that states layer kinds is refused where its rotary base is not positive** (ABI 75): Gemma 4 rotates
+/// every layer, and a fine-tune's rotary base is the file's own (ADR-0070), so a base of zero, below zero or not a number
+/// is no Gemma 4 file's, refused by its own sentence before any size is looked for.
+pub const GEMMA4_ROPE_BASE_NOT_POSITIVE: &str = "the shape states its layer kinds (ABI 75) with a rotary base that is \
+     not a positive number: every Gemma 4 layer rotates its heads";
+
 /// **The Gemma 4 text shape a placement shape names, with a sizing block** (ADR-0016 amendment of 2026-12-02; by its
 /// layout since ABI 75, the a2 review's M3): a shape whose layout block is present and whose every figure is one of
 /// `tenta_execution_artifact::gemma4_text_shapes`' files' but its vocabulary, context, rotary base and epsilon (a
@@ -298,17 +304,23 @@ pub const GEMMA4_LAYOUT_OF_NO_SIZE: &str = "the shape states its layer kinds (AB
 /// the size's but the four the wire states, so its sliding rotary base, soft-cap and embedding scale are the closed
 /// size's, never read from the file; a load reads its own block from the resident metadata.
 ///
-/// `Ok(None)` for a shape with no layout; [`GEMMA4_LAYOUT_OF_NO_SIZE`] for a shape with a layout that names no size.
+/// `Ok(None)` for a shape with no layout; [`GEMMA4_ROPE_BASE_NOT_POSITIVE`] for a layout beside a rotary base that is not
+/// positive; [`GEMMA4_LAYOUT_OF_NO_SIZE`] for a shape with a layout that names no size.
 /// The one recognition of a kind-16 shape before a load, every backend's.
 ///
 /// # Errors
 ///
-/// [`GEMMA4_LAYOUT_OF_NO_SIZE`], which every backend's placement words surface by name.
+/// [`GEMMA4_ROPE_BASE_NOT_POSITIVE`] or [`GEMMA4_LAYOUT_OF_NO_SIZE`], which every backend's placement words surface by
+/// name.
 pub fn gemma4_of(
     shape: &tenta_device::plugin::repr::ModelShapeRepr,
 ) -> Result<Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)>, &'static str> {
     if shape.kv_layout.layout_present != 1 {
         return Ok(None);
+    }
+    let rope_base = f32::from_bits(shape.rope_base_bits);
+    if rope_base.is_nan() || rope_base <= 0.0 {
+        return Err(GEMMA4_ROPE_BASE_NOT_POSITIVE);
     }
     let found = (|| {
         let vocabulary = u32::try_from(shape.vocabulary).ok()?;

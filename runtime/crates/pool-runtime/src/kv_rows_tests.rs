@@ -4,7 +4,9 @@
 // Example: cargo test -p tenta-pool-runtime kv_rows
 // =============================================================================
 
-use super::{GEMMA4_LAYOUT_OF_NO_SIZE, KvLane, KvRows, RowPlace, gemma4_of};
+use super::{
+    GEMMA4_LAYOUT_OF_NO_SIZE, GEMMA4_ROPE_BASE_NOT_POSITIVE, KvLane, KvRows, RowPlace, gemma4_of,
+};
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 
@@ -279,8 +281,8 @@ fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
 ///
 /// **Mutation caught:** the comparison dropped (every shape answers E2B), the honest shape replaced by the wire one
 /// (no layout: 35 rows), a wire shape whose key/value elements are not its heads times its head (the 12B's, read
-/// from its widest layer alone), a fine-tune's rotary base or epsilon held to the size's, or a layout of no size
-/// answered `None` (priced by its widest figures).
+/// from its widest layer alone), a fine-tune's rotary base or epsilon held to the size's, a layout of no size
+/// answered `None` (priced by its widest figures), or a rotary base that is not positive refused as a size's miss.
 #[test]
 fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
     let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
@@ -333,6 +335,12 @@ fn a_gemma4_shape_is_found_from_its_placement_words_alone() {
         let mut other = repr_of(&tuned);
         other.hidden += 256;
         assert_eq!(gemma4_of(&other), Err(GEMMA4_LAYOUT_OF_NO_SIZE));
+        // a rotary base that is not positive is refused by its own sentence, before any size is looked for
+        for base in [0.0_f32, -10_000.0, f32::NAN] {
+            let mut unrotated = repr_of(&tuned);
+            unrotated.rope_base_bits = base.to_bits();
+            assert_eq!(gemma4_of(&unrotated), Err(GEMMA4_ROPE_BASE_NOT_POSITIVE));
+        }
     }
 }
 

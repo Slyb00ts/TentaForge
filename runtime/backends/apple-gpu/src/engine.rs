@@ -641,8 +641,7 @@ impl DenseEngine {
     ) -> AppleResult<()> {
         self.pass_chunk = chunk;
         self.verify_partials =
-            crate::placement::verify_partials_kept_bytes(shape, self.pool.window() as u64)
-                .ok_or(AppleRefusal::OutOfRange)?;
+            crate::placement::verify_partials_kept_bytes(shape, self.pool.window() as u64)?;
         let (roles, priced): (&[usize], Vec<u64>) =
             if let EngineProgram::Gemma4(program) = &self.program {
                 (
