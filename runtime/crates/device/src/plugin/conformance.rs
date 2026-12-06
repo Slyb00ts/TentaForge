@@ -345,8 +345,11 @@ pub enum ConformanceCheck {
     /// **Check 62 (ABI 75): a shape's layer kinds are admitted by their rule.** The host's admission of a model shape
     /// refuses, before anything crosses, a key/value layout block whose present flag is not zero or one, one absent
     /// with a word set, one with a windowed bit past the layers, a full kind with a window, and one whose widest kind is
-    /// not the shape's `kv_heads` and `head_dim`, and admits the well-formed two-kind shape; and `get_kv_block_bytes`
-    /// asked for a hostile block is refused without an answer and without a fence, in both hosting modes.
+    /// not the shape's `kv_heads` and `head_dim`, no owning layer and a present block beside a recurrence, and admits
+    /// the well-formed two-kind shape; and `get_kv_block_bytes` asked for a hostile block is refused without an answer
+    /// and without a fence, in both hosting modes. That refusal is the adapter's: the in-process adapter and the
+    /// worker bridge's two ends admit every shape before a backend is called, so a backend cannot fail this half; it
+    /// holds that no hosting mode lets a hostile block through.
     ShapeLayerKindsAreAdmitted,
 }
 
@@ -893,7 +896,8 @@ impl ConformanceCheck {
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
-                 host's admission of hostile layout blocks and that a sizing word asked for one is refused without a fence. \
+                 host's admission of hostile layout blocks and that a sizing word asked for one is refused without a fence, \
+                 which is the hosting mode's admission (the in-process adapter's or the worker bridge's), never the backend's. \
                  Each backend that loads a two-kind model (Gemma 4) holds its own pricing and its tensor group's per-layer \
                  cut to the block by its own tests (ADR-0013 amendment of 2026-12-06 on a shape's layer kinds).",
             ),
@@ -7715,6 +7719,15 @@ pub fn shape_layer_kinds_host_rules_hold() -> bool {
         }),
         // No owning layer.
         refused(|shape| shape.kv_layout.owning_layers = 0),
+        // A layout of attention kinds beside a recurrence.
+        refused(|shape| {
+            shape.recurrence_present = 1;
+            shape.recurrence_conv_kernel = 4;
+            shape.recurrence_state = 16;
+            shape.recurrence_key_heads = 1;
+            shape.recurrence_value_heads = 1;
+            shape.recurrence_full_attention_interval = 2;
+        }),
     ];
     hostile.iter().all(|held| *held)
         && layered.admit().is_ok()

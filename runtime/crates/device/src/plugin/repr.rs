@@ -592,7 +592,8 @@ impl KvLayoutRepr {
     }
 
     /// **Admits the block beside the shape's `layers`, `kv_heads` and `head_dim`**: none all zero; one a layout
-    /// `KvLayout::new` admits, with no windowed bit past the layers, whose widest kind is the shape's.
+    /// `KvLayout::new` admits, with no windowed bit past the layers, whose widest kind is the shape's. The shape refuses a
+    /// present block beside a recurrence besides ([`ModelShapeRepr::admit_for`]).
     fn admit(&self, layers: u64, kv_heads: u64, head_dim: u64) -> bool {
         match self.layout_present {
             0 => *self == Self::NONE,
@@ -925,6 +926,8 @@ impl ModelShapeRepr {
             || !self
                 .kv_layout
                 .admit(self.layers, self.kv_heads, self.head_dim)
+            // a layout of attention kinds states every layer's attention: no layer of it is a recurrence's
+            || (self.kv_layout.layout_present != 0 && self.recurrence_present != 0)
         {
             return Err(malformed());
         }

@@ -2648,6 +2648,18 @@ mod tests {
         let mut absent = dense_shape();
         absent.kv_layout.full.head_dim = 1;
         assert!(absent.admit().is_err(), "an absent block with a word set");
+        // a layout of attention kinds states every layer's attention: a recurrence beside it is refused, the same
+        // recurrence with no block admitted
+        let mut recurrent = layered();
+        recurrent.recurrence_present = 1;
+        recurrent.recurrence_state = 128;
+        recurrent.recurrence_key_heads = 2;
+        recurrent.recurrence_value_heads = 4;
+        recurrent.recurrence_conv_kernel = 4;
+        recurrent.recurrence_full_attention_interval = 4;
+        assert!(recurrent.admit().is_err(), "a layout beside a recurrence");
+        recurrent.kv_layout = KvLayoutRepr::NONE;
+        assert!(recurrent.admit().is_ok(), "the recurrence alone");
         let mut snapshot = admitted_snapshot();
         snapshot.shape = layered();
         assert!(snapshot.admit().is_ok());
