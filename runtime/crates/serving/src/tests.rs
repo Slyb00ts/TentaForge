@@ -6129,8 +6129,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         if self.strict {
             self.region(seat).truncate(positions);
         }
-        // a seat given back whole stands at nothing, and what a batch held for it goes with it
+        // a seat given back whole stands at nothing and maps no prefix, and what a batch held for it goes with it
         if positions == 0 {
+            if let Some(share) = self.seat_share.get_mut(seat) {
+                *share = None;
+            }
             self.stands.remove(&slot.get());
             let before = self.held_picks.len();
             self.held_picks.retain(|held| held.0 != slot.get());
@@ -32509,6 +32512,217 @@ fn the_card_gives_back_idle_room_before_the_store_takes_a_live_seat() {
     assert!(
         short > alone,
         "a short card takes its idle room back before the store: {short} against {alone}"
+    );
+}
+
+/// **A live seat's card room its open could not finish is made at the next boundaries, before the backend spills the
+/// live seat** (AMD's Gemma 4 31B 120K of 2026-12-06: the open's give enqueued three cached prefixes' exports, the move
+/// bound took no fourth, nothing asked again while the prompt was written, and the backend spilled the live request's
+/// oldest blocks into the host store at about 66K positions; 388 s against a fresh server's 178 s). Two cached prefixes
+/// hold the card, the store keeps the promise of a third prompt, and the device takes one move at a time: the open
+/// enqueues the first prefix's export, the boundaries while the prompt is written enqueue the second's once the first
+/// landed, and no chunk is written past the card. The answer is the one of a card that is not short.
+///
+/// **Mutation.** Drop `give_live_seats_their_card_room` from `move_tiers_now`: the second prefix stays on the card
+/// while the prompt is written and its last chunks meet the live spill.
+#[test]
+fn a_live_seats_card_room_is_made_at_the_boundaries_before_the_live_spill() {
+    let world_of = || {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(100_000);
+        steps.moves_async = true;
+        steps.one_move_at_a_time = true;
+        let mut world = tiered_world(
+            steps,
+            crate::prefix_tiers::TierBudgets::memory(8 * crate::tier_moves::MOVE_CHUNK_BYTES),
+        );
+        run_one(&mut world, &long_generation()).expect("the first request is answered");
+        run_one(&mut world, &unrelated_generation()).expect("the second request is answered");
+        assert_eq!(
+            share_words(&world, "publish").len(),
+            2,
+            "two cached prefixes"
+        );
+        world
+    };
+    // a prompt as long as the two cached prefixes together: the card's room for it takes both
+    let third = ServingRequest::generation(
+        credential(),
+        MODEL,
+        vec![PromptTurn::of("user", &"Third ".repeat(160))],
+    );
+    let roomy = run_one(&mut world_of(), &third).expect("a card not short");
+    let mut world = world_of();
+    {
+        // the card is full of what the first two requests left but two chunks; the card and the store together keep the
+        // promise
+        let mut steps = world.steps.borrow_mut();
+        let used = steps.pool_used();
+        steps.card_blocks = Some(used + 2 * PREFILL_CHUNK);
+    }
+    // one chunk a slice, as a long prompt's chunks on a real card: a boundary between every two chunks
+    world.serving.set_prefill_slice(std::time::Duration::ZERO);
+    let answer = run_one(&mut world, &third).expect("the store keeps the promise");
+    assert_eq!(answer.text(), roomy.text());
+    assert_eq!(
+        share_words(&world, "enqueue-export").len(),
+        2,
+        "both cached prefixes left the card for the live seat"
+    );
+    assert!(
+        share_words(&world, "export").is_empty(),
+        "a prefix was exported on the loop"
+    );
+    assert_eq!(
+        world.steps.borrow().live_spills,
+        0,
+        "a chunk met the live spill while a cached prefix could give its room"
+    );
+}
+
+/// **A cached prefix the open request of its seat published is weighed by what a drop of it frees alone** (`cached_room`;
+/// the review of 562d57ae9, its M2): the seat still maps the blocks of its own request's publication (a ring's or a
+/// recurrent snapshot's, published mid-prompt), so a spill or an export of it frees nothing on the card. A backend that
+/// spills prefixes weighs a handle by what its spill moves: the seat that wrote the prefix idle, or open on a later
+/// request (the prefix an earlier request's), the prefix is a room candidate by its spill; open on the request that
+/// published it, the prefix is no candidate, since a drop of it frees nothing while the seat maps its blocks.
+///
+/// **Mutation.** Weigh every handle by its spill whatever its writer: the open request's own prefix is chosen. Weigh
+/// every handle of an open seat by its drop: the earlier request's prefix is not.
+#[test]
+fn a_prefix_the_open_request_published_is_weighed_by_what_its_drop_frees() {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.reports_pool = true;
+    steps.moves_async = true;
+    steps.spills_prefixes = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+    );
+    run_one(&mut world, &long_generation()).expect("the request is answered");
+    let (handle, ..) = share_words(&world, "publish")[0];
+    let seat = tenta_executor::slot::RequestSlotId::new(0);
+    // its writer still maps the prefix's blocks: a spill moves them, a drop frees none
+    let chosen = |world: &ConcurrentWorld| {
+        world
+            .runtime
+            .cached_room_for_test(1_000)
+            .iter()
+            .any(|(chosen, freed)| *chosen == handle && *freed > 0)
+    };
+    assert!(
+        chosen(&world),
+        "an idle writer's prefix is weighed by its spill"
+    );
+    // open on a later request: the earlier request's prefix is weighed as any
+    world.runtime.open_before_handle_for_test(seat, handle + 1);
+    assert!(
+        chosen(&world),
+        "an earlier request's prefix is weighed by its spill"
+    );
+    world.runtime.set_active_for_test(seat, false);
+    // open on the request that published it: no room
+    world.runtime.open_before_handle_for_test(seat, handle);
+    assert!(
+        !chosen(&world),
+        "the open request's own prefix was chosen for room"
+    );
+    world.runtime.set_active_for_test(seat, false);
+}
+
+/// **Cached prefixes that all move but cannot close the gap leave the live seat's card room unfinished** (the third
+/// review of the change): the idle seats are asked only once no cached prefix is left, so a give that stopped with every
+/// candidate moving and the room on its way short of the gap is asked again at a boundary. One cached prefix much smaller
+/// than a long prompt's card gap, its export enqueued: the seat stays marked while the gap is open.
+///
+/// **Mutation.** Mark only a give a move could not take (`unfinished = later`): the seat is not marked.
+#[test]
+fn cached_prefixes_moving_short_of_the_gap_leave_the_card_room_unfinished() {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.moves_async = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(8 * crate::tier_moves::MOVE_CHUNK_BYTES),
+    );
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    {
+        // the card is full of what the first request left; the card and the store together keep the promise
+        let mut steps = world.steps.borrow_mut();
+        let used = steps.pool_used();
+        steps.card_blocks = Some(used);
+    }
+    let long = ServingRequest::generation(
+        credential(),
+        MODEL,
+        vec![PromptTurn::of("user", &"Third ".repeat(160))],
+    );
+    world.seat(&long).expect("the store keeps the promise");
+    assert_eq!(
+        share_words(&world, "enqueue-export").len(),
+        1,
+        "the one cached prefix was not moved"
+    );
+    let slot = world.serving.in_flight_slots()[0].1;
+    assert!(
+        world.runtime.card_room_owed_for_test(slot),
+        "a give whose moving prefixes do not close the gap was taken as finished"
+    );
+}
+
+/// **A handle an open request published leaves only by the drop road, never by a spill** (`spill_cached_prefixes`; the
+/// review of 2bdf0e90e, its M-c): a spill moves every holder with its block, so a handle the live seat still partly maps
+/// (a snapshot publication whose window has moved past) would carry the live seat's blocks with it. The seat cut back to
+/// 128 of the handle's positions: the handle frees blocks by a drop and stays a room candidate by them; open on the
+/// request that published it, the spill road asks no spill of it; open on a later request, it is spilled.
+///
+/// **Mutation.** Drop the open request's guard from `spill_cached_prefixes`: the live handle is spilled.
+#[test]
+fn a_handle_an_open_request_published_is_never_spilled() {
+    let world_of = || {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(100_000);
+        steps.reports_pool = true;
+        steps.moves_async = true;
+        steps.spills_prefixes = true;
+        let mut world = tiered_world(
+            steps,
+            crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+        );
+        run_one(&mut world, &long_generation()).expect("the request is answered");
+        let (handle, ..) = share_words(&world, "publish")[0];
+        let seat = tenta_executor::slot::RequestSlotId::new(0);
+        crate::execute::ModelStepExecutor::truncate_seat(&mut *world.steps.borrow_mut(), seat, 128)
+            .expect("the seat is cut back");
+        (world, handle, seat)
+    };
+    // open on the request that published it: a candidate by its drop, never spilled
+    let (world, handle, seat) = world_of();
+    world.runtime.open_before_handle_for_test(seat, handle);
+    let cached = world.runtime.cached_room_for_test(1_000);
+    assert!(
+        cached
+            .iter()
+            .any(|(chosen, freed)| *chosen == handle && *freed > 0),
+        "the handle's drop frees blocks: {cached:?}"
+    );
+    let spilled = world.runtime.spill_cached_room_for_test(1_000);
+    assert!(
+        spilled.is_empty() && share_words(&world, "spill-prefix").is_empty(),
+        "a handle the open request published was spilled: {spilled:?}"
+    );
+    // open on a later request: spilled
+    let (world, handle, seat) = world_of();
+    world.runtime.open_before_handle_for_test(seat, handle + 1);
+    let spilled = world.runtime.spill_cached_room_for_test(1_000);
+    assert!(
+        spilled.iter().any(|(chosen, _)| *chosen == handle),
+        "an earlier request's handle was not spilled: {spilled:?}"
     );
 }
 

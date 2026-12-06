@@ -17524,6 +17524,16 @@ pub struct ExecutorFlowRuntime {
     /// request is promised what it needs now and grows (ADR-0055); `promised == ceiling` is one
     /// whose whole reach fit in its first promise. `None` for a seat no flow is open on.
     growing: RefCell<Vec<Option<(usize, usize)>>>,
+    /// **The seats whose card room a give left unfinished** ([`ExecutorFlowRuntime::give_the_card_room`]): a live request
+    /// the card was short of when a move could not be taken yet (the move bound full, the disk busy), asked again at the
+    /// boundaries ([`ExecutorFlowRuntime::give_live_seats_their_card_room`]) until the card holds its promise or nothing
+    /// idle is left to give. A seat short by design (a promise the store keeps once nothing idle is left, a staged
+    /// request) is never marked.
+    card_room_owed: RefCell<std::collections::BTreeSet<u32>>,
+    /// **Per open seat, the first handle its request could publish** ([`crate::prefix_cache::SharedPrefixes::next_handle`]
+    /// at the open): a handle the seat wrote at or past it is a publication of the open request, whose blocks the seat still
+    /// maps ([`ExecutorFlowRuntime::cached_room`]).
+    opened_from_handle: RefCell<std::collections::BTreeMap<u32, u64>>,
     /// **Per seat, the request swapped out of it** (ADR-0055): the handle its region is parked
     /// under, how far it stood and what it was promised. A seat with a record holds no block and no
     /// promise; its flow is still open and waits to be brought back.
@@ -18229,6 +18239,8 @@ impl ExecutorFlowRuntime {
             attached: RefCell::new(Vec::new()),
             frontiers: RefCell::new(Vec::new()),
             growing: RefCell::new(Vec::new()),
+            card_room_owed: RefCell::new(std::collections::BTreeSet::new()),
+            opened_from_handle: RefCell::new(std::collections::BTreeMap::new()),
             swapped: RefCell::new(Vec::new()),
             swap_counts: std::cell::Cell::new(SwapCounts::default()),
             swapping: true,
@@ -20030,18 +20042,24 @@ impl ExecutorFlowRuntime {
             // first, a handle is weighed by what its spill moves, not by what a drop of it frees; an import's room is
             // spilled only through a store that holds it ([`RoomFor::ImportThroughTheStore`]), else its handles are
             // weighed by what a drop frees, and so is every handle while a staged request is open (nothing is spilled
-            // then, [`Self::spill_cached_prefixes`])
-            let freed = if executor.spills_prefixes() && room_for.spills() && !staged_open {
-                let positions = self
-                    .shared
-                    .try_borrow()
-                    .ok()
-                    .and_then(|shared| shared.positions_of(handle))
-                    .unwrap_or(0);
-                freed.max(executor.prefix_spill_room(handle, positions))
-            } else {
-                freed
-            };
+            // then, [`Self::spill_cached_prefixes`]). **A handle the open request of its seat published is weighed by what
+            // a drop of it frees alone** (the review of 562d57ae9, its M2): that seat still maps the blocks of its own
+            // request's publication (a ring's or a recurrent snapshot's, published mid-prompt), so moving it frees
+            // nothing; one an earlier request of the seat published is weighed as any
+            let written_live = self.published_by_an_open_request(handle);
+            let freed =
+                if executor.spills_prefixes() && room_for.spills() && !staged_open && !written_live
+                {
+                    let positions = self
+                        .shared
+                        .try_borrow()
+                        .ok()
+                        .and_then(|shared| shared.positions_of(handle))
+                        .unwrap_or(0);
+                    freed.max(executor.prefix_spill_room(handle, positions))
+                } else {
+                    freed
+                };
             if freed > 0 {
                 closed = closed.saturating_add(freed);
                 chosen.push((handle, freed));
@@ -20072,7 +20090,79 @@ impl ExecutorFlowRuntime {
         self.advance_import_chains()?;
         // the prefixes spilled for an import's card room leave the host store for the tier below
         self.demote_from_the_store()?;
+        // a live seat's card room its give left unfinished is asked again, a prompt being written or not
+        self.give_live_seats_their_card_room()?;
         self.demote_at_the_watermark()
+    }
+
+    /// **A live seat whose card room its give left unfinished asks for it again at the boundary** (the idle-before-live
+    /// order kept past the open; AMD's Gemma 4 31B 120K of 2026-12-06: the open's give enqueued three cached prefixes'
+    /// exports and the move bound took no fourth, nothing asked again while the prompt was written, and at about 66K
+    /// positions the backend spilled the live request's own oldest blocks into the host store, every later chunk's
+    /// full-layer attention reading them over the link: 388 s against a fresh server's 178 s).
+    ///
+    /// **Deliberately past the watermark's yield to a prompt being written** ([`Self::demote_at_the_watermark_at`]): that
+    /// yield is for demotions ahead of need, nothing waiting on them; this is a live request's own room on demand, the
+    /// room its open asked for and could not finish.
+    ///
+    /// Only the seats a give marked ([`Self::card_room_owed`]): none on a pool of the card alone, whose gap is zero, nor
+    /// a seat short by design (a staged request, a promise the store keeps once nothing idle is left), so a round of
+    /// decoders makes no word here. A marked seat no longer open, swapped out or staged, or that the card now holds, is
+    /// cleared. **The marked seats' shortfalls are summed** before the room on its way is weighed (two long prompts at
+    /// once), and each seat is then given by [`Self::give_the_card_room`]'s ladder, which clears its mark when the card
+    /// holds its promise or nothing idle is left to give.
+    fn give_live_seats_their_card_room(&self) -> ServingResult<()> {
+        let marked: Vec<u32> = self
+            .card_room_owed
+            .try_borrow()
+            .map(|seats| seats.iter().copied().collect())
+            .unwrap_or_default();
+        if marked.is_empty() {
+            return Ok(());
+        }
+        let mut short = Vec::with_capacity(marked.len());
+        for seat in marked {
+            let slot = RequestSlotId::new(seat);
+            let promise = self.growing_of(slot).map_or(0, |(promise, _)| promise);
+            if promise == 0
+                || !self.is_active(slot)
+                || self.swap_record(slot).is_some()
+                || self.is_staged(slot)
+            {
+                self.owe_card_room(slot, false);
+                continue;
+            }
+            let gap = self
+                .executor
+                .try_borrow()
+                .map_or(0, |executor| executor.card_gap(slot, promise));
+            if gap == 0 {
+                self.owe_card_room(slot, false);
+                continue;
+            }
+            short.push((slot, promise, gap));
+        }
+        let total: usize = short.iter().map(|(.., gap)| *gap).sum();
+        if total <= self.demotions_coming() {
+            return Ok(());
+        }
+        let mut owed_before = 0_usize;
+        for (slot, promise, gap) in short {
+            // **a refused word gives nothing and ends nothing** (as the open's give, whose refusal leaves the promise
+            // standing): the seat stays marked and asks at the next boundary
+            match self.give_the_card_room_after(
+                slot,
+                promise,
+                self.opened_chunk.get(),
+                RoomFor::Request,
+                owed_before,
+            ) {
+                Ok(()) | Err(ServingRefusal::ExecutorRefused { .. }) => {}
+                Err(other) => return Err(other),
+            }
+            owed_before = owed_before.saturating_add(gap);
+        }
+        Ok(())
     }
 
     /// **Moves the imports coming back in windows on at a turn of the driver** (AMD's 226K disk restore of 2026-11-18: moved
@@ -20831,6 +20921,37 @@ impl ExecutorFlowRuntime {
         self.set_active(slot, active);
     }
 
+    /// Opens `slot` as though its request had been opened before `handle` was published, for a test
+    /// ([`Self::opened_from_handle`]).
+    #[cfg(test)]
+    pub(crate) fn open_before_handle_for_test(&self, slot: RequestSlotId, handle: u64) {
+        self.set_active(slot, true);
+        if let Ok(mut opened) = self.opened_from_handle.try_borrow_mut() {
+            opened.insert(slot.get(), handle);
+        }
+    }
+
+    /// Whether `slot`'s card room is marked as left unfinished, for a test ([`Self::card_room_owed`]).
+    #[cfg(test)]
+    pub(crate) fn card_room_owed_for_test(&self, slot: RequestSlotId) -> bool {
+        self.card_room_owed.borrow().contains(&slot.get())
+    }
+
+    /// The cached prefixes the request's room road chooses for `gap` blocks, then spills, for a test: the handles a spill
+    /// planned blocks of ([`Self::spill_cached_prefixes`]).
+    #[cfg(test)]
+    pub(crate) fn spill_cached_room_for_test(&self, gap: usize) -> Vec<(u64, usize)> {
+        let cached = self.cached_room(gap, RoomFor::Request);
+        self.spill_cached_prefixes(&cached, gap)
+            .expect("the spill was asked")
+    }
+
+    /// The cached prefixes the request's room road would choose for `gap` blocks, for a test ([`Self::cached_room`]).
+    #[cfg(test)]
+    pub(crate) fn cached_room_for_test(&self, gap: usize) -> Vec<(u64, usize)> {
+        self.cached_room(gap, RoomFor::Request)
+    }
+
     /// Enqueues `handle`'s export as a background move, for a test: whether it is on its way.
     #[cfg(test)]
     pub(crate) fn enqueue_demotion_for_test(&self, handle: u64) -> bool {
@@ -21515,6 +21636,12 @@ impl ExecutorFlowRuntime {
             let left = gap.saturating_sub(planned_all);
             if left == 0 {
                 break;
+            }
+            // **never a handle an open request published** (the review of 2bdf0e90e, its M-c): a spill moves every holder
+            // with its block, the live seat's mapped blocks among them; such a handle leaves only by the drop road, for
+            // the blocks it is the last holder of ([`Self::cached_room`])
+            if self.published_by_an_open_request(handle) {
+                continue;
             }
             let Some(asking) = self
                 .shared
@@ -24095,8 +24222,22 @@ impl ExecutorFlowRuntime {
 
     /// Marks whether a flow is open on `slot`.
     fn set_active(&self, slot: RequestSlotId, active: bool) {
+        if let Ok(mut opened) = self.opened_from_handle.try_borrow_mut() {
+            if active {
+                // a tree borrowed elsewhere reads as zero: every handle the seat wrote then counts as its open request's,
+                // the safe side (weighed by its drop alone, never spilled), until the seat opens again
+                let next = self
+                    .shared
+                    .try_borrow()
+                    .map_or(0, |shared| shared.next_handle());
+                opened.insert(slot.get(), next);
+            } else {
+                opened.remove(&slot.get());
+            }
+        }
         if !active {
             self.set_growing(slot, None);
+            self.owe_card_room(slot, false);
         }
         if let Ok(mut seats) = self.active.try_borrow_mut() {
             let index = slot.get() as usize;
@@ -25792,6 +25933,20 @@ impl ExecutorFlowRuntime {
         chunk_tokens: usize,
         room_for: RoomFor,
     ) -> ServingResult<()> {
+        self.give_the_card_room_after(slot, positions, chunk_tokens, room_for, 0)
+    }
+
+    /// [`Self::give_the_card_room`] for a seat behind others short at the same boundary: the room on its way serves
+    /// `owed_before` blocks of theirs first, so only what passes it counts for this seat
+    /// ([`Self::give_live_seats_their_card_room`]).
+    fn give_the_card_room_after(
+        &self,
+        slot: RequestSlotId,
+        positions: usize,
+        chunk_tokens: usize,
+        room_for: RoomFor,
+        owed_before: usize,
+    ) -> ServingResult<()> {
         let _cause = LoopCause::of("card-room");
         // the executor drops its kept figures with every word that moves blocks, so each reading is the card's now
         let gap_now = || {
@@ -25801,8 +25956,13 @@ impl ExecutorFlowRuntime {
         };
         let short = gap_now();
         let room_for = self.import_road(room_for, short);
-        // the exports in flight free their blocks on the card once collected (ABI 54): room on its way
-        let mut gap = short.saturating_sub(self.demotions_coming());
+        // the exports in flight free their blocks on the card once collected (ABI 54): room on its way, past what the
+        // seats asked before this one at the same boundary are owed of it
+        let coming = || self.demotions_coming().saturating_sub(owed_before);
+        let mut gap = short.saturating_sub(coming());
+        // **left unfinished**: a move the device could not take yet, the disk busy, an idle seat's move refused for now;
+        // never where nothing idle is left to give (the store then keeps the promise, by design)
+        let mut unfinished = false;
         while gap > 0 {
             let cached = self.cached_room(gap, room_for);
             if !cached.is_empty() {
@@ -25848,25 +26008,38 @@ impl ExecutorFlowRuntime {
                 }
                 // what a move will take, or a disk taking every image it may, lands at a boundary: best effort, as before
                 if later || (synchronous.is_empty() && unkept.is_empty()) {
+                    // every candidate moving and their room short of the gap is unfinished too (the third review of
+                    // the change): the idle seats, asked only where no cached prefix is left, are asked at a boundary
+                    unfinished = later || gap_now() > coming();
                     break;
                 }
                 if !synchronous.is_empty() {
                     if self.tier_disk_busy() {
+                        unfinished = true;
                         break;
                     }
                     self.evict_cached_prefixes(&synchronous, "card-room")?;
                 }
             } else if let Some(victim) = self.idle_warm_seats(slot).first().copied() {
-                // a seat that cannot rewind spills without the loop waiting, its room landing at a boundary (ABI 54)
+                // a seat that cannot rewind spills without the loop waiting, its room landing at a boundary (ABI 54);
+                // **unfinished where that room does not close the gap** (the review of 2bdf0e90e, its M-b): the next idle
+                // seat is asked at a boundary, before the live seat is spilled
                 if self.enqueue_seat_spill(victim, crate::tier_moves::MoveClass::Request)? {
+                    unfinished = gap_now() > coming();
                     break;
                 }
-                // never parked on the loop where moves are asynchronous: best effort, as before
+                // never parked on the loop where moves are asynchronous: best effort, as before; **unfinished only where
+                // the refusal may pass** (the review of 2bdf0e90e, its M-a: a seat no move will ever take, a rewinding
+                // seat's `no-image` among them, marked a store-served request at every boundary of its decode)
                 if self
                     .executor
                     .try_borrow()
                     .is_ok_and(|executor| executor.moves_asynchronously())
                 {
+                    unfinished = self.room_refusal_may_pass(
+                        victim,
+                        self.seat_export_refused.get().unwrap_or("unnamed"),
+                    );
                     break;
                 }
                 let _parked = self.park_what_the_seat_holds(victim, 0, chunk_tokens, None);
@@ -25887,7 +26060,39 @@ impl ExecutorFlowRuntime {
             }
             gap = after;
         }
+        // a live request's own room is asked again at the boundaries while a give is left unfinished; a staged request is
+        // short by design
+        if room_for == RoomFor::Request && !self.is_staged(slot) {
+            self.owe_card_room(slot, unfinished && gap_now() > 0);
+        }
         Ok(())
+    }
+
+    /// **Whether `handle` was published by the request open on the seat it was written from** ([`Self::opened_from_handle`]):
+    /// that seat still maps the handle's blocks.
+    fn published_by_an_open_request(&self, handle: u64) -> bool {
+        let Some(seat) = self
+            .shared
+            .try_borrow()
+            .ok()
+            .and_then(|shared| shared.writer_of(handle))
+        else {
+            return false;
+        };
+        self.opened_from_handle
+            .try_borrow()
+            .is_ok_and(|opened| opened.get(&seat).is_some_and(|first| handle >= *first))
+    }
+
+    /// Marks (or clears) `slot` as a seat whose card room a give left unfinished ([`Self::card_room_owed`]).
+    fn owe_card_room(&self, slot: RequestSlotId, owed: bool) {
+        if let Ok(mut seats) = self.card_room_owed.try_borrow_mut() {
+            if owed {
+                seats.insert(slot.get());
+            } else {
+                seats.remove(&slot.get());
+            }
+        }
     }
 
     /// How far the flow last opened on `slot` has written into its region, or `None` if no flow has
@@ -26204,6 +26409,21 @@ impl ExecutorFlowRuntime {
         };
         let first = *unnamed.entry(seat.get()).or_insert(now);
         now.saturating_duration_since(first) < ROOM_MOVE_PATIENCE
+    }
+
+    /// **Whether an idle seat's refused move may still pass, for a live seat's card room** ([`Self::give_the_card_room`]):
+    /// [`Self::refusal_may_pass`], with a refused word bounded like a refusal that names no reason, by
+    /// [`ROOM_MOVE_PATIENCE`] from the first time it was seen for that seat (the third review of the change: the
+    /// plugin's refusal of an export word may be for good, and a mark kept by it lived as long as the request).
+    fn room_refusal_may_pass(&self, seat: RequestSlotId, why: &str) -> bool {
+        self.refusal_may_pass(
+            seat,
+            if why == "word-refused" {
+                "unnamed"
+            } else {
+                why
+            },
+        )
     }
 
     /// Notes `slot` as given for a record: moving, or its retire owed.

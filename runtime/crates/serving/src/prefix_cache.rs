@@ -2008,6 +2008,12 @@ impl SharedPrefixes {
         handle
     }
 
+    /// **The handle the next publication will be minted**: every handle published from here on is this one or later.
+    #[must_use]
+    pub const fn next_handle(&self) -> u64 {
+        self.next_handle
+    }
+
     /// **Records a publication the backend took**, and answers the handles to give back: those it
     /// subsumes, and the oldest past [`MAX_SHARED_PREFIXES`]. The caller drops each on the backend
     /// and then [`Self::forget`]s it.
@@ -2072,6 +2078,12 @@ impl SharedPrefixes {
     /// blocks until it is cut back or reused.
     pub fn wrote(&mut self, handle: u64, slot: u32) {
         self.writers.insert(handle, slot);
+    }
+
+    /// **The seat `handle` was published from**, where one was noted ([`Self::wrote`]).
+    #[must_use]
+    pub fn writer_of(&self, handle: u64) -> Option<u32> {
+        self.writers.get(&handle).copied()
     }
 
     /// **The seats that wrote a handle no live request holds**, each once (TF-P02-120b): the only
