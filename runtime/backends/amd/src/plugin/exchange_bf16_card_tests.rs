@@ -162,6 +162,10 @@ fn twin_rows_under(
         crate::kernels::working::CHUNK_TOKENS as u64,
     )
     .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let two_shot_reduces = || {
+        crate::kernels::group::frame::TWO_SHOT_REDUCES.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let reduces_before = two_shot_reduces();
     if twins.two_shot {
         executor::set_exchange_for_a_test(
             text.model.0.raw,
@@ -277,10 +281,20 @@ fn twin_rows_under(
         );
     }
     assert_eq!(held, STEPS);
+    // the road forced is the road taken: two-shot cut where it was forced on a group past a pair (unforced, the
+    // measured choice may take either)
+    let reduces = two_shot_reduces() - reduces_before;
     println!(
-        "exchange group={group:?} f32={exact} two_shot={} steps={STEPS} lone_rows_digest={digest:016x}",
+        "exchange group={group:?} f32={exact} two_shot={} two_shot_reduces={reduces} steps={STEPS} \
+         lone_rows_digest={digest:016x}",
         twins.two_shot
     );
+    if twins.two_shot && group.ranks() > 2 {
+        assert!(
+            reduces > 0,
+            "{group:?}: two-shot was forced and no all-reduce took it"
+        );
+    }
     if let Some(golden) = twins.digest {
         assert_eq!(
             digest, golden,
