@@ -126,9 +126,9 @@ struct Gemma4Layer {
 struct Gemma4Kernels {
     _modules: Vec<Arc<LoadedModule>>,
     quantize: Function,
-    /// The `Q4_0` products of up to eight tokens by `(tokens, width, rows)`, and past them the dense engine's tile
-    /// products ([`kquant_gemm::q40_gemm`]) by their tiling `(row_tiles, groups)`: each of [`super::Q40_TILINGS`], on the
-    /// card's target.
+    /// The `Q4_0` products of up to eight tokens by `(tokens, width, rows)`, and the dense engine's tile products
+    /// ([`kquant_gemm::q40_gemm`]) by their tiling `(row_tiles, groups)`: each of [`super::Q40_TILINGS`], on the card's
+    /// target.
     gemv: BTreeMap<(u32, u32, u32), Function>,
     tiles: Vec<((u32, usize), Function)>,
     target: Target,
@@ -270,11 +270,28 @@ impl Gemma4Part {
     }
 
     /// The `Q4_0` product of `matrix` by the quantised rows of the step's codes into `out`, `m` tokens: the matrix-vector
-    /// build of up to eight tokens, or the dense engine's tile product at the tiling [`super::q40_tiling`] picks, the same
-    /// bits either way.
+    /// build of up to eight tokens, or the dense engine's tile product at the tiling [`super::q40_decode_tiling`] or
+    /// past eight tokens [`super::q40_tiling`] picks, the same bits either way.
     fn product(&self, matrix: &Q4Matrix, out: &DeviceBuffer, m: u32, stream: &Stream) -> R<()> {
         let b = &self.buffers;
-        let (function, config) = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
+        let target = self.kernels.target;
+        let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
+            super::q40_decode_tiling(target, matrix.k, matrix.n, m)
+        } else {
+            Some(super::q40_tiling(target, matrix.n, m))
+        };
+        let (function, config) = if let Some(tiling) = tiling {
+            (
+                &self
+                    .kernels
+                    .tiles
+                    .iter()
+                    .find(|(loaded, _)| *loaded == tiling)
+                    .ok_or("a Q4_0 tiling the program did not load")?
+                    .1,
+                kquant_gemm::product_launch_config(matrix.k, matrix.n, m, tiling.0, tiling.1).ok(),
+            )
+        } else {
             let (width, rows) = (
                 q4_0_gemm::gemv_width(matrix.k),
                 q4_0_gemm::gemv_rows(matrix.k, m),
@@ -285,18 +302,6 @@ impl Gemma4Part {
                     .get(&(m, width, rows))
                     .ok_or("a Q4_0 product the program did not load")?,
                 q4_0_gemm::gemv_launch_config(matrix.k, matrix.n, m, m, width, rows),
-            )
-        } else {
-            let tiling = super::q40_tiling(self.kernels.target, matrix.n, m);
-            (
-                &self
-                    .kernels
-                    .tiles
-                    .iter()
-                    .find(|(loaded, _)| *loaded == tiling)
-                    .ok_or("a Q4_0 tiling the program did not load")?
-                    .1,
-                kquant_gemm::product_launch_config(matrix.k, matrix.n, m, tiling.0, tiling.1).ok(),
             )
         };
         let config = config.ok_or("a Q4_0 product's launch")?;
@@ -1380,6 +1385,9 @@ impl Gemma4Kernels {
             }
             for matrix in matrices {
                 for tokens in 1..=q4_0_gemm::GEMV_MOST_TOKENS {
+                    if super::q40_decode_tiling(t, matrix.k, matrix.n, tokens).is_some() {
+                        continue;
+                    }
                     let build = (
                         tokens,
                         q4_0_gemm::gemv_width(matrix.k),

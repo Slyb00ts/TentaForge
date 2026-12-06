@@ -1,8 +1,8 @@
 // =============================================================================
 // File: q4_0_product_timing.rs
 // Description: Times the Q4_0 products on Gemma 4 E2B's weight shapes (or the shapes the arguments name): the dense engine's
-//              tile product (`kquant_gemm::q40_gemm`) at each tiling asked for (the engine's choice, `dense::q40_tiling`,
-//              marked), as integer operations a second and against the card's dense int8 peak, the matrix-vector product at
+//              tile product (`kquant_gemm::q40_gemm`) at each tiling asked for (the engine's choice, `dense::q40_tiling` and
+//              at eight tokens or fewer `dense::q40_decode_tiling`, marked), as integer operations a second and against the card's dense int8 peak, the matrix-vector product at
 //              up to eight tokens (the engine's rows), and the activation quantiser (`q4_0_quantize_f32`) of each width.
 //              The activations are random values the card's quantiser turns into codes and records, so every product reads
 //              records the definition holds; each product's outputs get an FNV digest, so two builds are compared bit for
@@ -260,6 +260,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let ops = 2.0 * f64::from(n) * f64::from(k) * f64::from(m);
             let mut runs: Vec<(String, &Function, LaunchConfig)> = Vec::new();
+            let chosen = if m <= GEMV_MOST_TOKENS {
+                tenta_backend_nvidia::dense::q40_decode_tiling(target, k, n, m)
+            } else {
+                Some(tenta_backend_nvidia::dense::q40_tiling(target, n, m))
+            };
             if m <= GEMV_MOST_TOKENS {
                 let (width, rows) = (gemv_width(k), gemv_rows(k, m));
                 if let std::collections::hash_map::Entry::Vacant(slot) =
@@ -269,16 +274,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let config = gemv_launch_config(k, n, m, m, width, rows).ok_or("gemv launch")?;
                 runs.push((
-                    format!("gemv_t{m}_w{width}_r{rows}*"),
+                    format!(
+                        "gemv_t{m}_w{width}_r{rows}{}",
+                        if chosen.is_none() { "*" } else { "" }
+                    ),
                     &gemv[&(m, width, rows)].1,
                     config,
                 ));
             }
-            let chosen = tenta_backend_nvidia::dense::q40_tiling(target, n, m);
             for (&(row_tiles, groups), (_, function)) in tilings.iter().zip(&tiles) {
                 let config = product_launch_config(k, n, m, row_tiles, groups)
                     .map_err(|refusal| format!("{refusal:?}"))?;
-                let mark = if m > GEMV_MOST_TOKENS && (row_tiles, groups) == chosen {
+                let mark = if chosen == Some((row_tiles, groups)) {
                     "*"
                 } else {
                     ""

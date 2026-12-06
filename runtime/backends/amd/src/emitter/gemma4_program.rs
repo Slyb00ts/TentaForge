@@ -73,6 +73,9 @@ pub(crate) enum Gemma4Kernel {
     Q6,
     Q6T32,
     Q6T16,
+    /// The dense engine's `Q6_K` product of a one-row pass (token zero of the sixteen-token tile): the head of a
+    /// lone decode row.
+    Q6T1c,
     /// The dense engine's `F16` products at its three tiles: the per-layer model projection.
     F16,
     F16T32,
@@ -111,7 +114,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 29] = [
+    pub(crate) const ALL: [Self; 30] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -120,6 +123,7 @@ impl Gemma4Kernel {
         Self::Q6,
         Self::Q6T32,
         Self::Q6T16,
+        Self::Q6T1c,
         Self::F16,
         Self::F16T32,
         Self::F16T16,
@@ -158,6 +162,7 @@ impl Gemma4Kernel {
             Self::Q6 => Program::Q6GemmF16,
             Self::Q6T32 => Program::Q6GemmF16T32,
             Self::Q6T16 => Program::Q6GemmF16T16,
+            Self::Q6T1c => Program::Q6GemmF16T1c,
             Self::F16 => Program::F16GemmF16,
             Self::F16T32 => Program::F16GemmF16T32,
             Self::F16T16 => Program::F16GemmF16T16,
@@ -211,6 +216,7 @@ impl Gemma4Kernel {
             Self::Q6 => super::Q6GemmF16KernelIr::V1.kernarg_bytes,
             Self::Q6T32 => super::Q6GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::Q6T16 => super::Q6GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::Q6T1c => super::Q6GemmF16T1cKernelIr::V1.kernarg_bytes,
             Self::F16 => super::F16GemmF16KernelIr::V1.kernarg_bytes,
             Self::F16T32 => super::F16GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::F16T16 => super::F16GemmF16T16KernelIr::V1.kernarg_bytes,

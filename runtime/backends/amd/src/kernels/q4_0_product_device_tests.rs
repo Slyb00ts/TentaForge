@@ -13,7 +13,7 @@
 //! same matrix steps whatever the pass's width.
 
 use super::gemm::half_bits;
-use super::product::{Product, batch_width, matrix_product};
+use super::product::{Product, batch_width, matrix_product, q6_tile_column};
 use super::program::{Dispatch, Program};
 use super::qwen::{DispatchRunner, gemm_arguments, half_arguments, sliced_workgroups};
 use super::resident::{Kind, Plane, kernel_block_bytes};
@@ -23,7 +23,7 @@ use crate::memory::MemoryBuffer;
 const WIDEST: usize = 128;
 
 /// Gemma 4 E2B's `Q4_0` and `F16` products: (name, encoding, output rows, input columns).
-const SHAPES: [(&str, Kind, usize, usize); 9] = [
+const SHAPES: [(&str, Kind, usize, usize); 10] = [
     ("sliding query", Kind::Q40, 2_048, 1_536),
     ("key", Kind::Q40, 256, 1_536),
     ("full attention key", Kind::Q40, 512, 1_536),
@@ -33,6 +33,9 @@ const SHAPES: [(&str, Kind, usize, usize); 9] = [
     ("shared down", Kind::Q40, 1_536, 12_288),
     ("per-layer branch projection", Kind::Q40, 1_536, 256),
     ("per-layer model projection", Kind::F16, 8_960, 1_536),
+    // the 12B's sliding query: fifteen 256-column steps, an odd count past one, so the one-row form's walk a step
+    // ahead ends on the register set it started on
+    ("12b sliding query", Kind::Q40, 4_096, 3_840),
 ];
 
 fn mix(seed: u64, index: usize) -> u64 {
@@ -179,8 +182,8 @@ fn tiles_of(kind: Kind) -> [(Program, usize, usize); 3] {
 
 /// **Every tile answers a row's bits, alone and in every wider pass, within 2^-16 of the sum of the
 /// terms' magnitudes of the exact reference** (the weights and activations the operand holds, summed
-/// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's eight `Q4_0` shapes and
-/// its `F16` one at one token and 16, 32, 64 and 128 through the product table, each pass's rows the
+/// in `f64`; what is left is the matrix unit's binary32 sums): Gemma 4 E2B's eight `Q4_0` shapes,
+/// the 12B's sliding query (fifteen column steps) and E2B's `F16` one at one token and 16, 32, 64 and 128 through the product table, each pass's rows the
 /// bits of a pass of the engine's wave (256 tokens). **And the three tiles answer one another's bits
 /// at the wave's width**: `T16`, `T32` and the wide tile, each forced over the 256 tokens, answer the
 /// table's pass — which is what lets the table choose a `Q4_0` plane's tile by its shape
@@ -316,8 +319,9 @@ fn q6_k_plane_bytes(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
 
 /// **The head answers a row's bits whatever the number of rows read** (the review of lever 3, 2026-12-03):
 /// the engine hands the head `batch_width` of the rows a wave reads, so one read row runs `Q6GemmF16T16`,
-/// seventeen to thirty-two `Q6GemmF16T32` and thirty-three or more the wide tile. Over Gemma 4 E2B's
-/// 262,144×1,536 head, every row read at 1, 16, 17, 32, 33 and 128 rows is the bits of that row read alone.
+/// seventeen to thirty-two `Q6GemmF16T32` and thirty-three or more the wide tile, and a lone decode row runs
+/// `q6_tile_column` (`Q6GemmF16T1c`, 2026-12-06). Over Gemma 4 E2B's 262,144×1,536 head, every row read at 1, 16,
+/// 17, 32, 33 and 128 rows, and the one-row form's row, is the bits of that row read alone.
 /// Were they to differ, the head would have to run one tile for every count.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
@@ -381,6 +385,19 @@ fn the_heads_rows_are_their_bits_alone_at_every_count_read() {
         println!("gemma4_head read={read} program={program:?} differing={differing}");
         assert_eq!(differing, 0, "{read} rows read through {program:?}");
     }
+    // a lone decode row's head: the tile's column zero through the one-row form, against the row read alone
+    let column = q6_tile_column(plane, weights.va(), output.va(), tile.va())
+        .expect("a row-major Q6_K plane of whole workgroups has its one-row form");
+    let program = column.program;
+    runner.submit(&[column]).expect("the pass runs");
+    let got = output.read_f32(0, rows).expect("read");
+    let differing = got
+        .iter()
+        .zip(&alone[..rows])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!("gemma4_head read=1 program={program:?} differing={differing}");
+    assert_eq!(differing, 0, "one row read through {program:?}");
 }
 
 /// **The one-row `Q4_0` product's time over Gemma 4 12B's and 31B's decode shapes** (a diagnostic, never a gate): each

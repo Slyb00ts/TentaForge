@@ -91,9 +91,9 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         })
         .collect();
     let mut draw = Draw(0x2545_f491);
-    // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, and
-    // ragged ones around the tiles
-    let shapes: [(usize, usize, usize); 17] = [
+    // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, E4B's
+    // key and down at six tokens, and ragged ones around the tiles
+    let shapes: [(usize, usize, usize); 19] = [
         (2048, 1536, 1),
         (256, 1536, 3),
         (1536, 2048, 8),
@@ -101,6 +101,8 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         (1536, 12288, 2),
         (256, 1536, 7),
         (1536, 256, 4),
+        (512, 2560, 6),
+        (2560, 10240, 6),
         (4096, 1536, 523),
         (1536, 4096, 65),
         (12288, 1536, 130),

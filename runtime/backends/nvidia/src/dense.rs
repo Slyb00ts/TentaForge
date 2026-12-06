@@ -90,9 +90,57 @@ const Q40_PROMPT_TILING: (u32, usize) = (4, 8);
 /// The `Q4_0` product's token count above which it takes [`Q40_PROMPT_TILING`].
 const Q40_PROMPT_ROWS: u32 = 512;
 
-/// Every tiling [`q40_tiling`] answers, the `Q4_0` tiles Gemma 4's program loads: the rule's past eight tokens (the one-warp
-/// tiling is a product of eight tokens or fewer, which the matrix-vector build runs) and [`Q40_PROMPT_TILING`].
+/// Every tiling [`q40_tiling`] and [`q40_decode_tiling`] answer, the `Q4_0` tiles Gemma 4's program loads: the rules'
+/// (the one-warp tiling is a product of eight tokens or fewer, which the matrix-vector build or `(2, 1)` runs) and
+/// [`Q40_PROMPT_TILING`].
 pub(crate) const Q40_TILINGS: [(u32, usize); 4] = [(2, 1), (4, 2), (4, 4), Q40_PROMPT_TILING];
+
+/// **From how many tokens a `Q4_0` product of eight tokens or fewer takes the tile product on a card** instead of the
+/// matrix-vector build ([`q40_decode_tiling`]): `short`, a product of at most `narrow_rows` rows or whose contraction is
+/// at most five quarters of its rows; `long`, one whose contraction is at most twice its rows. A wider product of a
+/// longer contraction keeps the matrix-vector build.
+#[derive(Clone, Copy)]
+struct Q40DecodeTiles {
+    narrow_rows: u32,
+    short: u32,
+    long: u32,
+}
+
+/// [`Q40DecodeTiles`] of each target: sm_86 alone was measured.
+const fn q40_decode_tiles(target: Target) -> Option<Q40DecodeTiles> {
+    match target {
+        Target::Sm86 => Some(Q40DecodeTiles {
+            narrow_rows: 1024,
+            short: 2,
+            long: 3,
+        }),
+        _ => None,
+    }
+}
+
+/// **The tiling a `Q4_0` product of `k` columns by `n` rows for `m` tokens (eight or fewer) takes on `target`**: the
+/// two-warp tiling `(2, 1)` from [`q40_decode_tiles`]'s token count, `None` for the matrix-vector build. The two answer
+/// the same bits. On an RTX 3090 (diagnostic, `examples/q4_0_product_timing.rs`, the matrix-vector product against
+/// `(2, 1)` in us): 2560 -> 10240 at two tokens 28.3 -> 21.9, eight 35.5 -> 23.7; 2560 -> 2048 at two 8.3 -> 6.9;
+/// 2560 -> 1024 at eight 9.5 -> 6.0, two 8.1 -> 5.9; 2560 -> 256 at two 7.8 -> 5.5; a longer contraction from three
+/// tokens, 2048 -> 1536 at two 5.5 both, three
+/// 6.0 -> 5.5, 4096 -> 2560 at two 10.0 -> 10.6, three 11.7 -> 10.9; not 10240 -> 2560, eight 26.9 -> 27.4; not one
+/// token, 2560 -> 10240 20.1 -> 21.8
+/// (`evidence/TF-P02-104/nvidia-decode-products-20261206.md`).
+#[must_use]
+pub const fn q40_decode_tiling(target: Target, k: u32, n: u32, m: u32) -> Option<(u32, usize)> {
+    let Some(cut) = q40_decode_tiles(target) else {
+        return None;
+    };
+    let from = if n <= cut.narrow_rows || 4 * k <= 5 * n {
+        cut.short
+    } else if k <= 2 * n {
+        cut.long
+    } else {
+        return None;
+    };
+    if m >= from { Some((2, 1)) } else { None }
+}
 
 /// **The tiling a `Q4_0` tile product of `n` rows for `m` tokens (more than eight) takes on `target`**: [`dense_tiling`]'s,
 /// and [`Q40_PROMPT_TILING`] above [`Q40_PROMPT_ROWS`] tokens. Gemma 4's program launches it, and the timing example marks
@@ -3231,6 +3279,74 @@ mod tests {
         assert!(empty.check().is_err());
     }
 
+    /// **A Gemma 4 `Q4_0` product of eight tokens or fewer takes the two-warp tile on sm_86** from two tokens where it has
+    /// at most 1,024 rows or its contraction is at most five quarters of its rows, and from three where its contraction
+    /// is at most twice its rows; a wider product of a longer contraction, one token and every other card keep the
+    /// matrix-vector build.
+    ///
+    /// **Mutation.** Take the tile at one token, or for E4B's `ffn_down` (10240 -> 2560): a row fails.
+    #[test]
+    fn a_gemma_decode_product_takes_the_tile_where_it_was_measured_faster() {
+        // (k, n): E4B's gate, query, key and input gate, E2B's query and input gate, E4B's output; then E4B's wide
+        // output and E2B's output; then E4B's and E2B's down
+        for m in 2..=8 {
+            for (k, n) in [
+                (2560, 10240),
+                (2560, 2048),
+                (2560, 512),
+                (2560, 256),
+                (1536, 2048),
+                (1536, 256),
+                (2048, 2560),
+            ] {
+                assert_eq!(
+                    q40_decode_tiling(Target::Sm86, k, n, m),
+                    Some((2, 1)),
+                    "{k}x{n} m={m}"
+                );
+            }
+        }
+        assert_eq!(q40_decode_tiling(Target::Sm86, 4096, 2560, 2), None);
+        assert_eq!(q40_decode_tiling(Target::Sm86, 2048, 1536, 2), None);
+        for m in 3..=8 {
+            assert_eq!(
+                q40_decode_tiling(Target::Sm86, 4096, 2560, m),
+                Some((2, 1)),
+                "m={m}"
+            );
+            assert_eq!(
+                q40_decode_tiling(Target::Sm86, 2048, 1536, m),
+                Some((2, 1)),
+                "m={m}"
+            );
+        }
+        for m in 1..=8 {
+            assert_eq!(
+                q40_decode_tiling(Target::Sm86, 10240, 2560, m),
+                None,
+                "m={m}"
+            );
+            assert_eq!(
+                q40_decode_tiling(Target::Sm86, 6144, 1536, m),
+                None,
+                "m={m}"
+            );
+            assert_eq!(
+                q40_decode_tiling(Target::Sm89, 2560, 10240, m),
+                None,
+                "m={m}"
+            );
+            assert_eq!(
+                q40_decode_tiling(Target::Sm121a, 2560, 10240, m),
+                None,
+                "m={m}"
+            );
+        }
+        for (k, n) in [(2560, 10240), (2560, 512), (256, 2560)] {
+            assert_eq!(q40_decode_tiling(Target::Sm86, k, n, 1), None, "{k}x{n}");
+        }
+    }
+
     /// The narrow decode products (keys and values, 1024 rows) take the chained kernel up to sixteen tokens and two
     /// one-group warps a block up to 32; 4096 rows two warps a block; the wide ones and every product past 32 tokens
     /// keep the measured tiling.
@@ -3318,6 +3434,15 @@ mod tests {
                         "{target:?} n={n} m={m}: {tiling:?}"
                     );
                     taken.insert(tiling);
+                }
+            }
+        }
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for (k, n) in [(2560, 10240), (2560, 512), (4096, 2560), (1536, 2048)] {
+                for m in 1..=8 {
+                    if let Some(tiling) = q40_decode_tiling(target, k, n, m) {
+                        assert!(Q40_TILINGS.contains(&tiling), "{target:?} {k}x{n} m={m}");
+                    }
                 }
             }
         }

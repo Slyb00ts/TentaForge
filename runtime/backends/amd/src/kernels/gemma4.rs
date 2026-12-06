@@ -28,7 +28,7 @@
 //! The soft-cap is the pick's, not the engine's: the engine answers the raw head, as the oracle does.
 
 use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP, dense_geometry_of};
-use super::product::{Product, batch_width, matrix_product};
+use super::product::{Product, batch_width, matrix_product, q6_tile_column};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
 use super::resident::{Kind, kernel_block_bytes};
@@ -1673,9 +1673,21 @@ impl Gemma4Engine {
     /// [`Self::tile`] wrote, dispatched over the pass's width ([`batch_width`]): a row's bits are one column of the
     /// same matrix steps whatever the width, and no width takes another definition (a single row is a sixteen-row
     /// tile's column). A one-row pass over a `Q4_0` plane names one token, so the table hands it the tile's program
-    /// over token zero (`Q40GemmF16T1c`, the same matrix steps); every other plane's single row is the tile's.
+    /// over token zero (`Q40GemmF16T1c`, the same matrix steps), and a one-row pass over the `Q6_K` head runs
+    /// [`q6_tile_column`] (`Q6GemmF16T1c`, the same); an `F16` plane's single row is the tile's.
     fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
         let dense = plane.dense();
+        let weights = self.weights.card + plane.offset;
+        let column = if rows == 1 {
+            q6_tile_column(dense, weights, out, self.scratch.tile.va())
+        } else {
+            None
+        };
+        if let Some(dispatch) = column {
+            self.runner
+                .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
+            return self.dense(&dispatch);
+        }
         let tokens = if rows == 1 && dense.kind == Kind::Q40 {
             1
         } else {
@@ -1683,7 +1695,7 @@ impl Gemma4Engine {
         };
         let dispatch = matrix_product(Product {
             plane: dense,
-            weights: self.weights.card + plane.offset,
+            weights,
             scales: 0,
             output: out,
             activation: self.scratch.tile.va(),
