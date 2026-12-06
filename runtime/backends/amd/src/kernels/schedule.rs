@@ -7258,7 +7258,7 @@ pub(crate) fn cached_place(
     let facts = if shape.recurrence.is_some() {
         tensor::attention_facts(shape)
     } else {
-        crate::kernels::chunk::dense_facts(shape.layers, shape.query_heads)
+        crate::kernels::chunk::dense_facts(shape.layers, shape.query_heads, shape.kv_layout)
     };
     tenta_tensor_parallel::residency::attention_split(
         &facts,
@@ -31158,6 +31158,33 @@ mod trailing_row_copies_tests {
 #[cfg(test)]
 mod attention_residency_tests {
     use super::*;
+
+    /// **A Gemma 4 shape is placed as the host reads it** (the a2 review's M2): the dense facts carry its layer kinds,
+    /// so the group rule keeps its attention whole: the cut never splits its cache, and a split asked anyway is refused
+    /// rather than placed by Bielik's figures; Bielik's shape keeps its key-head place.
+    ///
+    /// **Mutation caught:** `dense_facts` dropping the shape's layout (a Gemma 4 card placed by eight key heads of 128).
+    #[test]
+    fn a_gemma4_shape_takes_no_place_by_the_dense_figures() {
+        let group = crate::kernels::group::TensorRank::new(0, 2).unwrap();
+        for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().unwrap() {
+            assert!(shape.kv_layout.is_some());
+            // the cut never splits it, and a split asked anyway is refused, never placed
+            assert!(
+                !tensor_cache_split(
+                    &shape,
+                    AttentionForm::CAUSAL,
+                    crate::kernels::catalogue::CacheStreams::HALF,
+                    2,
+                )
+                .unwrap_or(false)
+            );
+            assert!(cached_place(&shape, Some(group), true).is_err());
+            assert_eq!(cached_place(&shape, Some(group), false).unwrap(), None);
+        }
+        let bielik = tenta_execution_artifact::dense_native_shapes()[0];
+        assert!(cached_place(&bielik, Some(group), true).unwrap().is_some());
+    }
 
     fn qwen38() -> (ModelShape, RecurrenceShape) {
         let recurrence = RecurrenceShape {

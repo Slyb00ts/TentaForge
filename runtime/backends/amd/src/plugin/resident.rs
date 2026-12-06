@@ -13382,7 +13382,11 @@ mod tests {
         let whole = load.emulated_pool_bytes(0, 2, false).unwrap();
         assert_eq!(whole % 8, 0);
         let model_shape = super::super::placement::shape_of(&load.snapshot.shape).expect("a shape");
-        let facts = crate::kernels::chunk::dense_facts(model_shape.layers, model_shape.query_heads);
+        let facts = crate::kernels::chunk::dense_facts(
+            model_shape.layers,
+            model_shape.query_heads,
+            model_shape.kv_layout,
+        );
         for (ranks, eighths) in [
             (2, vec![4_u64, 4]),
             (3, vec![2, 3, 3]),

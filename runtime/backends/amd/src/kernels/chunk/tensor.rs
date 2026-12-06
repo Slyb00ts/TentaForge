@@ -341,11 +341,18 @@ const fn attention_output_splits(ranks: usize) -> bool {
 
 /// **The shape facts the residency rule reads of the dense engine's model**: thirty-two query heads
 /// of a hundred and twenty-eight over eight key heads (`HIDDEN` and `KV_ELEMENTS`, which the engine
-/// admits a model against), `layers` of them, no recurrence.
+/// admits a model against), `layers` of them, no recurrence, and the shape's `layer_kinds` (ABI 75): a shape that
+/// names two attention kinds (Gemma 4) is held whole by the group rule, as the host's residency reads it (the a2
+/// review's M2), never split by these figures. The engine's own constructors, which run these figures alone (Gemma 4's
+/// engine, `with_gemma4`, cuts no group or stage), pass `None`.
 #[must_use]
-pub(crate) const fn dense_facts(layers: usize, query_heads: usize) -> ShapeFacts {
+pub(crate) const fn dense_facts(
+    layers: usize,
+    query_heads: usize,
+    layer_kinds: Option<tenta_core_types::KvLayout>,
+) -> ShapeFacts {
     ShapeFacts {
-        layer_kinds: None,
+        layer_kinds,
         engine: ShardEngine::Dense,
         layers,
         query_heads,
@@ -619,7 +626,7 @@ impl NativePrefillEngine {
         let model = shard_model(
             &layers,
             window.arena,
-            dense_facts(layers.len(), self.query_heads),
+            dense_facts(layers.len(), self.query_heads, None),
         );
         // **This card's heads** (slice S24-7b): the cut chose them with its cache; a share of the
         // key heads is cut out of the attention's planes below, the whole model reads them whole
@@ -1027,7 +1034,7 @@ impl NativePrefillEngine {
         }
         let narrow = self.cache.keeps_attention_whole();
         match tenta_tensor_parallel::residency::attention_split(
-            &dense_facts(self.resident_layers(), self.query_heads),
+            &dense_facts(self.resident_layers(), self.query_heads, None),
             ranks,
             AttentionInputs::of_cache(narrow, self.cache.fp8_keys),
         ) {
@@ -1772,7 +1779,7 @@ mod bank_tests {
     /// lands on the attended rows its receiver has not yet read.
     #[test]
     fn no_dense_slot_is_reused_before_its_read_is_ordered() {
-        let facts = dense_facts(40, 32);
+        let facts = dense_facts(40, 32, None);
         // past Bielik's eight key heads (ABI 24's groups of nine to thirty-two) the dense engine
         // keeps its attention whole by name, and the whole attention's cuts are checked below
         for ranks in 9..=crate::kernels::group::MAX_GROUP_CARDS {
@@ -1853,7 +1860,7 @@ mod bank_tests {
     /// handed one.
     #[test]
     fn a_dense_cards_attention_split_is_the_charged_one() {
-        let facts = dense_facts(40, 32);
+        let facts = dense_facts(40, 32, None);
         // past the eight key heads the dense engine's attention is whole (no dense grid)
         for ranks in 9..=crate::kernels::group::MAX_GROUP_CARDS {
             assert!(!dense_cache_split(&facts, ranks, false), "{ranks}");

@@ -3096,7 +3096,7 @@ mod tests {
             KV_BLOCK_POSITIONS as u64 * 2 * bielik.kv_elements as u64
         );
         let inputs = tenta_tensor_parallel::residency::AttentionInputs::default();
-        let facts = crate::kernels::chunk::dense_facts(bielik.layers, bielik.query_heads);
+        let facts = crate::kernels::chunk::dense_facts(bielik.layers, bielik.query_heads, None);
         assert!(crate::kernels::chunk::dense_cache_split(&facts, 2, false));
         assert_eq!(
             tenta_tensor_parallel::residency::cache_key_heads(&facts, 2, inputs),

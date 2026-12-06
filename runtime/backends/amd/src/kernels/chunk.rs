@@ -3911,7 +3911,7 @@ impl NativePrefillEngine {
         // group's slice): a rank reads its share of the key heads through the share's FP8
         // programs, over a cache row of its own key heads.
         let group = stage.as_ref().and_then(|cut| cut.tensor);
-        let facts = tensor::dense_facts(layers, query_heads);
+        let facts = tensor::dense_facts(layers, query_heads, None);
         let narrow = streams.keeps_attention_whole();
         let split =
             group.is_some_and(|group| tensor::dense_cache_split(&facts, group.ranks(), narrow));

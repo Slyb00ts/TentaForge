@@ -312,7 +312,12 @@ pub fn resident_dense_rank_engine(
     let group = super::group::TensorRank::new(rank, ranks)?;
     let starts = streaming_unit_starts(&dense_layer_planes(plan), &plan.arena_sources)?;
     let stage = super::tiers::StageWindow::of(&starts, 0..plan.layer_count, plan.arena_bytes)?;
-    let facts = super::chunk::dense_facts(plan.layer_count, plan.shape.query_heads);
+    let facts = super::chunk::dense_facts(
+        plan.layer_count,
+        plan.shape.query_heads,
+        // a dense plan's program shape is the one-kind geometry the engine admits
+        None,
+    );
     // the attention's shards where the group's cut splits it by key heads (ADR-0049 S24-7b)
     let attention = super::chunk::dense_cache_split(&facts, ranks, false);
     let window = super::chunk::tensor_shard_window(&stage, &plan.layers, facts, group, attention)?;
