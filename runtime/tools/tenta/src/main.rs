@@ -27826,7 +27826,10 @@ mod ",
         slope: std::cell::Cell<Option<(u64, u64)>>,
         /// The host's RAM ceiling as the plan reads it; `None`: none held.
         ram: Option<memory_ceiling::RamState>,
-        /// The host's available memory as the plan reads it; `None`: this machine's own reading.
+        /// The host's available memory as the plan reads it; `None`: the figure the fixture states elsewhere, the RAM
+        /// ceiling's reading at the start or else the device ceiling's available memory, never this machine's own (a test
+        /// answers the same on every host: the AMD box's 48 GB refused four fixtures stated at 96 to 121 GB, the review of
+        /// b0df97713's charge).
         host_free: Option<u64>,
         /// The drafter's sealed image still in host memory.
         image: std::cell::Cell<u64>,
@@ -27972,10 +27975,17 @@ mod ",
             self.ram
         }
         fn host_memory(&self) -> tenta_serving::placement::SystemMemory {
-            self.host_free.map_or_else(
-                tenta_serving::placement::SystemMemory::read,
-                tenta_serving::placement::SystemMemory::from_os_available,
-            )
+            let stated = self
+                .host_free
+                .or_else(|| {
+                    self.ram
+                        .as_ref()
+                        .map(|ram| ram.figures().0)
+                        .filter(|available| *available > 0)
+                })
+                .or_else(|| self.ceiling.map(|(_, _, available, _, _)| available))
+                .expect("a scripted host states its available memory: host_free, the RAM ceiling or the device ceiling");
+            tenta_serving::placement::SystemMemory::from_os_available(stated)
         }
         fn drafter_image_in_flight(&self) -> u64 {
             self.image.get()

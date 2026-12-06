@@ -6,7 +6,7 @@
 //              (`tenta_pool_runtime::KvRows`) and its attention read there (the sliding layers through their window, the
 //              full layers' heads of 512 over every position), a full layer's values from its keys where the block says
 //              so, and the prefill skip past the last layer that owns keys and values.
-// Example: let engine = DenseEngine::from_gemma4(&card, &metadata, &weights, &constants, limits)?;
+// Example: let engine = DenseEngine::from_gemma4(&card, &metadata, &(&weights[..], &constants[..]), limits, false)?;
 // =============================================================================
 
 //! **The step** (`tenta_backend_cpu`'s Gemma 4 engine is the definition, ADR-0016 amendment of 2026-12-02, row 6): the
@@ -530,11 +530,40 @@ fn rows_view(buffer: &DeviceBuffer, row_bytes: u32, from: u32, count: u32) -> R<
     )
 }
 
+/// **Where a Gemma 4 image's bytes are read from**, one range at a time: span 0 the weights, span 1 the constants, each
+/// offset in its span. The sealed model's arena reads in place (`plugin::span::seal_engine`), so a load holds one tensor
+/// beside the arena and never a second copy of the weights (the GB10's 31B held 34.0 GiB of anonymous memory for its 17.6 GB of
+/// weights while the image was a whole read-back of the arena, 2026-12-06); a pair of slices reads in the tests.
+pub trait Gemma4Source {
+    /// Reads `into.len()` bytes of span `span` from `offset` into `into`.
+    ///
+    /// # Errors
+    ///
+    /// A span the image does not hold, or a range past its end.
+    fn read(&self, span: u32, offset: u64, into: &mut [u8]) -> R<()>;
+}
+
+impl Gemma4Source for (&[u8], &[u8]) {
+    fn read(&self, span: u32, offset: u64, into: &mut [u8]) -> R<()> {
+        let bytes = match span {
+            0 => self.0,
+            1 => self.1,
+            _ => return Err(EngineError(format!("a Gemma 4 image holds no span {span}"))),
+        };
+        let start = usize::try_from(offset).map_err(fail)?;
+        let held = start
+            .checked_add(into.len())
+            .and_then(|end| bytes.get(start..end))
+            .ok_or_else(|| EngineError(format!("a read past span {span}")))?;
+        into.copy_from_slice(held);
+        Ok(())
+    }
+}
+
 /// The rows of a Gemma 4 image, each held to its span, encoding and dimensions.
 struct Image<'a> {
     metadata: &'a ResidentMetadata,
-    weights: &'a [u8],
-    constants: &'a [u8],
+    source: &'a dyn Gemma4Source,
 }
 
 impl Image<'_> {
@@ -546,8 +575,9 @@ impl Image<'_> {
             .ok_or_else(|| EngineError(format!("the Gemma 4 image has no `{name}`")))
     }
 
-    /// The bytes of the matrix `name`: `rows` rows of `columns` columns in `encoding`, row-major in the weights span.
-    fn plane(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> R<&[u8]> {
+    /// The bytes of the matrix `name`, read on their own: `rows` rows of `columns` columns in `encoding`, row-major in the
+    /// weights span.
+    fn plane(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> R<Vec<u8>> {
         let source = self.source(name)?;
         let length = match encoding {
             Q4_0_SOURCE => rows * columns / 32 * Q4_0_BLOCK_BYTES,
@@ -559,7 +589,6 @@ impl Image<'_> {
                 )));
             }
         };
-        let start = usize::try_from(source.destination_offset).map_err(fail)?;
         if source.destination_span != 0
             || source.destination_encoding != encoding
             || source.destination_rows as usize != rows
@@ -572,15 +601,16 @@ impl Image<'_> {
                 "`{name}` is not {rows} rows of {columns} columns in encoding {encoding}, row-major in whole steps"
             )));
         }
-        self.weights
-            .get(start..start + length)
-            .ok_or_else(|| EngineError(format!("`{name}` lies outside the weights arena")))
+        let mut bytes = vec![0_u8; length];
+        self.source
+            .read(0, source.destination_offset, &mut bytes)
+            .map_err(|error| EngineError(format!("`{name}`: {error}")))?;
+        Ok(bytes)
     }
 
     /// The `F32` vector `name` of `count` values in the constants span.
     fn vector(&self, name: &str, count: usize) -> R<Vec<f32>> {
         let source = self.source(name)?;
-        let start = usize::try_from(source.destination_offset).map_err(fail)?;
         if source.destination_span != 1
             || source.destination_encoding != GEMMA4_F32
             || source.destination_length != (count * 4) as u64
@@ -589,10 +619,10 @@ impl Image<'_> {
                 "`{name}` is not {count} F32 values in the constants span"
             )));
         }
-        let bytes = self
-            .constants
-            .get(start..start + count * 4)
-            .ok_or_else(|| EngineError(format!("`{name}` lies past the constants span")))?;
+        let mut bytes = vec![0_u8; count * 4];
+        self.source
+            .read(1, source.destination_offset, &mut bytes)
+            .map_err(|error| EngineError(format!("`{name}`: {error}")))?;
         Ok(bytes
             .as_chunks::<4>()
             .0
@@ -610,7 +640,7 @@ impl Image<'_> {
     /// The `Q4_0` matrix `name` of `rows` rows of `columns` columns on the card, split for the product.
     fn q4_0(&self, card: &Arc<Card>, name: &str, rows: usize, columns: usize) -> R<Q4Matrix> {
         let plane = self.plane(name, Q4_0_SOURCE, rows, columns)?;
-        let (nibbles, scales) = q4_0_gemm::q4_0_split(plane, rows, columns)
+        let (nibbles, scales) = q4_0_gemm::q4_0_split(&plane, rows, columns)
             .ok_or_else(|| EngineError(format!("`{name}` is not whole Q4_0 blocks")))?;
         Ok(Q4Matrix {
             nibbles: held::upload_weight(card, &nibbles)?,
@@ -637,8 +667,8 @@ fn angle_table(frequencies: &[f64], positions: usize) -> Vec<f32> {
 }
 
 impl DenseEngine {
-    /// **Loads the Gemma 4 text image** (`metadata`, the weights span `weights` and the constants span `constants`, each
-    /// source where the image's metadata puts it) onto `card` with `limits`: the layers' `Q4_0` matrices split for the
+    /// **Loads the Gemma 4 text image** (`metadata`, its weights and constants spans read from `source` one tensor at a
+    /// time, each source where the image's metadata puts it) onto `card` with `limits`: the layers' `Q4_0` matrices split for the
     /// product, the word table interleaved once for the head and the gather, the per-layer table and projection as
     /// stored, the angle tables of every position the block table reaches, and a pair of pools a row of the pool's rows
     /// (`KvRows`): allocated whole, or under the one byte budget (`one_budget`, ABI 50) reserved whole with physical
@@ -654,8 +684,7 @@ impl DenseEngine {
     pub fn from_gemma4(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
-        weights: &[u8],
-        constants: &[u8],
+        source: &dyn Gemma4Source,
         limits: EngineLimits,
         one_budget: bool,
     ) -> R<Self> {
@@ -672,11 +701,7 @@ impl DenseEngine {
         block
             .admit()
             .map_err(|error| EngineError(format!("the Gemma 4 block: {error}")))?;
-        let image = Image {
-            metadata,
-            weights,
-            constants,
-        };
+        let image = Image { metadata, source };
         let (hidden, query_heads) = (block.hidden, block.query_heads);
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
         let size = |value: u32| value as usize;
@@ -816,8 +841,9 @@ impl DenseEngine {
             size(vocabulary),
             size(hidden),
         )?;
-        let interleaved = gemma4_head::q6_k_interleave(word_plane, size(vocabulary), size(hidden))
+        let interleaved = gemma4_head::q6_k_interleave(&word_plane, size(vocabulary), size(hidden))
             .ok_or("the word table is not whole Q6_K blocks of finite scales")?;
+        drop(word_plane);
         let word_table = held::upload_weight(card, &interleaved)?;
         drop(interleaved);
         let width = count * size(per_layer);
@@ -825,11 +851,11 @@ impl DenseEngine {
             Some(PerLayerWeights {
                 table: held::upload_weight(
                     card,
-                    image.plane(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, size(vocabulary), width)?,
+                    &image.plane(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, size(vocabulary), width)?,
                 )?,
                 projection: held::upload_weight(
                     card,
-                    image.plane(
+                    &image.plane(
                         "per_layer_model_proj.weight",
                         GEMMA4_F16,
                         width,
@@ -1966,5 +1992,26 @@ mod tests {
                 "{name} puts a table entry through a 32-bit product: {narrow:?}"
             );
         }
+    }
+
+    /// **An image source reads a range of its own span and nothing else**: a pair of slices answers the bytes of span 0
+    /// and span 1 at an offset, and refuses a third span, a range past its span's end and an offset whose end overflows.
+    ///
+    /// **Mutation.** Read span 1 from the weights: the constants' bytes come back wrong.
+    #[test]
+    fn an_image_source_reads_inside_its_own_span() {
+        use super::Gemma4Source;
+        let (weights, constants) = ([1_u8, 2, 3, 4, 5], [9_u8, 8, 7]);
+        let source: (&[u8], &[u8]) = (&weights, &constants);
+        let mut two = [0_u8; 2];
+        source.read(0, 3, &mut two).expect("the weights' last two");
+        assert_eq!(two, [4, 5]);
+        source
+            .read(1, 1, &mut two)
+            .expect("the constants' last two");
+        assert_eq!(two, [8, 7]);
+        assert!(source.read(1, 2, &mut two).is_err());
+        assert!(source.read(2, 0, &mut two).is_err());
+        assert!(source.read(0, u64::MAX, &mut two).is_err());
     }
 }

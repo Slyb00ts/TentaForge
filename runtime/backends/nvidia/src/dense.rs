@@ -53,6 +53,7 @@ use tenta_schedule::shared_kv::RowsRead;
 #[path = "dense_gemma4.rs"]
 mod gemma4;
 use gemma4::Gemma4Part;
+pub use gemma4::Gemma4Source;
 pub(crate) use gemma4::{
     GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };

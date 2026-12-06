@@ -1602,9 +1602,14 @@ mod tests {
             state_pages: 0,
             attention_accumulate: None,
         };
-        let mut engine =
-            DenseEngine::from_gemma4(&card, &metadata, &weights, &constants, limits, false)
-                .unwrap();
+        let mut engine = DenseEngine::from_gemma4(
+            &card,
+            &metadata,
+            &(&weights[..], &constants[..]),
+            limits,
+            false,
+        )
+        .unwrap();
         own_blocks(&mut engine, seats, blocks);
         let tokens =
             headless_chunks_answer_the_headed_bits(&mut engine, blocks, &prompt, chunk, decodes);

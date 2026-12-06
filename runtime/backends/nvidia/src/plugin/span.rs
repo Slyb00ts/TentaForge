@@ -637,6 +637,38 @@ fn links_of(figures: &[crate::tp::MeasuredPeerLink], host_ranks: &[usize]) -> Ve
     links
 }
 
+/// **A sealed arena read as a Gemma 4 image** (`crate::dense::Gemma4Source`): span 0 its weights span, span 1 its
+/// constants span, each range read in place through the arena's own `read_at` and held inside its span.
+struct SealedImage<'a, A: NvidiaArena> {
+    arena: &'a A,
+    spans: [(u64, u64); 2],
+}
+
+impl<A: NvidiaArena> crate::dense::Gemma4Source for SealedImage<'_, A> {
+    fn read(
+        &self,
+        span: u32,
+        offset: u64,
+        into: &mut [u8],
+    ) -> Result<(), crate::engine::EngineError> {
+        let (base, length) = *self.spans.get(span as usize).ok_or_else(|| {
+            crate::engine::EngineError(format!("a Gemma 4 image holds no span {span}"))
+        })?;
+        if offset
+            .checked_add(into.len() as u64)
+            .is_none_or(|end| end > length)
+        {
+            return Err(crate::engine::EngineError(format!(
+                "a read past span {span}"
+            )));
+        }
+        self.arena
+            .read_at(base + offset, into)
+            .map_err(|refusal| crate::engine::EngineError(format!("the sealed arena: {refusal:?}")))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 /// **The engine of a sealed model**: on `card` alone, or, when the load was spanned, a tensor group over `cards` (the
 /// host's list, rank zero `card`), its ranks placed on the cards by [`rank_order`] and named on standard error, each
 /// rank built from its shards of the sealed arena, held to its placement, and every link timed.
@@ -644,7 +676,6 @@ fn links_of(figures: &[crate::tp::MeasuredPeerLink], host_ranks: &[usize]) -> Ve
 /// # Errors
 /// What the engine refuses (crossing as `NotComputed` with its message), a rank that read another figure than its
 /// placement, or a driver refusal while timing the links.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_engine<A: NvidiaArena>(
     card: &Arc<Card>,
     cards: Option<&[Arc<Card>]>,
@@ -660,7 +691,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     let mut weights = ResidentWeights::of(sealed);
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
     // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02): one card, a
-    // half-precision pool, built from the sealed arena's two spans read back as the image the program reads (each source
+    // half-precision pool, built from the sealed arena's two spans, read in place one tensor at a time as the image the program reads (each source
     // at its destination offset in its span), its pool under the one byte budget where the plan names it
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
         if cards.is_some() {
@@ -673,19 +704,16 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
                 placement::GEMMA4_HALF_POOL.to_owned(),
             ));
         }
-        let span = |(base, length): (u64, u64)| -> NvidiaResult<Vec<u8>> {
-            let mut bytes =
-                vec![0_u8; usize::try_from(length).map_err(|_| NvidiaRefusal::TooLarge)?];
-            sealed.arena.read_at(base, &mut bytes)?;
-            Ok(bytes)
+        // (the image reads the sealed arena in place, one tensor at a time: a whole read-back of its weights span held a
+        // second copy of them beside the arena, 34.0 GiB of the GB10's host memory for the 31B's 17.6 GB, 2026-12-06)
+        let source = SealedImage {
+            arena: &sealed.arena,
+            spans: [sealed.weights_span, sealed.constants_span],
         };
-        let (image_weights, image_constants) =
-            (span(sealed.weights_span)?, span(sealed.constants_span)?);
         return crate::dense::DenseEngine::from_gemma4(
             card,
             &sealed.metadata,
-            &image_weights,
-            &image_constants,
+            &source,
             limits,
             one_budget,
         )

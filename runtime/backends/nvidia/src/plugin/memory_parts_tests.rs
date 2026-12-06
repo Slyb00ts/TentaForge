@@ -633,7 +633,11 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         attention_accumulate: None,
     };
     let mut engine = crate::dense::DenseEngine::from_gemma4(
-        &card, &metadata, &weights, &constants, limits, false,
+        &card,
+        &metadata,
+        &(&weights[..], &constants[..]),
+        limits,
+        false,
     )
     .expect("the program");
     let table: Vec<u32> = (0..u32::try_from(blocks).expect("blocks")).collect();

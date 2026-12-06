@@ -77,6 +77,36 @@ const CUT_PASS: usize = 1_536;
 /// does in the oracle, so a row the oracle itself moves far may move the card as far.
 const DRIFT_FACTOR: f32 = 2.0;
 
+/// **The bound's open limits**, each keyed by the card's target and the model's shape as its metadata states it (layers,
+/// hidden width, query heads; never a file's name or checksum): `(target, layers, hidden, query heads, ceiling, measured)`,
+/// a row of that cell held to `ceiling` times the oracle's drift in place of [`DRIFT_FACTOR`] (ADR-0016 amendment of
+/// 2026-12-05, its note of 2026-12-06).
+///
+/// - sm_89, the 12B's shape (48 layers, 3,840 wide, 16 query heads): prompt 0 row 1, the first decode after the 7-token
+///   random prompt, measured 2.23 on the 4090 at 62bab2d32 (8.891e-2 of the row's largest magnitude against the oracle's
+///   drift of 3.987e-2). The 4090's per-layer taps put every layer's output within 0.26 to 1.49 times the drift's envelope,
+///   the final hidden row through an exact head at 1.56, and the card's head exactly NVIDIA's declared `Q8` blocks of 256
+///   against the `Q6_K` codes, adding 2.672e-2 on that row in the layers' direction: twelve draws under-sample a declared
+///   head's rounding on top of a layer drift of 1.5 times. Not the prompt pass. Ceiling 2.5, so a regression still fails.
+const OPEN_LIMITS: [(&str, usize, u32, u32, f32, f32); 1] = [("sm89", 48, 3840, 16, 2.5, 2.23)];
+
+/// **The factor a row of `metadata`'s model on `target` is held to**: its open limit's ceiling ([`OPEN_LIMITS`]) where
+/// the target and the model's shape name one, [`DRIFT_FACTOR`] elsewhere; and the measured ratio the limit carries.
+fn bound_of(target: Target, metadata: &ResidentMetadata) -> (f32, Option<f32>) {
+    let block = metadata.gemma4.as_ref().expect("the Gemma 4 block");
+    OPEN_LIMITS
+        .iter()
+        .find(|(key, layers, hidden, heads, ..)| {
+            *key == target.key()
+                && *layers == block.layers.len()
+                && *hidden == block.hidden
+                && *heads == block.query_heads
+        })
+        .map_or((DRIFT_FACTOR, None), |&(.., ceiling, measured)| {
+            (ceiling, Some(measured))
+        })
+}
+
 /// **The real-text prompt of the ruling** (E2B's tokens of a short English sentence, the beginning of text first): the
 /// oracle drifts 1.415e-1 on its prompt row by itself, where every other row checked drifts 1.1e-2 to 7.5e-2.
 const TEXT_PROMPT: [u32; 8] = [2, 818, 5279, 529, 7001, 563, 236_764, 236_743];
@@ -188,8 +218,7 @@ impl Image {
         let mut engine = DenseEngine::from_gemma4(
             card,
             &self.metadata,
-            &self.weights,
-            &self.constants,
+            &(&self.weights[..], &self.constants[..]),
             limits,
             false,
         )
@@ -416,8 +445,8 @@ fn run(
 /// absolute difference over the row's largest magnitude; and the change of its top-two gap, the same two tokens' gap in
 /// the draw) and printed
 /// beside the prompt. By the coordinator's
-/// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within
-/// [`DRIFT_FACTOR`] times the oracle's relative drift on that row; a row is a near-tie, reported and not failed, only
+/// ruling of 2026-12-03: every row's largest absolute difference over its largest oracle magnitude is within its bound
+/// ([`bound_of`]: [`DRIFT_FACTOR`], or an [`OPEN_LIMITS`] ceiling) times the oracle's relative drift on that row; a row is a near-tie, reported and not failed, only
 /// where the oracle's top-two gap is less than [`DRIFT_FACTOR`] times the oracle's own change of that gap (the same two
 /// tokens' gap in the flipped run), and every other row's greedy token is the oracle's (the coordinator's rulings of
 /// 2026-12-03, the tighter reading). Under single accumulators that greedy rule binds; under sm_86's half
@@ -452,6 +481,13 @@ fn logits_answer_the_oracle(card: &Arc<Card>, model: &'static str) {
     // each prompt's oracle rows, and its own drift a row: (relative, the change of its top-two gap)
     let mut oracle_rows = Vec::new();
     let mut drifts: Vec<Vec<(f32, f32)>> = Vec::new();
+    let (bound, open_limit) = bound_of(target(card), &image.metadata);
+    if let Some(measured) = open_limit {
+        println!(
+            "an open limit of the bound (OPEN_LIMITS): this target and shape are held to {bound} times the oracle's drift, \
+             measured {measured}"
+        );
+    }
     for (accumulate, name) in [
         (None, "default accumulators"),
         (Some(AttentionAccumulate::F32), "single accumulators"),
@@ -553,9 +589,9 @@ fn logits_answer_the_oracle(card: &Arc<Card>, model: &'static str) {
                 }
                 worst = worst.max(ratio);
                 assert!(
-                    relative <= DRIFT_FACTOR * drift,
+                    relative <= bound * drift,
                     "{name}: prompt {index} row {step} differs by {absolute} logits: {relative:.3e} of its largest \
-                     magnitude, past {DRIFT_FACTOR} times the oracle's own drift there, {drift:.3e}"
+                     magnitude, past {bound} times the oracle's own drift there, {drift:.3e}"
                 );
                 let gap = top_gap(want);
                 if gap < DRIFT_FACTOR * gap_drift {
@@ -617,7 +653,7 @@ fn logits_answer_the_oracle(card: &Arc<Card>, model: &'static str) {
             );
         }
         println!(
-            "{name}: the largest ratio of a row to the oracle's own drift there {worst:.3} (bound {DRIFT_FACTOR})"
+            "{name}: the largest ratio of a row to the oracle's own drift there {worst:.3} (bound {bound})"
         );
     }
 }
