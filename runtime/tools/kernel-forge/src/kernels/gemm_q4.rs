@@ -639,6 +639,10 @@ fn write_format_columned(
     // products): the next step's headers land in a header bank of their own, decoded into the step's
     // scales and minimums once the step's loads have landed.
     let pipelined = (q4_0 && tile_column) || (format == Format::Q4K && flat);
+    assert!(
+        !pipelined || hoist,
+        "the walk a step ahead holds a whole step's weights: the hoisted form"
+    );
     let second = qh + 4 * ROW_TILES;
     // a `Q4_K` step's headers by register set, past the second set's weights
     let headers = |set: usize| second + 4 * bank_dwords * ROW_TILES + 4 * ROW_TILES * set;

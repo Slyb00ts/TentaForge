@@ -313,7 +313,8 @@ fn bielik_one_row_read_rates_past_the_cache() {
                 )
             })
             .collect();
-        // two products beside each other: the second under no barrier of its own
+        // two products beside each other: the second under no barrier of its own. Both write the same output
+        // (as every product here does): a diagnostic times the reads and never reads what was written.
         let beside: Vec<Dispatch> = (0..PASSES)
             .map(|pass| {
                 let mut dispatch = single(
