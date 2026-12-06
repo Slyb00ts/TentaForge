@@ -5101,20 +5101,28 @@ fn granule_mismatches(
 
 /// **One kernel-forge at a time in a checkout.** `--check` and `--emit` rewrite the shared sources under
 /// `backends/amd/asm`, so two runs at once had one assembler read a source the other was half-way through
-/// writing. Every run holds an exclusive lock on `kernel-forge.lock` in the build directory the binary
-/// lives in (`runtime/target`, the checkout's one build directory), released when the run ends.
+/// writing. Every run holds an exclusive lock on `.kernel-forge.lock` beside those sources (git-ignored), found
+/// from this crate's manifest directory at compile time, and releases it when the run ends; a run that has to
+/// wait says so.
 fn checkout_lock() -> io::Result<std::fs::File> {
-    let executable = std::env::current_exe()?;
-    let build = executable
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| io::Error::other("the binary lies in no build directory"))?;
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../backends/amd/asm/.kernel-forge.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(build.join("kernel-forge.lock"))?;
-    lock.lock()?;
+        .open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "kernel-forge: waiting for the kernel-forge lock ({})",
+                path.display()
+            );
+            lock.lock()?;
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
     Ok(lock)
 }
 
