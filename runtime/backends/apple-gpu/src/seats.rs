@@ -983,8 +983,9 @@ impl SeatPool {
     /// peak to the room under the ledger's lock, the room being the device's free bytes less every unbacked promise
     /// but this account's own hold ahead, since a re-cut's transient is over before the pool's own promised blocks
     /// are mapped. The ledger's condition for that leave (no other map of the account while the transient lives)
-    /// holds because an engine re-cuts one buffer set at a time, under its own `&mut`, and the only charge made
-    /// while the old buffers still live is the re-cut's own.
+    /// holds because an engine re-cuts one buffer set at a time, under its own `&mut`. **Asked before the map is
+    /// charged** ([`Self::plan_up`]): the device's room counts what the ledger backs, so a charge already made for
+    /// the map is counted twice, in the room and in the peak.
     pub(crate) fn past_device(&self, peak: u64, device_free: impl FnOnce() -> u64) -> Option<u64> {
         let budget = self.budget.as_ref()?;
         match budget.ledger.request_transient(0, 0, peak) {
@@ -1644,6 +1645,36 @@ impl SeatPool {
         self.sync_extents();
         // the promises' hold follows the cut: a growth drew it down, a cut gives it back
         let _ = self.hold_promises();
+        Ok(())
+    }
+
+    /// **A growth to `blocks` held to the device's room before anything is charged** (the engines' upward re-cut, plan
+    /// 3.5): the new buffers are cut while the old ones live, so their whole bytes are the peak, asked of the room as the
+    /// device stands, the old buffers backed and the growth not yet. Refused [`AppleRefusal::PoolShrunk`] with the budget
+    /// told the growth was refused ([`Self::refuse_map`]). Nothing is charged here: the caller then commits
+    /// ([`Self::commit`], which asks the budget).
+    ///
+    /// **Asked before the charge, never after it** (the Mac's Gemma 4 12B at 122K, 2026-12-06): the device's room
+    /// counts what the ledger has backed (`MetalRoom::reported`), so a growth already committed was counted twice, in
+    /// the room and in the peak. A 40.9 GB growth was refused with 26.1 GB said free where the room read 66.0 GB,
+    /// `P_effective` fell to 38.8 GB, the next recovery read the room as it was and gave the 32.4 GB back, and the
+    /// request was refused 400 never fits after 143 s.
+    pub(crate) fn plan_up(
+        &mut self,
+        blocks: usize,
+        device_free: impl Fn() -> u64,
+    ) -> AppleResult<()> {
+        let Some((buffers, page, caches)) = self
+            .budget
+            .as_ref()
+            .map(|budget| (budget.cache_buffers, budget.ledger.granule(), budget.caches))
+        else {
+            return Ok(());
+        };
+        let peak = self.cache_bytes_at(blocks, buffers, page)?;
+        if let Some(can_give) = self.past_device(peak, &device_free) {
+            return Err(self.refuse_map(peak.saturating_sub(caches), can_give));
+        }
         Ok(())
     }
 
@@ -3073,6 +3104,77 @@ mod tests {
         assert_eq!(pool.reserve(1, 200 * 16).expect("an answer"), short);
         assert_eq!(record(), "records-short bytes=4718592 need=room");
         crate::reason::carry_word(None);
+    }
+
+    /// **A growth is held to the device's room before it is charged, and a refused one leaves `P_effective` where a
+    /// recovery reads it** ([`SeatPool::plan_up`]; the Mac's Gemma 4 12B at 122K, 2026-12-06: the growth was charged
+    /// first, the room, which counts what the ledger backs as `MetalRoom::reported` does, read it twice, and
+    /// `P_effective` flipped between 71.2 and 38.8 GB). Under a 64 MiB budget with 16 MiB of caches cut (256 blocks) and
+    /// a room of 56 MiB less what the ledger backs: a growth to 512 blocks (32 MiB of caches, the peak) fits the 40 MiB
+    /// left and is committed with nothing shrunk; a growth to 1,024 blocks (64 MiB) does not, `P_effective` falls to the
+    /// 32 MiB mapped and the 24 MiB the device can give, and a recovery under the same room leaves it there.
+    ///
+    /// **Mutation.** Commit before `plan_up` (the engines' order before): the first growth is refused.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_growth_is_held_to_the_devices_room_before_it_is_charged() {
+        const MIB: u64 = 1 << 20;
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("the device");
+        let backed_by = std::sync::Arc::new(std::sync::OnceLock::<
+            tenta_cache::device_ledger::DeviceLedger,
+        >::new());
+        let ledger = tenta_cache::device_ledger::DeviceLedger::with_room(
+            tenta_cache::device_ledger::RoomRule::BeforeMap,
+            std::sync::Arc::new({
+                let backed_by = std::sync::Arc::clone(&backed_by);
+                // the report's room: a baseline less what the ledger backs (`MetalRoom::reported`)
+                move || {
+                    (56 * MIB).saturating_sub(backed_by.get().map_or(0, |ledger| ledger.backed()))
+                }
+            }),
+        );
+        backed_by.set(ledger.clone()).expect("set once");
+        let page = crate::platform::page_bytes().expect("a page");
+        let p = 64 * MIB;
+        let plan = SeatPlan {
+            seats: 2,
+            window: 16_384,
+            pool_blocks: 2048,
+            cache: crate::placement::CacheKind::Half,
+            budget: Some(p),
+            account_cap: 0,
+            owner: 0,
+        };
+        let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
+        pool.start_lazy(256, 2).expect("256 blocks cut");
+        pool.hold_under(&ledger, p, 2, page)
+            .expect("16 MiB of caches under 64");
+        let figures = |pool: &SeatPool| pool.budget_figures().expect("a budget");
+        assert_eq!(figures(&pool).mapped, 16 * MIB);
+        pool.plan_up(512, || 0)
+            .expect("32 MiB of caches fit 40 MiB of room");
+        pool.commit(512).expect("the growth charged");
+        assert_eq!(
+            (figures(&pool).mapped, figures(&pool).shrunk),
+            (32 * MIB, 0)
+        );
+        assert!(matches!(
+            pool.plan_up(1024, || 0),
+            Err(AppleRefusal::PoolShrunk { .. })
+        ));
+        let refused = figures(&pool);
+        assert_eq!(
+            (refused.mapped, refused.p_effective),
+            (32 * MIB, 56 * MIB),
+            "P_effective is what is mapped and what the device can give: {refused:?}"
+        );
+        pool.recover(|| 0);
+        assert_eq!(
+            figures(&pool).p_effective,
+            refused.p_effective,
+            "a recovery under the same room moved P_effective"
+        );
     }
 
     /// **Mutation.** Promise past the caches as cut, keep a refused promise, or grow to exactly the ask: this fails.

@@ -1253,8 +1253,9 @@ impl DenseEngine {
     /// block), keeping every byte below it, with `moves` made in the same replacement (the shared manager's cut,
     /// ADR-0069 A2): each moved block's bytes are copied once from its old place in the old buffers into its new place
     /// in the new ones; the map already names the targets (the manager relocated it first), so no live block lies past
-    /// `target`. A growth charges the pool's budget first; a cut down builds the smaller buffers first and credits
-    /// them after ([`crate::seats::SeatPool::plan_down`]). Between command buffers. **Reached only through
+    /// `target`. A growth is held to the device's room, then charges the pool's budget
+    /// ([`crate::seats::SeatPool::plan_up`]); a cut down builds the smaller buffers first and credits them after
+    /// ([`crate::seats::SeatPool::plan_down`]). Between command buffers. **Reached only through
     /// [`crate::pool_view::ArenaHost::recut`] and `recut_moving`**, which order it behind the card's jobs and swap the
     /// copy queue's places after.
     fn cut_caches_for(
@@ -1277,22 +1278,19 @@ impl DenseEngine {
             }
             return Ok(());
         }
+        // **a growth past what the device can give is refused before it is made, and before it is charged** (plan
+        // 3.5; [`crate::seats::SeatPool::plan_up`]): the new buffers are cut while the old ones live, so their whole bytes
+        // are the peak, and the device's room counts what the ledger backs, so a charged growth would be counted twice
+        let free = || crate::seats::device_can_give(device);
+        self.pool.plan_up(target, free)?;
         let charged = self.pool.budget_caches();
+        // the budget is charged next: a growth past it is refused before anything is cut
         self.pool.commit(target)?;
         let grown = self
             .pool
             .budget_caches()
             .zip(charged)
             .map_or(0, |(now, was)| now.saturating_sub(was));
-        // **a growth past what the device can give is refused before it is made** (plan 3.5): the new
-        // buffers are cut while the old ones live, so their whole bytes are the peak; the charge goes
-        // back first, then the budget shrinks by the growth
-        let free = || crate::seats::device_can_give(device);
-        let peak = self.pool.budget_caches().unwrap_or(0);
-        if let Some(can_give) = self.pool.past_device(peak, free) {
-            self.pool.rewind_commit(before)?;
-            return Err(self.pool.refuse_map(grown, can_give));
-        }
         match self.recut_caches(device, self.pool.paging(), moves) {
             Ok(regrown) => {
                 for (place, buffer) in regrown.into_iter().enumerate() {
