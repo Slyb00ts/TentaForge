@@ -5811,23 +5811,24 @@ fn q6_gemm_f16_t32_spec() -> ModuleSpec {
     }
 }
 
+/// The flat single-token form walks a step ahead: its highest register is `v175`, so the granule is twenty-one.
 fn q4_gemm_f16_t1_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4-gemm-f16-t1-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q4GemmF16T1KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0012,
+        compute_pgm_rsrc1: 0xe00c_0015,
         source_bytes: Q4GemmF16T1KernelIr::V1.canonical_bytes(),
         program: q4_gemm_f16_t1_program().to_vec(),
     }
 }
-/// The tile-column form is hoisted: its highest register is `v147`, so the granule is eighteen.
+/// The tile-column form walks a step ahead: its highest register is `v175`, so the granule is twenty-one.
 fn q4_gemm_f16_t1c_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4-gemm-f16-t1c-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q4GemmF16T1cKernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0012,
+        compute_pgm_rsrc1: 0xe00c_0015,
         source_bytes: Q4GemmF16T1cKernelIr::V1.canonical_bytes(),
         program: q4_gemm_f16_t1c_program().to_vec(),
     }
@@ -5845,12 +5846,13 @@ fn q5_gemm_f16_t1_spec() -> ModuleSpec {
     }
 }
 
+/// The flat single-token form walks a step ahead: its highest register is `v197`, so the granule is twenty-four.
 fn q6_gemm_f16_t1_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q6-gemm-f16-t1-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q6GemmF16T1KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0009,
+        compute_pgm_rsrc1: 0xe00c_0018,
         source_bytes: Q6GemmF16T1KernelIr::V1.canonical_bytes(),
         program: q6_gemm_f16_t1_program().to_vec(),
     }

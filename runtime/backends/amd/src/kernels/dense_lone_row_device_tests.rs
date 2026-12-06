@@ -105,7 +105,8 @@ fn convert(width: usize, output: u64, input: u64, up: Option<u64>, flat: bool) -
 }
 
 /// **A lone row read flat answers the tile column's bits** over Bielik 7B's down (`Q4_K` and `Q6_K`,
-/// behind the gated activation) and output (`Q4_K`, behind the attention output's conversion), at both
+/// behind the gated activation), the 11B's wider down, and an output (`Q4_K` and `Q6_K`, behind the attention
+/// output's conversion), at both
 /// group shifts the products read (row-major, as Bielik's planes lie, and interleaved): the tiled
 /// conversion over a pass of sixteen whose column zero is the row, then the tile-column product,
 /// against the flat conversion of the row, then the flat product. 0 of 4,096 results differ a shape.
@@ -116,10 +117,13 @@ fn convert(width: usize, output: u64, input: u64, up: Option<u64>, flat: bool) -
 #[ignore = "opens /dev/kfd on card 1"]
 fn a_lone_row_read_flat_answers_the_tile_columns_bits() {
     let mut runner = card();
-    let shapes: [(&str, Kind, usize, usize, bool); 3] = [
+    let shapes: [(&str, Kind, usize, usize, bool); 5] = [
         ("down", Kind::Q4, 4_096, 11_264, true),
         ("down q6", Kind::Q6, 4_096, 11_264, true),
+        // Bielik 11B's down, whose gated activation takes seven flat workgroups
+        ("down 11b", Kind::Q4, 4_096, 14_336, true),
         ("output", Kind::Q4, 4_096, 4_096, false),
+        ("output q6", Kind::Q6, 4_096, 4_096, false),
     ];
     for (shape, (name, kind, rows, columns, gated)) in shapes.into_iter().enumerate() {
         let bytes = plane_bytes(kind, rows, columns, 0x51_0000 + shape as u64);
@@ -248,6 +252,97 @@ fn a_lone_rows_conversion_and_product_priced_tiled_against_flat() {
             "dense_lone_row_priced shape=\"{name}\" tiled_us={:.1} flat_us={:.1}",
             figures[0] * 1e6,
             figures[1] * 1e6
+        );
+    }
+}
+
+/// **The one-row products' read rate over Bielik 7B's shapes, past the card's last-level cache** (a diagnostic,
+/// never a gate): eight planes cycled (more bytes than the cache holds on every shape), sixteen products a
+/// submission, best of five; the flat single-token form, the sixteen-token tile over the same plane, and the
+/// gate and up as two products beside each other under one barrier.
+#[test]
+#[ignore = "opens /dev/kfd on card 1; a diagnostic"]
+fn bielik_one_row_read_rates_past_the_cache() {
+    const PLANES: usize = 8;
+    const PASSES: usize = 16;
+    let mut runner = card();
+    let shapes: [(&str, Kind, usize, usize); 6] = [
+        ("qkv", Kind::Q4, 6_144, 4_096),
+        ("output", Kind::Q4, 4_096, 4_096),
+        ("gate+up", Kind::Q4, 22_528, 4_096),
+        ("gate", Kind::Q4, 11_264, 4_096),
+        ("down", Kind::Q4, 4_096, 11_264),
+        ("down q6", Kind::Q6, 4_096, 11_264),
+    ];
+    for (shape, (name, kind, rows, columns)) in shapes.into_iter().enumerate() {
+        let bytes = plane_bytes(kind, rows, columns, 0x53_0000 + shape as u64);
+        let planes: Vec<_> = (0..PLANES).map(|_| upload(&runner, &bytes)).collect();
+        let tile = activation_tile(&mut runner, columns, 16, 0x94);
+        let output = runner
+            .allocate_device((16 * rows * 4) as u64)
+            .expect("a buffer");
+        let plane = plane(kind, rows, columns, 0);
+        let plane_bytes = bytes.len() as f64;
+        let mut time = |passes: &[Dispatch], products: usize| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let took = runner.submit(passes).expect("the passes run");
+                best = best.min(took.as_secs_f64() / products as f64);
+            }
+            best
+        };
+        let flat: Vec<Dispatch> = (0..PASSES)
+            .map(|pass| {
+                single(
+                    plane,
+                    planes[pass % PLANES].va(),
+                    output.va(),
+                    tile.va(),
+                    true,
+                )
+            })
+            .collect();
+        let tiled: Vec<Dispatch> = (0..PASSES)
+            .map(|pass| {
+                super::dense_interleave_device_tests::product(
+                    plane,
+                    planes[pass % PLANES].va(),
+                    output.va(),
+                    tile.va(),
+                    16,
+                )
+            })
+            .collect();
+        // two products beside each other: the second under no barrier of its own
+        let beside: Vec<Dispatch> = (0..PASSES)
+            .map(|pass| {
+                let mut dispatch = single(
+                    plane,
+                    planes[pass % PLANES].va(),
+                    output.va(),
+                    tile.va(),
+                    true,
+                );
+                dispatch.barrier = pass % 2 == 1;
+                dispatch
+            })
+            .collect();
+        let (flat, tiled, beside) = (
+            time(&flat, PASSES),
+            time(&tiled, PASSES),
+            time(&beside, PASSES),
+        );
+        let rate = |seconds: f64| plane_bytes / seconds / 1e9;
+        println!(
+            "bielik_read_rate shape=\"{name}\" bytes={} flat_us={:.1} flat_gbs={:.0} beside_us={:.1} beside_gbs={:.0} \
+             t16_us={:.1} t16_gbs={:.0}",
+            bytes.len(),
+            flat * 1e6,
+            rate(flat),
+            beside * 1e6,
+            rate(beside),
+            tiled * 1e6,
+            rate(tiled)
         );
     }
 }

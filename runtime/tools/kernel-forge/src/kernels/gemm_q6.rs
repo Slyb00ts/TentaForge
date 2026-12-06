@@ -337,195 +337,312 @@ fn write_split_columned(
             (ROW_GROUPS - 1).ilog2() + 1
         ));
     }
-    out.label(".Lsuperblock");
-    out.comment("sixteen signed group scales and the super-block scale of this lane's row");
-    out.line(&format!(
-        "global_load_dwordx4 v[{tmp}:{}], v{wh}, s[6:7] offset:192",
-        tmp + 3
-    ));
-    out.line(&format!(
-        "global_load_u16 v{}, v{wh}, s[6:7] offset:208",
-        tmp + 4
-    ));
-    out.line("s_waitcnt vmcnt(0)");
-    out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", tmp + 4));
-    for group in 0..16 {
-        out.line(&format!(
-            "v_bfe_i32 v{}, v{}, {}, 8",
-            dsc + group,
-            tmp + group / 4,
-            (group % 4) * 8
-        ));
-    }
-    for group in 0..16 {
-        out.line(&format!("v_cvt_f32_i32 v{0}, v{0}", dsc + group));
-    }
-    for group in 0..16 {
-        out.line(&format!("v_mul_f32 v{0}, v{1}, v{0}", dsc + group, tmp + 4));
-    }
-    let slot = |group_local: usize, tile: usize| {
-        b + 4 * (TOKEN_TILES * (group_local % groups_held) + tile)
+    // **The flat single-token form walks a step ahead** (a lone decode row's products): the next step's
+    // header and weights are issued into the other register set and a whole step's activations are held
+    // at once, so a wave stops on memory once a step; the unpack and the matrix steps, and so every bit,
+    // are the walk's below.
+    let pipelined = flat && !tile_column && !split && !experts;
+    let sets_at = tmp + 12;
+    let set_base = |set: usize| sets_at + 29 * set;
+    let activations_at = sets_at + 58;
+    let header = |set: Option<usize>| set.map_or(tmp, |set| set_base(set) + 24);
+    let low = |set: Option<usize>, half: usize, chunk: usize| {
+        set.map_or(ql + 2 * chunk, |set| set_base(set) + 8 * half + 2 * chunk)
     };
-    out.comment("two half blocks of a hundred and twenty-eight elements");
-    for half in 0..2 {
+    let high = |set: Option<usize>, half: usize, chunk: usize| {
+        set.map_or(qh + 2 * chunk, |set| {
+            set_base(set) + 16 + 4 * half + 2 * chunk
+        })
+    };
+    let header_loads = |out: &mut Source, set: Option<usize>| {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{wh}, s[6:7] offset:192",
+            header(set),
+            header(set) + 3
+        ));
+        out.line(&format!(
+            "global_load_u16 v{}, v{wh}, s[6:7] offset:208",
+            header(set) + 4
+        ));
+    };
+    let weight_loads = |out: &mut Source, set: Option<usize>, half: usize| {
         for chunk in 0..4 {
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{wq}, s[6:7] offset:{}",
-                ql + 2 * chunk,
-                ql + 2 * chunk + 1,
+                low(set, half, chunk),
+                low(set, half, chunk) + 1,
                 64 * half + 16 * chunk
             ));
         }
         for chunk in 0..2 {
             out.line(&format!(
                 "global_load_dwordx2 v[{}:{}], v{wq}, s[6:7] offset:{}",
-                qh + 2 * chunk,
-                qh + 2 * chunk + 1,
+                high(set, half, chunk),
+                high(set, half, chunk) + 1,
                 128 + 32 * half + 16 * chunk
             ));
         }
-        for local in 0..8 {
-            let group = 8 * half + local;
-            let pair = local / 2;
-            let index = local % 2;
-            let chunk = 2 * (pair % 2) + index;
-            if local % groups_held == 0 {
-                out.comment("Every group this bank holds is issued before any of them is waited");
-                out.comment("on, so the half-block stops on memory 8 / groups_held times rather");
-                out.comment("than once per pair. The load counter cannot skip an earlier request,");
-                out.comment("so the wait that follows covers all of them at once.");
-                for step in 0..groups_held {
-                    for tile in 0..TOKEN_TILES {
-                        let target = group + step;
-                        let base = if target < 8 { xq } else { xq2 } + tile;
+    };
+    let slot = |group_local: usize, tile: usize| {
+        b + 4 * (TOKEN_TILES * (group_local % groups_held) + tile)
+    };
+    let held = |set: Option<usize>, group: usize, local: usize, tile: usize| {
+        set.map_or(slot(local, tile), |_| {
+            activations_at + 4 * (TOKEN_TILES * group + tile)
+        })
+    };
+    // **One step's decode, unpack and matrix steps**, over register set `set` (the walk a step ahead)
+    // or issuing and waiting on its own loads (`None`).
+    let step = |out: &mut Source, set: Option<usize>| {
+        let h = header(set);
+        out.comment("sixteen signed group scales and the super-block scale of this lane's row");
+        if set.is_none() {
+            header_loads(out, None);
+            out.line("s_waitcnt vmcnt(0)");
+        }
+        out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", h + 4));
+        for group in 0..16 {
+            out.line(&format!(
+                "v_bfe_i32 v{}, v{}, {}, 8",
+                dsc + group,
+                h + group / 4,
+                (group % 4) * 8
+            ));
+        }
+        for group in 0..16 {
+            out.line(&format!("v_cvt_f32_i32 v{0}, v{0}", dsc + group));
+        }
+        for group in 0..16 {
+            out.line(&format!("v_mul_f32 v{0}, v{1}, v{0}", dsc + group, h + 4));
+        }
+        out.comment("two half blocks of a hundred and twenty-eight elements");
+        for half in 0..2 {
+            if set.is_none() {
+                weight_loads(out, None, half);
+            }
+            for local in 0..8 {
+                let group = 8 * half + local;
+                let pair = local / 2;
+                let index = local % 2;
+                let chunk = 2 * (pair % 2) + index;
+                if set.is_none() && local % groups_held == 0 {
+                    out.comment(
+                        "Every group this bank holds is issued before any of them is waited",
+                    );
+                    out.comment(
+                        "on, so the half-block stops on memory 8 / groups_held times rather",
+                    );
+                    out.comment(
+                        "than once per pair. The load counter cannot skip an earlier request,",
+                    );
+                    out.comment("so the wait that follows covers all of them at once.");
+                    for step in 0..groups_held {
+                        for tile in 0..TOKEN_TILES {
+                            let target = group + step;
+                            let base = if target < 8 { xq } else { xq2 } + tile;
+                            out.line(&format!(
+                                "global_load_dwordx4 v[{}:{}], v{base}, s[8:9] offset:{}",
+                                slot(local + step, tile),
+                                slot(local + step, tile) + 3,
+                                act((target % 8) * 512)
+                            ));
+                        }
+                    }
+                    out.line("s_waitcnt vmcnt(0)");
+                }
+                out.comment(
+                    "Six bits are assembled in place: the low nibble against the exponent seed,",
+                );
+                out.comment(
+                    "then the upper pair merged into bits four and five of the same mantissa.",
+                );
+                out.comment(
+                    "Both source words keep their own temporary, because sharing one would",
+                );
+                out.comment("chain what are two independent groups of work.");
+                let mut lows = [low(set, half, chunk), low(set, half, chunk) + 1];
+                let mut highs = [high(set, half, index), high(set, half, index) + 1];
+                if pair >= 2 {
+                    for (half_index, low) in lows.iter().enumerate() {
+                        out.line(&format!("v_lshrrev_b32 v{}, 4, v{}", tmp + half_index, low));
+                    }
+                    lows = [tmp, tmp + 1];
+                }
+                if pair > 0 {
+                    for (half_index, high) in highs.iter().enumerate() {
                         out.line(&format!(
-                            "global_load_dwordx4 v[{}:{}], v{base}, s[8:9] offset:{}",
-                            slot(local + step, tile),
-                            slot(local + step, tile) + 3,
-                            act((target % 8) * 512)
+                            "v_lshrrev_b32 v{}, {}, v{}",
+                            tmp + 2 + half_index,
+                            2 * pair,
+                            high
                         ));
                     }
+                    highs = [tmp + 2, tmp + 3];
                 }
-                out.line("s_waitcnt vmcnt(0)");
-            }
-            out.comment(
-                "Six bits are assembled in place: the low nibble against the exponent seed,",
-            );
-            out.comment("then the upper pair merged into bits four and five of the same mantissa.");
-            out.comment("Both source words keep their own temporary, because sharing one would");
-            out.comment("chain what are two independent groups of work.");
-            let mut lows = [ql + 2 * chunk, ql + 2 * chunk + 1];
-            let mut highs = [qh + 2 * index, qh + 2 * index + 1];
-            if pair >= 2 {
                 for (half_index, low) in lows.iter().enumerate() {
-                    out.line(&format!("v_lshrrev_b32 v{}, 4, v{}", tmp + half_index, low));
+                    out.line(&format!(
+                        "v_and_or_b32 v{}, v{}, s22, v{seed}",
+                        af + 2 * half_index,
+                        low
+                    ));
                 }
-                lows = [tmp, tmp + 1];
-            }
-            if pair > 0 {
+                for (half_index, low) in lows.iter().enumerate() {
+                    out.line(&format!(
+                        "v_lshrrev_b32 v{}, 8, v{}",
+                        tmp + 4 + half_index,
+                        low
+                    ));
+                }
+                for half_index in 0..2 {
+                    out.line(&format!(
+                        "v_and_or_b32 v{}, v{}, s22, v{seed}",
+                        af + 2 * half_index + 1,
+                        tmp + 4 + half_index
+                    ));
+                }
                 for (half_index, high) in highs.iter().enumerate() {
                     out.line(&format!(
-                        "v_lshrrev_b32 v{}, {}, v{}",
-                        tmp + 2 + half_index,
-                        2 * pair,
+                        "v_lshlrev_b32 v{}, 4, v{}",
+                        tmp + 6 + half_index,
                         high
                     ));
                 }
-                highs = [tmp + 2, tmp + 3];
-            }
-            for (half_index, low) in lows.iter().enumerate() {
-                out.line(&format!(
-                    "v_and_or_b32 v{}, v{}, s22, v{seed}",
-                    af + 2 * half_index,
-                    low
-                ));
-            }
-            for (half_index, low) in lows.iter().enumerate() {
-                out.line(&format!(
-                    "v_lshrrev_b32 v{}, 8, v{}",
-                    tmp + 4 + half_index,
-                    low
-                ));
-            }
-            for half_index in 0..2 {
-                out.line(&format!(
-                    "v_and_or_b32 v{}, v{}, s22, v{seed}",
-                    af + 2 * half_index + 1,
-                    tmp + 4 + half_index
-                ));
-            }
-            for (half_index, high) in highs.iter().enumerate() {
-                out.line(&format!(
-                    "v_lshlrev_b32 v{}, 4, v{}",
-                    tmp + 6 + half_index,
-                    high
-                ));
-            }
-            for half_index in 0..2 {
-                out.line(&format!(
-                    "v_and_or_b32 v{0}, v{1}, s23, v{0}",
-                    af + 2 * half_index,
-                    tmp + 6 + half_index
-                ));
-            }
-            for (half_index, high) in highs.iter().enumerate() {
-                out.line(&format!(
-                    "v_lshrrev_b32 v{}, 4, v{}",
-                    tmp + 8 + half_index,
-                    high
-                ));
-            }
-            for half_index in 0..2 {
-                out.line(&format!(
-                    "v_and_or_b32 v{0}, v{1}, s23, v{0}",
-                    af + 2 * half_index + 1,
-                    tmp + 8 + half_index
-                ));
-            }
-            out.line(&format!("v_cvt_f16_f32 v{}, v{}", tmp + 10, dsc + group));
-            for index in 0..4 {
-                out.line(&format!("v_pk_add_f16 v{0}, v{0}, v{neg}", af + index));
-            }
-            for index in 0..4 {
-                out.line(&format!(
-                    "v_pk_mul_f16 v{0}, v{0}, v{1} op_sel_hi:[1,0]",
-                    af + index,
-                    tmp + 10
-                ));
-            }
-            for tile in 0..TOKEN_TILES {
-                let target = acc + 8 * tile;
-                out.line(&format!(
+                for half_index in 0..2 {
+                    out.line(&format!(
+                        "v_and_or_b32 v{0}, v{1}, s23, v{0}",
+                        af + 2 * half_index,
+                        tmp + 6 + half_index
+                    ));
+                }
+                for (half_index, high) in highs.iter().enumerate() {
+                    out.line(&format!(
+                        "v_lshrrev_b32 v{}, 4, v{}",
+                        tmp + 8 + half_index,
+                        high
+                    ));
+                }
+                for half_index in 0..2 {
+                    out.line(&format!(
+                        "v_and_or_b32 v{0}, v{1}, s23, v{0}",
+                        af + 2 * half_index + 1,
+                        tmp + 8 + half_index
+                    ));
+                }
+                out.line(&format!("v_cvt_f16_f32 v{}, v{}", tmp + 10, dsc + group));
+                for index in 0..4 {
+                    out.line(&format!("v_pk_add_f16 v{0}, v{0}, v{neg}", af + index));
+                }
+                for index in 0..4 {
+                    out.line(&format!(
+                        "v_pk_mul_f16 v{0}, v{0}, v{1} op_sel_hi:[1,0]",
+                        af + index,
+                        tmp + 10
+                    ));
+                }
+                for tile in 0..TOKEN_TILES {
+                    let target = acc + 8 * tile;
+                    out.line(&format!(
                     "v_wmma_f32_16x16x16_f16 v[{target}:{}], v[{af}:{}], v[{}:{}], v[{target}:{}]",
                     target + 7,
                     af + 3,
-                    slot(local, tile),
-                    slot(local, tile) + 3,
+                    held(set, group, local, tile),
+                    held(set, group, local, tile) + 3,
                     target + 7
                 ));
+                }
             }
         }
-    }
-    let weight_step = if split { "s29" } else { "s26" };
-    out.line(&format!("v_add_u32 v{wh}, {weight_step}, v{wh}"));
-    out.line(&format!("v_add_u32 v{wq}, {weight_step}, v{wq}"));
-    let activation_step = act(16 * 512) * if split { ROW_GROUPS } else { 1 };
-    for tile in 0..TOKEN_TILES {
+    };
+    if pipelined {
+        let step_weights = |out: &mut Source| {
+            out.line(&format!("v_add_u32 v{wh}, s26, v{wh}"));
+            out.line(&format!("v_add_u32 v{wq}, s26, v{wq}"));
+        };
+        // a step's header and both halves' weights
+        let next_loads = 2 + 2 * 6;
+        out.comment(
+            "the first step's header and weights; the weight pointers then name the next step",
+        );
+        header_loads(&mut out, Some(0));
+        for half in 0..2 {
+            weight_loads(&mut out, Some(0), half);
+        }
+        step_weights(&mut out);
+        out.label(".Lsuperblock");
+        for set in 0..2 {
+            out.comment(&format!(
+                "a step over register set {set}: its activations, then the next step's weights"
+            ));
+            for group in 0..16 {
+                for tile in 0..TOKEN_TILES {
+                    let base = if group < 8 { xq } else { xq2 } + tile;
+                    out.line(&format!(
+                        "global_load_dwordx4 v[{}:{}], v{base}, s[8:9] offset:{}",
+                        held(Some(set), group, 0, tile),
+                        held(Some(set), group, 0, tile) + 3,
+                        act((group % 8) * 512)
+                    ));
+                }
+            }
+            out.line("s_add_u32 s21, s21, 1");
+            out.line("s_cmp_lt_u32 s21, s10");
+            out.line(&format!("s_cbranch_scc1 .Lahead_{set}"));
+            out.line("s_waitcnt vmcnt(0)");
+            out.line(&format!("s_branch .Lheld_{set}"));
+            out.label(&format!(".Lahead_{set}"));
+            header_loads(&mut out, Some(1 - set));
+            for half in 0..2 {
+                weight_loads(&mut out, Some(1 - set), half);
+            }
+            step_weights(&mut out);
+            out.comment("everything but the next step's loads has landed");
+            out.line(&format!("s_waitcnt vmcnt({next_loads})"));
+            out.label(&format!(".Lheld_{set}"));
+            step(&mut out, Some(set));
+            for tile in 0..TOKEN_TILES {
+                out.line(&format!(
+                    "v_add_u32 v{0}, {1}, v{0}",
+                    xq + tile,
+                    act(16 * 512)
+                ));
+                out.line(&format!(
+                    "v_add_u32 v{0}, {1}, v{0}",
+                    xq2 + tile,
+                    act(16 * 512)
+                ));
+            }
+            out.line("s_cmp_lt_u32 s21, s10");
+            if set == 0 {
+                out.line("s_cbranch_scc0 .Lwalked");
+            } else {
+                out.line("s_cbranch_scc1 .Lsuperblock");
+            }
+        }
+        out.label(".Lwalked");
+    } else {
+        out.label(".Lsuperblock");
+        step(&mut out, None);
+        let weight_step = if split { "s29" } else { "s26" };
+        out.line(&format!("v_add_u32 v{wh}, {weight_step}, v{wh}"));
+        out.line(&format!("v_add_u32 v{wq}, {weight_step}, v{wq}"));
+        let activation_step = act(16 * 512) * if split { ROW_GROUPS } else { 1 };
+        for tile in 0..TOKEN_TILES {
+            out.line(&format!(
+                "v_add_u32 v{0}, {activation_step}, v{0}",
+                xq + tile
+            ));
+            out.line(&format!(
+                "v_add_u32 v{0}, {activation_step}, v{0}",
+                xq2 + tile
+            ));
+        }
+        out.line("s_add_u32 s21, s21, 1");
         out.line(&format!(
-            "v_add_u32 v{0}, {activation_step}, v{0}",
-            xq + tile
+            "s_cmp_lt_u32 s21, {}",
+            if split { "s28" } else { "s10" }
         ));
-        out.line(&format!(
-            "v_add_u32 v{0}, {activation_step}, v{0}",
-            xq2 + tile
-        ));
+        out.line("s_cbranch_scc1 .Lsuperblock");
     }
-    out.line("s_add_u32 s21, s21, 1");
-    out.line(&format!(
-        "s_cmp_lt_u32 s21, {}",
-        if split { "s28" } else { "s10" }
-    ));
-    out.line("s_cbranch_scc1 .Lsuperblock");
     if split {
         // The tree of `super::gemm_q4::write_split`, on this product's accumulators.
         let registers = 8 * ROW_TILES * TOKEN_TILES;

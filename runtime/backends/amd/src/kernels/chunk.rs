@@ -6376,7 +6376,8 @@ impl NativePrefillEngine {
                     // the tiled form's row stride, the flat form's count
                     (32, if flat { layer.gate.rows } else { feed_stride } as u64),
                     (36, u64::from(steps as u32 >> shift)),
-                    (40, (layer.gate.rows / 256 * 8_192) as u64),
+                    // the bytes a group of sixteen tokens takes in the tile
+                    (40, super::qwen::tile_group_bytes(layer.gate.rows) as u64),
                     (48, u64::from(shift)),
                 ];
                 if !self.omission.elementwise {

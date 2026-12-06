@@ -129,29 +129,31 @@ fn a_dense_fp8_row_is_the_same_alone_and_in_any_pass() {
 
 /// **A row of the dense engine over the half-precision cache is the same alone and in any pass, on card 1**: the
 /// script's twins, seat 0's steps each a lone row (converted and read flat, `chunk::lone_row_reads_flat`) and seat
-/// 1's inside batches of two to eight seats (the tile), every row equal bit for bit.
+/// 1's inside batches of two to eight seats (the tile), every row equal bit for bit; Bielik 7B and 11B.
 ///
 /// **Mutation (run on the card, 2026-12-06).** The lone row's gated activation written flat while its down product
 /// reads the tile's column zero (`flat_row_stage` answering the tile-column program): the first lone step's row
 /// differs from its twin's.
 ///
-/// SKIPPED (it prints so and passes) when the file is absent.
+/// A file that is absent is SKIPPED (it prints so).
 #[test]
-#[ignore = "opens /dev/kfd on card 1 and needs bielik-7b-Q4_K_M.gguf (TENTA_DENSE)"]
+#[ignore = "opens /dev/kfd on card 1 and needs bielik-7b-Q4_K_M.gguf and bielik-11b-Q4_K_M.gguf"]
 fn a_dense_row_is_the_same_alone_and_in_any_pass_on_card_1() {
-    let file = std::path::PathBuf::from(
-        std::env::var("TENTA_DENSE")
-            .unwrap_or_else(|_| tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf").to_owned()),
-    );
-    if !file.exists() {
-        eprintln!("SKIPPED: {} is absent", file.display());
-        return;
+    for name in [
+        "bench/bielik-7b-Q4_K_M.gguf",
+        "bench/bielik-11b-Q4_K_M.gguf",
+    ] {
+        let file = std::path::PathBuf::from(tenta_test_models::path(name));
+        if !file.exists() {
+            eprintln!("SKIPPED: {} is absent", file.display());
+            continue;
+        }
+        let rows = twins(PLAN_FP16, Placed::SecondCard, &file);
+        assert!(
+            rows.iter()
+                .all(|row| row.iter().all(|value| value.is_finite()))
+        );
     }
-    let rows = twins(PLAN_FP16, Placed::SecondCard, &file);
-    assert!(
-        rows.iter()
-            .all(|row| row.iter().all(|value| value.is_finite()))
-    );
 }
 
 /// **And where the model is spanned by layers over the pair**: each stage attends every key head

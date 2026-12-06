@@ -635,79 +635,25 @@ fn write_format_columned(
     // **The one-row `Q4_0` walk runs a step ahead** (the tile-column form): the next step's scales and
     // weights are issued into the second register set before this step's unpack, so a wave holds two
     // steps' bytes in flight; the unpack and the matrix steps, and so every bit, are the unpipelined walk's.
-    let pipelined = q4_0 && tile_column;
+    // **And so does the one-row `Q4_K` walk** (the flat and tile-column forms, a lone decode row's
+    // products): the next step's headers land in a header bank of their own, decoded into the step's
+    // scales and minimums once the step's loads have landed.
+    let pipelined = (q4_0 && tile_column) || (format == Format::Q4K && flat);
     let second = qh + 4 * ROW_TILES;
+    // a `Q4_K` step's headers by register set, past the second set's weights
+    let headers = |set: usize| second + 4 * bank_dwords * ROW_TILES + 4 * ROW_TILES * set;
     let scales = |set: usize| {
-        if set == 0 {
+        if set == 0 || !q4_0 {
             dsc
         } else {
             second + 4 * bank_dwords * ROW_TILES
         }
     };
-    if !pipelined {
-        out.label(".Lsuperblock");
-        out.comment(
-            "Both row headers are fetched before either is decoded, and every extracted field",
-        );
-        out.comment(
-            "lands in the register that will hold it, so the eight scales of a row are eight",
-        );
-        out.comment("independent chains rather than one chain through a shared temporary.");
-        if q4_0 {
-            out.comment(
-                "a Q4_0 step's eight scales: block j's d is the low half of the dword at 36 (j / 2)",
-            );
-            out.comment(
-                "for an even block and the high half of the dword at 36 (j / 2) + 16 for an odd one",
-            );
-            for tile in 0..ROW_TILES {
-                for block in 0..8 {
-                    out.line(&format!(
-                        "global_load_dword v{}, v{}, s[6:7] offset:{}",
-                        dsc + 8 * tile + block,
-                        wh + tile,
-                        36 * (block / 2) + 16 * (block % 2)
-                    ));
-                }
-            }
-        } else {
-            for tile in 0..ROW_TILES {
-                out.line(&format!(
-                    "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
-                    tmp + 4 * tile,
-                    tmp + 4 * tile + 3,
-                    wh + tile
-                ));
-            }
-        }
-        if fifth {
-            out.comment(
-                "the fifth bits of this lane's byte positions, thirty-two and sixteen bytes",
-            );
-            out.comment("before its nibbles");
-            for tile in 0..ROW_TILES {
-                out.line(&format!(
-                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-32",
-                    qh + 4 * tile,
-                    qh + 4 * tile + 1,
-                    wq + tile
-                ));
-                out.line(&format!(
-                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-16",
-                    qh + 4 * tile + 2,
-                    qh + 4 * tile + 3,
-                    wq + tile
-                ));
-            }
-        }
-        // **A `Q4_0` step's scales are not decoded before its weights are issued**: they land in the
-        // registers the unpack reads, and the wait on the step's activations covers them, so the step
-        // waits on memory once rather than twice. A K-quant's header is decoded first.
-        if !q4_0 {
-            out.line("s_wait_loadcnt 0x0");
-        }
+    // **A K-quant step's header decoded into its scales and minimums**, from the four dwords a row tile's
+    // header was loaded into at `base`.
+    let decode = |out: &mut Source, base: usize| {
         for tile in (0..ROW_TILES).filter(|_| !q4_0) {
-            let header = tmp + 4 * tile;
+            let header = base + 4 * tile;
             out.line(&format!("v_cvt_f32_f16 v{pt}, v{header}"));
             out.line(&format!("v_lshrrev_b32 v{}, 16, v{header}", pt + 1));
             out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", pt + 1));
@@ -783,6 +729,70 @@ fn write_format_columned(
                 ));
             }
         }
+    };
+    if !pipelined {
+        out.label(".Lsuperblock");
+        out.comment(
+            "Both row headers are fetched before either is decoded, and every extracted field",
+        );
+        out.comment(
+            "lands in the register that will hold it, so the eight scales of a row are eight",
+        );
+        out.comment("independent chains rather than one chain through a shared temporary.");
+        if q4_0 {
+            out.comment(
+                "a Q4_0 step's eight scales: block j's d is the low half of the dword at 36 (j / 2)",
+            );
+            out.comment(
+                "for an even block and the high half of the dword at 36 (j / 2) + 16 for an odd one",
+            );
+            for tile in 0..ROW_TILES {
+                for block in 0..8 {
+                    out.line(&format!(
+                        "global_load_dword v{}, v{}, s[6:7] offset:{}",
+                        dsc + 8 * tile + block,
+                        wh + tile,
+                        36 * (block / 2) + 16 * (block % 2)
+                    ));
+                }
+            }
+        } else {
+            for tile in 0..ROW_TILES {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+                    tmp + 4 * tile,
+                    tmp + 4 * tile + 3,
+                    wh + tile
+                ));
+            }
+        }
+        if fifth {
+            out.comment(
+                "the fifth bits of this lane's byte positions, thirty-two and sixteen bytes",
+            );
+            out.comment("before its nibbles");
+            for tile in 0..ROW_TILES {
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-32",
+                    qh + 4 * tile,
+                    qh + 4 * tile + 1,
+                    wq + tile
+                ));
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{}, s[6:7] offset:-16",
+                    qh + 4 * tile + 2,
+                    qh + 4 * tile + 3,
+                    wq + tile
+                ));
+            }
+        }
+        // **A `Q4_0` step's scales are not decoded before its weights are issued**: they land in the
+        // registers the unpack reads, and the wait on the step's activations covers them, so the step
+        // waits on memory once rather than twice. A K-quant's header is decoded first.
+        if !q4_0 {
+            out.line("s_wait_loadcnt 0x0");
+        }
+        decode(&mut out, tmp);
     }
     let bank = |pair: usize, tile: usize, set: usize| {
         let first = if set == 0 { araw } else { second };
@@ -1077,7 +1087,15 @@ fn write_format_columned(
     };
     if pipelined {
         let scales_of = |out: &mut Source, set: usize| {
-            for tile in 0..ROW_TILES {
+            for tile in (0..ROW_TILES).filter(|_| !q4_0) {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{}, s[6:7]",
+                    headers(set) + 4 * tile,
+                    headers(set) + 4 * tile + 3,
+                    wh + tile
+                ));
+            }
+            for tile in (0..ROW_TILES).filter(|_| q4_0) {
                 for block in 0..8 {
                     out.line(&format!(
                         "global_load_dword v{}, v{}, s[6:7] offset:{}",
@@ -1127,8 +1145,16 @@ fn write_format_columned(
             }
             step_on(&mut out, &weight_pointers, "s26");
             out.comment("everything but the next step's loads has landed");
-            out.line(&format!("s_wait_loadcnt {:#x}", 16 * ROW_TILES));
+            // a `Q4_0` step's eight scale loads a row tile, or a `Q4_K` step's one header, beside its
+            // eight weight loads
+            out.line(&format!(
+                "s_wait_loadcnt {:#x}",
+                if q4_0 { 16 } else { 9 } * ROW_TILES
+            ));
             out.label(&format!(".Lheld_{set}"));
+            if !q4_0 {
+                decode(&mut out, headers(set));
+            }
             compute(&mut out, set, false);
             step_on(
                 &mut out,

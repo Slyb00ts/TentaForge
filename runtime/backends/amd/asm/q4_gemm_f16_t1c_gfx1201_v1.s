@@ -62,48 +62,92 @@
         v_mov_b32 v102, 0
         v_mov_b32 v103, 0
         s_mov_b32 s21, 0
+        // the first step's scales and weights; the weight pointers then name the next step
+        global_load_dwordx4 v[168:171], v122, s[6:7]
+        global_load_dwordx2 v[8:9], v123, s[6:7] offset:0
+        global_load_dwordx2 v[10:11], v123, s[6:7] offset:16
+        global_load_dwordx2 v[12:13], v123, s[6:7] offset:32
+        global_load_dwordx2 v[14:15], v123, s[6:7] offset:48
+        global_load_dwordx2 v[16:17], v123, s[6:7] offset:64
+        global_load_dwordx2 v[18:19], v123, s[6:7] offset:80
+        global_load_dwordx2 v[20:21], v123, s[6:7] offset:96
+        global_load_dwordx2 v[22:23], v123, s[6:7] offset:112
+        v_add_u32 v122, s26, v122
+        v_add_u32 v123, s26, v123
 .Lsuperblock:
-        // Both row headers are fetched before either is decoded, and every extracted field
-        // lands in the register that will hold it, so the eight scales of a row are eight
-        // independent chains rather than one chain through a shared temporary.
-        global_load_dwordx4 v[128:131], v122, s[6:7]
+        // a step over register set 0: its activations, then the next step's weights
+        global_load_dwordx4 v[32:35], v124, s[8:9] offset:0
+        global_load_dwordx4 v[36:39], v124, s[8:9] offset:512
+        global_load_dwordx4 v[40:43], v124, s[8:9] offset:1024
+        global_load_dwordx4 v[44:47], v124, s[8:9] offset:1536
+        global_load_dwordx4 v[48:51], v124, s[8:9] offset:2048
+        global_load_dwordx4 v[52:55], v124, s[8:9] offset:2560
+        global_load_dwordx4 v[56:59], v124, s[8:9] offset:3072
+        global_load_dwordx4 v[60:63], v124, s[8:9] offset:3584
+        global_load_dwordx4 v[64:67], v125, s[8:9] offset:0
+        global_load_dwordx4 v[68:71], v125, s[8:9] offset:512
+        global_load_dwordx4 v[72:75], v125, s[8:9] offset:1024
+        global_load_dwordx4 v[76:79], v125, s[8:9] offset:1536
+        global_load_dwordx4 v[80:83], v125, s[8:9] offset:2048
+        global_load_dwordx4 v[84:87], v125, s[8:9] offset:2560
+        global_load_dwordx4 v[88:91], v125, s[8:9] offset:3072
+        global_load_dwordx4 v[92:95], v125, s[8:9] offset:3584
+        s_add_u32 s21, s21, 1
+        s_cmp_lt_u32 s21, s10
+        s_cbranch_scc1 .Lahead_0
         s_wait_loadcnt 0x0
-        v_cvt_f32_f16 v140, v128
-        v_lshrrev_b32 v141, 16, v128
+        s_branch .Lheld_0
+.Lahead_0:
+        global_load_dwordx4 v[172:175], v122, s[6:7]
+        global_load_dwordx2 v[152:153], v123, s[6:7] offset:0
+        global_load_dwordx2 v[154:155], v123, s[6:7] offset:16
+        global_load_dwordx2 v[156:157], v123, s[6:7] offset:32
+        global_load_dwordx2 v[158:159], v123, s[6:7] offset:48
+        global_load_dwordx2 v[160:161], v123, s[6:7] offset:64
+        global_load_dwordx2 v[162:163], v123, s[6:7] offset:80
+        global_load_dwordx2 v[164:165], v123, s[6:7] offset:96
+        global_load_dwordx2 v[166:167], v123, s[6:7] offset:112
+        v_add_u32 v122, s26, v122
+        v_add_u32 v123, s26, v123
+        // everything but the next step's loads has landed
+        s_wait_loadcnt 0x9
+.Lheld_0:
+        v_cvt_f32_f16 v140, v168
+        v_lshrrev_b32 v141, 16, v168
         v_cvt_f32_f16 v141, v141
         // the operand carries the minimum as an additive term, so its sign moves here once
         v_xor_b32 v141, 0x80000000, v141
-        v_bfe_u32 v104, v129, 0, 6
-        v_bfe_u32 v112, v130, 0, 6
-        v_bfe_u32 v105, v129, 8, 6
-        v_bfe_u32 v113, v130, 8, 6
-        v_bfe_u32 v106, v129, 16, 6
-        v_bfe_u32 v114, v130, 16, 6
-        v_bfe_u32 v107, v129, 24, 6
-        v_bfe_u32 v115, v130, 24, 6
-        v_bfe_u32 v108, v131, 0, 4
-        v_bfe_u32 v144, v129, 6, 2
+        v_bfe_u32 v104, v169, 0, 6
+        v_bfe_u32 v112, v170, 0, 6
+        v_bfe_u32 v105, v169, 8, 6
+        v_bfe_u32 v113, v170, 8, 6
+        v_bfe_u32 v106, v169, 16, 6
+        v_bfe_u32 v114, v170, 16, 6
+        v_bfe_u32 v107, v169, 24, 6
+        v_bfe_u32 v115, v170, 24, 6
+        v_bfe_u32 v108, v171, 0, 4
+        v_bfe_u32 v144, v169, 6, 2
         v_lshl_or_b32 v108, v144, 4, v108
-        v_bfe_u32 v116, v131, 4, 4
-        v_bfe_u32 v144, v130, 6, 2
+        v_bfe_u32 v116, v171, 4, 4
+        v_bfe_u32 v144, v170, 6, 2
         v_lshl_or_b32 v116, v144, 4, v116
-        v_bfe_u32 v109, v131, 8, 4
-        v_bfe_u32 v145, v129, 14, 2
+        v_bfe_u32 v109, v171, 8, 4
+        v_bfe_u32 v145, v169, 14, 2
         v_lshl_or_b32 v109, v145, 4, v109
-        v_bfe_u32 v117, v131, 12, 4
-        v_bfe_u32 v145, v130, 14, 2
+        v_bfe_u32 v117, v171, 12, 4
+        v_bfe_u32 v145, v170, 14, 2
         v_lshl_or_b32 v117, v145, 4, v117
-        v_bfe_u32 v110, v131, 16, 4
-        v_bfe_u32 v146, v129, 22, 2
+        v_bfe_u32 v110, v171, 16, 4
+        v_bfe_u32 v146, v169, 22, 2
         v_lshl_or_b32 v110, v146, 4, v110
-        v_bfe_u32 v118, v131, 20, 4
-        v_bfe_u32 v146, v130, 22, 2
+        v_bfe_u32 v118, v171, 20, 4
+        v_bfe_u32 v146, v170, 22, 2
         v_lshl_or_b32 v118, v146, 4, v118
-        v_bfe_u32 v111, v131, 24, 4
-        v_bfe_u32 v147, v129, 30, 2
+        v_bfe_u32 v111, v171, 24, 4
+        v_bfe_u32 v147, v169, 30, 2
         v_lshl_or_b32 v111, v147, 4, v111
-        v_bfe_u32 v119, v131, 28, 4
-        v_bfe_u32 v147, v130, 30, 2
+        v_bfe_u32 v119, v171, 28, 4
+        v_bfe_u32 v147, v170, 30, 2
         v_lshl_or_b32 v119, v147, 4, v119
         v_cvt_f32_u32 v104, v104
         v_cvt_f32_u32 v112, v112
@@ -137,34 +181,7 @@
         v_mul_f32 v118, v141, v118
         v_mul_f32 v111, v140, v111
         v_mul_f32 v119, v141, v119
-        // every sub-block pair's weights, issued before any of them is waited on
-        global_load_dwordx2 v[8:9], v123, s[6:7] offset:0
-        global_load_dwordx2 v[10:11], v123, s[6:7] offset:16
-        global_load_dwordx2 v[12:13], v123, s[6:7] offset:32
-        global_load_dwordx2 v[14:15], v123, s[6:7] offset:48
-        global_load_dwordx2 v[16:17], v123, s[6:7] offset:64
-        global_load_dwordx2 v[18:19], v123, s[6:7] offset:80
-        global_load_dwordx2 v[20:21], v123, s[6:7] offset:96
-        global_load_dwordx2 v[22:23], v123, s[6:7] offset:112
         // four sub-block pairs
-        // this bank's sub-blocks, and the only wait they will need
-        global_load_dwordx4 v[32:35], v124, s[8:9] offset:0
-        global_load_dwordx4 v[36:39], v124, s[8:9] offset:512
-        global_load_dwordx4 v[40:43], v124, s[8:9] offset:1024
-        global_load_dwordx4 v[44:47], v124, s[8:9] offset:1536
-        global_load_dwordx4 v[48:51], v124, s[8:9] offset:2048
-        global_load_dwordx4 v[52:55], v124, s[8:9] offset:2560
-        global_load_dwordx4 v[56:59], v124, s[8:9] offset:3072
-        global_load_dwordx4 v[60:63], v124, s[8:9] offset:3584
-        global_load_dwordx4 v[64:67], v125, s[8:9] offset:0
-        global_load_dwordx4 v[68:71], v125, s[8:9] offset:512
-        global_load_dwordx4 v[72:75], v125, s[8:9] offset:1024
-        global_load_dwordx4 v[76:79], v125, s[8:9] offset:1536
-        global_load_dwordx4 v[80:83], v125, s[8:9] offset:2048
-        global_load_dwordx4 v[84:87], v125, s[8:9] offset:2560
-        global_load_dwordx4 v[88:91], v125, s[8:9] offset:3072
-        global_load_dwordx4 v[92:95], v125, s[8:9] offset:3584
-        s_wait_loadcnt 0x0
         // A nibble placed in the mantissa field of a half-precision number with
         // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
         // nibble can hold. A single mask reaches bytes zero and two of a word, so
@@ -509,13 +526,466 @@
         v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
         v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[88:91], v[96:103]
         v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[92:95], v[96:103]
-        v_add_u32 v122, s26, v122
-        v_add_u32 v123, s26, v123
         v_add_u32 v124, 8192, v124
         v_add_u32 v125, 8192, v125
+        s_cmp_lt_u32 s21, s10
+        s_cbranch_scc0 .Lwalked
+        // a step over register set 1: its activations, then the next step's weights
+        global_load_dwordx4 v[32:35], v124, s[8:9] offset:0
+        global_load_dwordx4 v[36:39], v124, s[8:9] offset:512
+        global_load_dwordx4 v[40:43], v124, s[8:9] offset:1024
+        global_load_dwordx4 v[44:47], v124, s[8:9] offset:1536
+        global_load_dwordx4 v[48:51], v124, s[8:9] offset:2048
+        global_load_dwordx4 v[52:55], v124, s[8:9] offset:2560
+        global_load_dwordx4 v[56:59], v124, s[8:9] offset:3072
+        global_load_dwordx4 v[60:63], v124, s[8:9] offset:3584
+        global_load_dwordx4 v[64:67], v125, s[8:9] offset:0
+        global_load_dwordx4 v[68:71], v125, s[8:9] offset:512
+        global_load_dwordx4 v[72:75], v125, s[8:9] offset:1024
+        global_load_dwordx4 v[76:79], v125, s[8:9] offset:1536
+        global_load_dwordx4 v[80:83], v125, s[8:9] offset:2048
+        global_load_dwordx4 v[84:87], v125, s[8:9] offset:2560
+        global_load_dwordx4 v[88:91], v125, s[8:9] offset:3072
+        global_load_dwordx4 v[92:95], v125, s[8:9] offset:3584
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s10
+        s_cbranch_scc1 .Lahead_1
+        s_wait_loadcnt 0x0
+        s_branch .Lheld_1
+.Lahead_1:
+        global_load_dwordx4 v[168:171], v122, s[6:7]
+        global_load_dwordx2 v[8:9], v123, s[6:7] offset:0
+        global_load_dwordx2 v[10:11], v123, s[6:7] offset:16
+        global_load_dwordx2 v[12:13], v123, s[6:7] offset:32
+        global_load_dwordx2 v[14:15], v123, s[6:7] offset:48
+        global_load_dwordx2 v[16:17], v123, s[6:7] offset:64
+        global_load_dwordx2 v[18:19], v123, s[6:7] offset:80
+        global_load_dwordx2 v[20:21], v123, s[6:7] offset:96
+        global_load_dwordx2 v[22:23], v123, s[6:7] offset:112
+        v_add_u32 v122, s26, v122
+        v_add_u32 v123, s26, v123
+        // everything but the next step's loads has landed
+        s_wait_loadcnt 0x9
+.Lheld_1:
+        v_cvt_f32_f16 v140, v172
+        v_lshrrev_b32 v141, 16, v172
+        v_cvt_f32_f16 v141, v141
+        // the operand carries the minimum as an additive term, so its sign moves here once
+        v_xor_b32 v141, 0x80000000, v141
+        v_bfe_u32 v104, v173, 0, 6
+        v_bfe_u32 v112, v174, 0, 6
+        v_bfe_u32 v105, v173, 8, 6
+        v_bfe_u32 v113, v174, 8, 6
+        v_bfe_u32 v106, v173, 16, 6
+        v_bfe_u32 v114, v174, 16, 6
+        v_bfe_u32 v107, v173, 24, 6
+        v_bfe_u32 v115, v174, 24, 6
+        v_bfe_u32 v108, v175, 0, 4
+        v_bfe_u32 v144, v173, 6, 2
+        v_lshl_or_b32 v108, v144, 4, v108
+        v_bfe_u32 v116, v175, 4, 4
+        v_bfe_u32 v144, v174, 6, 2
+        v_lshl_or_b32 v116, v144, 4, v116
+        v_bfe_u32 v109, v175, 8, 4
+        v_bfe_u32 v145, v173, 14, 2
+        v_lshl_or_b32 v109, v145, 4, v109
+        v_bfe_u32 v117, v175, 12, 4
+        v_bfe_u32 v145, v174, 14, 2
+        v_lshl_or_b32 v117, v145, 4, v117
+        v_bfe_u32 v110, v175, 16, 4
+        v_bfe_u32 v146, v173, 22, 2
+        v_lshl_or_b32 v110, v146, 4, v110
+        v_bfe_u32 v118, v175, 20, 4
+        v_bfe_u32 v146, v174, 22, 2
+        v_lshl_or_b32 v118, v146, 4, v118
+        v_bfe_u32 v111, v175, 24, 4
+        v_bfe_u32 v147, v173, 30, 2
+        v_lshl_or_b32 v111, v147, 4, v111
+        v_bfe_u32 v119, v175, 28, 4
+        v_bfe_u32 v147, v174, 30, 2
+        v_lshl_or_b32 v119, v147, 4, v119
+        v_cvt_f32_u32 v104, v104
+        v_cvt_f32_u32 v112, v112
+        v_cvt_f32_u32 v105, v105
+        v_cvt_f32_u32 v113, v113
+        v_cvt_f32_u32 v106, v106
+        v_cvt_f32_u32 v114, v114
+        v_cvt_f32_u32 v107, v107
+        v_cvt_f32_u32 v115, v115
+        v_cvt_f32_u32 v108, v108
+        v_cvt_f32_u32 v116, v116
+        v_cvt_f32_u32 v109, v109
+        v_cvt_f32_u32 v117, v117
+        v_cvt_f32_u32 v110, v110
+        v_cvt_f32_u32 v118, v118
+        v_cvt_f32_u32 v111, v111
+        v_cvt_f32_u32 v119, v119
+        v_mul_f32 v104, v140, v104
+        v_mul_f32 v112, v141, v112
+        v_mul_f32 v105, v140, v105
+        v_mul_f32 v113, v141, v113
+        v_mul_f32 v106, v140, v106
+        v_mul_f32 v114, v141, v114
+        v_mul_f32 v107, v140, v107
+        v_mul_f32 v115, v141, v115
+        v_mul_f32 v108, v140, v108
+        v_mul_f32 v116, v141, v116
+        v_mul_f32 v109, v140, v109
+        v_mul_f32 v117, v141, v117
+        v_mul_f32 v110, v140, v110
+        v_mul_f32 v118, v141, v118
+        v_mul_f32 v111, v140, v111
+        v_mul_f32 v119, v141, v119
+        // four sub-block pairs
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_and_or_b32 v24, v152, s22, v120
+        v_and_or_b32 v26, v153, s22, v120
+        v_and_or_b32 v28, v154, s22, v120
+        v_and_or_b32 v30, v155, s22, v120
+        v_lshrrev_b32 v140, 8, v152
+        v_lshrrev_b32 v141, 8, v153
+        v_lshrrev_b32 v142, 8, v154
+        v_lshrrev_b32 v143, 8, v155
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v104
+        v_cvt_f16_f32 v128, v112
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[32:35], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[36:39], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_lshrrev_b32 v144, 4, v152
+        v_lshrrev_b32 v145, 4, v153
+        v_lshrrev_b32 v146, 4, v154
+        v_lshrrev_b32 v147, 4, v155
+        v_and_or_b32 v24, v144, s22, v120
+        v_and_or_b32 v26, v145, s22, v120
+        v_and_or_b32 v28, v146, s22, v120
+        v_and_or_b32 v30, v147, s22, v120
+        v_lshrrev_b32 v140, 8, v144
+        v_lshrrev_b32 v141, 8, v145
+        v_lshrrev_b32 v142, 8, v146
+        v_lshrrev_b32 v143, 8, v147
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v105
+        v_cvt_f16_f32 v128, v113
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[40:43], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[44:47], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_and_or_b32 v24, v156, s22, v120
+        v_and_or_b32 v26, v157, s22, v120
+        v_and_or_b32 v28, v158, s22, v120
+        v_and_or_b32 v30, v159, s22, v120
+        v_lshrrev_b32 v140, 8, v156
+        v_lshrrev_b32 v141, 8, v157
+        v_lshrrev_b32 v142, 8, v158
+        v_lshrrev_b32 v143, 8, v159
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v106
+        v_cvt_f16_f32 v128, v114
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[48:51], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[52:55], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_lshrrev_b32 v144, 4, v156
+        v_lshrrev_b32 v145, 4, v157
+        v_lshrrev_b32 v146, 4, v158
+        v_lshrrev_b32 v147, 4, v159
+        v_and_or_b32 v24, v144, s22, v120
+        v_and_or_b32 v26, v145, s22, v120
+        v_and_or_b32 v28, v146, s22, v120
+        v_and_or_b32 v30, v147, s22, v120
+        v_lshrrev_b32 v140, 8, v144
+        v_lshrrev_b32 v141, 8, v145
+        v_lshrrev_b32 v142, 8, v146
+        v_lshrrev_b32 v143, 8, v147
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v107
+        v_cvt_f16_f32 v128, v115
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[56:59], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[60:63], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_and_or_b32 v24, v160, s22, v120
+        v_and_or_b32 v26, v161, s22, v120
+        v_and_or_b32 v28, v162, s22, v120
+        v_and_or_b32 v30, v163, s22, v120
+        v_lshrrev_b32 v140, 8, v160
+        v_lshrrev_b32 v141, 8, v161
+        v_lshrrev_b32 v142, 8, v162
+        v_lshrrev_b32 v143, 8, v163
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v108
+        v_cvt_f16_f32 v128, v116
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[64:67], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[68:71], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_lshrrev_b32 v144, 4, v160
+        v_lshrrev_b32 v145, 4, v161
+        v_lshrrev_b32 v146, 4, v162
+        v_lshrrev_b32 v147, 4, v163
+        v_and_or_b32 v24, v144, s22, v120
+        v_and_or_b32 v26, v145, s22, v120
+        v_and_or_b32 v28, v146, s22, v120
+        v_and_or_b32 v30, v147, s22, v120
+        v_lshrrev_b32 v140, 8, v144
+        v_lshrrev_b32 v141, 8, v145
+        v_lshrrev_b32 v142, 8, v146
+        v_lshrrev_b32 v143, 8, v147
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v109
+        v_cvt_f16_f32 v128, v117
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[72:75], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[76:79], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_and_or_b32 v24, v164, s22, v120
+        v_and_or_b32 v26, v165, s22, v120
+        v_and_or_b32 v28, v166, s22, v120
+        v_and_or_b32 v30, v167, s22, v120
+        v_lshrrev_b32 v140, 8, v164
+        v_lshrrev_b32 v141, 8, v165
+        v_lshrrev_b32 v142, 8, v166
+        v_lshrrev_b32 v143, 8, v167
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v110
+        v_cvt_f16_f32 v128, v118
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[80:83], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[84:87], v[96:103]
+        // A nibble placed in the mantissa field of a half-precision number with
+        // exponent seed 0x6400 reads back as 1024 + q, exactly, for every value a
+        // nibble can hold. A single mask reaches bytes zero and two of a word, so
+        // one register of the operand holds contraction values zero and two rather
+        // than zero and one; the activation tile is stored in that same order.
+        v_lshrrev_b32 v144, 4, v164
+        v_lshrrev_b32 v145, 4, v165
+        v_lshrrev_b32 v146, 4, v166
+        v_lshrrev_b32 v147, 4, v167
+        v_and_or_b32 v24, v144, s22, v120
+        v_and_or_b32 v26, v145, s22, v120
+        v_and_or_b32 v28, v146, s22, v120
+        v_and_or_b32 v30, v147, s22, v120
+        v_lshrrev_b32 v140, 8, v144
+        v_lshrrev_b32 v141, 8, v145
+        v_lshrrev_b32 v142, 8, v146
+        v_lshrrev_b32 v143, 8, v147
+        v_and_or_b32 v25, v140, s22, v120
+        v_and_or_b32 v27, v141, s22, v120
+        v_and_or_b32 v29, v142, s22, v120
+        v_and_or_b32 v31, v143, s22, v120
+        // The seed's own value is removed before the scale is applied, not folded
+        // into an additive term afterwards. Both `1024 + q` and `q` are exact in
+        // half precision, so this subtraction is exact, whereas scaling first and
+        // subtracting afterwards cancels away most of a small weight.
+        v_cvt_f16_f32 v129, v111
+        v_cvt_f16_f32 v128, v119
+        v_pk_add_f16 v24, v24, v121
+        v_pk_add_f16 v25, v25, v121
+        v_pk_add_f16 v26, v26, v121
+        v_pk_add_f16 v27, v27, v121
+        v_pk_add_f16 v28, v28, v121
+        v_pk_add_f16 v29, v29, v121
+        v_pk_add_f16 v30, v30, v121
+        v_pk_add_f16 v31, v31, v121
+        v_pk_fma_f16 v24, v24, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v25, v25, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v26, v26, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v27, v27, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v28, v28, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v29, v29, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v30, v30, v129, v128 op_sel_hi:[1,0,0]
+        v_pk_fma_f16 v31, v31, v129, v128 op_sel_hi:[1,0,0]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[24:27], v[88:91], v[96:103]
+        v_wmma_f32_16x16x16_f16 v[96:103], v[28:31], v[92:95], v[96:103]
+        v_add_u32 v124, 8192, v124
+        v_add_u32 v125, 8192, v125
+        s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
+.Lwalked:
         // the result, token major
         // Every column of the tile answered the same token, so only the first is written
         // and the buffer downstream holds one token rather than sixteen copies of it.
