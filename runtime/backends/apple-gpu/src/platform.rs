@@ -2382,7 +2382,8 @@ mod imp {
                 ),
                 Self::Encoder(engine) => (engine.seat_pool().free_ids() as u64, 0),
                 Self::PostNorm(engine) => (engine.seat_pool().free_ids() as u64, 0),
-                // under the pool's budget a seat's record is what `acquire_seat` takes
+                // under the pool's budget a seat costs its record, charged at the window that makes its
+                // buffers or region (never at `acquire_seat`, the coordinator's decision of 2026-12-06)
                 Self::Speech(engine) => (
                     engine.pool().free_ids() as u64,
                     if engine.pool().budget().is_some() {

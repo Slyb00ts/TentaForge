@@ -401,18 +401,18 @@ fn whisper_base_transcribes_the_jfk_clip_through_group_32() {
 
 /// **Whisper's seats are records of one budget** (ABI 50, `POOL_ONE_BUDGET`): 1,024 ids of Whisper
 /// base under a budget of two and a half seats' cross and self caches. The records follow
-/// `records_under_one_budget` (two taken, a third refused with nothing taken, a retire giving one
-/// back); a seat a word took implicitly is charged at its first window and refused there, with
-/// nothing taken, while the budget is out; the JFK clip on a charged seat answers the oracle's tokens,
+/// `records_under_one_budget` (charged at the window that makes a seat's buffers, never at an acquire; a
+/// third refused `BUSY` with nothing taken, the same asked again; a retire giving one back); a seat a word
+/// took implicitly is charged at its first window and refused there, with nothing taken, while the
+/// budget is out; the JFK clip on a charged seat answers the oracle's tokens,
 /// and what the device allocated stays within what the budget charges.
 ///
 /// With the device reading nothing free (the guard: macOS compresses rather than refuses), a fresh
 /// seat's window is refused `BUSY` before anything is made and the budget shrinks to what is mapped;
 /// the next window, the device giving, takes the memory back.
 ///
-/// **Mutation.** Leave the record out of `acquire_seat`, keep it past `retire_seat`, let an
-/// implicit seat's window through uncharged, or shrink before the record goes back: a figure moves
-/// and this fails.
+/// **Mutation.** Charge the record at `acquire_seat`, keep it past `retire_seat`, let a window through
+/// uncharged, or keep a refused window's record: a figure moves and this fails.
 #[test]
 #[ignore = "reads the Whisper base file and the retained mel window"]
 fn whisper_base_seats_are_records_of_one_budget() {
@@ -429,13 +429,28 @@ fn whisper_base_seats_are_records_of_one_budget() {
     let record = 6 * (2 * paged(1500 * 512 * 2) + 2 * paged(448 * 512 * 2));
     let p = 2 * record + record / 2;
     let mut stepping = Stepping::open_whisper(&artifact, &file, 1024, Some(p));
-    records_under_one_budget(&mut stepping, record, p);
+    records_under_one_budget(&mut stepping, record, p, &mut |stepping, seat| {
+        stepping.encode_window(seat, bins, &mel).map(|_| ())
+    });
     let model = stepping.seat(0).model.0.raw;
     let allocated = || {
         executor::backend()
             .with_engine(model, |engine, _, _| engine.allocated_request_bytes())
             .expect("an engine")
     };
+    // the clip on seat 0: its first window charges its record, and its buffers are exactly that record
+    assert_eq!(
+        stepping.encode_window(0, bins, &mel).expect("encoded"),
+        1500
+    );
+    assert_eq!(allocated(), record, "a seat's buffers are its record");
+    let tokens = stepping.transcribe(0, 7_000, 64);
+    assert_eq!(&tokens[..], &JFK_TOKENS[..]);
+    budget_within(model, "a transcription");
+    assert_eq!(
+        stepping.encode_window(1, bins, &mel).expect("encoded"),
+        1500
+    );
     // seat 5, which no acquire took, is refused at its first window while two records are charged:
     // a shortfall (`BUSY`), nothing taken
     let refused = stepping
@@ -452,25 +467,16 @@ fn whisper_base_seats_are_records_of_one_budget() {
         "{refused:?}"
     );
     assert_eq!(budget_within(model, "a refused window").records, 2 * record);
-    assert_eq!(allocated(), 0, "a refused window makes no buffer");
-    // the clip on seat 0: its buffers are exactly its record
-    assert_eq!(
-        stepping.encode_window(0, bins, &mel).expect("encoded"),
-        1500
-    );
-    assert_eq!(allocated(), record, "a seat's buffers are its record");
-    let tokens = stepping.transcribe(0, 7_000, 64);
-    assert_eq!(&tokens[..], &JFK_TOKENS[..]);
-    budget_within(model, "a transcription");
+    assert_eq!(allocated(), 2 * record, "a refused window makes no buffer");
     // a released seat (group 15, as the host ends a request) gives its buffers and record back
     stepping
         .adapter
         .release_seat(&stepping.seat(0))
         .expect("seat 0 released");
     assert_eq!(budget_within(model, "a released seat").records, record);
-    assert_eq!(allocated(), 0);
+    assert_eq!(allocated(), record);
     // **the guard**: with the device reading nothing free, seat 6's first window is refused `BUSY`
-    // before anything is made; its record went back before the budget shrank to what is mapped
+    // before anything is taken or made, and the budget shrinks to what is mapped
     {
         let _nothing_free = crate::device::refusals::refuse_from(usize::MAX, 0);
         let refusal = stepping
@@ -487,9 +493,9 @@ fn whisper_base_seats_are_records_of_one_budget() {
             "{refusal:?}"
         );
         let now = budget_within(model, "a guarded window");
-        assert_eq!(now.records, record, "the guarded seat's record went back");
+        assert_eq!(now.records, record, "the guarded seat took nothing");
         assert_eq!(now.p_effective, now.mapped, "{now:?}");
-        assert_eq!(allocated(), 0, "nothing made");
+        assert_eq!(allocated(), record, "nothing made");
     }
     // seat 5 is charged at its first window and retired: its record comes back
     assert_eq!(
@@ -497,13 +503,12 @@ fn whisper_base_seats_are_records_of_one_budget() {
         1500
     );
     assert_eq!(budget_within(model, "an implicit seat").records, 2 * record);
-    stepping
-        .adapter
-        .retire_seat(&stepping.seat(5))
-        .expect("an implicit seat retired");
-    assert_eq!(
-        budget_within(model, "a retired implicit seat").records,
-        record
-    );
+    for seat in [5, 1] {
+        stepping
+            .adapter
+            .retire_seat(&stepping.seat(seat))
+            .expect("retired");
+    }
+    assert_eq!(budget_within(model, "everything given back").records, 0);
     assert_eq!(allocated(), 0);
 }

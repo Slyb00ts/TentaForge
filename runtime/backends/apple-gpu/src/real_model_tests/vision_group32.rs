@@ -349,12 +349,12 @@ fn a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32() {
 
 /// **The vision tower's seats are records of one budget** (ABI 50, `POOL_ONE_BUDGET`): 1,024 ids
 /// under a budget of two and a half regions (4,096 rows of 5,120 halves). The records follow
-/// `records_under_one_budget`; a seat a word took implicitly is charged at its first window and
+/// `records_under_one_budget` (charged at the window that makes a seat's region, never at an acquire); a seat a word took implicitly is charged at its first window and
 /// refused there, with nothing taken, while the budget is out; a window on a charged seat leaves the
 /// reference tower's rows, and what the device allocated stays within what the budget charges.
 ///
-/// **Mutation.** Leave the record out of `acquire_seat`, keep it past `retire_seat`, or let an
-/// implicit seat's window through uncharged: a figure moves and this fails.
+/// **Mutation.** Charge the record at `acquire_seat`, keep it past `retire_seat`, let a window through
+/// uncharged, or keep a refused window's record: a figure moves and this fails.
 #[test]
 #[ignore = "reads the BF16 mmproj and the retained patches"]
 fn the_vision_towers_seats_are_records_of_one_budget() {
@@ -369,14 +369,30 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
     let p = 2 * record + record / 2;
     let mut stepping = Stepping::open_vision(&artifact, &file, 1024, Some(p));
     drop(file);
-    records_under_one_budget(&mut stepping, record, p);
+    let small = reference_patches("patches-128x96.f32");
+    records_under_one_budget(&mut stepping, record, p, &mut |stepping, seat| {
+        stepping.encode_image(seat, (8, 6), &small).map(|_| ())
+    });
     let model = stepping.seat(0).model.0.raw;
     let allocated = || {
         executor::backend()
             .with_engine(model, |engine, _, _| engine.allocated_request_bytes())
             .expect("an engine")
     };
-    let small = reference_patches("patches-128x96.f32");
+    // a window on seat 0 charges its record, and its region is exactly that record
+    assert_eq!(
+        stepping.encode_image(0, (8, 6), &small).expect("encoded"),
+        12
+    );
+    assert_eq!(allocated(), record, "a seat's region is its record");
+    let want = tower.forward(8, 6, &small).expect("the reference");
+    let held = stepping.held_rows(0);
+    assert!(cosine(&held, &want, width) > 0.9999);
+    budget_within(model, "a window");
+    assert_eq!(
+        stepping.encode_image(1, (8, 6), &small).expect("encoded"),
+        12
+    );
     // seat 5, which no acquire took, is refused at its first window: a shortfall (`BUSY`)
     let refused = stepping
         .encode_image(5, (8, 6), &small)
@@ -392,23 +408,14 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
         "{refused:?}"
     );
     assert_eq!(budget_within(model, "a refused window").records, 2 * record);
-    assert_eq!(allocated(), 0, "a refused window makes no region");
-    assert_eq!(
-        stepping.encode_image(0, (8, 6), &small).expect("encoded"),
-        12
-    );
-    assert_eq!(allocated(), record, "a seat's region is its record");
-    let want = tower.forward(8, 6, &small).expect("the reference");
-    let held = stepping.held_rows(0);
-    assert!(cosine(&held, &want, width) > 0.9999);
-    budget_within(model, "a window");
+    assert_eq!(allocated(), 2 * record, "a refused window makes no region");
     // the host's road between requests: the region dropped gives its record back
     stepping
         .adapter
         .drop_cross(&stepping.seat(0))
         .expect("the region dropped");
     assert_eq!(budget_within(model, "a dropped region").records, record);
-    assert_eq!(allocated(), 0);
+    assert_eq!(allocated(), record);
     // seat 5 is charged at its first window, and its record comes back with its region
     assert_eq!(
         stepping.encode_image(5, (8, 6), &small).expect("encoded"),
@@ -428,4 +435,5 @@ fn the_vision_towers_seats_are_records_of_one_budget() {
         .retire_seat(&stepping.seat(1))
         .expect("seat 1 retired");
     assert_eq!(budget_within(model, "everything given back").records, 0);
+    assert_eq!(allocated(), 0);
 }

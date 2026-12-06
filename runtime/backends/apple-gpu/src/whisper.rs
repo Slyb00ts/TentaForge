@@ -702,9 +702,10 @@ pub(crate) struct WhisperEngine {
     /// (the memory plan's S1a: no seat term at load).
     seat_sets: Vec<Option<Vec<MetalBuffer>>>,
     /// **Whether each seat's own buffers are charged to the pool's budget** (`OneBudget(P)`, ABI 50):
-    /// a record of [`Self::seat_record_bytes`] taken at `acquire_seat` or at the first window of a
-    /// seat that holds none, and given back with the buffers (`release_seat`, `retire_seat`); the
-    /// buffers are made inside it and kept across the seat's windows (`drop_cross`).
+    /// a record of [`Self::seat_record_bytes`] taken at the window that makes the seat's buffers, after
+    /// the device's room held them, and given back with the buffers (`release_seat`, `retire_seat`);
+    /// the buffers are made inside it and kept across the seat's windows (`drop_cross`), so a seat is
+    /// charged exactly while it holds its buffers.
     charged: Vec<bool>,
     /// The seats' bookkeeping (positions held, the shared window): the same pool the decoders
     /// answer the seat words from. Its key and value rows are one element wide; the caches the
@@ -1054,18 +1055,18 @@ impl WhisperEngine {
         Ok(())
     }
 
-    /// **`acquire_seat`**: the lowest id nobody took and, under the pool's budget, its record;
-    /// `Err(pool)` (the ABI's pool code) with nothing taken when there is none or the budget cannot
-    /// give it (`EXHAUSTED_BLOCKS`: a seat's record is its key and value caches).
+    /// **`acquire_seat`**: the lowest id nobody took; `Err(pool)` (the ABI's pool code,
+    /// `EXHAUSTED_SEAT_IDS`) with nothing taken when there is none. **Nothing is charged here**: a seat's
+    /// record is its key and value caches, charged at the window that makes them, after the device's room
+    /// held them (the coordinator's decision of 2026-12-06: a record charged here was counted twice when the
+    /// buffers were asked of a room that counts what the ledger backs); a budget that cannot give it is that
+    /// window's `BUSY`.
     pub(crate) fn acquire(&mut self, device: &MetalDevice) -> Result<usize, u32> {
         // what refused maps took comes back first, where the device has it again (plan 3.5)
         self.pool.recover(|| crate::seats::device_can_give(device));
         let Some(seat) = self.pool.first_free() else {
             return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS);
         };
-        if !self.charge(seat) {
-            return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_BLOCKS);
-        }
         self.pool.mark_live(seat);
         Ok(seat)
     }
@@ -2736,23 +2737,26 @@ impl WhisperEngine {
                 self.model.dims.mel_bands
             )));
         }
-        // **A seat a word took implicitly is charged at its first window** (`OneBudget(P)`): the
-        // window is the first thing its buffers are made for. A budget that cannot give is a
-        // shortfall the host resolves (`BUSY`), with nothing taken.
+        // **A seat is charged at the window that makes its buffers** (`OneBudget(P)`): the window is
+        // the first thing its buffers are made for. The device's room is asked first, before the record
+        // is charged (the room counts what the ledger backs, so a record charged first was counted
+        // twice): buffers past what the device can give are refused before anything is taken, the budget
+        // shrinking (plan 3.5); a budget that cannot give is a shortfall the host resolves. Both are
+        // `BUSY`, with nothing taken.
         self.pool.recover(|| crate::seats::device_can_give(device));
+        let free = || crate::seats::device_can_give(device);
+        let record = self.seat_record_bytes();
+        let fresh = self.seat_sets.get(seat).is_some_and(Option::is_none);
+        if fresh
+            && !self.charged.get(seat).copied().unwrap_or(false)
+            && let Some(can_give) = self.pool.past_device(record, free)
+        {
+            return Err(self.pool.refuse_map(record, can_give));
+        }
         if !self.charge(seat) {
             return Err(self.no_room());
         }
         self.pool.mark_live(seat);
-        let fresh = self.seat_sets.get(seat).is_some_and(Option::is_none);
-        // a map past what the device can give is refused before it is made (plan 3.5)
-        // (the record charged for its buffers goes back first, then the budget shrinks)
-        let free = || crate::seats::device_can_give(device);
-        let record = self.seat_record_bytes();
-        if fresh && let Some(can_give) = self.pool.past_device(record, free) {
-            self.release_seat_buffers(seat)?;
-            return Err(self.pool.refuse_map(record, can_give));
-        }
         let encoded = self
             .encode(device, Some(arena), seat, mel)
             .map_err(AppleRefusal::from);

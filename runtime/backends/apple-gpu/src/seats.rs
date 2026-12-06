@@ -2077,16 +2077,7 @@ impl SeatPool {
             // a promise the device's room does not hold is a map the device cannot give: the budget is told, as for
             // a refused map, so the pool's limit shows what the device has
             if short.why == tenta_cache::one_budget::ShortOf::Room {
-                let _ = self.refuse_map(short.asked, short.free);
-                // group 39's sentence of a reservation short of the device's live room (ADR-0013 amendment of
-                // 2026-12-05), written after the refused map's own
-                crate::reason::note(
-                    tenta_device::plugin::repr::RefusalReasonRepr::MEMORY,
-                    &format!(
-                        "records-short bytes={} need=room",
-                        short.asked.saturating_sub(short.free).max(1)
-                    ),
-                );
+                self.refuse_promise_for_room(&short);
             }
             let block_bytes = self
                 .budget
@@ -2098,6 +2089,27 @@ impl SeatPool {
             )));
         }
         Ok(None)
+    }
+
+    /// **A promise whose hold the device's room refused** (the ledger's [`tenta_cache::one_budget::ShortOf::Room`]
+    /// shortfall of [`Self::hold_promises`]): the budget is told, as for a refused map, so the pool's limit shows what the
+    /// device has, and group 39 says the reservation is short of the device's live room (`records-short bytes=<N>
+    /// need=room`, ADR-0013 amendment of 2026-12-05), written after the refused map's own.
+    ///
+    /// **Told what the device can still give the budget** ([`Self::gives_the_budget`], as [`Self::short`] tells it):
+    /// the shortfall's own `free` has every pool account's hold ahead taken off, and those holds lie inside `P`, so
+    /// passing it would cut `P_effective` by them and refuse their accounts what was promised to them, and the next
+    /// recovery would give it back.
+    fn refuse_promise_for_room(&mut self, short: &tenta_cache::one_budget::Shortfall) {
+        let gives = self.gives_the_budget(0, || short.free);
+        let _ = self.refuse_map(short.asked, gives);
+        crate::reason::note(
+            tenta_device::plugin::repr::RefusalReasonRepr::MEMORY,
+            &format!(
+                "records-short bytes={} need=room",
+                short.asked.saturating_sub(short.free).max(1)
+            ),
+        );
     }
 
     /// **A reservation short of what the pool's limit gives, where the device's live room cut that limit**: the blocks
@@ -3177,6 +3189,86 @@ mod tests {
         );
     }
 
+    /// **A promise the device's room refuses leaves the holds ahead inside the budget** (`refuse_promise_for_room`, the
+    /// reservation's road when [`SeatPool::hold_promises`] is short of the room): under a 64 MiB budget with 16 MiB of
+    /// caches cut, another pool account of the device holding 4 MiB ahead and 6 MiB of device room, a hold of 4.5 MiB
+    /// more is refused with the 2 MiB the room leaves beside that hold. `P_effective` falls to the 16 MiB mapped, the
+    /// 4 MiB held ahead and the 2 MiB, 22 MiB, where the shortfall's own figure cut it to 18 MiB; the other account's
+    /// hold stays inside it; a recovery under the same room leaves `P_effective` there; group 39 names the room.
+    ///
+    /// **Mutation.** Tell the budget the shortfall's own `free`: this fails.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_promise_refused_for_room_keeps_the_holds_ahead_inside_the_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        const MIB: u64 = 1 << 20;
+        const WORD_DEVICE: u64 = 0x5EA7_0002;
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("the device");
+        let room = std::sync::Arc::new(AtomicU64::new(1 << 40));
+        let ledger = tenta_cache::device_ledger::DeviceLedger::with_room(
+            tenta_cache::device_ledger::RoomRule::BeforeMap,
+            std::sync::Arc::new({
+                let room = std::sync::Arc::clone(&room);
+                move || room.load(Relaxed)
+            }),
+        );
+        let page = crate::platform::page_bytes().expect("a page");
+        let p = 64 * MIB;
+        let plan = SeatPlan {
+            seats: 2,
+            window: 16_384,
+            pool_blocks: 2048,
+            cache: crate::placement::CacheKind::Half,
+            budget: Some(p),
+            account_cap: 0,
+            owner: 0,
+        };
+        let mut pool = SeatPool::new(&device, 1024, 128, plan).expect("a pool");
+        pool.start_lazy(256, 2).expect("256 blocks cut");
+        pool.hold_under(&ledger, p, 2, page)
+            .expect("16 MiB of caches under 64");
+        let figures = |pool: &SeatPool| pool.budget_figures().expect("a budget");
+        assert_eq!(figures(&pool).mapped, 16 * MIB);
+        let other = ledger.account(p, page).expect("another pool account");
+        other.hold_ahead(4 * MIB).expect("4 MiB held ahead");
+        room.store(6 * MIB, Relaxed);
+        let short = pool
+            .account()
+            .expect("the pool's account")
+            .hold_ahead(4 * MIB + MIB / 2)
+            .expect_err("4.5 MiB more past the 2 MiB the room leaves");
+        assert_eq!(
+            (short.why, short.free),
+            (tenta_cache::one_budget::ShortOf::Room, 2 * MIB)
+        );
+        crate::reason::word_device(WORD_DEVICE);
+        pool.refuse_promise_for_room(&short);
+        let refused = figures(&pool);
+        assert_eq!(
+            refused.p_effective,
+            22 * MIB,
+            "P_effective is what is mapped, what is held ahead and what the room leaves beside it: {refused:?}"
+        );
+        assert_eq!(other.held_ahead(), 4 * MIB);
+        assert!(
+            refused.p_effective - refused.mapped >= other.held_ahead(),
+            "the other account's hold stays inside P_effective: {refused:?}"
+        );
+        pool.recover(|| 0);
+        assert_eq!(
+            figures(&pool).p_effective,
+            refused.p_effective,
+            "a recovery under the same room moved P_effective"
+        );
+        let reason = crate::reason::last(WORD_DEVICE);
+        let record =
+            String::from_utf8_lossy(&reason.detail[..reason.detail_len as usize]).into_owned();
+        assert!(record.ends_with("need=room"), "{record}");
+        crate::reason::carry_word(None);
+        drop(other);
+    }
+
     /// **Mutation.** Promise past the caches as cut, keep a refused promise, or grow to exactly the ask: this fails.
     #[test]
     #[ignore = "opens the Metal device"]
@@ -3329,10 +3421,18 @@ mod tests {
     /// **Every opening of the device holds one budget** (A12): the host opens the device once a model it loads, so two
     /// openings' pools must draw from one `P`, and the device's budget refuses another `P` beside them.
     ///
+    /// **Independent of the order tests run in**: the plugin's state an earlier test left (an engine under a 24 GiB
+    /// budget holds the device's `P`) is cleared first.
+    ///
     /// **Mutation.** Give each opening a ledger of its own: this fails.
     #[test]
     #[ignore = "opens the Metal device"]
     fn every_opening_of_the_device_holds_one_budget() {
+        // the device's ledger is the process's: whatever an earlier test's plugin state still holds on it goes first
+        // (an engine under a budget holds a pool account of its own `P`, and this test names another)
+        let _plugin = crate::executor::plugin_lock();
+        let _turn = device_turn();
+        crate::executor::reset();
         let first = MetalDevice::open_default().expect("the M4");
         let second = MetalDevice::open_default().expect("the M4 again");
         // an odd P no other test names
@@ -3467,7 +3567,7 @@ mod tests {
     }
 
     /// **Two seats over a pool of five blocks**: each maps only what it reaches, its row on the
-    /// device says which physical blocks those are (the slack entry repeating the last), the two
+    /// device says which physical blocks those are (one slack entry repeating the last, no block past it), the two
     /// rows never share a block, a promise is kept from the other seat, a shortfall is an answer
     /// naming both numbers, a step past the pool maps nothing, and truncation and release give
     /// every block back.
@@ -3510,8 +3610,13 @@ mod tests {
         let first = entries(&pool, 0);
         assert_eq!(first.len(), 5, "four blocks and the slack entry");
         assert_ne!(first[0], first[1]);
+        // one slack entry repeats the last block, and every entry past it names no block (`BlockTable::SLACK_ENTRIES`,
+        // the tail rule of 2026-12-05)
+        assert_eq!(first[2], first[1], "{first:?}");
         assert!(
-            first[2..].iter().all(|entry| *entry == first[1]),
+            first[3..]
+                .iter()
+                .all(|entry| *entry == tenta_cache::capacity::UNMAPPED),
             "{first:?}"
         );
 

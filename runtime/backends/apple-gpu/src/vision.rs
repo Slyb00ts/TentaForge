@@ -937,9 +937,9 @@ pub(crate) struct VisionTowerModel {
     max_rows: usize,
     seats: Vec<VisionSeat>,
     /// **Whether each seat's region is charged to the pool's budget** (`OneBudget(P)`, ABI 50): a
-    /// record of [`Self::seat_record_bytes`] taken at `acquire_seat` or at the first window of a seat
-    /// that holds none, and given back with the region (`drop_cross`, `release_seat`, `retire_seat`);
-    /// the region is made inside it.
+    /// record of [`Self::seat_record_bytes`] taken at the window that makes the seat's region, after the
+    /// device's room held the region, and given back with the region (`drop_cross`, `release_seat`,
+    /// `retire_seat`), so a seat is charged exactly while it holds its region.
     charged: Vec<bool>,
     /// The seats' bookkeeping; under `OneBudget(P)` it holds the budget the seats' records are
     /// charged to ([`crate::seats::SeatPool::hold_records_under`]).
@@ -1015,18 +1015,18 @@ impl VisionTowerModel {
         true
     }
 
-    /// **`acquire_seat`**: the lowest id nobody took and, under the pool's budget, its region's
-    /// record (held until the region is dropped); `Err(pool)` (the ABI's pool code) with nothing taken when there is none or the budget
-    /// cannot give it (`EXHAUSTED_BLOCKS`: a seat's record is the region its rows are cached in).
+    /// **`acquire_seat`**: the lowest id nobody took; `Err(pool)` (the ABI's pool code,
+    /// `EXHAUSTED_SEAT_IDS`) with nothing taken when there is none. **Nothing is charged here**: a seat's
+    /// record is its region, charged at the window that makes it, after the device's room held it
+    /// (the coordinator's decision of 2026-12-06: a record charged here was counted twice when the region was
+    /// asked of a room that counts what the ledger backs); a budget that cannot give it is that window's
+    /// `BUSY`.
     pub(crate) fn acquire(&mut self, device: &MetalDevice) -> Result<usize, u32> {
         // what refused maps took comes back first, where the device has it again (plan 3.5)
         self.pool.recover(|| crate::seats::device_can_give(device));
         let Some(seat) = self.pool.first_free() else {
             return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS);
         };
-        if !self.charge(seat) {
-            return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_BLOCKS);
-        }
         self.pool.mark_live(seat);
         Ok(seat)
     }
@@ -1184,10 +1184,25 @@ impl VisionTowerModel {
                 held.rows, self.max_rows
             )));
         }
-        // **A seat a word took implicitly, or whose region was dropped, is charged at its first
-        // window** (`OneBudget(P)`): the window is what its region is made for. A budget that cannot
-        // give is a shortfall the host resolves (`BUSY`), with nothing taken.
+        // **A seat is charged at the window that makes its region** (`OneBudget(P)`): the window is
+        // what its region is made for. The device's room is asked first, before the record is charged
+        // (the room counts what the ledger backs, so a record charged first was counted twice): a region
+        // past what the device can give is refused before anything is taken, the budget shrinking
+        // (plan 3.5); a budget that cannot give is a shortfall the host resolves. Both are `BUSY`, with
+        // nothing taken.
         self.pool.recover(|| crate::seats::device_can_give(device));
+        let free = || crate::seats::device_can_give(device);
+        let record = self.seat_record_bytes();
+        let fresh = self
+            .seats
+            .get(seat)
+            .is_some_and(|held| held.region.is_none());
+        if fresh
+            && !self.charged.get(seat).copied().unwrap_or(false)
+            && let Some(can_give) = self.pool.past_device(record, free)
+        {
+            return Err(self.pool.refuse_map(record, can_give));
+        }
         if !self.charge(seat) {
             return Err(AppleRefusal::BudgetShort {
                 asked: self.seat_record_bytes(),
@@ -1195,10 +1210,15 @@ impl VisionTowerModel {
             });
         }
         self.pool.mark_live(seat);
-        let (rows, _) = self
+        let encoded = self
             .engine
             .encode(device, grid_w, grid_h, window.values)
-            .map_err(AppleRefusal::from)?;
+            .map_err(AppleRefusal::from);
+        // a window that made no region keeps no record: a seat is charged while it holds its region
+        if encoded.is_err() && fresh {
+            self.release_record(seat)?;
+        }
+        let (rows, _) = encoded?;
         let width_bytes = shape.output_width * 2;
         let region_bytes = self.region_bytes();
         // **the region a seat's record was charged for, made before anything is written**: when the
@@ -1208,14 +1228,6 @@ impl VisionTowerModel {
             .get(seat)
             .is_some_and(|held| held.region.is_none())
         {
-            // a map past what the device can give is refused before it is made (plan 3.5)
-            // (the record charged for it goes back first, then the budget shrinks)
-            let free = || crate::seats::device_can_give(device);
-            let record = self.seat_record_bytes();
-            if let Some(can_give) = self.pool.past_device(record, free) {
-                self.release_record(seat)?;
-                return Err(self.pool.refuse_map(record, can_give));
-            }
             match device.allocate_as(self.pool.holding(), region_bytes.max(16)) {
                 Ok(region) => {
                     if let Some(held) = self.seats.get_mut(seat) {

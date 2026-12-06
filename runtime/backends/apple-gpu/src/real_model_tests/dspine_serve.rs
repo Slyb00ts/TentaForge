@@ -692,6 +692,10 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
         .expect("an engine")
         .expect("detached");
     assert_eq!(records(), 2 * state, "the rings given back at detach");
+    // the engines and their accounts of the device's one budget go with the test, so no later test of the process sees
+    // a 24 GiB `P` on the device's ledger
+    drop((budgeted, plain));
+    executor::reset();
 }
 
 /// **At a narrow prompt pass the lent roles are priced at the larger of the target's need and the drafter's** (the memory

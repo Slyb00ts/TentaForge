@@ -3701,6 +3701,10 @@ fn qwen38_27b_one_budget_acquire_and_recut_latency() {
         cuts.push(seconds);
     }
     quantiles("cut of the caches past their live blocks", cuts);
+    // the engine and its account of the device's one budget go with the test, so no later test of the process sees a
+    // 24 GiB `P` on the device's ledger
+    drop(stepping);
+    executor::reset();
 }
 
 /// **Under `OneBudget(P)` a snapshot page is a record of the one budget** (the memory plan's S5: on
@@ -4851,14 +4855,33 @@ fn qwen35_the_warm_up_reads_the_mapped_pool_and_the_free_memory() {
 }
 
 /// **A seat engine's records under one budget, through the words** (ABI 50, the Whisper and vision
-/// tests): `bytes` a seat's record, `p` the budget, room for two records and not three. Two seats are
-/// taken and each charged its record; a third takes nothing and answers `EXHAUSTED_BLOCKS`; a retired
-/// seat gives its record back and the next acquire takes it again; the planned working set at 1,024
-/// ids less its answer at one is exactly the named id tables, and without the accounting it is ABI 14's.
-fn records_under_one_budget(stepping: &mut Stepping, bytes: u64, p: u64) {
-    use tenta_device::plugin::repr::{SeatAcquireRepr, precision_role as role};
+/// tests): `bytes` a seat's record, `p` the budget, room for two records and not three; `window` runs a
+/// seat's first window, which makes its buffers; `allocated` is what the device holds for them.
+///
+/// **A record is charged at the window that makes it, never at `acquire_seat`** (the coordinator's decision
+/// of 2026-12-06): three seats are taken and nothing is charged; two windows charge two records; the third
+/// seat's window is refused `BUSY` with nothing taken and nothing made, and **asked again it is the same
+/// answer with the same figures** (the host's road for an ordinary `BUSY` that moved nothing: the seat waits
+/// seated and steps again, `busy_has_no_effect`); a retired seat gives its record back and the third seat's
+/// window then takes it; every seat retired, nothing is held. The planned working set at 1,024 ids less its
+/// answer at one is exactly the named id tables, and without the accounting it is ABI 14's.
+fn records_under_one_budget(
+    stepping: &mut Stepping,
+    bytes: u64,
+    p: u64,
+    window: &mut dyn FnMut(
+        &mut Stepping,
+        u32,
+    ) -> Result<(), tenta_device::plugin::error::PluginRefusal>,
+) {
+    use tenta_device::plugin::repr::precision_role as role;
     let model = stepping.seat(0).model.0.raw;
     let records = || budget_within(model, "records").records;
+    let allocated = || {
+        executor::backend()
+            .with_engine(model, |engine, _, _| engine.allocated_request_bytes())
+            .expect("an engine")
+    };
     assert_eq!(
         budget_within(model, "the cut").p,
         p,
@@ -4871,28 +4894,46 @@ fn records_under_one_budget(stepping: &mut Stepping, bytes: u64, p: u64) {
         .expect("a supply");
     assert_eq!(supply.seat_acquire_bytes, bytes, "a seat's record");
     let workspace = stepping.seat(0);
-    for expected in 0..2_u32 {
+    for expected in 0..3_u32 {
         let taken = stepping.adapter.acquire_seat(&workspace).expect("a seat");
         assert_eq!((taken.seat, taken.exhausted), (expected, 0));
     }
-    assert_eq!(records(), 2 * bytes);
-    let refused = stepping
-        .adapter
-        .acquire_seat(&workspace)
-        .expect("an answer");
-    assert_eq!(
-        (refused.seat, refused.exhausted),
-        (SeatAcquireRepr::NO_SEAT, SeatAcquireRepr::EXHAUSTED_BLOCKS)
-    );
-    assert_eq!(records(), 2 * bytes, "a refused acquire takes nothing");
+    assert_eq!(records(), 0, "an acquire charges nothing");
+    window(stepping, 0).expect("seat 0's window");
+    window(stepping, 1).expect("seat 1's window");
+    assert_eq!((records(), allocated()), (2 * bytes, 2 * bytes));
+    for ask in ["a window past the budget", "the same window asked again"] {
+        let refused = window(stepping, 2).expect_err(ask);
+        assert!(
+            matches!(
+                refused,
+                tenta_device::plugin::error::PluginRefusal::PluginRefused {
+                    status: tenta_device::plugin::status::Status::BUSY,
+                    ..
+                }
+            ),
+            "{ask}: {refused:?}"
+        );
+        assert_eq!(
+            (records(), allocated()),
+            (2 * bytes, 2 * bytes),
+            "{ask}: a refused window takes and makes nothing"
+        );
+    }
     stepping
         .adapter
         .retire_seat(&stepping.seat(1))
         .expect("seat 1 retired");
     assert_eq!(records(), bytes, "a retired seat's record is given back");
-    let again = stepping.adapter.acquire_seat(&workspace).expect("a seat");
-    assert_eq!((again.seat, again.exhausted), (1, 0));
-    assert_eq!(records(), 2 * bytes);
+    window(stepping, 2).expect("seat 2's window, once the room is back");
+    assert_eq!((records(), allocated()), (2 * bytes, 2 * bytes));
+    for seat in [0, 2] {
+        stepping
+            .adapter
+            .retire_seat(&stepping.seat(seat))
+            .expect("retired");
+    }
+    assert_eq!((records(), allocated()), (0, 0), "every seat retired");
     // **The plan prices the working set** (no workspace): no slope but the id tables
     let accounting = PrecisionRoleRepr::request(
         role::POOL_ACCOUNTING,
