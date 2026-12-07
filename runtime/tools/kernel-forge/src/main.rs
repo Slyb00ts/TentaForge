@@ -4948,7 +4948,11 @@ impl Scratch {
                 "kernel-forge-{}-{nanos}-{call}",
                 std::process::id()
             ));
-            match std::fs::create_dir(&path) {
+            // the owner's alone: another user on the machine reads no object and plants no file in it
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -4963,14 +4967,32 @@ impl Drop for Scratch {
     }
 }
 
+/// The directory `--llvm-bin` names, where the operator wrote one.
+static LLVM_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// ROCm's own install directory of its LLVM tools, the ecosystem's convention.
+const ROCM_LLVM_BIN: &str = "/opt/rocm/llvm/bin";
+
+/// **Where an LLVM tool is found**: in the directory `--llvm-bin` names; else ROCm's own install directory where it
+/// holds the tool; else the bare name, found on the search path.
+fn llvm_tool(name: &str) -> std::path::PathBuf {
+    if let Some(directory) = LLVM_BIN.get() {
+        return directory.join(name);
+    }
+    let rocm = Path::new(ROCM_LLVM_BIN).join(name);
+    if rocm.is_file() {
+        rocm
+    } else {
+        std::path::PathBuf::from(name)
+    }
+}
+
 fn assemble(source: &Path) -> io::Result<Vec<u8>> {
     let scratch = Scratch::new()?;
     let object = scratch.0.join("kernel-forge.o");
     let binary = scratch.0.join("kernel-forge.bin");
-    let assembler =
-        std::env::var("TENTA_LLVM_MC").unwrap_or_else(|_| "/opt/rocm/llvm/bin/llvm-mc".to_string());
-    let objcopy = std::env::var("TENTA_LLVM_OBJCOPY")
-        .unwrap_or_else(|_| "/opt/rocm/llvm/bin/llvm-objcopy".to_string());
+    let assembler = llvm_tool("llvm-mc");
+    let objcopy = llvm_tool("llvm-objcopy");
     let status = std::process::Command::new(&assembler)
         .args([
             "-triple=amdgcn-amd-amdhsa",
@@ -4982,7 +5004,9 @@ fn assemble(source: &Path) -> io::Result<Vec<u8>> {
         .arg(&object)
         .status()?;
     if !status.success() {
-        return Err(io::Error::other(format!("{assembler} rejected {source:?}")));
+        return Err(io::Error::other(format!(
+            "{assembler:?} rejected {source:?}"
+        )));
     }
     let status = std::process::Command::new(&objcopy)
         .args(["-O", "binary", "--only-section=.text"])
@@ -5175,7 +5199,18 @@ fn checkout_lock() -> io::Result<std::fs::File> {
 
 fn run() -> io::Result<()> {
     let _lock = checkout_lock()?;
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // `--llvm-bin DIR` (anywhere): the directory of `llvm-mc` and `llvm-objcopy`
+    if let Some(at) = arguments.iter().position(|word| word == "--llvm-bin") {
+        let directory = arguments
+            .get(at + 1)
+            .ok_or_else(|| io::Error::other("--llvm-bin names a directory"))?
+            .clone();
+        arguments.drain(at..at + 2);
+        LLVM_BIN
+            .set(std::path::PathBuf::from(directory))
+            .map_err(|_| io::Error::other("--llvm-bin is written once"))?;
+    }
     match arguments.as_slice() {
         // **A candidate shape of the Q4_K product, for pricing** (`tenta-backend-amd`'s
         // `TF_EXP_<Program>` hook): `variant-q4 TOKEN_TILES ROW_TILES FLAT WAVES HOIST OUT.s`.
@@ -5448,6 +5483,28 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// **The assembler's scratch directory is the owner's alone and gone when dropped**: mode 0700, two at once are
+    /// two directories, and neither stands after its drop, with a file in it.
+    #[test]
+    fn the_assemblers_scratch_is_private_and_removed() {
+        let (first, second) = (
+            super::Scratch::new().unwrap(),
+            super::Scratch::new().unwrap(),
+        );
+        assert_ne!(first.0, second.0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        }
+        std::fs::write(first.0.join("kernel-forge.o"), b"object").unwrap();
+        let paths = (first.0.clone(), second.0.clone());
+        drop(first);
+        drop(second);
+        assert!(!paths.0.exists() && !paths.1.exists());
+    }
 
     /// A directory holding one emitter module, removed when the test ends.
     struct Scratch(std::path::PathBuf);
