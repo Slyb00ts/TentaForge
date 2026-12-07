@@ -86,9 +86,9 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // staged to the resident rows and a served request past the card and the store answered
         // the resident run's text (`evidence/TF-P02-104/adr0069-staged-request-amd-served-20261123.md`)
         Row::native(role::KV_DISK_STORE).with_parameter(1, u64::MAX),
-        // `lone-decode-row` (role 23, ADR-0050 amendments of 2026-12-05 and 2026-12-06): a pass of one decode row
-        // runs its own product on the dense engine of a model whole on its card; its one spelling, `NATIVE` with no
-        // parameter, is the crate's admission rule
+        // `lone-decode-row` (role 23, ADR-0050 amendments of 2026-12-05 and 2026-12-07): a pass of one decode row
+        // runs its own product on the dense engine of a model whole on its card, and only that load answers it
+        // (`answer_lone_decode_row`); its one spelling, `NATIVE` with no parameter, is the crate's admission rule
         Row::native(role::LONE_DECODE_ROW),
     ]
 }
@@ -732,6 +732,45 @@ fn fallback_reason(reason: Option<&'static str>) -> u32 {
 /// encoding and parameters the model's engines compute, and the reason where they differ from the
 /// request.
 #[must_use]
+/// **Whether a load runs a lone decode row's own product** (role 23, ADR-0050 amendment of 2026-12-07): the dense engine
+/// (schedule class 0) of a model whole on its card, never a span by layers, a tensor group, an emulated group or a
+/// member across processes.
+pub(crate) const fn lone_decode_row_runs(
+    schedule_class: u32,
+    spanned: bool,
+    emulated: bool,
+    member: bool,
+) -> bool {
+    schedule_class == 0 && !spanned && !emulated && !member
+}
+
+/// **The answer to role 23 of a load that does not run it** ([`lone_decode_row_runs`]): a REQUIRED entry is refused by
+/// name; a PREFERRED one is dropped from the model's precision, so the load neither runs nor echoes it. A load that runs
+/// it keeps what the plan named.
+///
+/// # Errors
+///
+/// The plan requires the role of a load that does not run it.
+pub(crate) fn answer_lone_decode_row(
+    plan: &[Role],
+    runs: bool,
+    precision: &mut ModelPrecision,
+) -> Result<(), String> {
+    if runs {
+        return Ok(());
+    }
+    if plan
+        .iter()
+        .any(|entry| entry.role == role::LONE_DECODE_ROW && entry.requirement == Role::REQUIRED)
+    {
+        return Err("the plan requires lone-decode-row, which only the dense engine of a model whole on its \
+                    card runs (ADR-0050 amendment of 2026-12-07)"
+            .to_owned());
+    }
+    precision.lone_decode_row = false;
+    Ok(())
+}
+
 pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
     let precision = &report.precision;
     capability_rows()
@@ -1218,7 +1257,7 @@ mod tests {
     }
 
     /// **A lone decode row's order is listed, honoured where named and echoed only then** (role 23, ADR-0050 amendment
-    /// of 2026-12-06): the plan's entry reaches the model's precision, which the dense engine reads at its cut.
+    /// of 2026-12-07): the plan's entry reaches the model's precision, which the dense engine reads at its cut.
     ///
     /// **Mutation caught:** the row left out (a REQUIRED entry refused), the flag not set from the entry, the effective
     /// plan naming the role for a plan without it.
@@ -1242,6 +1281,38 @@ mod tests {
         let answered = entry(precision, &[lone]).expect("the entry");
         assert_eq!(answered.reason, Role::REASON_HONOURED);
         assert_eq!(answered.encoding, Role::NATIVE);
+        // only the dense engine of a model whole on its card runs it (ADR-0050 amendment of 2026-12-07)
+        assert!(lone_decode_row_runs(0, false, false, false));
+        for (class, spanned, emulated, member) in [
+            (
+                tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS,
+                false,
+                false,
+                false,
+            ),
+            (2, false, false, false),
+            (0, true, false, false),
+            (0, false, true, false),
+            (0, false, false, true),
+        ] {
+            assert!(!lone_decode_row_runs(class, spanned, emulated, member));
+        }
+        // a load that runs it keeps the entry; one that does not refuses REQUIRED and drops PREFERRED, unechoed
+        let mut kept = precision;
+        assert_eq!(answer_lone_decode_row(&[lone], true, &mut kept), Ok(()));
+        assert!(kept.lone_decode_row);
+        let mut refused = precision;
+        assert!(answer_lone_decode_row(&[lone], false, &mut refused).is_err());
+        let preferred = request(role::LONE_DECODE_ROW, Role::PREFERRED, Role::NATIVE);
+        let (planned, answers) = resolve_plan(&[preferred], None).expect("resolved");
+        assert!(answers[0].honoured());
+        let mut dropped = ModelPrecision::resolve(planned).expect("the precision");
+        assert_eq!(
+            answer_lone_decode_row(&[preferred], false, &mut dropped),
+            Ok(())
+        );
+        assert!(!dropped.lone_decode_row);
+        assert!(entry(dropped, &[preferred]).is_none());
     }
 
     /// **The move pool is listed, echoed as asked and refused malformed** (ADR-0050 role 20

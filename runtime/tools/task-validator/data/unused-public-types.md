@@ -21,7 +21,7 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
-- **2026-12-07, a lone decode row's own `Q4_K` product (plan role 23, ADR-0050 amendment of 2026-12-06).**
+- **2026-12-07, a lone decode row's own `Q4_K` product (plan role 23, ADR-0050 amendment of 2026-12-07).**
   `tenta-backend-amd` 441 -> **442**: `emitter::Q4LoneRowKernelIr`, the kernel record of the two lone-row programs,
   named only by its own module specs as every kernel record is. The scanner is unchanged.
 - **2026-12-06, ABI 75, a shape's layer kinds (ADR-0013 amendment of 2026-12-06).** `tenta-device` 185 -> **186**:

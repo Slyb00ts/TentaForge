@@ -1,6 +1,6 @@
 // =============================================================================
 // File: lone_row_q4k.rs
-// Description: The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-06): one wave32 a weight row, each lane eight values of every 256-value step in a fixed f32 order, the lanes summed by the xor tree 16, 8, 4, 2, 1.
+// Description: The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): one wave32 a weight row, each lane eight values of every 256-value step in a fixed f32 order, the lanes summed by the xor tree 16, 8, 4, 2, 1.
 // Example: kernel-forge gemm-q4-lone backends/amd/asm/q4_lone_row_gfx1201_v1.s
 // =============================================================================
 
@@ -46,7 +46,7 @@ pub fn write(tile_column: bool) -> String {
         )
     };
     let description = format!(
-        "gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-06) over {layout}: one wave32 a row, lane l the eight values 8l to 8l + 7 of every 256-value step, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1, the next step's loads issued before the current step is computed."
+        "gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07) over {layout}: one wave32 a row, lane l the eight values 8l to 8l + 7 of every 256-value step, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1, the next step's loads issued before the current step is computed."
     );
     // a lane's activation bytes inside a step, and a step's
     let (lane_bytes, step_bytes) = if tile_column {

@@ -335,7 +335,7 @@ pub enum Program {
     /// The Q4_0 product of a one-row pass, over token zero of the sixteen-token tile (the same bits as its column).
     Q40GemmF16T1c,
     /// **The Q4_K product of a lone decode row over its flat half row** (plan role 23, ADR-0050 amendment of
-    /// 2026-12-06): one wave a row in a fixed `f32` order, not the tile's bits.
+    /// 2026-12-07): one wave a row in a fixed `f32` order, not the tile's bits.
     Q4LoneRow,
     /// The lone decode row's Q4_K product over token zero of the sixteen-token half tile (the same bits as
     /// [`Self::Q4LoneRow`] over the same values).

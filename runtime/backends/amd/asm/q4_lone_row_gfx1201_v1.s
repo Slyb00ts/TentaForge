@@ -1,6 +1,6 @@
 // =============================================================================
 // File: q4_lone_row_gfx1201_v1.s
-// Description: gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-06) over the flat half row the conversions write: one wave32 a row, lane l the eight values 8l to 8l + 7 of every 256-value step, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1, the next step's loads issued before the current step is computed.
+// Description: gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07) over the flat half row the conversions write: one wave32 a row, lane l the eight values 8l to 8l + 7 of every 256-value step, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1, the next step's loads issued before the current step is computed.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj q4_lone_row_gfx1201_v1.s
 // =============================================================================
 

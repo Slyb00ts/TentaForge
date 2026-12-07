@@ -5881,7 +5881,7 @@ impl Q40GemmF16T16KernelIr {
     }
 }
 
-/// The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-06): one wave32 a row, over
+/// The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): one wave32 a row, over
 /// the flat half row (`tile_column` false) or token zero of the sixteen-token half tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4LoneRowKernelIr {

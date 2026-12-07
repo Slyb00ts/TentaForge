@@ -617,7 +617,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_pipelined(1, 1, true, kernels::gemm_q4::FLAT_WAVES, true),
             "q4_gemm_f16_t1_gfx1201_v1.s",
         ),
-        // **A lone decode row's `Q4_K` product** (plan role 23, ADR-0050 amendment of 2026-12-06): one wave a row in
+        // **A lone decode row's `Q4_K` product** (plan role 23, ADR-0050 amendment of 2026-12-07): one wave a row in
         // a fixed `f32` order, over the flat half row and over token zero of the tile.
         "gemm-q4-lone" => (
             kernels::lone_row_q4k::write(false),
@@ -5207,6 +5207,9 @@ fn run() -> io::Result<()> {
             .ok_or_else(|| io::Error::other("--llvm-bin names a directory"))?
             .clone();
         arguments.drain(at..at + 2);
+        if arguments.iter().any(|word| word == "--llvm-bin") {
+            return Err(io::Error::other("--llvm-bin is written once"));
+        }
         LLVM_BIN
             .set(std::path::PathBuf::from(directory))
             .map_err(|_| io::Error::other("--llvm-bin is written once"))?;

@@ -124,7 +124,7 @@ pub(crate) struct Planned {
     /// What the partials cross as outside the E4M3 exchange's passes.
     pub exchange: GroupExchange,
     /// **Whether a pass of one decode row runs its own product** (plan role 23 `lone-decode-row`, the owner's
-    /// exception of 2026-12-05, ADR-0050 amendments of 2026-12-05 and 2026-12-06): named by the plan.
+    /// exception of 2026-12-05, ADR-0050 amendments of 2026-12-05 and 2026-12-07): named by the plan.
     pub lone_decode_row: bool,
 }
 

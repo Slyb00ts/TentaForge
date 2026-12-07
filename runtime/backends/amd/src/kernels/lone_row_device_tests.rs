@@ -1,6 +1,6 @@
 // =============================================================================
 // File: lone_row_device_tests.rs
-// Description: The lone decode row's Q4_K product (Q4LoneRow over the flat half row, Q4LoneRowC over token zero of the half tile; plan role 23, ADR-0050 amendment of 2026-12-06) held bit for bit to its host definition over Bielik's shapes, on card 1.
+// Description: The lone decode row's Q4_K product (Q4LoneRow over the flat half row, Q4LoneRowC over token zero of the half tile; plan role 23, ADR-0050 amendment of 2026-12-07) held bit for bit to its host definition over Bielik's shapes, on card 1.
 // Example: cargo test -p tenta-backend-amd --release --lib lone_row_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 

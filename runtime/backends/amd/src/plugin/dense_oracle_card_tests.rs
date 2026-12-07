@@ -466,7 +466,7 @@ fn script(file: &std::path::Path, road: Road, question: &[u32], fed: &[u32]) -> 
 }
 
 /// **With the lone decode row's order on, a pass of one decode row runs its own product and every other pass the
-/// tile's** (ADR-0050 amendment of 2026-12-06), Bielik 7B on card 1, the same script on both roads (the same tokens
+/// tile's** (ADR-0050 amendment of 2026-12-07), Bielik 7B on card 1, the same script on both roads (the same tokens
 /// fed): the prompts' rows equal bit for bit (the prompt road); every lone step's row differs from the tile's, with
 /// the same greedy token wherever the tile's top two are no near-tie (closer than twice the row's largest move); a
 /// step of three seats the lone steps did not touch, a verify of four rows and a prompt chunk of one token equal bit for bit.

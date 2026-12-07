@@ -9717,6 +9717,20 @@ impl PendingLoad {
                 why.clone(),
             )));
         }
+        // **a lone decode row's own product is answered only where it runs** (role 23, ADR-0050 amendment of
+        // 2026-12-07): every other load refuses a REQUIRED entry and drops a PREFERRED one, unechoed
+        let runs = super::precision::lone_decode_row_runs(
+            metadata.schedule_class,
+            !self.span.is_empty(),
+            self.emulated.is_some(),
+            self.member.is_some(),
+        );
+        super::precision::answer_lone_decode_row(
+            self.plan.as_deref().unwrap_or(&[]),
+            runs,
+            &mut self.precision,
+        )
+        .map_err(|why| load_refusal(&io::Error::new(io::ErrorKind::InvalidInput, why)))?;
         self.weights = match metadata.schedule_class {
             0 => {
                 let plan = plan::dense_plan(&metadata, &self.constants.bytes)

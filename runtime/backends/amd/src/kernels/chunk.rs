@@ -1465,7 +1465,7 @@ fn lone_row_reads_flat(projection: Plane, real: usize) -> bool {
 }
 
 /// **Whether a pass's product runs the lone decode row's own `Q4_K` program** (`Q4LoneRow`, `Q4LoneRowC`; plan role 23,
-/// ADR-0050 amendment of 2026-12-06): the engine's flag on, a pass of one decode row (one real token, not a verify; a
+/// ADR-0050 amendment of 2026-12-07): the engine's flag on, a pass of one decode row (one real token, not a verify; a
 /// prompt chunk of any length is the prompt road's), a `Q4_K` plane of whole workgroups of the program's two rows.
 /// Every other pass, and every `Q6_K` plane, keeps the tile's column.
 fn runs_lone_product(on: bool, projection: Plane, real: usize, verify: bool) -> bool {
@@ -2500,7 +2500,7 @@ pub struct NativePrefillEngine {
     pass_mode: Option<pipeline::PassMode>,
     omission: StageOmission,
     /// **Whether a pass of one decode row runs its own product** (plan role 23 `lone-decode-row`, ADR-0050 amendments
-    /// of 2026-12-05 and 2026-12-06), set at the cut of a model whole on its card ([`Self::set_lone_decode_row`]).
+    /// of 2026-12-05 and 2026-12-07), set at the cut of a model whole on its card ([`Self::set_lone_decode_row`]).
     lone_decode_row: bool,
     /// **The runs of a packed prompt pass** (TF-P02-100): `(seat, first position, first row,
     /// rows)` each, set by [`Self::prefill_packed`] for the one pass it runs and taken by it.

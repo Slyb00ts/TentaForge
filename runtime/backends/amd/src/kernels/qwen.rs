@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
 pub const COMPARED_ELSEWHERE: [&str; 184] = [
-    // the backend's device test `kernels::lone_row_device_tests` (plan role 23, ADR-0050 amendment of 2026-12-06):
+    // the backend's device test `kernels::lone_row_device_tests` (plan role 23, ADR-0050 amendment of 2026-12-07):
     // the lone decode row's `Q4_K` products bit for bit against their host definition over Bielik's shapes
     "Q4LoneRow",
     "Q4LoneRowC",
