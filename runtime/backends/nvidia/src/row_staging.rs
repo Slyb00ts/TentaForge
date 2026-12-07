@@ -227,12 +227,13 @@ impl TableRuns {
         Self { runs, width, pitch }
     }
 
-    /// **The same runs, each table row `width` bytes written** of the same pitch.
-    pub(crate) fn of_width(&self, width: usize) -> Self {
+    /// **The same runs, each table row `width` bytes written of `pitch`** (a ring lane's rows, narrower than the host's
+    /// and pitched at the lane's own stride on the card).
+    pub(crate) fn of_row_bytes(&self, (width, pitch): (usize, usize)) -> Self {
         Self {
             runs: self.runs.clone(),
             width,
-            pitch: self.pitch,
+            pitch,
         }
     }
 
@@ -428,8 +429,8 @@ mod tests {
     /// **The table a pass's runs leave on the card is the row-by-row table, byte for byte**, for a prompt pass of one
     /// seat (1,024 rows), several seats' prompt runs, a decode pass (one row a seat: one upload, no card copy), a mixed
     /// pass, a seat whose rows a key cuts into two runs, whole table rows on both sides of [`CARD_FILL_BYTES`], and rows
-    /// narrower than their pitch (a ring lane's 129 and 9 entries of a row of 16,401 and 8,193), every byte past a narrow
-    /// row's width untouched. A row's bytes are its seat's and its key's (`row_of`), as an engine's are.
+    /// narrower than their pitch (a ring lane's 129 and 9 entries of a row of 16,401 and 8,193, and 100 entries of a row
+    /// pitched at the 12B's ring stride of 129), every byte past a narrow row's width untouched. A row's bytes are its seat's and its key's (`row_of`), as an engine's are.
     ///
     /// **Mutations.** Join rows of two seats or two keys into one run, fill a run from a row past what is filled, put a
     /// later run's host row at the wrong offset, or build a run's host rows one more or one fewer than it puts: the tables
@@ -459,6 +460,7 @@ mod tests {
             (4 * 32_769, 4 * 32_769),
             (4 * 129, 4 * 16_401),
             (4 * 9, 4 * 8_193),
+            (4 * 100, 4 * 129),
         ];
         for (width, pitch) in shapes {
             for (name, rows) in &passes {
@@ -634,9 +636,14 @@ mod tests {
             }]
         );
         assert_eq!(
-            prompt.of_width(4 * 16_401).copies().len(),
+            prompt.of_row_bytes((4 * 16_401, 4 * 16_401)).copies().len(),
             11,
             "the same runs at a whole row's width: one row and ten copies"
+        );
+        assert_eq!(
+            prompt.of_row_bytes((4 * 100, 4 * 129)),
+            TableRuns::of(&seats(&[(3, 1024)]), (4 * 100, 4 * 129), |_| ()),
+            "the same runs at a ring lane's own stride"
         );
     }
 

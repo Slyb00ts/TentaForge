@@ -47,7 +47,7 @@ use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
     GEMMA4_VALUES_FROM_KEYS, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
 };
-use tenta_pool_runtime::{KvLanes, KvRows};
+use tenta_pool_runtime::{KvLanes, KvRows, ring_blocks};
 use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
@@ -273,6 +273,17 @@ impl Gemma4Part {
     /// **The lanes themselves** ([`KvRows::lanes`]), each lane's window and rows.
     pub(super) const fn kv_lanes(&self) -> &KvLanes {
         &self.kv_lanes
+    }
+
+    /// **The entries a row of lane `lane`'s step table takes under `limits`** ([`lane_table_blocks`]), as the kernels'
+    /// row stride.
+    ///
+    /// # Errors
+    /// A lane past the pool's lanes, or a stride past 32 bits.
+    pub(super) fn table_blocks(&self, lane: usize, limits: &EngineLimits) -> R<u32> {
+        let blocks = lane_table_blocks(&self.kv_lanes, lane, limits)
+            .ok_or_else(|| EngineError(format!("lane {lane} is past the pool's lanes")))?;
+        u32::try_from(blocks).map_err(fail)
     }
 
     /// **The tables and origins a step's rows are written into**, lane 0's table `table` (the engine's own,
@@ -1145,9 +1156,14 @@ impl DenseEngine {
             .max()
             .unwrap_or(0);
         let widths = Gemma4Widths::of(block).ok_or("the Gemma 4 block's widths")?;
-        let buffers = Gemma4Buffers::new(card, &buffer_sizes(&widths, &limits, Some(t)))?;
+        let stride = |lane: usize| {
+            lane_table_blocks(&lanes, lane, &limits)
+                .ok_or_else(|| EngineError(format!("lane {lane} is past the pool's lanes")))
+        };
+        let buffers =
+            Gemma4Buffers::new(card, &buffer_sizes(&widths, &limits, Some(t), stride(0)?))?;
         let lane_buffers = (1..lanes.lanes().len())
-            .map(|_| Gemma4LaneBuffers::new(card, &lane_buffer_sizes(&limits)))
+            .map(|lane| Gemma4LaneBuffers::new(card, &lane_buffer_sizes(&limits, stride(lane)?)))
             .collect::<R<Vec<_>>>()?;
         let shape = DenseShape {
             layers: lanes.width(),
@@ -1199,7 +1215,7 @@ impl DenseEngine {
                 dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
             ]);
         }
-        let buffers = DenseBuffers::new(card, &limits, vocabulary)?;
+        let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?)?;
         // every buffer is cut: the weights are written now, before anything reads them
         fill.fill_with(&mut |name, _| image.record_bytes(name).map(Pulled::Bytes))?;
         Self::assemble(
@@ -1402,7 +1418,6 @@ impl DenseEngine {
         let seats = rows.m / rows.per_seat;
         let hidden = gemma.shape.hidden;
         let width = gemma.layers.len() as u32 * gemma.per_layer;
-        let table_blocks = u32::try_from(self.limits.max_blocks).map_err(fail)?;
         let kept_lanes = LaneRows {
             table: &b.table_cut,
             origins: &b.origins_cut,
@@ -1419,7 +1434,7 @@ impl DenseEngine {
             gathers.push((
                 rows.lanes.table(lane)?,
                 kept_lanes.table(lane)?,
-                table_blocks,
+                gemma.table_blocks(lane, &self.limits)?,
             ));
             gathers.push((rows.lanes.origins(lane)?, kept_lanes.origins(lane)?, 1));
         }
@@ -1479,7 +1494,7 @@ impl DenseEngine {
         let (m, hidden, eps) = (rows.m, gemma.shape.hidden, gemma.epsilon);
         let (q_heads, head, kv_heads) = (gemma.query_heads, layer.head, layer.kv_heads);
         let width = gemma.layers.len() as u32 * gemma.per_layer;
-        let table_blocks = u32::try_from(self.limits.max_blocks).map_err(fail)?;
+        let table_blocks = gemma.table_blocks(layer.lane, &self.limits)?;
         gemma.product(&layer.query, &b.query, m, stream)?;
         if let Some((key, value, _)) = &layer.key_value {
             gemma.product(key, &b.key, m, stream)?;
@@ -1933,11 +1948,13 @@ const GEMMA4_BUFFERS: usize = 29;
 
 /// **The bytes of [`Gemma4Buffers`]' buffers for `limits`' rows**, in its fields' order: the one definition the build
 /// allocates them by and the working set prices them by. The attention's workspace is `target`'s, or the widest target's
-/// (an upper bound) where none is named.
+/// (an upper bound) where none is named; lane 0's cut table rows are `table_blocks` entries each, its stride
+/// ([`lane_table_blocks`]).
 fn buffer_sizes(
     widths: &Gemma4Widths,
     limits: &EngineLimits,
     target: Option<Target>,
+    table_blocks: usize,
 ) -> [u64; GEMMA4_BUFFERS] {
     let rows = limits.max_rows as u64;
     let floats = |n: u32| u64::from(n) * 4 * rows;
@@ -1981,7 +1998,7 @@ fn buffer_sizes(
         floats(inputs),
         floats(1),
         floats(1),
-        4 * rows * limits.max_blocks as u64,
+        4 * rows * table_blocks as u64,
         floats(inputs),
         floats(inputs),
         floats(inputs),
@@ -2012,12 +2029,33 @@ fn buffer_sizes(
 const GEMMA4_LANE_BUFFERS: usize = 4;
 
 /// **The bytes of a [`Gemma4LaneBuffers`]' buffers for `limits`' rows**, in its fields' order: a table row of
-/// `max_blocks` entries a row, before and past the cut, and an origin a row, before and past the cut; the one definition
-/// the build allocates a lane past the first by and the working set prices it by.
-const fn lane_buffer_sizes(limits: &EngineLimits) -> [u64; GEMMA4_LANE_BUFFERS] {
+/// `table_blocks` entries a row (the lane's stride, [`lane_table_blocks`]), before and past the cut, and an origin a row,
+/// before and past the cut; the one definition the build allocates a lane past the first by and the working set prices
+/// it by.
+const fn lane_buffer_sizes(
+    limits: &EngineLimits,
+    table_blocks: usize,
+) -> [u64; GEMMA4_LANE_BUFFERS] {
     let rows = limits.max_rows as u64;
-    let table = 4 * rows * limits.max_blocks as u64;
+    let table = 4 * rows * table_blocks as u64;
     [table, table, 4 * rows, 4 * rows]
+}
+
+/// **The entries a row of lane `lane`'s step table takes on the card under `limits`** (its stride): a full lane's
+/// `max_blocks`, a windowed lane's ring bound for a word of `max_rows` rows ([`ring_blocks`]), at most `max_blocks`. A
+/// ring's row holds at most its bound for the seat pool's word `W`, which is never wider than the engine's widest pass
+/// (`tenta_pool_runtime::ring_word_rows`), so no row it promises is wider. The one definition the build, the working set,
+/// the cut's gathers, the layers' launches and the rows' upload read; `None` past the lanes.
+pub(super) fn lane_table_blocks(
+    lanes: &KvLanes,
+    lane: usize,
+    limits: &EngineLimits,
+) -> Option<usize> {
+    let window = lanes.lanes().get(lane)?.window;
+    Some(window.map_or(limits.max_blocks, |window| {
+        ring_blocks(window, limits.max_rows, CUDA_POOL_BLOCK_POSITIONS as usize)
+            .min(limits.max_blocks)
+    }))
 }
 
 /// **The bytes of one angle table** ([`angle_table`]): a row of `head` values (a cosine and a sine of each of its pairs)
@@ -2039,13 +2077,14 @@ pub(crate) fn gemma4_step_buffer_sizes(
     target: Option<Target>,
 ) -> Option<Vec<u64>> {
     let widths = Gemma4Widths::of(block)?;
-    let lanes = KvRows::of(shape)?.lanes().lanes().len();
+    let lanes = KvRows::of(shape)?.lanes();
+    let stride = |lane: usize| lane_table_blocks(&lanes, lane, limits);
     let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
-    let mut sizes = buffer_sizes(&widths, limits, target).to_vec();
-    for _ in 1..lanes {
-        sizes.extend(lane_buffer_sizes(limits));
+    let mut sizes = buffer_sizes(&widths, limits, target, stride(0)?).to_vec();
+    for lane in 1..lanes.lanes().len() {
+        sizes.extend(lane_buffer_sizes(limits, stride(lane)?));
     }
-    sizes.extend(DenseBuffers::sizes(limits, widths.vocabulary));
+    sizes.extend(DenseBuffers::sizes(limits, widths.vocabulary, stride(0)?));
     sizes.extend([
         angle_table_bytes(widths.sliding, positions),
         angle_table_bytes(widths.full, positions),
@@ -2235,10 +2274,12 @@ mod tests {
 
     /// **The step buffers price four a lane past the first** of the lanes [`KvRows::lanes`] lays every closed shape's
     /// pool out by (E2B 2, E4B 6, the 12B 20, the 31B 10): a table, a cut table, origins and cut origins each, beside the
-    /// program's buffers, the engine's own and the two angle tables, what the engine allocates.
+    /// program's buffers, the engine's own and the two angle tables, what the engine allocates; every lane's tables
+    /// (lane 0's the program's cut table and the engine's own) at the lane's stride, a ring lane's `ceil((window - 1 +
+    /// max_rows) / 16) + 1` entries a row and a full lane's `max_blocks`.
     ///
-    /// **Mutation.** Price the lanes of one lane of every row, allocate a lane's buffers for lane 0, or drop a lane's
-    /// origins: a check fails.
+    /// **Mutation.** Price the lanes of one lane of every row, allocate a lane's buffers for lane 0, drop a lane's
+    /// origins, or price a lane's tables at another lane's stride or at `max_blocks`: a check fails.
     #[test]
     fn the_step_buffers_price_four_a_lane_past_the_first() {
         let limits = EngineLimits {
@@ -2259,11 +2300,18 @@ mod tests {
             let widths = Gemma4Widths::of(&block).expect("the widths");
             let sizes = gemma4_step_buffer_sizes(&shape, &block, &limits, Some(Target::Sm86))
                 .expect("the sizes");
-            let mut expected = buffer_sizes(&widths, &limits, Some(Target::Sm86)).to_vec();
-            for _ in 1..lanes.lanes().len() {
-                expected.extend(lane_buffer_sizes(&limits));
+            let stride = |lane: usize| {
+                lanes.lanes()[lane]
+                    .window
+                    .map_or(513, |window| (window - 1 + 256).div_ceil(16) + 1)
+            };
+            let mut expected =
+                buffer_sizes(&widths, &limits, Some(Target::Sm86), stride(0)).to_vec();
+            for lane in 1..lanes.lanes().len() {
+                let table = 4 * 256 * stride(lane) as u64;
+                expected.extend([table, table, 4 * 256, 4 * 256]);
             }
-            expected.extend(DenseBuffers::sizes(&limits, widths.vocabulary));
+            expected.extend(DenseBuffers::sizes(&limits, widths.vocabulary, stride(0)));
             let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
             expected.extend([
                 angle_table_bytes(widths.sliding, positions),
@@ -2274,16 +2322,100 @@ mod tests {
                 sizes.len(),
                 GEMMA4_BUFFERS
                     + GEMMA4_LANE_BUFFERS * (lanes.lanes().len() - 1)
-                    + DenseBuffers::sizes(&limits, widths.vocabulary).len()
+                    + DenseBuffers::sizes(&limits, widths.vocabulary, 513).len()
                     + 2
             );
             assert_eq!(
-                lane_buffer_sizes(&limits),
+                lane_buffer_sizes(&limits, 513),
                 [4 * 256 * 513, 4 * 256 * 513, 4 * 256, 4 * 256],
-                "a lane's table rows as the engine's, its origins one a row"
+                "a lane's table rows at its stride, its origins one a row"
             );
         }
         assert_eq!(further, [2, 6, 20, 10]);
+    }
+
+    /// **A ring lane's step table is its ring's bound wide, a full lane's `max_blocks`**: on the 12B's shape at 1,024 rows
+    /// and 16,401 blocks a row (262,144 positions), every windowed lane's rows (window 1,024) take `ceil((1,023 + 1,024) /
+    /// 16) + 1 = 129` entries and its table and cut table `4 * 1,024 * 129` bytes each, every full lane's 16,401; lane 0
+    /// (the engine's own table and the program's cut table) follows its own lane's rule. No stride passes `max_blocks`: at
+    /// 64 blocks a row every lane is 64 wide. The pass scratch is smaller by the windowed lanes' difference, two tables a
+    /// lane.
+    ///
+    /// **Mutation.** Size a ring lane at `max_blocks`, bound it by the window alone (no word's rows), or drop the cap at
+    /// `max_blocks`: a check fails.
+    #[test]
+    fn a_ring_lanes_step_table_is_its_rings_bound_wide() {
+        let (shape, block) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(2);
+        let lanes = KvRows::of(&shape).expect("the rows").lanes();
+        assert_eq!(lanes.lanes().len(), 21, "the 12B's lanes");
+        let limits = EngineLimits {
+            seats: 4,
+            pool_blocks: 4_096,
+            max_blocks: 16_401,
+            max_rows: 1_024,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let (mut rings, mut full) = (0, 0);
+        for (lane, of_lane) in lanes.lanes().iter().enumerate() {
+            let stride = lane_table_blocks(&lanes, lane, &limits).expect("a lane's stride");
+            match of_lane.window {
+                Some(window) => {
+                    assert_eq!(window, 1_024, "lane {lane}: the 12B's window");
+                    assert_eq!(stride, 129, "lane {lane}: the ring's bound");
+                    rings += 1;
+                }
+                None => {
+                    assert_eq!(stride, 16_401, "lane {lane}: a full lane's row");
+                    full += 1;
+                }
+            }
+            if lane > 0 {
+                let table = 4 * 1_024 * stride as u64;
+                assert_eq!(
+                    lane_buffer_sizes(&limits, stride),
+                    [table, table, 4 * 1_024, 4 * 1_024],
+                    "lane {lane}'s tables"
+                );
+            }
+        }
+        assert!(rings > 0 && full > 0, "the 12B has both kinds of lane");
+        assert!(lane_table_blocks(&lanes, 21, &limits).is_none());
+        let narrow = EngineLimits {
+            max_blocks: 64,
+            ..limits
+        };
+        for lane in 0..lanes.lanes().len() {
+            assert_eq!(
+                lane_table_blocks(&lanes, lane, &narrow),
+                Some(64),
+                "lane {lane} at 64 blocks a row"
+            );
+        }
+        let scratch: u64 = gemma4_step_buffer_sizes(&shape, &block, &limits, Some(Target::Sm86))
+            .expect("the sizes")
+            .iter()
+            .sum();
+        // the same buffers with every lane's tables at `max_blocks`, as the build allocated them before the strides
+        let widths = Gemma4Widths::of(&block).expect("the widths");
+        let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        let at_max_blocks: u64 = buffer_sizes(&widths, &limits, Some(Target::Sm86), 16_401)
+            .iter()
+            .chain(&lane_buffer_sizes(&limits, 16_401).repeat(20))
+            .chain(&DenseBuffers::sizes(&limits, widths.vocabulary, 16_401))
+            .sum::<u64>()
+            + angle_table_bytes(widths.sliding, positions)
+            + angle_table_bytes(widths.full, positions);
+        // two tables a ring lane: a further lane's table and cut table, lane 0's cut table and the engine's own
+        let saved = 2 * rings as u64 * 4 * 1_024 * (16_401 - 129);
+        eprintln!(
+            "the 12B's pass scratch at 1,024 rows and 16,401 blocks: {scratch} bytes, {at_max_blocks} with every \
+             lane's tables at max_blocks ({rings} ring lanes, {full} full lanes)"
+        );
+        assert_eq!(at_max_blocks - scratch, saved, "the ring lanes' tables");
     }
 
     /// **The registers of `ptx` that hold a block-table entry, and every 32-bit product one meets** (a `mul`, `mad` or

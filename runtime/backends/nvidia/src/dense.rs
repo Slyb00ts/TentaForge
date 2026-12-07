@@ -682,9 +682,10 @@ struct DenseBuffers {
 
 impl DenseBuffers {
     /// **The bytes of the buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits**, in the fields'
-    /// order (the two pick records apart, the sampled picker's parameters and records last): what [`Self::new`]
-    /// allocates and a program's working set prices.
-    fn sizes(limits: &EngineLimits, vocabulary: u32) -> [u64; 10] {
+    /// order (the two pick records apart, the sampled picker's parameters and records last), the table rows
+    /// `table_blocks` entries each (`max_blocks`, or the stride of Gemma 4's lane 0): what [`Self::new`] allocates and a
+    /// program's working set prices.
+    fn sizes(limits: &EngineLimits, vocabulary: u32, table_blocks: usize) -> [u64; 10] {
         let rows = limits.max_rows as u64;
         [
             u64::from(vocabulary) * 4 * rows,
@@ -694,14 +695,20 @@ impl DenseBuffers {
             4 * rows,
             4 * rows,
             4 * rows,
-            4 * rows * limits.max_blocks as u64,
+            4 * rows * table_blocks as u64,
             sampled_pick::PARAMS_BYTES as u64 * rows,
             sampled_pick::SAMPLED_RECORD_BYTES as u64 * rows,
         ]
     }
 
-    /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits.
-    fn new(card: &Arc<Card>, limits: &EngineLimits, vocabulary: u32) -> R<Self> {
+    /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits, table rows of `table_blocks`
+    /// entries.
+    fn new(
+        card: &Arc<Card>,
+        limits: &EngineLimits,
+        vocabulary: u32,
+        table_blocks: usize,
+    ) -> R<Self> {
         let [
             logits,
             first,
@@ -713,7 +720,8 @@ impl DenseBuffers {
             table,
             _,
             _,
-        ] = Self::sizes(limits, vocabulary).map(|bytes| usize::try_from(bytes).map_err(fail));
+        ] = Self::sizes(limits, vocabulary, table_blocks)
+            .map(|bytes| usize::try_from(bytes).map_err(fail));
         Ok(Self {
             logits: held::step_zeros(card, logits?)?,
             picked: [
@@ -1408,7 +1416,7 @@ impl DenseEngine {
             xd: held::step_zeros(card, widest / 32 * 4 * rows)?,
             xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
         };
-        let buffers = DenseBuffers::new(card, &limits, shape.vocabulary)?;
+        let buffers = DenseBuffers::new(card, &limits, shape.vocabulary, limits.max_blocks)?;
         let (cos, sin) = (
             held::step_upload(card, &words(&cos))?,
             held::step_upload(card, &words(&sin))?,
@@ -2197,7 +2205,11 @@ impl DenseEngine {
     /// the ring's bound of a window's blocks and no launch reads an entry past a row's last block: a whole row of 8,193
     /// entries a ring lane at 131,072 positions sent three times the bytes of the one lane before the rings, on the
     /// stream ahead of the pass; and the card waits for these copies at a prompt chunk's start, so a run's row is packed
-    /// once, not once a pass row.
+    /// once, not once a pass row. A ring lane's step table on the card is pitched at the lane's own stride
+    /// (`dense_gemma4::lane_table_blocks`), narrower than the host's rows of `max_blocks` entries.
+    ///
+    /// # Errors
+    /// A ring lane's row wider than its lane's stride, refused by lane before anything is queued, or a driver refusal.
     fn write_rows(&self, rows: &[StepRow]) -> R<()> {
         // a ring lane's row goes up no wider than its entries: what lies past them on the card is another step's
         const _: () = assert!(
@@ -2228,6 +2240,31 @@ impl DenseEngine {
                 .is_some_and(|lane| lane.window.is_some()),
             _ => false,
         };
+        // one a lane: a ring lane's widest row of the step and its stride, in entries; `None` for a full lane and a ring
+        // lane no row of the step holds a block of
+        let ring_rows = (0..lanes)
+            .map(|lane| {
+                let DenseProgram::Gemma4(gemma) = &self.program else {
+                    return Ok(None);
+                };
+                if !ring(lane) {
+                    return Ok(None);
+                }
+                let width = rows
+                    .iter()
+                    .map(|row| self.table_entries[row.slot as usize * lanes + lane])
+                    .max()
+                    .unwrap_or(0);
+                let stride = gemma.table_blocks(lane, &self.limits)? as usize;
+                if width > stride {
+                    return Err(EngineError(format!(
+                        "lane {lane}: a table row of {width} entries is wider than the lane's step table rows of \
+                         {stride} entries"
+                    )));
+                }
+                Ok((width > 0).then_some((width, stride)))
+            })
+            .collect::<R<Vec<Option<(usize, usize)>>>>()?;
         let mut table = Vec::new();
         if !ring(0) {
             lane_table(0, &mut table);
@@ -2256,7 +2293,7 @@ impl DenseEngine {
                 return Err("a pool of several lanes outside Gemma 4's program".into());
             };
             let step = gemma.step_lanes(&b.table);
-            for lane in 0..lanes {
+            for (lane, ring_row) in ring_rows.iter().enumerate() {
                 if !ring(lane) {
                     if lane > 0 {
                         lane_table(lane, &mut table);
@@ -2265,15 +2302,10 @@ impl DenseEngine {
                     }
                     continue;
                 }
-                let width = rows
-                    .iter()
-                    .map(|row| self.table_entries[row.slot as usize * lanes + lane])
-                    .max()
-                    .unwrap_or(0);
-                if width == 0 {
+                let Some((width, stride)) = *ring_row else {
                     continue;
-                }
-                let narrow = runs.of_width(4 * width);
+                };
+                let narrow = runs.of_row_bytes((4 * width, 4 * stride));
                 narrow.build(&mut table, |row, bytes| {
                     let at = (rows[row].slot as usize * lanes + lane) * per;
                     bytes.copy_from_slice(&self.tables[at..at + 4 * width]);

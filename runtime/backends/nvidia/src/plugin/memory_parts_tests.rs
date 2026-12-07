@@ -651,8 +651,11 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         Some(lanes),
         "the program's lanes are its shape's"
     );
+    // each lane's row as long as the run reaches: a ring lane's step table is only its ring's bound wide
+    let reach =
+        (prompt.len() + DECODES).div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize);
     for lane in 0..lanes {
-        let table: Vec<u32> = (lane * blocks..(lane + 1) * blocks)
+        let table: Vec<u32> = (lane * blocks..lane * blocks + reach)
             .map(|block| u32::try_from(block).expect("a block"))
             .collect();
         engine.set_table_row(lane, &table).expect("the table row");

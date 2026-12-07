@@ -354,7 +354,9 @@ fn a_ring_that_dropped_its_head_answers_the_bits_of_one_that_kept_it() {
             seats: 3,
             pool_blocks: 3 * lanes * max_blocks,
             max_blocks,
-            max_rows: 2 * SERVED_CHUNK,
+            // the kept seat holds every block from origin 0, past any ring's bound: passes as wide as its positions make
+            // a ring lane's step table stride (the ring's bound over the widest pass) the whole table, so it fits
+            max_rows: PROMPT_TOKENS + DECODE_STEPS,
             verify_lanes: 0,
             state_pages: 0,
             attention_accumulate: None,
