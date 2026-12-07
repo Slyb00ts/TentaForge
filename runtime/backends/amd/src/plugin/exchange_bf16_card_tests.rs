@@ -711,14 +711,14 @@ const OLMOE_F32_PAIR_DIGEST: u64 = 0x792b_d135_bd25_5edb;
 const OLMOE_BF16_PAIR_DIGEST: u64 = 0x265e_75a5_52e0_41fe;
 
 /// Routed OLMoE, the routed engine's group (ADR-0049 amendment of 2026-12-07).
-fn olmoe() -> std::path::PathBuf {
+pub(super) fn olmoe() -> std::path::PathBuf {
     std::path::PathBuf::from(tenta_test_models::path(
         "olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
     ))
 }
 
 /// Whether `model` is an OLMoE file (by its name: the twins' loader produces its routed manifest).
-fn is_olmoe(model: &std::path::Path) -> bool {
+pub(super) fn is_olmoe(model: &std::path::Path) -> bool {
     model
         .file_name()
         .and_then(|name| name.to_str())

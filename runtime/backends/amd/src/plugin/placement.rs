@@ -1310,11 +1310,14 @@ fn card_working_parts(
                 None,
                 None,
             );
-            (
-                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind()),
-                engine,
-                tables,
-            )
+            // the routed engine's runner holds a second argument lane too, for a chained greedy
+            // step behind the one in flight (ABI 44 group 41), its decode records one area a lane
+            let mut runner =
+                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+            runner.extend(DispatchRunner::chain_lane_allocations(
+                DispatchRunner::kernarg_kind(),
+            ));
+            (runner, engine, tables)
         }
         ShapeEngine::Dense => {
             let geometry =
@@ -2871,11 +2874,14 @@ mod tests {
                 R9700_VRAM_TOTAL,
             )
             .expect("a working set");
+            // the runner's second argument lane, for a chained greedy step (ABI 44 group 41)
+            let mut runner =
+                DispatchRunner::device_allocations(R9700_CWSR_SIZE, DispatchRunner::kernarg_kind());
+            runner.extend(DispatchRunner::chain_lane_allocations(
+                DispatchRunner::kernarg_kind(),
+            ));
             let attention_only = counted(
-                &DispatchRunner::device_allocations(
-                    R9700_CWSR_SIZE,
-                    DispatchRunner::kernarg_kind(),
-                ),
+                &runner,
                 &ScheduleEngine::working_allocations(
                     &shape,
                     &NO_RECURRENCE,

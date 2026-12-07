@@ -322,6 +322,26 @@ fn open_model(
     context: u64,
     ranks: usize,
 ) -> (Host, Resident, usize, Vec<Vec<u32>>) {
+    // **OLMoE, the routed engine** (ADR-0066): its routed manifest on one card or over the group
+    if super::exchange_bf16_card_tests::is_olmoe(qwen) {
+        let mut host = match ranks {
+            1 => Host::open(),
+            2 => Host::open_pair(),
+            _ => {
+                crate::diagnostics::tp_emulate(ranks).expect("an emulated group");
+                Host::open()
+            }
+        };
+        let (text, vocabulary, prompts) = super::routed_card_tests::try_load_olmoe_spanning(
+            &mut host,
+            qwen,
+            seats,
+            context,
+            ranks == 2,
+        )
+        .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+        return (host, text, vocabulary, prompts);
+    }
     match ranks {
         1 => {
             let mut host = Host::open();
@@ -382,6 +402,42 @@ fn chained_run(
 /// The one-card test of a file: `side` pairs, batches of `sizes`, `rounds` rounds.
 fn one_card(qwen: &std::path::Path, side: u32, sizes: &[usize], rounds: usize) {
     chained_run(qwen, 1, side, sizes, rounds, None);
+}
+
+/// **T1 on the routed engine** (OLMoE, ADR-0066): 200 rounds over 8 pairs, batches of 1, 2, 3 and
+/// 8, each chained pass reading its own lane's decode records; then the same with every other collect
+/// waiting first, so a round is read while the next is queued or already running.
+#[test]
+#[ignore = "opens /dev/kfd and needs olmoe-1b-7b-0924-instruct-q4_k_m.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_of_the_routed_engine_on_one_card() {
+    let olmoe = super::exchange_bf16_card_tests::olmoe();
+    chained_run(&olmoe, 1, 8, &[1, 2, 3, 8], 200, None);
+    chained_run(
+        &olmoe,
+        1,
+        8,
+        &[1, 2, 3, 8],
+        200,
+        Some(Duration::from_millis(7)),
+    );
+}
+
+/// **T2 on the routed engine's pair** (OLMoE, ADR-0049 amendment of 2026-12-07): every expert split
+/// by its width over the two cards, the combine's partial all-reduced; 200 rounds over 8 pairs, with
+/// and without a collect behind the next round.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs olmoe-1b-7b-0924-instruct-q4_k_m.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_of_the_routed_engine_on_the_tensor_pair() {
+    let olmoe = super::exchange_bf16_card_tests::olmoe();
+    chained_run(&olmoe, 2, 8, &[1, 2, 3, 8], 200, None);
+    chained_run(
+        &olmoe,
+        2,
+        8,
+        &[1, 2, 3, 8],
+        200,
+        Some(Duration::from_millis(7)),
+    );
 }
 
 /// **T2, the 27B Q4_K_M on the pair**: 200 rounds over 13 pairs, batches of 1, 2, 3, 8 and 13, the

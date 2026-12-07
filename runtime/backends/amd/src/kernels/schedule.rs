@@ -10266,11 +10266,8 @@ impl ScheduleEngine {
             (None, None) => DispatchRunner::open()?,
         };
         // **The second argument lane a chained greedy step publishes into** (ABI 44 group 41),
-        // which placement charges every engine of this schedule but the routed one, which chains
-        // no step.
-        if shape.moe.is_none() {
-            runner.open_chain_lane()?;
-        }
+        // which placement charges every engine of this schedule.
+        runner.open_chain_lane()?;
         // The layers this engine runs, and how many of each kind it holds a cache or a state for.
         let range = stage
             .as_ref()
@@ -13979,6 +13976,12 @@ impl ScheduleEngine {
         self.pass * 4 + page * CHAIN_IDS_PAGE_BYTES
     }
 
+    /// **Where a chained pass's routed decode records start in `slice_pairs`** (ADR-0066, ABI 44
+    /// group 41): past the unchained pass's rows, one [`CHAIN_ROWS`] area a selection page.
+    const fn routed_records_at(&self, page: usize) -> usize {
+        (self.pass + page * CHAIN_ROWS) * routed::RECORD_BYTES
+    }
+
     fn write_row_tables(&mut self, at: usize, raw: &[u8]) -> io::Result<()> {
         if ranges_meet(&self.behind_tables, &(at..at + raw.len())) {
             self.runner.wait_behind()?;
@@ -15448,7 +15451,7 @@ impl ScheduleEngine {
         if self.weights.streamed_bytes() > 0 {
             return Some("a streamed weight tier is staged between passes");
         }
-        if self.attention.routed() || self.attention.gemma() || !self.attention.continues() {
+        if self.attention.gemma() || !self.attention.continues() {
             return Some("this model's steps chain in no version");
         }
         if self.form.bidirectional {
@@ -18229,6 +18232,11 @@ impl ScheduleEngine {
         // row** (ADR-0066, [`routed::routed_decode_attention`]): each row's position, seat and
         // block-table row, written once a pass into `slice_pairs`, which the routed decode reads
         // in every layer. A prompt of more rows attends through the prompt reader and reads none.
+        // **A chained pass's records are its own lane's** (ABI 44 group 41), past the unchained
+        // pass's, as its ids are: the host never writes records a pass in flight may read.
+        let records_at = chain
+            .as_ref()
+            .map_or(0, |next| self.routed_records_at(next.page));
         let routed_streams = if self.attention.routed() && !(pass.is_prompt() && count > 1) {
             let plans = pass_rows(pass);
             let mut streams = Vec::with_capacity(plans.len());
@@ -18244,7 +18252,7 @@ impl ScheduleEngine {
                     region: seat,
                 });
             }
-            self.working.slice_pairs.write(0, &records)?;
+            self.working.slice_pairs.write(records_at, &records)?;
             Some(streams)
         } else {
             None
@@ -19283,7 +19291,7 @@ impl ScheduleEngine {
                                     keys: key_layer,
                                     values: value_layer,
                                     scratch: work.slice_rows.va(),
-                                    records: work.slice_pairs.va(),
+                                    records: work.slice_pairs.va() + records_at as u64,
                                 },
                             );
                             match attending {
