@@ -576,7 +576,7 @@ pub(crate) struct Gemma4AttentionProgram {
 /// attends (ADR-0049 amendment of 2026-12-06), its pool row its widest owning layer's: the 31B's full layers' sixteen
 /// heads over two key heads (a row of 2,048), the 12B's eight heads over four sliding key heads and its one full (a row
 /// of 1,024), and E2B's and E4B's four heads over one key head of either kind (a row of 512).
-pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 13] = {
+pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 12] = {
     const fn program(
         heads: usize,
         key_heads: usize,
@@ -664,16 +664,6 @@ pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 13] = {
             (
                 "gemma4-attention-tiled-sliding-q32-kv16",
                 "gemma4_attention_tiled_sliding_q32_kv16_gfx1201_v1.s",
-            ),
-        ),
-        program(
-            32,
-            4,
-            None,
-            4096,
-            (
-                "gemma4-attention-tiled-full-q32-kv4",
-                "gemma4_attention_tiled_full_q32_kv4_gfx1201_v1.s",
             ),
         ),
         program(
@@ -2235,7 +2225,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
             ));
         }
     }
-    if grouped {
+    if grouped || shared {
         out.comment(
             "**The rescale only when a row's maximum moved**: a factor of one leaves every",
         );
@@ -2246,7 +2236,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
     for index in 0..8 * DIM_TILES {
         out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", o + index, tmp + 3));
     }
-    if grouped {
+    if grouped || shared {
         out.label(".Lunscaled");
     }
     // **A value past the seat's last token never meets a weight.** Its weight is zero, but a block

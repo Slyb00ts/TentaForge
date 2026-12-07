@@ -1503,14 +1503,17 @@ mod tests {
             "sliding_q16_kv8",
             "full_q16_kv1",
             "sliding_q32_kv16",
-            "full_q32_kv4",
             "full_q16_kv2",
             "sliding_q8_kv4",
             "full_q8_kv1_row1024",
             "sliding_q4_kv1",
             "full_q4_kv1",
-        ] {
-            let source = read(&format!("gemma4_attention_tiled_{shape}"));
+        ]
+        .map(|shape| format!("gemma4_attention_tiled_{shape}"))
+        .into_iter()
+        .chain(["gemma4_attention_shared_full_q32_kv4".to_owned()])
+        {
+            let source = read(&shape);
             let tile = source.contains("s_addc_u32 s37, s9, s39")
                 && source.contains("s_addc_u32 s39, s11, s39");
             let narrow = source.contains("s_lshl_b32 s43, s43,")

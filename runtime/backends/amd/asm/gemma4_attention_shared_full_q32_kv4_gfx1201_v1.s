@@ -758,6 +758,10 @@
         v_pack_b32_f16 v201, v210, v211
         v_pack_b32_f16 v202, v212, v213
         v_pack_b32_f16 v203, v214, v215
+        // **The rescale only when a row's maximum moved**: a factor of one leaves every
+        // output as it is, so a tile no row of which rose skips the multiplications
+        v_cmp_neq_f32_e32 vcc_lo, 1.0, v235
+        s_cbranch_vccz .Lunscaled
         v_mul_f32 v72, v72, v235
         v_mul_f32 v73, v73, v235
         v_mul_f32 v74, v74, v235
@@ -886,6 +890,7 @@
         v_mul_f32 v197, v197, v235
         v_mul_f32 v198, v198, v235
         v_mul_f32 v199, v199, v235
+.Lunscaled:
         ds_load_b128 v[208:211], v226 offset:32768
         ds_load_b128 v[212:215], v226 offset:33280
         ds_load_b128 v[216:219], v226 offset:33792

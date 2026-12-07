@@ -114,10 +114,9 @@ pub(crate) enum Gemma4Kernel {
     /// The norm of segments past [`GEMMA4_NORM_WIDEST`] up to [`GEMMA4_NORM_WIDE_WIDEST`] (the 31B's hidden row): the
     /// norm's program with its lane's values in higher registers.
     NormWide,
-    /// The 31B's sliding layers' attention (thirty-two heads over sixteen key heads, a window of 1,024) and its full
-    /// layers' (thirty-two heads over four key heads), a pool row of 4,096 halves.
+    /// The 31B's sliding layers' attention (thirty-two heads over sixteen key heads, a window of 1,024), a pool row of
+    /// 4,096 halves.
     AttentionTiledSlidingQ32Kv16,
-    AttentionTiledFullQ32Kv4,
     /// **The shares a rank of a pair attends** (ADR-0049 amendment of 2026-12-06), a rank's pool row its widest owning
     /// layer's (`KvRows::of` of the rank's shape): the 31B's full layers' sixteen heads over two key heads (a row of
     /// 2,048, its sliding share the existing [`Self::AttentionTiledSlidingQ16Kv8`]), the 12B's eight heads over four
@@ -159,14 +158,14 @@ pub(crate) enum Gemma4Kernel {
     Mxfp4W4a8,
     /// The `Q4_0` prompt product on the eight-bit matrix instruction (the QAT release's FP8 prompt mode).
     Q40W4a8,
-    /// **The 31B's full layers' attention with each key head's tiles shared by its eight query heads**: a workgroup a
-    /// tile, key head and unit of the walk, sixteen waves staging each key and value tile once through local memory;
-    /// the bits of [`Self::AttentionTiledFullQ32Kv4`], which [`tiled_attention`] answers it for.
+    /// **The 31B's full layers' attention, each key head's tiles shared by its eight query heads**: a workgroup a tile,
+    /// key head and unit of the walk, sixteen waves staging each key and value tile once through local memory, the units'
+    /// sums folded in a fixed order (2026-12-07: the switch from the per-head program moved no bit of 209 rows).
     AttentionSharedFullQ32Kv4,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 52] = [
+    pub(crate) const ALL: [Self; 51] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -195,7 +194,6 @@ impl Gemma4Kernel {
         Self::AttentionTiledFullQ16Kv1,
         Self::NormWide,
         Self::AttentionTiledSlidingQ32Kv16,
-        Self::AttentionTiledFullQ32Kv4,
         Self::AttentionTiledFullQ16Kv2,
         Self::AttentionTiledSlidingQ8Kv4,
         Self::AttentionTiledFullQ8Kv1Row1024,
@@ -292,7 +290,6 @@ impl Gemma4Kernel {
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
             | Self::AttentionTiledFullQ16Kv1
-            | Self::AttentionTiledFullQ32Kv4
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
@@ -349,7 +346,6 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledFullQ16Kv1
             | Self::AttentionTiledSlidingQ32Kv16
-            | Self::AttentionTiledFullQ32Kv4
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledFullQ8Kv1Row1024
@@ -374,7 +370,6 @@ impl Gemma4Kernel {
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
             | Self::AttentionTiledFullQ16Kv1
-            | Self::AttentionTiledFullQ32Kv4
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
@@ -408,7 +403,6 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ16Kv8 => b"tf.gemma4.att_s16k8",
             Self::AttentionTiledFullQ16Kv1 => b"tf.gemma4.att_f16k1",
             Self::AttentionTiledSlidingQ32Kv16 => b"tf.gemma4.att_s32k16",
-            Self::AttentionTiledFullQ32Kv4 => b"tf.gemma4.att_f32k4",
             Self::AttentionTiledFullQ16Kv2 => b"tf.gemma4.att_f16k2",
             Self::AttentionTiledSlidingQ8Kv4 => b"tf.gemma4.att_s8k4",
             Self::AttentionTiledFullQ8Kv1Row1024 => b"tf.gemma4.att_f8k1r",
@@ -451,7 +445,6 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ32Kv16 => {
                 emitter.emit_gemma4_attention_tiled_sliding_q32_kv16()
             }
-            Self::AttentionTiledFullQ32Kv4 => emitter.emit_gemma4_attention_tiled_full_q32_kv4(),
             Self::AttentionTiledFullQ16Kv2 => emitter.emit_gemma4_attention_tiled_full_q16_kv2(),
             Self::AttentionTiledSlidingQ8Kv4 => {
                 emitter.emit_gemma4_attention_tiled_sliding_q8_kv4()
@@ -1443,7 +1436,7 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ16Kv8 => (16, 8, Some(1024), 2048),
             Self::AttentionTiledFullQ16Kv1 => (16, 1, None, 2048),
             Self::AttentionTiledSlidingQ32Kv16 => (32, 16, Some(1024), 4096),
-            Self::AttentionTiledFullQ32Kv4 => (32, 4, None, 4096),
+            Self::AttentionSharedFullQ32Kv4 => (32, 4, None, 4096),
             Self::AttentionTiledFullQ16Kv2 => (16, 2, None, 2048),
             Self::AttentionTiledSlidingQ8Kv4 => (8, 4, Some(1024), 1024),
             Self::AttentionTiledFullQ8Kv1Row1024 => (8, 1, None, 1024),
@@ -1465,11 +1458,6 @@ pub(crate) fn tiled_attention(shape: TiledShape) -> Option<Gemma4Kernel> {
     Gemma4Kernel::ALL
         .into_iter()
         .find(|kernel| kernel.tiled_shape() == Some(shape))
-        .map(|kernel| match kernel {
-            // the same bits, each key head's tiles read once for its query heads
-            Gemma4Kernel::AttentionTiledFullQ32Kv4 => Gemma4Kernel::AttentionSharedFullQ32Kv4,
-            other => other,
-        })
 }
 
 /// **The tiled attention's workgroups over `seats` records, the last of `last_rows` rows**: a slot of tiles times the
@@ -1487,7 +1475,7 @@ pub(crate) const fn tiled_attention_workgroups(
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     let shared = matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4);
     let shape = if shared {
-        Gemma4Kernel::AttentionTiledFullQ32Kv4.tiled_shape()
+        Gemma4Kernel::AttentionSharedFullQ32Kv4.tiled_shape()
     } else {
         kernel.tiled_shape()
     };

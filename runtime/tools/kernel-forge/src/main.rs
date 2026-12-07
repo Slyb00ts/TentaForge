@@ -1450,10 +1450,6 @@ const EVERY: &[(&str, &str)] = &[
         "gemma4_attention_tiled_sliding_q32_kv16",
     ),
     (
-        "gemma4-attention-tiled-full-q32-kv4",
-        "gemma4_attention_tiled_full_q32_kv4",
-    ),
-    (
         "gemma4-attention-tiled-full-q16-kv2",
         "gemma4_attention_tiled_full_q16_kv2",
     ),

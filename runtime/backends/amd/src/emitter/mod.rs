@@ -131,7 +131,6 @@ mod gemma4_attention_tiled_full;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_q16_kv1;
 mod gemma4_attention_tiled_full_q16_kv2;
-mod gemma4_attention_tiled_full_q32_kv4;
 mod gemma4_attention_tiled_full_q4_kv1;
 mod gemma4_attention_tiled_full_q8_kv1_row1024;
 mod gemma4_attention_tiled_sliding;
@@ -712,7 +711,6 @@ pub enum Instruction {
     Gemma4AttentionTiledSlidingQ16Kv8Program,
     Gemma4AttentionTiledFullQ16Kv1Program,
     Gemma4AttentionTiledSlidingQ32Kv16Program,
-    Gemma4AttentionTiledFullQ32Kv4Program,
     Gemma4AttentionSharedFullQ32Kv4Program,
     Gemma4AttentionTiledFullQ16Kv2Program,
     Gemma4AttentionTiledSlidingQ8Kv4Program,
@@ -7718,10 +7716,6 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_tiled_sliding_q32_kv16::program());
                 return Ok(());
             }
-            Instruction::Gemma4AttentionTiledFullQ32Kv4Program => {
-                output.extend_from_slice(&gemma4_attention_tiled_full_q32_kv4::program());
-                return Ok(());
-            }
             Instruction::Gemma4AttentionSharedFullQ32Kv4Program => {
                 output.extend_from_slice(&gemma4_attention_shared_full_q32_kv4::program());
                 return Ok(());
@@ -9274,13 +9268,8 @@ impl Emitter {
         )
     }
 
-    /// **Gemma 4: the 31B's full layers' attention, thirty-two heads over four key heads, every seat of a wave.**
-    pub fn emit_gemma4_attention_tiled_full_q32_kv4(self) -> Result<NativeModule, EmitterError> {
-        object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFullQ32Kv4)
-    }
-
-    /// **Gemma 4: the 31B's full layers' attention with each key head's tiles shared by its eight query heads**, the
-    /// bits of [`Self::emit_gemma4_attention_tiled_full_q32_kv4`].
+    /// **Gemma 4: the 31B's full layers' attention, thirty-two heads over four key heads, every seat of a wave**, each
+    /// key head's tiles shared by its eight query heads.
     pub fn emit_gemma4_attention_shared_full_q32_kv4(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(
             self,
@@ -10738,10 +10727,6 @@ fn gemma4_attention_tiled_full_q16_kv1_program() -> [Instruction; 1] {
 
 fn gemma4_attention_tiled_sliding_q32_kv16_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionTiledSlidingQ32Kv16Program]
-}
-
-fn gemma4_attention_tiled_full_q32_kv4_program() -> [Instruction; 1] {
-    [Instruction::Gemma4AttentionTiledFullQ32Kv4Program]
 }
 
 fn gemma4_attention_shared_full_q32_kv4_program() -> [Instruction; 1] {

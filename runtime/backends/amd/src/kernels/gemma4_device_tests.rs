@@ -1847,18 +1847,19 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
     }
 }
 
-/// **The 31B's full layers' shared walk answers the per-head program's bits** (each key head's tiles staged once for its
-/// eight query heads, every unit of the walk a workgroup of its own, the units' sums folded in the per-head program's
-/// order): one arena of a pool of 960 blocks, three seats whose rows reach 8,100 positions (a lone row at a range's edge,
-/// rows past a block's and a walk cycle's end, and 200 consecutive rows of a prompt's wave), every value of every row the
-/// per-head program's bits in a batch, and each row alone the bits it has in the batch.
+/// **The 31B's full layers' attention answers the reference alone, in a batch and cut into chunks** (each key head's
+/// tiles staged once for its eight query heads, every unit of the fixed walk a workgroup of its own, the units' sums
+/// folded in a fixed order): one arena of a pool of 960 blocks, three seats whose rows reach 8,100 positions (lone rows
+/// at a range's and a walk cycle's edges, and 200 consecutive rows of a prompt's wave). The rows against the `f64`
+/// reference within the tiled bound, each lone row alone the bits it has in the batch, and the 200 rows cut into two
+/// chunks the bits they have as one wave. When this program replaced the per-head one (2026-12-07) it moved no bit of
+/// these 209 rows.
 ///
-/// **Mutation caught.** A unit folded out of the per-head order (workgroup 1's units first, or a unit's sums added before
-/// the larger maximum is taken), a value tile staged at another key head's columns, or the last tile's values left
-/// unmasked moves bits of the rows.
+/// **Mutation caught.** A unit folded out of order, a value tile staged at another key head's columns, or the last
+/// tile's values left unmasked moves rows past the bound or moves bits between the batch and the chunks.
 #[test]
 #[ignore = "opens /dev/kfd"]
-fn the_shared_full_walk_answers_the_per_head_programs_bits() {
+fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chunks() {
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     // the 31B's pool row: 4,096 halves, the full layers' four key heads of 512 at its start
@@ -1875,68 +1876,98 @@ fn the_shared_full_walk_answers_the_per_head_programs_bits() {
         head: 512,
         window: None,
     };
+    let width = 32 * 512;
     let mut rows: Vec<(usize, usize)> =
         [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
             .into_iter()
             .chain([(1, 4095), (1, 4096), (1, 5000)])
             .collect();
     rows.extend((7900..8100).map(|position| (2, position)));
-    let queries = attention_queries(rows.len(), 32 * 512, 61);
-    let shared = attention_on_card(
-        &context,
-        &mut runner,
-        (&pool, &cards),
-        &queries,
-        &rows,
-        reading,
-    );
-    assert!(
-        matches!(
-            crate::emitter::gemma4_program::tiled_attention(
-                crate::emitter::gemma4_program::TiledShape {
-                    heads: 32,
-                    key_heads: 4,
-                    window: None,
-                    row_halves: 4096,
-                }
-            ),
-            Some(Gemma4Kernel::AttentionSharedFullQ32Kv4)
+    let queries = attention_queries(rows.len(), width, 61);
+    // the reference at the lone rows and every twentieth of the wave's
+    let sampled: Vec<usize> = (0..9).chain((9..rows.len()).step_by(20)).collect();
+    let sampled_rows: Vec<(usize, usize)> = sampled.iter().map(|&row| rows[row]).collect();
+    let sampled_queries: Vec<f32> = sampled
+        .iter()
+        .flat_map(|&row| queries[row * width..(row + 1) * width].iter().copied())
+        .collect();
+    let want = attention_reference(&pool, &sampled_queries, &sampled_rows, reading);
+    assert_eq!(
+        crate::emitter::gemma4_program::tiled_attention(
+            crate::emitter::gemma4_program::TiledShape {
+                heads: 32,
+                key_heads: 4,
+                window: None,
+                row_halves: 4096,
+            }
         ),
+        Some(Gemma4Kernel::AttentionSharedFullQ32Kv4),
         "the engine reads the 31B's full layers by the shared walk"
     );
-    let per_head = attention_on_card_by(
-        &context,
-        &mut runner,
-        (&pool, &cards),
-        &queries,
-        &rows,
-        reading,
-        Some(Gemma4Kernel::AttentionTiledFullQ32Kv4),
-    );
-    let differing = shared
-        .iter()
-        .zip(&per_head)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
-    let finite = shared.iter().filter(|value| value.is_finite()).count();
-    // the lone rows alone (the wave's 200 consecutive rows are a prompt's, the batch itself)
-    let alone = alone_against_batch(
-        &context,
-        &mut runner,
-        (&pool, &cards),
-        &queries,
-        &rows[..9],
-        reading,
-        &shared,
-    );
-    println!(
-        "gemma4_shared_full rows={} values={} finite={finite} differing_from_per_head={differing} alone_against_batch={alone}",
-        rows.len(),
-        shared.len()
-    );
-    assert_eq!(finite, shared.len());
-    assert_eq!(differing, 0);
-    assert_eq!(alone, 0);
+    {
+        let (program, bound) = (Gemma4Kernel::AttentionSharedFullQ32Kv4, 1.0 / 128.0);
+        let by =
+            |rows: &[(usize, usize)], queries: &[f32], runner: &mut WhisperRunner<Gemma4Kernel>| {
+                attention_on_card_by(
+                    &context,
+                    runner,
+                    (&pool, &cards),
+                    queries,
+                    rows,
+                    reading,
+                    Some(program),
+                )
+            };
+        let batch = by(&rows, &queries, &mut runner);
+        let finite = batch.iter().filter(|value| value.is_finite()).count();
+        let worst = sampled
+            .iter()
+            .enumerate()
+            .flat_map(|(at, &row)| {
+                batch[row * width..(row + 1) * width]
+                    .iter()
+                    .zip(&want[at * width..(at + 1) * width])
+                    .map(|(got, want)| (f64::from(*got) - want).abs())
+            })
+            .fold(0.0_f64, f64::max)
+            / 0.8;
+        let alone: usize = (0..9)
+            .map(|row| {
+                by(
+                    &rows[row..=row],
+                    &queries[row * width..(row + 1) * width],
+                    &mut runner,
+                )
+                .iter()
+                .zip(&batch[row * width..(row + 1) * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        let chunked: usize = [(9, 109), (109, rows.len())]
+            .into_iter()
+            .map(|(from, to)| {
+                by(
+                    &rows[from..to],
+                    &queries[from * width..to * width],
+                    &mut runner,
+                )
+                .iter()
+                .zip(&batch[from * width..to * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        println!(
+            "gemma4_shared_full {program:?} rows={} finite={finite}/{} worst_relative={worst:.3e} alone_against_batch={alone} chunks_against_wave={chunked}",
+            rows.len(),
+            batch.len()
+        );
+        assert_eq!(finite, batch.len(), "{program:?}");
+        assert!(worst <= bound, "{program:?}: worst {worst:e}");
+        assert_eq!(alone, 0, "{program:?}");
+        assert_eq!(chunked, 0, "{program:?}");
+    }
 }
 
 /// **A rank's share of a pair's attention**: `shape` with its query heads halved and each kind's key heads its card's
