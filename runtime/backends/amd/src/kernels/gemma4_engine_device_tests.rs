@@ -2080,6 +2080,14 @@ fn gemma4_31b_one_seat_step_by_family_in_place() {
     one_seat_step_by_family(THIRTY_ONE);
 }
 
+/// [`gemma4_31b_one_seat_step_by_family_in_place`] on the machine's second card, so it runs beside another session's
+/// work on the first (a diagnostic, never a gate).
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+fn gemma4_31b_one_seat_step_by_family_on_the_second_card() {
+    one_seat_step_by_family_on(THIRTY_ONE, crate::discovery::Device::Second);
+}
+
 /// **The device's time of each dispatch of a one-seat decode step** (`--diagnostics gpu-stamps`; a diagnostic, never a
 /// gate): one seat past a 2,048-token prompt, 32 decode steps, each dispatch priced on the card's clock by its label
 /// (a product's kind and shape, a program's name).
@@ -2144,46 +2152,53 @@ fn one_seat_step_stamped(model: &str) {
 }
 
 fn one_seat_step_by_family(model: &str) {
-    use crate::kernels::whisper_runner::ABLATED;
-    let context = card();
-    let image = Image::read(model);
-    let (mut engine, seat) = one_seat_past_a_prompt(&context, &image);
-    let families: [(&str, &[&'static str]); 9] = [
-        ("whole", &[]),
-        ("q4_0-products", &["Q40", "Q40T32", "Q40T16", "Q40T1c"]),
-        ("head-q6_k", &["Q6", "Q6T32", "Q6T16"]),
-        ("norms", &["Norm", "NormWide"]),
+    one_seat_step_by_family_on(model, crate::discovery::Device::First);
+}
+
+/// **The families a by-family diagnostic leaves out in turn**, each its programs' names (`whisper_runner::ABLATED`): every
+/// tiled attention program, the 31B's and the shares' too (the list named only E2B's, E4B's and the 12B's before
+/// 2026-12-07, so the 31B's attention was never left out).
+fn ablation_families() -> Vec<(&'static str, Vec<String>)> {
+    let names = |programs: &[&str]| programs.iter().map(|name| name.to_string()).collect();
+    let attention: Vec<String> = crate::emitter::gemma4_program::Gemma4Kernel::ALL
+        .into_iter()
+        .filter(|kernel| kernel.tiled_shape().is_some())
+        .map(|kernel| format!("{kernel:?}"))
+        .collect();
+    vec![
+        ("whole", Vec::new()),
         (
-            "attention",
-            &[
-                "AttentionTiledSliding",
-                "AttentionTiledFull",
-                "AttentionTiledSlidingKv2",
-                "AttentionTiledFullKv2",
-                "AttentionTiledSlidingQ16Kv8",
-                "AttentionTiledFullQ16Kv1",
-            ],
+            "q4_0-products",
+            names(&["Q40", "Q40T32", "Q40T16", "Q40T1c"]),
         ),
-        ("gelu", &["GeluGate"]),
-        ("gather-scale", &["Gather", "ScaleAdd", "Half"]),
+        ("head-q6_k", names(&["Q6", "Q6T32", "Q6T16", "Q6T1c"])),
+        ("norms", names(&["Norm", "NormWide"])),
+        ("attention", attention),
+        ("gelu", names(&["GeluGate"])),
+        ("gather-scale", names(&["Gather", "ScaleAdd", "Half"])),
         (
             "picks-copy",
-            &[
+            names(&[
                 "CopyFlat",
                 "ArgmaxPick",
                 "SampledPick",
                 "ChainIds",
                 "SoftCap",
-            ],
+            ]),
         ),
-        ("whole-again", &[]),
-    ];
+        ("whole-again", Vec::new()),
+    ]
+}
+
+fn one_seat_step_by_family_on(model: &str, device: crate::discovery::Device) {
+    use crate::kernels::whisper_runner::ABLATED;
+    let context = NativeContext::open(device).expect("the card");
+    let image = Image::read(model);
+    let (mut engine, seat) = one_seat_past_a_prompt(&context, &image);
     let steps = 64;
     let mut at = 2_048;
-    for (name, programs) in families {
-        ABLATED.with(|ablated| {
-            *ablated.borrow_mut() = programs.iter().map(|program| program.to_string()).collect();
-        });
+    for (name, programs) in ablation_families() {
+        ABLATED.with(|ablated| *ablated.borrow_mut() = programs);
         // (one step to settle, then the timed ones)
         let timed = |count: usize, at: &mut usize, engine: &mut Rig| {
             let began = std::time::Instant::now();
@@ -2206,6 +2221,46 @@ fn one_seat_step_by_family(model: &str) {
         eprintln!(
             "tenta gemma4_ablation family={name} steps={steps} ms_a_step={:.3}",
             seconds * 1e3 / steps as f64
+        );
+    }
+    ABLATED.with(|ablated| ablated.borrow_mut().clear());
+}
+
+/// **Gemma 4 31B's 8K prompt with each family left out in turn**, on the machine's second card (a diagnostic, never a
+/// gate): one seat's 8,192-token prompt timed on the wall, unstamped, whole and then with the dispatches of one family
+/// not queued, a fresh seat each time. A prompt's time less a family's ablated time is that family's cost in place.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+fn gemma4_31b_prompt_by_family_on_the_second_card() {
+    use crate::kernels::whisper_runner::ABLATED;
+    let context = NativeContext::open(crate::discovery::Device::Second).expect("the card");
+    let image = Image::read(THIRTY_ONE);
+    let length = 8_192;
+    let mut engine = image.engine(
+        &context,
+        PoolSize {
+            blocks: 640,
+            seats: 2,
+            positions: length + 64,
+        },
+    );
+    let prompt = tokens(length, 7);
+    for (name, programs) in ablation_families() {
+        ABLATED.with(|ablated| *ablated.borrow_mut() = programs);
+        let seat = engine.open_seat().expect("a seat");
+        let began = std::time::Instant::now();
+        engine
+            .step(&[Ask {
+                seat,
+                tokens: &prompt,
+                first: 0,
+                logits: true,
+            }])
+            .expect("the prompt");
+        let seconds = began.elapsed().as_secs_f64();
+        engine.close_seat(seat);
+        eprintln!(
+            "tenta gemma4_prompt_ablation family={name} tokens={length} seconds={seconds:.4}"
         );
     }
     ABLATED.with(|ablated| ablated.borrow_mut().clear());

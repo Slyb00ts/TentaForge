@@ -59,6 +59,9 @@ use tenta_execution_artifact::{
     gemma4_weight_parts,
 };
 use tenta_pool_runtime::{KvLanes, KvRows, RowPlace};
+
+/// Gemma 4 31B's DFlash drafter inside this program (ADR-0016 amendment of 2026-12-07).
+pub(crate) mod dflash;
 use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
@@ -745,6 +748,8 @@ pub(crate) struct Gemma4Engine {
     /// The positions the angle tables hold ([`angle_positions`]).
     positions: usize,
     skip_from: Option<usize>,
+    /// **The DFlash drafter this program captures for and drafts with** ([`dflash::Gemma4Drafter`]), where attached.
+    dflash: Option<Box<dflash::Gemma4Drafter>>,
     rows: KvRows,
     /// **The lanes the pool is laid out by** ([`gemma4_lanes`]).
     lanes: KvLanes,
@@ -1812,6 +1817,7 @@ impl Gemma4Engine {
             angles,
             positions,
             skip_from: skip_from(&rank_shape),
+            dflash: None,
             rows,
             scratch,
             records,
@@ -2337,6 +2343,8 @@ impl Gemma4Engine {
                     return Err(error);
                 }
             };
+            // the drafter's context after the wave's rows, on its own queue behind the wave's completion
+            self.append_wave(wave)?;
             // (a verify run's rows, wave after wave, in its positions' order)
             for ((run, _), row) in deciding.iter().zip(logits) {
                 if let Some(row) = row {
@@ -2856,6 +2864,7 @@ impl Gemma4Engine {
             let chained = next < self.layers.len() && !(Some(next) == self.skip_from && self.skip);
             let chain = chained.then(|| self.layers[next].attention_norm);
             self.layer(pool, ordinal, state, inputs, rows, half, chained_in, chain)?;
+            self.capture_layer(ordinal, state, rows)?;
             chained_in = chained;
         }
         #[cfg(test)]
@@ -3204,11 +3213,12 @@ impl Gemma4Engine {
         }
         self.records.write(records_at, &block)?;
         let seats = segments.len() as u32;
+        let last_rows = segments.last().map_or(0, |segment| segment.rows) as u32;
         let records = self.records.va() + records_at as u64;
-        // the layer's program, chosen at the load by its shape
+        // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
         self.runner.push_loading(
             attention,
-            tiled_attention_workgroups(attention, seats),
+            tiled_attention_workgroups(attention, seats, last_rows),
             &tiled_attention_arguments(records, self.spread.va()),
             load,
         )?;

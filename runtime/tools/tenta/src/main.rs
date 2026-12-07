@@ -30117,6 +30117,7 @@ mod ",
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         };
         let section = crate::backend::drafter_snapshot_section_bytes(
             crate::backend::Backend::Cpu,

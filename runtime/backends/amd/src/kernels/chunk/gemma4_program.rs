@@ -487,6 +487,8 @@ impl NativePrefillEngine {
         // **a rank's step is its group's** (ADR-0049 amendment of 2026-12-06): the card's group state is lent to the
         // program for the step, each wave asking it for its frame, and taken back whatever the step answered
         engine.group = self.tensor.take();
+        // the drafter's append reads each run's seat (ADR-0016 amendment of 2026-12-07)
+        engine.name_run_seats(runs.iter().map(|(seat, ..)| seat.index()).collect());
         let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws);
         self.tensor = engine.group.take();
         let answered = answered?;
@@ -774,6 +776,15 @@ impl NativePrefillEngine {
         {
             return Err(busy("a staged seat's step reads the disk tier"));
         }
+        // a chained pass captures no context for Gemma 4's drafter (ADR-0016 amendment of 2026-12-07)
+        if self
+            .gemma4_chain_refusal(streams)
+            .is_some_and(|why| why.starts_with("a drafter is attached"))
+        {
+            return Err(busy(
+                "a drafter is attached: a chained pass captures no drafter context",
+            ));
+        }
         let rows: Vec<(usize, usize, usize)> = streams
             .iter()
             .map(|stream| {
@@ -867,6 +878,13 @@ impl NativePrefillEngine {
         };
         if engine.chained_in_flight() == crate::kernels::whisper_runner::CHAIN_LANES {
             return Some("every chained lane holds a pass on the card".to_owned());
+        }
+        // a chained pass captures no context for Gemma 4's drafter (ADR-0016 amendment of 2026-12-07): with one
+        // attached the host runs its rounds unchained, so every row the target writes reaches the drafter
+        if engine.dflash().is_some() {
+            return Some(
+                "a drafter is attached: a chained pass captures no drafter context".to_owned(),
+            );
         }
         if engine.ranks() > 1 {
             match self.tensor.as_ref() {
@@ -973,6 +991,17 @@ impl NativePrefillEngine {
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.
     pub(crate) const fn runs_gemma4(&self) -> bool {
         matches!(self.program, ProgramPart::Gemma4(_))
+    }
+
+    /// **Gemma 4's program on this card**, where this engine runs it (its drafter's road, ADR-0016 amendment of
+    /// 2026-12-07).
+    pub(crate) fn gemma4_program_mut(
+        &mut self,
+    ) -> Option<&mut crate::kernels::gemma4::Gemma4Engine> {
+        match &mut self.program {
+            ProgramPart::Gemma4(part) => part.engine.as_mut(),
+            _ => None,
+        }
     }
 
     /// **[`Self::prefill_span`] for Gemma 4**: the prompt `tokens` at `base` of the selected seat as one step of the

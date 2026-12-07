@@ -1423,19 +1423,38 @@ pub(crate) fn tiled_attention(shape: TiledShape) -> Option<Gemma4Kernel> {
         .find(|kernel| kernel.tiled_shape() == Some(shape))
 }
 
-/// The tiled attention's workgroups over `seats` records: a slot of tiles times the program's heads times the walk's
-/// workgroups a seat; zero for a program that is not a tiled attention.
-pub(crate) const fn tiled_attention_workgroups(kernel: Gemma4Kernel, seats: u32) -> u32 {
+/// **The tiled attention's workgroups over `seats` records, the last of `last_rows` rows**: a slot of tiles times the
+/// program's heads times the walk's workgroups for every seat but the last, and the last seat's tiles up to its rows;
+/// zero for a program that is not a tiled attention. Within a seat's slot a workgroup's tile is its outermost figure
+/// (kernel-forge's decode: the walk's workgroup, then the head, then the tile), so the workgroups past the last seat's
+/// rows are the dispatch's tail, each of which would end at its first test (`.Lseat_tile`); they are not dispatched.
+/// What every dispatched workgroup computes is unchanged, and so is every bit (2026-12-07: a one-row pass dispatched
+/// 1,024 workgroups of the 31B's full layers where 64 answer).
+pub(crate) const fn tiled_attention_workgroups(
+    kernel: Gemma4Kernel,
+    seats: u32,
+    last_rows: u32,
+) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     let Some(shape) = kernel.tiled_shape() else {
         return 0;
     };
+    if seats == 0 {
+        return 0;
+    }
     let groups = if shape.window.is_some() {
         rule.sliding_groups
     } else {
         rule.groups
     };
-    seats * GEMMA4_TILED_SLOT_TILES * shape.heads * groups
+    let tile = shape.heads * groups;
+    let tiles = last_rows.div_ceil(16);
+    let last_tiles = if tiles < GEMMA4_TILED_SLOT_TILES {
+        tiles
+    } else {
+        GEMMA4_TILED_SLOT_TILES
+    };
+    (seats - 1) * GEMMA4_TILED_SLOT_TILES * tile + last_tiles * tile
 }
 
 /// **The tiled attention's arguments**: the seat records, then the spread region.
@@ -1577,27 +1596,50 @@ mod tests {
             assert_eq!(tiled_attention(missing), None, "{missing:?}");
         }
         assert_eq!(
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingKv2, 3),
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3)
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingKv2, 3, 256),
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3, 256)
         );
         assert_eq!(
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingQ16Kv8, 3),
-            2 * tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3)
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingQ16Kv8, 3, 256),
+            2 * tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3, 256)
         );
         assert_eq!(
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFullQ16Kv1, 3),
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFullQ16Kv1, 3, 256),
             3 * 256 * GEMMA4_FULL_WALK_GROUPS
         );
-        assert_eq!(tiled_attention_workgroups(Gemma4Kernel::Norm, 3), 0);
+        assert_eq!(tiled_attention_workgroups(Gemma4Kernel::Norm, 3, 256), 0);
+        let tile = 8 * GEMMA4_FULL_WALK_GROUPS;
+        // the last seat's slot cut at its rows' tiles: one row a tile, seventeen two, thirty-three three, a whole slot
+        // past 240
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 1, 33),
+            3 * tile
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 1, 1),
+            tile
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3, 17),
+            2 * 16 * tile + 2 * tile
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 2, 241),
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 2, 256)
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 0, 0),
+            0
+        );
         assert_eq!(gemma4_spread_region_bytes(8), 8_470_528);
         assert_eq!(gemma4_spread_region_bytes(16), 2 * 8_470_528);
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
         assert_eq!(
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3),
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3, 256),
             3 * 128 * GEMMA4_FULL_WALK_GROUPS
         );
         assert_eq!(
-            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3),
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSliding, 3, 256),
             3 * 128 * GEMMA4_SLIDING_WALK_GROUPS
         );
     }

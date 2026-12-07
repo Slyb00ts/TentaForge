@@ -13021,7 +13021,7 @@ fn drafter_candidates(
         tenta_serving::dflash::CATALOGUE
             .iter()
             .filter(|entry| target.is_some_and(|target| entry.drafts_for(target)))
-            // the Bielik drafters run on the Apple GPU alone (B1) and the Gemma 4 drafter on no backend yet: a backend
+            // the Bielik drafters run on the Apple GPU alone (B1) and the Gemma 4 drafter on AMD alone: a backend
             // whose preference does not list one never takes it as the file's catalogue default
             .filter(|entry| {
                 !tenta_serving::dflash::LISTED_BY_BACKEND.contains(&entry.id)

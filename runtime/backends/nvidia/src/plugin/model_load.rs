@@ -1425,6 +1425,13 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
                 "the drafter's profile version is not the one its shape loads under".to_owned(),
             ));
         }
+        if shape.has_layer_windows() {
+            return Err(NvidiaRefusal::ModelManifest(
+                "the drafter's layers attend under their own windows, which this backend's drafter does \
+                 not compute (Gemma 4's DFlash drafter, ADR-0016 amendment of 2026-12-07)"
+                    .to_owned(),
+            ));
+        }
         let image = self.span(WEIGHTS_SPAN_ORDINAL)?;
         let Self {
             device,

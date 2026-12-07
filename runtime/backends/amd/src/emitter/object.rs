@@ -103,8 +103,9 @@ use super::{
     attention_flash_fp8_keys_fp8_values_h4_program, attention_flash_fp8_keys_fp8_values_h8_program,
     attention_flash_fp8_keys_fp8_values_h12_program,
     attention_flash_fp8_keys_fp8_values_h16_program, attention_flash_fp8_keys_fp8_values_program,
-    attention_flash_fp8_program, attention_flash_h4_program, attention_flash_h8_program,
-    attention_flash_h12_program, attention_flash_h16_program,
+    attention_flash_fp8_program, attention_flash_gemma4_dflash_full_seats_program,
+    attention_flash_gemma4_dflash_sliding_seats_program, attention_flash_h4_program,
+    attention_flash_h8_program, attention_flash_h12_program, attention_flash_h16_program,
     attention_flash_h64x32_bidirectional_program, attention_flash_h128_program,
     attention_flash_h128x32_program, attention_flash_int4_keys_fp8_values_program,
     attention_flash_int4_keys_program, attention_flash_mha128_program, attention_flash_program,
@@ -1082,6 +1083,18 @@ pub(super) fn build_attention_flash_dspine_seats_h16(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, attention_flash_dspine_seats_h16_spec())
+}
+
+pub(super) fn build_attention_flash_gemma4_dflash_sliding_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_gemma4_dflash_sliding_seats_spec())
+}
+
+pub(super) fn build_attention_flash_gemma4_dflash_full_seats(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, attention_flash_gemma4_dflash_full_seats_spec())
 }
 
 pub(super) fn build_attention_flash_dspine_seats_h8(
@@ -4157,6 +4170,32 @@ fn attention_flash_dspine_seats_h16_spec() -> ModuleSpec {
     }
 }
 
+/// Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft: the DSpine seats
+/// program's body at sixty-four heads over eight key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash_sliding_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash-sliding-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash_sliding_seats_program().to_vec(),
+    }
+}
+
+/// Gemma 4 31B's DFlash drafter's full block attention over every seat of a draft: the DSpine seats
+/// program's body at sixty-four heads over eight key heads, the same register file and seat records.
+fn attention_flash_gemma4_dflash_full_seats_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-attention-flash-gemma4-dflash-full-seats-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: AttentionFlashDspineKernelIr::SEATS.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_001a,
+        source_bytes: AttentionFlashDspineKernelIr::SEATS.canonical_bytes(),
+        program: attention_flash_gemma4_dflash_full_seats_program().to_vec(),
+    }
+}
+
 /// The same at one rank's eight heads of a group of four.
 fn attention_flash_dspine_seats_h8_spec() -> ModuleSpec {
     ModuleSpec {
@@ -6702,6 +6741,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
             Ok(attention_flash_dspine_seats_h16_spec())
         }
         "gfx1201-attention-flash-dspine-seats-h8-v1" => Ok(attention_flash_dspine_seats_h8_spec()),
+        "gfx1201-attention-flash-gemma4-dflash-sliding-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash_sliding_seats_spec())
+        }
+        "gfx1201-attention-flash-gemma4-dflash-full-seats-v1" => {
+            Ok(attention_flash_gemma4_dflash_full_seats_spec())
+        }
         "gfx1201-dspine-row-scale-v1" => Ok(dspine_row_scale_spec()),
         "gfx1201-dspine-message-v1" => Ok(dspine_message_spec()),
         "gfx1201-dspine-finish-v1" => Ok(dspine_finish_spec()),

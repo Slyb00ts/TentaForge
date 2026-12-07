@@ -1684,7 +1684,11 @@ fn attention_on_card(
     run(
         runner,
         kernel,
-        tiled_attention_workgroups(kernel, segments.len() as u32),
+        tiled_attention_workgroups(
+            kernel,
+            segments.len() as u32,
+            segments.last().map_or(0, |segment| segment.rows) as u32,
+        ),
         &crate::emitter::gemma4_program::tiled_attention_arguments(records.va(), spread.va()),
     );
     let answered = out.read_f32(0, queries.len()).expect("read");

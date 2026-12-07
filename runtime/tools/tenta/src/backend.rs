@@ -3150,6 +3150,14 @@ pub(crate) fn serving_drafters(
             .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
+    } else if backend == Backend::Amd {
+        // **Gemma 4 31B drafts by default on AMD** (ADR-0016 amendment of 2026-12-07): its DFlash drafter inside
+        // Gemma's program; the catalogue matches it to the 31B's classes alone, and the serving default stays last, where
+        // its stock twin is found
+        &[
+            tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            SERVING_DEFAULT,
+        ]
     } else {
         &[SERVING_DEFAULT]
     }
@@ -5694,6 +5702,7 @@ pub(crate) mod drafter_sizing_tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 2047,
+            windows: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,
@@ -5833,6 +5842,7 @@ pub(crate) mod drafter_sizing_tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 2047,
+            windows: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,
@@ -5909,6 +5919,7 @@ pub(crate) mod drafter_sizing_tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 2047,
+            windows: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,
@@ -6071,6 +6082,7 @@ pub(crate) mod drafter_sizing_tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 2047,
+            windows: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,
@@ -6271,6 +6283,7 @@ pub(crate) mod drafter_sizing_tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 2047,
+            windows: Vec::new(),
             vocabulary: 248_320,
             selector: Some(tenta_serving::dflash::DFlashSelector {
                 rank: 256,

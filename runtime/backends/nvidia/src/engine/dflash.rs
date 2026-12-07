@@ -3784,6 +3784,7 @@ mod tests {
                 rank: 256,
                 top_k: 16,
             }),
+            windows: Vec::new(),
         }
     }
 
@@ -3804,6 +3805,7 @@ mod tests {
             radius: 16,
             vocabulary: 1000,
             selector: Some(DFlashSelector { rank: 32, top_k: 4 }),
+            windows: Vec::new(),
         }
     }
 

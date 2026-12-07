@@ -1,0 +1,863 @@
+// =============================================================================
+// File: gemma4_dflash.rs
+// Description: Gemma 4 31B's DFlash drafter (z-lab/gemma-4-31B-it-DFlash) inside Gemma 4's AMD program: the
+// target's hidden states captured after the six layers the drafter names, the drafter's own context keys and
+// values, and the draft pass of five Qwen3 layers (four causal sliding, one full) over the target's word table
+// and tied head.
+// Example: Gemma4Engine::attach_dflash, then Gemma4Engine::draft
+// =============================================================================
+
+//! **Gemma 4's DFlash drafter on AMD's dense engine** (ADR-0016 amendment of 2026-12-07).
+//!
+//! The drafter is a child of Gemma 4's program, not a second engine: Gemma's waves copy the residual after each
+//! captured layer into [`Gemma4Drafter::capture`], and after a wave has run the drafter appends those rows to its
+//! seat's context (`fc` over the six layers, `hidden_norm`, then each layer's `k_proj`/`v_proj`, key norm and
+//! rotary) on its own queue. A draft gathers the raw word rows of `[anchor, mask × 15]` through Gemma's gather (no
+//! embedding scale: the publisher feeds the table's rows), runs the five layers on the drafter's queue, and reads
+//! the proposals through Gemma's tied head and an argmax a row. The soft-cap of the drafter's logits changes no
+//! argmax, so a greedy proposal never applies it.
+//!
+//! The context keys and values are half precision, a block of sixteen positions at a time from one pool shared by
+//! every seat ([`GEMMA4_DRAFT_POSITIONS`] positions in all), a block of every layer under one entry of the seat's
+//! row. A seat whose context the pool cannot hold, or whose target started past position zero (a cached prefix the
+//! drafter never saw), drafts nothing until it starts again from zero: its proposals are the empty answer, and the
+//! target's text is the target's.
+
+use std::io;
+
+use tenta_cache::{BlockTable, CacheGeometry};
+use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
+
+use super::Gemma4Engine;
+use crate::kernels::chunk::RowVa;
+use crate::kernels::dflash::{
+    CACHE_ROW, add, copy, gemm, half, head_norm_rotary, q8_plane, rms, silu, vector_va,
+};
+use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::qwen::{DispatchRunner, attention_flash_wide_arguments, kv_append_arguments};
+use crate::kernels::resident::{Kind, Plane};
+use crate::memory::{MemoryBuffer, MemoryKind};
+use crate::submit::NativeContext;
+
+/// **The target layers' rows one capture holds**: a wave of Gemma's program (`GEMMA4_WAVE_ROWS`).
+pub(crate) const CAPTURE_ROWS: usize = 256;
+/// **Positions the drafter's context pool holds over every seat** (a constant of the first cut; the host plans the
+/// drafter's bytes from it, [`Gemma4Drafter::device_bytes`]): 65,536 positions of five layers' keys and values.
+pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = 65_536;
+/// Requests one draft pass carries at most.
+pub(crate) const DRAFT_REQUESTS: usize = 8;
+/// Positions of a block of the context pool and of a tile of the attention.
+const BLOCK: usize = 16;
+/// Bytes of one block of one layer's keys (or values): sixteen positions of the cache row in half precision.
+const BLOCK_BYTES: usize = BLOCK * CACHE_ROW * 2;
+/// Workgroups one seat of the all-seats attention takes, as a shift (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT`).
+const SEAT_SHIFT: u32 = 9;
+/// Key splits a head's walk is cut into (kernel-forge's `GEMMA4_DFLASH_KEY_SPLITS`).
+const KEY_SPLITS: usize = 8;
+/// Bytes one seat's split scratch takes: every head's splits' accumulators, maxima and totals, a counter a head
+/// (kernel-forge's `DFLASH_SPLIT_REGION` rule over sixty-four heads).
+const SPLIT_REGION: usize =
+    (64 * KEY_SPLITS * (8 * 32 * 8 * 4 + 32 * 8) + 64 * 4).next_multiple_of(4096);
+/// Where the split attention reads its scratch region in a seat's record.
+const SPLIT_ARGUMENT: usize = 40;
+/// Bytes of one seat's record of the all-seats attention.
+const SEAT_RECORD_BYTES: usize = 64;
+/// Bytes of one pick's record (the selection page's).
+const SELECTION_RECORD_BYTES: usize = 16;
+
+fn refused(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn device(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
+    let mut buffer = MemoryBuffer::allocate(
+        context,
+        crate::kernels::qwen::allocation_bytes(bytes.max(4096) as u64),
+        MemoryKind::DeviceData,
+    )?;
+    buffer.zero()?;
+    Ok(buffer)
+}
+
+fn host(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
+    let mut buffer = MemoryBuffer::allocate(
+        context,
+        crate::kernels::qwen::allocation_bytes(bytes.max(4096) as u64),
+        MemoryKind::HostData,
+    )?;
+    buffer.zero()?;
+    Ok(buffer)
+}
+
+/// **Whether a drafter shape is the one this module computes**: z-lab's Gemma 4 31B drafter's geometry, the two
+/// attention programs' (sixty-four heads of 128 over eight, a cache row of 1,024), sliding layers of radius 2,047 and
+/// full layers with no mask, no convolution and no selector.
+#[must_use]
+pub(crate) fn computes(shape: &DFlashShape) -> bool {
+    shape.has_layer_windows()
+        && shape.heads == 64
+        && shape.kv_heads == 8
+        && shape.head_dim == 128
+        && shape.kv_width() == CACHE_ROW
+        && shape.block_size == BLOCK
+        && shape.conv_group == 0
+        && shape.selector.is_none()
+        && shape.model_dim.is_multiple_of(256)
+        && shape
+            .windows
+            .iter()
+            .all(|window| matches!(window, None | Some(2047)))
+}
+
+struct DraftLayer {
+    input_norm: u64,
+    post_norm: u64,
+    query_norm: u64,
+    key_norm: u64,
+    query: Plane,
+    key: Plane,
+    value: Plane,
+    output: Plane,
+    gate: Plane,
+    up: Plane,
+    down: Plane,
+    context_key: Plane,
+    context_value: Plane,
+    /// The layer's attention: the sliding program for a causal layer, the full one for a layer with no mask.
+    attention: Program,
+}
+
+/// **The drafter on one card**: its image, its queue, its context pool and its pass buffers.
+pub(crate) struct Gemma4Drafter {
+    runner: DispatchRunner,
+    shape: DFlashShape,
+    _image: std::rc::Rc<MemoryBuffer>,
+    layers: Vec<DraftLayer>,
+    context: Vec<Plane>,
+    context_norm: u64,
+    output_norm: u64,
+    /// Each layer's key and value blocks, `[blocks + 1][16][1024]` half precision.
+    keys: Vec<MemoryBuffer>,
+    values: Vec<MemoryBuffer>,
+    table: BlockTable,
+    table_buffer: MemoryBuffer,
+    /// **The positions each seat's context holds**: `None` a seat that drafts nothing until it starts from zero.
+    held: Vec<Option<usize>>,
+    /// The target's residual after each captured layer, `[taps][CAPTURE_ROWS][model_dim]` f32.
+    pub(super) capture: MemoryBuffer,
+    accumulated: MemoryBuffer,
+    part: MemoryBuffer,
+    tile: MemoryBuffer,
+    key: MemoryBuffer,
+    value: MemoryBuffer,
+    /// The draft pass's rows: `[DRAFT_REQUESTS · 16][width]` f32 each.
+    pub(super) hidden: MemoryBuffer,
+    normed: MemoryBuffer,
+    query: MemoryBuffer,
+    attended: MemoryBuffer,
+    projected: MemoryBuffer,
+    gate: MemoryBuffer,
+    up: MemoryBuffer,
+    records: MemoryBuffer,
+    split: MemoryBuffer,
+    /// The proposal rows' logits, `[DRAFT_REQUESTS · 15][vocabulary]` f32, and their words and records.
+    pub(super) logits: MemoryBuffer,
+    pub(super) words: MemoryBuffer,
+    pub(super) picks: MemoryBuffer,
+    /// The seats of the step Gemma's program runs now, run by run (set by the dense engine before a step).
+    pub(super) run_seats: Vec<usize>,
+}
+
+impl Gemma4Drafter {
+    /// **The bytes the drafter allocates on its card besides its image**, for the host's plan.
+    #[must_use]
+    pub(crate) fn device_bytes(shape: &DFlashShape) -> u64 {
+        let d = shape.model_dim;
+        let rows = DRAFT_REQUESTS * BLOCK;
+        let blocks = GEMMA4_DRAFT_POSITIONS / BLOCK + 1;
+        let pool = 2 * shape.layers * blocks * BLOCK_BYTES;
+        let capture = shape.target_layers.len() * CAPTURE_ROWS * d * 4;
+        let append = 2 * CAPTURE_ROWS * d * 4
+            + CAPTURE_ROWS * d.max(shape.hidden_dim) * 2
+            + 2 * CAPTURE_ROWS * CACHE_ROW * 4;
+        let widest = d.max(shape.hidden_dim).max(shape.query_width());
+        let pass = 7 * rows * widest * 4 + DRAFT_REQUESTS * SPLIT_REGION;
+        let logits = DRAFT_REQUESTS * (BLOCK - 1) * shape.vocabulary as usize * 4;
+        (pool + capture + append + pass + logits) as u64
+    }
+
+    /// **Cuts the drafter on `context`'s card** over `seats` seats of a served window of `window` positions, from
+    /// its image (already on the card) laid out for `shape`.
+    pub(crate) fn new(
+        context: &NativeContext,
+        shape: DFlashShape,
+        image: std::rc::Rc<MemoryBuffer>,
+        seats: usize,
+        window: usize,
+    ) -> io::Result<Self> {
+        if !computes(&shape) {
+            return Err(refused(
+                "the drafter is not Gemma 4 31B's DFlash geometry: sixty-four heads of 128 over eight, layers of \
+                 radius 2047 or no mask, no convolution",
+            ));
+        }
+        let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
+        let base = image.va();
+        let mut layers = Vec::with_capacity(shape.layers);
+        for (layer, window) in shape.windows.iter().enumerate() {
+            let plane = |kind| q8_plane(&layout, kind, layer);
+            let vector = |kind| vector_va(base, &layout, kind, layer);
+            layers.push(DraftLayer {
+                input_norm: vector(DFlashVector::PreMixerNorm)?,
+                post_norm: vector(DFlashVector::PreMlpNorm)?,
+                query_norm: vector(DFlashVector::QueryNorm)?,
+                key_norm: vector(DFlashVector::KeyNorm)?,
+                query: plane(DFlashMatrix::Query)?,
+                key: plane(DFlashMatrix::Key)?,
+                value: plane(DFlashMatrix::Value)?,
+                output: plane(DFlashMatrix::Output)?,
+                gate: plane(DFlashMatrix::Gate)?,
+                up: plane(DFlashMatrix::Up)?,
+                down: plane(DFlashMatrix::Down)?,
+                context_key: plane(DFlashMatrix::ContextKey)?,
+                context_value: plane(DFlashMatrix::ContextValue)?,
+                attention: match window {
+                    Some(_) => Program::AttentionFlashGemma4DflashSlidingSeats,
+                    None => Program::AttentionFlashGemma4DflashFullSeats,
+                },
+            });
+        }
+        let context_planes = (0..shape.target_layers.len())
+            .map(|index| q8_plane(&layout, DFlashMatrix::Context, index))
+            .collect::<io::Result<Vec<_>>>()?;
+        let context_norm = vector_va(base, &layout, DFlashVector::ContextNorm, 0)?;
+        let output_norm = vector_va(base, &layout, DFlashVector::OutputNorm, 0)?;
+        let seats = seats.max(1);
+        let blocks = GEMMA4_DRAFT_POSITIONS / BLOCK;
+        // a seat's row reaches its whole window and a block past it (the attention reads one tile past its rows)
+        let geometry = CacheGeometry::new(window.max(BLOCK) + 2 * BLOCK, seats, CACHE_ROW, BLOCK)
+            .map_err(io::Error::other)?;
+        let table = BlockTable::pooled(geometry, blocks.min(geometry_blocks(window, seats)))
+            .map_err(io::Error::other)?;
+        let table_bytes = table.to_le_bytes();
+        let mut table_buffer = device(context, table_bytes.len())?;
+        table_buffer.write(0, &table_bytes)?;
+        let d = shape.model_dim;
+        let rows = DRAFT_REQUESTS * BLOCK;
+        let widest = d.max(shape.hidden_dim).max(shape.query_width());
+        let arena = (blocks + 1) * BLOCK_BYTES;
+        let mut keys = Vec::with_capacity(shape.layers);
+        let mut values = Vec::with_capacity(shape.layers);
+        for _ in 0..shape.layers {
+            keys.push(device(context, arena)?);
+            values.push(device(context, arena)?);
+        }
+        let vocabulary = shape.vocabulary as usize;
+        Ok(Self {
+            runner: DispatchRunner::open_on(context.clone())?,
+            capture: device(context, shape.target_layers.len() * CAPTURE_ROWS * d * 4)?,
+            accumulated: device(context, CAPTURE_ROWS * d * 4)?,
+            part: device(context, CAPTURE_ROWS * d * 4)?,
+            tile: device(context, CAPTURE_ROWS * widest * 2)?,
+            key: device(context, CAPTURE_ROWS * CACHE_ROW * 4)?,
+            value: device(context, CAPTURE_ROWS * CACHE_ROW * 4)?,
+            hidden: device(context, rows * d * 4)?,
+            normed: device(context, rows * d * 4)?,
+            query: device(context, rows * shape.query_width() * 4)?,
+            attended: device(context, rows * shape.query_width() * 4)?,
+            projected: device(context, rows * d * 4)?,
+            gate: device(context, rows * shape.hidden_dim * 4)?,
+            up: device(context, rows * shape.hidden_dim * 4)?,
+            records: host(context, shape.layers * DRAFT_REQUESTS * SEAT_RECORD_BYTES)?,
+            split: device(context, DRAFT_REQUESTS * SPLIT_REGION)?,
+            logits: device(context, DRAFT_REQUESTS * (BLOCK - 1) * vocabulary * 4)?,
+            words: host(context, DRAFT_REQUESTS * BLOCK * 4)?,
+            picks: host(context, DRAFT_REQUESTS * BLOCK * SELECTION_RECORD_BYTES)?,
+            held: vec![None; seats],
+            run_seats: Vec::new(),
+            layers,
+            context: context_planes,
+            context_norm,
+            output_norm,
+            keys,
+            values,
+            table,
+            table_buffer,
+            shape,
+            _image: image,
+        })
+    }
+
+    /// The positions `seat`'s context holds, `None` where it drafts nothing.
+    pub(crate) fn held(&self, seat: usize) -> Option<usize> {
+        self.held.get(seat).copied().flatten()
+    }
+
+    /// **The capture slot of target layer `ordinal`**, where the drafter reads that layer's output: `None` a layer it
+    /// does not read.
+    pub(super) fn tap(&self, ordinal: usize) -> Option<u64> {
+        let index = self
+            .shape
+            .target_layers
+            .iter()
+            .position(|layer| *layer as usize == ordinal)?;
+        Some(self.capture.va() + (index * CAPTURE_ROWS * self.shape.model_dim * 4) as u64)
+    }
+
+    /// **A verify's commit**: `seat` keeps `positions` of its context; what a verify appended past them is written
+    /// over by the rows that come next.
+    pub(crate) fn keep(&mut self, seat: usize, positions: usize) {
+        if let Some(held) = self.held.get_mut(seat)
+            && let Some(at) = *held
+        {
+            *held = Some(at.min(positions));
+        }
+    }
+
+    /// **A seat let go**: its blocks back to the pool, its context gone.
+    pub(crate) fn release(&mut self, seat: usize) {
+        if seat < self.held.len() {
+            self.held[seat] = None;
+            let _ = self.table.release(seat);
+        }
+    }
+
+    /// **The row of `seat`'s table mapped through `positions`**, sent to the card where it moved.
+    fn row(&mut self, seat: usize, positions: usize) -> io::Result<RowVa> {
+        let mapped = self
+            .table
+            .map_and_row(seat, positions)
+            .map_err(io::Error::other)?;
+        if let Some(row) = mapped.to_send() {
+            self.table_buffer.write(mapped.at(), row)?;
+        }
+        Ok(RowVa::mapped(self.table_buffer.va(), &mapped))
+    }
+
+    /// **Appends the rows a wave captured** to their seats' contexts: `runs` are `(seat, first position, rows, row
+    /// of the wave)`, every run's rows one after another in the wave. A run that does not continue its seat's
+    /// context (a gap past what it holds) leaves that seat drafting nothing; a run from position zero starts it.
+    pub(super) fn append(&mut self, runs: &[(usize, usize, usize, usize)]) -> io::Result<()> {
+        let count = runs.iter().map(|run| run.3 + run.2).max().unwrap_or(0);
+        if count == 0 || count > CAPTURE_ROWS {
+            return Ok(());
+        }
+        // the runs whose rows continue their seats, each mapped through its end
+        let mut kept = Vec::with_capacity(runs.len());
+        for &(seat, first, length, row) in runs {
+            if seat >= self.held.len() {
+                continue;
+            }
+            if first == 0 {
+                let _ = self.table.release(seat);
+                self.held[seat] = Some(0);
+            }
+            match self.held[seat] {
+                Some(held) if first <= held => {}
+                _ => {
+                    self.held[seat] = None;
+                    continue;
+                }
+            }
+            match self.row(seat, first + length + BLOCK) {
+                Ok(table_row) => kept.push((seat, first, length, row, table_row)),
+                Err(_) => {
+                    // the pool is dry: this seat drafts nothing until it starts again
+                    self.held[seat] = None;
+                    let _ = self.table.release(seat);
+                }
+            }
+        }
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let d = self.shape.model_dim;
+        let image = self._image.va();
+        // the products run a power of two of whole tiles: the rows past the wave's are rows no one appends
+        let pass = count.next_power_of_two().max(BLOCK);
+        let mut plan = Vec::new();
+        for (index, plane) in self.context.iter().enumerate() {
+            let tap = self.capture.va() + (index * CAPTURE_ROWS * d * 4) as u64;
+            plan.push(half(self.tile.va(), tap, d, pass));
+            let out = if index == 0 {
+                self.accumulated.va()
+            } else {
+                self.part.va()
+            };
+            plan.push(gemm(plane, out, self.tile.va(), image, pass)?);
+            if index > 0 {
+                plan.push(add(self.accumulated.va(), self.part.va(), pass * d));
+            }
+        }
+        plan.push(rms(
+            self.part.va(),
+            self.accumulated.va(),
+            self.context_norm,
+            d,
+            self.shape.epsilon,
+            pass,
+        ));
+        plan.push(half(self.tile.va(), self.part.va(), d, pass));
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            plan.push(gemm(
+                &layer.context_key,
+                self.key.va(),
+                self.tile.va(),
+                image,
+                pass,
+            )?);
+            let mut value = gemm(
+                &layer.context_value,
+                self.value.va(),
+                self.tile.va(),
+                image,
+                pass,
+            )?;
+            value.barrier = false;
+            plan.push(value);
+            for (index, (_, first, length, row, _)) in kept.iter().enumerate() {
+                let mut turn = head_norm_rotary(
+                    self.key.va() + (row * CACHE_ROW * 4) as u64,
+                    layer.key_norm,
+                    self.shape.kv_heads,
+                    *first,
+                    *length,
+                    &self.shape,
+                );
+                turn.barrier = index == 0;
+                plan.push(turn);
+            }
+            for (index, (_, first, length, row, table_row)) in kept.iter().enumerate() {
+                plan.push(Dispatch {
+                    program: Program::KvAppendBatched,
+                    barrier: index == 0,
+                    workgroups: (length * CACHE_ROW / 256) as u32,
+                    arguments: kv_append_arguments(
+                        self.keys[layer_index].va(),
+                        self.values[layer_index].va(),
+                        self.key.va() + (row * CACHE_ROW * 4) as u64,
+                        self.value.va() + (row * CACHE_ROW * 4) as u64,
+                        *first,
+                        0,
+                        *table_row,
+                    ),
+                });
+            }
+        }
+        self.runner.submit(&plan)?;
+        for (seat, first, length, ..) in kept {
+            self.held[seat] = Some(first + length);
+        }
+        Ok(())
+    }
+
+    /// **The draft pass's five layers** over `requests` (`(seat, position)`, each block's rows at `position` on),
+    /// the raw word rows of every block already in [`Self::hidden`]; leaves each block's normalized rows in
+    /// [`Self::normed`] and copies rows `1..=want` of each into [`Self::hidden`] (compacted), for the head.
+    pub(super) fn layers_pass(
+        &mut self,
+        requests: &[(usize, usize)],
+        want: usize,
+    ) -> io::Result<()> {
+        let rows = requests.len() * BLOCK;
+        // the products run a power of two of whole tiles (the blocks past the requests' are rows no one reads)
+        let pass = rows.next_power_of_two();
+        let d = self.shape.model_dim;
+        let qw = self.shape.query_width();
+        let image = self._image.va();
+        let mut placed = Vec::with_capacity(requests.len());
+        for &(seat, position) in requests {
+            placed.push((position, self.row(seat, position + 2 * BLOCK)?));
+        }
+        // the attention's seat records, a layer's after another's
+        let mut records = vec![0_u8; self.layers.len() * requests.len() * SEAT_RECORD_BYTES];
+        for layer in 0..self.layers.len() {
+            let first = layer * requests.len() * SEAT_RECORD_BYTES;
+            for (slot, (position, row)) in placed.iter().enumerate() {
+                let mut arguments = attention_flash_wide_arguments(
+                    self.attended.va() + (slot * BLOCK * qw * 4) as u64,
+                    self.query.va() + (slot * BLOCK * qw * 4) as u64,
+                    self.keys[layer].va(),
+                    self.values[layer].va(),
+                    *position,
+                    0,
+                    BLOCK,
+                    *row,
+                );
+                arguments.push((
+                    SPLIT_ARGUMENT,
+                    self.split.va() + (slot * SPLIT_REGION) as u64,
+                ));
+                let record = &mut records[first + slot * SEAT_RECORD_BYTES..][..SEAT_RECORD_BYTES];
+                for (offset, value) in arguments {
+                    record
+                        .get_mut(offset..offset + 8)
+                        .ok_or_else(|| refused("an attention argument past its seat record"))?
+                        .copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        self.records.write(0, &records)?;
+        let mut plan = Vec::new();
+        for (index, layer) in self.layers.iter().enumerate() {
+            plan.push(rms(
+                self.normed.va(),
+                self.hidden.va(),
+                layer.input_norm,
+                d,
+                self.shape.epsilon,
+                pass,
+            ));
+            plan.push(half(self.tile.va(), self.normed.va(), d, pass));
+            for (at, (plane, output)) in [
+                (&layer.query, self.query.va()),
+                (&layer.key, self.key.va()),
+                (&layer.value, self.value.va()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut product = gemm(plane, output, self.tile.va(), image, pass)?;
+                product.barrier = at == 0;
+                plan.push(product);
+            }
+            for (slot, (position, _)) in placed.iter().enumerate() {
+                let mut query = head_norm_rotary(
+                    self.query.va() + (slot * BLOCK * qw * 4) as u64,
+                    layer.query_norm,
+                    self.shape.heads,
+                    *position,
+                    BLOCK,
+                    &self.shape,
+                );
+                query.barrier = slot == 0;
+                plan.push(query);
+                let mut key = head_norm_rotary(
+                    self.key.va() + (slot * BLOCK * CACHE_ROW * 4) as u64,
+                    layer.key_norm,
+                    self.shape.kv_heads,
+                    *position,
+                    BLOCK,
+                    &self.shape,
+                );
+                key.barrier = false;
+                plan.push(key);
+            }
+            for (slot, (position, row)) in placed.iter().enumerate() {
+                plan.push(Dispatch {
+                    program: Program::KvAppendBatched,
+                    barrier: slot == 0,
+                    workgroups: (BLOCK * CACHE_ROW / 256) as u32,
+                    arguments: kv_append_arguments(
+                        self.keys[index].va(),
+                        self.values[index].va(),
+                        self.key.va() + (slot * BLOCK * CACHE_ROW * 4) as u64,
+                        self.value.va() + (slot * BLOCK * CACHE_ROW * 4) as u64,
+                        *position,
+                        0,
+                        *row,
+                    ),
+                });
+            }
+            plan.push(Dispatch {
+                program: layer.attention,
+                barrier: true,
+                workgroups: (requests.len() << SEAT_SHIFT) as u32,
+                arguments: vec![(
+                    0,
+                    self.records.va() + (index * requests.len() * SEAT_RECORD_BYTES) as u64,
+                )],
+            });
+            plan.push(half(self.tile.va(), self.attended.va(), qw, pass));
+            plan.push(gemm(
+                &layer.output,
+                self.projected.va(),
+                self.tile.va(),
+                image,
+                pass,
+            )?);
+            plan.push(add(self.hidden.va(), self.projected.va(), pass * d));
+            plan.push(rms(
+                self.normed.va(),
+                self.hidden.va(),
+                layer.post_norm,
+                d,
+                self.shape.epsilon,
+                pass,
+            ));
+            plan.push(half(self.tile.va(), self.normed.va(), d, pass));
+            plan.push(gemm(
+                &layer.gate,
+                self.gate.va(),
+                self.tile.va(),
+                image,
+                pass,
+            )?);
+            let mut up = gemm(&layer.up, self.up.va(), self.tile.va(), image, pass)?;
+            up.barrier = false;
+            plan.push(up);
+            plan.push(silu(
+                self.tile.va(),
+                self.gate.va(),
+                self.up.va(),
+                self.shape.hidden_dim,
+                pass,
+            ));
+            plan.push(gemm(
+                &layer.down,
+                self.projected.va(),
+                self.tile.va(),
+                image,
+                pass,
+            )?);
+            plan.push(add(self.hidden.va(), self.projected.va(), pass * d));
+        }
+        plan.push(rms(
+            self.normed.va(),
+            self.hidden.va(),
+            self.output_norm,
+            d,
+            self.shape.epsilon,
+            pass,
+        ));
+        // the proposal rows each block's reader reads, side by side, into the hidden rows (free once read)
+        let row_bytes = d * 4;
+        for slot in 0..requests.len() {
+            let mut moved = copy(
+                self.hidden.va() + (slot * want * row_bytes) as u64,
+                self.normed.va() + ((slot * BLOCK + 1) * row_bytes) as u64,
+                want * row_bytes,
+            );
+            moved.barrier = slot == 0;
+            plan.push(moved);
+        }
+        self.runner.submit(&plan)?;
+        Ok(())
+    }
+}
+
+/// The blocks a pool over `seats` whole windows of `window` positions could address: the pool is never cut past it.
+fn geometry_blocks(window: usize, seats: usize) -> usize {
+    seats.saturating_mul((window.max(BLOCK) + 2 * BLOCK).div_ceil(BLOCK) + 1)
+}
+
+impl Gemma4Engine {
+    /// **Attaches the drafter** to this program: every later wave captures its layers and appends its rows.
+    pub(crate) fn attach_dflash(&mut self, drafter: Box<Gemma4Drafter>) -> io::Result<()> {
+        if self.ranks > 1 || self.skip_from.is_some() {
+            return Err(refused(
+                "Gemma 4's drafter drafts beside a model whole on its card with no shared-key layers",
+            ));
+        }
+        if drafter.shape.model_dim != self.figures.hidden
+            || drafter.shape.vocabulary as usize != self.figures.vocabulary
+            || drafter
+                .shape
+                .target_layers
+                .iter()
+                .any(|layer| *layer as usize >= self.layers.len())
+        {
+            return Err(refused(
+                "the drafter's width, vocabulary or captured layers are not this model's",
+            ));
+        }
+        self.dflash = Some(drafter);
+        Ok(())
+    }
+
+    /// **Names the seats of the step about to run**, run by run, for the drafter's append of its waves.
+    pub(crate) fn name_run_seats(&mut self, seats: Vec<usize>) {
+        if let Some(drafter) = self.dflash.as_mut() {
+            drafter.run_seats = seats;
+        }
+    }
+
+    /// The drafter, taken back.
+    pub(crate) fn detach_dflash(&mut self) -> Option<Box<Gemma4Drafter>> {
+        self.dflash.take()
+    }
+
+    pub(crate) fn dflash(&self) -> Option<&Gemma4Drafter> {
+        self.dflash.as_deref()
+    }
+
+    pub(crate) fn dflash_mut(&mut self) -> Option<&mut Gemma4Drafter> {
+        self.dflash.as_deref_mut()
+    }
+
+    /// **The capture of target layer `ordinal`'s output**, queued in the wave behind it: the wave's `rows` rows of
+    /// the residual, copied to the drafter's slot of the layer. Nothing where no drafter reads the layer.
+    pub(super) fn capture_layer(
+        &mut self,
+        ordinal: usize,
+        state: u64,
+        rows: usize,
+    ) -> io::Result<()> {
+        let Some(slot) = self
+            .dflash
+            .as_ref()
+            .and_then(|drafter| drafter.tap(ordinal))
+        else {
+            return Ok(());
+        };
+        if rows > CAPTURE_ROWS {
+            return Ok(());
+        }
+        self.dense(&copy(slot, state, rows * self.figures.hidden * 4))
+    }
+
+    /// **The drafter's append of the wave that just ran**: each run's rows of `wave` (`(run, position, token)`) at
+    /// their seat. A step whose seats the dense engine did not name appends nothing.
+    pub(super) fn append_wave(&mut self, wave: &[(usize, usize, u32)]) -> io::Result<()> {
+        let Some(drafter) = self.dflash.as_mut() else {
+            return Ok(());
+        };
+        let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (row, (run, position, _)) in wave.iter().enumerate() {
+            let Some(seat) = drafter.run_seats.get(*run).copied() else {
+                return Ok(());
+            };
+            match runs.last_mut() {
+                Some((held, first, length, _))
+                    if *held == seat && *first + *length == *position =>
+                {
+                    *length += 1
+                }
+                _ => runs.push((seat, *position, 1, row)),
+            }
+        }
+        drafter.append(&runs)
+    }
+
+    /// **One draft pass** over `requests` (`(seat, position, anchor)`): up to `want` proposals each, the empty answer
+    /// for a seat whose context does not stand at `position`.
+    pub(crate) fn draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+    ) -> io::Result<Vec<Vec<u32>>> {
+        let want = want.clamp(1, BLOCK - 1);
+        let Some(drafter) = self.dflash.as_ref() else {
+            return Err(refused("no drafter is attached to this Gemma 4 program"));
+        };
+        let drafting: Vec<(usize, usize, u32)> = requests
+            .iter()
+            .copied()
+            .filter(|(seat, position, _)| drafter.held(*seat) == Some(*position))
+            .take(DRAFT_REQUESTS)
+            .collect();
+        if drafting.is_empty() {
+            return Ok(vec![Vec::new(); requests.len()]);
+        }
+        let mask = drafter.shape.mask_token;
+        let hidden_rows = drafter.hidden.va();
+        let (logits, words, picks) = (drafter.logits.va(), drafter.words.va(), drafter.picks.va());
+        let hidden = self.figures.hidden;
+        let vocabulary = self.figures.vocabulary;
+        // the block's raw word rows, through the target's gather with no scale
+        let mut tokens = Vec::with_capacity(drafting.len() * BLOCK);
+        for (_, _, anchor) in &drafting {
+            tokens.push(*anchor);
+            tokens.extend(std::iter::repeat_n(mask, BLOCK - 1));
+        }
+        if tokens.iter().any(|token| *token as usize >= vocabulary) {
+            return Err(refused("a draft token past the word table"));
+        }
+        self.scratch
+            .tokens
+            .write(0, &super::words(&tokens, u32::to_le_bytes))?;
+        let ids = self.scratch.tokens.va();
+        if self.embedding.kind == Kind::Bf16 {
+            self.dense(&Dispatch {
+                program: Program::EmbedGatherBf16,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: crate::kernels::qwen::embed_arguments(
+                    hidden_rows,
+                    self.weights.card + self.embedding.offset,
+                    ids,
+                    hidden,
+                    self.embedding.row_bytes() as usize,
+                ),
+            })?;
+        } else {
+            let args = super::GatherArguments::new(
+                hidden_rows,
+                self.weights.card + self.embedding.offset,
+                ids,
+                &tokens,
+                vocabulary as u64,
+                hidden as u64,
+                1.0,
+            )
+            .and_then(|args| {
+                if self.embedding.interleaves() {
+                    args.interleaved()
+                } else {
+                    Ok(args)
+                }
+            })
+            .map_err(super::argument)?;
+            self.push(
+                super::Gemma4Kernel::Gather,
+                args.workgroups(),
+                &args.kernarg(),
+            )?;
+        }
+        self.flush(None)?;
+        let placed: Vec<(usize, usize)> = drafting
+            .iter()
+            .map(|(seat, position, _)| (*seat, *position))
+            .collect();
+        self.dflash
+            .as_mut()
+            .ok_or_else(|| refused("the drafter left its program"))?
+            .layers_pass(&placed, want)?;
+        // the proposal rows through the tied head, an argmax a row
+        let read = drafting.len() * want;
+        self.tile(hidden_rows, read, hidden)?;
+        let embedding = self.embedding;
+        self.product(embedding, logits, read)?;
+        for row in 0..read {
+            let (kernel, block) = super::dense_entry(&Dispatch {
+                program: Program::F32ArgmaxPick,
+                workgroups: 1,
+                barrier: true,
+                arguments: crate::kernels::qwen::argmax_pick_arguments(
+                    words + (row * 4) as u64,
+                    logits + (row * vocabulary * 4) as u64,
+                    vocabulary,
+                    picks + (row * SELECTION_RECORD_BYTES) as u64,
+                ),
+            })?;
+            if row == 0 {
+                self.push(kernel, 1, &block)?;
+            } else {
+                self.runner.push_beside(kernel, 1, &block)?;
+            }
+        }
+        self.flush(None)?;
+        let mut bytes = vec![0_u8; read * 4];
+        self.dflash
+            .as_ref()
+            .ok_or_else(|| refused("the drafter left its program"))?
+            .words
+            .read(0, &mut bytes)?;
+        let picked: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let mut answers = vec![Vec::new(); requests.len()];
+        for (slot, (seat, position, _)) in drafting.iter().enumerate() {
+            if let Some(index) = requests
+                .iter()
+                .position(|(asked, at, _)| asked == seat && at == position)
+            {
+                answers[index] = picked[slot * want..(slot + 1) * want].to_vec();
+            }
+        }
+        Ok(answers)
+    }
+}

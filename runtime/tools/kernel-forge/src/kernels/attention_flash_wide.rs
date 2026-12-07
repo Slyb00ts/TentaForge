@@ -388,6 +388,59 @@ pub const fn dspine_seat_shift(heads: usize) -> u32 {
     (heads * DSPINE_KEY_SPLITS).trailing_zeros()
 }
 
+/// **Workgroups Gemma 4 31B's DFlash drafter's attention cuts each head's key walk into**: sixty-four
+/// heads already make 512 workgroups of a block at eight splits, a sliding window of 2,048 keys is 256
+/// keys a split, and the full layer's walk over a long context is shared by as many.
+pub const GEMMA4_DFLASH_KEY_SPLITS: usize = 8;
+
+/// **Gemma 4 31B's DFlash drafter's sliding attention** (`z-lab/gemma-4-31B-it-DFlash`, layers 0 to 3,
+/// ADR-0016 amendment of 2026-12-07): sixty-four heads of one hundred and twenty-eight over eight key
+/// heads, **causal** (a block row sees the drafter context and the block's rows up to its own) within the
+/// publisher's sliding window of 2,048: a key at most 2,047 positions behind its query. Scores scaled by
+/// one over the square root of the head width.
+const GEMMA4_DFLASH_SLIDING: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 8192,
+    group: 8,
+    heads: 64,
+    kv_stride: KV_STRIDE,
+    causal: true,
+    radius: Some(2047),
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: GEMMA4_DFLASH_KEY_SPLITS,
+    grid: false,
+    seat_tiles: 1,
+    walk: None,
+    tile_out: false,
+};
+
+/// **The same drafter's full attention** (layer 4): no causal mask and no window, every query of the
+/// block over the seat's whole drafter context and every row of the block.
+const GEMMA4_DFLASH_FULL: Geometry = Geometry {
+    causal: false,
+    radius: None,
+    ..GEMMA4_DFLASH_SLIDING
+};
+
+/// Workgroups one seat of the all-seats Gemma 4 DFlash attention takes, as a shift: a block of sixteen
+/// rows, sixty-four heads and [`GEMMA4_DFLASH_KEY_SPLITS`] splits.
+pub const GEMMA4_DFLASH_SEAT_SHIFT: u32 = 9;
+const _: () = assert!(1 << GEMMA4_DFLASH_SEAT_SHIFT == 64 * GEMMA4_DFLASH_KEY_SPLITS);
+const _: () = assert!(GEMMA4_DFLASH_SEAT_SHIFT == GEMMA4_DFLASH_SLIDING.seat_shift());
+const _: () = assert!(GEMMA4_DFLASH_SEAT_SHIFT == GEMMA4_DFLASH_FULL.seat_shift());
+
+/// Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft in one dispatch.
+pub fn write_gemma4_dflash_sliding_seats() -> String {
+    emit_with(GEMMA4_DFLASH_SLIDING, false, true)
+}
+
+/// Gemma 4 31B's DFlash drafter's full block attention over every seat of a draft in one dispatch.
+pub fn write_gemma4_dflash_full_seats() -> String {
+    emit_with(GEMMA4_DFLASH_FULL, false, true)
+}
+
 const GEMMA_SLIDING: Geometry = Geometry {
     head_dim: 256,
     query_stride: 1024,
@@ -1067,6 +1120,23 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             &format!(
                 "Project-owned gfx1201 causal grouped-query prompt attention over one sequence slice of a tensor-parallel grid (ADR-0049 S24-8): {HEADS} heads of two hundred and fifty-six elements over {} key heads, six query heads to a key head, a cache row of {KV_ROW}, on half-precision matrix instructions. The card's cache holds every s-th block of the seat, compacted: the walk reads the slice's table entry by entry while the causal bound and the walk's end read each tile's true position, 16 * (c + i * s). Each query's record is its unnormalized accumulator, then its running maximum and total, for the merge across the slices.",
                 HEADS / GROUP
+            ),
+        )
+    } else if HEAD_DIM == 128 && HEADS == 64 && seats {
+        Source::new(
+            if CAUSAL {
+                "attention_flash_gemma4_dflash_sliding_seats_gfx1201_v1.s"
+            } else {
+                "attention_flash_gemma4_dflash_full_seats_gfx1201_v1.s"
+            },
+            &format!(
+                "Project-owned gfx1201 block attention of Gemma 4 31B's DFlash drafter over every seat of a draft in one dispatch: sixty-four heads of one hundred and twenty-eight elements over eight key heads, {}, the walk cut into {} splits folded in split order, scores scaled by one over the square root of the head width, a half-precision drafter cache row of {KV_ROW} through the seat's block table. A prologue reads each workgroup's seat record (the arguments a dispatch of that seat alone carries), so a seat's rows are the bits they are alone.",
+                if CAUSAL {
+                    "causal, every query of the block over the seat's drafter context and the block's rows up to its own, a key at most 2047 positions behind its query"
+                } else {
+                    "no mask, every query of the block over the seat's whole drafter context and every row of the block"
+                },
+                geometry.key_splits
             ),
         )
     } else if HEAD_DIM == 128 && CAUSAL && radius.is_some() && seats && HEADS != 32 {

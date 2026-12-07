@@ -9366,6 +9366,7 @@ mod tests {
             radius: 0,
             vocabulary: 8,
             selector: None,
+            windows: Vec::new(),
         };
         let ask = tenta_pool_runtime::deep_queue::DiskStoreAsk {
             bytes: 8_500,
@@ -17821,6 +17822,7 @@ mod tests {
             radius: 0,
             vocabulary: 8,
             selector: None,
+            windows: Vec::new(),
         };
         let mut served = served(2, 8, 16);
         let row = served.row_bytes();

@@ -48,6 +48,8 @@ mod attention_flash_fp8_keys_fp8_values_h12;
 mod attention_flash_fp8_keys_fp8_values_h16;
 mod attention_flash_fp8_keys_fp8_values_h4;
 mod attention_flash_fp8_keys_fp8_values_h8;
+mod attention_flash_gemma4_dflash_full_seats;
+mod attention_flash_gemma4_dflash_sliding_seats;
 mod attention_flash_gemma_full;
 mod attention_flash_gemma_sliding;
 mod attention_flash_h12;
@@ -734,6 +736,8 @@ pub enum Instruction {
     AttentionFlashDspineProgram,
     AttentionFlashDspineSeatsProgram,
     AttentionFlashDspineSeatsH16Program,
+    AttentionFlashGemma4DflashSlidingSeatsProgram,
+    AttentionFlashGemma4DflashFullSeatsProgram,
     AttentionFlashDspineSeatsH8Program,
     DspineRowScaleProgram,
     DspineMessageProgram,
@@ -7368,6 +7372,14 @@ impl Emitter {
                 output.extend_from_slice(&attention_flash_dspine_seats_h16::program());
                 return Ok(());
             }
+            Instruction::AttentionFlashGemma4DflashSlidingSeatsProgram => {
+                output.extend_from_slice(&attention_flash_gemma4_dflash_sliding_seats::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashGemma4DflashFullSeatsProgram => {
+                output.extend_from_slice(&attention_flash_gemma4_dflash_full_seats::program());
+                return Ok(());
+            }
             Instruction::AttentionFlashDspineSeatsH8Program => {
                 output.extend_from_slice(&attention_flash_dspine_seats_h8::program());
                 return Ok(());
@@ -8881,6 +8893,20 @@ impl Emitter {
         object::build_attention_flash_dspine_seats_h16(self)
     }
 
+    /// Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft.
+    pub fn emit_attention_flash_gemma4_dflash_sliding_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash_sliding_seats(self)
+    }
+
+    /// Gemma 4 31B's DFlash drafter's full block attention over every seat of a draft.
+    pub fn emit_attention_flash_gemma4_dflash_full_seats(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_gemma4_dflash_full_seats(self)
+    }
+
     pub fn emit_attention_flash_dspine_seats_h8(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_dspine_seats_h8(self)
     }
@@ -10344,6 +10370,14 @@ fn attention_flash_dspine_seats_program() -> [Instruction; 1] {
 
 fn attention_flash_dspine_seats_h16_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashDspineSeatsH16Program]
+}
+
+fn attention_flash_gemma4_dflash_sliding_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4DflashSlidingSeatsProgram]
+}
+
+fn attention_flash_gemma4_dflash_full_seats_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashGemma4DflashFullSeatsProgram]
 }
 
 fn attention_flash_dspine_seats_h8_program() -> [Instruction; 1] {

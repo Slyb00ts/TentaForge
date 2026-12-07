@@ -104,7 +104,25 @@ pub fn dflash_drafter_device_bytes(
     // The prompt pass the drafter's load plans (ABI 22), its target's.
     append_rows: usize,
 ) -> std::io::Result<u64> {
+    if shape.has_layer_windows() {
+        return gemma4_dflash_device_bytes(shape);
+    }
     crate::kernels::dflash::DFlashDrafter::device_bytes(shape, seats, append_rows)
+}
+
+/// **The device bytes Gemma 4's DFlash drafter takes** (a shape whose layers attend under their own windows, ADR-0016
+/// amendment of 2026-12-07): its image's card part and every buffer it allocates, its context pool included (a fixed
+/// pool of `GEMMA4_DRAFT_POSITIONS` positions over every seat, whatever the seats).
+fn gemma4_dflash_device_bytes(
+    shape: &tenta_execution_artifact::DFlashShape,
+) -> std::io::Result<u64> {
+    let layout = tenta_execution_artifact::DFlashLayout::of(shape).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    Ok(
+        crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64)
+            + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(shape),
+    )
 }
 
 /// **The device bytes this backend's DSpine drafter takes beside a target of `seats` seats**
@@ -137,6 +155,10 @@ pub fn dflash_drafter_one_budget_bytes(
     append_rows: usize,
 ) -> std::io::Result<(u64, u64)> {
     use crate::kernels::dflash::DFlashDrafter;
+    // Gemma 4's drafter holds its own context pool and no ring of the budget
+    if shape.has_layer_windows() {
+        return Ok((gemma4_dflash_device_bytes(shape)?, 0));
+    }
     Ok((
         DFlashDrafter::device_bytes_in(
             shape,

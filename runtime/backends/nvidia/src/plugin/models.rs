@@ -2494,7 +2494,7 @@ impl Models {
         Ok(DrafterChange::Attach {
             served,
             link: (model, drafter.model.0.raw),
-            lent,
+            lent: Box::new(lent),
         })
     }
 
@@ -2764,7 +2764,7 @@ enum DrafterChange {
     Attach {
         served: SharedServed,
         link: (u64, u64),
-        lent: LentDrafter,
+        lent: Box<LentDrafter>,
     },
 }
 
@@ -2897,7 +2897,7 @@ pub(crate) fn attach_drafter(
             Ok(())
         }
         DrafterChange::Attach { served, link, lent } => {
-            attach_lent(state(), link, lent, |shape, image| {
+            attach_lent(state(), link, *lent, |shape, image| {
                 served.with(|served| served.attach_drafter(shape, image))
             })
         }
@@ -3741,6 +3741,7 @@ mod tests {
             epsilon: 1e-6,
             conv_group: 16,
             radius: 16,
+            windows: Vec::new(),
             vocabulary: 1000,
             selector: None,
         };

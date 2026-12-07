@@ -4887,6 +4887,12 @@ impl AmdBackend {
                     owner.drafter = Some(returned);
                 }
             }
+            (resident::DetachedDrafter::Gemma4(returned), Some(previous)) => {
+                if let Some(owner) = self.drafters.get_mut(&previous) {
+                    owner.gemma4 = Some(returned);
+                }
+            }
+            (resident::DetachedDrafter::Gemma4(_), None) => {}
             (resident::DetachedDrafter::SplitKept, Some(previous))
                 if self.drafters.contains_key(&previous) =>
             {
@@ -7812,6 +7818,7 @@ fn lend_dspine(
             snapshot: ContentHashRepr::ZERO,
             shape: resident::ResidentDrafterShape::DSpine(image.shape.clone()),
             drafter: Some(Box::new(crate::kernels::drafter::Drafter::DSpine(drafter))),
+            gemma4: None,
         },
     );
     let device = DeviceHandle::new(record.0, generation);

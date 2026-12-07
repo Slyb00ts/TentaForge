@@ -153,6 +153,17 @@ fn shape_of(config: &DFlashConfig) -> DFlashShape {
         radius: (config.sliding_window / 2) as usize,
         vocabulary: config.vocab_size,
         selector: None,
+        // a causal sliding layer of window `w` sees the `w - 1` positions behind its query; a layer beside one with
+        // no window of its own attends without a mask over the whole context
+        windows: if config.has_causal_windows() {
+            config
+                .causal_windows
+                .iter()
+                .map(|window| window.map(|window| window.saturating_sub(1) as usize))
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -187,25 +198,10 @@ fn refuse_dspine(config: &[u8]) -> ServingResult<()> {
     Ok(())
 }
 
-/// **A drafter whose layers attend causally under their own windows is refused by name** (z-lab's Gemma 4 31B
-/// drafter, `zlab-gemma-4-31b-it-dflash`): [`DFlashShape`] states one non-causal radius for every layer, so the image
-/// of such a drafter would compute another attention than its publisher's. No backend's drafter computes these layers
-/// yet (`evidence/TF-P02-104/gemma4-dflash-drafter-host-20261207.md`).
-pub(crate) fn refuse_causal_windows(config: &DFlashConfig) -> ServingResult<()> {
-    if config.has_causal_windows() {
-        return Err(refused(
-            "the drafter's sliding layers attend causally under their own window, which no backend's \
-             drafter computes yet (z-lab's Gemma 4 drafter, ADR-0016 amendment of 2026-12-07)",
-        ));
-    }
-    Ok(())
-}
-
 /// **The shape of a drafter from its `config.json`**, either export.
 pub fn shape_of_config(config: &[u8]) -> ServingResult<DFlashShape> {
     refuse_dspine(config)?;
     if let Ok(config) = tenta_model_formats::read_plain_dflash_config(config) {
-        refuse_causal_windows(&config)?;
         Ok(shape_of(&config))
     } else if is_dflash2_config(config) {
         let config = read_dflash2_config(config).map_err(|error| refused(error.to_string()))?;
@@ -333,7 +329,6 @@ impl DFlashImage {
     pub fn convert_plain(config: &[u8], weights: &[u8], threads: usize) -> ServingResult<Self> {
         let config = tenta_model_formats::read_plain_dflash_config(config)
             .map_err(|error| refused(error.to_string()))?;
-        refuse_causal_windows(&config)?;
         let shape = shape_of(&config);
         let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
         let source = DFlashSource::read(weights).map_err(|error| refused(error.to_string()))?;
@@ -1705,6 +1700,7 @@ mod dflash_load_tests {
             radius: 2047,
             vocabulary: 1000,
             selector: None,
+            windows: Vec::new(),
         }
     }
 
@@ -1885,13 +1881,11 @@ mod plain_dflash_conversion_tests {
         (scale * f32::from(code), scale)
     }
 
-    /// **A published DFlash drafter converts to an image with no convolution and every weight within
-    /// half a `Q8_0` step of its BF16 value**, its context key and value the layer's own key and
-    /// value, its vectors widened exactly, and its shape reading as a drafter without convolutions.
-    /// **A drafter whose sliding layers attend causally is refused by name, its shape and its conversion alike**
-    /// (z-lab's Gemma 4 drafter's layer kinds over the small drafter above): no image computes those layers yet.
+    /// **A drafter whose sliding layers attend causally carries each layer's window into its shape and
+    /// image** (z-lab's Gemma 4 drafter's layer kinds over the small drafter above): the sliding layer a
+    /// causal radius of its window less one, the full layer none, and the image converts.
     #[test]
-    fn a_drafter_with_causal_sliding_layers_is_refused_by_name() {
+    fn a_drafter_with_causal_sliding_layers_carries_its_windows() {
         let config = CONFIG
             .replacen(
                 "\"sliding_window\":null",
@@ -1899,19 +1893,22 @@ mod plain_dflash_conversion_tests {
                 1,
             )
             .replacen("\"use_sliding_window\":false", "\"use_sliding_window\":true", 1);
-        assert!(tenta_model_formats::read_plain_dflash_config(config.as_bytes()).is_ok());
-        let named = |result: ServingResult<()>| {
-            let text = result.expect_err("refused").to_string();
-            assert!(
-                text.contains("attend causally under their own window"),
-                "{text}"
-            );
-        };
-        named(shape_of_config(config.as_bytes()).map(drop));
-        named(DFlashImage::convert_published(config.as_bytes(), &safetensors(), 1).map(drop));
-        assert!(shape_of_config(CONFIG.as_bytes()).is_ok());
+        let shape = shape_of_config(config.as_bytes()).expect("shape");
+        assert_eq!(shape.windows, vec![Some(2047), None]);
+        let image = DFlashImage::convert_published(config.as_bytes(), &safetensors(), 1)
+            .expect("converted");
+        assert_eq!(image.shape.windows, shape.windows);
+        assert!(
+            shape_of_config(CONFIG.as_bytes())
+                .expect("shape")
+                .windows
+                .is_empty()
+        );
     }
 
+    /// **A published DFlash drafter converts to an image with no convolution and every weight within
+    /// half a `Q8_0` step of its BF16 value**, its context key and value the layer's own key and
+    /// value, its vectors widened exactly, and its shape reading as a drafter without convolutions.
     #[test]
     fn a_published_dflash_drafter_converts_without_convolutions() {
         let weights = safetensors();

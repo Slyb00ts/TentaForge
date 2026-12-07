@@ -372,7 +372,7 @@ fn with_stride(mut dispatch: Dispatch, stride: usize) -> Dispatch {
 }
 
 /// The gated activation over `width` columns of `rows`, into the tile at `output`.
-fn silu(output: u64, gate: u64, up: u64, width: usize, rows: usize) -> Dispatch {
+pub(crate) fn silu(output: u64, gate: u64, up: u64, width: usize, rows: usize) -> Dispatch {
     Dispatch {
         barrier: true,
         program: Program::SiluHalf,
@@ -1019,7 +1019,11 @@ pub struct DFlashDrafter {
     negative_zero: MemoryBuffer,
 }
 
-fn q8_plane(layout: &DFlashLayout, kind: DFlashMatrix, index: usize) -> io::Result<Plane> {
+pub(crate) fn q8_plane(
+    layout: &DFlashLayout,
+    kind: DFlashMatrix,
+    index: usize,
+) -> io::Result<Plane> {
     let placed = layout
         .placed_matrix(kind, index)
         .map_err(|error| refused(error.to_string()))?;
@@ -1037,7 +1041,7 @@ fn q8_plane(layout: &DFlashLayout, kind: DFlashMatrix, index: usize) -> io::Resu
     })
 }
 
-fn vector_va(
+pub(crate) fn vector_va(
     base: u64,
     layout: &DFlashLayout,
     kind: DFlashVector,
@@ -1050,7 +1054,7 @@ fn vector_va(
 }
 
 /// A tile of `rows` half-precision rows `columns` wide: whole groups of sixteen.
-fn tile_bytes(rows: usize, columns: usize) -> u64 {
+pub(crate) fn tile_bytes(rows: usize, columns: usize) -> u64 {
     (rows.next_multiple_of(16) * columns * 2) as u64
 }
 
@@ -1353,6 +1357,12 @@ impl DFlashDrafter {
         mode: RingMode,
     ) -> io::Result<Self> {
         let layout = DFlashLayout::of(&shape).map_err(|error| refused(error.to_string()))?;
+        if shape.has_layer_windows() {
+            return Err(refused(
+                "the drafter's layers attend under their own windows: the mixed engine's drafter \
+                 computes one unmasked radius (Gemma 4's drafter drafts on its own engine)",
+            ));
+        }
         if shape.kv_width() != CACHE_ROW || shape.head_dim != 128 || shape.heads != 32 {
             return Err(refused(
                 "the drafter's attention programs are compiled for 32 heads of 128 over 8",
@@ -3564,7 +3574,7 @@ fn candidate_scores(weighted: &[f32], codes: &[f32], values: &[f32]) -> [f32; SE
     scores
 }
 
-fn gemm(
+pub(crate) fn gemm(
     plane: &Plane,
     output: u64,
     activation: u64,
@@ -3584,7 +3594,7 @@ fn gemm(
     })
 }
 
-fn half(output: u64, input: u64, width: usize, count: usize) -> Dispatch {
+pub(crate) fn half(output: u64, input: u64, width: usize, count: usize) -> Dispatch {
     Dispatch {
         barrier: true,
         program: if count == 1 {
@@ -3603,7 +3613,7 @@ fn half(output: u64, input: u64, width: usize, count: usize) -> Dispatch {
 
 /// A flat copy of `bytes` (a whole number of sixteen-byte quads) from `source` to `destination`;
 /// the two may overlap only with the destination first, which is how a window slides.
-fn copy(destination: u64, source: u64, bytes: usize) -> Dispatch {
+pub(crate) fn copy(destination: u64, source: u64, bytes: usize) -> Dispatch {
     let quads = bytes / 16;
     Dispatch {
         program: Program::CopyFlat,
@@ -3636,7 +3646,7 @@ fn host(context: &NativeContext, bytes: u64) -> io::Result<MemoryBuffer> {
     Ok(buffer)
 }
 
-fn add(output: u64, addend: u64, elements: usize) -> Dispatch {
+pub(crate) fn add(output: u64, addend: u64, elements: usize) -> Dispatch {
     Dispatch {
         program: Program::Elementwise,
         barrier: true,
@@ -3645,7 +3655,14 @@ fn add(output: u64, addend: u64, elements: usize) -> Dispatch {
     }
 }
 
-fn rms(output: u64, input: u64, weight: u64, width: usize, epsilon: f32, rows: usize) -> Dispatch {
+pub(crate) fn rms(
+    output: u64,
+    input: u64,
+    weight: u64,
+    width: usize,
+    epsilon: f32,
+    rows: usize,
+) -> Dispatch {
     Dispatch {
         program: Program::RmsRow,
         barrier: true,
@@ -3813,7 +3830,7 @@ fn folds_conversion(norm: &Dispatch, half: &Dispatch) -> bool {
         && half.workgroups as usize == (rows / 16) << shift
 }
 
-fn head_norm_rotary(
+pub(crate) fn head_norm_rotary(
     rows_va: u64,
     weight: u64,
     heads: usize,
@@ -3916,6 +3933,7 @@ mod dflash_plan_tests {
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         };
         assert_eq!(DFlashDrafter::host_bytes(&plain).expect("a layout"), 0);
         let dflash2 = DFlashShape {
@@ -3964,6 +3982,7 @@ mod dflash_plan_tests {
                 rank: 256,
                 top_k: SELECTOR_TOP_K,
             }),
+            windows: Vec::new(),
         };
         // the pair's FP8 prompt mode appends passes of 2,048 rows: its load holds every buffer but the
         // append's rows, which the pair's drafter card allocates at attach (owner decision of
@@ -5364,6 +5383,7 @@ mod negative_zero_tests {
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         };
         let (buffers, _) =
             DrafterBuffers::of(&shape, 8, 2_048, 8, RingMode::Buffers).expect("the buffers");
@@ -5394,6 +5414,7 @@ mod negative_zero_tests {
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         };
         let bytes = |seats: usize| {
             let (buffers, _) = DrafterBuffers::of(
@@ -5450,6 +5471,7 @@ mod negative_zero_tests {
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         };
         let (buffers, _) =
             DrafterBuffers::of(&shape, 16, 2_048, 16, RingMode::Buffers).expect("the buffers");

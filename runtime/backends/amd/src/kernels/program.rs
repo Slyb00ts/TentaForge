@@ -114,11 +114,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// tensor group's shares over that cache (the append, the prompt attention, the fused step and the rows reader
 /// at one to four key heads) 243 in a hundred and thirty-seven, and the three `Q4_0` and three `F16` products (Gemma 4)
 /// 249 in a hundred and forty-one, and the lone decode row's two `Q4_K` products (plan role 23) 251 in a hundred and
-/// forty-two.
+/// forty-two, and Gemma 4 31B's DFlash drafter's sliding and full block attentions over every seat 253 in a
+/// hundred and forty-three.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 142 * 65_536;
+pub const CODE_BYTES: u64 = 143 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -399,6 +400,12 @@ pub enum Program {
     AttentionFlashDspineSeatsH16,
     /// The same over one rank's eight heads of a group of four.
     AttentionFlashDspineSeatsH8,
+    /// **Gemma 4 31B's DFlash drafter's sliding block attention over every seat of a draft** (ADR-0016
+    /// amendment of 2026-12-07): sixty-four heads of 128 over eight key heads, causal within 2,047
+    /// positions behind the query.
+    AttentionFlashGemma4DflashSlidingSeats,
+    /// The same drafter's full block attention: no mask, the seat's whole drafter context.
+    AttentionFlashGemma4DflashFullSeats,
     /// **The DSpine code bridge's normalization** (TF-P02-104 S3): one row a workgroup, `out = x *
     /// scale / (norm + eps)` with `norm = sqrt(max(sum x^2 * inverse, FLT_MIN))` kept a row.
     DspineRowScale,
@@ -843,7 +850,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 252;
+    pub const COUNT: usize = 254;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -916,6 +923,8 @@ impl Program {
         Self::AttentionFlashDspine,
         Self::AttentionFlashDspineSeats,
         Self::AttentionFlashDspineSeatsH16,
+        Self::AttentionFlashGemma4DflashSlidingSeats,
+        Self::AttentionFlashGemma4DflashFullSeats,
         Self::AttentionFlashDspineSeatsH8,
         Self::DspineRowScale,
         Self::DspineMessage,
@@ -1201,6 +1210,12 @@ impl Program {
             Self::AttentionFlashDspine => "emit_attention_flash_dspine",
             Self::AttentionFlashDspineSeats => "emit_attention_flash_dspine_seats",
             Self::AttentionFlashDspineSeatsH16 => "emit_attention_flash_dspine_seats_h16",
+            Self::AttentionFlashGemma4DflashSlidingSeats => {
+                "emit_attention_flash_gemma4_dflash_sliding_seats"
+            }
+            Self::AttentionFlashGemma4DflashFullSeats => {
+                "emit_attention_flash_gemma4_dflash_full_seats"
+            }
             Self::AttentionFlashDspineSeatsH8 => "emit_attention_flash_dspine_seats_h8",
             Self::DspineRowScale => "emit_dspine_row_scale",
             Self::DspineMessage => "emit_dspine_message",
@@ -1483,6 +1498,12 @@ impl Program {
             Self::AttentionFlashDspine => emitter.emit_attention_flash_dspine(),
             Self::AttentionFlashDspineSeats => emitter.emit_attention_flash_dspine_seats(),
             Self::AttentionFlashDspineSeatsH16 => emitter.emit_attention_flash_dspine_seats_h16(),
+            Self::AttentionFlashGemma4DflashSlidingSeats => {
+                emitter.emit_attention_flash_gemma4_dflash_sliding_seats()
+            }
+            Self::AttentionFlashGemma4DflashFullSeats => {
+                emitter.emit_attention_flash_gemma4_dflash_full_seats()
+            }
             Self::AttentionFlashDspineSeatsH8 => emitter.emit_attention_flash_dspine_seats_h8(),
             Self::DspineRowScale => emitter.emit_dspine_row_scale(),
             Self::DspineMessage => emitter.emit_dspine_message(),
@@ -1770,6 +1791,12 @@ impl Program {
             Self::AttentionFlashDspineSeats => Some("attention_flash_dspine_seats_gfx1201_v1.s"),
             Self::AttentionFlashDspineSeatsH16 => {
                 Some("attention_flash_dspine_seats_h16_gfx1201_v1.s")
+            }
+            Self::AttentionFlashGemma4DflashSlidingSeats => {
+                Some("attention_flash_gemma4_dflash_sliding_seats_gfx1201_v1.s")
+            }
+            Self::AttentionFlashGemma4DflashFullSeats => {
+                Some("attention_flash_gemma4_dflash_full_seats_gfx1201_v1.s")
             }
             Self::AttentionFlashDspineSeatsH8 => {
                 Some("attention_flash_dspine_seats_h8_gfx1201_v1.s")
@@ -2074,6 +2101,8 @@ impl Program {
             Self::AttentionFlashDspine => 32,
             Self::AttentionFlashDspineSeats => 32,
             Self::AttentionFlashDspineSeatsH16 => 32,
+            Self::AttentionFlashGemma4DflashSlidingSeats
+            | Self::AttentionFlashGemma4DflashFullSeats => 32,
             Self::AttentionFlashDspineSeatsH8 => 32,
             Self::DspineRowScale => 256,
             Self::DspineMessage => 256,
@@ -2340,6 +2369,8 @@ impl Program {
             Self::AttentionFlashDspine => 0,
             Self::AttentionFlashDspineSeats => 0,
             Self::AttentionFlashDspineSeatsH16 => 0,
+            Self::AttentionFlashGemma4DflashSlidingSeats
+            | Self::AttentionFlashGemma4DflashFullSeats => 0,
             Self::AttentionFlashDspineSeatsH8 => 0,
             // the workgroup's 256 partial sums
             Self::DspineRowScale => 1024,

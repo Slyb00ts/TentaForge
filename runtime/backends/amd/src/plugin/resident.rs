@@ -5881,6 +5881,24 @@ impl LoadedModel {
     /// **Why `drafter` cannot attach to this model now**, asked before anything moves (ABI 20: a
     /// refused `attach_drafter` has no effect): every check [`Self::attach_drafter`] makes, with
     /// a drafter lent elsewhere answered `DrafterSeatsHeld` (BUSY).
+    /// **Whether Gemma 4's drafter can attach to this model**: a Gemma 4 program whole on one card (no span, no
+    /// group) holding no drafter, the drafter not lent elsewhere and its figures the model's.
+    fn admit_gemma4_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
+        if drafter.gemma4.is_none() {
+            return Err(AmdPluginRefusal::DrafterSeatsHeld);
+        }
+        if self.spanned() || self.tensor {
+            return Err(gemma4_drafter_refused());
+        }
+        let ResidentEngine::Dense(engine) = &self.engine else {
+            return Err(gemma4_drafter_refused());
+        };
+        if !engine.runs_gemma4() {
+            return Err(gemma4_drafter_refused());
+        }
+        Ok(())
+    }
+
     pub fn admit_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
         self.admit_vocabulary_head()?;
         self.admit_unfenced()?;
@@ -5889,6 +5907,9 @@ impl LoadedModel {
                 "the drafter is resident on another card than the stage that runs the head"
                     .to_owned(),
             ));
+        }
+        if drafts_in_gemma4(drafter) {
+            return self.admit_gemma4_drafter(drafter);
         }
         let ResidentEngine::Mixed(engine) = self.drafting_engine() else {
             return Err(AmdPluginRefusal::VerifyRefused(
@@ -5934,6 +5955,24 @@ impl LoadedModel {
                 "the drafter is resident on another card than the stage that runs the head"
                     .to_owned(),
             ));
+        }
+        if drafts_in_gemma4(drafter) {
+            self.admit_gemma4_drafter(drafter)?;
+            let lent = drafter
+                .gemma4
+                .take()
+                .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
+            let ResidentEngine::Dense(engine) = &mut self.engine else {
+                drafter.gemma4 = Some(lent);
+                return Err(gemma4_drafter_refused());
+            };
+            let Some(program) = engine.gemma4_program_mut() else {
+                drafter.gemma4 = Some(lent);
+                return Err(gemma4_drafter_refused());
+            };
+            return program
+                .attach_dflash(lent)
+                .map_err(|error| verify_refusal(&error));
         }
         let shipped = match drafter.drafter.as_deref() {
             Some(lent) => self.shipped_captures(lent.target_layers())?,
@@ -6339,6 +6378,13 @@ impl LoadedModel {
                 return DetachedDrafter::SplitKept;
             }
         }
+        if let ResidentEngine::Dense(engine) = &mut self.engine
+            && let Some(drafter) = engine
+                .gemma4_program_mut()
+                .and_then(crate::kernels::gemma4::Gemma4Engine::detach_dflash)
+        {
+            return DetachedDrafter::Gemma4(drafter);
+        }
         let detached = match self.last_stage() {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
@@ -6536,6 +6582,22 @@ impl LoadedModel {
     ) -> AmdPluginResult<usize> {
         crate::kernels::round_clock::mark("draft.enter", 0);
         let seat = self.seat_of(slot)?.index();
+        // **Gemma 4's drafter proposes its greedy tokens**, each answered as the point mass on it: the host's
+        // rejection sampling then accepts a proposal with the target's probability of it
+        if let ResidentEngine::Dense(engine) = self.last_stage()
+            && engine
+                .gemma4_program_mut()
+                .is_some_and(|program| program.dflash().is_some())
+        {
+            let mut tokens = vec![0_u32; out.len()];
+            let answered = self.draft_word(slot, last_token, &mut tokens);
+            crate::kernels::round_clock::mark("draft.exit", 0);
+            let written = answered?;
+            for (record, token) in out.iter_mut().zip(&tokens).take(written) {
+                *record = tenta_device::plugin::repr::DraftProposalRepr::point(*token);
+            }
+            return Ok(written);
+        }
         let ResidentEngine::Mixed(engine) = self.last_stage() else {
             return Err(AmdPluginRefusal::VerifyRefused(
                 "only the mixed engine drafts".to_owned(),
@@ -6606,6 +6668,8 @@ impl LoadedModel {
                 return Ok(written);
             }
         }
+        // the positions a dense seat holds: Gemma 4's drafter drafts the block after them
+        let position = self.written.get(seat).copied().flatten().unwrap_or(0) as usize;
         match self.last_stage() {
             ResidentEngine::Whisper(_) => Err(whisper_refused("drafter")),
             ResidentEngine::Vision(_) => Err(vision_refused("drafter")),
@@ -6646,9 +6710,30 @@ impl LoadedModel {
                     .copy_from_slice(proposed.get(..written).unwrap_or_default());
                 Ok(written)
             }
-            ResidentEngine::Dense(_) => Err(AmdPluginRefusal::VerifyRefused(
-                "the dense engine runs no drafter".to_owned(),
-            )),
+            ResidentEngine::Dense(engine) => {
+                // **Gemma 4's drafter** (ADR-0016 amendment of 2026-12-07): the block after the positions the seat holds
+                let Some(program) = engine
+                    .gemma4_program_mut()
+                    .filter(|program| program.dflash().is_some())
+                else {
+                    return Err(AmdPluginRefusal::VerifyRefused(
+                        "the dense engine runs no drafter".to_owned(),
+                    ));
+                };
+                let span = tenta_device::hot_trace::Span::start();
+                let proposals = program
+                    .draft(&[(seat, position, last_token)], out.len())
+                    .map_err(|error| AmdPluginRefusal::DraftPassFailed(error.to_string()))?;
+                span.stop(tenta_device::hot_trace::Point::AmdDraftPass);
+                let proposed = proposals.first().map_or(&[][..], Vec::as_slice);
+                let written = proposed.len().min(out.len());
+                out.get_mut(..written)
+                    .ok_or(AmdPluginRefusal::MalformedStepPayload(
+                        "a draft destination",
+                    ))?
+                    .copy_from_slice(proposed.get(..written).unwrap_or_default());
+                Ok(written)
+            }
         }
     }
 
@@ -7350,6 +7435,13 @@ impl LoadedModel {
                                 (first + kept) as usize,
                             )
                             .map_err(|error| device_refusal(&error))?;
+                        // Gemma 4's drafter keeps the context its target kept
+                        if let Some(drafter) = engine
+                            .gemma4_program_mut()
+                            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+                        {
+                            drafter.keep(*slot as usize, (first + kept) as usize);
+                        }
                     }
                 }
             }
@@ -8665,11 +8757,25 @@ impl ResidentDrafterShape {
 }
 
 /// **What a detach gives a drafter's owner back** ([`LoadedModel::detach_drafter`]).
+/// **Whether `drafter` drafts inside Gemma 4's program**: a DFlash shape whose layers attend under their own windows
+/// (z-lab's Gemma 4 31B drafter, ADR-0016 amendment of 2026-12-07).
+fn drafts_in_gemma4(drafter: &LoadedDrafter) -> bool {
+    matches!(&drafter.shape, ResidentDrafterShape::DFlash(shape) if shape.has_layer_windows())
+}
+
+fn gemma4_drafter_refused() -> AmdPluginRefusal {
+    AmdPluginRefusal::VerifyRefused(
+        "Gemma 4's drafter drafts only beside Gemma 4's program whole on one card".to_owned(),
+    )
+}
+
 pub(crate) enum DetachedDrafter {
     /// No drafter was attached.
     Nothing,
     /// The whole drafter, its owner's again.
     Whole(Box<crate::kernels::drafter::Drafter>),
+    /// Gemma 4's drafter, its owner's again.
+    Gemma4(Box<crate::kernels::gemma4::dflash::Gemma4Drafter>),
     /// **A drafter split over the tensor group**: every rank kept, detached, in the target's cards
     /// (TF-P02-104, 2026-11-20); the owner holds nothing until it attaches to that target again.
     SplitKept,
@@ -8687,6 +8793,10 @@ pub struct LoadedDrafter {
     /// buffers, everything it will allocate — and lent to the target it is attached to: `None`
     /// while it is.
     pub drafter: Option<Box<crate::kernels::drafter::Drafter>>,
+    /// **Gemma 4's DFlash drafter** (a shape whose layers attend under their own windows, ADR-0016 amendment of
+    /// 2026-12-07), lent to the Gemma 4 program it drafts for as [`Self::drafter`] is to a mixed engine: `None`
+    /// while it is, and for every other drafter.
+    pub(crate) gemma4: Option<Box<crate::kernels::gemma4::dflash::Gemma4Drafter>>,
 }
 
 // SAFETY: as for `ResidentEngine`: the image is a mapped allocation owned by the process, and every
@@ -9679,6 +9789,27 @@ impl PendingLoad {
                 };
                 // the rows of the target's prompt passes it appends: the plan's pass (ABI 22), which
                 // the host asks of the drafter's load as of its target's
+                // **Gemma 4's drafter** (its layers attend under their own windows): cut for Gemma's program
+                if let ResidentDrafterShape::DFlash(dflash) = &shape
+                    && dflash.has_layer_windows()
+                {
+                    let drafter = crate::kernels::gemma4::dflash::Gemma4Drafter::new(
+                        &context,
+                        dflash.clone(),
+                        std::rc::Rc::new(image),
+                        seats,
+                        crate::kernels::gemma4::dflash::GEMMA4_DRAFT_POSITIONS,
+                    )
+                    .map_err(|error| load_refusal(&error))?;
+                    return Ok(LoadedDrafter {
+                        device,
+                        physical,
+                        snapshot: snapshot.snapshot_hash,
+                        shape,
+                        drafter: None,
+                        gemma4: Some(Box::new(drafter)),
+                    });
+                }
                 let drafter = match &shape {
                     ResidentDrafterShape::DFlash(dflash) => {
                         crate::kernels::drafter::Drafter::DFlash(
@@ -9722,6 +9853,7 @@ impl PendingLoad {
                     snapshot: snapshot.snapshot_hash,
                     shape,
                     drafter: Some(Box::new(drafter)),
+                    gemma4: None,
                 })
             }
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),

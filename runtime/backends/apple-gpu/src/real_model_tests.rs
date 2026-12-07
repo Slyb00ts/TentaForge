@@ -11428,6 +11428,7 @@ fn synthetic_dflash_of(
         radius: 100,
         vocabulary: vocabulary as u32,
         selector: None,
+        windows: Vec::new(),
     };
     let layout = DFlashLayout::of(&shape).expect("a layout");
     let mut image = vec![0_u8; layout.total_bytes()];

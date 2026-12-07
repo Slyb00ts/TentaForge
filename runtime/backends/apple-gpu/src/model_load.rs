@@ -1568,6 +1568,13 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                     "the drafter's profile version is not the one its shape loads under".to_owned(),
                 ));
             }
+            if shape.has_layer_windows() {
+                return Err(AppleRefusal::ModelManifest(
+                    "the drafter's layers attend under their own windows, which this backend's \
+                     drafter does not compute (Gemma 4's DFlash drafter, ADR-0016 amendment of 2026-12-07)"
+                        .to_owned(),
+                ));
+            }
             DrafterShape::DFlash(shape)
         } else if tenta_execution_artifact::is_dspine_profile(
             &self.manifest.profile.name,

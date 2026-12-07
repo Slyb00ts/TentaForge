@@ -61,6 +61,11 @@ pub struct DFlashShape {
     /// The DFlash 2 candidate selector, when the drafter proposes through one rather than by the
     /// greedy choice of each row's logits.
     pub selector: Option<DFlashSelector>,
+    /// **Each drafter layer's own attention** (z-lab's Gemma 4 31B drafter, ADR-0016 amendment of
+    /// 2026-12-07): `Some(r)` a causal layer whose query sees the keys at most `r` positions behind it,
+    /// `None` a layer with no mask over the seat's whole context. Empty where every layer attends
+    /// without a mask within [`Self::radius`] on either side, as every earlier drafter does.
+    pub windows: Vec<Option<usize>>,
 }
 
 /// **A DFlash 2 candidate selector's shape**: each proposal row's `top_k` largest logits are
@@ -97,6 +102,12 @@ impl DFlashShape {
     #[must_use]
     pub fn query_width(&self) -> usize {
         self.heads * self.head_dim
+    }
+
+    /// Whether the layers attend each under its own window ([`Self::windows`]).
+    #[must_use]
+    pub fn has_layer_windows(&self) -> bool {
+        !self.windows.is_empty()
     }
 }
 
@@ -214,6 +225,11 @@ impl DFlashLayout {
             && shape.kv_heads > 0
             && shape.heads.is_multiple_of(shape.kv_heads)
             && (shape.conv_group == 0 || d.is_multiple_of(shape.conv_group))
+            // a layer's own window is a plain drafter's: one word a layer, and no selector beside it
+            && (shape.windows.is_empty()
+                || (shape.windows.len() == shape.layers
+                    && shape.conv_group == 0
+                    && shape.selector.is_none()))
             && [d, shape.hidden_dim, shape.query_width()]
                 .iter()
                 .all(|columns| columns % DFLASH_Q8_STEP_COLUMNS == 0)
@@ -416,6 +432,9 @@ pub const DFLASH_IMAGE_ENCODING: u32 = 6;
 const SHAPE_MAGIC: &[u8; 8] = b"TFDFSH01";
 /// The metadata of a shape with a selector: version 1's fields, then the selector's rank and top k.
 const SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH02";
+/// The metadata of a shape whose layers attend under their own windows: version 1's fields, then one
+/// word a layer (zero a layer with no mask over the whole context, `r + 1` a causal layer of radius `r`).
+const WINDOWED_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH03";
 /// The most target layers a shape may name.
 const MAX_TARGET_LAYERS: usize = 64;
 
@@ -501,6 +520,8 @@ pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
     let mut out = Vec::with_capacity(112 + 4 * shape.target_layers.len());
     out.extend_from_slice(if shape.selector.is_some() {
         SELECTOR_SHAPE_MAGIC
+    } else if shape.has_layer_windows() {
+        WINDOWED_SHAPE_MAGIC
     } else {
         SHAPE_MAGIC
     });
@@ -528,6 +549,10 @@ pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
     if let Some(selector) = shape.selector {
         out.extend_from_slice(&(selector.rank as u64).to_le_bytes());
         out.extend_from_slice(&(selector.top_k as u64).to_le_bytes());
+    } else if shape.has_layer_windows() {
+        for window in &shape.windows {
+            out.extend_from_slice(&window.map_or(0, |radius| radius as u64 + 1).to_le_bytes());
+        }
     }
     out
 }
@@ -542,9 +567,10 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
         at += length;
         Ok(piece)
     };
-    let selected = match take(8)? {
-        magic if magic == SHAPE_MAGIC => false,
-        magic if magic == SELECTOR_SHAPE_MAGIC => true,
+    let (selected, windowed) = match take(8)? {
+        magic if magic == SHAPE_MAGIC => (false, false),
+        magic if magic == SELECTOR_SHAPE_MAGIC => (true, false),
+        magic if magic == WINDOWED_SHAPE_MAGIC => (false, true),
         _ => return Err(malformed()),
     };
     let mut wide = [0_usize; 9];
@@ -581,6 +607,16 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
     } else {
         None
     };
+    let mut windows = Vec::new();
+    if windowed {
+        for _ in 0..wide[3] {
+            let word = u64::from_le_bytes(take(8)?.try_into().map_err(|_| malformed())?);
+            windows.push(match word {
+                0 => None,
+                word => Some(usize::try_from(word - 1).map_err(|_| malformed())?),
+            });
+        }
+    }
     if at != bytes.len() {
         return Err(malformed());
     }
@@ -611,6 +647,7 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
         radius,
         vocabulary,
         selector,
+        windows,
     };
     let sane = shape.block_size >= 2
         && shape.block_size <= 32
@@ -782,6 +819,7 @@ mod dflash_layout_tests {
             radius: 2047,
             vocabulary: 248_320,
             selector: None,
+            windows: Vec::new(),
         }
     }
 
@@ -799,6 +837,39 @@ mod dflash_layout_tests {
     /// **The version-1 bytes of Mirai's shape are unchanged** (TF-P02-095), byte for byte against
     /// the SHA-256 of the encoding computed independently (Python `struct.pack`), and its layout has
     /// no host part.
+
+    /// **A shape whose layers attend under their own windows crosses the metadata whole** (z-lab's
+    /// Gemma 4 31B drafter): four causal layers of radius 2047 and a last one over the whole context
+    /// decode to the same shape, and a window list of another length is refused.
+    #[test]
+    fn a_shape_of_layer_windows_round_trips_and_a_wrong_count_is_refused() {
+        let shape = DFlashShape {
+            model_dim: 5376,
+            hidden_dim: 21504,
+            block_size: 16,
+            mask_token: 4,
+            target_layers: vec![1, 12, 23, 35, 46, 57],
+            layers: 5,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1_000_000.0,
+            epsilon: 1e-6,
+            conv_group: 0,
+            radius: 2047,
+            vocabulary: 262_144,
+            selector: None,
+            windows: vec![Some(2047), Some(2047), Some(2047), Some(2047), None],
+        };
+        let bytes = encode_dflash_shape(&shape);
+        assert_eq!(decode_dflash_shape(&bytes).unwrap(), shape);
+        let wrong = DFlashShape {
+            windows: vec![Some(2047); 4],
+            ..shape
+        };
+        assert!(DFlashLayout::of(&wrong).is_err());
+    }
+
     #[test]
     fn a_shape_without_a_selector_keeps_its_version_one_bytes() {
         let bytes = encode_dflash_shape(&mirai());
