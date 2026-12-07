@@ -288,7 +288,13 @@ fn linear(
             &format!("{prefix}.weight"),
             &w,
             (index * part, part),
-            (WeightForm::Copy, Pull::F32Matrix),
+            (
+                WeightForm::F32Rows {
+                    rows: u32::try_from(outputs).map_err(fail)?,
+                    columns: u32::try_from(inputs).map_err(fail)?,
+                },
+                Pull::F32Matrix,
+            ),
         )?;
         vector_at(
             fill,

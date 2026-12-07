@@ -17,7 +17,9 @@
 //! A source read whole (a GGUF file, a test's tensors) fills the same destinations, each tensor as one run.
 
 use crate::driver::DeviceBuffer;
-use crate::emitter::kernels::{f16_gemm, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q8_gemm};
+use crate::emitter::kernels::{
+    f16_gemm, gemma4_head, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q4_0_gemm, q8_gemm,
+};
 use crate::encoder_kquant;
 use crate::engine::{EngineError, WeightSource};
 use crate::loader::{split_mxfp4, split_nvfp4, split_q8_0};
@@ -112,6 +114,15 @@ pub(crate) enum WeightForm {
         k: u32,
         columns: u32,
     },
+    /// An `f32` matrix of `rows` rows of `columns`, kept as its values (the towers' tables and the post-norm encoder's
+    /// products), its shape held to the plan. Filled from a source read whole only, so far.
+    F32Rows { rows: u32, columns: u32 },
+    /// `Q4_0` rows split row-major into their nibbles (`k / 2` bytes a row) and their `f16` scales (`k / 16`), as
+    /// `q4_0_gemm::q4_0_split` gives them; Gemma 4's products.
+    Q4_0Rows { k: u32 },
+    /// `Q6_K` rows interleaved by groups of 32 rows (`gemma4_head::q6_k_interleave`), a block whose `d` is not finite
+    /// refused; Gemma 4's word table. Filled from a source read whole only, so far.
+    Q6kInterleave { k: u32 },
 }
 
 impl WeightForm {
@@ -120,16 +131,16 @@ impl WeightForm {
         match self {
             Self::Copy => None,
             Self::Plain { step, .. } => Some(step as u64),
-            Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } => Some(144),
+            Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some(144),
             Self::Q5kTiles { .. } => Some(176),
-            Self::Q6kTiles { .. } => Some(210),
+            Self::Q6kTiles { .. } | Self::Q6kInterleave { .. } => Some(210),
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some(136),
             Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some(272),
             Self::Fp8Tiles { .. } => Some(256),
             Self::EncoderKquant { bits: 4, .. } => Some(144),
             Self::EncoderKquant { bits: 5, .. } => Some(176),
             Self::EncoderKquant { .. } => Some(210),
-            Self::Affine { .. } | Self::F16Tiles { .. } => None,
+            Self::Affine { .. } | Self::F16Tiles { .. } | Self::F32Rows { .. } => None,
         }
     }
 
@@ -148,13 +159,23 @@ impl WeightForm {
             | Self::Fp8Tiles { k }
             | Self::EncoderKquant { k, .. }
             | Self::Affine { k, .. }
-            | Self::F16Tiles { k, .. } => k,
+            | Self::F16Tiles { k, .. }
+            | Self::Q4_0Rows { k }
+            | Self::Q6kInterleave { k } => k,
+            Self::F32Rows { columns, .. } => columns,
         }
     }
 
     /// Whether a run must be whole 16-row tiles (every repack; plain rows and `Q8_0` rows are any whole rows).
     const fn tiled(self) -> bool {
-        !matches!(self, Self::Copy | Self::Plain { .. } | Self::Q8Rows { .. })
+        !matches!(
+            self,
+            Self::Copy
+                | Self::Plain { .. }
+                | Self::Q8Rows { .. }
+                | Self::Q4_0Rows { .. }
+                | Self::F32Rows { .. }
+        )
     }
 
     /// The bytes a row gives its codes and its scales, where they go apart; `None` where the row is one output.
@@ -162,7 +183,7 @@ impl WeightForm {
         let k = u64::from(self.k());
         match self {
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some((k / 2, k / 32)),
-            Self::Nvfp4Tiles { .. } => Some((k / 2, k / 16)),
+            Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some((k / 2, k / 16)),
             Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some((k, k / 32 * 4)),
             Self::Fp8Tiles { .. } => Some((k, 4)),
             Self::EncoderKquant { .. } | Self::Affine { .. } => Some((k, k / 32 * 4)),
@@ -245,9 +266,18 @@ impl WeightForm {
                     Some(f32_bytes(unpacked.biases)),
                 )
             }
-            Self::Copy | Self::Plain { .. } | Self::Affine { .. } | Self::F16Tiles { .. } => {
-                (rows, None, None)
+            Self::Q4_0Rows { .. } => {
+                let (nibbles, scales) = q4_0_gemm::q4_0_split(&rows, count, k)
+                    .expect("whole Q4_0 rows of whole 256-column steps");
+                (Cow::Owned(nibbles), Some(scales), None)
             }
+            // read whole only: their own arms of `place_whole` take them
+            Self::Copy
+            | Self::Plain { .. }
+            | Self::Affine { .. }
+            | Self::F16Tiles { .. }
+            | Self::F32Rows { .. }
+            | Self::Q6kInterleave { .. } => (rows, None, None),
         }
     }
 }
@@ -311,7 +341,10 @@ impl UnitTransform {
         let length = units.len() as u64;
         if matches!(
             self.product,
-            WeightForm::Affine { .. } | WeightForm::F16Tiles { .. }
+            WeightForm::Affine { .. }
+                | WeightForm::F16Tiles { .. }
+                | WeightForm::F32Rows { .. }
+                | WeightForm::Q6kInterleave { .. }
         ) {
             return Err(EngineError(format!(
                 "{:?} is filled from a source read whole only",
@@ -431,6 +464,8 @@ pub(crate) enum Pull {
     F16Matrix,
     /// A matrix widened to `f32` (`vision::VisionTensors::matrix`).
     F32Matrix,
+    /// A record's bytes as its image stores them (Gemma 4's planes and vectors).
+    Record,
 }
 
 /// What a source read whole answered for a tensor.
@@ -626,6 +661,7 @@ impl Destination {
                 WeightForm::Q4kTiles { .. }
                 | WeightForm::Q5kTiles { .. }
                 | WeightForm::Q6kTiles { .. }
+                | WeightForm::Q4_0Rows { .. }
                 | WeightForm::EncoderKquant { .. },
             ) => {
                 let row = self.transform.row_bytes().unwrap_or(1) as usize;
@@ -639,11 +675,44 @@ impl Destination {
             (Pulled::F16 { bytes, .. }, WeightForm::Copy) => {
                 (Cow::Borrowed(bytes.as_slice()), None, None)
             }
-            (Pulled::Floats { values, .. }, WeightForm::Copy) => (
-                Cow::Owned(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
-                None,
-                None,
-            ),
+            (
+                Pulled::Floats {
+                    values,
+                    rows,
+                    columns,
+                },
+                WeightForm::F32Rows {
+                    rows: planned_rows,
+                    columns: planned,
+                },
+            ) => {
+                if (*rows, *columns) != (planned_rows as usize, planned as usize)
+                    || values.len() != rows * columns
+                {
+                    return Err(EngineError(format!(
+                        "{name} is {rows} rows of {columns} ({} values), not {planned_rows} rows of {planned}",
+                        values.len()
+                    )));
+                }
+                (
+                    Cow::Owned(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                    None,
+                    None,
+                )
+            }
+            (Pulled::Bytes(bytes), WeightForm::Q6kInterleave { .. }) => {
+                let row = self.transform.row_bytes().unwrap_or(0) as usize;
+                if row == 0 || !bytes.len().is_multiple_of(row) {
+                    return Err(EngineError(format!("{name} is not whole Q6_K rows")));
+                }
+                let interleaved = gemma4_head::q6_k_interleave(bytes, bytes.len() / row, k)
+                    .ok_or_else(|| {
+                        EngineError(format!(
+                            "{name} holds a Q6_K block whose scale is not finite"
+                        ))
+                    })?;
+                (Cow::Owned(interleaved), None, None)
+            }
             (
                 Pulled::F16 { rows, columns, .. } | Pulled::Floats { rows, columns, .. },
                 WeightForm::F16Tiles {
@@ -655,15 +724,28 @@ impl Destination {
             ) => {
                 let (rows, columns) = (*rows, *columns);
                 let (padded_rows, padded) = (padded_rows as usize, padded as usize);
+                let held = match pulled {
+                    Pulled::F16 { bytes, .. } => bytes.len(),
+                    Pulled::Floats { values, .. } => values.len() * 2,
+                    _ => unreachable!("the arm's pattern"),
+                };
+                // the shape first: a matrix of another shape is refused as one before any value is converted
+                if rows != planned_rows as usize
+                    || columns != planned as usize
+                    || columns == 0
+                    || padded < columns
+                    || !padded.is_multiple_of(16)
+                    || padded_rows < rows
+                    || held != rows * columns * 2
+                {
+                    return Err(EngineError(format!(
+                        "{name} is {rows} rows of {columns} in {held} bytes, not {planned_rows} rows of {planned} \
+                         padded to whole 16-column steps"
+                    )));
+                }
                 let half: Cow<'_, [u8]> = match pulled {
                     Pulled::F16 { bytes, .. } => Cow::Borrowed(bytes.as_slice()),
                     Pulled::Floats { values, .. } => {
-                        if values.len() != rows * columns {
-                            return Err(EngineError(format!(
-                                "{name}: {} values, not {rows} by {columns}",
-                                values.len()
-                            )));
-                        }
                         let mut half = Vec::with_capacity(values.len() * 2);
                         for value in values {
                             let bits = crate::vision::f16_bits(*value).ok_or_else(|| {
@@ -677,18 +759,6 @@ impl Destination {
                     }
                     _ => unreachable!("the arm's pattern"),
                 };
-                if rows != planned_rows as usize
-                    || columns != planned as usize
-                    || columns == 0
-                    || padded < columns
-                    || padded_rows < rows
-                    || half.len() != rows * columns * 2
-                {
-                    return Err(EngineError(format!(
-                        "{name} is {rows} rows of {columns} in {} bytes, not {planned_rows} rows of {planned}",
-                        half.len()
-                    )));
-                }
                 let wide = if padded == columns && padded_rows == rows {
                     half
                 } else {
@@ -996,7 +1066,7 @@ impl WeightFill {
                     }
                 }
                 Pull::Affine => Pulled::Affine(source.affine(&name)?),
-                Pull::F16Matrix | Pull::F32Matrix => {
+                Pull::F16Matrix | Pull::F32Matrix | Pull::Record => {
                     return Err(EngineError(format!(
                         "{name}: a weight source holds no {pull:?}"
                     )));
@@ -1221,6 +1291,21 @@ mod tests {
                 let (codes, scales) = split_q8_0(blocks);
                 (codes, f32_bytes(scales))
             }
+            // the file's 18-byte blocks: the scale's two bytes, then the sixteen of nibbles
+            WeightForm::Q4_0Rows { .. } => (
+                blocks
+                    .as_chunks::<18>()
+                    .0
+                    .iter()
+                    .flat_map(|b| b[2..].to_vec())
+                    .collect(),
+                blocks
+                    .as_chunks::<18>()
+                    .0
+                    .iter()
+                    .flat_map(|b| b[..2].to_vec())
+                    .collect(),
+            ),
             WeightForm::Fp8Tiles { .. } => {
                 (q8_gemm::q8_tile_major_repack(blocks, n, k), Vec::new())
             }
@@ -1272,6 +1357,7 @@ mod tests {
             WeightForm::Nvfp4Tiles { k: 512 },
             WeightForm::Q8Tiles { k: 512 },
             WeightForm::Q8Rows { k: 512 },
+            WeightForm::Q4_0Rows { k: 512 },
             WeightForm::Fp8Tiles { k: 512 },
             WeightForm::Q5kTiles { k: 512 },
             WeightForm::Plain { step: 512, k: 512 },
@@ -1529,6 +1615,118 @@ mod tests {
         assert!(
             held.contains(&tiles) && held.contains(&tensor),
             "the tiles and the rows"
+        );
+    }
+
+    /// The host bytes `name`'s destinations hold, in naming order.
+    fn host_bytes(fill: &WeightFill, name: &str) -> Vec<Vec<u8>> {
+        fill.destinations[name]
+            .iter()
+            .map(|d| match &d.into {
+                Landing::Host(bytes) => bytes.clone(),
+                Landing::Card(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// **The whole road's forms of matrices read whole are their definitions'**:
+    /// - an `f32` matrix of 20 rows of 40 padded to 40 rows of 64 is its half bits in a zeroed grid of 40 by 64,
+    ///   tile-major, and the same matrix kept as values is its bytes;
+    /// - a transposed matrix of the same count is refused as a shape, before a value no half holds is converted;
+    /// - `Q6_K` rows are `q6_k_interleave`'s groups, and a `Q6_K` block whose `d` is not finite is refused.
+    ///
+    /// **Mutation.** Copy a padded row to the start of its padded row's place minus a column: the tiles differ; check
+    /// the shape after the conversion: the transposed matrix is refused as a value.
+    #[test]
+    fn whole_matrices_are_their_forms_definitions() {
+        let (rows, columns, padded_rows, k) = (20_usize, 40_usize, 40_usize, 64_usize);
+        let values: Vec<f32> = (0..rows * columns)
+            .map(|i| (i as f32 - 400.0) / 64.0)
+            .collect();
+        let tiles = WeightForm::F16Tiles {
+            rows: rows as u32,
+            padded_rows: padded_rows as u32,
+            k: k as u32,
+            columns: columns as u32,
+        };
+        let kept = WeightForm::F32Rows {
+            rows: rows as u32,
+            columns: columns as u32,
+        };
+        let pull = |transposed: bool, poisoned: bool| {
+            let mut values = values.clone();
+            if poisoned {
+                values[7] = f32::INFINITY;
+            }
+            let (rows, columns) = if transposed {
+                (columns, rows)
+            } else {
+                (rows, columns)
+            };
+            move |_: &str, _: Pull| -> R<Pulled> {
+                Ok(Pulled::Floats {
+                    values: values.clone(),
+                    rows,
+                    columns,
+                })
+            }
+        };
+        let mut fill = WeightFill::default();
+        let tiled_bytes = f16_gemm::f16_tile_major_bytes(padded_rows, k);
+        fill.name_host("m", tiled_bytes, (tiles, Pull::F32Matrix))
+            .expect("tiles");
+        fill.name_host("m", rows * columns * 4, (kept, Pull::F32Matrix))
+            .expect("values");
+        fill.fill_with(&mut pull(false, false)).expect("filled");
+        let mut grid = vec![0_u8; padded_rows * k * 2];
+        for r in 0..rows {
+            for c in 0..columns {
+                let bits = crate::vision::f16_bits(values[r * columns + c]).expect("a half");
+                grid[(r * k + c) * 2..(r * k + c) * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        let want_tiles = f16_gemm::f16_tile_major_repack(&grid, padded_rows, k);
+        let want_values: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(host_bytes(&fill, "m"), vec![want_tiles, want_values]);
+
+        for form in [tiles, kept] {
+            let mut fill = WeightFill::default();
+            let length = if form == tiles {
+                tiled_bytes
+            } else {
+                rows * columns * 4
+            };
+            fill.name_host("m", length, (form, Pull::F32Matrix))
+                .expect("named");
+            let refused = fill
+                .fill_with(&mut pull(true, true))
+                .expect_err("a transposed matrix")
+                .0;
+            assert!(refused.contains("rows of"), "{form:?}: {refused}");
+        }
+
+        // Q6_K rows: 40 rows of 256 columns, interleaved in two groups (the last padded)
+        let mut q6: Vec<u8> = (0..40 * 210).map(|i| (i * 53 + 5) as u8).collect();
+        for block in q6.as_chunks_mut::<210>().0 {
+            block[208..210].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        }
+        let form = WeightForm::Q6kInterleave { k: 256 };
+        let interleaved = gemma4_head::q6_k_interleave(&q6, 40, 256).expect("finite scales");
+        let mut fill = WeightFill::default();
+        fill.name_host("t", interleaved.len(), (form, Pull::Record))
+            .expect("named");
+        let whole = q6.clone();
+        fill.fill_with(&mut |_, _| Ok(Pulled::Bytes(whole.clone())))
+            .expect("filled");
+        assert_eq!(host_bytes(&fill, "t"), vec![interleaved.clone()]);
+        q6[3 * 210 + 209] = 0x7c;
+        let mut fill = WeightFill::default();
+        fill.name_host("t", interleaved.len(), (form, Pull::Record))
+            .expect("named");
+        assert!(
+            fill.fill_with(&mut |_, _| Ok(Pulled::Bytes(q6.clone())))
+                .is_err(),
+            "a scale not finite"
         );
     }
 

@@ -68,6 +68,7 @@ use crate::engine::{
 };
 use crate::kernel::LaunchConfig;
 use crate::kernel::Target;
+use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
 use tenta_quant::Q6_K_BLOCK_BYTES;
 
 /// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
@@ -680,9 +681,9 @@ impl Image<'_> {
             .ok_or_else(|| EngineError(format!("the Gemma 4 image has no `{name}`")))
     }
 
-    /// The bytes of the matrix `name`, read on their own: `rows` rows of `columns` columns in `encoding`, row-major in the
-    /// weights span.
-    fn plane(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> R<Vec<u8>> {
+    /// **The length of the matrix `name`**, held to its record: `rows` rows of `columns` columns in `encoding`,
+    /// row-major in the weights span.
+    fn planned(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> R<usize> {
         let source = self.source(name)?;
         let length = match encoding {
             Q4_0_SOURCE => rows * columns / 32 * Q4_0_BLOCK_BYTES,
@@ -706,15 +707,11 @@ impl Image<'_> {
                 "`{name}` is not {rows} rows of {columns} columns in encoding {encoding}, row-major in whole steps"
             )));
         }
-        let mut bytes = vec![0_u8; length];
-        self.source
-            .read(0, source.destination_offset, &mut bytes)
-            .map_err(|error| EngineError(format!("`{name}`: {error}")))?;
-        Ok(bytes)
+        Ok(length)
     }
 
-    /// The `F32` vector `name` of `count` values in the constants span.
-    fn vector(&self, name: &str, count: usize) -> R<Vec<f32>> {
+    /// **The record of the `F32` vector `name` of `count` values in the constants span**, held to it.
+    fn vector_record(&self, name: &str, count: usize) -> R<&ResidentMetadataSource> {
         let source = self.source(name)?;
         if source.destination_span != 1
             || source.destination_encoding != GEMMA4_F32
@@ -724,11 +721,28 @@ impl Image<'_> {
                 "`{name}` is not {count} F32 values in the constants span"
             )));
         }
-        let mut bytes = vec![0_u8; count * 4];
+        Ok(source)
+    }
+
+    /// **The bytes of the record `name`** as the image stores them, from its own span (what the fill pulls).
+    fn record_bytes(&self, name: &str) -> R<Vec<u8>> {
+        let source = self.source(name)?;
+        let mut bytes = vec![0_u8; usize::try_from(source.destination_length).map_err(fail)?];
         self.source
-            .read(1, source.destination_offset, &mut bytes)
+            .read(
+                source.destination_span,
+                source.destination_offset,
+                &mut bytes,
+            )
             .map_err(|error| EngineError(format!("`{name}`: {error}")))?;
-        Ok(bytes
+        Ok(bytes)
+    }
+
+    /// The `F32` vector `name` of `count` values, read on the host.
+    fn vector(&self, name: &str, count: usize) -> R<Vec<f32>> {
+        self.vector_record(name, count)?;
+        Ok(self
+            .record_bytes(name)?
             .as_chunks::<4>()
             .0
             .iter()
@@ -736,23 +750,72 @@ impl Image<'_> {
             .collect())
     }
 
-    /// The vector `name` of `count` values on the card.
-    fn vector_on(&self, card: &Arc<Card>, name: &str, count: usize) -> R<DeviceBuffer> {
-        let values = self.vector(name, count)?;
-        held::upload_weight(card, &words(&values))
+    /// **The vector `name` of `count` values on the card**, allocated unwritten and named in `fill`.
+    fn vector_on(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        name: &str,
+        count: usize,
+    ) -> R<DeviceBuffer> {
+        self.vector_record(name, count)?;
+        let buffer = held::weight_of(card, count * 4)?;
+        fill.name(
+            name,
+            &buffer,
+            (0, count * 4),
+            (WeightForm::Copy, Pull::Record),
+        )?;
+        Ok(buffer)
     }
 
-    /// The `Q4_0` matrix `name` of `rows` rows of `columns` columns on the card, split for the product.
-    fn q4_0(&self, card: &Arc<Card>, name: &str, rows: usize, columns: usize) -> R<Q4Matrix> {
-        let plane = self.plane(name, Q4_0_SOURCE, rows, columns)?;
-        let (nibbles, scales) = q4_0_gemm::q4_0_split(&plane, rows, columns)
-            .ok_or_else(|| EngineError(format!("`{name}` is not whole Q4_0 blocks")))?;
+    /// **The `Q4_0` matrix `name` of `rows` rows of `columns` columns on the card**, split for the product: its nibbles
+    /// and its scales allocated unwritten and named in `fill`.
+    fn q4_0(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> R<Q4Matrix> {
+        self.planned(name, Q4_0_SOURCE, rows, columns)?;
+        let (nibbles_bytes, scales_bytes) = (rows * columns / 2, rows * columns / 16);
+        let (nibbles, scales) = (
+            held::weight_of(card, nibbles_bytes)?,
+            held::weight_of(card, scales_bytes)?,
+        );
+        fill.name_split(
+            name,
+            (&nibbles, &scales),
+            (nibbles_bytes, scales_bytes),
+            (
+                WeightForm::Q4_0Rows {
+                    k: u32::try_from(columns).map_err(fail)?,
+                },
+                Pull::Record,
+            ),
+        )?;
         Ok(Q4Matrix {
-            nibbles: held::upload_weight(card, &nibbles)?,
-            scales: held::upload_weight(card, &scales)?,
+            nibbles,
+            scales,
             k: u32::try_from(columns).map_err(fail)?,
             n: u32::try_from(rows).map_err(fail)?,
         })
+    }
+
+    /// **The matrix `name` on the card as its record stores it**, allocated unwritten and named in `fill`.
+    fn plane_on(
+        &self,
+        card: &Arc<Card>,
+        fill: &mut WeightFill,
+        name: &str,
+        (encoding, rows, columns): (u32, usize, usize),
+    ) -> R<DeviceBuffer> {
+        let length = self.planned(name, encoding, rows, columns)?;
+        let buffer = held::weight_of(card, length)?;
+        fill.name(name, &buffer, (0, length), (WeightForm::Copy, Pull::Record))?;
+        Ok(buffer)
     }
 }
 
@@ -808,6 +871,7 @@ impl DenseEngine {
             .admit()
             .map_err(|error| EngineError(format!("the Gemma 4 block: {error}")))?;
         let image = Image { metadata, source };
+        let mut fill = WeightFill::default();
         let (hidden, query_heads) = (block.hidden, block.query_heads);
         let (vocabulary, per_layer) = (block.vocabulary, block.per_layer_input);
         let size = |value: u32| value as usize;
@@ -882,13 +946,25 @@ impl DenseEngine {
             let (hidden_columns, feed_forward) = (size(hidden), size(row.feed_forward));
             let key_value = if owns {
                 Some((
-                    image.q4_0(card, &name("attn_k.weight"), keys, hidden_columns)?,
+                    image.q4_0(
+                        card,
+                        &mut fill,
+                        &name("attn_k.weight"),
+                        keys,
+                        hidden_columns,
+                    )?,
                     if row.values == GEMMA4_VALUES_FROM_KEYS {
                         None
                     } else {
-                        Some(image.q4_0(card, &name("attn_v.weight"), keys, hidden_columns)?)
+                        Some(image.q4_0(
+                            card,
+                            &mut fill,
+                            &name("attn_v.weight"),
+                            keys,
+                            hidden_columns,
+                        )?)
                     },
-                    image.vector_on(card, &name("attn_k_norm.weight"), size(head))?,
+                    image.vector_on(card, &mut fill, &name("attn_k_norm.weight"), size(head))?,
                 ))
             } else {
                 None
@@ -901,40 +977,95 @@ impl DenseEngine {
                 slot,
                 offset: u32::try_from(place.offset).map_err(fail)?,
                 feed_forward: row.feed_forward,
-                query: image.q4_0(card, &name("attn_q.weight"), queries, hidden_columns)?,
+                query: image.q4_0(
+                    card,
+                    &mut fill,
+                    &name("attn_q.weight"),
+                    queries,
+                    hidden_columns,
+                )?,
                 key_value,
-                query_norm: image.vector_on(card, &name("attn_q_norm.weight"), size(head))?,
-                output: image.q4_0(card, &name("attn_output.weight"), hidden_columns, queries)?,
-                gate: image.q4_0(card, &name("ffn_gate.weight"), feed_forward, hidden_columns)?,
-                up: image.q4_0(card, &name("ffn_up.weight"), feed_forward, hidden_columns)?,
-                down: image.q4_0(card, &name("ffn_down.weight"), hidden_columns, feed_forward)?,
+                query_norm: image.vector_on(
+                    card,
+                    &mut fill,
+                    &name("attn_q_norm.weight"),
+                    size(head),
+                )?,
+                output: image.q4_0(
+                    card,
+                    &mut fill,
+                    &name("attn_output.weight"),
+                    hidden_columns,
+                    queries,
+                )?,
+                gate: image.q4_0(
+                    card,
+                    &mut fill,
+                    &name("ffn_gate.weight"),
+                    feed_forward,
+                    hidden_columns,
+                )?,
+                up: image.q4_0(
+                    card,
+                    &mut fill,
+                    &name("ffn_up.weight"),
+                    feed_forward,
+                    hidden_columns,
+                )?,
+                down: image.q4_0(
+                    card,
+                    &mut fill,
+                    &name("ffn_down.weight"),
+                    hidden_columns,
+                    feed_forward,
+                )?,
                 per_layer_input: if per_layer > 0 {
                     Some((
                         image.q4_0(
                             card,
+                            &mut fill,
                             &name("inp_gate.weight"),
                             size(per_layer),
                             hidden_columns,
                         )?,
-                        image.q4_0(card, &name("proj.weight"), hidden_columns, size(per_layer))?,
-                        image.vector_on(card, &name("post_norm.weight"), hidden_columns)?,
+                        image.q4_0(
+                            card,
+                            &mut fill,
+                            &name("proj.weight"),
+                            hidden_columns,
+                            size(per_layer),
+                        )?,
+                        image.vector_on(
+                            card,
+                            &mut fill,
+                            &name("post_norm.weight"),
+                            hidden_columns,
+                        )?,
                     ))
                 } else {
                     None
                 },
-                attention_norm: image.vector_on(card, &name("attn_norm.weight"), hidden_columns)?,
+                attention_norm: image.vector_on(
+                    card,
+                    &mut fill,
+                    &name("attn_norm.weight"),
+                    hidden_columns,
+                )?,
                 post_attention_norm: image.vector_on(
                     card,
+                    &mut fill,
                     &name("post_attention_norm.weight"),
                     hidden_columns,
                 )?,
                 feed_forward_norm: image.vector_on(
                     card,
+                    &mut fill,
                     &name("ffn_norm.weight"),
                     hidden_columns,
                 )?,
                 post_feed_forward_norm: image.vector_on(
                     card,
+                    &mut fill,
                     &name("post_ffw_norm.weight"),
                     hidden_columns,
                 )?,
@@ -944,39 +1075,52 @@ impl DenseEngine {
         let (Some(sliding_width), Some(full_width)) = (sliding_width, full_width) else {
             return Err("Gemma 4's program reads sliding and full layers both".into());
         };
-        let word_plane = image.plane(
+        let (vocabulary_rows, hidden_columns) = (size(vocabulary), size(hidden));
+        image.planned(
             "token_embd.weight",
             GEMMA4_Q6_K,
-            size(vocabulary),
-            size(hidden),
+            vocabulary_rows,
+            hidden_columns,
         )?;
-        let interleaved = gemma4_head::q6_k_interleave(&word_plane, size(vocabulary), size(hidden))
-            .ok_or("the word table is not whole Q6_K blocks of finite scales")?;
-        drop(word_plane);
-        let word_table = held::upload_weight(card, &interleaved)?;
-        drop(interleaved);
+        let word_table = held::weight_of(
+            card,
+            gemma4_head::interleaved_bytes(vocabulary_rows, hidden_columns),
+        )?;
+        fill.name(
+            "token_embd.weight",
+            &word_table,
+            (
+                0,
+                gemma4_head::interleaved_bytes(vocabulary_rows, hidden_columns),
+            ),
+            (WeightForm::Q6kInterleave { k: hidden }, Pull::Record),
+        )?;
         let width = count * size(per_layer);
         let per_layer_weights = if per_layer > 0 {
             Some(PerLayerWeights {
-                table: held::upload_weight(
+                table: image.plane_on(
                     card,
-                    &image.plane(GEMMA4_TABLE_SOURCE, GEMMA4_Q6_K, size(vocabulary), width)?,
+                    &mut fill,
+                    GEMMA4_TABLE_SOURCE,
+                    (GEMMA4_Q6_K, vocabulary_rows, width),
                 )?,
-                projection: held::upload_weight(
+                projection: image.plane_on(
                     card,
-                    &image.plane(
-                        "per_layer_model_proj.weight",
-                        GEMMA4_F16,
-                        width,
-                        size(hidden),
-                    )?,
+                    &mut fill,
+                    "per_layer_model_proj.weight",
+                    (GEMMA4_F16, width, hidden_columns),
                 )?,
-                norm: image.vector_on(card, "per_layer_proj_norm.weight", size(per_layer))?,
+                norm: image.vector_on(
+                    card,
+                    &mut fill,
+                    "per_layer_proj_norm.weight",
+                    size(per_layer),
+                )?,
             })
         } else {
             None
         };
-        let output_norm = image.vector_on(card, "output_norm.weight", size(hidden))?;
+        let output_norm = image.vector_on(card, &mut fill, "output_norm.weight", size(hidden))?;
         let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let sliding_frequencies = half_frequencies(
             size(sliding_width),
@@ -1056,6 +1200,8 @@ impl DenseEngine {
             ]);
         }
         let buffers = DenseBuffers::new(card, &limits, vocabulary)?;
+        // every buffer is cut: the weights are written now, before anything reads them
+        fill.fill_with(&mut |name, _| image.record_bytes(name).map(Pulled::Bytes))?;
         Self::assemble(
             card,
             limits,

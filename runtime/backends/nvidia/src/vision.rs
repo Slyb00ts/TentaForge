@@ -459,7 +459,13 @@ pub(crate) fn table_cut(
         name,
         &table,
         (0, bytes),
-        (WeightForm::Copy, Pull::F32Matrix),
+        (
+            WeightForm::F32Rows {
+                rows: u32::try_from(rows).map_err(fail)?,
+                columns: u32::try_from(columns).map_err(fail)?,
+            },
+            Pull::F32Matrix,
+        ),
     )?;
     Ok(table)
 }
