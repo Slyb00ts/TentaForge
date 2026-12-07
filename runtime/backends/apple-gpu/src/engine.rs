@@ -271,6 +271,12 @@ pub(crate) struct DenseEngine {
     dflash: Option<Box<crate::hybrid::DflashState>>,
     /// The captured residual rows of the last pass, made when a DFlash drafter is attached.
     capture: Option<MetalBuffer>,
+    /// **The stash row the last pass captured into** (Gemma 4's program, whose short passes plan their drafter follows
+    /// in the drafter's stash, a chained round's included), or `None` where it captured into [`Self::capture`].
+    capture_stash: Option<usize>,
+    /// **Each seat's draft asks against its chained steps** (Gemma 4's program with a drafter): a seat that drafts takes
+    /// no chained step, and a seat chaining breaks its chain once a block ([`dflash::DraftGate`]).
+    draft_gate: dflash::DraftGate,
     /// The bytes the attached DFlash drafter's rings are charged to the pool's budget
     /// (`OneBudget(P)`).
     dflash_ring_bytes: u64,
@@ -577,6 +583,8 @@ impl DenseEngine {
             fault_at_prompt_pass: None,
             dflash: None,
             capture: None,
+            capture_stash: None,
+            draft_gate: dflash::DraftGate::default(),
             dflash_ring_bytes: 0,
             scratch: crate::pass_scratch::PassScratch::new(pass_roles),
             partials_kept: crate::placement::PASS_PARTIALS_KEPT_BYTES,
@@ -682,7 +690,9 @@ impl DenseEngine {
         let partials = self.partials_role();
         self.scratch
             .narrow(device, partials, self.partials_kept as usize)?;
-        self.scratch.narrow(device, 20, self.capture_kept as usize)
+        let capture = self.capture_role();
+        self.scratch
+            .narrow(device, capture, self.capture_kept as usize)
     }
 
     /// Tests: what the kept partials grew by past [`crate::placement::PASS_PARTIALS_KEPT_BYTES`], in whole pages.
@@ -1471,10 +1481,13 @@ impl DenseEngine {
 
     /// **Whether a prompt of `count` tokens at `seat`'s next position runs its passes behind one another**
     /// ([`Self::prefill_pipelined`]): Gemma 4's program, on a pool with no store below the device and no block of the
-    /// prompt left to back (a pass would map past what the passes on the device read, nothing more).
+    /// prompt left to back (a pass would map past what the passes on the device read, nothing more), with no drafter
+    /// following its passes.
     pub(crate) fn prompt_pipelines(&self, seat: usize, count: usize) -> bool {
         matches!(self.program, EngineProgram::Gemma4(_))
             && self.stream.is_none()
+            // a drafter follows each prompt pass from its capture once it ran
+            && !(self.dflash.is_some() && self.dflash_follows())
             && !self.pool.jobs().has_store()
             && self
                 .pool

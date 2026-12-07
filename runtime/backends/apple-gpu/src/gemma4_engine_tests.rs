@@ -17,8 +17,7 @@
 
 use super::*;
 use crate::engine::gemma4::{
-    GEMMA4_DRAFTER_REFUSED, GEMMA4_FP8_CACHE_REFUSED, GEMMA4_LLAMA_ONLY_REFUSED,
-    gemma4_i8_candidates,
+    GEMMA4_FP8_CACHE_REFUSED, GEMMA4_LLAMA_ONLY_REFUSED, gemma4_i8_candidates,
 };
 use crate::engine::{ArenaView, DenseEngine, Pick};
 use crate::hybrid::DrafterHost as _;
@@ -1405,7 +1404,7 @@ fn a_gemma4_engine_refuses_by_name_before_any_effect() {
     engine
         .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Nothing)
         .expect("the prompt");
-    assert_eq!(engine.drafter_blocked(), Some(GEMMA4_DRAFTER_REFUSED));
+    assert_eq!(engine.drafter_blocked(), None);
     assert!(matches!(
         engine.dense_plan(),
         Err(AppleRefusal::NotComputed(why)) if why == GEMMA4_LLAMA_ONLY_REFUSED

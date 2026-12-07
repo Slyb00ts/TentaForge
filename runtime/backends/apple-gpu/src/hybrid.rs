@@ -631,10 +631,13 @@ mod seat_image;
 mod share;
 mod transfer;
 use crate::dspine::DSPINE_STASH_ROWS;
-use dflash::DFLASH_STASH_ROWS;
+pub(crate) use dflash::DFLASH_STASH_ROWS;
 #[cfg(test)]
 pub(crate) use dflash::DflashRequest;
-pub(crate) use dflash::{DflashDrive, DflashImage, DflashState, DrafterHost, DrafterWidths};
+pub(crate) use dflash::{
+    DRAFTER_STASH_PASS_ROWS, DflashDrive, DflashImage, DflashRun, DflashState, DrafterHost,
+    DrafterWidths,
+};
 #[cfg(test)]
 pub(crate) use dspine::DspineRows;
 use dspine::DspineState;

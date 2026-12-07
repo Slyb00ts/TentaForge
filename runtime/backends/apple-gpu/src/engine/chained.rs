@@ -216,8 +216,9 @@ impl DenseEngine {
     }
 
     /// **Why this engine cannot take a chained round of steps reaching `reaches` now**, or `None`: a program other than
-    /// Gemma 4's, a pool with a store below the device (its steps may fill or spill blocks on the host), and a pool that
-    /// would have to back more blocks (the host runs that round unchained, and the next one chains).
+    /// Gemma 4's, a pool with a store below the device (its steps may fill or spill blocks on the host), a pool that
+    /// would have to back more blocks (the host runs that round unchained, and the next one chains), and a seat the
+    /// drafter's gate keeps plain (`DenseEngine::drafter_chain_refusal`).
     pub(crate) fn chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
         if !matches!(self.program, super::EngineProgram::Gemma4(_)) {
             return Some("this model takes no chained step");
@@ -228,7 +229,7 @@ impl DenseEngine {
         if self.pool.backing_for(reaches).is_some() {
             return Some("a chained step would back more of the pool");
         }
-        None
+        self.drafter_chain_refusal(reaches)
     }
 
     /// **Enqueues a chained round** (`enqueue_step_greedy`): each step `(seat, position, token, source)` stands at its

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: dflash.rs
-// Description: The DFlash block-diffusion drafter on the dense Metal engine (TF-P02-104, the Bielik drafters): what the drafter asks of the dense engine (its kernels, seats, embedding gather, head and the three product shapes), the residual rows its passes capture, and the hooks that keep the drafter's context following the seats.
+// Description: The DFlash block-diffusion drafter on the dense Metal engine (TF-P02-104, the Bielik drafters and Gemma 4 31B's): what the drafter asks of the dense engine (its kernels, seats, embedding gather, head and the three product shapes), the residual rows its passes capture, and the hooks that keep the drafter's context following the seats.
 // Example: engine.attach_dflash_image(&device, DflashImage::Bytes(&image), &shape)?;
 // =============================================================================
 
@@ -24,15 +24,127 @@ use crate::hybrid::{DflashDrive, DflashState, DrafterHost, DrafterWidths};
 /// seat that missed passes does not draft again); the answer is the target's whichever way.
 pub(crate) const DFLASH_LIVE_SEATS_MOST: usize = 6;
 
+/// **The scratch role of the captured rows under Gemma 4's program**: past its 22 pass roles (`19` to `21` are its
+/// W8A8 roles; the Llama-family program captures into its role `20`).
+pub(crate) const GEMMA4_CAPTURE_ROLE: usize = 22;
+
+/// **The steps a seat takes between its chain's breaks, and within which a draft ask keeps it unchained**: the drafter's
+/// block of sixteen (AMD's rule for Gemma 4's drafter, `evidence/TF-P02-104/gemma4-dflash-series-amd-20261207.md`).
+const DRAFT_GATE_BLOCK: usize = 16;
+
+/// **Each seat's draft asks against its chained steps** (Gemma 4's program with a drafter, as AMD's): a chained step
+/// holds the seat's next step prepared, and the host's gate drafts nothing over a prepared step, so a seat that asked a
+/// draft within the last block of steps takes no chained step, and a seat that chained a block of steps breaks its chain
+/// once so the gate may try its drafts again.
+#[derive(Default)]
+pub(crate) struct DraftGate {
+    /// Whether each seat asked a draft since its last step.
+    asking: Vec<bool>,
+    /// The steps each seat took since it last asked.
+    since_ask: Vec<usize>,
+    /// The chained steps each seat took since its last ordinary one.
+    chained: Vec<usize>,
+}
+
+impl DraftGate {
+    fn grown(&mut self, seat: usize) {
+        if self.asking.len() <= seat {
+            self.asking.resize(seat + 1, false);
+            self.since_ask.resize(seat + 1, usize::MAX);
+            self.chained.resize(seat + 1, 0);
+        }
+    }
+
+    /// `seat` asked a draft.
+    pub(crate) fn asked(&mut self, seat: usize) {
+        self.grown(seat);
+        self.asking[seat] = true;
+    }
+
+    /// `seats` took a step, chained or not.
+    pub(crate) fn stepped(&mut self, seats: impl Iterator<Item = usize>, chained: bool) {
+        for seat in seats {
+            self.grown(seat);
+            self.since_ask[seat] = if std::mem::take(&mut self.asking[seat]) {
+                0
+            } else {
+                self.since_ask[seat].saturating_add(1)
+            };
+            self.chained[seat] = if chained { self.chained[seat] + 1 } else { 0 };
+        }
+    }
+
+    /// `seat` starts again: no ask, no chain.
+    pub(crate) fn reset(&mut self, seat: usize) {
+        self.grown(seat);
+        self.asking[seat] = false;
+        self.since_ask[seat] = usize::MAX;
+        self.chained[seat] = 0;
+    }
+
+    /// Why a seat whose drafter context could draft may not chain, or `None`.
+    fn refusal(&self, seat: usize) -> Option<&'static str> {
+        if self.since_ask.get(seat).copied().unwrap_or(usize::MAX) < DRAFT_GATE_BLOCK {
+            return Some("a seat that drafts takes no chained step");
+        }
+        if self.chained.get(seat).copied().unwrap_or(0) >= DRAFT_GATE_BLOCK {
+            return Some("a seat that can draft breaks its chain once a block");
+        }
+        None
+    }
+}
+
 impl DenseEngine {
-    /// Whether the drafter's context follows the passes now: live seats do not outnumber
-    /// [`DFLASH_LIVE_SEATS_MOST`].
+    /// Whether the drafter's context follows the passes now: under the Llama-family program, live seats do not outnumber
+    /// [`DFLASH_LIVE_SEATS_MOST`]; under Gemma 4's, always (its short passes plan their follows in the stash, so a wide
+    /// batch keeps drafting).
     pub(super) fn dflash_follows(&self) -> bool {
         self.dflash.is_none()
+            || matches!(self.program, EngineProgram::Gemma4(_))
             || (0..self.pool.seats())
                 .filter(|&seat| self.pool.is_live(seat))
                 .count()
                 <= DFLASH_LIVE_SEATS_MOST
+    }
+
+    /// The scratch role the pass captures the drafter's rows into.
+    pub(super) fn capture_role(&self) -> usize {
+        match self.program {
+            EngineProgram::Dense(_) => 20,
+            EngineProgram::Gemma4(_) => GEMMA4_CAPTURE_ROLE,
+        }
+    }
+
+    /// **Why a chained round reaching `reaches` waits for the drafter**, or `None` ([`DraftGate`]): a round wider than a
+    /// short pass the stash takes, or a seat whose drafter context could draft at its step that asked a draft lately or
+    /// chained a block. `in_flight` rounds on the device are planned in the context already, so a seat's context stands
+    /// at its position.
+    pub(super) fn drafter_chain_refusal(&self, reaches: &[(usize, usize)]) -> Option<&'static str> {
+        let state = self.dflash.as_ref()?;
+        if !self.dflash_follows() {
+            return None;
+        }
+        if reaches.len() > crate::hybrid::DRAFTER_STASH_PASS_ROWS {
+            return Some("a chained round wider than the drafter's short pass");
+        }
+        reaches.iter().find_map(|&(seat, reach)| {
+            let position = reach.checked_sub(1)?;
+            let held = state.held_at(seat)?;
+            if held != position {
+                return None;
+            }
+            self.draft_gate.refusal(seat)
+        })
+    }
+
+    /// `seat` asked the drafter for a draft.
+    pub(crate) fn note_draft_asked(&mut self, seat: usize) {
+        self.draft_gate.asked(seat);
+    }
+
+    /// `seat` starts again from nothing: its gate too.
+    pub(crate) fn reset_draft_gate(&mut self, seat: usize) {
+        self.draft_gate.reset(seat);
     }
 
     /// **Notes what the target chose after each row of a pass** (greedy: the row's largest logit),
@@ -67,8 +179,31 @@ impl DenseEngine {
         device: &MetalDevice,
         runs: &[(usize, usize, usize, usize)],
     ) {
+        if let Some(at) = self.capture_stash.take() {
+            let follow: Vec<crate::hybrid::DflashRun> = runs
+                .iter()
+                .map(|&(seat, first, count, row)| crate::hybrid::DflashRun {
+                    seat,
+                    first,
+                    count,
+                    row,
+                })
+                .collect();
+            self.dflash_follow_stashed(device, &follow, at);
+            return;
+        }
         if let Some(captured) = self.capture.take() {
             self.follow_dflash_runs(device, runs, captured);
+        }
+    }
+
+    /// **`seats`' drafter contexts are unknown from here** (a pass that captured nothing for them): they draft nothing
+    /// until they start again.
+    pub(super) fn forget_drafter_context(&mut self, seats: impl Iterator<Item = usize>) {
+        if let Some(state) = self.dflash.as_mut() {
+            for seat in seats {
+                state.forget(seat);
+            }
         }
     }
 
@@ -119,15 +254,19 @@ impl DrafterHost for DenseEngine {
 
     fn drafter_capture_at(&mut self, buffer: MetalBuffer) {
         self.capture_kept = buffer.byte_len() as u64;
-        self.scratch.keep(20, buffer);
+        let role = self.capture_role();
+        self.scratch.keep(role, buffer);
     }
 
     fn drafter_stashes(&self) -> bool {
-        false
+        // Gemma 4's program plans its short passes' follows in the stash (its chained rounds leave their rows there);
+        // the Llama-family program follows each pass at once
+        matches!(self.program, EngineProgram::Gemma4(_))
     }
 
     fn drafter_keep_capture(&mut self, buffer: MetalBuffer) {
-        self.scratch.keep_within(20, buffer, self.capture_kept);
+        let role = self.capture_role();
+        self.scratch.keep_within(role, buffer, self.capture_kept);
     }
 
     fn drafter_seats(&self) -> usize {
@@ -170,14 +309,10 @@ impl DrafterHost for DenseEngine {
     }
 
     fn drafter_blocked(&self) -> Option<&'static str> {
-        // nothing blocks it on the Llama-family program: a streamed run's pass leaves the captured rows in its set as a
-        // resident one's does (the layers a drafter reads may lie in different command buffers of one pass), and the
-        // drafter's own weights are its image, never the target's streamed layers; Gemma 4's program captures no rows
-        // and runs no verify, so it is served without a drafter
-        match self.program {
-            EngineProgram::Dense(_) => None,
-            EngineProgram::Gemma4(_) => Some(super::gemma4::GEMMA4_DRAFTER_REFUSED),
-        }
+        // nothing blocks it: a streamed run's pass leaves the captured rows in its set as a resident one's does (the
+        // layers a drafter reads may lie in different command buffers of one pass), and the drafter's own weights are
+        // its image, never the target's streamed layers; Gemma 4's walk captures the taps too
+        None
     }
 
     fn drafter_product_view<'s>(
@@ -260,11 +395,16 @@ impl DrafterHost for DenseEngine {
         output: usize,
         half: usize,
     ) -> AppleResult<()> {
+        // Gemma 4's head is its tied embedding (the drafter's soft cap changes no greedy proposal)
+        let head = match &self.program {
+            EngineProgram::Dense(plan) => plan.head,
+            EngineProgram::Gemma4(program) => program.embedding_plane(),
+        };
         self.encode_product(
             batch,
             arena,
             LayerSource::Arena,
-            self.dense_plan()?.head,
+            head,
             rows,
             input,
             output,
@@ -277,6 +417,21 @@ impl DrafterHost for DenseEngine {
         arena: &ArenaView<'a>,
         rows: usize,
     ) -> AppleResult<(GatherShape, MetalView<'a>)> {
+        // Gemma 4's table in its own encoding, its rows raw: the drafter's block rows take no `sqrt(hidden)` scale (the
+        // publisher's `input_embedding_scale` is one)
+        if let EngineProgram::Gemma4(program) = &self.program {
+            let figures = program.figures();
+            let embedding = program.embedding_plane();
+            let gather = GatherShape::new(
+                super::format_of(embedding.kind)?,
+                narrow(figures.vocabulary, "vocabulary")?,
+                narrow(figures.hidden, "width")?,
+                narrow(rows, "rows")?,
+            )?
+            .with_group_shift(embedding.group_shift)?;
+            let table = self.weights(arena, embedding)?;
+            return Ok((gather, table));
+        }
         let plan = self.dense_plan()?;
         let hidden = plan.shape.hidden;
         let format = if plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q4K.block_bytes() {

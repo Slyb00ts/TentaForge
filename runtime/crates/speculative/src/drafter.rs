@@ -317,13 +317,21 @@ const GEMMA4_31B_MXFP4: DraftClass = DraftClass {
     ..GEMMA4_31B_Q4_0
 };
 
+/// An MLX affine release of Gemma 4 31B it (`mlx-community`'s 4-bit, 8-bit and QAT 4-bit): the release door keeps each
+/// matrix's code words as `I32` tensors, the bulk of the file whatever the width (ADR-0016 amendment of 2026-12-07,
+/// the release door).
+const GEMMA4_31B_MLX: DraftClass = DraftClass {
+    bulk: Encoding::I32,
+    ..GEMMA4_31B_Q4_0
+};
+
 const ZLAB_GEMMA4_31B: DrafterEntry = DrafterEntry {
     id: "zlab-gemma-4-31b-it-dflash",
     kind: DrafterKind::DFlash,
     target: TargetMatch {
         architecture: "gemma4",
         vocabulary: GEMMA4_VOCABULARY,
-        classes: &[GEMMA4_31B_Q4_0, GEMMA4_31B_MXFP4],
+        classes: &[GEMMA4_31B_Q4_0, GEMMA4_31B_MXFP4, GEMMA4_31B_MLX],
         lineages: &["google/gemma-4-31B-it", "google/gemma-4-31B"],
     },
     repository: "z-lab/gemma-4-31B-it-DFlash",
@@ -1334,6 +1342,11 @@ mod drafter_tests {
         );
         assert_eq!(
             ids(&gemma(GEMMA4_31B_MXFP4, "google/gemma-4-31B-it")),
+            [ZLAB_GEMMA4_31B.id]
+        );
+        // the MLX affine releases (4-bit, 8-bit, QAT 4-bit) read their code words as `I32`
+        assert_eq!(
+            ids(&gemma(GEMMA4_31B_MLX, "google/gemma-4-31B-it")),
             [ZLAB_GEMMA4_31B.id]
         );
         let twelve = DraftClass {

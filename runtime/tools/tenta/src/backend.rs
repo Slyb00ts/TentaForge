@@ -2857,6 +2857,14 @@ fn mtp_device_bytes(
         .saturating_add(per_seat.saturating_mul(seats as u64))
 }
 
+/// **Whether an Apple GPU target plans its short passes' drafter follows in the drafter's stash**: the hybrid engine
+/// (a recurrent target) and Gemma 4's program of the dense engine (a shape of layer kinds, whose chained rounds leave
+/// their captures there); the Llama-family program follows each pass at once and cuts none.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn apple_drafter_stashes(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    shape.recurrence_present != 0 || shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE
+}
+
 /// **The device bytes a DFlash drafter takes on the Apple GPU beside a target with `seats` seats**,
 /// as the card holds them once it is attached (measured against the placement ledger to the page,
 /// 2026-10-27): the drafter model's own image as loaded (the card part and the host tables, which the
@@ -3053,7 +3061,7 @@ pub(crate) fn drafter_device_bytes(
                     shape,
                     seats,
                     false,
-                    target.shape.recurrence_present != 0,
+                    apple_drafter_stashes(target.shape),
                 )));
             }
             // the MTP head's per-seat key and value caches are records of `P` cut for the rows a seat reaches
@@ -3113,7 +3121,7 @@ pub(crate) fn drafter_device_bytes(
         ),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => Some(apple(
-            dflash_apple_device_bytes(shape, seats, true, target.shape.recurrence_present != 0),
+            dflash_apple_device_bytes(shape, seats, true, apple_drafter_stashes(target.shape)),
         )),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => Some(apple(
@@ -3176,11 +3184,14 @@ pub(crate) fn serving_drafters(
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     if backend == Backend::AppleGpu && runs_drafter_kind(backend, DrafterKind::DSpine) {
         // measured on the stock Q4_K_M file too (slice A5), so its twin comes first
+        // Gemma 4 31B drafts by default here too, inside Gemma's program of the dense engine (ADR-0016 amendment of
+        // 2026-12-07); the catalogue matches it to the 31B's classes alone
         return &[
             SERVING_DSPINE_STOCK,
             SERVING_DSPINE,
             SERVING_BIELIK_DFLASH[0],
             SERVING_BIELIK_DFLASH[1],
+            tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
             SERVING_DEFAULT,
         ];
     }

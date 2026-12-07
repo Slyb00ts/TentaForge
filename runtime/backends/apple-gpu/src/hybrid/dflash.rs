@@ -16,7 +16,9 @@
 //! 2. *Draft.* A block of `block_size` rows at positions `P .. P + block_size`: the last committed
 //!    token (not yet fed) then mask tokens, embedded by the target's own table. Each layer is a
 //!    pre-norm transformer layer whose mixer and MLP are each wrapped in a two-tap convolution with
-//!    per-token coefficients; its attention is non-causal over the ring within `radius`. The output
+//!    per-token coefficients; its attention is non-causal over the ring within `radius` (a drafter whose layers
+//!    name their own windows, Gemma 4's: a sliding layer causal within its window, a full layer over the whole
+//!    ring, and no convolutions). The output
 //!    norm and the **target's** head give one row of logits per proposal row, read greedily.
 //!
 //! **A seat's ring is a window.** Logical position `p` lives at physical `p - base`; when a write
@@ -117,7 +119,11 @@ impl DflashWeights {
         if declared.model_dim != widths.hidden
             || declared.vocabulary as usize != widths.vocabulary
             || declared.kv_width() > 4096
-            || declared.head_dim > 256
+            // the drafter's attention reads heads of at most 128 and groups of at most eight query heads
+            || declared.head_dim > crate::kernels::DFLASH_WIDTH_MOST as usize
+            || declared.kv_heads == 0
+            || !declared.heads.is_multiple_of(declared.kv_heads)
+            || declared.heads / declared.kv_heads > crate::kernels::DFLASH_GROUP_MOST as usize
             || declared.block_size < 2
             || !declared.block_size.is_power_of_two()
         {
@@ -284,9 +290,15 @@ pub(crate) struct DflashState {
 
 impl DflashState {
     /// Positions of `seat`'s context the drafter holds (planned follows counted), `None` unknown.
-    #[cfg(test)]
-    fn held_at(&self, seat: usize) -> Option<usize> {
+    pub(crate) fn held_at(&self, seat: usize) -> Option<usize> {
         self.held.get(seat).copied().flatten()
+    }
+
+    /// `seat`'s context is unknown from here: it drafts nothing until it starts again.
+    pub(crate) fn forget(&mut self, seat: usize) {
+        if let Some(held) = self.held.get_mut(seat) {
+            *held = None;
+        }
     }
 
     /// The ring `seat` holds, if any.
@@ -652,7 +664,19 @@ pub(crate) trait DflashDrive: DrafterHost {
         if let Some(reason) = self.drafter_blocked() {
             return Err(AppleRefusal::NotComputed(reason.to_owned()));
         }
-        if kept + declared.block_size + 1 > ring || kept <= declared.radius.min(ring / 2) {
+        // a causal window must lie inside what a slide keeps; a layer with no mask reads what the ring holds (the
+        // window behind the block: lossless, it costs acceptance only past the kept positions)
+        let widest = declared
+            .windows
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if kept + declared.block_size + 1 > ring
+            || kept <= declared.radius.min(ring / 2)
+            || kept <= widest
+        {
             return Err(malformed(
                 "the DFlash ring cannot keep the attention's reach".to_owned(),
             ));
@@ -1857,7 +1881,16 @@ pub(crate) trait DflashDrive: DrafterHost {
             let stride = narrow(shape.conv_rows(), "convolution stride")?;
             let conv_shape = (rows, hidden_u, stride);
             let block_u = narrow(block, "block")?;
+            // each layer's reach behind and ahead of its query: an earlier drafter's radius either way, a causal sliding
+            // layer its window behind and nothing ahead, a layer with no mask everything the ring holds
             let radius = narrow(shape.radius, "radius")?;
+            let reaches: Vec<(u32, u32)> = (0..layers)
+                .map(|layer| match shape.windows.get(layer) {
+                    None => Ok((radius, radius)),
+                    Some(Some(window)) => Ok((narrow(*window, "window")?, 0)),
+                    Some(None) => Ok((u32::MAX, u32::MAX)),
+                })
+                .collect::<AppleResult<_>>()?;
             let mut batch = device.batch(&mut set)?;
             for &(ring_index, shift, kept) in &slides {
                 let row_bytes = kv * 2;
@@ -1892,7 +1925,7 @@ pub(crate) trait DflashDrive: DrafterHost {
                 kernels.gather_rows_f32(gather, embedding, tokens, out)
             })?;
             let (mut hidden, mut spare) = (slot(HIDDEN), slot(SPARE));
-            for layer in 0..layers {
+            for (layer, &reach) in reaches.iter().enumerate().take(layers) {
                 let pre_mixer = weights.vector(DFlashVector::PreMixerNorm, layer)?;
                 let pre_mlp = weights.vector(DFlashVector::PreMlpNorm, layer)?;
                 // A plain drafter (no convolutions) feeds each product the norm's rows and adds the
@@ -2003,7 +2036,8 @@ pub(crate) trait DflashDrive: DrafterHost {
                         )?;
                         kernels.dflash_attention_f16(
                             (heads, kv_heads, head_dim),
-                            (first, block_u, radius, base),
+                            (first, block_u, base),
+                            reach,
                             MetalView::new(query, at, length)?,
                             MetalView::new(keys, seat_at, window * kv * 2)?,
                             MetalView::new(values, seat_at, window * kv * 2)?,

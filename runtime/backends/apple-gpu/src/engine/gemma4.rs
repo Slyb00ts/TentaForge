@@ -32,7 +32,7 @@ use super::{
     uploaded,
 };
 use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
-use crate::hybrid::{FLUSH_LAYERS, FLUSH_MAX_ROWS};
+use crate::hybrid::{DflashDrive, FLUSH_LAYERS, FLUSH_MAX_ROWS};
 use crate::kernels::GateOutput;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
@@ -56,9 +56,6 @@ pub(crate) const GEMMA4_LLAMA_ONLY_REFUSED: &str = "an operation of the Llama-fa
 /// first).
 pub(crate) const GEMMA4_FP8_CACHE_REFUSED: &str =
     "Gemma 4's program of the Metal dense engine reads a half-precision key/value cache alone";
-/// No DFlash drafter: the walk captures no target rows.
-pub(crate) const GEMMA4_DRAFTER_REFUSED: &str =
-    "Gemma 4's program of the Metal dense engine captures no rows for a DFlash drafter";
 
 /// The figures the engine reads of the program.
 #[derive(Clone, Copy, Debug)]
@@ -515,6 +512,11 @@ impl Gemma4Program {
         ))
     }
 
+    /// The tied embedding: the walk's table and its head, and a DFlash drafter's block rows and head.
+    pub(crate) const fn embedding_plane(&self) -> Plane {
+        self.embedding
+    }
+
     pub(crate) const fn figures(&self) -> Figures {
         self.figures
     }
@@ -559,12 +561,15 @@ pub(crate) const I8_ROLES: [usize; 3] = [19, 20, 21];
 
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to `partials`, their priced figure
 /// (`DenseEngine::partials_kept`); the W8A8 product's roles at their placeholder, so a pass under the plan cuts them
-/// for itself alone as the Llama-family program's does; every other whatever it asked.
-const fn kept_bound(role: usize, partials: u64) -> u64 {
+/// for itself alone as the Llama-family program's does; the drafter's capture up to `capture`
+/// (`DenseEngine::capture_kept`); every other whatever it asked.
+const fn kept_bound(role: usize, partials: u64, capture: u64) -> u64 {
     if role == PARTIALS_ROLE {
         partials
     } else if role == I8_ROLES[0] || role == I8_ROLES[1] || role == I8_ROLES[2] {
         crate::placement::PASS_PLACEHOLDER_BYTES
+    } else if role == super::dflash::GEMMA4_CAPTURE_ROLE {
+        capture
     } else {
         u64::MAX
     }
@@ -769,6 +774,33 @@ impl DenseEngine {
     ) -> AppleResult<PassOutcome> {
         let (infos, tokens) = self.admit_pass(device, runs)?;
         let count = tokens.len();
+        // **the target layers whose residual an attached DFlash drafter reads** (its six taps), captured after each such
+        // layer: a short pass's into the drafter's stash at its row (its follow planned, run with the others before a
+        // draft), a wider pass's into the capture role (followed at once); a chained round's into the stash alone
+        let mut capture_layers = if self.dflash_follows() {
+            self.dflash_capture_layers()
+        } else {
+            Vec::new()
+        };
+        self.capture_stash = None;
+        let stash_at = if capture_layers.is_empty() {
+            None
+        } else {
+            self.dflash_stash_at(device, count)
+        };
+        // the stash is taken where the pass's set holds it (no refusal before that leaves it taken)
+        let stash_rows = stash_at;
+        // a chained round's rows are read after it completes: with no stash its seats' contexts are left behind once
+        // the round commits (a refused round leaves them as they were)
+        let forget_contexts = chain.is_some() && stash_rows.is_none() && !capture_layers.is_empty();
+        if forget_contexts {
+            capture_layers.clear();
+        }
+        let capture_bytes = if capture_layers.is_empty() {
+            4
+        } else {
+            capture_layers.len() * self.gemma4()?.figures().hidden * count * 4
+        };
         // a product's half copy is never one an earlier pass left
         self.half_ready.set(false);
         self.half_given.set(false);
@@ -827,9 +859,13 @@ impl DenseEngine {
         let (plans, partials_bytes, skip_at, sliding_table, full_table, widest_ff) = {
             let program = self.gemma4()?;
             // where the skip compacts the rows: a pass of one row a run has nothing to compact
-            let skip_at = program
-                .skip_from
-                .filter(|_| !verify && !streamed && program.skip && (count > answered || headless));
+            let skip_at = program.skip_from.filter(|_| {
+                !verify
+                    && !streamed
+                    && program.skip
+                    && capture_layers.is_empty()
+                    && (count > answered || headless)
+            });
             let mut plans = Vec::with_capacity(layer_count);
             let mut partials_bytes = 0_usize;
             for (index, layer) in program.layers.iter().enumerate() {
@@ -981,8 +1017,10 @@ impl DenseEngine {
         let [i8_codes, i8_scales, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
             planes.scratch(count).map(|bytes| bytes.max(4))
         });
-        // a streamed pass's carry, the set's last
-        let carry_slot = slot(22);
+        // the drafter's capture (the stash where a short pass captures into it), then a streamed pass's carry, the set's
+        // last
+        let capture_slot = slot(super::dflash::GEMMA4_CAPTURE_ROLE);
+        let carry_slot = slot(super::dflash::GEMMA4_CAPTURE_ROLE + 1);
         // `--diagnostics gemma4-layers`: the rows a pass answers after each layer's two stages, read back after it
         let layers_on = tenta_execution_artifact::gemma4_layers::on()
             && !verify
@@ -1046,9 +1084,23 @@ impl DenseEngine {
                     device,
                     role,
                     bytes,
-                    kept_bound(role, self.partials_kept),
+                    kept_bound(role, self.partials_kept, self.capture_kept),
                 )?);
             }
+            set.push(match stash_rows.and_then(|_| self.dflash_take_stash()) {
+                Some(stash) => stash,
+                None if stash_rows.is_some() => return Err(AppleRefusal::OutOfRange),
+                None => self.scratch.take_within(
+                    device,
+                    super::dflash::GEMMA4_CAPTURE_ROLE,
+                    capture_bytes,
+                    kept_bound(
+                        super::dflash::GEMMA4_CAPTURE_ROLE,
+                        self.partials_kept,
+                        self.capture_kept,
+                    ),
+                )?,
+            });
             if let Some(buffer) = carry.take() {
                 set.push(buffer);
             }
@@ -1547,6 +1599,31 @@ impl DenseEngine {
                         std::mem::swap(&mut hidden_slot, &mut spare_slot);
                     }};
                 }
+                // **a layer the DFlash drafter reads**: its residual rows, layer after layer, `stride` rows each (the
+                // pass's own rows, or the stash's from its row)
+                macro_rules! tap {
+                    () => {{
+                        if let Some(captured) =
+                            capture_layers.iter().position(|wanted| *wanted == index)
+                        {
+                            let source_slot = hidden_slot;
+                            let row_bytes = count * hidden * 4;
+                            let (stride, first_row) = stash_rows
+                                .map_or((count, 0), |at| (crate::hybrid::DFLASH_STASH_ROWS, at));
+                            let at_bytes = (captured * stride + first_row) * hidden * 4;
+                            let words = narrow(count * hidden, "capture")?;
+                            batch.encode(move |set| {
+                                let ([source], [target]) =
+                                    set.slots([source_slot], [capture_slot])?;
+                                kernels.copy_f32(
+                                    words,
+                                    MetalView::new(source, 0, row_bytes)?,
+                                    MetalViewMut::new(target, at_bytes, row_bytes)?,
+                                )
+                            })?;
+                        }
+                    }};
+                }
                 // `--diagnostics gemma4-layers`: each answered run's row of the stream after the stage `$stage`
                 macro_rules! capture {
                     ($stage:expr, $from:expr) => {{
@@ -1646,6 +1723,7 @@ impl DenseEngine {
                         next_query
                     );
                     capture!(2, hidden_slot);
+                    tap!();
                     attention_normed = next_norm.is_some();
                     continue;
                 };
@@ -1701,6 +1779,7 @@ impl DenseEngine {
                 )?;
                 post_norm!(post_norm, Some(layer.output_scale), next_norm, next_query);
                 capture!(2, hidden_slot);
+                tap!();
                 attention_normed = next_norm.is_some();
             }
             if !stopped && !headless {
@@ -1816,14 +1895,36 @@ impl DenseEngine {
         if let (Some(buffer), Some(window)) = (carry.take(), self.stream_window.as_mut()) {
             window.keep_carry(buffer);
         }
+        // the capture: a stash goes back to the drafter (its rows planned after the pass), a capture the drafter follows
+        // is kept for it, every other back to the scratch with the roles
+        self.capture = None;
+        if set.len() > capture_slot {
+            if stash_rows.is_some() {
+                let buffer = set.remove(capture_slot);
+                self.dflash_return_stash(buffer);
+                if outcome.is_ok() {
+                    self.capture_stash = stash_rows;
+                }
+            } else if !capture_layers.is_empty() && outcome.is_ok() {
+                self.capture = Some(set.remove(capture_slot));
+            }
+        }
+        let capture_taken = set.len() == capture_slot;
         for (role, buffer) in set.drain(base..).enumerate() {
+            let role = if capture_taken && role >= super::dflash::GEMMA4_CAPTURE_ROLE {
+                role + 1
+            } else {
+                role
+            };
             match chain {
                 Some(round) if super::chained::LANE_ROLES.contains(&role) => {
                     self.lanes_of(round).keep(round.lane, role, buffer);
                 }
-                _ => self
-                    .scratch
-                    .keep_within(role, buffer, kept_bound(role, self.partials_kept)),
+                _ => self.scratch.keep_within(
+                    role,
+                    buffer,
+                    kept_bound(role, self.partials_kept, self.capture_kept),
+                ),
             }
         }
         let picks = PickBuffers::take_back(&mut set, pick_capacity);
@@ -1842,8 +1943,34 @@ impl DenseEngine {
         }
         self.rows_mode = false;
         self.one_row_pass = false;
-        let (answer, gpu_seconds) = outcome?;
+        let (answer, gpu_seconds) = match outcome {
+            Ok(done) => done,
+            Err(refusal) => {
+                self.capture = None;
+                self.capture_stash = None;
+                return Err(refusal);
+            }
+        };
         self.commit_pass(&infos, gpu_seconds);
+        if forget_contexts {
+            self.forget_drafter_context(infos.iter().map(|info| info.seat));
+        }
+        if self.dflash.is_some() {
+            let seats = infos.iter().map(|info| info.seat);
+            self.draft_gate.stepped(seats, chain.is_some());
+            if let PassOutcome::Answered(answers) = &answer {
+                let chosen: Vec<(usize, usize, usize)> = infos
+                    .iter()
+                    .map(|info| (info.seat, info.first, info.count))
+                    .collect();
+                self.note_selected(&chosen, answers);
+            }
+            let counted: Vec<(usize, usize, usize, usize)> = infos
+                .iter()
+                .map(|info| (info.seat, info.first, info.count, info.offset))
+                .collect();
+            self.follow_drafter(device, &counted);
+        }
         Ok(answer)
     }
 }

@@ -87,6 +87,12 @@ const MPP_TOKENS_TILE_NARROW: usize = 64;
 const MPP_NARROW_GAIN_PERCENT: usize = 5;
 /// Fewer tokens than this run the simdgroup kernel: a tile of 128 tokens would be mostly padding.
 pub const MPP_MIN_TOKENS: u32 = 32;
+
+/// The most query heads a key/value head serves in the DFlash drafter's attention (`dflash_attention_f16`).
+pub const DFLASH_GROUP_MOST: u32 = 8;
+/// The widest head the DFlash drafter's attention reads.
+pub const DFLASH_WIDTH_MOST: u32 = 128;
+
 /// The step order's K groups (`STEP_ORDER_GROUPS` in `kernels_mpp.metal`; owner decisions of 2026-11-14 and
 /// 2026-11-15): group g of a Q4_K or Q6_K row is the two 32-wide steps of every block whose codes share their bytes
 /// (Q4_K 2g and 2g + 1; Q6_K s and s + 2, s = 4 (g / 2) + g % 2).
@@ -2158,12 +2164,15 @@ impl KernelSet {
 
     /// **The DFlash drafter's attention for one block** (`dflash_attention_f16`): `block` query
     /// rows at logical positions `first ..` over a seat's ring of half keys and values whose
-    /// physical zero is logical `base`; non-causal within `radius`.
+    /// physical zero is logical `base`; a row sees the keys at most `behind` positions before it and
+    /// `ahead` after it within the block (`u32::MAX` no bound).
+    /// An earlier drafter's radius is both; a causal sliding layer's window is `(window, 0)`.
     #[allow(clippy::too_many_arguments)]
     pub fn dflash_attention_f16<'a>(
         &'a self,
         (heads, kv_heads, width): (u32, u32, u32),
-        (first, block, radius, base): (u32, u32, u32, u32),
+        (first, block, base): (u32, u32, u32),
+        (behind, ahead): (u32, u32),
         query: impl KernelInput<'a>,
         keys: impl KernelInput<'a>,
         values: impl KernelInput<'a>,
@@ -2172,8 +2181,9 @@ impl KernelSet {
         if heads == 0
             || kv_heads == 0
             || !heads.is_multiple_of(kv_heads)
+            || heads / kv_heads > DFLASH_GROUP_MOST
             || width == 0
-            || width > 256
+            || width > DFLASH_WIDTH_MOST
             || block == 0
             || first < base
         {
@@ -2191,6 +2201,7 @@ impl KernelSet {
         at_least("keys", keys.byte_len(), needed)?;
         at_least("values", values.byte_len(), needed)?;
         let threads = fixed_threads(&self.dflash_attention_f16, 4 * SIMD_WIDTH)?;
+        let kv_groups = kv_heads as usize;
         Ok(MetalDispatch::checked(
             &self.dflash_attention_f16,
             vec![
@@ -2204,12 +2215,13 @@ impl KernelSet {
                     width,
                     first,
                     block,
-                    radius,
+                    behind,
+                    ahead,
                     base,
                     (width as f32).sqrt().recip().to_bits(),
                 ])),
             ],
-            [heads as usize, block as usize, 1],
+            [kv_groups, block as usize, 1],
             [threads, 1, 1],
         ))
     }

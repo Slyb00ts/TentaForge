@@ -1485,6 +1485,11 @@ fn every_construct_gemma4s_template_needs_is_evaluated() {
             "122",
         ),
         (
+            // Python's three-bound `range`, as Gemma 4's MLX releases walk the messages backwards
+            "{%- for i in range(3, -1, -1) %}{{ i }}{%- endfor %}|{%- for i in range(0, 7, 3) %}{{ i }}{%- endfor %}|{{ range(2, 2, -1) | length }}",
+            "3210|036|0",
+        ),
+        (
             "{{- messages[0].get('role') }}|{{ messages[0].get('reasoning') is none }}|{{ messages[0].get('x', 'd') }}",
             "system|true|d",
         ),

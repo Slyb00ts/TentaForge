@@ -2976,23 +2976,47 @@ impl Machine<'_> {
                         }
                     }
                 }
-                let (start, stop) = match bounds.as_slice() {
-                    [stop] => (0, *stop),
-                    [start, stop] => (*start, *stop),
+                // Python's `range`: a stop, a start and a stop, or a start, a stop and a step (never zero)
+                let (start, stop, step) = match bounds.as_slice() {
+                    [stop] => (0, *stop, 1),
+                    [start, stop] => (*start, *stop, 1),
+                    [start, stop, step] if *step != 0 => (*start, *stop, *step),
+                    [_, _, _] => {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "calls `range` with a step of zero",
+                        });
+                    }
                     _ => {
                         return Err(TemplateRefusal::MalformedSource {
                             at: 0,
-                            reason: "calls `range` with other than one or two bounds",
+                            reason: "calls `range` with other than one, two or three bounds",
                         });
                     }
                 };
-                if stop.saturating_sub(start) > MAX_RANGE {
+                let span = if step > 0 {
+                    stop.saturating_sub(start)
+                } else {
+                    start.saturating_sub(stop)
+                };
+                let count = if span <= 0 {
+                    0
+                } else {
+                    (span - 1) / step.saturating_abs() + 1
+                };
+                if count > MAX_RANGE {
                     return Err(TemplateRefusal::MalformedSource {
                         at: 0,
                         reason: "calls `range` past the integers this subset answers",
                     });
                 }
-                let list = Value::List((start..stop.max(start)).map(Value::Number).collect());
+                let list = Value::List(
+                    (0..count)
+                        .map(|index| {
+                            Value::Number(start.saturating_add(index.saturating_mul(step)))
+                        })
+                        .collect(),
+                );
                 self.session.hold(list.byte_size())?;
                 Ok(list)
             }

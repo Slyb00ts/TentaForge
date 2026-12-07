@@ -2274,6 +2274,7 @@ mod imp {
                 Self::Dense(engine) => {
                     engine.clear_pending(seat);
                     engine.dflash_reset(seat);
+                    engine.reset_draft_gate(seat);
                     engine.seats_mut().release(seat)
                 }
                 Self::Hybrid(engine) => engine.release(device.metal(), seat),
@@ -2335,6 +2336,7 @@ mod imp {
                     engine.seats_mut().retire(seat)?;
                     engine.clear_pending(seat);
                     engine.dflash_reset(seat);
+                    engine.reset_draft_gate(seat);
                     Ok(())
                 }
                 Self::Hybrid(engine) => engine.retire(device.metal(), seat),
@@ -3121,6 +3123,7 @@ mod imp {
                     engine.mtp_draft(device.metal(), &view, seat, last_token, depth)
                 }
                 Self::Dense(engine) if engine.dflash_block() > 0 => {
+                    engine.note_draft_asked(seat);
                     engine.dflash_draft_one(device.metal(), &view, seat, last_token, depth)
                 }
                 Self::Dense(_)
