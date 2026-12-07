@@ -3055,6 +3055,11 @@ enum RewindingSettle {
     /// since a seat left alone in the next round's fresh ticket would run the one-row order where the unchained road
     /// runs it in the batch.
     AdoptBeside(RequestSlotId),
+    /// **The round settles itself before a prompt's call** ([`AdapterModelStepExecutor::chain_round`] where the driver
+    /// stated [`tenta_schedule::planner::NextCall::Prompt`]): [`Self::AdoptBeside`] with no seat of its own, so every
+    /// greedy step whose pick is a token is adopted and the round's device time is spent inside the round, where the
+    /// driver's decode gap prices it, not inside the prompt's first call.
+    AdoptAll,
 }
 
 /// **A chained greedy round accepted and not yet collected** (ABI 44 group 41, ADR-0013 amendment
@@ -3248,6 +3253,10 @@ pub struct AdapterModelStepExecutor {
     /// settles the last. Every other word of the executor settles it first
     /// ([`Self::settle_chain`]): cut back on seats that rewind, adopted on seats that cannot.
     chained: Option<ChainLive>,
+    /// **A folded round's steps ahead, collected and not yet adopted** ([`Self::chain_round`]'s fold before a prompt's
+    /// call): each adopted seat's next step ran beside a fresh seat's step in one pass, and its pick is adopted by
+    /// [`Self::land_before_a_prompt`] once the round's own picks are held. Every settle lands it first.
+    landed: Option<(Vec<ChainEntry>, Vec<ChainPick>)>,
     /// Whether the backend offers group 41, discovered as [`Self::greedy_offered`] is.
     chained_offered: Option<bool>,
     /// Whether the backend offers group 41's chained sampled picks (ABI 70, `chained-sampled`) for this model, discovered
@@ -3638,6 +3647,7 @@ impl AdapterModelStepExecutor {
             delivered_pick: None,
             pick_wanted: false,
             chained: None,
+            landed: None,
             chained_offered: None,
             chained_sampled_offered: None,
             soft_cap_offered: false,
@@ -4929,6 +4939,9 @@ impl AdapterModelStepExecutor {
     /// ([`ModelStepExecutor::stands_ahead`]). A collect that answers no picks leaves the seats where
     /// nothing can say, and they are poisoned.
     fn settle_chain(&mut self, settle: RewindingSettle) {
+        if let Some((entries, picks)) = self.landed.take() {
+            self.settle_picks(&entries, Ok(picks), settle);
+        }
         let Some(live) = self.chained.take() else {
             return;
         };
@@ -4945,26 +4958,40 @@ impl AdapterModelStepExecutor {
                     })
             },
         );
+        self.settle_picks(&live.entries, picks, settle);
+    }
+
+    /// **What [`Self::settle_chain`] does with a round's collected picks**: cut back, adopted or poisoned, as its doc
+    /// says. Also the landing of a folded round's steps ahead ([`Self::land_before_a_prompt`]).
+    fn settle_picks(
+        &mut self,
+        entries: &[ChainEntry],
+        picks: Result<Vec<ChainPick>, PluginRefusal>,
+        settle: RewindingSettle,
+    ) {
         if self.rewinds {
-            let RewindingSettle::AdoptBeside(prompt) = settle else {
-                self.rewind_entries(&live.entries);
-                return;
+            let prompt = match settle {
+                RewindingSettle::CutBack => {
+                    self.rewind_entries(entries);
+                    return;
+                }
+                RewindingSettle::AdoptBeside(prompt) => Some(prompt),
+                RewindingSettle::AdoptAll => None,
             };
             if self.lone_row_ordered {
-                self.rewind_entries(&live.entries);
+                self.rewind_entries(entries);
                 return;
             }
             let Ok(picks) = picks else {
-                self.rewind_entries(&live.entries);
+                self.rewind_entries(entries);
                 return;
             };
-            let (kept, cut): (Vec<_>, Vec<_>) = live
-                .entries
+            let (kept, cut): (Vec<_>, Vec<_>) = entries
                 .iter()
                 .zip(picks.iter().map(adopted_pick))
                 .map(|(entry, pick)| (*entry, pick))
                 .partition(|(entry, pick)| {
-                    entry.slot != prompt
+                    Some(entry.slot) != prompt
                         && entry.token != GreedyPickRepr::NONE_TOKEN
                         && pick.token != GreedyPickRepr::NONE_TOKEN
                 });
@@ -4978,14 +5005,14 @@ impl AdapterModelStepExecutor {
             Ok(picks) => {
                 // a seat that cannot rewind rides only greedy ([`Self::chain_ready`])
                 let picks: Vec<RowPick> = picks.iter().map(adopted_pick).collect();
-                self.adopt_entries(&live.entries, &picks);
+                self.adopt_entries(entries, &picks);
             }
             Err(_) => {
-                for entry in &live.entries {
+                for entry in entries {
                     self.forget_slot(entry.slot);
                 }
                 self.poison_entries(
-                    live.entries.iter().map(|entry| entry.slot),
+                    entries.iter().map(|entry| entry.slot),
                     "a chained round that could not be collected",
                 );
             }
@@ -5172,6 +5199,90 @@ impl AdapterModelStepExecutor {
             .iter()
             .map(|step| self.chain_draws(step.slot))
             .collect();
+        // **The fold before a prompt's call** (ADR-0062 amendment of 2026-12-07): where a prompt's call comes next and
+        // the round lands what it chains ([`Self::land_before_a_prompt`]), a seat that has just left its prompt beside
+        // seats whose steps a settled round adopted runs its step in one pass with their next steps, each row at its
+        // own position, instead of a pass of its own: the unchained road's one pass a round. The fresh seat's pick
+        // answers this round, the others' are adopted for the round after.
+        if self.next_call == tenta_schedule::planner::NextCall::Prompt
+            && live.is_none()
+            && !fresh.is_empty()
+            && taken
+                .iter()
+                .any(|source| matches!(source, Source::Adopted(_)))
+            && !draws.iter().any(|draws| *draws)
+        {
+            let ahead = |source: &Source| u64::from(matches!(source, Source::Adopted(_)));
+            let calls: Vec<ChainedStepRepr> = steps
+                .iter()
+                .zip(&taken)
+                .map(|(step, source)| match source {
+                    Source::Adopted(pick) => chained_step(step, CHAINED_TOKEN_GIVEN, pick.token, 1),
+                    Source::Live(_) | Source::Fresh => {
+                        chained_step(step, CHAINED_TOKEN_GIVEN, step.token, 0)
+                    }
+                })
+                .collect();
+            let no_draws = vec![false; steps.len()];
+            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? else {
+                // declined with no effect: the adopted picks are still held and the ordinary road reads them
+                return Ok(None);
+            };
+            let collected = self.collect_chained(ticket, &no_draws, &|index: usize| {
+                steps
+                    .get(index)
+                    .zip(taken.get(index))
+                    .map_or((u32::MAX, u64::MAX), |(step, source)| {
+                        (step.slot.get(), step.position + ahead(source))
+                    })
+            });
+            let collected = match collected {
+                Ok(picks) if picks.len() == steps.len() => picks,
+                answered => {
+                    let refused = match answered {
+                        Err(refusal) => {
+                            self.plugin_step_refusal("dispatching a batched decode", &refusal)
+                        }
+                        Ok(_) => self.step_refusal(
+                            "dispatching a batched decode",
+                            "answered no pick for a step it was given".to_owned(),
+                        ),
+                    };
+                    self.poison_entries(
+                        steps.iter().map(|step| step.slot),
+                        "a chained round the backend refused part-way",
+                    );
+                    for step in steps {
+                        self.forget_slot(step.slot);
+                    }
+                    self.give_up_a_cut_words_seats(steps.iter().map(|step| step.slot), &refused);
+                    return Err(refused);
+                }
+            };
+            let mut picks: Vec<ChainPick> = Vec::with_capacity(steps.len());
+            let (mut entries, mut ahead_picks) = (Vec::new(), Vec::new());
+            for ((step, source), pick) in steps.iter().zip(&taken).zip(collected) {
+                if let Source::Adopted(adopted) = source {
+                    self.prepared.consume_adopted(step);
+                    picks.push(ChainPick::Greedy(*adopted));
+                    entries.push(ChainEntry {
+                        slot: step.slot,
+                        position: step.position + 1,
+                        token: adopted.token,
+                        sampled: false,
+                    });
+                    ahead_picks.push(pick);
+                } else {
+                    picks.push(pick);
+                }
+            }
+            self.landed = Some((entries, ahead_picks));
+            self.record_cost(false, steps.len(), steps.len(), started);
+            for step in steps {
+                self.forget_slot(step.slot);
+            }
+            return Ok(Some(picks));
+        }
         // The fresh seats' own ticket, GIVEN their tokens.
         let given = if fresh.is_empty() {
             None
@@ -5388,6 +5499,22 @@ impl AdapterModelStepExecutor {
             self.forget_slot(step.slot);
         }
         Ok(Some(picks))
+    }
+
+    /// **Brings in the round a chain left in flight where a prompt's call comes next** (`NextCall::Prompt`, a driver that
+    /// does not mix; ADR-0062 amendment of 2026-12-07): that call would wait for the round ahead before its chunk, so
+    /// the decode round lands it and adopts it ([`RewindingSettle::AdoptAll`]): the same device work, and the wait is
+    /// spent in the decode round, where the driver's decode gap prices it. Left to the call, it priced the call one
+    /// step dearer and the round almost free, and the gap paused the prompts for about 65 % more rounds (Bielik 7B on
+    /// one AMD card at 32 clients: 189 to 200 pauses against the unchained road's 115, TTFT +8 %). Called once the
+    /// round's own picks are held, so the adopted picks are never taken for a replaced slot's.
+    fn land_before_a_prompt(&mut self) {
+        if let Some((entries, picks)) = self.landed.take() {
+            self.settle_picks(&entries, Ok(picks), RewindingSettle::AdoptAll);
+        }
+        if self.next_call == tenta_schedule::planner::NextCall::Prompt {
+            self.settle_chain(RewindingSettle::AdoptAll);
+        }
     }
 
     /// **One batched decode with a flag a step** (ABI 32 group 33): a flagged step's pick is held
@@ -5781,6 +5908,12 @@ impl AdapterModelStepExecutor {
             .as_ref()
             .and_then(|live| live.entries.first())
             .map(|entry| entry.position)
+    }
+
+    /// Whether `slot` holds a step a settled chain adopted ([`PreparedRows::holds_adopted`]).
+    #[cfg(test)]
+    pub(crate) fn holds_adopted(&self, slot: RequestSlotId) -> bool {
+        self.prepared.holds_adopted(slot)
     }
 
     /// Says the served model's seats rewind, which an executor built without an admitted model cannot know; what a
@@ -7863,6 +7996,7 @@ impl AdapterModelStepExecutor {
                 ChainPick::Greedy(pick) => self.delivered_pick = Some(pick),
                 ChainPick::Sampled(pick) => self.delivered_sampled = Some(pick),
             }
+            self.land_before_a_prompt();
             return Ok(Vec::new());
         }
         self.settle_chain(RewindingSettle::CutBack);
@@ -10803,6 +10937,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     ChainPick::Sampled(pick) => self.prepared.hold_sampled(*step, pick),
                 }
             }
+            self.land_before_a_prompt();
             return Ok(steps.len());
         }
         self.settle_chain(RewindingSettle::CutBack);
