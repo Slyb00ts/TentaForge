@@ -50,11 +50,11 @@ use crate::emitter::gemma4_program::{
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
-use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE};
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
+    GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
     GEMMA4_VALUES_FROM_KEYS, Gemma4Layer, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
     gemma4_weight_parts,
 };
@@ -132,6 +132,10 @@ struct Plane {
     /// The tied `Q6_K` head, which the products and the gather read laid out interleaved (b3 of the one-client decode
     /// plan); the per-layer token table, another `Q6_K` plane, stays row-major.
     head: bool,
+    /// **A plane the producer wrote in the dense engine's resident layout** (AMD's Quark MXFP4 release, ADR-0012
+    /// amendment of 2026-12-07): an MXFP4 matrix (code 95) or the `BF16` word table (code 71), rows interleaved in
+    /// groups of 32 as written, so the engine lays out nothing.
+    resident: bool,
 }
 
 const _: () = assert!(GEMMA4_INTERLEAVE_GROUP_ROWS == super::resident::INTERLEAVE);
@@ -145,7 +149,8 @@ impl Plane {
     /// in both layouts, so every bit is the row-major plane's (`an_interleaved_q4_0_plane_answers_the_row_major_planes_
     /// bits_in_every_program`).
     fn interleaves(self) -> bool {
-        (self.kind == Kind::Q40 || self.head)
+        !self.resident
+            && (self.kind == Kind::Q40 || self.head)
             && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
     }
 
@@ -172,7 +177,7 @@ impl Plane {
             self.kind,
             kernel_block_bytes(self.kind),
         );
-        if self.interleaves() {
+        if self.interleaves() || self.resident {
             plane.group_shift = GEMMA4_INTERLEAVE_GROUP_ROWS.trailing_zeros();
         }
         plane
@@ -628,6 +633,8 @@ pub(crate) fn gemma4_working_set(
         .map(|source| source.destination_offset + source.destination_length)
         .max()
         .unwrap_or(0);
+    // (a release's `BF16` vectors widened past the span, as the engine holds them)
+    let constants = widened_constants_len(metadata, constants);
     gemma4_working_set_of(
         block,
         &metadata.shape,
@@ -789,6 +796,12 @@ pub(crate) struct Gemma4Engine {
 /// own gates, which a group wave's marks would run past.
 pub(crate) const GROUP_STAGED_REFUSED: &str = "a Gemma 4 group step with staged reads";
 
+/// **The refusal of a tensor group over a release's resident planes** (AMD's Quark MXFP4 release, ADR-0012 amendment of
+/// 2026-12-07): a rank cuts a plane by rows and columns of the row-major layout, and a resident plane's rows lie
+/// interleaved in groups of 32; one card serves it.
+pub(crate) const RESIDENT_RANK_REFUSED: &str =
+    "a Gemma 4 tensor group over MXFP4 or BF16 resident planes (one card serves the Quark release)";
+
 /// The refusal of a rank's step outside its group: a rank's partial sums are its group's.
 pub(crate) const RANK_ALONE_REFUSED: &str = "a Gemma 4 rank's step outside its group";
 
@@ -804,6 +817,8 @@ struct LayerRows {
 struct Sources<'a> {
     metadata: &'a ResidentMetadata,
     constants_len: usize,
+    /// Where each `BF16` vector's `F32` widening lies in the constants the card holds ([`widened_constants`]).
+    widened: &'a [(String, u64)],
 }
 
 impl Sources<'_> {
@@ -816,18 +831,35 @@ impl Sources<'_> {
     }
 
     /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in the weights span.
+    ///
+    /// AMD's Quark MXFP4 release (ADR-0012 amendment of 2026-12-07) stores a layer matrix the GGUF stores `Q4_0` as MXFP4
+    /// and the word table the GGUF stores `Q6_K` as `BF16`, both in the dense engine's resident layout: such a source is
+    /// read in its own encoding.
     fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> io::Result<Plane> {
         let source = self.source(name)?;
+        let stored = source.destination_encoding;
+        let (encoding, resident) = match (encoding, stored) {
+            (Q4_0_SOURCE, MXFP4_RESIDENT) => (MXFP4_RESIDENT, true),
+            (GEMMA4_Q6_K, BF16_RESIDENT) if name == "token_embd.weight" => (BF16_RESIDENT, true),
+            _ => (encoding, false),
+        };
         let kind = match encoding {
             Q4_0_SOURCE => Kind::Q40,
             GEMMA4_Q6_K => Kind::Q6,
             GEMMA4_F16 => Kind::F16,
+            MXFP4_RESIDENT => Kind::Mxfp4,
+            BF16_RESIDENT => Kind::Bf16,
             _ => {
                 return Err(invalid(
                     "a Gemma 4 matrix encoding this engine does not read",
                 ));
             }
         };
+        if resident && !rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
+            return Err(invalid(format!(
+                "`{name}` is a resident plane of {rows} rows, not whole groups of 32"
+            )));
+        }
         let length = (rows * (columns / 256) * kernel_block_bytes(kind)) as u64;
         if source.destination_span != 0
             || source.destination_encoding != encoding
@@ -847,12 +879,25 @@ impl Sources<'_> {
             columns,
             kind,
             head: false,
+            resident,
         })
     }
 
-    /// The offset in the constants span of the `F32` vector `name` of `count` values.
+    /// The offset in the constants span of the `F32` vector `name` of `count` values: a vector the image keeps `BF16`
+    /// (a release's norms, as released) at its widening ([`widened_constants`]).
     fn vector(&self, name: &str, count: usize) -> io::Result<u64> {
         let source = self.source(name)?;
+        if source.destination_span == 1
+            && source.destination_encoding == GEMMA4_BF16
+            && source.destination_length == (count * 2) as u64
+        {
+            return self
+                .widened
+                .iter()
+                .find(|(widened, _)| widened == name)
+                .map(|(_, at)| *at)
+                .ok_or_else(|| invalid(format!("`{name}` has no F32 widening")));
+        }
         if source.destination_span != 1
             || source.destination_encoding != GEMMA4_F32
             || source.destination_length != (count * 4) as u64
@@ -864,6 +909,61 @@ impl Sources<'_> {
         }
         Ok(source.destination_offset)
     }
+}
+
+/// **The constants span's `BF16` vectors** (AMD's Quark release keeps its norms and layer scalars as released, ADR-0012
+/// amendment of 2026-12-07), each with its first byte and value count, in the span's order.
+fn bf16_vectors(metadata: &ResidentMetadata) -> Vec<(&str, u64, usize)> {
+    metadata
+        .sources
+        .iter()
+        .filter(|source| source.destination_span == 1 && source.destination_encoding == GEMMA4_BF16)
+        .map(|source| {
+            (
+                source.name.as_str(),
+                source.destination_offset,
+                (source.destination_length / 2) as usize,
+            )
+        })
+        .collect()
+}
+
+/// Bytes the [`widened_constants`] of `metadata` whose constants span holds `constants` bytes come to.
+fn widened_constants_len(metadata: &ResidentMetadata, constants: u64) -> u64 {
+    bf16_vectors(metadata)
+        .iter()
+        .fold(constants.next_multiple_of(16), |at, (_, _, count)| {
+            (at + *count as u64 * 4).next_multiple_of(16)
+        })
+}
+
+/// **The constants the card holds**: the image's span, then each `BF16` vector of it widened to `F32` (exactly: a
+/// `BF16` is an `F32`'s high half) at sixteen-byte alignment, which the programs read as they read every other vector;
+/// with each widened vector's name and offset. A GGUF image has none, and its constants are its span.
+///
+/// # Errors
+///
+/// A `BF16` vector past the span.
+fn widened_constants(
+    metadata: &ResidentMetadata,
+    constants: &[u8],
+) -> io::Result<(Vec<u8>, Vec<(String, u64)>)> {
+    let vectors = bf16_vectors(metadata);
+    let mut held = constants.to_vec();
+    let mut widened = Vec::with_capacity(vectors.len());
+    for (name, at, count) in vectors {
+        let bytes = usize::try_from(at)
+            .ok()
+            .and_then(|at| constants.get(at..at + count * 2))
+            .ok_or_else(|| invalid(format!("the BF16 vector `{name}` lies past the constants")))?;
+        held.resize(held.len().next_multiple_of(16), 0);
+        widened.push((name.to_owned(), held.len() as u64));
+        for half in bytes.as_chunks::<2>().0 {
+            held.extend_from_slice(&[0, 0, half[0], half[1]]);
+        }
+    }
+    held.resize(held.len().next_multiple_of(16), 0);
+    Ok((held, widened))
 }
 
 /// A buffer of `bytes` on the card.
@@ -1122,6 +1222,9 @@ fn held(plane: Plane, share: Option<&Gemma4Share>) -> io::Result<Plane> {
     let Some(share) = share else {
         return Ok(plane);
     };
+    if plane.resident {
+        return Err(refused(RESIDENT_RANK_REFUSED));
+    }
     let bytes = plane.rows as u64 * plane.row_bytes();
     share
         .window
@@ -1149,6 +1252,9 @@ fn held_columns(
         return Err(invalid(
             "a Gemma 4 plane's columns that are not whole steps of it",
         ));
+    }
+    if share.is_some() && plane.resident {
+        return Err(refused(RESIDENT_RANK_REFUSED));
     }
     let Some(share) = share else {
         if columns != (0..plane.columns) {
@@ -1296,17 +1402,21 @@ fn layer_planes(
     if count(row.producer) == index {
         let bytes = |plane: Plane| plane.dense().bytes as u64;
         let key = rows_of("attn_k.weight", keys, key_rows.clone())?;
-        if key.offset != query.offset + bytes(query) {
+        if key.offset != query.offset + bytes(query)
+            || (key.kind, key.resident) != (query.kind, query.resident)
+        {
             return Err(invalid(
-                "a Gemma 4 owning layer's query and key do not lie back to back",
+                "a Gemma 4 owning layer's query and key do not lie back to back in one encoding",
             ));
         }
         query.rows += key.rows;
         if row.values != GEMMA4_VALUES_FROM_KEYS {
             let value = rows_of("attn_v.weight", keys, key_rows)?;
-            if value.offset != key.offset + bytes(key) {
+            if value.offset != key.offset + bytes(key)
+                || (value.kind, value.resident) != (key.kind, key.resident)
+            {
                 return Err(invalid(
-                    "a Gemma 4 owning layer's key and value do not lie back to back",
+                    "a Gemma 4 owning layer's key and value do not lie back to back in one encoding",
                 ));
             }
             query.rows += value.rows;
@@ -1327,6 +1437,16 @@ fn layer_planes(
         ))
     };
     let feed_forward = count(row.feed_forward);
+    // (the up product runs beside the gate's over the tile the gate's quantization left: one encoding for both)
+    let (gate, up) = (
+        rows_of("ffn_gate.weight", feed_forward, ffn_rows.clone())?,
+        rows_of("ffn_up.weight", feed_forward, ffn_rows.clone())?,
+    );
+    if (gate.kind, gate.resident) != (up.kind, up.resident) {
+        return Err(invalid(
+            "a Gemma 4 layer's gate and up are not in one encoding",
+        ));
+    }
     Ok(LayerPlanes {
         query,
         output: held_columns(
@@ -1334,8 +1454,8 @@ fn layer_planes(
             query_rows,
             share,
         )?,
-        gate: rows_of("ffn_gate.weight", feed_forward, ffn_rows.clone())?,
-        up: rows_of("ffn_up.weight", feed_forward, ffn_rows.clone())?,
+        gate,
+        up,
         down: held_columns(
             sources.matrix(&name("ffn_down.weight"), Q4_0_SOURCE, hidden, feed_forward)?,
             ffn_rows,
@@ -1476,9 +1596,13 @@ impl Gemma4Engine {
         let rows = KvRows::of(&rank_shape)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         let lanes = gemma4_lanes(&rows);
+        // (a release's `BF16` vectors widened past the span, read as every other vector)
+        let (held_constants, widened) = widened_constants(metadata, constants)?;
+        let constants = held_constants.as_slice();
         let sources = Sources {
             metadata,
             constants_len: constants.len(),
+            widened: &widened,
         };
         let mut layers = Vec::with_capacity(all);
         let (mut sliding_head, mut full_head) = (None, None);
@@ -2339,9 +2463,30 @@ impl Gemma4Engine {
     /// tile's column). A one-row pass over a `Q4_0` plane names one token, so the table hands it the tile's program
     /// over token zero (`Q40GemmF16T1c`, the same matrix steps), and a one-row pass over the `Q6_K` head runs
     /// [`q6_tile_column`] (`Q6GemmF16T1c`, the same); an `F16` plane's single row is the tile's.
+    ///
+    /// **An MXFP4 plane reads its activations quantized** (AMD's Quark MXFP4 release, W4A4: dynamic MX FP4 a block of
+    /// 32 under an even E8M0 scale, ties to even): the dense engine's `MxQuantizeHalf` over the tile's `rows` rows, in
+    /// place, before the product; a product beside the one before it reads the tile that one's quantization left (the
+    /// quantization of a quantized tile is the tile).
     fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
         let dense = plane.dense();
         let weights = self.weights.card + plane.offset;
+        if plane.kind == Kind::Mxfp4 && !self.next_beside {
+            let blocks = rows * plane.columns / 32;
+            self.dense(&Dispatch {
+                program: Program::MxQuantizeHalf,
+                barrier: true,
+                workgroups: blocks.div_ceil(super::qwen::MX_QUANTIZE_THREADS) as u32,
+                arguments: vec![
+                    (0, self.scratch.tile.va()),
+                    (8, blocks as u64),
+                    (12, (plane.columns / 32) as u64),
+                    // the tile's layout, whatever its rows (Gemma's products read the tile at every width)
+                    (16, 1),
+                    (20, (plane.columns / 256) as u64),
+                ],
+            })?;
+        }
         let column = if rows == 1 {
             q6_tile_column(dense, weights, out, self.scratch.tile.va())
         } else {
@@ -2575,25 +2720,54 @@ impl Gemma4Engine {
         self.segments = [wave_segments, kept_segments];
         let s = |buffer: &MemoryBuffer| buffer.va();
         let (state, normed) = (s(&self.scratch.state), s(&self.scratch.normed));
-        // the word table times the embedding scale
-        let args = GatherArguments::new(
-            state,
-            self.weights.card + self.embedding.offset,
-            token_ids,
-            &tokens,
-            figures.vocabulary as u64,
-            hidden as u64,
-            figures.embedding_scale,
-        )
-        .and_then(|args| {
-            if self.embedding.interleaves() {
-                args.interleaved()
-            } else {
-                Ok(args)
+        // the word table times the embedding scale: a `BF16` table (AMD's Quark release) widened by the dense engine's
+        // gather, then scaled in place
+        if self.embedding.kind == Kind::Bf16 {
+            if tokens
+                .iter()
+                .any(|token| *token as usize >= figures.vocabulary)
+            {
+                return Err(invalid("a Gemma 4 token past its table"));
             }
-        })
-        .map_err(argument)?;
-        self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
+            self.dense(&Dispatch {
+                program: Program::EmbedGatherBf16,
+                barrier: true,
+                workgroups: tokens.len() as u32,
+                arguments: super::qwen::embed_arguments(
+                    state,
+                    self.weights.card + self.embedding.offset,
+                    token_ids,
+                    hidden,
+                    self.embedding.row_bytes() as usize,
+                ),
+            })?;
+            self.scale_add(
+                state,
+                state,
+                None,
+                tokens.len() * hidden,
+                figures.embedding_scale,
+            )?;
+        } else {
+            let args = GatherArguments::new(
+                state,
+                self.weights.card + self.embedding.offset,
+                token_ids,
+                &tokens,
+                figures.vocabulary as u64,
+                hidden as u64,
+                figures.embedding_scale,
+            )
+            .and_then(|args| {
+                if self.embedding.interleaves() {
+                    args.interleaved()
+                } else {
+                    Ok(args)
+                }
+            })
+            .map_err(argument)?;
+            self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
+        }
         // the per-layer inputs, where the model has them
         let inputs = s(&self.scratch.inputs);
         if let Some(per_layer_input) = self.per_layer_input {
@@ -3531,6 +3705,7 @@ pub(crate) mod rank_tests {
             let sources = Sources {
                 metadata: &metadata,
                 constants_len: usize::MAX,
+                widened: &[],
             };
             let source = |name: &str| {
                 metadata
@@ -3736,6 +3911,7 @@ pub(crate) mod rank_tests {
             columns: 1024,
             kind: Kind::Q40,
             head: false,
+            resident: false,
         };
         let row = 4 * step;
         let arena = 4 * row + 2 * row;

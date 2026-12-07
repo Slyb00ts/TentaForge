@@ -139,10 +139,22 @@ pub(crate) enum Gemma4Kernel {
     /// slots (`kernels::group::frame`).
     Elementwise,
     CopyList,
+    /// **AMD's Quark MXFP4 release** (ADR-0012 amendment of 2026-12-07): the dense engine's MXFP4 products at its four
+    /// tiles over the resident MXFP4 planes, the in-place MX FP4 quantization of their activation tile (the release's
+    /// dynamic activations), the `BF16` products of the tied head and the `BF16` word table's gather.
+    Mxfp4,
+    Mxfp4T64,
+    Mxfp4T16,
+    Mxfp4T256,
+    MxQuantize,
+    Bf16,
+    Bf16T32,
+    Bf16T16,
+    EmbedGatherBf16,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 38] = [
+    pub(crate) const ALL: [Self; 47] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -181,6 +193,15 @@ impl Gemma4Kernel {
         Self::Interleave,
         Self::Elementwise,
         Self::CopyList,
+        Self::Mxfp4,
+        Self::Mxfp4T64,
+        Self::Mxfp4T16,
+        Self::Mxfp4T256,
+        Self::MxQuantize,
+        Self::Bf16,
+        Self::Bf16T32,
+        Self::Bf16T16,
+        Self::EmbedGatherBf16,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -208,6 +229,15 @@ impl Gemma4Kernel {
             Self::ChainIds => Program::ChainIds,
             Self::Elementwise => Program::Elementwise,
             Self::CopyList => Program::CopyList,
+            Self::Mxfp4 => Program::Mxfp4GemmF16,
+            Self::Mxfp4T64 => Program::Mxfp4GemmF16T64,
+            Self::Mxfp4T16 => Program::Mxfp4GemmF16T16,
+            Self::Mxfp4T256 => Program::Mxfp4GemmF16T256,
+            Self::MxQuantize => Program::MxQuantizeHalf,
+            Self::Bf16 => Program::Bf16GemmF16,
+            Self::Bf16T32 => Program::Bf16GemmF16T32,
+            Self::Bf16T16 => Program::Bf16GemmF16T16,
+            Self::EmbedGatherBf16 => Program::EmbedGatherBf16,
             _ => return None,
         })
     }
@@ -270,6 +300,15 @@ impl Gemma4Kernel {
             Self::ChainIds => super::ChainIdsKernelIr::V1.kernarg_bytes,
             Self::Elementwise => super::ElementwiseKernelIr::V1.kernarg_bytes,
             Self::CopyList => super::CopyListKernelIr::V1.kernarg_bytes,
+            Self::Mxfp4 => super::Mxfp4GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Mxfp4T64 => super::Mxfp4GemmF16T64KernelIr::V1.kernarg_bytes,
+            Self::Mxfp4T16 => super::Mxfp4GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::Mxfp4T256 => super::Mxfp4GemmF16T256KernelIr::V1.kernarg_bytes,
+            Self::MxQuantize => super::MxQuantizeHalfKernelIr::V1.kernarg_bytes,
+            Self::Bf16 => super::Bf16GemmF16KernelIr::V1.kernarg_bytes,
+            Self::Bf16T32 => super::Bf16GemmF16T32KernelIr::V1.kernarg_bytes,
+            Self::Bf16T16 => super::Bf16GemmF16T16KernelIr::V1.kernarg_bytes,
+            Self::EmbedGatherBf16 => super::EmbedGatherBf16KernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,

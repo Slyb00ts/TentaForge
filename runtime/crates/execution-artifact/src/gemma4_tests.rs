@@ -76,7 +76,7 @@ fn profile() -> &'static ResidentProfile {
     resident_profiles()
         .expect("registry")
         .iter()
-        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 2)
+        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 3)
         .expect("the gemma4-text profile")
 }
 
@@ -510,7 +510,7 @@ fn a_small_decoder_round_trips_through_the_codec_and_its_manifest() {
 }
 
 #[test]
-fn the_profile_is_five_rows_kept_as_stored_and_the_mlx_affine_rows_on_the_mixed_schedule() {
+fn the_profile_is_five_rows_kept_as_stored_the_mlx_affine_rows_and_the_mxfp4_rows() {
     let body = profile().decode_body().expect("body");
     assert_eq!(body.profile_kind, crate::ResidentProfileKind::Gemma4Text);
     let formats = &body.recipes[0].formats;
@@ -541,7 +541,13 @@ fn the_profile_is_five_rows_kept_as_stored_and_the_mlx_affine_rows_on_the_mixed_
             .iter()
             .all(|row| row.interleave_rows == 1 && row.group_shift == 0)
     );
-    assert_eq!(formats[5..], crate::affine_format_recipes()[..]);
+    let affine = crate::affine_format_recipes();
+    assert_eq!(formats[5..5 + affine.len()], affine[..]);
+    // version 3: the Quark MXFP4 release's BF16 word table and MXFP4 matrices, resident as `amd-qwen38-mxfp4` keeps them
+    assert_eq!(
+        formats[5 + affine.len()..],
+        crate::mxfp4_format_recipes()[..]
+    );
     assert_eq!(body.profile_kind.schedule_class(), GEMMA4_SCHEDULE_CLASS);
     assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
 }

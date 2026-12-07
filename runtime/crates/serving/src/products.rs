@@ -479,6 +479,20 @@ const GEMMA4_TEXT: KindProducts = KindProducts {
     tied_head: None,
 };
 
+/// Gemma 4's text decoder on AMD's program: [`GEMMA4_TEXT`]'s, and AMD's Quark MXFP4 release (ADR-0012 amendment of
+/// 2026-12-07): MXFP4 layer matrices (their activations quantized MX FP4 at run time, as the release declares), the
+/// word table and its tied head `BF16`, and `BF16` vectors.
+const GEMMA4_TEXT_AMD: KindProducts = KindProducts {
+    kind: ResidentProfileKind::Gemma4Text,
+    roles: &[
+        (TensorRole::Embedding, &[Q6K, Bf16]),
+        (TensorRole::Matrix, &[Q4_0, F16, Mxfp4]),
+        (TensorRole::Vector, &[F32, Bf16]),
+    ],
+    named: &[],
+    tied_head: None,
+};
+
 /// NVIDIA's hybrid engine reads a delta layer's convolution taps as `F32` rows and no other matrix in `F32`.
 const CONVOLUTION_TAPS: NamedTypes = NamedTypes {
     name: "ssm_conv1d.weight",
@@ -643,7 +657,7 @@ const AMD: &[KindProducts] = &[
     GEMMA_EMBEDDING2,
     ROUTED_EXPERTS,
     POST_NORM,
-    GEMMA4_TEXT,
+    GEMMA4_TEXT_AMD,
 ];
 /// NVIDIA: no routed experts; its dense gather reads `Q4_K` rows alone, and its hybrid engine, encoder and Gemma 4
 /// program each list only what they compute.

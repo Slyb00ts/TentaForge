@@ -2588,7 +2588,9 @@ impl AmdBackend {
         }
         // **Gemma 4's text program** (profile kind 16, the dense engine's) reads every tensor in its file's
         // encoding: `F32` (0), `F16` (2), `Q6_K` (4) and, in the registry's words, `Q4_0` as stored (108), on its
-        // schedule class 1; no other profile is offered `Q4_0`
+        // schedule class 1; no other profile is offered `Q4_0`. AMD's Quark MXFP4 release (profile version 3, ADR-0012
+        // amendment of 2026-12-07) adds its vectors `BF16` as released (1), its matrices MXFP4 resident (95) and its
+        // word table `BF16` resident (71), the dense engine's own layouts
         let (supported_encodings, supported_registry_encodings) = if profile
             .name()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
@@ -2602,7 +2604,17 @@ impl AmdBackend {
             ))?;
             let mut registry = [0_u64; 8];
             registry[word] |= 1 << bit;
-            ((1 << 0) | (1 << 2) | (1 << 4), registry)
+            for resident in [
+                tenta_core_types::encoding_code::MXFP4_RESIDENT,
+                tenta_core_types::encoding_code::BF16_RESIDENT,
+            ] {
+                let (word, bit) =
+                    tenta_core_types::encoding_code::registry_capability_bit(resident).ok_or(
+                        AmdPluginRefusal::MalformedStruct("a resident registry code"),
+                    )?;
+                registry[word] |= 1 << bit;
+            }
+            ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4), registry)
         } else {
             (
                 Self::AMD_SUPPORTED_ENCODINGS,

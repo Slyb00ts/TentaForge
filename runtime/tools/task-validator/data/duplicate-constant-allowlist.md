@@ -166,6 +166,7 @@ check still has and which the duplicate critic covers by hand.
 
 GGUF_MAGIC | *b"GGUF" | tenta-model-formats, tenta-reference = deliberate. The magic of an external container format, held by two independent readers of it. See the section above for why the second reader exists and where the line between duplicated and shared is drawn
 DEFAULT_ALIGNMENT | 32 | tenta-model-formats, tenta-reference = deliberate, as above. The container's documented default alignment, used by both readers only when the file declares no `general.alignment` of its own; both prefer the file's value when it is there, so this is a fallback for older files rather than a policy either reader sets
+MXFP4_BLOCK_ELEMENTS | 32 | tenta-model-formats, tenta-reference = deliberate, as above. The elements of one block of the OCP MX format (ggml type 39), fixed by the format: the release door re-lays a Quark MXFP4 pair into such blocks, and the reference decodes them; the reference is independent of the engine by design, so neither reads the other's constant
 
 ## Resolved: the one line here that carried a deadline, and the deadline was met
 

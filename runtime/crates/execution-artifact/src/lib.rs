@@ -967,10 +967,11 @@ impl<'a> Reader<'a> {
 }
 
 pub const MAX_RESIDENT_PROFILE_BODY_BYTES: usize = 64 * 1024;
-/// **The most format rows one recipe may carry**: `gemma4-text` version 2's twenty-three — its five
-/// kept rows and one per MLX affine (bits, group) setting (ADR-0016 amendment of 2026-10-07, MLX
-/// serving). A decoder reads no more before it has compared them.
-const MAX_RESIDENT_FORMAT_ROWS: u32 = 23;
+/// **The most format rows one recipe may carry**: `gemma4-text` version 3's twenty-five — its five
+/// kept rows, one per MLX affine (bits, group) setting (ADR-0016 amendment of 2026-10-07, MLX
+/// serving) and the Quark MXFP4 profile's two resident rows (ADR-0012 amendment of 2026-12-07). A
+/// decoder reads no more before it has compared them.
+const MAX_RESIDENT_FORMAT_ROWS: u32 = 25;
 pub const MAX_RESIDENT_PROFILE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 pub const RESIDENT_PROFILE_SCHEMA: &str = "tentaforge-amd-resident-profile";
 pub const RESIDENT_PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -1607,13 +1608,14 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     schema_ref: profile_schema_ref()?,
                 },
                 // ADR-0016 amendment of 2026-12-02: Gemma 4's text decoder, four rows kept as stored. Version 2
-                // (2026-12-07, MLX releases): the `BF16` vectors kept and the MLX affine rows.
+                // (2026-12-07, MLX releases): the `BF16` vectors kept and the MLX affine rows. Version 3 (2026-12-07,
+                // AMD's Quark MXFP4 release, ADR-0012 amendment of 2026-12-07): the BF16 and MXFP4 resident rows.
                 ResidentProfile {
                     name: GEMMA4_TEXT_PROFILE_NAME,
-                    version: 2,
+                    version: 3,
                     body: gemma4_body,
                     body_hash: profile_hash(
-                        "32bef70d98470e0dc351578746c43d4d46f47cc254921dca67367b2043a234f6",
+                        "6c0ccf58ff9e04d0875a807745eee1e34be76467bf5d554e6fca94927e2a1d9c",
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
@@ -2029,6 +2031,9 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
         row_major(1, 1, 2),
     ];
     rows.extend(affine_format_recipes());
+    // version 3 (the owner's order of 2026-12-07, AMD's Quark MXFP4 release served in its own encoding): the embedding
+    // (and tied head) BF16 resident, and every layer matrix MXFP4 resident, the two rows `amd-qwen38-mxfp4` carries
+    rows.extend(mxfp4_format_recipes());
     rows
 }
 
@@ -2101,7 +2106,7 @@ fn vision_quantized_format_recipes() -> Vec<ResidentFormatRecipe> {
 ///   into one 136-byte step, the eight E8M0 scales first (`scale_prefix_bytes`), then the 128
 ///   bytes of codes in the order the NVFP4 product reads them; rows interleaved in 32s, padded to
 ///   128 with zero (scale `2^-127`, code `+0`: a padded row computes zero).
-fn mxfp4_format_recipes() -> Vec<ResidentFormatRecipe> {
+pub(crate) fn mxfp4_format_recipes() -> Vec<ResidentFormatRecipe> {
     use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, MXFP4_SOURCE};
     vec![
         ResidentFormatRecipe {
@@ -2671,12 +2676,12 @@ mod tests {
             ),
             (
                 "gemma4-text",
-                include_bytes!("../goldens/gemma4-text-v2.bin").as_slice(),
-                "32bef70d98470e0dc351578746c43d4d46f47cc254921dca67367b2043a234f6",
+                include_bytes!("../goldens/gemma4-text-v3.bin").as_slice(),
+                "6c0ccf58ff9e04d0875a807745eee1e34be76467bf5d554e6fca94927e2a1d9c",
             ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2; the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 3];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

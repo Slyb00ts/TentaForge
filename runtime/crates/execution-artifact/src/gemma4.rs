@@ -35,7 +35,10 @@ use super::{
     ResidentMetadataSource, ResidentRegionMetadata, WEIGHTS_SPAN_KIND, align_up, is_zero,
 };
 use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
-use tenta_core_types::encoding_code::{MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, Q4_0_SOURCE};
+use tenta_core_types::encoding_code::{
+    BF16_RESIDENT, MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, MXFP4_RESIDENT, MXFP4_SOURCE,
+    Q4_0_SOURCE,
+};
 use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
 
 /// The domain of metadata version 10, which only this profile carries: one byte longer than the domains of versions 1
@@ -968,6 +971,44 @@ pub(crate) fn gemma4_stored(
                 encoding: MLX_AFFINE_RESIDENT,
             })
         }
+        // version 3 (ADR-0012 amendment of 2026-12-07, AMD's Quark MXFP4 release): a matrix stored as ggml `MXFP4`
+        // blocks (code 180, the release's E2M1 codes and E8M0 scales as the door lays them) in the MXFP4 resident layout
+        // (code 95), and a word table stored `BF16` in the BF16 resident layout (code 71): 256-column steps, rows
+        // interleaved in 32s, no padding row (its rows whole multiples of 128), every code and scale kept
+        (expected, stored @ (MXFP4_SOURCE | GEMMA4_BF16), [columns, rows], None)
+            if expected != GEMMA4_F32
+                && stored_dimensions == dimensions.as_slice()
+                && name != GEMMA4_TABLE_SOURCE
+                && (stored == MXFP4_SOURCE || name == "token_embd.weight") =>
+        {
+            if !rows.is_multiple_of(crate::AFFINE_ROW_PADDING as u64)
+                || !columns.is_multiple_of(crate::BLOCK_ELEMENTS as u64)
+            {
+                return Err(refusal(
+                    "a Gemma 4 resident matrix's rows are not whole multiples of 128, or its columns of 256",
+                ));
+            }
+            let (encoding, step) = if stored == MXFP4_SOURCE {
+                (MXFP4_RESIDENT, crate::MXFP4_STEP_BYTES as u64)
+            } else {
+                (BF16_RESIDENT, crate::BF16_STEP_BYTES as u64)
+            };
+            let length = (columns / crate::BLOCK_ELEMENTS as u64)
+                .checked_mul(step)
+                .and_then(|row| row.checked_mul(*rows))
+                .ok_or_else(|| refusal("a Gemma 4 tensor's length overflows"))?;
+            Ok(Gemma4Placement {
+                span: WEIGHTS_SPAN_KIND,
+                rows: *rows,
+                columns: *columns,
+                groups: rows / crate::INTERLEAVE_ROWS as u64,
+                group_shift: 5,
+                block_bytes: step as u32,
+                alignment: WEIGHT_ALIGNMENT,
+                length,
+                encoding,
+            })
+        }
         _ => Err(refusal(
             "a Gemma 4 tensor is not the block's dimensions in an encoding the profile keeps",
         )),
@@ -1328,7 +1369,8 @@ pub(super) fn validate_structure(
         || metadata.architecture_name != GEMMA4_ARCHITECTURE
         || metadata.schedule_class != GEMMA4_SCHEDULE_CLASS
         || metadata.shape != block.model_shape()?
-        || formats.len() != 5 + crate::affine_format_recipes().len()
+        || formats.len()
+            != 5 + crate::affine_format_recipes().len() + crate::mxfp4_format_recipes().len()
         || ![
             GEMMA4_F32,
             GEMMA4_BF16,
@@ -1340,6 +1382,7 @@ pub(super) fn validate_structure(
         .all(kept)
         || !crate::affine_format_recipes()
             .iter()
+            .chain(&crate::mxfp4_format_recipes())
             .all(|row| formats.contains(row))
         || !metadata.layers.is_empty()
         || metadata.regions != regions(block)
