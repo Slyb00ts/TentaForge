@@ -154,10 +154,15 @@ impl PlaneClass {
     }
 
     /// **Whether a destination encoding is resident interleaved** in 32-row groups: every code
-    /// but the F32 copy (0) and the row-major `Q4_K` and `Q6_K` of the dense profile (3, 4).
+    /// but the F32 copy (0), the row-major `Q4_K` and `Q6_K` of the dense profile (3, 4) and
+    /// `Q4_0` as GGUF stores it (`Q4_0_SOURCE`, Gemma 4's matrices: row-major in the arena a rank's
+    /// runs are cut from, laid out interleaved on the card only once its engine is made).
     #[must_use]
     pub const fn interleaves(code: u32) -> bool {
-        !matches!(code, 0 | 3 | 4)
+        !matches!(
+            code,
+            0 | 3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
+        )
     }
 
     /// The rows of one tile of the products over the class: the MXFP4, BF16, NVFP4 and FP8 products
