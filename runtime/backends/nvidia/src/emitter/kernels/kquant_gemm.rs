@@ -779,7 +779,7 @@ pub fn product_launch_config(
 /// # Errors
 /// A builder error.
 pub fn q4k_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q4K, row_tiles, groups, false)
+    product(target, Format::Q4K, row_tiles, groups, ProductKind::Whole)
 }
 
 /// Builds `kquant_q4k_gemm_split_r{row_tiles}_g{groups}`: [`q4k_gemm`] over the rows of up to three matrices
@@ -797,7 +797,7 @@ pub fn q4k_gemm_split(
     row_tiles: u32,
     groups: usize,
 ) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q4K, row_tiles, groups, true)
+    product(target, Format::Q4K, row_tiles, groups, ProductKind::Split)
 }
 
 /// Builds `kquant_q5k_gemm_r{row_tiles}_g{groups}` for `target`: as [`q4k_gemm`] over [`repack_q5k`] weights.
@@ -808,7 +808,7 @@ pub fn q4k_gemm_split(
 /// # Errors
 /// A builder error.
 pub fn q5k_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q5K, row_tiles, groups, false)
+    product(target, Format::Q5K, row_tiles, groups, ProductKind::Whole)
 }
 
 /// Builds `kquant_q5k_gemm_split_r{row_tiles}_g{groups}`: as [`q4k_gemm_split`] over [`repack_q5k`] weights.
@@ -823,7 +823,7 @@ pub fn q5k_gemm_split(
     row_tiles: u32,
     groups: usize,
 ) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q5K, row_tiles, groups, true)
+    product(target, Format::Q5K, row_tiles, groups, ProductKind::Split)
 }
 
 /// Builds `kquant_q6k_gemm_split_r{row_tiles}_g{groups}`: as [`q4k_gemm_split`] over [`repack_q6k`] weights.
@@ -838,7 +838,7 @@ pub fn q6k_gemm_split(
     row_tiles: u32,
     groups: usize,
 ) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q6K, row_tiles, groups, true)
+    product(target, Format::Q6K, row_tiles, groups, ProductKind::Split)
 }
 
 /// Builds `kquant_q6k_gemm_r{row_tiles}_g{groups}` for `target`: as [`q4k_gemm`] over [`repack_q6k`] weights (`xa`
@@ -850,7 +850,46 @@ pub fn q6k_gemm_split(
 /// # Errors
 /// A builder error.
 pub fn q6k_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q6K, row_tiles, groups, false)
+    product(target, Format::Q6K, row_tiles, groups, ProductKind::Whole)
+}
+
+/// Builds `kquant_{q4k,q6k}_gemm_window_r{row_tiles}_g{groups}` for `target`: [`q4k_gemm`] (`q6`: [`q6k_gemm`]) over a
+/// window of a wider matrix's columns, `k` of them, whose tile rows hold `w_blocks` super-blocks each: `w` points at the
+/// window's first super-block of tile 0 (`first_block * tile` bytes into the matrix), so row tile `t`'s super-block `b`
+/// lies `(t * w_blocks + b) * tile` bytes past it. Parameters `w, xq, xd, xa, out, k, n, m, w_blocks`; the launch of
+/// [`product_launch_config`]; the bits of the product of the window's columns as a matrix of its own.
+///
+/// # Panics
+/// As [`q4k_gemm`].
+///
+/// # Errors
+/// A builder error.
+pub fn kquant_gemm_window(
+    target: Target,
+    q6: bool,
+    row_tiles: u32,
+    groups: usize,
+) -> Result<PtxKernel, EmitError> {
+    let fmt = if q6 { Format::Q6K } else { Format::Q4K };
+    product(target, fmt, row_tiles, groups, ProductKind::Window)
+}
+
+/// **The bytes of one 16-row tile's super-block** of a repacked Q4_K (`q6`: Q6_K) matrix: a column window of
+/// [`kquant_gemm_window`] begins `first_block` of them into its matrix.
+#[must_use]
+pub const fn tile_block_bytes(q6: bool) -> u32 {
+    if q6 { KQ_Q6K_TILE } else { KQ_Q4K_TILE }
+}
+
+/// What a [`product`] writes and reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProductKind {
+    /// One matrix into one output.
+    Whole,
+    /// Up to three matrices repacked one after another, each into its own output.
+    Split,
+    /// A window of a wider matrix's columns ([`kquant_gemm_window`]).
+    Window,
 }
 
 /// Builds `kquant_q40_gemm_r{row_tiles}_g{groups}` for `target`: the file's `Q4_0` weights against Gemma 4's activation
@@ -865,7 +904,7 @@ pub fn q6k_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKern
 /// # Errors
 /// A builder error.
 pub fn q40_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKernel, EmitError> {
-    product(target, Format::Q40, row_tiles, groups, false)
+    product(target, Format::Q40, row_tiles, groups, ProductKind::Whole)
 }
 
 /// Builds `kquant_affine{bits}_gemm_r{row_tiles}_g{groups}` for `target`: an MLX affine matrix as the load packs it
@@ -891,7 +930,7 @@ pub fn affine_gemm(
         8 => Format::Affine8,
         _ => panic!("an affine tile of 4- or 8-bit codes"),
     };
-    product(target, format, row_tiles, groups, false)
+    product(target, format, row_tiles, groups, ProductKind::Whole)
 }
 
 /// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments (`Q4_0`:
@@ -933,14 +972,19 @@ fn product(
     fmt: Format,
     rt: u32,
     groups: usize,
-    split: bool,
+    kind: ProductKind,
 ) -> Result<PtxKernel, EmitError> {
+    let split = kind == ProductKind::Split;
+    let window = kind == ProductKind::Window;
     let q6 = fmt.q6();
     let q40 = fmt.q40_road();
     let affine = q40 && fmt != Format::Q40;
     // a weight row of a stage: its code bytes, then its scale bytes
     let (q_row, code_bytes) = (fmt.q40_row(), fmt.q40_row() - 16);
-    assert!(!(q40 && split), "no split Q4_0 product");
+    assert!(
+        !(q40 && kind != ProductKind::Whole),
+        "no split or window Q4_0 product"
+    );
     assert!(matches!(rt, 1 | 2 | 4 | 8), "1, 2, 4 or 8 row tiles");
     assert!(matches!(groups, 1 | 2 | 4 | 8), "1, 2, 4 or 8 token groups");
     let g_count = groups as u32;
@@ -952,10 +996,14 @@ fn product(
     let half1 = tile_bytes - half0;
     let fact_base = depth * buffer;
     let format = fmt.name();
-    let kind = if split { "_split" } else { "" };
+    let named = match kind {
+        ProductKind::Whole => "",
+        ProductKind::Split => "_split",
+        ProductKind::Window => "_window",
+    };
     let mut k = KernelBuilder::new(
         target,
-        &format!("kquant_{format}_gemm{kind}_r{rt}_g{groups}"),
+        &format!("kquant_{format}_gemm{named}_r{rt}_g{groups}"),
     )?;
     k.exact_block([threads, 1, 1])?;
     let shared = fact_base + rt * fmt.factor_bytes();
@@ -980,10 +1028,10 @@ fn product(
     for name in inputs.iter().chain(outputs) {
         k.param(name, ArgKind::Ptr)?;
     }
-    let sizes: &[&str] = if split {
-        &["k", "n", "m", "n0", "n1"]
-    } else {
-        &["k", "n", "m"]
+    let sizes: &[&str] = match kind {
+        ProductKind::Whole => &["k", "n", "m"],
+        ProductKind::Split => &["k", "n", "m", "n0", "n1"],
+        ProductKind::Window => &["k", "n", "m", "w_blocks"],
     };
     for name in sizes {
         k.param(name, ArgKind::U32)?;
@@ -1062,7 +1110,9 @@ fn product(
         k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tmp2};"));
         k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
     } else {
-        k.line(format!("mul.lo.u32 {tmp}, {tilec}, {nb};"));
+        // a window's tile rows are its matrix's, `w_blocks` super-blocks each
+        let row_blocks = if window { k.ld_param("w_blocks")? } else { nb };
+        k.line(format!("mul.lo.u32 {tmp}, {tilec}, {row_blocks};"));
         k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tile_bytes};"));
         k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
     }

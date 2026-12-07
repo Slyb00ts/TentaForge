@@ -31,7 +31,7 @@
 use super::elementwise::emit_exp;
 use super::mxfp4_quantize::emit_block_quantize;
 use super::q4_0_gemm::{BLOCK_RECORD_BYTES, emit_q8_block};
-use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::emitter::{EmitError, KernelBuilder, KernelPrelude, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Threads of a row kernel; the norms' order depends on it.
@@ -324,7 +324,10 @@ pub enum SandwichThen {
 /// Builds `gemma4_sandwich_{norm,plain}[_scaled]_f32(x, u, post_gain, next_gain, x_codes, x_blocks, w, eps, scale)`:
 /// each row `x += rms(u) * post_gain` (`u` an update of the same width, `w` a multiple of 256), then, `scaled`, `x *=
 /// scale` (the layer's output scale), written back; then the activation blocks of `rms(x) * next_gain` ([`SandwichThen::Norm`])
-/// or of `x` ([`SandwichThen::Plain`], `next_gain` unread). Block `(256, 1, 1)`, grid [`row_launch_config`].
+/// or of `x` ([`SandwichThen::Plain`], `next_gain` unread). Block `(256, 1, 1)`, grid [`row_launch_config`]. With
+/// `exchange`, `all_reduce_gemma4_sandwich_..`: a pair's all-reduce of the `u` rows run first by the kernel's own blocks
+/// (each its row, `crate::tp::exchange`), so the sums are the separate all-reduce's and the rows the separate kernel's, bit
+/// for bit; the prelude's parameters follow.
 ///
 /// `columns`, a row's elements a thread ([`register_columns`] of the row's width), builds the register form for rows of
 /// exactly `256 * columns` (`_c{columns}` in the name): each thread loads all of its elements of `u`, `x` and both gains
@@ -341,6 +344,7 @@ pub fn gemma4_sandwich_f32(
     scaled: bool,
     columns: Option<u32>,
     blocks: ActivationBlocks,
+    exchange: Option<&KernelPrelude>,
 ) -> Result<PtxKernel, EmitError> {
     if columns.is_some_and(|c| c == 0 || c > REGISTER_COLUMNS_MOST) {
         return Err(EmitError::BadOperand(
@@ -348,7 +352,12 @@ pub fn gemma4_sandwich_f32(
         ));
     }
     let name = format!(
-        "gemma4_sandwich_{}{}{}{}_f32",
+        "{}gemma4_sandwich_{}{}{}{}_f32",
+        if exchange.is_some() {
+            "all_reduce_"
+        } else {
+            ""
+        },
         if then == SandwichThen::Norm {
             "norm"
         } else {
@@ -380,6 +389,9 @@ pub fn gemma4_sandwich_f32(
     );
     let (codes, records) = (k.ld_param("x_codes")?, k.ld_param("x_blocks")?);
     let (w, eps, scale) = (k.ld_param("w")?, k.ld_param("eps")?, k.ld_param("scale")?);
+    if let Some(exchange) = exchange {
+        k.prelude(exchange)?;
+    }
     let (tid, lane, wid) = emit_thread(&mut k);
     if let Some(columns) = columns {
         emit_sandwich_registers(
@@ -1208,12 +1220,33 @@ mod tests {
             kernels.extend([
                 gemma4_norm_f32(Target::Sm86, false, blocks),
                 gemma4_norm_f32(Target::Sm86, true, blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, None, blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, None, blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, None, blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(15), blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, Some(6), blocks),
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, Some(32), blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, None, blocks, None),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, None, blocks, None),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, None, blocks, None),
+                gemma4_sandwich_f32(
+                    Target::Sm86,
+                    SandwichThen::Norm,
+                    false,
+                    Some(15),
+                    blocks,
+                    None,
+                ),
+                gemma4_sandwich_f32(
+                    Target::Sm86,
+                    SandwichThen::Norm,
+                    true,
+                    Some(6),
+                    blocks,
+                    None,
+                ),
+                gemma4_sandwich_f32(
+                    Target::Sm86,
+                    SandwichThen::Plain,
+                    false,
+                    Some(32),
+                    blocks,
+                    None,
+                ),
             ]);
         }
         // the `Q8` kernels keep their names (the product hashes' goldens)
@@ -1239,7 +1272,8 @@ mod tests {
                     SandwichThen::Norm,
                     false,
                     Some(columns),
-                    ActivationBlocks::Q8
+                    ActivationBlocks::Q8,
+                    None
                 )
                 .is_err()
             );

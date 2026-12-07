@@ -10195,7 +10195,11 @@ fn span_cards(
                 answer.first().map_or(0, |rank| rank.working_budgeted),
             );
             let exchange = answer.first().map_or(0, |rank| rank.exchange_bytes);
-            let cached = layers.iter().filter(|layer| layer.cached).count() as u64;
+            let cached = first_reports
+                .as_ref()
+                .and_then(|reports| reports.models.first())
+                .ok_or_else(|| io::Error::other("a placement report for no model"))
+                .and_then(|(block, _)| tensor_pool_rows(block))?;
             // each cached layer's two pool arenas in whole granules, as the card allocates them
             let granule = first_reports
                 .as_ref()
@@ -10326,6 +10330,22 @@ fn stage_held_weights(
             tenta_serving::stages::stage_weights(layers, tail, &range)
         })
         .collect()
+}
+
+/// **The key/value rows a tensor group's pool block is priced over**: the block answer's `cache_layers`, what a rank's
+/// `cache_bytes_per_block` is a row's of. A Gemma 4 block counts its pool rows, fewer than its cached layers where the
+/// layers of one kind pack into a row of the widest (E2B: 9 rows of 35 cached layers); a model of one width counts its
+/// cached layers.
+///
+/// # Errors
+/// A block answer of no cache row.
+fn tensor_pool_rows(block: &tenta_serving::plugin::KvBlockBytesRepr) -> io::Result<u64> {
+    if block.cache_layers == 0 {
+        return Err(io::Error::other(
+            "the backend's block answer names no key/value row for a tensor group's pool",
+        ));
+    }
+    Ok(block.cache_layers)
 }
 
 /// **A tensor group's pool by the per-rank ledger** (`--diagnostics rank-ledger`, the memory plan's section 4, until the
@@ -10787,7 +10807,11 @@ fn span_plan(
         declared_group.as_ref().filter(|_| arguments.tensor_span),
         first_reports.as_ref(),
     ) {
-        let (layers, _) = stage_layers_of_manifest(manifest, &shape)?;
+        let rows = reports
+            .models
+            .first()
+            .ok_or_else(|| io::Error::other("a placement report for no model"))
+            .and_then(|(block, _)| tensor_pool_rows(block))?;
         let pool_blocks = match span_pool {
             KvPoolSize::Positions(positions) => (positions as u64).div_ceil(block_positions.max(1)),
             _ => blocks,
@@ -10798,10 +10822,7 @@ fn span_plan(
             &ordinals,
             &devices,
             group,
-            (
-                pool_blocks,
-                layers.iter().filter(|layer| layer.cached).count() as u64,
-            ),
+            (pool_blocks, rows),
             reports.capabilities.driver_headroom,
         )?;
     } else if let Some(reports) = first_reports.as_ref() {
@@ -11476,7 +11497,6 @@ fn member_fitted_pool(
         }
     }
     let reports = first_reports.ok_or_else(|| io::Error::other("a member read no card"))?;
-    let (layers, _) = stage_layers_of_manifest(manifest, &shape)?;
     let held_weights: Vec<u64> = declared.iter().map(|rank| rank.weight_bytes).collect();
     let per_block = declared
         .iter()
@@ -11506,7 +11526,11 @@ fn member_fitted_pool(
         })
         .min()
         .unwrap_or(0);
-    let cached = layers.iter().filter(|layer| layer.cached).count() as u64;
+    let cached = reports
+        .models
+        .first()
+        .ok_or_else(|| io::Error::other("a placement report for no model"))
+        .and_then(|(block, _)| tensor_pool_rows(block))?;
     let least = tensor_pool(
         &held_weights,
         exchange,
@@ -21713,6 +21737,46 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
+    /// **A tensor group's pool is priced over its block's key/value rows, not over its cached layers**: Gemma 4 E2B's
+    /// block answers 9 rows (35 cached layers, the full layers packed into rows of the widest kind), and the pool the
+    /// cards fit is the one 9 rows of the rank's block cost leave, 35 / 9 times the blocks 35 rows would; a block
+    /// answer of no row is refused by name. **Mutation caught:** the cached layers' count in the tensor branch (the pool
+    /// about 3.9 times too small).
+    #[test]
+    fn a_tensor_groups_pool_is_priced_over_its_blocks_rows() {
+        let mut block = tenta_serving::plugin::KvBlockBytesRepr::UNWRITTEN;
+        block.cache_layers = 9;
+        assert_eq!(super::tensor_pool_rows(&block).unwrap(), 9);
+        let device = tenta_serving::stages::StageDevice {
+            free: 20 << 30,
+            fixed: 1 << 30,
+        };
+        let (weights, per_row) = (4_u64 << 30, 2 * 16 * 512 * 2);
+        let rows = tenta_serving::stages::tensor_pool(
+            &[weights, weights],
+            0,
+            super::tensor_pool_rows(&block).unwrap(),
+            (per_row, 0),
+            &[device, device],
+        )
+        .unwrap();
+        let layers = tenta_serving::stages::tensor_pool(
+            &[weights, weights],
+            0,
+            35,
+            (per_row, 0),
+            &[device, device],
+        )
+        .unwrap();
+        assert_eq!(rows, (15 << 30) / (9 * per_row));
+        assert!(
+            rows > 3 * layers,
+            "{rows} blocks over 9 rows, {layers} over 35 layers"
+        );
+        block.cache_layers = 0;
+        assert!(super::tensor_pool_rows(&block).is_err());
+    }
+
     /// **Every family keeps the engine it had, and Gemma 4's text block is the dense decoders'** (the owner's order of
     /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
     /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's

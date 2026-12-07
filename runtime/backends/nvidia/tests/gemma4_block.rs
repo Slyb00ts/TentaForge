@@ -303,7 +303,8 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
                 .flat_map(move |columns| FORMS.map(|form| (junction, columns, form)))
         }) {
             let (_module, function) = bench.load(
-                gemma4_sandwich_f32(bench.target, then, scaled, columns, form).expect("sandwich"),
+                gemma4_sandwich_f32(bench.target, then, scaled, columns, form, None)
+                    .expect("sandwich"),
             );
             let (xb, ub, pb, nb) = (
                 bench.floats(&x),

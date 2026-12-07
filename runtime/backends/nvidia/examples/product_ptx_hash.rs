@@ -129,6 +129,7 @@ fn main() {
                     scaled,
                     columns,
                     ActivationBlocks::Q8,
+                    None,
                 ));
             }
         }

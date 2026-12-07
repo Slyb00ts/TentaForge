@@ -1491,6 +1491,7 @@ impl DenseEngine {
             per_layer_weights.as_ref(),
             &limits,
         )?;
+        let activation_blocks = kernels.blocks;
         let feed_forward = layers
             .iter()
             .map(|layer| layer.feed_forward)
@@ -1570,8 +1571,34 @@ impl DenseEngine {
             }
             None
         };
+        let target = target_of(card)?;
         let group = place
-            .map(|place| super::DenseRank::of(place, 0, &part.buffers.gate, limits.max_rows))
+            .map(|place| {
+                super::DenseRank::of(
+                    card,
+                    place,
+                    (0, &part.buffers.gate, limits.max_rows),
+                    ("u", &|prelude| {
+                        [
+                            (SandwichThen::Norm, false),
+                            (SandwichThen::Norm, true),
+                            (SandwichThen::Plain, false),
+                        ]
+                        .into_iter()
+                        .map(|(then, scaled)| {
+                            e(gemma4_kernels::gemma4_sandwich_f32(
+                                target,
+                                then,
+                                scaled,
+                                gemma4_kernels::register_columns(hidden),
+                                activation_blocks,
+                                Some(prelude),
+                            ))
+                        })
+                        .collect()
+                    }),
+                )
+            })
             .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?)?;
         // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
@@ -1799,10 +1826,6 @@ impl DenseEngine {
                 return Ok(());
             };
             rows = kept;
-        }
-        // a tensor group's head rank alone answers the logits: every rank holds the whole residual stream
-        if self.group.as_ref().is_some_and(|rank| !rank.head) {
-            return Ok(());
         }
         let table = match &gemma.word_table {
             WordTable::Q6K(table) => table,
@@ -2124,30 +2147,57 @@ impl DenseEngine {
         .pass(k_pool, v_pool, None)?;
         gemma.quantize(&b.attention, q_heads * head, m, stream)?;
         gemma.product(&layer.output, &b.update, m, stream)?;
-        self.gemma4_group_sum(&b.update, m * hidden)?;
+        // a sandwich's arguments handed to `run`
+        let with_args = |gain: &DeviceBuffer,
+                         next: &DeviceBuffer,
+                         scale: f32,
+                         run: &mut dyn FnMut(&[Arg<'_>]) -> R<bool>|
+         -> R<bool> {
+            run(&[
+                Arg::Ptr(rows.x),
+                Arg::Ptr(&b.update),
+                Arg::Ptr(gain),
+                Arg::Ptr(next),
+                Arg::Ptr(&b.codes),
+                Arg::Ptr(&b.records),
+                Arg::U32(hidden),
+                f(eps),
+                f(scale),
+            ])
+        };
         let sandwich =
             |function: &Function, gain: &DeviceBuffer, next: &DeviceBuffer, scale: f32| {
-                launch(
-                    function,
-                    gemma4_kernels::row_launch_config(hidden, m).ok_or("a sandwich's launch")?,
-                    &[
-                        Arg::Ptr(rows.x),
-                        Arg::Ptr(&b.update),
-                        Arg::Ptr(gain),
-                        Arg::Ptr(next),
-                        Arg::Ptr(&b.codes),
-                        Arg::Ptr(&b.records),
-                        Arg::U32(hidden),
-                        f(eps),
-                        f(scale),
-                    ],
-                    stream,
-                )
+                with_args(gain, next, scale, &mut |args| {
+                    launch(
+                        function,
+                        gemma4_kernels::row_launch_config(hidden, m)
+                            .ok_or("a sandwich's launch")?,
+                        args,
+                        stream,
+                    )
+                    .map(|()| true)
+                })
+                .map(drop)
             };
-        sandwich(
+        // the group's sum of the update's partials, then the sandwich: a pair's fused sandwich (`kind`, the rank's
+        // `DenseRank::fused` order), else the all-reduce and the sandwich one after another (the same bits)
+        let summed_sandwich = |kind: usize,
+                               function: &Function,
+                               (gain, next): (&DeviceBuffer, &DeviceBuffer),
+                               scale: f32|
+         -> R<()> {
+            if with_args(gain, next, scale, &mut |args| {
+                self.fused_norm(kind, m, args)
+            })? {
+                return Ok(());
+            }
+            self.gemma4_group_sum(&b.update, m * hidden)?;
+            sandwich(function, gain, next, scale)
+        };
+        summed_sandwich(
+            0,
             &k.sandwich,
-            &layer.post_attention_norm,
-            &layer.feed_forward_norm,
+            (&layer.post_attention_norm, &layer.feed_forward_norm),
             1.0,
         )?;
         gemma.product(&layer.gate, &b.gate, m, stream)?;
@@ -2172,24 +2222,23 @@ impl DenseEngine {
         let ffn = layer.feed_forward;
         geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
         gemma.product(&layer.down, &b.update, m, stream)?;
-        self.gemma4_group_sum(&b.update, m * hidden)?;
         let next = gemma
             .layers
             .get(index + 1)
             .map_or(&gemma.output_norm, |next| &next.attention_norm);
         let Some((input_gate, projection, post_norm)) = &layer.per_layer_input else {
             // no per-layer input: the feed-forward's sandwich ends the layer, scaled
-            return sandwich(
+            return summed_sandwich(
+                1,
                 &k.sandwich_scaled,
-                &layer.post_feed_forward_norm,
-                next,
+                (&layer.post_feed_forward_norm, next),
                 layer.output_scale,
             );
         };
-        sandwich(
+        summed_sandwich(
+            2,
             &k.sandwich_plain,
-            &layer.post_feed_forward_norm,
-            &layer.post_feed_forward_norm,
+            (&layer.post_feed_forward_norm, &layer.post_feed_forward_norm),
             1.0,
         )?;
         gemma.product(input_gate, &b.gated, m, stream)?;
@@ -2463,6 +2512,7 @@ impl Gemma4Kernels {
                 false,
                 gemma4_kernels::register_columns(hidden),
                 blocks,
+                None,
             ))?,
             sandwich_scaled: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
@@ -2470,6 +2520,7 @@ impl Gemma4Kernels {
                 true,
                 gemma4_kernels::register_columns(hidden),
                 blocks,
+                None,
             ))?,
             sandwich_plain: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
@@ -2477,6 +2528,7 @@ impl Gemma4Kernels {
                 false,
                 gemma4_kernels::register_columns(hidden),
                 blocks,
+                None,
             ))?,
             geglu: load(gemma4_kernels::gemma4_geglu_f32(t, blocks))?,
             kv_write: load(gemma4_kernels::gemma4_kv_write_f16(t))?,

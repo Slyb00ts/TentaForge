@@ -6,7 +6,8 @@
 //              picks on the card, resolved by seat, the pick slots alternating). A seat sits out stretches of rounds and
 //              the rows come in the other order half the time, so the source of a row is never its position in the call.
 //              The next unchained step of every seat after the chain answers the same picks as after the unchained run.
-//              Dense engine (Bielik 7B) and hybrid engine (Qwen 3.8 27B Q4_K_M), eight layers each.
+//              Dense engine (Bielik 7B) and hybrid engine (Qwen 3.8 27B Q4_K_M), eight layers each; the dense engine's
+//              tensor group on a pair (Bielik 7B whole, both wires), each rank picking on its own card.
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia
 //          --test chained_greedy -- --ignored --nocapture --test-threads=1
 // Environment: TENTA_BIELIK and TENTA_QWEN_Q4K name the model files.
@@ -23,6 +24,7 @@ use tenta_backend_nvidia::engine::{
     StepRow, WeightKind, WeightSource,
 };
 use tenta_backend_nvidia::loader::GgufFile;
+use tenta_backend_nvidia::tp::{ExchangeWire, TensorGroup};
 
 fn bielik_file() -> &'static str {
     tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf")
@@ -75,6 +77,32 @@ impl ChainSubject for DenseEngine {
     }
     fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick> {
         self.select_pick_slot(0);
+        self.step_picks(rows).unwrap()
+    }
+    fn submit(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<(usize, Vec<u32>)>,
+        slot: usize,
+    ) -> CardStepFlight {
+        self.submit_greedy(rows, chain, slot).unwrap()
+    }
+    fn collect(&self, flight: &CardStepFlight, slot: usize) -> Vec<Pick> {
+        self.collect_greedy(flight, slot).unwrap()
+    }
+}
+
+impl ChainSubject for TensorGroup<DenseEngine> {
+    fn set_table(&mut self, slot: usize, row: &[u32]) {
+        self.set_table_row(slot, row).unwrap();
+    }
+    fn reset(&mut self, slot: usize) {
+        self.reset_slot(slot).unwrap();
+    }
+    fn prompt(&mut self, rows: &[StepRow], width: usize) {
+        self.step(rows, width).unwrap();
+    }
+    fn unchained(&mut self, rows: &[StepRow]) -> Vec<Pick> {
         self.step_picks(rows).unwrap()
     }
     fn submit(
@@ -288,6 +316,34 @@ fn dense_chained_picks_are_the_unchained_picks() {
     let card = Driver::load().unwrap().open(0).expect("open card 0");
     let mut engine = DenseEngine::from_gguf(&card, &mut file, limits(), Some(LAYERS)).unwrap();
     chained_matches_unchained(&mut engine, 32_000, "dense");
+}
+
+/// **A dense tensor group's chained picks are its unchained picks** (ABI 44 group 41 on a pair, AMD's design): Bielik 7B
+/// whole on cards 0 and 1, each rank queueing its pass and making the picks on its own card with no host turn between
+/// two rounds, under the BF16 and the `f32` wire; every round's picks are the group's unchained picks (rank zero's
+/// head), and the group answers a round only where both ranks picked the same.
+#[test]
+#[ignore = "opens cards 0 and 1"]
+fn dense_group_chained_picks_are_the_unchained_picks() {
+    let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
+    if open_model(&path).is_none() {
+        return;
+    }
+    let driver = Driver::load().unwrap();
+    let cards: Vec<_> = (0..2)
+        .map(|ordinal| driver.open(ordinal).expect("a card of the pair"))
+        .collect();
+    for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+        let mut group = TensorGroup::<DenseEngine>::load(
+            &cards,
+            std::path::Path::new(&path),
+            limits(),
+            None,
+            Some(wire),
+        )
+        .unwrap();
+        chained_matches_unchained(&mut group, 32_000, &format!("dense pair {}", wire.name()));
+    }
 }
 
 #[test]

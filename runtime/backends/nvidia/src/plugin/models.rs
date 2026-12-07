@@ -965,13 +965,21 @@ impl SealPlan {
 /// **The limits a load's engine is built under**: the workspace's, its pool cut at the seal ([`sealed_pool_blocks`]), its
 /// lanes and attention width the plan's, a tensor group's pass the one its ranks' bytes admit; and the one-budget pool's
 /// value and the workspace's policy. The same at a load's first weights write as at its seal: nothing it reads changes
-/// after the first chunk.
+/// after the first chunk. **A Gemma 4 group's ranks lay their pools out by their own rows' lanes** (`rank_lanes`,
+/// `crate::tp::gemma4_group::rank_lanes`), which may be fewer than the model's the workspace was planned by (the 12B's
+/// eleven against twenty-one): a pool the host named (`POOL_POSITIONS`, `POOL_WHOLE`) is asked again in their terms
+/// ([`lane_pool_policy`]), as the workspace asked it, so its blocks are the bytes the host priced. A lane's block is the
+/// same bytes either way, so a pool fitted to bytes keeps its blocks.
 fn engine_limits(
     workspace: &WorkspaceRecord,
     plan: SealPlan,
     shape: &crate::engine::EngineShape,
     profile: &str,
-    (tensor, card): (Option<&[Arc<Card>]>, &Card),
+    (tensor, card, rank_lanes): (
+        Option<&[Arc<Card>]>,
+        &Card,
+        Option<&tenta_pool_runtime::KvLanes>,
+    ),
 ) -> NvidiaResult<(EngineLimits, Option<u64>)> {
     let (mut limits, pool_budget, policy) = {
         let one_budget_pool = workspace.policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
@@ -991,6 +999,26 @@ fn engine_limits(
         )
     };
     limits.pool_blocks = sealed_pool_blocks(&policy, shape, &limits, plan.kv_e4m3, profile)?;
+    if let Some(lanes) = rank_lanes.filter(|_| {
+        matches!(
+            policy.pool_kind,
+            WorkspacePolicyRepr::POOL_POSITIONS | WorkspacePolicyRepr::POOL_WHOLE
+        )
+    }) {
+        let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
+        let addressable = crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
+        let per_seat = limits.max_blocks as u64;
+        let (regions, asked) = lane_pool_policy(
+            &policy,
+            lanes,
+            (u64::from(policy.seats), per_seat),
+            (block, addressable),
+            limits.max_rows,
+        )?;
+        let blocks = workspace_pool_blocks(&asked, (regions, per_seat), block, 1, 0, addressable)
+            .ok_or_else(|| malformed_struct("WorkspacePolicyRepr pool kind"))?;
+        limits.pool_blocks = usize::try_from(blocks).map_err(|_| NvidiaRefusal::TooLarge)?;
+    }
     // The lanes the plan named, at most the workspace's: `plan_workspace` ran before the plan and sized the
     // workspace (and so a fitted pool) with the lanes it knew then, the default (a lane an id, at most 32), so a
     // plan can only take lanes back at the seal, never add them.
@@ -1037,7 +1065,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         SealPlan::of(record),
         &view.shape,
         view.profile.name,
-        (None, &record.card),
+        (None, &record.card, None),
     )?;
     let attention = if record.prompt_attention == crate::plugin::precision::PromptAttention::F32 {
         crate::encoder::EncoderAttention::F32
@@ -1668,6 +1696,13 @@ impl Models {
             lanes: planned_lanes,
             accumulate: planned_accumulate,
         };
+        let rank_lanes = match (&tensor, &dense_model, &sealed.metadata.gemma4) {
+            (Some(cards), Some(model), Some(_)) => Some(
+                crate::tp::gemma4_group::rank_lanes(model, &sealed.metadata, cards.len())
+                    .map_err(|error| NvidiaRefusal::NotComputed(error.0))?,
+            ),
+            _ => None,
+        };
         let (limits, pool_budget) = engine_limits(
             self.workspaces
                 .get(&workspace_raw)
@@ -1675,7 +1710,7 @@ impl Models {
             plan,
             &sealed.shape,
             sealed.profile.name,
-            (tensor.as_deref(), &card),
+            (tensor.as_deref(), &card, rank_lanes.as_ref()),
         )?;
         let engine = if streams {
             // the engine was cut at the first weights write and its weights placed as they arrived

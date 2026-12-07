@@ -16,7 +16,7 @@
 //!
 //! **Launch**: block `(256, 1, 1)`, grid `(M, 1, 1)`; `W >= 1`, rows contiguous (`W` elements apart).
 
-use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::emitter::{EmitError, KernelBuilder, KernelPrelude, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Threads a row uses; the reference's order depends on it.
@@ -33,7 +33,7 @@ const RMS_ADD_UNROLL: usize = 24;
 /// # Errors
 /// Only a builder error.
 pub fn rms_norm_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, None, Block::None, false, false, false)
+    rms_kernel(target, None, Block::None, false, false, false, None)
 }
 
 /// Builds `add_rms_norm_f32` for `target`: `rms_norm_f32` of the row after `x += add` (the instructions of
@@ -42,7 +42,7 @@ pub fn rms_norm_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn add_rms_norm_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, None, Block::None, true, false, false)
+    rms_kernel(target, None, Block::None, true, false, false, None)
 }
 
 /// Builds `rms_mxfp4_quantize_f32` (`residual` false) or `add_rms_mxfp4_quantize_f32` (true) for `target`: the row's
@@ -54,7 +54,7 @@ pub fn add_rms_norm_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// Only a builder error.
 pub fn rms_mxfp4_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::Mx, false, false, false)
+    rms_kernel(target, Some(residual), Block::Mx, false, false, false, None)
 }
 
 /// Builds `rms_nvfp4_quantize_f32` / `add_rms_nvfp4_quantize_f32`: as [`rms_mxfp4_quantize_f32`] for the NVFP4
@@ -63,7 +63,7 @@ pub fn rms_mxfp4_quantize_f32(target: Target, residual: bool) -> Result<PtxKerne
 /// # Errors
 /// Only a builder error.
 pub fn rms_nvfp4_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::Nv, false, false, false)
+    rms_kernel(target, Some(residual), Block::Nv, false, false, false, None)
 }
 
 /// Builds `rms_q8_quantize_f32` / `add_rms_q8_quantize_f32`: as [`rms_mxfp4_quantize_f32`] for the Q8_0 products (a warp
@@ -73,7 +73,7 @@ pub fn rms_nvfp4_quantize_f32(target: Target, residual: bool) -> Result<PtxKerne
 /// # Errors
 /// Only a builder error.
 pub fn rms_q8_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::Q8, false, false, false)
+    rms_kernel(target, Some(residual), Block::Q8, false, false, false, None)
 }
 
 /// Builds `rms_fp8_quantize_f32` (`residual` false) or `add_rms_fp8_quantize_f32` (true) for `target`: the row's
@@ -86,7 +86,15 @@ pub fn rms_q8_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, 
 /// # Errors
 /// Only a builder error.
 pub fn rms_fp8_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::Fp8, false, false, false)
+    rms_kernel(
+        target,
+        Some(residual),
+        Block::Fp8,
+        false,
+        false,
+        false,
+        None,
+    )
 }
 
 /// Builds `rms_fp8_quantize_bf16_f32` (`residual` false) or `add_rms_fp8_quantize_bf16_f32` (true) for `target`:
@@ -103,7 +111,7 @@ pub fn rms_fp8_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel,
 /// # Errors
 /// Only a builder error.
 pub fn rms_fp8_quantize_bf16_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::Fp8, false, false, true)
+    rms_kernel(target, Some(residual), Block::Fp8, false, false, true, None)
 }
 
 /// The activation quantiser a fused norm feeds.
@@ -125,7 +133,15 @@ enum Block {
 /// # Errors
 /// Only a builder error.
 pub fn rms_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::None, false, false, false)
+    rms_kernel(
+        target,
+        Some(residual),
+        Block::None,
+        false,
+        false,
+        false,
+        None,
+    )
 }
 
 /// Builds `rms_quantize_q8_f32` (`residual` false) or `add_rms_quantize_q8_f32` (true) for `target`: [`rms_quantize_f32`]
@@ -136,12 +152,43 @@ pub fn rms_quantize_f32(target: Target, residual: bool) -> Result<PtxKernel, Emi
 /// # Errors
 /// Only a builder error.
 pub fn rms_quantize_q8_f32(target: Target, residual: bool) -> Result<PtxKernel, EmitError> {
-    rms_kernel(target, Some(residual), Block::None, false, true, false)
+    rms_kernel(
+        target,
+        Some(residual),
+        Block::None,
+        false,
+        true,
+        false,
+        None,
+    )
+}
+
+/// Builds `all_reduce_add_rms_quantize_f32` for `target`: [`rms_quantize_f32`]'s residual form behind `exchange`, a
+/// pair's all-reduce of the `add` rows run by the kernel's own blocks (each its row, `crate::tp::exchange`), so the sums
+/// are the separate all-reduce's and the rows the separate kernel's, bit for bit. Parameters `x, add, gain, xq, xd, xa, w,
+/// eps` and the prelude's; launch [`launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn add_rms_quantize_after_f32(
+    target: Target,
+    exchange: &KernelPrelude,
+) -> Result<PtxKernel, EmitError> {
+    rms_kernel(
+        target,
+        Some(true),
+        Block::None,
+        false,
+        false,
+        false,
+        Some(exchange),
+    )
 }
 
 /// `quantise` `None` for the plain norm, `Some(residual)` for the quantising one; `add_plain` the plain norm after a
-/// residual add; `bf16` (the E4M3 quantiser alone) the normed row stored in BF16 beside its codes.
-#[allow(clippy::too_many_lines)]
+/// residual add; `bf16` (the E4M3 quantiser alone) the normed row stored in BF16 beside its codes; `prelude` run ahead
+/// of the norm ([`KernelPrelude`]).
+#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 fn rms_kernel(
     target: Target,
     quantise: Option<bool>,
@@ -149,6 +196,7 @@ fn rms_kernel(
     add_plain: bool,
     q8: bool,
     bf16: bool,
+    prelude: Option<&KernelPrelude>,
 ) -> Result<PtxKernel, EmitError> {
     let mx = block != Block::None;
     let name = match (quantise, block) {
@@ -175,7 +223,11 @@ fn rms_kernel(
     } else {
         RMS_UNROLL
     };
-    let mut k = KernelBuilder::new(target, name)?;
+    let name = match prelude {
+        Some(_) => format!("all_reduce_{name}"),
+        None => name.to_owned(),
+    };
+    let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([256, 1, 1])?;
     k.shared(if block == Block::Fp8 { 64 } else { 32 }, 0);
     let pointers: &[&str] = match (quantise, mx) {
@@ -222,6 +274,9 @@ fn rms_kernel(
     };
     let bf16_row = if bf16 { Some(k.ld_param("y")?) } else { None };
     let (w, eps) = (k.ld_param("w")?, k.ld_param("eps")?);
+    if let Some(prelude) = prelude {
+        k.prelude(prelude)?;
+    }
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);

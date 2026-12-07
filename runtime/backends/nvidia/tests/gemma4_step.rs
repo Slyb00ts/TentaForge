@@ -8,9 +8,9 @@
 //              digests on the architecture, a file a model. E2B alone: every row of prompts of 2,560 and 8,450 tokens the
 //              same however its passes of up to 1,536 rows are cut; the word gather's share of a decode step; and a
 //              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row. A
-//              tensor group over two cards (E2B, the 31B where present), under the BF16 and the f32 wire: rows alone
+//              tensor group over two cards (E2B, the 12B and the 31B where present), under the BF16 and the f32 wire: rows alone
 //              and in batches of 2 to 32, a prompt whole and in chunks, its own golden digests, greedy tokens beside
-//              one card's.
+//              one card's, and its logits under the f32 wire within one card's bound against the CPU oracle.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -385,12 +385,42 @@ fn row_hash(row: &[f32]) -> u64 {
     })
 }
 
+/// **Seat 0's ring lanes held as the seat pool holds them for a pass of `width` rows from `first`**: each windowed lane's
+/// row from the block of the lowest position the pass's window reaches to the block of its last row, its origin that
+/// block, so a row is never wider than the ring's bound the engine sizes a ring lane's step table by
+/// (`dense_gemma4::lane_table_blocks`); a position keeps its block of [`Image::engine_with`]'s run of `max_blocks`, and a
+/// full lane keeps its whole row.
+fn hold_rings(engine: &mut DenseEngine, first: usize, width: usize, max_blocks: usize) {
+    let block = tenta_backend_nvidia::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+    let windows: Vec<Option<usize>> = engine
+        .kv_lanes()
+        .expect("Gemma 4's lanes")
+        .lanes()
+        .iter()
+        .map(|lane| lane.window)
+        .collect();
+    for (lane, window) in windows.into_iter().enumerate() {
+        let Some(window) = window else {
+            continue;
+        };
+        let origin = (first + 1).saturating_sub(window) / block;
+        let row: Vec<u32> = (origin..(first + width).div_ceil(block))
+            .map(|at| (lane * max_blocks + at) as u32)
+            .collect();
+        engine.set_table_row(lane, &row).expect("a ring lane's row");
+        engine
+            .write_lane_origin(lane, origin as u32)
+            .expect("a ring lane's origin");
+    }
+}
+
 /// **Seat 0 stepped through `prompt` in passes of `widths`** (the last width repeated to the end) and then through
-/// `decodes`: with `every`, every prompt row read and each row's [`row_hash`]; else the server's reading (none before the
-/// last pass, the last row of the last pass) and the last row's alone; then each decode step's row's bits.
+/// `decodes`, its ring lanes held to each pass's window ([`hold_rings`] over `max_blocks`): with `every`, every prompt
+/// row read and each row's [`row_hash`]; else the server's reading (none before the last pass, the last row of the last
+/// pass) and the last row's alone; then each decode step's row's bits.
 fn cut_run(
     engine: &mut DenseEngine,
-    prompt: &[u32],
+    (prompt, max_blocks): (&[u32], usize),
     widths: &[usize],
     every: bool,
     decodes: &[u32],
@@ -406,6 +436,7 @@ fn cut_run(
             (false, true) => RowsRead::Last,
             (false, false) => RowsRead::None,
         };
+        hold_rings(engine, first, width, max_blocks);
         engine
             .step_reading(
                 &rows_of(0, &prompt[first..first + width], first),
@@ -425,6 +456,7 @@ fn cut_run(
     }
     let mut rows = Vec::with_capacity(decodes.len());
     for (step, &token) in decodes.iter().enumerate() {
+        hold_rings(engine, prompt.len() + step, 1, max_blocks);
         engine
             .step(&rows_of(0, &[token], prompt.len() + step), 1)
             .expect("a decode step");
@@ -855,7 +887,8 @@ fn rows_bits_alone_and_in_a_batch(card: &Arc<Card>, model: &'static str) {
 /// in one pass of [`CUT_PASS`] rows and then passes of 1,024 (each starting off the 1,024 grid), and, on the shorter
 /// prompt, in six passes of 256 and then passes of 1,024. Every prompt row is read and compared by its bits' hash, and
 /// four decode steps after the prompt bit for bit; the server's reading (no row before the last pass, the last row of
-/// the last pass) answers the same last row and decode steps on each cut.
+/// the last pass) answers the same last row and decode steps on each cut. A windowed lane's row is its ring's
+/// ([`hold_rings`]), every cut's own origins.
 #[test]
 #[ignore = "a card and the E2B file"]
 fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
@@ -888,10 +921,17 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
                 vec![256, 256, 256, 256, 256, 256, 1_024],
             ));
         }
-        let (want_rows, want_decodes) = cut_run(&mut engine, &tokens, &cuts[0].1, true, &decodes);
+        let (want_rows, want_decodes) = cut_run(
+            &mut engine,
+            (&tokens, max_blocks),
+            &cuts[0].1,
+            true,
+            &decodes,
+        );
         assert_eq!(want_rows.len(), length);
         for (name, widths) in &cuts {
-            let (rows, decoded) = cut_run(&mut engine, &tokens, widths, true, &decodes);
+            let (rows, decoded) =
+                cut_run(&mut engine, (&tokens, max_blocks), widths, true, &decodes);
             if let Some(row) = (0..length).find(|&row| rows[row] != want_rows[row]) {
                 panic!(
                     "{length} tokens in {name}: row {row} differs from passes of 1,024 from 0 ({} rows differ)",
@@ -904,7 +944,8 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
                 decoded == want_decodes,
                 "{length} tokens in {name}: the decode steps after the prompt differ"
             );
-            let (last, decoded) = cut_run(&mut engine, &tokens, widths, false, &decodes);
+            let (last, decoded) =
+                cut_run(&mut engine, (&tokens, max_blocks), widths, false, &decodes);
             assert_eq!(
                 last,
                 vec![want_rows[length - 1]],
@@ -1192,9 +1233,10 @@ fn a_sampled_pick_on_the_card_is_the_draw_of_the_steps_row() {
     assert!(moved > 0, "the cap moved no capped draw's candidates");
 }
 
-/// **The models a pair's card tests run**: E2B (one key head a kind, its query heads shared over it on every rank) and the
-/// 31B (key-head shares of both kinds), each where its file is present.
-const PAIR_MODELS: [&str; 2] = [MODEL, MODEL_31B];
+/// **The models a pair's card tests run**: E2B (one key head a kind, its query heads shared over it on every rank), the 12B
+/// (key-head shares of its sliding kind, its full kind's one key head on both ranks, so a rank's pool lies in lanes of its
+/// own rows) and the 31B (key-head shares of both kinds), each where its file is present.
+const PAIR_MODELS: [&str; 3] = [MODEL, MODEL_12B, MODEL_31B];
 
 /// **The seats of a pair's test**: the widest decode batch it holds to its solo rows.
 const PAIR_SEATS: usize = 32;
@@ -1221,16 +1263,17 @@ fn pair_cards() -> Vec<Arc<Card>> {
 }
 
 /// **`image`'s model as a tensor group over `cards`** exchanging `wire`: [`PAIR_SEATS`] seats, each region (a seat's
-/// lane) its own run of [`PAIR_BLOCKS`] blocks from entry 0 at origin 0, as [`Image::engine_with`] lays one card's.
+/// lane of the ranks' own lanes, fewer than the model's on the 12B) its own run of [`PAIR_BLOCKS`] blocks from entry 0
+/// at origin 0, as [`Image::engine_with`] lays one card's; the pool sized by the model's lanes, never fewer than a rank's.
 fn pair_of(image: &Image, cards: &[Arc<Card>], wire: ExchangeWire) -> TensorGroup<DenseEngine> {
-    let lanes = image.lanes();
+    let model_lanes = image.lanes();
     let mut group = TensorGroup::<DenseEngine>::from_gemma4_image(
         cards,
         &image.metadata,
         &(&image.weights[..], &image.constants[..]),
         EngineLimits {
             seats: PAIR_SEATS,
-            pool_blocks: PAIR_SEATS * lanes * PAIR_BLOCKS,
+            pool_blocks: PAIR_SEATS * model_lanes * PAIR_BLOCKS,
             max_blocks: PAIR_BLOCKS,
             max_rows: PAIR_PROMPT,
             verify_lanes: 0,
@@ -1240,11 +1283,8 @@ fn pair_of(image: &Image, cards: &[Arc<Card>], wire: ExchangeWire) -> TensorGrou
         Some(wire),
     )
     .expect("the pair");
-    assert_eq!(
-        group.kv_lanes().map(|of| of.lanes().len()),
-        Some(lanes),
-        "a rank's lanes are the model's"
-    );
+    let lanes = group.kv_lanes().map_or(1, |of| of.lanes().len());
+    assert!(lanes <= model_lanes, "a rank's lanes past the model's");
     for region in 0..PAIR_SEATS * lanes {
         let blocks: Vec<u32> = (0..PAIR_BLOCKS)
             .map(|block| (region * PAIR_BLOCKS + block) as u32)
@@ -1288,14 +1328,14 @@ fn pair_run(
 }
 
 /// **A pair's rows do not depend on their batch or on where a prompt's passes are cut** (ignored: two cards and the E2B
-/// file; the 31B where present): under the BF16 and the `f32` wire, each of [`PAIR_SEATS`] seats' decode sequence (a
+/// file; the 12B and the 31B where present): under the BF16 and the `f32` wire, each of [`PAIR_SEATS`] seats' decode sequence (a
 /// prompt of 3 to 10 tokens, then six forced tokens) stepped alone on seat 0, then every batch of [`PAIR_BATCHES`] (2 to
 /// 32 rows, a seat a row) stepped together: every seat's every row the bits it answered alone. A prompt of
 /// [`PAIR_PROMPT`] tokens whole, in chunks of 16 and in chunks of 48 (each chunk before the last reading no row): the
 /// same last row and the same two decode steps after it; two seats' prompts of 40 in one pass: each seat's last row
 /// its bits alone.
 #[test]
-#[ignore = "two cards and the E2B file; the 31B where present"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
     let cards = pair_cards();
     for model in present(&PAIR_MODELS) {
@@ -1431,15 +1471,139 @@ fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
     }
 }
 
+/// **A pair's chained picks are its unchained picks** (ABI 44 group 41 on a pair, AMD's design; ignored: two cards and the
+/// E2B file, the 12B and the 31B where present): eight seats' prompts, then 40 greedy rounds of every seat, once with the host reading
+/// each round's picks before it steps the next and once with round `r + 1` queued behind round `r` before round `r` is
+/// collected, its tokens read from round `r`'s picks on each rank's own card (the pick slots alternating, the seats in
+/// reverse order every other round, so a row's source is never its place), under the BF16 and the `f32` wire: every
+/// round's picks the same, the group answering a round only where both ranks picked alike.
+#[test]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
+fn a_pairs_chained_picks_are_its_unchained_picks() {
+    const SEATS: u32 = 8;
+    const ROUNDS: usize = 40;
+    const PROMPT: usize = 8;
+    let cards = pair_cards();
+    for model in present(&PAIR_MODELS) {
+        let image = Image::of(model);
+        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+            let label = format!("{} pair {}", tag(model), wire.name());
+            let mut group = pair_of(&image, &cards, wire);
+            let order = |round: usize| -> Vec<u32> {
+                let seats: Vec<u32> = (0..SEATS).collect();
+                if round % 2 == 1 {
+                    seats.into_iter().rev().collect()
+                } else {
+                    seats
+                }
+            };
+            let prompts = |group: &mut TensorGroup<DenseEngine>| -> Vec<u32> {
+                (0..SEATS)
+                    .map(|seat| {
+                        let tokens = prompt(400 + seat, PROMPT + 1);
+                        group
+                            .step_prompt(&rows_of(seat, &tokens[..PROMPT], 0), PROMPT, true)
+                            .expect("a seat's prompt");
+                        tokens[PROMPT]
+                    })
+                    .collect()
+            };
+            let first = prompts(&mut group);
+            let mut token = first.clone();
+            let mut want: Vec<Vec<[u32; 4]>> = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                let seats = order(round);
+                let rows: Vec<StepRow> = seats
+                    .iter()
+                    .map(|&seat| StepRow {
+                        slot: seat,
+                        token: token[seat as usize],
+                        position: (PROMPT + round) as u32,
+                    })
+                    .collect();
+                let picks = group.step_picks(&rows).expect("an unchained round");
+                let mut by_seat = vec![[0; 4]; SEATS as usize];
+                for (&seat, pick) in seats.iter().zip(&picks) {
+                    by_seat[seat as usize] = *pick;
+                    token[seat as usize] = pick[0];
+                }
+                want.push(by_seat);
+            }
+            assert_eq!(prompts(&mut group), first);
+            let mut flights = std::collections::VecDeque::new();
+            let mut got: Vec<Vec<[u32; 4]>> = Vec::with_capacity(ROUNDS);
+            let collect = |group: &TensorGroup<DenseEngine>,
+                           flights: &mut std::collections::VecDeque<(_, usize, Vec<u32>)>,
+                           got: &mut Vec<Vec<[u32; 4]>>| {
+                let (flight, slot, seats) = flights.pop_front().expect("a round in flight");
+                let picks = group
+                    .collect_greedy(&flight, slot)
+                    .expect("a chained round");
+                let mut by_seat = vec![[0; 4]; SEATS as usize];
+                for (&seat, pick) in seats.iter().zip(&picks) {
+                    by_seat[seat as usize] = *pick;
+                }
+                got.push(by_seat);
+            };
+            let mut previous: Option<Vec<u32>> = None;
+            for round in 0..ROUNDS {
+                let seats = order(round);
+                let rows: Vec<StepRow> = seats
+                    .iter()
+                    .map(|&seat| StepRow {
+                        slot: seat,
+                        token: if previous.is_some() {
+                            0
+                        } else {
+                            first[seat as usize]
+                        },
+                        position: (PROMPT + round) as u32,
+                    })
+                    .collect();
+                let plan = previous.as_ref().map(|before: &Vec<u32>| {
+                    let sources = seats
+                        .iter()
+                        .map(|seat| {
+                            before
+                                .iter()
+                                .position(|x| x == seat)
+                                .expect("a seat of the round before")
+                                as u32
+                        })
+                        .collect();
+                    ((round + 1) & 1, sources)
+                });
+                let flight = group
+                    .submit_greedy(&rows, plan, round & 1)
+                    .expect("a chained round");
+                flights.push_back((flight, round & 1, seats.clone()));
+                previous = Some(seats);
+                if flights.len() == 2 {
+                    collect(&group, &mut flights, &mut got);
+                }
+            }
+            while !flights.is_empty() {
+                collect(&group, &mut flights, &mut got);
+            }
+            for round in 0..ROUNDS {
+                assert_eq!(got[round], want[round], "{label}: round {round}");
+            }
+            println!(
+                "{label}: {ROUNDS} chained rounds of {SEATS} seats answer the unchained picks"
+            );
+        }
+    }
+}
+
 /// **A pair's solo digests match the golden of its model, wire and architecture** (ignored: two cards and the E2B file;
-/// the 31B where present): the request of [`digests_match_the_golden`] (a prompt of 32, 24 greedy decode steps) on the
-/// pair, each row's digest and pick against `evidence/TF-P02-104/solo-digests-gemma4-<model>-pair-<wire>-<arch>.txt`
+/// the 12B and the 31B where present): the request of [`digests_match_the_golden`] (a prompt of 32, 24 greedy decode
+/// steps) on the pair, each row's digest and pick against `evidence/TF-P02-104/solo-digests-gemma4-<model>-pair-<wire>-<arch>.txt`
 /// (`TENTA_WRITE_DIGESTS=1` writes it; an architecture with no file is a named skip). A pair's bits are its own, not one
 /// card's (its partial sums cross the wire), so its goldens are its own. Beside it, **the greedy tokens agree with one
 /// card's**: the same request on the first card alone, the tokens agreeing before the first that differs reported, never
 /// gated.
 #[test]
-#[ignore = "two cards and the E2B file; the 31B where present"]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
 fn a_pairs_solo_digests_match_the_golden() {
     let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
     for model in present(&PAIR_MODELS) {
@@ -1523,5 +1687,105 @@ fn a_pairs_solo_digests_match_the_golden() {
                 one_card.len()
             );
         }
+    }
+}
+
+/// **A pair's logits answer the CPU oracle within one card's bound** (ignored: two cards and the E2B file; the 12B and
+/// the 31B where present): the request of [`a_pairs_solo_digests_match_the_golden`] (a prompt of 32, 24 greedy decode
+/// steps) on the pair under the `f32` wire, every row's largest absolute difference over its largest oracle magnitude
+/// within [`bound_of`] times the oracle's own drift on that row (the largest of its twelve draws), the bound
+/// [`logits_answer_the_cpu_oracle_within_the_bound`] holds one card to. A pair parts from one card where the oracle's own
+/// top two lie within the drift (the 12B's first decode step: the oracle, the pair and one card each pick another of
+/// three tokens), so a row whose greedy token differs from the oracle's is printed with the oracle's gap and the gap's own
+/// change, never failed; a rank that read a layer's keys from another's place is far past the bound.
+#[test]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
+fn a_pairs_logits_answer_the_cpu_oracle_within_the_bound() {
+    let tokens = prompt(51, 32);
+    for model in present(&PAIR_MODELS) {
+        let image = Image::of(model);
+        let cards = pair_cards();
+        let (bound, _) = bound_of(target(&cards[0]), &image.metadata);
+        let mut group = pair_of(&image, &cards, ExchangeWire::F32);
+        let (rows, fed) = pair_run(&mut group, &tokens, 24);
+        drop(group);
+        drop(cards);
+        let oracle = gemma4_oracle::model_logits(
+            &image.metadata,
+            &image.constants,
+            &image.weights,
+            MAX_BLOCKS * 16,
+            &tokens,
+            &fed,
+        )
+        .expect("the oracle");
+        let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+            .map(|draw| {
+                gemma4_oracle::model_logits_drawn(
+                    &image.metadata,
+                    &image.constants,
+                    &image.weights,
+                    MAX_BLOCKS * 16,
+                    &tokens,
+                    &fed,
+                    draw,
+                    gemma4_oracle::declared_arithmetic_of("nvidia")
+                        .expect("nvidia's declared arithmetic"),
+                )
+                .expect("a draw of the oracle's drift")
+            })
+            .collect();
+        // (row, the pair's relative difference, the oracle's relative drift there, their ratio)
+        let mut worst = (0, 0.0_f32, 0.0_f32, 0.0_f32);
+        let mut differing = Vec::new();
+        for (step, (got, want)) in rows.iter().zip(&oracle).enumerate() {
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "{} pair: row {step} is not finite",
+                tag(model)
+            );
+            let (drift, gap_drift) = flipped.iter().map(|run| &run[step]).fold(
+                (0.0_f32, 0.0_f32),
+                |(drift, change), moved| {
+                    (
+                        drift.max(difference(moved, want).0),
+                        change.max(gap_change(moved, want)),
+                    )
+                },
+            );
+            let (relative, absolute) = difference(got, want);
+            if relative / drift > worst.3 {
+                worst = (step, relative, drift, relative / drift);
+            }
+            assert!(
+                relative <= bound * drift,
+                "{} pair: row {step} differs by {absolute} logits: {relative:.3e} of its largest magnitude, past \
+                 {bound} times the oracle's own drift there, {drift:.3e}",
+                tag(model)
+            );
+            let (best, second) = top_two(want);
+            if argmax(got) != best {
+                differing.push(format!(
+                    "{step}: oracle {best} by {:.3}, the gap's own change {gap_drift:.3}, the pair {} (its gap {:.3})",
+                    want[best] - want[second],
+                    argmax(got),
+                    got[best] - got[second]
+                ));
+            }
+        }
+        println!(
+            "{} pair f32: worst row {} at {:.3e} against the oracle's drift {:.3e}, ratio {:.3} (bound {bound}); greedy \
+             tokens differing from the oracle's: {}",
+            tag(model),
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3,
+            if differing.is_empty() {
+                "none".to_owned()
+            } else {
+                differing.join("; ")
+            }
+        );
     }
 }

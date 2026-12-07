@@ -117,6 +117,18 @@ pub struct PtxKernel {
     pub descriptor: PtxKernelDescriptor,
 }
 
+/// **Text a kernel runs ahead of its own work, with parameters of its own**: a pair's all-reduce run by the norm that
+/// reads its sums (`crate::tp::exchange`). Its text is one scope with registers of its own (they shadow the kernel's
+/// within it), reads its parameters by name and the kernel's own where it names them, and may branch to the kernel's
+/// `quit` label, which [`KernelBuilder::finish`] places at the kernel's end, to leave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelPrelude {
+    /// The prelude's own parameters, declared after the kernel's.
+    pub params: Vec<(String, ArgKind)>,
+    /// The scope's PTX text.
+    pub text: String,
+}
+
 /// Builds the PTX text of one `.entry`.
 #[derive(Debug)]
 pub struct KernelBuilder {
@@ -133,6 +145,8 @@ pub struct KernelBuilder {
     max_registers: Option<u32>,
     exact_block: Option<[u32; 3]>,
     labels: Vec<String>,
+    /// Whether a prelude may branch to the `quit` label at the kernel's end ([`Self::prelude`]).
+    quits: bool,
 }
 
 fn is_identifier(s: &str) -> bool {
@@ -164,6 +178,7 @@ impl KernelBuilder {
             max_registers: None,
             exact_block: None,
             labels: Vec::new(),
+            quits: false,
         })
     }
 
@@ -280,6 +295,24 @@ impl KernelBuilder {
         self
     }
 
+    /// **Runs `prelude` here** ([`KernelPrelude`]): its parameters declared after the kernel's own, its text appended,
+    /// and the `quit` label it may branch to placed at the kernel's end.
+    ///
+    /// # Errors
+    /// A parameter name the kernel already has, or one that is not a PTX identifier.
+    pub fn prelude(&mut self, prelude: &KernelPrelude) -> Result<&mut Self, EmitError> {
+        for (name, kind) in &prelude.params {
+            self.param(name, *kind)?;
+        }
+        if self.labels.iter().any(|l| l == "quit") {
+            return Err(EmitError::DuplicateLabel("quit".into()));
+        }
+        self.labels.push("quit".into());
+        self.body.push(prelude.text.clone());
+        self.quits = true;
+        Ok(self)
+    }
+
     /// Appends a label.
     ///
     /// # Errors
@@ -300,7 +333,11 @@ impl KernelBuilder {
     ///
     /// # Errors
     /// [`EmitError::MissingRounding`] for the first float instruction without a rounding modifier.
-    pub fn finish(self) -> Result<PtxKernel, EmitError> {
+    pub fn finish(mut self) -> Result<PtxKernel, EmitError> {
+        if self.quits {
+            self.body.push("quit:".into());
+            self.body.push("ret;".into());
+        }
         // An Ada card shares the Ampere profile's text, except in a kernel that holds an FP8 instruction
         // (`mma.sync ... e4m3`, `cvt ... e4m3x2`): those need `.target sm_89` and PTX 8.4, so only such a kernel
         // moves, and every other sm_89 kernel keeps its bytes (and its pinned hash).

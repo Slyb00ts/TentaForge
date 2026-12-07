@@ -1458,21 +1458,56 @@ pub(crate) trait Exchange: Send {
     /// # Errors
     /// A driver refusal.
     fn record(&self) -> R<crate::tp::StopRecord>;
+    /// Queues the copy of this rank's epoch and stop record (its words as [`crate::tp::StopRecord::of_words`] reads
+    /// them) into `into` at byte `at`, behind the work queued on `stream`: a step left on the card reads its record there
+    /// once it has completed, with no wait on the card's other work.
+    ///
+    /// # Errors
+    /// A copy past `into` or a driver refusal.
+    fn queue_record(&self, into: &crate::driver::PinnedBuffer, at: usize, stream: &Stream)
+    -> R<()>;
+    /// **This rank's all-reduce as a row kernel's prelude** (`crate::tp::exchange::fused_prelude`), the partial the
+    /// outer kernel's parameter `partial`: a pair's norm then runs the exchange of its rows itself, a count of
+    /// `crate::tp::FUSED_ROWS`, bit for bit [`Exchange::all_reduce`] and the norm one after another. `None` for a
+    /// group that has none (past a pair).
+    ///
+    /// # Errors
+    /// A rank outside its group.
+    fn fused_prelude(&self, partial: &str) -> R<Option<crate::emitter::KernelPrelude>>;
+    /// The arguments of the prelude's parameters, after the outer kernel's own.
+    fn fused_arguments(&self) -> Vec<Arg<'static>>;
 }
 
 /// **A decode step left on the card** (ABI 36 group 35): the event recorded behind its launches and the copy of its
-/// logits into the engine's page-locked buffer, and the rows it carried.
+/// logits into the engine's page-locked buffer, and the rows it carried; a tensor group's step also the event behind
+/// each other rank's part of it ([`Self::joined`]).
 pub struct CardStepFlight {
     /// Recorded on the stream before the step's rows are written.
     start: Event,
     event: Event,
+    /// The events behind the other ranks' parts of a tensor group's step, in rank order; empty on one card.
+    others: Vec<Event>,
     rows: usize,
 }
 
 impl CardStepFlight {
     /// A flight of `rows` rows, `start` recorded before it and `event` behind it.
     pub(crate) const fn new(start: Event, event: Event, rows: usize) -> Self {
-        Self { start, event, rows }
+        Self {
+            start,
+            event,
+            others: Vec::new(),
+            rows,
+        }
+    }
+
+    /// **A tensor group's step, one flight a rank in rank order**: the first rank's flight (its start, its rows), complete
+    /// once every rank's event is. `None` for no flight.
+    pub(crate) fn joined(flights: Vec<Self>) -> Option<Self> {
+        let mut flights = flights.into_iter();
+        let mut first = flights.next()?;
+        first.others.extend(flights.map(|flight| flight.event));
+        Some(first)
     }
 
     /// The card's time from the start event to the end of the step, once it has completed (nanoseconds).
@@ -1487,14 +1522,21 @@ impl CardStepFlight {
         self.rows
     }
 
-    /// Whether the card has passed the event, without waiting.
+    /// Whether every card of the step has passed its event, without waiting.
     pub(crate) fn is_complete(&self) -> Result<bool, crate::driver::DriverError> {
-        self.event.wait_within(std::time::Duration::ZERO)
+        for event in std::iter::once(&self.event).chain(&self.others) {
+            if !event.wait_within(std::time::Duration::ZERO)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// Waits for the event.
+    /// Waits for every card's event.
     pub(crate) fn wait(&self) -> Result<(), crate::driver::DriverError> {
-        self.event.synchronize()
+        std::iter::once(&self.event)
+            .chain(&self.others)
+            .try_for_each(Event::synchronize)
     }
 }
 

@@ -10,7 +10,7 @@ pub mod kernels;
 mod mma;
 mod validate;
 
-pub use builder::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+pub use builder::{EmitError, KernelBuilder, KernelPrelude, PtxKernel, Reg, RegClass};
 pub use validate::{RoundingViolation, check_rounding};
 
 #[cfg(test)]

@@ -59,12 +59,6 @@ pub(crate) const GEMMA4_RANK_UNALIGNED: &str =
 pub(crate) const GEMMA4_RANK_QUERY_HEADS: &str =
     "a Gemma 4 rank whose query heads differ between its layers";
 
-/// The refusal of a Gemma 4 rank whose pool rows group into other lanes than the model's (the 12B over a pair: its
-/// sliding rows halve and its full rows do not, so its full layers pack two a row where the model's pack four): the host
-/// cuts every seat's table regions by the model's lanes.
-pub(crate) const GEMMA4_RANK_LANES: &str =
-    "a Gemma 4 rank whose pool rows group into other lanes than the model's";
-
 /// **The attention layout of a Gemma 4 rank that caches every key head of the widest kind** (its query heads shared over
 /// a replicated key head): the group's placement and composition answer `whole` (`shape-has-no-split-program`).
 pub(crate) const GEMMA4_REPLICATED_LAYOUT: &str = "gemma4-key-heads-replicated";
@@ -129,12 +123,15 @@ pub(crate) fn rank_heads(facts: &ShapeFacts, rank: usize, ranks: usize) -> R<Vec
 }
 
 /// **The block rank `rank` of `ranks` runs**: `whole`'s, its query heads and each layer's key heads its share's
-/// ([`rank_heads`] over `model`'s facts), each layer's feed-forward its rows of the rule (`ShardModel::feed_forward_rows`),
-/// held to the model's lanes ([`GEMMA4_RANK_LANES`]).
+/// ([`rank_heads`] over `model`'s facts), each layer's feed-forward its rows of the rule (`ShardModel::feed_forward_rows`).
+/// Its pool is laid out by its own rows' lanes (`KvRows::lanes` of its shape, as AMD's `gemma4_rank_shape`), which may
+/// group otherwise than the model's: the 12B's sliding rows halve over a pair and its full layers' one key head does not,
+/// so a rank packs its full layers two a row of 1,024 and its rows into ten sliding lanes and one full lane of four, where
+/// the model's are twenty and one of two. A lane's block holds the same elements either way (four rows of 1,024 or two of
+/// 2,048), and the rank's seat pool cuts every seat's regions by the engine's own lanes.
 ///
 /// # Errors
-/// What [`rank_heads`] and the rule refuse, a model of another count of layers, a block the metadata does not admit, or
-/// rows that group into other lanes than the model's.
+/// What [`rank_heads`] and the rule refuse, a model of another count of layers, or a block the metadata does not admit.
 pub(crate) fn rank_block(
     whole: &Gemma4Metadata,
     model: &ShardModel,
@@ -162,18 +159,46 @@ pub(crate) fn rank_block(
                 .len(),
         )?;
     }
-    let lanes = |block: &Gemma4Metadata| -> R<tenta_pool_runtime::KvLanes> {
-        let shape = block
-            .model_shape()
-            .map_err(|error| EngineError(format!("a Gemma 4 rank's block: {error}")))?;
-        tenta_pool_runtime::KvRows::of(&shape)
-            .map(|rows| rows.lanes())
-            .ok_or_else(|| EngineError("a Gemma 4 shape that states no key/value rows".into()))
-    };
-    if lanes(&block)? != lanes(whole)? {
-        return Err(EngineError(GEMMA4_RANK_LANES.into()));
+    let shape = block
+        .model_shape()
+        .map_err(|error| EngineError(format!("a Gemma 4 rank's block: {error}")))?;
+    if tenta_pool_runtime::KvRows::of(&shape).is_none() {
+        return Err(EngineError(
+            "a Gemma 4 rank's shape that states no key/value rows".into(),
+        ));
     }
     Ok(block)
+}
+
+/// **The lanes a Gemma 4 group of `ranks` lays every rank's pool out by** ([`rank_block`]'s rows, `KvRows::lanes` of a
+/// rank's shape), the image's metadata `whole` cut by `model`: what a seat's regions are cut by on every rank, and what a
+/// pool the host named in positions is asked in (the 12B's eleven lanes of four rows where the model's are twenty-one of
+/// two).
+///
+/// # Errors
+/// What [`Gemma4RankCut::of`] refuses, or ranks whose lanes differ (they cut one table).
+pub(crate) fn rank_lanes(
+    model: &ShardModel,
+    whole: &ResidentMetadata,
+    ranks: usize,
+) -> R<tenta_pool_runtime::KvLanes> {
+    let lanes = (0..ranks)
+        .map(|rank| {
+            let cut = Gemma4RankCut::of(model, whole, rank, ranks)?;
+            tenta_pool_runtime::KvRows::of(&cut.metadata().shape)
+                .map(|rows| rows.lanes())
+                .ok_or_else(|| {
+                    EngineError("a Gemma 4 rank's shape that states no key/value rows".into())
+                })
+        })
+        .collect::<R<Vec<_>>>()?;
+    match lanes.split_first() {
+        Some((first, rest)) if rest.iter().all(|other| other == first) => Ok(first.clone()),
+        Some(_) => Err(EngineError(
+            "a Gemma 4 group whose ranks lay their pools out by different lanes".into(),
+        )),
+        None => Err(EngineError("a Gemma 4 group of no rank".into())),
+    }
 }
 
 /// **Rank `rank`'s cut of a Gemma 4 image**: the residency rule's pieces of every split record ([`DenseCut`] under the
@@ -397,7 +422,7 @@ impl TensorGroup<DenseEngine> {
             let place = DenseRankPlace {
                 exchange: Box::new(exchange),
                 whole_attention: None,
-                head: rank == 0,
+                rank,
                 replicated_key_heads: cut.replicates_key_heads(block),
             };
             let mut held = Vec::new();

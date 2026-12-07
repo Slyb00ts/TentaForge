@@ -1918,6 +1918,10 @@ fn hybrid_tensor_group_pages_inside_a_wide_pass_are_cold_prefix_pages_and_restor
     );
 }
 
+/// A pair's prompt chunk is always a prompt step ([`TensorGroup::step_prompt`], as the plugin steps every prompt), the
+/// half-probability prompt attention its own switch ([`RowInvarianceSubject::half_prompt`]): a pair's decode rows take
+/// their own road (each rank's columns of the attention output's product, the partials all-reduced), so a prompt chunk
+/// of one row stepped as a decode row would be a decode token, never a prompt token's bits.
 impl RowInvarianceSubject for TensorGroup<DenseEngine> {
     fn set_table(&mut self, slot: usize, row: &[u32]) {
         self.set_table_row(slot, row).unwrap();
@@ -1928,12 +1932,8 @@ impl RowInvarianceSubject for TensorGroup<DenseEngine> {
     fn decode(&mut self, rows: &[StepRow]) {
         self.step(rows, 1).unwrap();
     }
-    fn chunk(&mut self, rows: &[StepRow], width: usize, prompt: bool) {
-        if prompt {
-            self.step_prompt(rows, width, false).unwrap();
-        } else {
-            self.step(rows, width).unwrap();
-        }
+    fn chunk(&mut self, rows: &[StepRow], width: usize, _prompt: bool) {
+        self.step_prompt(rows, width, false).unwrap();
     }
     fn row_fingerprint(&self, row: usize) -> u64 {
         fingerprint(&self.logits(row).unwrap())

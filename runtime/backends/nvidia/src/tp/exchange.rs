@@ -23,8 +23,10 @@ use std::sync::Arc;
 
 use tenta_tensor_parallel::partition::{TreeOperand, rank_tree_adds};
 
-use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, PinnedBuffer, Stream};
+use crate::emitter::KernelPrelude;
 use crate::engine::{ColumnField, EngineError, Exchange};
+use crate::kernel::ArgKind;
 
 type R<T> = Result<T, EngineError>;
 
@@ -1118,6 +1120,109 @@ fn push_end(ptx: &mut String, rank: usize, ranks: usize) {
     );
 }
 
+/// **The row counts a fused all-reduce takes** ([`fused_prelude`]): one block a row, each with its own step word, at most
+/// [`PUSH_BLOCKS`]. A lone row is left to the separate exchange, whose blocks share its units: one block walking a whole
+/// row and its norm alone ran a lone decode row 1.5 % slower served, where eight rows ran 2.3 % faster fused (the bits
+/// are the same either way, `a_fused_norm_is_the_all_reduce_then_the_norm`).
+pub(crate) const FUSED_ROWS: std::ops::RangeInclusive<u32> = 2..=PUSH_BLOCKS;
+
+/// **The one-shot all-reduce of a pair's rank `rank`, run by a row kernel ahead of its own work** (a [`KernelPrelude`]:
+/// `crate::emitter::kernels::rms_norm::add_rms_quantize_after_f32`, the Gemma 4 sandwiches): the kernel's block `b`
+/// (256 threads, at most [`FUSED_ROWS`] blocks) exchanges row `b` of the outer kernel's parameter `partial` (`w` f32 a
+/// row, the outer kernel's `w`, a multiple of 4) with the peer's block `b` and leaves the pair's sum in it, then the
+/// kernel's norm reads it after a barrier. The protocol is [`push_kernel`]'s one-shot step, the units of row `b` walked by
+/// the block's own threads: the epoch from this card's [`EPOCH`] word, the parity's area, the wait for the consumed words of
+/// epoch `e - 2`, each quad rounded to the wire into the peer's area at its place in the pass, the block's step word raised
+/// in the peer's flag block, the wait for its own, the add (the rank's own value the left operand on rank zero, the sum
+/// rounded once more on a 16-bit wire), and the last block's arrival raising the consumed words and the epoch. A row's sum
+/// is so every other kernel's sum of it, bit for bit, and every wait is bounded by the budget; a stopped rank's blocks
+/// leave the kernel at its `quit`. Parameters `x_inbox0, x_inbox1, x_cap, x_flags0, x_flags1, x_budget`
+/// ([`FlagExchange::fused_arguments`]).
+///
+/// # Errors
+/// A rank outside a pair.
+pub(crate) fn fused_prelude(
+    rank: usize,
+    wire: ExchangeWire,
+    fault: Option<u32>,
+    partial: &str,
+) -> R<KernelPrelude> {
+    let ranks = 2;
+    let steps = pairwise_steps(rank, ranks)?;
+    let step = steps[0];
+    let mut ptx = String::from("{\n");
+    ptx.push_str("    .reg .pred %p, %q;\n    .reg .b32 %r<32>, %v, %t, %old, %target;\n    .reg .b64 %rd<72>;\n");
+    ptx.push_str("    .reg .f32 %f<16>;\n    .reg .b32 %sa, %sb, %spin, %stop, %word;\n    .reg .b32 %h<4>;\n    .reg .b16 %hb<2>;\n");
+    ptx.push_str("    ld.param.u64 %rd63, [x_budget];\n");
+    for q in 0..ranks {
+        let _ = writeln!(ptx, "    ld.param.u64 %rd{q}, [x_flags{q}];");
+        let _ = writeln!(ptx, "    ld.param.u64 %rd{}, [x_inbox{q}];", 10 + q);
+    }
+    let _ = writeln!(ptx, "    ld.param.u64 %rd40, [{partial}];");
+    let _ = writeln!(
+        ptx,
+        "    ld.relaxed.gpu.global.u32 %r3, [%rd{rank}+{}];\n    add.u32 %r3, %r3, 1;",
+        4 * EPOCH
+    );
+    ptx.push_str("    ld.param.u32 %r5, [x_cap];\n    mov.u32 %r1, %tid.x;\n");
+    if let Some(epoch) = fault {
+        let _ = writeln!(ptx, "    setp.ge.u32 %p, %r3, {epoch};\n    @%p bra quit;");
+    }
+    let _ = writeln!(
+        ptx,
+        "    ld.volatile.global.v2.u32 {{%sa, %sb}}, [%rd{rank}+{}];\n    or.b32 %sa, %sa, %sb;\n    setp.ne.u32 %q, %sa, 0;\n    @%q bra quit;",
+        4 * STOPPED
+    );
+    // the block is the row: its step word is the block's, and its units are walked by its own threads
+    ptx.push_str(
+        "    mov.u32 %r22, %ctaid.x;\n    mov.u32 %r20, %r1;\n    mov.u32 %r21, %ntid.x;\n",
+    );
+    // the parity's areas, in bytes: (e & 1) * 2 * cap * 4 (a pair's one level, two areas a parity)
+    ptx.push_str("    and.b32 %r10, %r3, 1;\n    mul.lo.u32 %r10, %r10, 2;\n    mul.wide.u32 %rd41, %r10, %r5;\n    shl.b64 %rd41, %rd41, 2;\n    mov.u64 %rd42, %rd41;\n");
+    ptx.push_str(
+        "    setp.gt.u32 %q, %r3, 2;\n    sub.u32 %t, %r3, 2;\n    selp.u32 %t, %t, 0, %q;\n",
+    );
+    wait_all(&mut ptx, rank, ranks, CONSUMED, "%t", "x_free");
+    // the row's quads [b w / 4, (b + 1) w / 4), at their place in the pass
+    ptx.push_str("    ld.param.u32 %r16, [w];\n    shr.u32 %r16, %r16, 2;\n    mul.lo.u32 %r13, %r22, %r16;\n    add.u32 %r14, %r13, %r16;\n    mov.u32 %r15, 0;\n");
+    send_units(&mut ptx, step.peer, 4, wire, false, "x_send");
+    signal(&mut ptx, step.peer, 0, "x_sig");
+    wait_step(&mut ptx, rank, ranks, step.peer, 0, 0, "x_wait");
+    take_units(
+        &mut ptx,
+        rank,
+        4,
+        Some((step.own_left, true)),
+        wire,
+        "x_add",
+    );
+    // the last block to arrive releases the consumed words and the epoch; every thread then meets its block
+    let _ = writeln!(
+        ptx,
+        "    bar.sync 0;\n    setp.ne.u32 %p, %r1, 0;\n    @%p bra x_arrived;\n    add.s64 %rd60, %rd{rank}, {};\n    mov.u32 %r2, %nctaid.x;\n    sub.u32 %r2, %r2, 1;\n    atom.acq_rel.gpu.global.inc.u32 %old, [%rd60], %r2;\n    setp.ne.u32 %p, %old, %r2;\n    @%p bra x_arrived;\n    fence.acq_rel.sys;",
+        4 * PUSHED_BLOCKS
+    );
+    for peer in 0..ranks {
+        let _ = writeln!(
+            ptx,
+            "    add.s64 %rd61, %rd{peer}, {};\n    st.relaxed.sys.global.u32 [%rd61], %r3;",
+            4 * (CONSUMED as usize + rank)
+        );
+    }
+    let _ = writeln!(
+        ptx,
+        "    st.relaxed.gpu.global.u32 [%rd{rank}+{}], %r3;\nx_arrived:\n    bar.sync 0;\n}}",
+        4 * EPOCH
+    );
+    let mut params: Vec<(String, ArgKind)> = (0..ranks)
+        .map(|q| (format!("x_inbox{q}"), ArgKind::U64))
+        .collect();
+    params.push(("x_cap".into(), ArgKind::U32));
+    params.extend((0..ranks).map(|q| (format!("x_flags{q}"), ArgKind::U64)));
+    params.push(("x_budget".into(), ArgKind::U64));
+    Ok(KernelPrelude { params, text: ptx })
+}
+
 /// `[%r13, %r14)` := the units of rows `segment(rows, level, index)` (`%r4` the rows), `per` units a row.
 fn row_segment_ptx(ptx: &mut String, level: u32, index: u32, per: &str) {
     let _ = writeln!(
@@ -1464,6 +1569,8 @@ pub(crate) struct FlagExchange {
     stride: u32,
     /// The bound of every wait, in nanoseconds of the card's global timer.
     budget: u64,
+    /// The epoch from which this rank runs no exchange (fault injection), as every kernel of it was built.
+    fault: Option<u32>,
 }
 
 /// **What the host reads of a rank's flag block after a step**: its epoch and its stop record (see [`STOPPED`]).
@@ -1739,6 +1846,7 @@ pub(super) fn flag_group_with(
                 capacity,
                 stride,
                 budget,
+                fault,
             })
         })
         .collect()
@@ -1806,12 +1914,22 @@ impl FlagExchange {
     /// # Errors
     /// A driver refusal.
     pub(crate) fn record(&self) -> R<StopRecord> {
-        let mut words = [0u8; 20];
+        let mut words = [0u8; STOP_RECORD_BYTES];
         self.flag_block
             .view(4 * EPOCH as usize, words.len())
             .map_err(fail)?
             .read(&mut words)
             .map_err(fail)?;
+        Ok(StopRecord::of_words(&words))
+    }
+}
+
+/// The bytes of a rank's epoch and stop record in its flag block (five words from [`EPOCH`]).
+pub(crate) const STOP_RECORD_BYTES: usize = 20;
+
+impl StopRecord {
+    /// The record of the five words from [`EPOCH`] of a flag block, as they were read.
+    pub(crate) fn of_words(words: &[u8; STOP_RECORD_BYTES]) -> Self {
         let word = |i: usize| {
             u32::from_le_bytes([
                 words[4 * i],
@@ -1820,13 +1938,13 @@ impl FlagExchange {
                 words[4 * i + 3],
             ])
         };
-        Ok(StopRecord {
+        Self {
             epoch: word(0),
             stopped: word(1),
             stopped_by: word(2),
             stopped_epoch: word(3),
             stopped_seen: word(4),
-        })
+        }
     }
 }
 
@@ -2012,6 +2130,28 @@ impl Exchange for FlagExchange {
 
     fn record(&self) -> R<StopRecord> {
         Self::record(self)
+    }
+
+    fn fused_prelude(&self, partial: &str) -> R<Option<KernelPrelude>> {
+        if self.variant != Variant::Push || self.ranks != 2 {
+            return Ok(None);
+        }
+        fused_prelude(self.rank, self.wire, self.fault, partial).map(Some)
+    }
+
+    fn fused_arguments(&self) -> Vec<Arg<'static>> {
+        let mut args: Vec<Arg<'static>> = self.inboxes.iter().map(|&a| Arg::U64(a)).collect();
+        args.push(Arg::U32(self.stride));
+        args.extend(self.flags.iter().map(|&a| Arg::U64(a)));
+        args.push(Arg::U64(self.budget));
+        args
+    }
+
+    fn queue_record(&self, into: &PinnedBuffer, at: usize, stream: &Stream) -> R<()> {
+        self.flag_block
+            .view(4 * EPOCH as usize, STOP_RECORD_BYTES)
+            .and_then(|view| view.read_async(into, at, stream))
+            .map_err(fail)
     }
 }
 
@@ -3805,6 +3945,249 @@ mod tests {
         for n in [5120, 2 * 5120] {
             fault(&driver, &cards[..2], n, Variant::Push, ExchangeWire::Bf16);
             fault(&driver, &cards, n, Variant::Push, ExchangeWire::Bf16);
+        }
+    }
+
+    /// **A pair's fused norms are the all-reduce and the norm one after another, bit for bit** (ignored: two cards,
+    /// `TENTA_NVIDIA_TP_CARDS`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`): under the BF16 and the `f32` wire, for 1 to the most of
+    /// [`FUSED_ROWS`] rows of 4,096 (a lone row too, which the programs leave to the separate road), each of the four norms a pair's program runs behind its exchange's prelude
+    /// ([`fused_prelude`]: the Llama-family program's residual norm and quantiser, Gemma 4's sandwich, scaled sandwich
+    /// and plain sandwich) leaves on both ranks the residual, the codes and the scales the separate all-reduce and the
+    /// separate kernel leave, from the same partials; both ranks hold the same bits, and every epoch moves on as the
+    /// separate road's. **Mutation (run):** the 16-bit wire's sum left unrounded (the last level's `true` of
+    /// [`fused_prelude`]'s add made `false`): BF16's residual norm differs from the separate road's at one row.
+    #[test]
+    #[ignore = "opens two cards (TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID)"]
+    fn a_fused_norm_is_the_all_reduce_then_the_norm() {
+        use crate::emitter::kernels::gemma4_kernels::{
+            ActivationBlocks, SandwichThen, gemma4_sandwich_f32, register_columns,
+        };
+        use crate::emitter::kernels::rms_norm::{add_rms_quantize_after_f32, rms_quantize_f32};
+        use crate::kernel::Target;
+        let Some(ordinals) = super::super::tests::cards_or_skip(2) else {
+            return;
+        };
+        let driver = Driver::load().expect("libcuda loads");
+        let opened: Vec<Arc<Card>> = ordinals
+            .iter()
+            .take(2)
+            .map(|&o| driver.open(o).expect("open"))
+            .collect();
+        let cards: Vec<Arc<Card>> = (0..2)
+            .map(|r| Arc::clone(&opened[r % opened.len()]))
+            .collect();
+        let target = Target::Sm86;
+        let (hidden, most) = (4096usize, *FUSED_ROWS.end() as usize);
+        let words = most * hidden;
+        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+            let mut group = flag_group_with(
+                &cards,
+                128 * hidden,
+                EXCHANGE_WAIT_BUDGET_NS,
+                None,
+                Variant::Push,
+                wire,
+            )
+            .expect("group");
+            // (separate, fused) a kind, each rank its own fused kernel
+            let kinds = ["llama", "sandwich", "sandwich-scaled", "sandwich-plain"];
+            let mut modules = Vec::new();
+            let kernels: Vec<Vec<(Function, Function)>> = (0..2)
+                .map(|rank| {
+                    let built = |partial: &str| {
+                        group[rank]
+                            .fused_prelude(partial)
+                            .expect("a pair's prelude")
+                            .expect("a pair has one")
+                    };
+                    let (add, u) = (built("add"), built("u"));
+                    let columns = register_columns(hidden as u32);
+                    let pairs = [
+                        (
+                            rms_quantize_f32(target, true).unwrap(),
+                            add_rms_quantize_after_f32(target, &add).unwrap(),
+                        ),
+                        (
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Norm,
+                                false,
+                                columns,
+                                ActivationBlocks::Q8,
+                                None,
+                            )
+                            .unwrap(),
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Norm,
+                                false,
+                                columns,
+                                ActivationBlocks::Q8,
+                                Some(&u),
+                            )
+                            .unwrap(),
+                        ),
+                        (
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Norm,
+                                true,
+                                columns,
+                                ActivationBlocks::Q8,
+                                None,
+                            )
+                            .unwrap(),
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Norm,
+                                true,
+                                columns,
+                                ActivationBlocks::Q8,
+                                Some(&u),
+                            )
+                            .unwrap(),
+                        ),
+                        (
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Plain,
+                                false,
+                                columns,
+                                ActivationBlocks::Q8,
+                                None,
+                            )
+                            .unwrap(),
+                            gemma4_sandwich_f32(
+                                target,
+                                SandwichThen::Plain,
+                                false,
+                                columns,
+                                ActivationBlocks::Q8,
+                                Some(&u),
+                            )
+                            .unwrap(),
+                        ),
+                    ];
+                    pairs
+                        .into_iter()
+                        .map(|(separate, fused)| {
+                            let mut load = |kernel: crate::emitter::PtxKernel| {
+                                let module =
+                                    cards[rank].load_ptx(kernel.image.text()).expect("ptx");
+                                let function =
+                                    module.function(&kernel.descriptor.name).expect("entry");
+                                modules.push(module);
+                                function
+                            };
+                            (load(separate), load(fused))
+                        })
+                        .collect()
+                })
+                .collect();
+            // x, partial, gain, next gain, then three outputs, on each rank
+            let buffers: Vec<Vec<DeviceBuffer>> = cards
+                .iter()
+                .map(|card| (0..7).map(|_| card.alloc(words * 4).unwrap()).collect())
+                .collect();
+            let gain: Vec<f32> = (0..hidden).map(|i| 0.5 + (i % 7) as f32 * 0.125).collect();
+            let next: Vec<f32> = (0..hidden)
+                .map(|i| 1.25 - (i % 5) as f32 * 0.0625)
+                .collect();
+            let residual: Vec<f32> = (0..words).map(|i| partial(7, 3, i) * 0.25).collect();
+            let mut epoch = 0;
+            for rows in [1usize, 2, 3, 5, 8, 16, 31, 32] {
+                for (kind, name) in kinds.iter().enumerate() {
+                    epoch += 1;
+                    let mut roads: Vec<Vec<u8>> = Vec::new();
+                    for fused in [false, true] {
+                        for (rank, own) in buffers.iter().enumerate() {
+                            let data: Vec<f32> =
+                                (0..words).map(|i| partial(rank, epoch, i)).collect();
+                            own[0].write(&bytes(&residual)).unwrap();
+                            own[1].write(&bytes(&data)).unwrap();
+                            own[2].write(&bytes(&gain)).unwrap();
+                            own[3].write(&bytes(&next)).unwrap();
+                            for out in &own[4..] {
+                                out.fill(0).unwrap();
+                            }
+                        }
+                        for card in &opened {
+                            card.synchronize().unwrap();
+                        }
+                        on_streams(&mut group, &cards, |rank, exchange, stream| {
+                            let b = &buffers[rank];
+                            let mut args: Vec<Arg<'_>> = if kind == 0 {
+                                vec![
+                                    Arg::Ptr(&b[0]),
+                                    Arg::Ptr(&b[1]),
+                                    Arg::Ptr(&b[2]),
+                                    Arg::Ptr(&b[4]),
+                                    Arg::Ptr(&b[5]),
+                                    Arg::Ptr(&b[6]),
+                                    Arg::U32(hidden as u32),
+                                    Arg::U32(1.0e-5_f32.to_bits()),
+                                ]
+                            } else {
+                                vec![
+                                    Arg::Ptr(&b[0]),
+                                    Arg::Ptr(&b[1]),
+                                    Arg::Ptr(&b[2]),
+                                    Arg::Ptr(&b[3]),
+                                    Arg::Ptr(&b[4]),
+                                    Arg::Ptr(&b[5]),
+                                    Arg::U32(hidden as u32),
+                                    Arg::U32(1.0e-6_f32.to_bits()),
+                                    Arg::U32(0.75_f32.to_bits()),
+                                ]
+                            };
+                            let (separate, together) = &kernels[rank][kind];
+                            let kernel = if fused {
+                                args.extend(exchange.fused_arguments());
+                                together
+                            } else {
+                                exchange
+                                    .all_reduce(&b[1], (rows * hidden) as u32, Some(stream))
+                                    .unwrap();
+                                separate
+                            };
+                            kernel
+                                .launch([rows as u32, 1, 1], [256, 1, 1], 0, &args, Some(stream))
+                                .unwrap();
+                        });
+                        let mut held = Vec::new();
+                        for (rank, own) in buffers.iter().enumerate() {
+                            assert!(group[rank].record().unwrap().describe(rank).is_none());
+                            let mut rank_bytes = Vec::new();
+                            // the residual and the three outputs
+                            for at in [0, 4, 5, 6] {
+                                let mut out = vec![0u8; own[at].len()];
+                                own[at].read(&mut out).unwrap();
+                                rank_bytes.extend_from_slice(&out);
+                            }
+                            held.push(rank_bytes);
+                        }
+                        assert_eq!(
+                            held[0],
+                            held[1],
+                            "{} {name} rows {rows} fused {fused}: the ranks differ",
+                            wire.name()
+                        );
+                        roads.push(held.swap_remove(0));
+                    }
+                    assert!(
+                        roads[0] == roads[1],
+                        "{} {name}: {rows} rows fused differ from the all-reduce and the norm",
+                        wire.name()
+                    );
+                }
+            }
+            let records: Vec<StopRecord> = group.iter().map(|g| g.record().unwrap()).collect();
+            assert_eq!(records[0].epoch, records[1].epoch);
+            println!(
+                "{}: the four fused norms at 1 to {most} rows answer the all-reduce and the norm, bit for bit, epoch {}",
+                wire.name(),
+                records[0].epoch
+            );
         }
     }
 }

@@ -343,7 +343,8 @@ pub(crate) enum NvidiaResidentEngine {
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
     Vision(Box<crate::vision::NvidiaVisionEngine>),
     Group(Box<NvidiaTensorGroup>),
-    /// A tensor group of the dense engine: no drafter, no image, no chained step, its pools whole at the cut.
+    /// A tensor group of the dense engine: no drafter, no image, its pools whole at the cut; its decode steps left on the
+    /// cards and its greedy steps chained.
     DenseGroup(Box<NvidiaTensorGroup<DenseEngine>>),
 }
 
@@ -1153,11 +1154,11 @@ fn seal_dense_group<A: NvidiaArena>(
 /// **A Gemma 4 model's tensor group, sealed** ([`seal_engine`]): its ranks placed on `cards` by [`rank_order`], each cut by
 /// the residency rule's layered cut of `model` (`crate::tp::gemma4_group`) from the sealed arena read in place as the
 /// image's two spans, its bytes held to the rule's ranges and to its placement, and every link timed. Every rank's pool
-/// is laid out by the model's lanes.
+/// is laid out by its own rows' lanes (`crate::tp::gemma4_group::rank_lanes`), one for every rank.
 ///
 /// # Errors
-/// What the group refuses (a layer the rule keeps whole, an unaligned share, a rank of other lanes, each by name), a
-/// rank that read another figure than its placement, or a driver refusal.
+/// What the group refuses (a layer the rule keeps whole, an unaligned share, each by name), a rank that read another
+/// figure than its placement, or a driver refusal.
 fn seal_gemma4_group<A: NvidiaArena>(
     cards: &[Arc<Card>],
     sealed: &NvidiaSealedModel<A>,
@@ -1431,8 +1432,10 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_block_bytes(&self) -> Option<u64> {
         match self {
             Self::Vision(engine) => StepEngine::pool_block_bytes(&**engine),
-            // every rank caches the replicated key head: a block of the one pool is held once on each card
-            Self::DenseGroup(group) if group.engine.replicates_key_heads() => group
+            // a block of the one pool is held on every card, each rank's lane block of its own rows: a replicated key
+            // head's whole on each, a share's half, and the 12B's sliding half beside its full kind's one key head whole
+            // (its rank's lane block the model's own bytes), so the pool's bytes are the ranks' sum, never the model's
+            Self::DenseGroup(group) => group
                 .engine
                 .rank_shapes()
                 .iter()
@@ -1729,6 +1732,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::defers_steps(&**engine),
             Self::Dense(engine) => StepEngine::defers_steps(&**engine),
+            Self::DenseGroup(group) => group.engine.defers_steps(),
             _ => false,
         }
     }
@@ -1740,6 +1744,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::step_submit(&mut **engine, rows),
             Self::Dense(engine) => StepEngine::step_submit(&mut **engine, rows),
+            Self::DenseGroup(group) => group.told(|engine| engine.step_submit(rows)),
             _ => Err(EngineError("this engine steps synchronously".into())),
         }
     }
@@ -1748,6 +1753,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::chain_supported(&**engine),
             Self::Dense(engine) => StepEngine::chain_supported(&**engine),
+            Self::DenseGroup(group) => group.engine.chain_supported(),
             _ => false,
         }
     }
@@ -1756,6 +1762,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::chain_would_drain(&**engine, rows),
             Self::Dense(engine) => StepEngine::chain_would_drain(&**engine, rows),
+            Self::DenseGroup(group) => group.engine.chain_would_drain(rows),
             _ => true,
         }
     }
@@ -1769,6 +1776,13 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
             Self::Dense(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
+            Self::DenseGroup(group) => group.told(|engine| {
+                engine.submit_greedy(
+                    rows,
+                    chain.map(|plan| (plan.previous_slot, plan.sources)),
+                    slot,
+                )
+            }),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
@@ -1781,6 +1795,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
             Self::Dense(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
+            Self::DenseGroup(group) => group.engine.collect_greedy(flight, slot),
             _ => Err(EngineError("this engine cannot chain steps".into())),
         }
     }
@@ -1789,6 +1804,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::step_done(&**engine, flight),
             Self::Dense(engine) => StepEngine::step_done(&**engine, flight),
+            Self::DenseGroup(group) => group.engine.step_done(flight),
             _ => Err(EngineError("this engine steps synchronously".into())),
         }
     }
@@ -1801,6 +1817,9 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::step_collect(&mut **engine, flight, into),
             Self::Dense(engine) => StepEngine::step_collect(&mut **engine, flight, into),
+            Self::DenseGroup(group) => group.told(|engine| {
+                engine.step_collect(flight, into, crate::engine::LOGITS_COPY_THREADS)
+            }),
             _ => Err(EngineError("this engine steps synchronously".into())),
         }
     }
@@ -4173,11 +4192,12 @@ mod tests {
     /// `a_gemma4_groups_placement_is_what_its_ranks_hold`): every closed size's pair answer passes the host's own
     /// `admit_tensor_placement`, laid out `whole` (`shape-has-no-split-program`) where every rank caches the widest kind's
     /// key heads (E2B's one a kind) and in key-head shares elsewhere (E4B, the 31B); each rank's weights are its cut's on
-    /// the card, its exchange the dense group's areas, its block its own rows' over the model's rows; the 12B's pair is
-    /// refused by its rows' lanes. The composition of a replicated group answers the same layout.
+    /// the card, its exchange the dense group's areas, its block its own rows' over the model's rows (the 12B's rank
+    /// caches 44 rows of 1,024 where the model's are 42 of 2,048). The composition of a replicated group answers the same
+    /// layout.
     ///
-    /// **Mutation caught:** the replicated pair answered as key-head shares (the host refuses its cached heads' sum), the
-    /// rank's block priced as the whole model's, or the lanes refusal dropped.
+    /// **Mutation caught:** the replicated pair answered as key-head shares (the host refuses its cached heads' sum), or
+    /// the rank's block priced as the whole model's.
     #[test]
     fn a_gemma4_groups_placement_is_what_its_ranks_hold() {
         use crate::tp::gemma4_group::tests::{metadata_of, model_of};
@@ -4230,14 +4250,6 @@ mod tests {
                 (None, &[]),
                 (None, Some((8, 6)), false),
             );
-            if honest.layers == 48 {
-                assert_eq!(
-                    answered,
-                    Err(crate::tp::gemma4_group::GEMMA4_RANK_LANES.to_owned()),
-                    "the 12B"
-                );
-                continue;
-            }
             let answer = answered.expect("the pair's placement");
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
                 .expect("the host admits the pair's placement");
@@ -4289,10 +4301,9 @@ mod tests {
                         .expect("the whole weights")
                 );
                 let (own_rows, own_side) = rows(&cut.metadata().shape);
-                assert_eq!(own_rows, whole_rows, "a rank's rows are the model's");
                 assert_eq!(
                     placed.cache_bytes_per_block,
-                    2 * own_side,
+                    (2 * own_side * own_rows).div_ceil(whole_rows),
                     "{} layers rank {rank}",
                     honest.layers
                 );

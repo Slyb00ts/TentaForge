@@ -530,6 +530,11 @@ struct DenseKernels {
     /// The products into parts of several outputs, as `q4` and `q6`.
     q4_split: Vec<((u32, usize), Function)>,
     q6_split: Vec<((u32, usize), Function)>,
+    /// **The products over a window of a wider matrix's columns** ([`kquant_gemm::kquant_gemm_window`]), Q4_K then Q6_K,
+    /// by `(row_tiles, groups)`: a pair's rank's own columns of the whole output projection, for its decode rows; empty
+    /// elsewhere.
+    q4_window: Vec<((u32, usize), Function)>,
+    q6_window: Vec<((u32, usize), Function)>,
     /// The chained products of [`DENSE_CHAIN_WARPS`] warps, Q4_K then Q6_K.
     q4_chain: Function,
     q6_chain: Function,
@@ -961,14 +966,20 @@ pub(crate) struct DenseRankPlace {
     /// the rank gathers every rank's attended columns before the projection. `None` past a pair: the projection runs
     /// over the rank's own columns and its partial sum is all-reduced.
     pub whole_attention: Option<u32>,
-    /// Whether the rank computes the logits (rank zero alone: every rank holds the whole residual stream).
-    pub head: bool,
+    /// **The rank's index in its group**: rank zero's logits are the group's (every rank holds the whole residual stream
+    /// and computes the logits, so each makes a chained step's picks on its own card), and a pair's rank `r` attends the
+    /// columns `r * attention..` of the whole attended row.
+    pub rank: usize,
     /// **Whether the rank caches every key head of the model's widest kind** (Gemma 4's query heads shared over a
     /// replicated key head, E2B's one key head a kind): the group's layout is then `whole`, as its placement answers.
     pub replicated_key_heads: bool,
 }
 
 /// **A dense engine's place in a tensor group, built**: the exchange every layer meets at and the gathered rows' arrays.
+/// What builds a pair's fused norms over a prelude ([`DenseRank::of`]).
+type FusedNorms<'a> =
+    &'a dyn Fn(&crate::emitter::KernelPrelude) -> R<Vec<crate::emitter::PtxKernel>>;
+
 struct DenseRank {
     /// Borrowed mutably while a step's launches are queued (they take the engine shared).
     exchange: std::cell::RefCell<Box<dyn crate::engine::Exchange>>,
@@ -976,8 +987,18 @@ struct DenseRank {
     /// buffer, which nothing holds between a layer's attention and its gate product (no step buffer is added for
     /// them). `None` past a pair.
     gathered: Option<[DeviceBuffer; 3]>,
-    head: bool,
+    /// The rank's index in its group ([`DenseRankPlace::rank`]).
+    rank: usize,
     replicated_key_heads: bool,
+    /// **The page-locked copies of the exchange's stop record behind a step left on the card**, one a pick slot
+    /// ([`DenseEngine::submit_greedy`], [`DenseEngine::step_submit`]): the record is read there once the step has
+    /// completed, since a read of the flag block would wait for the steps queued behind it.
+    records: [crate::driver::PinnedBuffer; 2],
+    /// **The norms that run their rows' all-reduce themselves** (a pair's, [`crate::engine::Exchange::fused_prelude`]),
+    /// in the order the program asked them of [`DenseRank::of`]: the Llama-family program's residual norm, Gemma 4's
+    /// three sandwiches; empty past a pair. A step of [`crate::tp::FUSED_ROWS`] rows takes them.
+    fused: Vec<Function>,
+    _fused_modules: Vec<Arc<LoadedModule>>,
 }
 
 /// The resident dense model, the shared KV pool and the step buffers on one card.
@@ -1090,7 +1111,14 @@ impl DenseRank {
     /// # Errors
     /// Columns that are not whole 128-element steps (each rank's share of a row of codes, scales and sums is whole
     /// sixteen-byte units), or whole rows past the gate buffer.
-    fn of(place: DenseRankPlace, attention: u32, gate: &DeviceBuffer, rows: usize) -> R<Self> {
+    /// `fused` builds the program's norms behind the exchange's prelude over the partial its kernels name `partial`
+    /// ([`Self::fused`]).
+    fn of(
+        card: &Arc<Card>,
+        place: DenseRankPlace,
+        (attention, gate, rows): (u32, &DeviceBuffer, usize),
+        (partial, fused): (&str, FusedNorms<'_>),
+    ) -> R<Self> {
         let gathered = match place.whole_attention {
             None => None,
             Some(whole) => {
@@ -1116,11 +1144,27 @@ impl DenseRank {
                 ])
             }
         };
+        let mut fused_modules = Vec::new();
+        let fused_kernels = match place.exchange.fused_prelude(partial)? {
+            Some(prelude) => fused(&prelude)?
+                .into_iter()
+                .map(|kernel| crate::engine::load_kernel(card, kernel, &mut fused_modules))
+                .collect::<R<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         Ok(Self {
             exchange: std::cell::RefCell::new(place.exchange),
             gathered,
-            head: place.head,
+            rank: place.rank,
             replicated_key_heads: place.replicated_key_heads,
+            records: [
+                card.alloc_pinned(crate::tp::STOP_RECORD_BYTES)
+                    .map_err(fail)?,
+                card.alloc_pinned(crate::tp::STOP_RECORD_BYTES)
+                    .map_err(fail)?,
+            ],
+            fused: fused_kernels,
+            _fused_modules: fused_modules,
         })
     }
 }
@@ -1348,6 +1392,24 @@ impl DenseEngine {
         let q6 = products(true, false, &mut keep)?;
         let q4_split = products(false, true, &mut keep)?;
         let q6_split = products(true, true, &mut keep)?;
+        // a pair's rank runs its own columns of the whole output projection for its decode rows
+        let windows = |q6: bool, keep: &mut Vec<Arc<LoadedModule>>| -> R<Vec<_>> {
+            if place
+                .as_ref()
+                .is_none_or(|place| place.whole_attention.is_none())
+            {
+                return Ok(Vec::new());
+            }
+            DENSE_TILINGS
+                .iter()
+                .map(|&(rt, g)| {
+                    let kernel = kquant_gemm::kquant_gemm_window(t, q6, rt, g);
+                    Ok(((rt, g), load_kernel(card, e(kernel)?, keep)?))
+                })
+                .collect()
+        };
+        let q4_window = windows(false, &mut keep)?;
+        let q6_window = windows(true, &mut keep)?;
         let kernels = DenseKernels {
             rms_quant: load_kernel(card, e(rms_norm::rms_quantize_f32(t, false))?, &mut keep)?,
             add_rms_quant: load_kernel(card, e(rms_norm::rms_quantize_f32(t, true))?, &mut keep)?,
@@ -1360,6 +1422,8 @@ impl DenseEngine {
             q6,
             q4_split,
             q6_split,
+            q4_window,
+            q6_window,
             q4_chain: load_kernel(
                 card,
                 e(kquant_gemm::q4k_gemm_chain(t, DENSE_CHAIN_WARPS))?,
@@ -1593,7 +1657,16 @@ impl DenseEngine {
             xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
         };
         let group = place
-            .map(|place| DenseRank::of(place, attention_width, &forward.gate_b, rows))
+            .map(|place| {
+                DenseRank::of(
+                    card,
+                    place,
+                    (attention_width, &forward.gate_b, rows),
+                    ("add", &|prelude| {
+                        Ok(vec![e(rms_norm::add_rms_quantize_after_f32(t, prelude))?])
+                    }),
+                )
+            })
             .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, shape.vocabulary, limits.max_blocks)?;
         let (cos, sin) = (
@@ -2288,7 +2361,7 @@ impl DenseEngine {
         }
         self.queue_picks(rows)?;
         self.stream.synchronize().map_err(fail)?;
-        self.read_picks(rows)
+        Ok(self.staged_picks(self.pick_slot, rows))
     }
 
     /// **A decode step (one row a seat) and the greedy picks of its rows** in one wait: the pick kernel is queued
@@ -2300,7 +2373,7 @@ impl DenseEngine {
         self.queue_with(rows, 1, false)?;
         self.queue_picks(rows.len())?;
         self.card.synchronize()?;
-        self.read_picks(rows.len())
+        Ok(self.staged_picks(self.pick_slot, rows.len()))
     }
 
     /// **The sampled pick of each listed row of the last step** (ABI 45 group 42), `(row, parameters)` each, drawn on the
@@ -2368,11 +2441,12 @@ impl DenseEngine {
         self.pick_slot = slot & 1;
     }
 
-    /// Reads the picks of the first `rows` rows the queued pick kernel wrote and copied (the stream has finished both).
-    fn read_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
-        let out = &self.pick_staging[self.pick_slot].as_slice()[..16 * rows];
+    /// Reads the picks of the first `rows` rows the pick kernel of pick slot `slot` wrote and copied (the stream has
+    /// finished both).
+    pub(crate) fn staged_picks(&self, slot: usize, rows: usize) -> Vec<[u32; 4]> {
+        let out = &self.pick_staging[slot & 1].as_slice()[..16 * rows];
         let (records, _) = out.as_chunks::<16>();
-        Ok(records
+        records
             .iter()
             .map(|record| {
                 let word = |at: usize| {
@@ -2380,7 +2454,7 @@ impl DenseEngine {
                 };
                 [word(0), word(4), word(8), word(12)]
             })
-            .collect())
+            .collect()
     }
 
     /// Writes a step's rows (tokens, positions, lengths and each row's block-table row) to the device buffers the
@@ -2783,15 +2857,19 @@ impl DenseEngine {
         let start = self.card.create_event().map_err(fail)?;
         start.record(Some(&self.stream)).map_err(fail)?;
         self.queue_with(rows, 1, false)?;
-        let bytes = self.program.vocabulary() as usize * 4;
-        let Some(pinned) = self.logits_pinned.as_ref() else {
-            return Err(EngineError("no pinned logits buffer".into()));
-        };
-        self.buffers
-            .logits
-            .view(0, rows.len() * bytes)
-            .and_then(|view| view.read_async(pinned, 0, &self.stream))
-            .map_err(fail)?;
+        // a group's other ranks compute the logits too, and the group answers its head rank's
+        if self.group.as_ref().is_none_or(|rank| rank.rank == 0) {
+            let bytes = self.program.vocabulary() as usize * 4;
+            let Some(pinned) = self.logits_pinned.as_ref() else {
+                return Err(EngineError("no pinned logits buffer".into()));
+            };
+            self.buffers
+                .logits
+                .view(0, rows.len() * bytes)
+                .and_then(|view| view.read_async(pinned, 0, &self.stream))
+                .map_err(fail)?;
+        }
+        self.queue_record(self.pick_slot)?;
         let event = self.card.create_event().map_err(fail)?;
         event.record(Some(&self.stream)).map_err(fail)?;
         Ok(crate::engine::CardStepFlight::new(start, event, rows.len()))
@@ -2850,6 +2928,7 @@ impl DenseEngine {
         self.chain = None;
         queued?;
         self.queue_picks(rows.len())?;
+        self.queue_record(slot)?;
         let event = self.card.create_event().map_err(fail)?;
         event.record(Some(&self.stream)).map_err(fail)?;
         Ok(crate::engine::CardStepFlight::new(start, event, rows.len()))
@@ -2865,17 +2944,33 @@ impl DenseEngine {
         slot: usize,
     ) -> R<Vec<[u32; 4]>> {
         flight.wait().map_err(fail)?;
-        let out = &self.pick_staging[slot & 1].as_slice()[..16 * flight.rows()];
-        let (records, _) = out.as_chunks::<16>();
-        Ok(records
-            .iter()
-            .map(|record| {
-                let word = |at: usize| {
-                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
-                };
-                [word(0), word(4), word(8), word(12)]
-            })
-            .collect())
+        Ok(self.staged_picks(slot, flight.rows()))
+    }
+
+    /// A group rank's queue of its exchange's stop record behind the step being queued, into pick slot `slot`'s copy;
+    /// nothing on one card.
+    fn queue_record(&self, slot: usize) -> R<()> {
+        self.group.as_ref().map_or(Ok(()), |rank| {
+            rank.exchange
+                .borrow()
+                .queue_record(&rank.records[slot & 1], 0, &self.stream)
+        })
+    }
+
+    /// **The exchange's stop record a step left on the card copied into pick slot `slot`'s** ([`Self::queue_record`]),
+    /// read once that step has completed; `None` on one card.
+    pub(crate) fn staged_record(&self, slot: usize) -> Option<crate::tp::StopRecord> {
+        self.group.as_ref().map(|rank| {
+            let words = rank.records[slot & 1].as_slice();
+            let mut record = [0u8; crate::tp::STOP_RECORD_BYTES];
+            record.copy_from_slice(&words[..crate::tp::STOP_RECORD_BYTES]);
+            crate::tp::StopRecord::of_words(&record)
+        })
+    }
+
+    /// The pick slot the next pick kernel writes ([`Self::select_pick_slot`]).
+    pub(crate) const fn pick_slot(&self) -> usize {
+        self.pick_slot
     }
 
     /// Whether this engine can chain greedy decode steps: it leaves a step on the card and makes the greedy pick there.
@@ -2983,6 +3078,25 @@ impl DenseEngine {
     #[must_use]
     pub fn launched_decode_grid(&self) -> u32 {
         self.launched_grid.get()
+    }
+
+    /// **A pair's fused norm `kind` over `rows` rows** ([`DenseRank::fused`]): the kernel run with `args` (its own) and the
+    /// exchange's prelude arguments, which all-reduces the rows' partial itself; answers whether it ran (`false` on one
+    /// card, past a pair and outside [`crate::tp::FUSED_ROWS`], where the caller all-reduces before the plain norm: the
+    /// same bits).
+    fn fused_norm(&self, kind: usize, rows: u32, args: &[Arg<'_>]) -> R<bool> {
+        let Some((rank, kernel)) = self.group.as_ref().and_then(|rank| {
+            rank.fused
+                .get(kind)
+                .filter(|_| crate::tp::FUSED_ROWS.contains(&rows))
+                .map(|kernel| (rank, kernel))
+        }) else {
+            return Ok(false);
+        };
+        let mut all = args.to_vec();
+        all.extend(rank.exchange.borrow().fused_arguments());
+        kernel.launch([rows, 1, 1], [256, 1, 1], 0, &all, Some(&self.stream))?;
+        Ok(true)
     }
 
     /// Queues one step's launches, the Llama-family program's forward pass, on the engine's stream for `m` rows of
@@ -3105,6 +3219,44 @@ impl DenseEngine {
         let product = |w: &KMatrix, out: &DeviceBuffer, rows: u32| -> R<()> {
             products(w, &[out], &[], rows)
         };
+        // the product of the quantised rows' `columns` columns from column `first` of the whole matrix `w` (a pair's rank's
+        // own columns of the output projection), into `out`: the bits of those columns' product as a matrix of its own
+        let window_product =
+            |w: &KMatrix, (first, columns): (u32, u32), out: &DeviceBuffer, rows: u32| -> R<()> {
+                let tiling = dense_tiling(target_of(&self.card)?, w.n, rows, min_blocks);
+                let set = if w.q6 {
+                    &kernels.q6_window
+                } else {
+                    &kernels.q4_window
+                };
+                let kernel = &set
+                    .iter()
+                    .find(|(t, _)| *t == tiling)
+                    .ok_or("a window tiling the engine did not load")?
+                    .1;
+                let offset = (first / 256 * kquant_gemm::tile_block_bytes(w.q6)) as usize;
+                let data = w.data.alias(offset, w.data.len() - offset).map_err(fail)?;
+                let c = kquant_gemm::product_launch_config(columns, w.n, rows, tiling.0, tiling.1)
+                    .map_err(fail)?;
+                kernel.launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(&data),
+                        Arg::Ptr(&b.xq),
+                        Arg::Ptr(&b.xd),
+                        Arg::Ptr(&b.xa),
+                        Arg::Ptr(out),
+                        Arg::U32(columns),
+                        Arg::U32(w.n),
+                        Arg::U32(rows),
+                        Arg::U32(w.k / 256),
+                    ],
+                    Some(stream),
+                )?;
+                Ok(())
+            };
         // a group's sum of every rank's partial of `partial`'s rows, by the rank tree, on every rank
         let all_reduce = |partial: &DeviceBuffer, rows: u32| -> R<()> {
             match &self.group {
@@ -3115,6 +3267,29 @@ impl DenseEngine {
                 }
                 None => Ok(()),
             }
+        };
+        // the group's sum of the projection's partials added to the residual, normed with `gain` and quantised: a pair's
+        // fused norm, else the all-reduce and the norm one after another (the same bits)
+        let sum_rms_quantise = |gain: &DeviceBuffer, rows: u32| -> R<()> {
+            let fused = self.fused_norm(
+                0,
+                rows,
+                &[
+                    Arg::Ptr(&b.x),
+                    Arg::Ptr(&b.proj),
+                    Arg::Ptr(gain),
+                    Arg::Ptr(&b.xq),
+                    Arg::Ptr(&b.xd),
+                    Arg::Ptr(&b.xa),
+                    Arg::U32(hidden),
+                    f(eps),
+                ],
+            )?;
+            if !fused {
+                all_reduce(&b.proj, rows)?;
+                rms_quantise(&b.x, Some(&b.proj), gain, rows)?;
+            }
+            Ok(())
         };
         // the joined matrices' products, their parts into `outs` in order
         let joined_products = |groups: &[Joined], outs: &[&DeviceBuffer], rows: u32| -> R<()> {
@@ -3165,7 +3340,11 @@ impl DenseEngine {
             let [k_pool, v_pool] = &self.pools[layer.row];
             // set when the attention's combine already quantised its row for the output product
             let mut quantised = false;
-            rms_quantise(&b.x, pending.then_some(&b.proj), &layer.attn_norm, m)?;
+            if pending {
+                sum_rms_quantise(&layer.attn_norm, m)?;
+            } else {
+                rms_quantise(&b.x, None, &layer.attn_norm, m)?;
+            }
             joined_products(&layer.qkv, &[&b.q, &b.kproj, &b.vproj], m)?;
             // the queries' rotary and (an f16 pool's) the keys', once for every round of the pass; the E4M3 append
             // rotates the keys itself
@@ -3297,13 +3476,21 @@ impl DenseEngine {
             if !quantised {
                 quantise(&b.attn_out, q_heads * head_dim, m)?;
             }
-            match self
+            let decode = per_seat == 1 && !prompt;
+            // whether the projection leaves a partial the group sums before the norm
+            let partial = match self
                 .group
                 .as_ref()
                 .and_then(|rank| Some((rank, rank.gathered.as_ref()?)))
             {
-                // a pair: every rank's attended columns gathered as the codes the projection reads (each rank's quantised
-                // 32-column groups are the whole row's), then the whole projection on every rank
+                // a pair's decode rows: each rank's own columns of the whole projection, the partial sums all-reduced
+                Some((rank, _)) if decode => {
+                    let width = q_heads * head_dim;
+                    window_product(&layer.out, (rank.rank as u32 * width, width), &b.proj, m)?;
+                    true
+                }
+                // a pair's prompt rows: every rank's attended columns gathered as the codes the projection reads (each
+                // rank's quantised 32-column groups are the whole row's), then the whole projection on every rank
                 Some((rank, [codes, scales, sums])) => {
                     let width = q_heads * head_dim;
                     let fields = [
@@ -3327,13 +3514,18 @@ impl DenseEngine {
                         .borrow_mut()
                         .gather_columns(&fields, m, Some(stream))?;
                     products_of(&layer.out, [codes, scales, sums], &[&b.proj], &[], m)?;
+                    false
                 }
                 _ => {
                     product(&layer.out, &b.proj, m)?;
-                    all_reduce(&b.proj, m)?;
+                    self.group.is_some()
                 }
+            };
+            if partial {
+                sum_rms_quantise(&layer.ffn_norm, m)?;
+            } else {
+                rms_quantise(&b.x, Some(&b.proj), &layer.ffn_norm, m)?;
             }
-            rms_quantise(&b.x, Some(&b.proj), &layer.ffn_norm, m)?;
             joined_products(&layer.gate_up, &[&b.gate_b, &b.up_b], m)?;
             let c = kquant_gemm::quantize_launch_config(layer.down.k, m).map_err(fail)?;
             kernels.silu_quant.launch(
@@ -3351,17 +3543,14 @@ impl DenseEngine {
                 ],
                 Some(stream),
             )?;
+            // the down projection's partial is summed by the norm that reads it (the next layer's or the output norm)
             product(&layer.down, &b.proj, m)?;
-            all_reduce(&b.proj, m)?;
             pending = true;
-        }
-        // in a group, rank zero alone computes the logits
-        if self.group.as_ref().is_some_and(|rank| !rank.head) {
-            return Ok(());
         }
         // A prompt pass needs the head of each seat's last row alone; a decode step (one row a seat) of every row.
         let head_m = if per_seat > 1 {
             if pending {
+                all_reduce(&b.proj, m)?;
                 add(&b.x, &b.proj, m * hidden)?;
             }
             let seats = m / per_seat as u32;
@@ -3382,7 +3571,11 @@ impl DenseEngine {
             rms_quantise(&b.h_last, None, &llama.output_norm, seats)?;
             seats
         } else {
-            rms_quantise(&b.x, pending.then_some(&b.proj), &llama.output_norm, m)?;
+            if pending {
+                sum_rms_quantise(&llama.output_norm, m)?;
+            } else {
+                rms_quantise(&b.x, None, &llama.output_norm, m)?;
+            }
             m
         };
         product(&llama.head, &io.logits, head_m)

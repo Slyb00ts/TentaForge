@@ -16,13 +16,15 @@
 //!   card's; past a pair each runs its columns' share and the partial sums are all-reduced;
 //! - the feed-forward over its own units, `ffn_down`'s partial sums all-reduced by the rank tree.
 //!
-//! Every rank so holds the whole residual stream, and rank zero alone runs the output norm and the head. A row's bits
+//! Every rank so holds the whole residual stream and runs the output norm and the head; the group answers rank zero's
+//! logits, and a chained step's picks once every rank picked the same on its own card. A row's bits
 //! are a function of the row alone (each kernel's and the exchange's order is the row's own), so a row answers the same
 //! bits alone and in any batch; they are the group's own, not one card's (the down projection's sum crosses the
 //! wire), and are held to goldens of their own per architecture, group size and wire.
 //!
 //! **What the group does not carry.** No drafter, no E4M3 cache, no one-byte-budget pool (the pools are whole at the
-//! cut, the counted road of the hybrid group), no seat image and no chained step: a step is synchronous on every rank.
+//! cut, the counted road of the hybrid group) and no seat image. A decode step may be left on the cards and greedy steps
+//! chained (ABI 44 group 41): the ranks meet at their exchanges on the cards, with no host turn between two steps.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,10 +37,12 @@ use tenta_execution_artifact::{
 use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine, ShardModel};
 
 use super::dense_shard::{DenseCut, DenseShardSource};
-use super::{TensorGroup, exchange, exchange_capacity, fail};
+use super::{StopRecord, TensorGroup, exchange, exchange_capacity, fail};
 use crate::dense::{DenseEngine, DenseRankPlace, DenseShape};
 use crate::driver::Card;
-use crate::engine::{EngineError, EngineLimits, EngineShape, GgufSource, StepRow, WeightSource};
+use crate::engine::{
+    CardStepFlight, EngineError, EngineLimits, EngineShape, GgufSource, StepRow, WeightSource,
+};
 use crate::loader::{GGML_F32, GGML_Q4_K, GGML_Q6_K, GgufFile};
 
 type R<T> = Result<T, EngineError>;
@@ -114,7 +118,7 @@ impl TensorGroup<DenseEngine> {
             let place = DenseRankPlace {
                 exchange: Box::new(exchange),
                 whole_attention,
-                head: rank == 0,
+                rank,
                 replicated_key_heads: false,
             };
             let engine = DenseEngine::cut_rank(
@@ -305,7 +309,138 @@ impl TensorGroup<DenseEngine> {
         self.greedy_picks(rows.len())
     }
 
-    /// Rank zero, which alone runs the head.
+    /// Whether every rank can leave a decode step on its card ([`DenseEngine::defers_steps`]): the ranks meet at their
+    /// exchanges on the cards, so no host turn lies between a rank's step and its peers'.
+    #[must_use]
+    pub fn defers_steps(&self) -> bool {
+        self.ranks.iter().all(DenseEngine::defers_steps)
+    }
+
+    /// **Starts a decode step on every rank and returns without waiting** (ABI 36 group 35): each rank's
+    /// [`DenseEngine::step_submit`] on its worker, rank zero's logits copied to its page-locked block; the flight completes
+    /// once every rank's card has passed its step ([`CardStepFlight::joined`]).
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn step_submit(&mut self, rows: &[StepRow]) -> R<CardStepFlight> {
+        let rows: Arc<[StepRow]> = rows.into();
+        let flights = self.together(move |rank| rank.step_submit(&rows))?;
+        CardStepFlight::joined(flights)
+            .ok_or_else(|| EngineError("a tensor group of no rank".into()))
+    }
+
+    /// Whether every rank's card has passed the step in `flight`, without waiting.
+    ///
+    /// # Errors
+    /// A fenced group or a driver refusal.
+    pub fn step_done(&self, flight: &CardStepFlight) -> R<bool> {
+        self.live()?;
+        flight.is_complete().map_err(fail)
+    }
+
+    /// **Waits for the step in `flight` on every card and writes rank zero's rows**, row `j` into `into[j]`
+    /// ([`DenseEngine::step_collect`]), once every rank's exchange is found whole ([`Self::landed`]).
+    ///
+    /// # Errors
+    /// As [`Self::landed`], or what [`DenseEngine::step_collect`] refuses.
+    pub fn step_collect(
+        &mut self,
+        flight: &CardStepFlight,
+        into: &mut [&mut [f32]],
+        copiers: usize,
+    ) -> R<()> {
+        let slot = self.head()?.pick_slot();
+        self.landed(flight, slot)?;
+        self.ranks[0].step_collect(flight, into, copiers)
+    }
+
+    /// Whether every rank can chain greedy decode steps ([`DenseEngine::chain_supported`]).
+    #[must_use]
+    pub fn chain_supported(&self) -> bool {
+        self.ranks.iter().all(DenseEngine::chain_supported)
+    }
+
+    /// Whether queueing a decode step of these rows behind a step in flight would make the host wait for any rank's card
+    /// ([`DenseEngine::chain_would_drain`]).
+    #[must_use]
+    pub fn chain_would_drain(&self, rows: &[StepRow]) -> bool {
+        self.ranks.iter().any(|rank| rank.chain_would_drain(rows))
+    }
+
+    /// **Starts a greedy decode step on every rank and returns without waiting** (ABI 44 group 41, AMD's design of the
+    /// group chain, `evidence/TF-P02-104/gemma4-amd-tensor-group-served-20261207.md` section 9): each rank queues its pass
+    /// on its own card and makes the picks there into pick slot `slot`, `chain` copying the rows' tokens from the previous
+    /// ticket's picks on that card, so no host turn lies between two chained steps; [`Self::collect_greedy`] holds the
+    /// ranks' picks to one another.
+    ///
+    /// # Errors
+    /// As [`Self::step`], and a chain that names a row the rows do not have.
+    pub fn submit_greedy(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<(usize, Vec<u32>)>,
+        slot: usize,
+    ) -> R<CardStepFlight> {
+        let rows: Arc<[StepRow]> = rows.into();
+        let flights = self.together(move |rank| rank.submit_greedy(&rows, chain.clone(), slot))?;
+        CardStepFlight::joined(flights)
+            .ok_or_else(|| EngineError("a tensor group of no rank".into()))
+    }
+
+    /// **Waits for the step of [`Self::submit_greedy`] on every card and answers its picks**, rank zero's from pick slot
+    /// `slot`, once every rank's exchange is found whole ([`Self::landed`]) and **every rank made the same picks**: a
+    /// rank whose picks differ (its rows are not the group's) fences the group, named with the first row that differs.
+    ///
+    /// # Errors
+    /// As [`Self::landed`], or picks that differ between ranks.
+    pub fn collect_greedy(&self, flight: &CardStepFlight, slot: usize) -> R<Vec<[u32; 4]>> {
+        self.landed(flight, slot)?;
+        let rows = flight.rows();
+        let head = self.ranks[0].staged_picks(slot, rows);
+        for (index, rank) in self.ranks.iter().enumerate().skip(1) {
+            let picks = rank.staged_picks(slot, rows);
+            if let Some(row) = (0..rows).find(|&row| picks[row] != head[row]) {
+                return Err(EngineError(self.fence.set(&format!(
+                    "rank {index} picked token {} for row {row} of a chained step where rank 0 picked {}",
+                    picks[row][0], head[row][0]
+                ))));
+            }
+        }
+        Ok(head)
+    }
+
+    /// **Waits for a step left on the cards and reads each rank's exchange record of it** (copied behind the step into pick
+    /// slot `slot`'s, [`DenseEngine::staged_record`]): a step that failed on a card, or a rank whose exchange stopped during
+    /// it (the step's sums are not the group's), fences the group, the rank that timed out named first, as
+    /// [`Self::together`] names it.
+    ///
+    /// # Errors
+    /// A fenced group, the failure or the stop.
+    fn landed(&self, flight: &CardStepFlight, slot: usize) -> R<()> {
+        self.live()?;
+        if let Err(error) = flight.wait() {
+            return Err(EngineError(
+                self.fence
+                    .set(&format!("a rank's step left on its card failed: {error:?}")),
+            ));
+        }
+        let records: Vec<Option<StopRecord>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.staged_record(slot))
+            .collect();
+        let described = |pick: fn(&StopRecord) -> bool| {
+            records.iter().enumerate().find_map(|(rank, record)| {
+                record.filter(pick).and_then(|record| record.describe(rank))
+            })
+        };
+        match described(StopRecord::timed_out).or_else(|| described(StopRecord::stopped)) {
+            Some(why) => Err(EngineError(self.fence.set(&why))),
+            None => Ok(()),
+        }
+    }
+
+    /// Rank zero, whose logits and picks the group answers.
     fn head(&self) -> R<&DenseEngine> {
         self.live()?;
         self.ranks

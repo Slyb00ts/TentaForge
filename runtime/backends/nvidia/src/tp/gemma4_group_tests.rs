@@ -80,36 +80,56 @@ impl Gemma4Source for Zeros {
     }
 }
 
-/// **Every closed size over a pair is cut by its kinds, or refused by name**: the 31B and E4B by key-head shares of
-/// both kinds, E2B by its query heads over its one key head a kind (every rank caches it); the 12B, whose full rows
-/// would pack two a row on a rank where the model's pack four, by [`GEMMA4_RANK_LANES`]. A rank's block holds half the
-/// query heads, each layer's key heads its share (or all of a replicated kind), half of every layer's feed-forward
-/// rows; every split record states the piece it holds, its length the `Q4_0` bytes of its rows and columns.
+/// **Every closed size over a pair is cut by its kinds**: the 31B, E4B and the 12B by key-head shares of their widest
+/// kind, E2B by its query heads over its one key head a kind (every rank caches it). A rank's block holds half the query
+/// heads, each layer's key heads its share (or all of a replicated kind), half of every layer's feed-forward rows; every
+/// split record states the piece it holds, its length the `Q4_0` bytes of its rows and columns. Both ranks lay their
+/// pools out by the same lanes, their own rows' (`KvRows::lanes` of the rank's shape): the 12B's ten sliding lanes and
+/// one full lane of four rows of 1,024 where the model's are twenty and one of two rows of 2,048 (its full layers' one
+/// key head on both ranks, so a lane's block holds the model's 4,096 elements).
 ///
 /// **Mutation caught:** the layered cut answered as the model-wide one (`DenseCut::of` refusing layer kinds), a rank's
-/// feed-forward left whole, a split record left at the whole matrix's rows, or the lanes check dropped (the 12B cut).
+/// feed-forward left whole, a split record left at the whole matrix's rows, or the 12B's full key head halved (its
+/// full layers' rows a rank's half, the lanes' block no longer the model's).
 #[test]
-fn every_closed_pair_is_cut_by_its_kinds_or_refused_by_name() {
+fn every_closed_pair_is_cut_by_its_kinds() {
+    let lanes_of = |shape: &tenta_core_types::ModelShape| {
+        let rows = tenta_pool_runtime::KvRows::of(shape).expect("rows");
+        let lanes = rows.lanes();
+        (
+            lanes.lanes().len(),
+            lanes.width() * rows.row_elements(),
+            lanes,
+        )
+    };
     for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
         let metadata = metadata_of(&block);
         let model = model_of(&metadata);
-        let cuts: Vec<R<Gemma4RankCut<'_>>> = (0..2)
-            .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2))
+        let cuts: Vec<Gemma4RankCut<'_>> = (0..2)
+            .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank"))
             .collect();
+        let own: Vec<_> = cuts
+            .iter()
+            .map(|cut| lanes_of(&cut.metadata().shape))
+            .collect();
+        assert_eq!(
+            own[0].2, own[1].2,
+            "{} layers: the ranks' lanes",
+            shape.layers
+        );
         if shape.layers == 48 {
-            for cut in cuts {
-                assert_eq!(
-                    cut.err().map(|error| error.0),
-                    Some(GEMMA4_RANK_LANES.to_owned()),
-                    "the 12B"
-                );
-            }
-            continue;
+            let whole = lanes_of(&shape);
+            assert_eq!(
+                (own[0].0, own[0].2.width(), own[0].1),
+                (11, 4, 4096),
+                "the 12B's rank lanes"
+            );
+            assert_eq!(
+                (whole.0, whole.2.width(), whole.1),
+                (21, 2, 4096),
+                "the 12B's lanes"
+            );
         }
-        let cuts: Vec<Gemma4RankCut<'_>> = cuts
-            .into_iter()
-            .map(|cut| cut.expect("a pair's rank"))
-            .collect();
         let replicated = block.layers.iter().all(|layer| layer.kv_heads == 1);
         for (rank, cut) in cuts.iter().enumerate() {
             let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
