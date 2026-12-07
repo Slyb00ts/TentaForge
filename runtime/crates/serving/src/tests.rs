@@ -10839,34 +10839,300 @@ fn a_ring_seats_next_turn_reuses_all_it_holds() {
     );
 }
 
-/// **A seat that stands only at its end is never parked as a prefix** (the review of the ring switch's fixes, Medium
-/// 2): with the prefix cache off a seat taken for another request parked its prefix on the chunk grid, behind its
-/// rings' end, which the device refuses, and the refusal failed the incoming request. Such a seat leaves by the
-/// ladder's whole moves; no park word is asked and the incoming request is answered.
+/// **A seat that stands only at its end is parked at its end when another request takes it, and comes back whole**
+/// (ADR-0069 amendment of 2026-12-06, the ring park; the review of the ring switch's fixes, Medium 2, is kept: no
+/// prefix on the chunk grid is ever parked behind the rings' end). The first turn's seat, taken for another request,
+/// is parked through the device's own store at exactly the positions it holds, with no host-tier budget; the next
+/// turn of the first conversation restores it into the emptied seat and steps from exactly its end on a strict region
+/// model, and the restored park goes back to the store.
 ///
-/// **Mutation caught:** the end rule removed from `park_the_seat`: a park word is asked.
+/// **Mutations caught:** the ring branch removed from `park_the_seat` (no park, nothing reused); the ring rule removed
+/// from `best_prefix` (nothing restored); a park rounded to the chunk grid (the strict model refuses the step from a
+/// restored seat that does not stand at its end).
 #[test]
-fn a_ring_seat_is_never_parked_as_a_prefix() {
-    let mut world = ConcurrentWorld::tiered(
+fn a_ring_seat_taken_for_another_request_is_parked_at_its_end_and_restored() {
+    let first = "Witaj ".repeat(80);
+    let mut world = ConcurrentWorld::over(
         ScriptedSteps::new(vec![0; 48])
             .standing_only_at_their_end()
-            .parking(),
-        crate::execute::PrefixTierBudgets::none().with_host(FIXTURE_PREFIX_BYTES * 2),
+            .parking()
+            .strictly(),
     )
-    .expect("a one-seat world whose host tier holds two prefixes");
-    run_one(&mut world, &long_generation()).expect("the first request");
+    .expect("a one-seat world over ring seats with a device store and no host tier");
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
+    assert_ne!(
+        held % PREFILL_CHUNK,
+        0,
+        "the fixture's turn ends off the grid"
+    );
     run_one(&mut world, &another_long_generation())
         .expect("the request that takes the seat is answered");
-    let again = run_one(&mut world, &long_generation()).expect("the first prompt comes back");
-    assert_eq!(
-        again.reused_prefix_tokens(),
-        0,
-        "nothing parked, nothing reused"
-    );
     assert!(
-        world.steps.borrow().park_calls.is_empty(),
-        "a ring seat was parked as a prefix: {:?}",
-        world.steps.borrow().park_calls
+        world.steps.borrow().seat_log.contains(&("park", 0, held)),
+        "the ring seat was not parked at its end: {:?}",
+        world.steps.borrow().seat_log
+    );
+    let parked = world.runtime.parked_for_test();
+    let first_context = parked
+        .iter()
+        .find(|(_, _, tokens, positions)| *positions == held && tokens.len() == held)
+        .map(|(_, _, tokens, _)| tokens.clone())
+        .expect("the ring park is recorded at its end");
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(
+        next.reused_prefix_tokens(),
+        held,
+        "the next turn did not restore the ring park whole"
+    );
+    let steps = world.steps.borrow();
+    assert!(
+        steps.park_calls.iter().any(|(word, _)| *word == "unpark"),
+        "no park was restored: {:?}",
+        steps.park_calls
+    );
+    assert_eq!(
+        steps.content[0].get(..held),
+        Some(first_context.as_slice()),
+        "the restored seat does not hold the first conversation's context bit for bit"
+    );
+    drop(steps);
+    assert!(
+        world
+            .runtime
+            .parked_for_test()
+            .iter()
+            .all(|(_, _, tokens, _)| *tokens != first_context),
+        "a restored ring park stayed in the store"
+    );
+}
+
+/// **A ring park is taken only where the prompt continues all of it** (ADR-0069 amendment of 2026-12-06): a prompt
+/// that shares only its beginning, or the same tokens with nothing after them, restores nothing.
+///
+/// **Mutation caught:** the ring rule in `best_prefix` replaced by the chunk grid's admissible prefix: the diverging
+/// prompt restores a park cut behind its end.
+#[test]
+fn a_ring_park_is_restored_only_for_a_prompt_that_continues_all_of_it() {
+    let world = ConcurrentWorld::over(
+        ScriptedSteps::new(vec![0; 24])
+            .standing_only_at_their_end()
+            .parking(),
+    )
+    .expect("a one-seat world over ring seats");
+    let held: Vec<u32> = (0..2 * PREFILL_CHUNK as u32 + 13)
+        .map(|at| at % 5)
+        .collect();
+    world
+        .runtime
+        .note_parked_for_test(7, fixture_identity(), held.clone(), 0);
+    let slot = tenta_executor::slot::RequestSlotId::new(0);
+    let mut continuing = held.clone();
+    continuing.extend([1, 2, 3]);
+    assert_eq!(
+        world
+            .runtime
+            .best_prefix_for_test(slot, fixture_identity(), &continuing, PREFILL_CHUNK),
+        (held.len(), Some(7)),
+        "a continuing prompt did not take the ring park whole"
+    );
+    let mut diverging = held.clone();
+    diverging[PREFILL_CHUNK + 1] += 1;
+    diverging.push(1);
+    assert_eq!(
+        world
+            .runtime
+            .best_prefix_for_test(slot, fixture_identity(), &diverging, PREFILL_CHUNK),
+        (0, None),
+        "a ring park was cut behind its end"
+    );
+    assert_eq!(
+        world
+            .runtime
+            .best_prefix_for_test(slot, fixture_identity(), &held, PREFILL_CHUNK),
+        (0, None),
+        "a prompt with nothing past the park took it"
+    );
+}
+
+/// A ring-seat world whose one seat shares blocks and whose cache tiers accept what leaves on an idle timer of thirty
+/// minutes; `parks` gives the device a store for the ring park.
+fn ring_tiered_world(parks: bool, card: Option<usize>) -> ConcurrentWorld {
+    let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000)
+        .standing_only_at_their_end()
+        .strictly();
+    if parks {
+        steps = steps.parking();
+    }
+    steps.reports_pool = card.is_some();
+    steps.card_blocks = card;
+    tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES).idling(
+            crate::prefix_tiers::IdleDemotion {
+                to_ram: Some(minutes(30)),
+                to_disk: None,
+            },
+        ),
+    )
+}
+
+/// **The idle timer parks an idle ring seat at its end before it cuts it, and never drops it** (ADR-0069 amendment of
+/// 2026-12-06): on the quiet road the seat is parked at exactly what it holds, then cut to nothing, and the next turn
+/// restores it whole and steps from its end on a strict region model; where the device's store takes no park the seat
+/// stays warm.
+///
+/// **Mutation caught:** `take_idle_seat_back` cutting a ring seat whose park did not land: the second world's seat is
+/// cut.
+#[test]
+fn the_idle_timer_parks_a_ring_seat_at_its_end_and_never_drops_it() {
+    let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+    let first = "Witaj ".repeat(80);
+    let mut world = ring_tiered_world(true, None);
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
+    let used = std::time::Instant::now();
+    let before = world.steps.borrow().seat_log.len();
+    world
+        .runtime
+        .demote_idle_at(used + minutes(31), true)
+        .expect("the quiet idle pass");
+    {
+        let steps = world.steps.borrow();
+        let log = &steps.seat_log[before..];
+        let parked = log.iter().position(|word| *word == ("park", 0, held));
+        let cut = log.iter().position(|word| *word == ("truncate", 0, 0));
+        assert!(
+            matches!((parked, cut), (Some(park), Some(cut)) if park < cut),
+            "the idle ring seat was not parked at its end before its cut: {log:?}"
+        );
+    }
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(
+        next.reused_prefix_tokens(),
+        held,
+        "the next turn did not restore the timer's park whole"
+    );
+
+    let mut kept = ring_tiered_world(false, None);
+    run_one(&mut kept, &session_turn(&first)).expect("the first turn");
+    let used = std::time::Instant::now();
+    let before = kept.steps.borrow().seat_log.len();
+    kept.runtime
+        .demote_idle_at(used + minutes(31), true)
+        .expect("the quiet idle pass");
+    assert!(
+        !kept.steps.borrow().seat_log[before..].contains(&("truncate", 0, 0)),
+        "an idle ring seat no park took was dropped by the timer: {:?}",
+        &kept.steps.borrow().seat_log[before..]
+    );
+}
+
+/// **The watermark parks an idle ring seat at its end before it cuts it** (ADR-0069 amendment of 2026-12-06): an idle
+/// server under its low watermark takes the seat back only once the park landed, and the next turn restores it whole.
+///
+/// **Mutation caught:** the ring branch removed from `park_the_seat`: nothing keeps the seat, the watermark leaves it
+/// and the park is never asked.
+#[test]
+fn the_watermark_parks_a_ring_seat_at_its_end_before_its_cut() {
+    let first = "Witaj ".repeat(80);
+    let mut world = ring_tiered_world(true, Some(520));
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
+    let before = world.steps.borrow().seat_log.len();
+    crate::ports::FlowRuntime::demote_ahead(&world.runtime).expect("the quiet pass");
+    {
+        let steps = world.steps.borrow();
+        let log = &steps.seat_log[before..];
+        let parked = log.iter().position(|word| *word == ("park", 0, held));
+        let cut = log.iter().position(|word| *word == ("truncate", 0, 0));
+        assert!(
+            matches!((parked, cut), (Some(park), Some(cut)) if park < cut),
+            "the watermark did not park the ring seat at its end before its cut: {log:?}"
+        );
+    }
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(
+        next.reused_prefix_tokens(),
+        held,
+        "the next turn did not restore the watermark's park whole"
+    );
+}
+
+/// **A step short of room takes its model's idle ring seats only by their park** (ADR-0069 amendment of 2026-12-06):
+/// short of bytes, an idle ring seat is parked at its end and cut, and one no park takes stays; short of a record, the
+/// ladder's last rung parks the seat at its end before it drops it.
+///
+/// **Mutations caught:** the own step's block arm cutting a ring seat whose park did not land (cut with no store);
+/// `drop_idle_seat` dropping a ring seat with no park asked.
+#[test]
+fn a_step_short_of_room_takes_an_idle_ring_seat_only_by_its_park() {
+    let run = |records: bool, parks: bool| -> (usize, usize) {
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 64]; 4])
+            .sharing_blocks()
+            .budgeted(100_000)
+            .standing_only_at_their_end();
+        if parks {
+            steps = steps.parking();
+        }
+        steps.moves_async = true;
+        let mut world = tiered_world(steps, crate::prefix_tiers::TierBudgets::memory(1 << 20));
+        world.seat(&generation()).expect("a live request");
+        let slot = world.serving.in_flight_slots()[0].1;
+        let context = crate::fixture::context_id();
+        for idle in 0..4_u32 {
+            if idle == slot.get() {
+                continue;
+            }
+            world.steps.borrow_mut().held[idle as usize] = 40;
+            world.runtime.note_seat_residency(
+                tenta_executor::slot::RequestSlotId::new(idle),
+                crate::fixture::tenant(),
+                context,
+                vec![1, 2, 3 + idle],
+            );
+        }
+        {
+            let mut steps = world.steps.borrow_mut();
+            steps.busy_short_bytes = Some(2 * 64);
+            steps.busy_short_records = records;
+        }
+        let before = world.steps.borrow().seat_log.len();
+        for _ in 0..3 {
+            let _ = crate::ports::FlowRuntime::room_for_a_busy_step(&world.runtime, slot);
+        }
+        let steps = world.steps.borrow();
+        let log = &steps.seat_log[before..];
+        let count = |word: &str| {
+            log.iter()
+                .filter(|(said, seat, positions)| {
+                    *said == word && *seat != slot.get() && (word != "truncate" || *positions == 0)
+                })
+                .count()
+        };
+        (count("park"), count("truncate"))
+    };
+    let (parked, cut) = run(false, true);
+    assert!(
+        cut > 0 && parked >= cut,
+        "a step short of bytes cut an idle ring seat not parked (parked {parked}, cut {cut})"
+    );
+    assert_eq!(
+        run(false, false),
+        (0, 0),
+        "a step short of bytes dropped an idle ring seat no park took"
+    );
+    let (parked, cut) = run(true, true);
+    assert!(
+        cut == 1 && parked >= 1,
+        "the ladder's last rung did not park the ring seat before its drop (parked {parked}, cut {cut})"
     );
 }
 
