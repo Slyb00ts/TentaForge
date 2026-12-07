@@ -937,6 +937,9 @@ fn widened_constants_len(metadata: &ResidentMetadata, constants: u64) -> u64 {
         })
 }
 
+/// The constants the card holds, and each widened vector's name and offset in them.
+type WidenedConstants = (Vec<u8>, Vec<(String, u64)>);
+
 /// **The constants the card holds**: the image's span, then each `BF16` vector of it widened to `F32` (exactly: a
 /// `BF16` is an `F32`'s high half) at sixteen-byte alignment, which the programs read as they read every other vector;
 /// with each widened vector's name and offset. A GGUF image has none, and its constants are its span.
@@ -947,7 +950,7 @@ fn widened_constants_len(metadata: &ResidentMetadata, constants: u64) -> u64 {
 fn widened_constants(
     metadata: &ResidentMetadata,
     constants: &[u8],
-) -> io::Result<(Vec<u8>, Vec<(String, u64)>)> {
+) -> io::Result<WidenedConstants> {
     let vectors = bf16_vectors(metadata);
     let mut held = constants.to_vec();
     let mut widened = Vec::with_capacity(vectors.len());
